@@ -10,7 +10,7 @@ The refactored read coordinator uses `block_on()` inside the tokio async runtime
 
 ```
 thread 'tokio-rt-worker' panicked at ferrosa-cluster/src/coordinator/mod.rs:282:35:
-Cannot start a runtime from within a runtime. This happens because a function (like `block_on`) 
+Cannot start a runtime from within a runtime. This happens because a function (like `block_on`)
 attempted to block the current thread while the thread is being used to drive asynchronous tasks.
 ```
 

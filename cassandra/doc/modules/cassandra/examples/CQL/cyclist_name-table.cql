@@ -483,4 +483,3 @@ IF firstname = 'Roxxane';
 
 DELETE FROM cycling.cyclist_name
 WHERE id = 4647f6d3-7bd2-4085-8d6c-1229351b5498;
-

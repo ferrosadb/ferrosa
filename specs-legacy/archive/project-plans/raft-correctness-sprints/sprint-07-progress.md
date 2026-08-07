@@ -91,4 +91,3 @@ this sprint added the *adapter* that translates a coordinator
 decision into a durable per-DC apply via W7.6). W7.8's drain query
 trait abstracts the wiring to that pool; Sprint 8 will replace the
 stub `AccordDrainQuery` impl with a live one.
-

@@ -133,4 +133,3 @@ FROM cycling.rank_by_year_and_name
 WHERE race_year = 2014;
 // end::select_with_year[]
 CAPTURE OFF;
-

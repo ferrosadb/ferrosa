@@ -19,7 +19,7 @@ RF=1 → all 100 should be on ONE node
 
 Actual distribution:
   node1 (port 19042): 67/100
-  node2 (port 19043): 67/100  
+  node2 (port 19043): 67/100
   node3 (port 19044): 33/100
 
 Total unique across nodes: 100 (data exists but is scattered)

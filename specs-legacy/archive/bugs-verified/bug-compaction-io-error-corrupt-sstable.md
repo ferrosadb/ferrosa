@@ -34,7 +34,7 @@ The `rm -rf` wipe of node data directories may leave partial state:
 podman compose up -d
 ./scripts/restore-memory.sh  # ~7000 writes
 
-# 2. Hard stop (simulates ungraceful shutdown)  
+# 2. Hard stop (simulates ungraceful shutdown)
 podman compose down
 
 # 3. Wipe data dirs (simulates operator cleanup)

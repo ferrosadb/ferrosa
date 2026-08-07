@@ -10,11 +10,11 @@
 On fresh 3-node cluster formation, the `ClusterDdlForwardHandler` fails to deserialize DDL operations:
 
 ```
-ERROR ferrosa_cluster::ddl_path: ClusterDdlForwardHandler: failed to decode op: 
-internal: DdlOperation deserialize: unknown variant `op`, expected one of 
-`CreateKeyspace`, `DropKeyspace`, `CreateTable`, `DropTable`, `AlterKeyspace`, 
-`AlterTable`, `CreateRole`, `AlterRole`, `DropRole`, `Grant`, `Revoke`, 
-`CreateIndex`, `DropIndex`, `CreateType`, `DropType`, `CreateFunction`, 
+ERROR ferrosa_cluster::ddl_path: ClusterDdlForwardHandler: failed to decode op:
+internal: DdlOperation deserialize: unknown variant `op`, expected one of
+`CreateKeyspace`, `DropKeyspace`, `CreateTable`, `DropTable`, `AlterKeyspace`,
+`AlterTable`, `CreateRole`, `AlterRole`, `DropRole`, `Grant`, `Revoke`,
+`CreateIndex`, `DropIndex`, `CreateType`, `DropType`, `CreateFunction`,
 `DropFunction`, `CreateAggregate`, `DropAggregate` at line 1 column 5
 ```
 

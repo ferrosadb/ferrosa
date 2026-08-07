@@ -8,7 +8,7 @@ index ca1eaa5..f586488 100644
      "ferrosa-jepsen",
 +    "ferrosa-loadgen",
  ]
- 
+
  [workspace.package]
 diff --git a/ferrosa-cluster/src/controller.rs b/ferrosa-cluster/src/controller.rs
 index 1102536..8d7f1a1 100644
@@ -35,7 +35,7 @@ index 1102536..8d7f1a1 100644
 @@ -745,6 +747,36 @@ impl ModeController {
              }
          };
- 
+
 +        // 0. Ensure PeerManager has outbound connections to ALL peers.
 +        //
 +        // BUG FIX: When transitioning from pair → cluster, only the first peer
@@ -71,7 +71,7 @@ index 1102536..8d7f1a1 100644
              dir.clone()
 @@ -878,13 +910,12 @@ impl ModeController {
              .store(Arc::new(WritePath::cluster(coordinator)));
- 
+
          // DdlPath::Cluster needs the Raft instance — Raft initialization is async
 -        // and happens in a background task. For now, keep DDL on the pair path or
 -        // set to direct until Raft is fully initialized. We store the log_store
@@ -142,7 +142,7 @@ index 9ab0d13..f2b3f4b 100644
 -async fn execute_via_raft(raft: &FerrosRaft, op: DdlOperation) -> Result<()> {
 +pub(crate) async fn execute_via_raft(raft: &FerrosRaft, op: DdlOperation) -> Result<()> {
      let cmd = ddl_op_to_raft_command(op);
- 
+
      match raft.client_write(cmd).await {
 diff --git a/ferrosa-ctl/Cargo.toml b/ferrosa-ctl/Cargo.toml
 index 397ddfb..77f4a7f 100644
@@ -151,7 +151,7 @@ index 397ddfb..77f4a7f 100644
 @@ -6,6 +6,10 @@ edition.workspace = true
  license.workspace = true
  repository.workspace = true
- 
+
 +[lib]
 +name = "ferrosa_ctl"
 +path = "src/lib.rs"
@@ -164,13 +164,13 @@ index f1c6582..ce38f4c 100644
 --- a/ferrosa-ctl/src/main.rs
 +++ b/ferrosa-ctl/src/main.rs
 @@ -25,8 +25,7 @@ use std::process;
- 
+
  use clap::{Parser, Subcommand};
- 
+
 -mod commands;
 -mod tui;
 +use ferrosa_ctl::commands;
- 
+
  /// Administration and observability CLI for Ferrosa.
  #[derive(Debug, Parser)]
 diff --git a/ferrosa-ctl/tests/integration.rs b/ferrosa-ctl/tests/integration.rs
@@ -1171,7 +1171,7 @@ index e38dce4..dc28705 100644
 @@ -1916,6 +1916,261 @@ mod tests {
          assert!(wl.check_invariant(&history).is_ok());
      }
- 
+
 +    // -----------------------------------------------------------------------
 +    // Pattern-specific execution tests (JP-001 gap: patterns 2-6, 8-13, 15)
 +    // -----------------------------------------------------------------------
@@ -1437,7 +1437,7 @@ index f621712..d7b332f 100644
 @@ -63,6 +63,16 @@ impl PeerManager {
          self.listener.on_peer_connected(peer_id);
      }
- 
+
 +    /// Returns `true` if the PeerManager has an outbound connection to this peer.
 +    pub fn has_peer(&self, host_id: uuid::Uuid) -> bool {
 +        // Use try_read to avoid blocking the caller — if the lock is held,
@@ -1458,7 +1458,7 @@ index e247099..d89de8f 100644
 @@ -317,9 +317,10 @@ const TTL_EPOCH: i32 = 0;
  pub fn read_serialization_header(data: &[u8]) -> Result<SerializationHeader> {
      let mut pos = 0;
- 
+
 -    let min_timestamp = read_uvint_u64(data, &mut pos)? as i64 + TIMESTAMP_EPOCH;
 -    let min_local_deletion_time = read_uvint_u32(data, &mut pos)? as i32 + DELETION_TIME_EPOCH;
 -    let min_ttl = read_uvint_u32(data, &mut pos)? as i32 + TTL_EPOCH;
@@ -1466,9 +1466,9 @@ index e247099..d89de8f 100644
 +    let min_local_deletion_time =
 +        (read_uvint_u32(data, &mut pos)? as i32).wrapping_add(DELETION_TIME_EPOCH);
 +    let min_ttl = (read_uvint_u32(data, &mut pos)? as i32).wrapping_add(TTL_EPOCH);
- 
+
      let key_type = read_vint_prefixed_string(data, &mut pos)?;
- 
+
 @@ -351,7 +352,7 @@ pub fn read_serialization_header(data: &[u8]) -> Result<SerializationHeader> {
      let max_timestamp = if pos < data.len() {
          read_uvint_u64(data, &mut pos)
@@ -1481,7 +1481,7 @@ index e247099..d89de8f 100644
 @@ -376,18 +377,21 @@ pub fn write_serialization_header(h: &SerializationHeader) -> Vec<u8> {
      let mut out = Vec::new();
      let mut vbuf = [0u8; 9];
- 
+
 -    // min_timestamp delta (unsigned vint)
 -    let ts_delta = (h.min_timestamp - TIMESTAMP_EPOCH) as u64;
 +    // min_timestamp delta (unsigned vint).
@@ -1491,19 +1491,19 @@ index e247099..d89de8f 100644
 +    let ts_delta = h.min_timestamp.wrapping_sub(TIMESTAMP_EPOCH) as u64;
      let n = varint::write_unsigned_vint(&mut vbuf, ts_delta);
      out.extend_from_slice(&vbuf[..n]);
- 
+
      // min_local_deletion_time delta (unsigned vint32)
 -    let ldt_delta = (h.min_local_deletion_time - DELETION_TIME_EPOCH) as u64;
 +    let ldt_delta = h.min_local_deletion_time.wrapping_sub(DELETION_TIME_EPOCH) as u32 as u64;
      let n = varint::write_unsigned_vint(&mut vbuf, ldt_delta);
      out.extend_from_slice(&vbuf[..n]);
- 
+
      // min_ttl delta (unsigned vint32)
 -    let ttl_delta = (h.min_ttl - TTL_EPOCH) as u64;
 +    let ttl_delta = h.min_ttl.wrapping_sub(TTL_EPOCH) as u32 as u64;
      let n = varint::write_unsigned_vint(&mut vbuf, ttl_delta);
      out.extend_from_slice(&vbuf[..n]);
- 
+
 @@ -421,7 +425,7 @@ pub fn write_serialization_header(h: &SerializationHeader) -> Vec<u8> {
      // fields so that Cassandra-produced SSTables (which lack this field)
      // can still be read.
@@ -1516,7 +1516,7 @@ index e247099..d89de8f 100644
 @@ -666,6 +670,29 @@ mod tests {
          assert_eq!(decoded.min_ttl, 0);
      }
- 
+
 +    #[test]
 +    fn serialization_header_pre_epoch_values_no_panic() {
 +        // Regression test: values before the delta-encoding epoch must not
@@ -1541,7 +1541,7 @@ index e247099..d89de8f 100644
 +    }
 +
      // -- Full Statistics round-trip --
- 
+
      #[test]
 diff --git a/ferrosa-storage/Cargo.toml b/ferrosa-storage/Cargo.toml
 index 19b7b5f..0649b15 100644
@@ -1562,7 +1562,7 @@ index 1c2afdf..8837f35 100644
 @@ -362,6 +362,14 @@ impl CommitLog {
          self.archived.lock().insert(segment_id);
      }
- 
+
 +    /// Returns the number of closed segments waiting for GC.
 +    ///
 +    /// Used by tests and monitoring to verify that flush → discard_completed
@@ -1577,14 +1577,14 @@ index 1c2afdf..8837f35 100644
 @@ -406,8 +414,11 @@ impl CommitLog {
          // Swap the new segment in and get the old one.
          let old_segment = self.active.swap(new_segment);
- 
+
 -        // Flush the old segment to disk before archiving.
 +        // Flush the old segment to disk before archiving, then release the
 +        // file descriptor. The data is fully on disk; keeping the handle open
 +        // while waiting for discard_completed() leaks FDs under heavy write load.
          old_segment.flush_to_disk()?;
 +        old_segment.close_file_handle();
- 
+
          // Move old segment to closed list.
          let old_id = old_segment.id;
 diff --git a/ferrosa-storage/src/commitlog/segment.rs b/ferrosa-storage/src/commitlog/segment.rs
@@ -1594,7 +1594,7 @@ index 5487f58..cb35d4c 100644
 @@ -441,6 +441,17 @@ impl Segment {
          Ok(())
      }
- 
+
 +    /// Closes the persistent file handle, releasing the file descriptor.
 +    ///
 +    /// Called after the segment's final flush when it moves to `closed_segments`.
@@ -1626,7 +1626,7 @@ index 7917bb4..9a7ccd6 100644
 +    /// `tables` map (the hot path). The lock protects only two `u64`s.
 +    last_commit_log_position: parking_lot::Mutex<Option<CommitLogPosition>>,
  }
- 
+
  /// SSTable reader type alias for file-backed SSTables.
 @@ -692,6 +700,7 @@ impl StorageEngine {
              store,
@@ -1642,7 +1642,7 @@ index 7917bb4..9a7ccd6 100644
          );
 -        self.commit_log.append(&mutation)?;
 +        let cl_pos = self.commit_log.append(&mutation)?;
- 
+
 -        // 2. Write to the table's memtable.
 +        // 2. Write to the table's memtable and track commit log position.
          let tables = self.tables.read();
@@ -1652,15 +1652,15 @@ index 7917bb4..9a7ccd6 100644
          state.store.write(key, row)?;
 +        *state.last_commit_log_position.lock() = Some(cl_pos);
          drop(tables);
- 
+
          // 3. Notify observers after successful commit log + memtable write.
 @@ -1080,9 +1090,9 @@ impl StorageEngine {
              );
- 
+
              // Append to commit log.
 -            self.commit_log.append(&mutation)?;
 +            let cl_pos = self.commit_log.append(&mutation)?;
- 
+
 -            // Write to memtable (scoped read lock).
 +            // Write to memtable and track commit log position (scoped read lock).
              {
@@ -1672,12 +1672,12 @@ index 7917bb4..9a7ccd6 100644
                  state.store.write(&key, row)?;
 +                *state.last_commit_log_position.lock() = Some(cl_pos);
              }
- 
+
              // Notify observers after successful commit log + memtable write.
 @@ -1120,12 +1131,15 @@ impl StorageEngine {
              return Ok(());
          }
- 
+
 -        // Phase 1: Append all mutations to the commit log.
 +        // Phase 1: Append all mutations to the commit log, tracking positions.
 +        let mut positions: HashMap<TableId, CommitLogPosition> = HashMap::new();
@@ -1687,7 +1687,7 @@ index 7917bb4..9a7ccd6 100644
 +            let table_id = TableId::new(&m.keyspace, &m.table);
 +            positions.insert(table_id, cl_pos);
          }
- 
+
 -        // Phase 2: Apply to memtables.
 +        // Phase 2: Apply to memtables and update commit log positions.
          let tables = self.tables.read();
@@ -1702,7 +1702,7 @@ index 7917bb4..9a7ccd6 100644
 +            }
          }
          drop(tables);
- 
+
 @@ -1466,12 +1483,16 @@ impl StorageEngine {
      /// and max_bytes eviction is enforced if configured.
      pub fn flush(&self, table_id: &TableId) -> ferrosa_common::Result<()> {
@@ -1713,22 +1713,22 @@ index 7917bb4..9a7ccd6 100644
              let state = tables.get(table_id).ok_or_else(|| {
                  ferrosa_common::Error::InvalidFormat(format!("table not registered: {table_id}"))
              })?;
- 
+
 +            // Snapshot the commit log position before flushing. All mutations
 +            // up to this position are in the memtable we're about to flush.
 +            let cl_position = *state.last_commit_log_position.lock();
 +
              state.store.flush()?;
- 
+
              // Eager index build: submit high-priority index rebuild for the newly
 @@ -1511,9 +1532,19 @@ impl StorageEngine {
- 
+
              let flushed_gen = state.store.last_flush_generation();
              let pinned = state.pin_config.is_some();
 -            (flushed_gen, pinned)
 +            (flushed_gen, pinned, cl_position)
          };
- 
+
 +        // Advance commit log checkpoint: tell the commit log that this table's
 +        // mutations are now durable in SSTables up to cl_position. This allows
 +        // closed segments with no remaining dirty tables to be GC'd, preventing
@@ -1745,7 +1745,7 @@ index 7917bb4..9a7ccd6 100644
 @@ -2218,6 +2249,13 @@ impl StorageEngine {
              .map(|(cfg, store)| (store, cfg.prefix.clone()))
      }
- 
+
 +    /// Returns the number of closed commit log segments waiting for GC.
 +    ///
 +    /// Used by the load test resource monitor to detect segment accumulation.
@@ -1759,7 +1759,7 @@ index 7917bb4..9a7ccd6 100644
 @@ -3694,6 +3732,64 @@ mod tests {
          engine.shutdown().unwrap();
      }
- 
+
 +    #[test]
 +    fn flush_discards_commit_log_segments() {
 +        // Regression test for FD leak: flush() must call discard_completed()
@@ -1826,7 +1826,7 @@ index 46fa82c..cc4d989 100644
 --- a/ferrosa-storage/src/lib.rs
 +++ b/ferrosa-storage/src/lib.rs
 @@ -16,6 +16,7 @@
- 
+
  pub mod accord;
  pub mod batchlog;
 +

@@ -130,7 +130,7 @@ IMMEDIATE: 15,722 entities, 71,292 edges, canaries: 100/100 ✓
 
 New diagnostic output:
 ```
-[READ ERROR] SSTable id=658217520291 
+[READ ERROR] SSTable id=658217520291
   path="/var/lib/ferrosa/sstables/agent_memory.typed_edges"  ← PATH NOW POPULATED
   wanted 209,317,376 bytes, got 5,596,681
   data_file_len=5,596,744                                    ← FILE ON DISK IS 5.5MB

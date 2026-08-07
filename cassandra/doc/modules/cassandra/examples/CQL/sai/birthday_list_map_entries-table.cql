@@ -11,7 +11,7 @@ DROP INDEX IF EXISTS cycling.blist_values_idx;
 
 // tag::blisttable[]
 CREATE TABLE IF NOT EXISTS cycling.birthday_list (
-  cyclist_name text PRIMARY KEY, 
+  cyclist_name text PRIMARY KEY,
   blist map<text, text>
 );
 // end::blisttable[]

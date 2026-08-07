@@ -74,4 +74,3 @@ WHERE lastname = 'EENKHOORN'
   AND firstname = 'Pascal'
   AND age IN (17, 18);
 // end::select_with_in_and_equals[]
-

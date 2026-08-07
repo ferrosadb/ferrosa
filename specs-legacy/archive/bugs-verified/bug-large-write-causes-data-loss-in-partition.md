@@ -189,7 +189,7 @@ podman logs ferrosa-memory_node1_1 2>&1 | grep "CANARY"
 
 The canary entity is written and flushed to SSTable A. During the large ingest, a memtable flush creates SSTable B. Compaction merges A+B into C. The bug is one of:
 - **A is not included in compaction input** (not in active set when compaction starts)
-- **A's rows are dropped during merge** (merge logic error)  
+- **A's rows are dropped during merge** (merge logic error)
 - **A is deregistered but C doesn't include its rows** (swap bug)
 - **The memtable containing the canary is flushed with empty/partial data** (flush race)
 

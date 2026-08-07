@@ -1,9 +1,9 @@
 # Bug: Bulk CQL Writes Cause Raft Election Storm via Runtime Starvation
 
-**Severity:** High — cluster becomes unavailable for all writes  
-**Discovered:** 2026-04-05  
-**Component:** ferrosa-cluster (coordinator write path + ferrosa-net lane actors)  
-**Reproducer:** Restore ~2000 entities via sequential CQL INSERTs to a 3-node cluster  
+**Severity:** High — cluster becomes unavailable for all writes
+**Discovered:** 2026-04-05
+**Component:** ferrosa-cluster (coordinator write path + ferrosa-net lane actors)
+**Reproducer:** Restore ~2000 entities via sequential CQL INSERTs to a 3-node cluster
 
 ## Symptoms
 
@@ -46,7 +46,7 @@ Despite Raft and Data being on separate lanes with separate actors, bulk writes 
 
 7. **Unrecoverable**: even after the bulk writes stop, the election storm continues because:
    - Each failed election triggers a new one (1-2s timeout)
-   - Vote RPCs add load to already-stressed Raft lanes  
+   - Vote RPCs add load to already-stressed Raft lanes
    - No node can achieve quorum to become leader
    - Without a Raft leader, the CQL write path reports `NoHostAvailable`
 
