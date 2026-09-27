@@ -12,7 +12,7 @@ manifest.add_sstable(table_id_str, ManifestEntry {
     id: gen_str,
     size: total_size,
     min_token: i64::MIN,   // ← placeholder
-    max_token: i64::MAX,   // ← placeholder  
+    max_token: i64::MAX,   // ← placeholder
     min_timestamp: 0,       // ← placeholder
     max_timestamp: 0,       // ← placeholder
 });

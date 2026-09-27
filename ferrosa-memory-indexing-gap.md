@@ -2,19 +2,19 @@
 
 ## Problem
 
-When starting work on the 7 correctness gaps, I attempted to use `ferrosa-memory` 
-(via `recursive_explore`) to find relevant code entities — function signatures, 
+When starting work on the 7 correctness gaps, I attempted to use `ferrosa-memory`
+(via `recursive_explore`) to find relevant code entities — function signatures,
 module locations, and bug patterns — instead of reading files directly.
 
 The query:
 ```
-read_one_replica CL=ONE read fallback coordinator read.rs hints on failed writes 
-write.rs streaming receiver row decoding ClusterInvite handler force_promote 
+read_one_replica CL=ONE read fallback coordinator read.rs hints on failed writes
+write.rs streaming receiver row decoding ClusterInvite handler force_promote
 promotion epoch anti-entropy repair SSTable streaming
 ```
 
-**Result:** 0 results returned across all strategies (ANN + phonetic). The system 
-reported `85100 derived_facts_count` but zero matches, with the hint: 
+**Result:** 0 results returned across all strategies (ANN + phonetic). The system
+reported `85100 derived_facts_count` but zero matches, with the hint:
 "No results found. Try smart_ingest to add entities first."
 
 ## Why It Failed
@@ -31,7 +31,7 @@ The session startup banner said "6543 entities ingested (433 code, 312 docs, 577
 
 For each correctness gap, I needed:
 - The **file path** containing the bug
-- The **function name** and **line number** 
+- The **function name** and **line number**
 - The **current implementation** (to understand what to change)
 - The **surrounding code** (imports, types, test patterns)
 

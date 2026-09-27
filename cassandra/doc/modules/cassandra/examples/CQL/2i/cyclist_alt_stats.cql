@@ -107,7 +107,7 @@ ALLOW FILTERING;
 // end::select_portugal[]
 
 // tag::add[]
-ALTER TABLE cycling.cyclist_alt_stats 
+ALTER TABLE cycling.cyclist_alt_stats
 ADD cyclist_age int;
 // end::add[]
 
@@ -120,11 +120,11 @@ LIMIT 3;
 CAPTURE OFF;
 
 // tag::delete[]
-ALTER TABLE cycling.cyclist_alt_stats 
+ALTER TABLE cycling.cyclist_alt_stats
 DROP cyclist_age;
 // end::delete[]
 
 // tag::rename[]
-ALTER TABLE cycling.cyclist_alt_stats 
+ALTER TABLE cycling.cyclist_alt_stats
 RENAME id TO cyclist_id;
 // end::rename[]

@@ -77,4 +77,3 @@ INSERT INTO paper_citations_daily (paper_id, day, citations) VALUES (1, '2026-05
 INSERT INTO paper_citations_daily (paper_id, day, citations) VALUES (1, '2026-05-27 00:00:00', 5);
 INSERT INTO paper_citations_daily (paper_id, day, citations) VALUES (1, '2026-05-28 00:00:00', 6);
 INSERT INTO paper_citations_daily (paper_id, day, citations) VALUES (1, '2026-05-29 00:00:00', 5);
-

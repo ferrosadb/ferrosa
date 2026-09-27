@@ -46,16 +46,16 @@ INSERT INTO cycling.cyclist_races (
 );
 
 // tag::add[]
-ALTER TABLE cycling.cyclist_races 
+ALTER TABLE cycling.cyclist_races
 ADD manager UUID;
 // end::add[]
 
 // tag::list[]
-ALTER TABLE cycling.cyclist_races 
+ALTER TABLE cycling.cyclist_races
 ADD completed list<text>;
 // end::list[]
 
 // tag::drop[]
-ALTER TABLE cycling.cyclist_races 
+ALTER TABLE cycling.cyclist_races
 DROP manager;
 // end::drop[]

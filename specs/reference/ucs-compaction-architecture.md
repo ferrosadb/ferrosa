@@ -49,7 +49,7 @@ graph TD
         Engine["StorageEngine<br/>engine.rs"]
         MC["maybe_compact()"]
         PC["poll_compactions()"]
-        
+
         subgraph "compaction/"
             Trait["CompactionStrategy trait<br/>strategy.rs:15-24"]
             STCS["SizeTieredStrategy<br/>strategy.rs:71-160"]
@@ -57,20 +57,20 @@ graph TD
             Exec["CompactionExecutor<br/>executor.rs"]
             Meta["SSTableMetadata<br/>metadata.rs"]
         end
-        
+
         Store["TableStore<br/>store.rs"]
         Merge["merge_partitions<br/>merge.rs"]
     end
-    
+
     subgraph "ferrosa-cql"
         Parser["CQL Parser<br/>parser.rs:738"]
         Router["route_create_table<br/>router.rs:3000"]
     end
-    
+
     subgraph "ferrosa-schema"
         TMeta["TableMetadata<br/>+ compaction_strategy field"]
     end
-    
+
     Engine --> MC
     MC -->|"strategy.select()"| Trait
     Trait -.-> STCS
@@ -79,7 +79,7 @@ graph TD
     Exec -->|"merge"| Merge
     Exec -->|"result"| PC
     PC -->|"swap"| Store
-    
+
     Parser -->|"table_options"| Router
     Router -->|"compaction params"| TMeta
     TMeta -->|"strategy lookup"| MC

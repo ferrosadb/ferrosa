@@ -70,4 +70,3 @@ SELECT * FROM cycling.race_winners; // End of line comment
    lines */
 SELECT * FROM cycling.race_winners;
 // end::comment_span[]
-

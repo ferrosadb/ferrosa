@@ -24,8 +24,8 @@ ON cycling.cyclist_career_teams (teams);
 INSERT INTO cycling.cyclist_career_teams (
   id, lastname, teams
  ) VALUES (
-  5b6962dd-3f90-4c93-8f61-eabfa4a803e2, 
-  'VOS', 
+  5b6962dd-3f90-4c93-8f61-eabfa4a803e2,
+  'VOS',
   {
     'Rabobank-Liv Woman Cycling Team',
     'Rabobank-Liv Giant',
@@ -48,19 +48,19 @@ CAPTURE OFF;
 
 // tag::add[]
 UPDATE cycling.cyclist_career_teams
-SET teams = teams + {'Team DSB - Ballast Nedam'} 
+SET teams = teams + {'Team DSB - Ballast Nedam'}
 WHERE id = 5b6962dd-3f90-4c93-8f61-eabfa4a803e2;
 // end::add[]
 
 // tag::remove[]
 UPDATE cycling.cyclist_career_teams
-SET teams = teams - {'DSB Bank Nederland bloeit'} 
+SET teams = teams - {'DSB Bank Nederland bloeit'}
 WHERE id = 5b6962dd-3f90-4c93-8f61-eabfa4a803e2;
 // end::remove[]
 
 // tag::clear[]
 UPDATE cycling.cyclist_career_teams
-SET teams = {} 
+SET teams = {}
 WHERE id = 5b6962dd-3f90-4c93-8f61-eabfa4a803e2;
 
 DELETE teams
@@ -70,8 +70,8 @@ WHERE id = 5b6962dd-3f90-4c93-8f61-eabfa4a803e2;
 
 CAPTURE 'select_from_cyclist_career_teams_empty.result';
 // tag::selectwithpartitionkey[]
-SELECT id, lastname, teams 
-FROM cycling.cyclist_career_teams 
+SELECT id, lastname, teams
+FROM cycling.cyclist_career_teams
 WHERE id = 5b6962dd-3f90-4c93-8f61-eabfa4a803e2;
 // end::selectwithpartitionkey[]
 CAPTURE OFF;

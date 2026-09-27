@@ -21,12 +21,12 @@ CREATE TABLE patients (
 // end::table-create-ddm-udt[]
 
 // tag::table-alter-ddm[]
-ALTER TABLE patients ALTER name 
+ALTER TABLE patients ALTER name
   MASKED WITH mask_default();
 // end::table-alter-ddm[]
 
 // tag::table-alter-ddm-drop-mask[]
-ALTER TABLE patients ALTER name 
+ALTER TABLE patients ALTER name
   DROP MASKED;
 // end::table-alter-ddm-drop-mask[]
 
@@ -40,7 +40,7 @@ GRANT SELECT ON TABLE patients TO unprivileged;
 // end::users-grant-ddm[]
 
 // tag::users-revoke-ddm[]
-REVOKE UNMASK ON TABLE patients 
+REVOKE UNMASK ON TABLE patients
   FROM privileged;
 // end::users-revoke-ddm[]
 

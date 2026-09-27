@@ -175,7 +175,7 @@ impl IntegrityVerifier {
         table_id: &TableId,
         ground_truth: &GroundTruth,
     ) -> IntegrityReport;
-    
+
     /// Spot-check: random sample of N keys for faster periodic checks.
     pub async fn verify_sample(
         engine: &StorageEngine,

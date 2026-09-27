@@ -14,19 +14,19 @@ CREATE TABLE IF NOT EXISTS cycling.cyclist_teams (
 
 DROP INDEX IF EXISTS cycling.team_year_idx;
 
-// Create an index on a map key to find all cyclist/team combos for a year 
+// Create an index on a map key to find all cyclist/team combos for a year
 // tag::keysidx[]
 CREATE INDEX IF NOT EXISTS team_year_keys_idx
 ON cycling.cyclist_teams ( KEYS (teams) );
 // end::keysidx[]
 
-// Create an index on a map key to find all cyclist/team combos for a year 
+// Create an index on a map key to find all cyclist/team combos for a year
 // tag::valuesidx[]
 CREATE INDEX IF NOT EXISTS team_year_values_idx
 ON cycling.cyclist_teams ( VALUES (teams) );
 // end::valuesidx[]
 
-// Create an index on a map key to find all cyclist/team combos for a year 
+// Create an index on a map key to find all cyclist/team combos for a year
 // tag::entriesidx[]
 CREATE INDEX IF NOT EXISTS team_year_entries_idx
 ON cycling.cyclist_teams ( ENTRIES (teams) );
@@ -37,16 +37,16 @@ ON cycling.cyclist_teams ( ENTRIES (teams) );
 INSERT INTO cycling.cyclist_teams (
   id, firstname, lastname, teams
 ) VALUES (
-  5b6962dd-3f90-4c93-8f61-eabfa4a803e2, 
+  5b6962dd-3f90-4c93-8f61-eabfa4a803e2,
   'Marianne',
-  'VOS', 
+  'VOS',
   {
-    2015 : 'Rabobank-Liv Woman Cycling Team', 
+    2015 : 'Rabobank-Liv Woman Cycling Team',
     2014 : 'Rabobank-Liv Woman Cycling Team'
   }
 );
 // end::insertmapdata[]
- 
+
 // View data
 CAPTURE 'select_all_from_cyclist_teams.result';
 // tag::select[]
