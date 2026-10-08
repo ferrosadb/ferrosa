@@ -13952,6 +13952,25 @@ impl StorageEngine {
         let mut evicted_bytes = 0u64;
         let mut stopped_early = false;
 
+        // Eviction must never remove a generation whose objects are not in the
+        // object store: the local copy may be the only durable one (its upload
+        // failed while it was already manifest-listed and no longer pending).
+        //
+        // An engine with NO object store configured is not in the uploaded-cache
+        // regime at all — the sole production caller, `sync_sstables_to_s3`,
+        // requires one — so this confirmation does not apply there. When one IS
+        // configured but cannot be resolved, withhold every eviction this pass:
+        // an unconfirmed generation must never be deleted.
+        let object_store_configured = self.config.object_store.is_some();
+        let store_and_prefix = self.resolve_store_and_prefix();
+        if object_store_configured && store_and_prefix.is_none() && !order.cold.is_empty() {
+            tracing::error!(
+                cold_candidates = order.cold.len(),
+                "s3-sync: cannot resolve the object store to confirm eviction durability; \
+                 not evicting any uploaded local SSTable this pass"
+            );
+        }
+
         for crate::eviction_plan::EvictionCandidate {
             table: table_id,
             sstable_id,
@@ -13978,6 +13997,57 @@ impl StorageEngine {
                 );
                 stopped_early = true;
                 break;
+            }
+
+            // Confirm this generation's required components are durable in the
+            // object store BEFORE recording or deleting anything. HEAD only the
+            // cold candidates the loop actually reaches (they are in eviction
+            // order), never every generation. A HEAD that is missing or errors
+            // (403, timeout) is not proof of durability: keep the local copy and
+            // name it. Never add a client here — this reuses the one shared,
+            // throttled store the rest of the engine holds.
+            if object_store_configured {
+                let Some((store, prefix)) = &store_and_prefix else {
+                    tracing::error!(
+                        table = table_id,
+                        sstable = sstable_id,
+                        "s3-sync: no object store to confirm durability; not evicting this generation"
+                    );
+                    continue;
+                };
+                let (evictable, unconfirmed) = crate::eviction_plan::evictable_confirming_store(
+                    std::slice::from_ref(&crate::eviction_plan::EvictionCandidate {
+                        table: table_id.clone(),
+                        sstable_id: sstable_id.clone(),
+                        table_dir: table_dir.clone(),
+                        size,
+                        last_modified: std::time::SystemTime::UNIX_EPOCH,
+                    }),
+                    prefix,
+                    |key| {
+                        let store = Arc::clone(store);
+                        let key = key.clone();
+                        match Self::block_on_rehydration(async move { store.head(&key).await }) {
+                            Ok(_) => Ok(()),
+                            Err(object_store::Error::NotFound { .. }) => {
+                                Err("object not found in the store".to_string())
+                            }
+                            Err(e) => Err(format!("head failed: {e}")),
+                        }
+                    },
+                );
+                if evictable.is_empty() {
+                    let why = unconfirmed.join("; ");
+                    tracing::error!(
+                        table = table_id,
+                        sstable = sstable_id,
+                        detail = %why,
+                        "s3-sync: generation is manifest-listed but its objects are NOT confirmed \
+                         in the object store; keeping the local copy instead of evicting the only \
+                         durable one"
+                    );
+                    continue;
+                }
             }
 
             // Record the eviction durably first; without the record a restart
@@ -17323,6 +17393,126 @@ mod tests {
         assert!(
             table_dir.join("1-Data.db").exists(),
             "generation still pending upload (not yet durable in S3) must not be evicted"
+        );
+    }
+
+    /// An engine over a caller-held InMemory store whose cache cap forces
+    /// eviction, with `test_schema` registered. `object_store` is set so the
+    /// evictor can resolve the same store it would in production.
+    fn eviction_engine_over_store(
+        dir: &std::path::Path,
+        store: &Arc<dyn object_store::ObjectStore>,
+        prefix: &str,
+    ) -> StorageEngine {
+        let mut config = StorageEngineConfig::test_config(dir);
+        config.local_cache_max_bytes = 100;
+        config.object_store = Some(crate::upload::ObjectStoreConfig {
+            prefix: prefix.to_string(),
+            ..crate::upload::ObjectStoreConfig::test_config()
+        });
+        StorageEngine::new_with_upload_store(
+            config,
+            Arc::clone(store),
+            prefix.to_string(),
+            &tokio::runtime::Handle::current(),
+        )
+        .unwrap()
+    }
+
+    /// Flush one generation of `test_schema` and return the engine, its table
+    /// dir and the generation id.
+    fn engine_with_one_flushed_generation(
+        dir: &std::path::Path,
+        store: &Arc<dyn object_store::ObjectStore>,
+        prefix: &str,
+    ) -> (StorageEngine, std::path::PathBuf, String) {
+        let engine = eviction_engine_over_store(dir, store, prefix);
+        engine.register_table(test_schema()).unwrap();
+        let tid = table_id();
+        for key in ["a", "b"] {
+            engine
+                .write(&tid, &make_key(key), make_row(b"v", 1000), 1000)
+                .unwrap();
+        }
+        engine.flush(&tid).unwrap();
+        let table_dir = engine.table_sstable_dir(&tid);
+        let gens = StorageEngine::list_generations_in_dir(&table_dir);
+        assert_eq!(gens.len(), 1, "one flush produces one generation");
+        let gen = gens.into_iter().next().unwrap().to_string();
+        (engine, table_dir, gen)
+    }
+
+    /// The 2026-10-07 defect, end to end: a generation that is manifest-listed,
+    /// no longer pending upload, and still on local disk, but whose objects are
+    /// ABSENT from the object store, must NOT be evicted. Deleting it destroys
+    /// its only copy; the node then refuses to start because the generation is
+    /// neither local nor resolvable from the store.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uploaded_cache_eviction_never_evicts_a_generation_absent_from_the_object_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = "evict-absent-test";
+        let (engine, table_dir, gen) =
+            engine_with_one_flushed_generation(dir.path(), &store, prefix);
+
+        // The store holds nothing for this generation (its upload failed). The
+        // manifest still lists it and it is no longer pending.
+        let mut manifest = crate::manifest::Manifest::new();
+        manifest.add_sstable(&table_id().to_string(), manifest_entry(&gen, 160));
+
+        let evicted = engine
+            .enforce_uploaded_sstable_cache_limit(&manifest)
+            .unwrap();
+
+        assert_eq!(
+            evicted, 0,
+            "a generation whose objects are absent from the store must not be evicted"
+        );
+        assert!(
+            StorageEngine::generation_component_path(&table_dir, &gen, "Data.db").is_some(),
+            "its only local copy must survive"
+        );
+    }
+
+    /// The same generation WITH its required objects present in the store IS
+    /// evicted — the confirmation must not block a genuine eviction.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uploaded_cache_eviction_evicts_a_generation_confirmed_in_the_object_store() {
+        use object_store::ObjectStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = "evict-present-test";
+        let (engine, table_dir, gen) =
+            engine_with_one_flushed_generation(dir.path(), &store, prefix);
+
+        let hex = crate::upload::manager::hex_prefix_for(&gen);
+        let table_key = table_id().to_string();
+        for component in crate::flush::REQUIRED_SSTABLE_COMPONENTS {
+            let path = crate::upload::manager::sstable_object_key(
+                prefix, &hex, &table_key, &gen, component,
+            );
+            store
+                .put(
+                    &path,
+                    object_store::PutPayload::from(bytes::Bytes::from_static(b"durable")),
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut manifest = crate::manifest::Manifest::new();
+        manifest.add_sstable(&table_key, manifest_entry(&gen, 160));
+
+        let evicted = engine
+            .enforce_uploaded_sstable_cache_limit(&manifest)
+            .unwrap();
+
+        assert_eq!(evicted, 1, "a generation confirmed in the store is evicted");
+        assert!(
+            StorageEngine::generation_component_path(&table_dir, &gen, "Data.db").is_none(),
+            "the confirmed local copy is reclaimed"
         );
     }
 
