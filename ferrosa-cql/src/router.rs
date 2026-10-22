@@ -10454,6 +10454,26 @@ async fn route_delete(
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
+
+    // A non-`=` clustering restriction cannot be honoured here: the loop below
+    // collects only `Eq` values, so `DELETE ... WHERE pk = ? AND ts < T` produces
+    // `ck_values = []`, which `build_delete_row` turns into a whole-partition
+    // tombstone -- silent data loss behind a success response. SELECT supports `>`
+    // on the same column, so the asymmetry is invisible to the client. Refuse by
+    // name until range tombstones exist (see the UPDATE path at the other
+    // "// Extract CK values from WHERE" site, which has the same shape).
+    for wc in &s.where_clauses {
+        if ck_names.iter().any(|name| name == &wc.column) && wc.op != ComparisonOp::Eq {
+            return Err(CqlError::Invalid(format!(
+                "DELETE with a non-equality restriction on clustering column '{}' is not \
+                 supported: the operator would be dropped and the statement would delete \
+                 every row in the partition. DELETE by exact clustering value, or delete \
+                 the partition by its key.",
+                wc.column
+            )));
+        }
+    }
+
     let mut ck_values = Vec::new();
     for ck_name in &ck_names {
         for wc in &s.where_clauses {
