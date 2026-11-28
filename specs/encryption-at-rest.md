@@ -3,7 +3,7 @@ title: Encryption at rest for hosts outside the trust zone
 status: proposed
 date: 2026-11-28
 owner: engine
-board: t_1e9057d3 (engine packet), t_a83c6e70 (decision), parent t_a4789008
+board: t_5c3f4756 (engine packet), t_25da3829 (lease packets), t_a83c6e70 (decision), parent t_a4789008
 supersedes-in-part: specs/decisions/010-production-mode.md item 4 ("local data directory is on an encrypted filesystem")
 executive_summary: >
   Ben's rule (2026-11-28): on any host outside the trust zone (the devices that hold the
@@ -402,18 +402,81 @@ and their versions are deleted, which needs an operator flag. Ben decides.
    - upload, download and PITR restore against MinIO;
    - revocation seals in under 5 s;
    - sealed boot binds no port (connect refused) until unseal.
-3. **Plaintext-marker scan with sabotage (acceptance):**
-   - Insert a canary row (`FERROSA-PLAINTEXT-CANARY-<random>`) into a table named
-     `canary_ks.canary_tbl`, then flush, compact, force a commit-log segment, take a
-     snapshot and upload to MinIO.
-   - Run the scanner over the data dir, the tmp dirs and the bucket. Expect zero hits for
-     the canary, `canary_ks`, `agent_memory`, `system_auth` and PEM headers, and every
-     non-lock file carrying `FRSENC01`.
-   - **Sabotage:** rerun with a test-only build that routes one writer (for example spill)
-     around `ferrosa-crypt`. The scan **must** go red and name that file. This proves the
-     scanner can see a leak.
-   - The host-level twin is `handoff/app-wiring/nontrust-plaintext-scan.sh`, which uses
-     the same markers and the same `FRSENC01` header check.
+3. **Acceptance scan: header, entropy and tags first; markers second.**
+
+   A marker search alone is **unsound**. Compression hides plaintext from a byte search:
+   a Zstd-compressed plaintext SSTable fixture contained no keyspace or canary bytes,
+   while the LZ4 one still leaked literals. A marker-only scan can therefore pass on
+   unencrypted data. Acceptance is structural.
+
+   Every regular file under the data dir, the tmp and spill dirs and the bucket is
+   checked. The only exceptions are an explicit allowlist of non-data paths (public
+   model weights, ext4 `lost+found`, lock files of 64 bytes or less, distro shell rc,
+   installer unit files). Each allowlist entry carries its reason, in code. Empty files
+   are counted.
+
+   Each file must pass every check below:
+
+   1. **Header, decisive.**
+      - The file starts with `FRSENC01`.
+      - `format_version` = 1, and `suite_id` and `file_kind` are known.
+      - `chunk_size` is a power of two in [4 KiB, 1 MiB].
+      - Flags bit0 is set and the reserved bits are zero.
+      - The file is at least header-sized.
+      - A missing or invalid header FAILS (`no_header`, `header_invalid:<field>`),
+        whatever the markers say.
+   2. **Tags, in-engine only.** `ferrosa-ctl verify-encryption` runs on the host under a
+      live lease. It unwraps every DEK and verifies every chunk tag, the final-chunk flag
+      and the manifest. A host-side scanner without the KEK **cannot** verify tags, so a
+      forged header over random bytes passes checks 1 and 3. This command is the only
+      check that catches that case. Its exit status is part of acceptance.
+   3. **Entropy.**
+      - Sample up to 4 blocks of 16 KiB from the body (start, 1/3, 2/3, end).
+      - Each block's Shannon estimate must be at least `H_min(n) = 8 − 265.5/n`. That is
+        7.984 bits per byte at n = 16 KiB, 7.935 at 4 KiB, and 7.741 at 1 KiB.
+      - **Derivation.** For uniform bytes, the plug-in deficit is about
+        χ²₂₅₅ / (2n ln 2): mean 184/n, standard deviation 16.3/n. The threshold is mean
+        − 5 sd, so real ciphertext falsely fails at a rate of about 3×10⁻⁷ per block.
+      - **Why a flat 7.9 is not enough.** The Zstd plaintext fixture behind a forged
+        header measured **7.915**, so a flat 7.9 would pass it. The size-scaled
+        threshold fails it.
+      - A body under 512 bytes gets no entropy verdict; the header and tags decide.
+      - Code: `low_entropy`.
+   4. **Markers, secondary.** These are searched over the whole file:
+      - the canary;
+      - `canary_ks`, `agent_memory`, `system_auth`, `system_schema`;
+      - SSTable TOC text;
+      - JSON `"enrollment…"`, `"private_key"` and `"secret_hex"`;
+      - password assignments;
+      - PEM headers.
+
+      Code: `marker:<name>`.
+
+   **Output and exits.** Output is paths and reason codes only, never content. The
+   computation runs on the host, so no data leaves it. Exit codes: 0 means clean, 1
+   means any failure, and 2 means incomplete. An incomplete scan is never clean.
+
+   **Engine test (CI):**
+   1. Insert a canary row (`FERROSA-PLAINTEXT-CANARY-<random>`) into
+      `canary_ks.canary_tbl`.
+   2. Flush, compact, force a commit-log segment, snapshot, and upload to MinIO.
+   3. Run the scan and `verify-encryption`. Both must report clean.
+
+   **Sabotage, all required:**
+   - **(a)** A test-only build routes one writer (for example spill) around
+     `ferrosa-crypt`. The scan must name that file.
+   - **(b)** A Zstd-compressed plaintext SSTable must fail with `no_header` even though
+     the marker search finds nothing.
+   - **(c)** The same compressed body behind a forged valid header must fail with
+     `low_entropy`.
+   - **(d)** Random bytes behind a forged valid header must pass the scan and **fail
+     `verify-encryption`** (tag). This shows why the in-engine check is required.
+   - **(e)** A header with `format_version = 9` must fail with
+     `header_invalid:format_version`.
+
+   **Host-level twin.** `handoff/app-wiring/nontrust-plaintext-scan.sh` implements
+   checks 1, 3 and 4. Sabotage cases (b), (c) and (e) were demonstrated on aw-demo
+   `/tmp` on 2026-11-28, and case (d) passed the scan as predicted.
 4. **Fail-loud:** each row of section 9 has a test that asserts the error, the metric and
    the log line.
 5. **Performance:** the section 10 A/B runs are recorded in the PR. A budget breach blocks
@@ -426,6 +489,7 @@ and their versions are deleted, which needs an operator flag. Ben decides.
 | # | Failure mode | Effect | S | O | D | RPN | Mitigation | Test |
 |---|---|---|---|---|---|---|---|---|
 | F1 | A new write path bypasses ferrosa-crypt | plaintext on disk, unnoticed | 10 | 6 | 3 | 180 | `disallowed-methods` gate; header-strict scanner in CI; sabotage test | 12.3, 12.6 |
+| F14 | Acceptance relies on a marker search, which compression defeats | a compressed plaintext SSTable passes acceptance | 10 | 7 | 2 | 140 | header-first and size-scaled entropy; in-engine tag verification; sabotage cases (b) to (e) | 12.3 |
 | F2 | Nonce reuse under one DEK | GCM confidentiality and integrity broken | 10 | 2 | 4 | 80 | unique DEK per file or segment; counter nonce; never reopen for append except commit-log records with persisted seq | property test |
 | F3 | KEK lost (every device that can approve is gone) | data unrecoverable | 9 | 2 | 2 | 36 | the vault recovery key (vault section 1); documented; the replica on a trusted host is the backup | doc |
 | F4 | Lease not approved after a restart (phone offline) | node sealed; outage | 6 | 5 | 1 | 30 | standing approval per host; Needs-you push; sealed state is explicit | 12.2 |
@@ -439,7 +503,7 @@ and their versions are deleted, which needs an operator flag. Ben decides.
 | F12 | A non-trust host claims vault-device status to skip encryption | plaintext on a cloud host | 10 | 2 | 3 | 60 | `required=false` only with a signature-verified local VWK wrap; default true | 12.4 |
 | F13 | KEK or a grace wrap persisted to disk | revocation no longer makes the data unreadable | 10 | 3 | 3 | 90 | no persistence API in `KeyProvider`; the scanner checks for 32-byte key files; the section 7.5 rule | 12.3 |
 
-## 14. Estimate (engine packet, t_1e9057d3)
+## 14. Estimate (engine packet, t_5c3f4756)
 
 | # | Work | O | M | P (agent-days) |
 |---|---|---|---|---|
