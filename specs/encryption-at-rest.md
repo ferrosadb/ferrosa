@@ -218,10 +218,12 @@ flowchart TD
 
 ### 7.1 The KEK
 
-- **A new vault item kind, `host_data_kek`.** It is generated on a user device when a
-  host is enrolled outside the zone (or moved out). It is stored like any vault item
-  (credential-vault.md sections 4 and 5, migration 085 tables) **in the trusted side's
-  memory store**, not on the host it protects.
+- **A new vault item kind, `host_data_kek`.** It is generated on a trust-zone device (one holding a local VWK) when a lease-only host
+  is enrolled. It is stored like any vault item (credential-vault.md sections 4 and 5,
+  migration 085 tables): ciphertext under a per-item DEK, under the AVK.
+- **Only a trust-zone device can unwrap it.** The ciphertext may sync to the protected
+  host's own memory store, but the AVK never leaves the trust zone, so the host cannot
+  unwrap it.
 - **Delivery is a lease** (credential-vault.md section 8):
   - The host's listener (ferrosa-memory-sync) sends a
     `credential_request{provider: "ferrosa_host_kek", ref: host_device_id, ttl_secs}`
@@ -253,13 +255,12 @@ Behaviour by case:
 
 ### 7.3 Rotation and rollback
 
-- **KEK rotation** (on demand, on moving a host out, after suspected exposure): a new
-  `host_data_kek` version is leased. A background rewrap rewrites only the 48-byte
-  `wrapped_dek` and the header digest... except that the header digest is in every chunk's
-  AAD. So rotation **re-wraps by rewriting the file** during the next compaction, and
-  until then both KEK versions stay leased. Bulk chunks are re-encrypted only by
-  compaction. The vault keeps old KEK versions until the manifest reports no file under
-  them.
+- **KEK rotation** (on demand, or after suspected exposure): a new `host_data_kek`
+  version is leased. The header digest is in every chunk's AAD, so the wrap cannot be
+  swapped in place. Rotation instead re-wraps each file as compaction rewrites it, and a
+  forced full compaction covers files that compaction would not otherwise reach. Until
+  then both KEK versions stay leased. The vault keeps an old KEK version until the
+  manifest reports no file under it.
 - **DEK rotation** is natural: every new file and segment gets a fresh DEK.
 - **Rollback (A7).** The vault item stores the highest `kek_epoch` and file-set generation
   the host has reported. A lease response carries that floor, and the engine refuses a
