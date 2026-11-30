@@ -350,7 +350,14 @@ impl RpcClient {
                         None => break,
                     },
                 };
-                if sink.send(frame).await.is_err() {
+                // A peer that stops reading blocks this write forever; a
+                // local close (the lane condemning the connection) must still
+                // end the task and release the socket, not leak it.
+                let written = tokio::select! {
+                    _ = write_closing.cancelled() => break,
+                    written = sink.send(frame) => written,
+                };
+                if written.is_err() {
                     break;
                 }
             }
@@ -478,6 +485,15 @@ impl RpcClient {
         let body_len = u32::try_from(body.len())
             .map_err(|_| NetError::Protocol("request body exceeds u32::MAX".into()))?;
 
+        // One budget for the whole request, from here: queueing the frame
+        // for the writer counts against it exactly like waiting for the
+        // reply. A peer that stops READING leaves the connection open, so
+        // nothing ever closes it; its socket buffer fills, the writer blocks,
+        // and its queue fills behind it. Unbounded, this `send` then waited
+        // forever: no timeout, no failure for lane health to count, a leaked
+        // stream slot, and a lane that only a process restart recovered
+        // (t_0a6633c5).
+        let deadline = tokio::time::Instant::now() + timeout;
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (resp_tx, resp_rx) = oneshot::channel();
 
@@ -498,7 +514,19 @@ impl RpcClient {
             header: FrameHeader::new(msg.msg_type(), lane, stream_id, body_len),
             body: body.freeze(),
         };
-        if self.tx.send(frame).await.is_err() {
+        let queued = match tokio::time::timeout_at(deadline, self.tx.send(frame)).await {
+            Ok(queued) => queued,
+            Err(_elapsed) => {
+                self.pending.remove(&stream_id);
+                crate::metrics::record_write_stall(lane);
+                return Err(NetError::Timeout(format!(
+                    "{lane:?} lane timeout: the request was never written because the \
+                     connection to {} stopped draining",
+                    self.peer_addr
+                )));
+            }
+        };
+        if queued.is_err() {
             // The writer task has already exited. Remove the slot before
             // notifying the lane watcher so a dead connection cannot retain
             // a phantom in-flight request or keep dispatching new work.
@@ -515,7 +543,7 @@ impl RpcClient {
         self.in_flight
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let result = match tokio::time::timeout(timeout, resp_rx).await {
+        let result = match tokio::time::timeout_at(deadline, resp_rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => Err(NetError::Protocol("response channel dropped".into())),
             Err(_) => {
