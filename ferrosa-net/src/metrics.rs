@@ -224,6 +224,18 @@ static LANE_ABANDONED_UNSENT: [AtomicU64; 3] =
 static LANE_EXPIRED_IN_QUEUE: [AtomicU64; 3] =
     [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Requests that timed out before their frame could even be queued for the
+/// connection's writer: the peer stopped draining the socket (t_0a6633c5).
+static RPC_WRITE_STALLS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+pub fn record_write_stall(lane: Lane) {
+    RPC_WRITE_STALLS[lane.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn rpc_write_stalls(lane: Lane) -> u64 {
+    RPC_WRITE_STALLS[lane.index()].load(Ordering::Relaxed)
+}
+
 pub fn record_lane_abandoned_unsent(lane: Lane) {
     LANE_ABANDONED_UNSENT[lane.index()].fetch_add(1, Ordering::Relaxed);
 }
@@ -286,6 +298,8 @@ pub fn render_prometheus() -> String {
     output.push_str("# TYPE ferrosa_net_lane_abandoned_unsent_total counter\n");
     output.push_str("# HELP ferrosa_net_lane_expired_in_queue_total Queued RPCs answered Timeout unsent because their deadline ran out in the lane queue.\n");
     output.push_str("# TYPE ferrosa_net_lane_expired_in_queue_total counter\n");
+    output.push_str("# HELP ferrosa_net_rpc_write_stalls_total Internode RPCs that timed out before their frame was written because the peer stopped draining the connection.\n");
+    output.push_str("# TYPE ferrosa_net_rpc_write_stalls_total counter\n");
 
     for lane in LANES {
         let label = lane.as_str();
@@ -353,6 +367,10 @@ pub fn render_prometheus() -> String {
         output.push_str(&format!(
             "ferrosa_net_lane_expired_in_queue_total{{lane=\"{label}\"}} {}\n",
             LANE_EXPIRED_IN_QUEUE[index].load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "ferrosa_net_rpc_write_stalls_total{{lane=\"{label}\"}} {}\n",
+            RPC_WRITE_STALLS[index].load(Ordering::Relaxed)
         ));
     }
 

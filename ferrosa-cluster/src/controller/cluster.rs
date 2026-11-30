@@ -1522,6 +1522,10 @@ impl ModeController {
             }
         };
 
+        // A persisted snapshot that predates a committed table replacement
+        // can only be ordered against the on-disk incarnation through the
+        // committed entries after it (t_0a6633c5).
+        state_machine.set_committed_log(log_store.committed_reader());
         let recovered_persisted_snapshot = match state_machine.recover_from_persisted_snapshot() {
             Ok(recovered) => recovered,
             Err(e) => {

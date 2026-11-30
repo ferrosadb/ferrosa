@@ -297,12 +297,50 @@ pub struct SledLogStore {
 
 /// A read-only view retained for verifying retirement after Core has stopped.
 /// It introduces no new persistence or acknowledgement boundary.
+/// One committed entry streamed by [`CommittedLogReader::committed_entries_from`].
+pub(crate) type CommittedEntry = Result<Entry<FerrosRaftConfig>, Box<StorageIOError<u64>>>;
+
+/// The committed marker read once, and the entries up to it.
+pub(crate) type CommittedEntries<I> = (Option<LogId<u64>>, I);
+
 #[derive(Clone)]
 pub(crate) struct CommittedLogReader {
     meta: sled::Tree,
+    log: sled::Tree,
 }
 
 impl CommittedLogReader {
+    /// Stream the committed entries `first..=committed`, decoding ONE entry
+    /// per step straight off sled's range cursor.
+    ///
+    /// The upper bound is the persisted committed marker read once, here, so
+    /// an entry this node holds but the cluster never committed is never
+    /// yielded. Nothing is collected: the caller folds the entries as they
+    /// arrive, so memory is one entry regardless of how far the log runs past
+    /// a snapshot. Contiguity is NOT checked here; the caller owns that,
+    /// because only it knows which index it expects next. Every decode error
+    /// is yielded, never skipped.
+    pub(crate) fn committed_entries_from(
+        &self,
+        first: u64,
+    ) -> Result<CommittedEntries<impl Iterator<Item = CommittedEntry>>, Box<StorageIOError<u64>>>
+    {
+        let committed = self.read()?;
+        let last = committed.map_or(0, |id| id.index);
+        // An empty range when nothing past `first` is committed: `first..=last`
+        // with `first > last` would make sled's range panic on reversed bounds.
+        let range = (first <= last).then(|| {
+            self.log
+                .range(SledLogStore::index_key(first)..=SledLogStore::index_key(last))
+        });
+        let entries = range.into_iter().flatten().map(|item| {
+            let (key, value) =
+                item.map_err(|e| Box::new(StorageIOError::read_logs(to_any_error(e))))?;
+            SledLogStore::deserialize_entry_at(&key, &value).map_err(Box::new)
+        });
+        Ok((committed, entries))
+    }
+
     pub(crate) fn read(&self) -> Result<Option<LogId<u64>>, Box<StorageIOError<u64>>> {
         Ok(
             SledLogStore::load_meta::<Option<LogId<u64>>>(&self.meta, META_COMMITTED)
@@ -558,6 +596,7 @@ impl SledLogStore {
     pub(crate) fn committed_reader(&self) -> CommittedLogReader {
         CommittedLogReader {
             meta: self.meta.clone(),
+            log: self.log.clone(),
         }
     }
 
@@ -696,6 +735,12 @@ impl SledLogStore {
         entries: Vec<Entry<FerrosRaftConfig>>,
     ) -> Result<(), StorageError<u64>> {
         self.append_inner(entries).await
+    }
+
+    /// Test seam: punch a hole at `index`, the shape a lost write leaves.
+    #[cfg(test)]
+    pub(crate) fn remove_entry_for_test(&self, index: u64) -> Result<(), sled::Error> {
+        self.log.remove(Self::index_key(index)).map(|_| ())
     }
 
     async fn append_inner<I>(&mut self, entries: I) -> Result<(), StorageError<u64>>
