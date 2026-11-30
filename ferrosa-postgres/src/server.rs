@@ -13,7 +13,6 @@ use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use bytes::BytesMut;
 use ferrosa_schema::Schema;
 use ferrosa_storage::StorageEngine;
-use rand::Rng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -72,9 +71,16 @@ pub struct QueryContext {
 
 /// An unpredictable, printable SCRAM server nonce (base64, so no comma — the one
 /// character RFC 5802 forbids in a nonce).
+///
+/// The bytes come straight from the OS source through `getrandom`, not through
+/// `rand`'s thread RNG: a nonce needs nothing more, and `rand`'s RNG and
+/// distribution traits are a large surface for the Lean extraction to carry.
+/// An OS source that cannot produce entropy is unrecoverable for
+/// authentication, so it panics loudly here, as `rand::rng()` did.
 fn random_server_nonce() -> String {
     let mut bytes = [0u8; 18];
-    rand::rng().fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes)
+        .unwrap_or_else(|e| panic!("OS random source failed while generating a SCRAM nonce: {e}"));
     STANDARD_NO_PAD.encode(bytes)
 }
 

@@ -23,7 +23,8 @@ password-hash = { version = "0.6", features = ["rand_core", "getrandom"] }
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"
-rand = "0.10"
+# OS randomness for SCRAM salts. Not `rand`: see `auth::scram::derive_with_random_salt`.
+getrandom = "0.4"
 
 [dev-dependencies]
 base64 = "0.22"

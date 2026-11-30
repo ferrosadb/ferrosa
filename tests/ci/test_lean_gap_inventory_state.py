@@ -254,6 +254,45 @@ class ModuleCoverageRules(unittest.TestCase):
                 row = inv.measure("ferrosa-demo", crates)
             self.assertEqual(row["stage"], "modules")
 
+    def _demo_crate(self, tmp: str) -> dict:
+        src = Path(tmp) / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub mod alpha;\n")
+        (src / "alpha.rs").write_text("")
+        return {"ferrosa-demo": {"dir": Path(tmp), "deps": []}}
+
+    def test_a_whole_crate_crash_keeps_the_module_coverage_the_crate_already_has(self):
+        """The crash-or-oom race must not decide whether a crate's reds are reported."""
+        with tempfile.TemporaryDirectory() as tmp:
+            crates = self._demo_crate(tmp)
+            prior = {"alpha": {"stage": "aeneas", "translation_errors": 0, "lean_errors": 3,
+                               "sorry": 0, "seconds": 2}}
+
+            def fake_run_report(crate, prefix, budget, work_log, out=None):
+                if prefix is None:
+                    return {"stage": "aeneas-crash", "seconds": 493}
+                raise AssertionError("a concluded module is kept, not re-measured")
+
+            with mock.patch.object(inv, "run_report", fake_run_report):
+                row = inv.measure("ferrosa-demo", crates, prior=prior)
+            self.assertEqual(row["stage"], "modules")
+            self.assertEqual(row["crate_level"], "aeneas-crash")
+            self.assertEqual(row["modules"]["alpha"]["lean_errors"], 3)
+
+    def test_a_whole_crate_crash_without_module_rows_stays_a_crate_level_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            crates = self._demo_crate(tmp)
+
+            def fake_run_report(crate, prefix, budget, work_log, out=None):
+                if prefix is None:
+                    return {"stage": "aeneas-crash", "seconds": 11}
+                raise AssertionError("no module sweep for a crate that never had one")
+
+            with mock.patch.object(inv, "run_report", fake_run_report):
+                row = inv.measure("ferrosa-demo", crates)
+            self.assertEqual(row["stage"], "aeneas-crash")
+            self.assertEqual(row["scope"], "crate")
+
     def test_only_a_fully_concluded_module_set_settles_the_crate(self):
         full = {"fingerprint": "fp",
                 "measurement": {"stage": "modules", "crate_level": "oom",
