@@ -288,21 +288,26 @@ async fn a_refused_drop_on_the_applying_node_surfaces_and_never_resurrects() {
     // through the node whose removal was refused. A fenced Core here would mean
     // one undroppable directory removed a healthy replica from service, with no
     // online repair path to bring it back.
-    propose_on_node(&cluster, leader_id, RaftOp::CreateTable(Box::new(table())))
+    let recreate = leader_raft
+        .client_write(command(RaftOp::CreateTable(Box::new(table()))))
         .await
-        .expect("same-name CreateTable applies on the node that refused the DROP");
+        .expect("same-name CreateTable commits through the node that refused the DROP");
+    assert!(
+        matches!(recreate.data, RaftResponse::Ok),
+        "same-name CreateTable must apply on the node that refused the DROP (got {:?})",
+        recreate.data
+    );
 
     // Every replica converges on the re-create, including the one whose
     // physical removal failed: all hold the new rows and none serves the
     // dropped incarnation's survivors.
-    let applied = cluster
-        .raft_for_node_id(leader_id)
-        .unwrap()
-        .metrics()
-        .borrow()
-        .last_applied
-        .expect("the re-create commits an applied index")
-        .index;
+    //
+    // Wait for the re-create's OWN log index. The leader's `last_applied`
+    // metric is published asynchronously, so reading it right after
+    // `client_write` returns can still show the DROP's index; a follower that
+    // had applied only that far would then be written to before it registered
+    // the re-created table ("table not registered", ~1 run in 20).
+    let applied = recreate.log_id.index;
     let replicas: Vec<_> = cluster
         .nodes()
         .iter()
