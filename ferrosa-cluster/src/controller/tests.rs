@@ -5318,6 +5318,7 @@ async fn primary_paired_with(
     assert_eq!(controller.role(), Some(PairRole::Primary));
     for _ in 0..100 {
         if pm.has_peer(peer_id) {
+            settle_pending_catch_up(&controller).await;
             return controller;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -5901,12 +5902,28 @@ struct HeldReplicaWrite {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     storage: Arc<StorageEngine>,
+    /// The rejoin catch-up replays the primary's log through this same handler.
+    /// Only forwards sent after the test arms the hold are the ones it means to
+    /// block; catch-up runs to completion first.
+    armed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct HeldPairDdl {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     inner: Arc<dyn RpcHandler>,
+}
+
+/// Declines the log digest, so the rejoining primary replays its whole log.
+struct DigestDeclines;
+
+#[async_trait::async_trait]
+impl RpcHandler for DigestDeclines {
+    async fn handle(&self, _from: PeerId, _message: Message) -> Option<Message> {
+        Some(Message::PairLogDigestResponse(bytes::Bytes::from(vec![
+            1u8,
+        ])))
+    }
 }
 
 #[async_trait::async_trait]
@@ -5936,7 +5953,24 @@ async fn switchover_drains_admitted_ddl_before_schema_confirmation_and_grant() {
         peer_role.clone(),
     ));
     let peer = start_switchover_peer(peer_id, sync, peer_role).await;
+    // The rejoin replays the log into the peer before anything else. Give the
+    // fixture a replica that applies and acks, and a digest that declines, so
+    // that replay runs in full instead of stalling on an unanswered message.
+    peer.registry.register(
+        MsgType::PairWriteForward,
+        Arc::new(HeldReplicaWrite {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            storage: peer_storage.clone(),
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }),
+    );
+    peer.registry
+        .register(MsgType::PairLogDigest, Arc::new(DigestDeclines));
     let controller = primary_paired_with(peer_id, &peer, storage, schema).await;
+    // The rejoin replays the log before anything else; a switchover attempted
+    // during that replay is refused, which is not what this test is about.
+    wait_for_pair_catch_up(&controller).await;
     let pm = match &**controller.peer_manager.load() {
         Some(pm) => pm.clone(),
         None => panic!("peer fixture"),
@@ -6037,8 +6071,10 @@ impl RpcHandler for HeldReplicaWrite {
             panic!("write fixture")
         };
         let mutation = crate::pair::coordinator::decode_mutation(&body).unwrap();
-        self.started.notify_one();
-        self.release.notified().await;
+        if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
         for row in mutation.rows {
             self.storage
                 .write(
@@ -6052,6 +6088,51 @@ impl RpcHandler for HeldReplicaWrite {
         self.storage.force_commit_log_sync().unwrap();
         Some(Message::PairWriteAck(bytes::Bytes::new()))
     }
+}
+
+/// The primary starts the rejoin catch-up as soon as the reverse connection
+/// appears, and a switchover during that window is refused by design. Fixtures
+/// that hand off straight after pairing settle it first.
+async fn settle_pending_catch_up(controller: &ModeController) {
+    // Give the rejoin path its own connection wait before asking about the gate,
+    // or this returns during the gap before the replay has started.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for _ in 0..300 {
+        let settled = {
+            let ctx = controller.pair_context.lock();
+            ctx.as_ref().map(|c| !c.catch_up.pending())
+        };
+        if settled != Some(false) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("rejoin catch-up never completed");
+}
+
+/// Wait for the rejoin catch-up to finish. A switchover is refused while it
+/// runs, by design, so a test that asserts handoff behaviour has to start from
+/// a caught-up pair.
+async fn wait_for_pair_catch_up(controller: &ModeController) {
+    // The rejoin path waits up to 200 ms for the peer connection before it
+    // starts catching up, so an immediate check would see an idle gate before
+    // the replay it is supposed to wait for has even begun.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for _ in 0..300 {
+        let pending = {
+            let ctx = controller.pair_context.lock();
+            ctx.as_ref().map(|c| c.catch_up.pending())
+        };
+        if pending != Some(true) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let last = {
+        let ctx = controller.pair_context.lock();
+        ctx.as_ref().map(|c| format!("{:?}", c.catch_up.ready()))
+    };
+    panic!("rejoin catch-up never completed: {last:?}");
 }
 
 #[tokio::test]
@@ -6074,15 +6155,21 @@ async fn switchover_drains_admitted_writes_before_granting_the_peer_authority() 
     let peer = start_switchover_peer(peer_id, sync, peer_role).await;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     peer.registry.register(
         MsgType::PairWriteForward,
         Arc::new(HeldReplicaWrite {
             started: started.clone(),
             release: release.clone(),
             storage: peer_storage.clone(),
+            armed: armed.clone(),
         }),
     );
+    peer.registry
+        .register(MsgType::PairLogDigest, Arc::new(DigestDeclines));
     let controller = primary_paired_with(peer_id, &peer, storage, schema).await;
+    wait_for_pair_catch_up(&controller).await;
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let coordinator = match &**controller.write_path.load() {
         WritePath::Pair(coordinator) => coordinator.clone(),
         _ => panic!("pair fixture"),
