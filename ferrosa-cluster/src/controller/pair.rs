@@ -159,6 +159,82 @@ async fn catch_up_replay_data(
 }
 
 impl ModeController {
+    /// The primary's half of a rejoin: replay what the returning peer missed.
+    ///
+    /// The re-pair path (`transition_to_pair`) runs on the side that RECONNECTS, which
+    /// on a rejoin is the returning secondary — the node with nothing to send. The
+    /// primary holds the writes committed while the peer was down, and it never sees a
+    /// mode transition for this, only the peer's inbound connection. So the replay is
+    /// scheduled from the connection event, and only on the primary's side.
+    ///
+    /// Nightly Docker Smoke, 2026-12-01: node1 was killed, node2 promoted, node1 came
+    /// back as a secondary that replayed nothing, and Phase 5's switchover handed the
+    /// primary role to a node missing an acknowledged write (`switched node1 failover1
+    /// did not become visible in 30s`).
+    pub(crate) fn schedule_pair_catch_up_for_returning_peer(&self, peer_host_id: Uuid) {
+        // Unit tests drive state transitions without an async runtime; there is then
+        // nothing to schedule and nothing should be.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        // Read the pair context under the lock and keep only what is `Clone`;
+        // `PairContext` itself is not.
+        let (role_arc, catch_up) = {
+            let guard = self.pair_context.lock();
+            let Some(context) = guard.as_ref() else {
+                return;
+            };
+            if context.peer_host_id != peer_host_id {
+                return;
+            }
+            (context.role.clone(), context.catch_up.clone())
+        };
+        if **role_arc.load() != PairRole::Primary {
+            return;
+        }
+        // One replay per reconnection: the peer's connection arrives once per lane.
+        if !catch_up.try_begin() {
+            tracing::debug!(
+                %peer_host_id,
+                "rejoin catch-up already in flight; not scheduling a second replay"
+            );
+            return;
+        }
+        let pm = match &**self.peer_manager.load() {
+            Some(pm) => pm.clone(),
+            None => {
+                catch_up.fail();
+                return;
+            }
+        };
+        let storage = self.storage.clone();
+        let schema = self.schema.clone();
+        let peer_id = peer_host_id;
+        self.spawn_tracked(async move {
+            for _attempt in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                if pm.has_peer(peer_id) {
+                    break;
+                }
+            }
+            if !pm.has_peer(peer_id) {
+                tracing::warn!(%peer_id, "returning peer never became reachable; catch-up skipped");
+                catch_up.fail();
+                return;
+            }
+            if !send_schema_sync_to_peer(&pm, peer_id, &schema).await {
+                tracing::warn!(%peer_id, "schema catch-up unconfirmed; data replay not attempted");
+                catch_up.fail_schema();
+                return;
+            }
+            if catch_up_replay_data(&storage, &pm, peer_id).await {
+                catch_up.complete();
+            } else {
+                catch_up.fail();
+            }
+        });
+    }
+
     fn choose_pair_role(
         &self,
         peer_host_id: Uuid,

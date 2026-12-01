@@ -869,5 +869,11 @@ impl InboundPeerCallback for ModeController {
             raft_initialized: self.raft().is_some(),
         });
         self.execute_peer_event_plan(plan, &all_peers, true);
+
+        // A returning secondary re-pairs from its own side, so the mode transition —
+        // and the rejoin catch-up it schedules — happens on the node with nothing to
+        // send. The primary sees only this connection, and it holds the writes the peer
+        // missed, so it schedules the replay here (nightly docker-smoke 2026-12-01).
+        self.schedule_pair_catch_up_for_returning_peer(host_id);
     }
 }
