@@ -1,6 +1,7 @@
 # Startup panics when a Sentry DSN is set; CheckQuorum never steps a leader down
 
-- Status: open, not fixed on `main` (`369e54789`, v0.38.4) or nightly `v2026.12.01.0056`
+- Status: fixed on `bug/sentry-no-crypto-provider-and-checkquorum`, PR #694. Not yet
+  on `main` (`369e54789`, v0.38.4) or nightly `v2026.12.01.0056`
 - Seen on: Fly app `maas-dev-v2-control` (3 nodes, lax), 2026-11-29 and 2026-12-01
 - Running version (healthy): `v2026.11.28.0815` (0.37.7-nightly), image digest `sha256:3b9adb36421d…`
 - Broken versions: every build containing `32179a99c`, first in `v2026.11.28.0935`;
@@ -50,13 +51,26 @@ local and CI clusters stay green and only a deployment with Sentry configured di
 2. Start a single node with `FERROSA_SENTRY_DSN=https://k@example.invalid/1`.
 3. Expected: the node starts. Actual: a panic at `reqwest … client.rs:2484`, exit 101.
 
-### Fix direction (for the fixer, not done here)
+### Fix (`e092d1af`)
 
-- Install the ring provider once at the top of `main`, before sentry and before any
-  listener: `rustls::crypto::ring::default_provider().install_default()`. Fail loud
-  if it returns `Err`, which means a different provider was already installed.
-- Add a process test that starts the binary with a dummy DSN and asserts it reaches
-  `/readyz`. Without that test, a dependency feature flip can reintroduce this silently.
+`ferrosa/src/main.rs` calls `install_crypto_provider()` as its first statement, before
+`startup_panic_hook`, before sentry, before any listener: it installs
+`rustls::crypto::ring::default_provider()` and panics on `Err`, which means a different
+provider was installed first and the process would otherwise run on the wrong one.
+
+`rustls` is now a real dependency of the binary with the `ring` feature. It was only a
+dev-dependency, so nothing in the binary's build graph had a say in the provider; now
+removing ring is a compile error in `install_crypto_provider` instead of a runtime panic
+on whichever deployment happens to set a DSN.
+
+Two tests, both red before the fix:
+
+- `ferrosa/tests/sentry_dsn_startup_process.rs` starts the real binary with
+  `FERROSA_SENTRY_DSN=https://k@example.invalid/1` and waits for `/readyz`. Before the
+  fix it dies at `client.rs:2484` exactly as in production; after, ready in ~0.2 s.
+  This is the process test the fix direction asked for.
+- `sentry_builds_its_http_client` builds a Sentry client from a DSN in-process, so the
+  guard no longer depends on a compiled binary being spawned.
 
 ## Defect 2: CheckQuorum logs "stepping down" but the leader never steps down
 
@@ -92,12 +106,29 @@ logs a step-down that never happens.
 A leader that has lost quorum keeps blocking elections (followers see a live lease and
 refuse to vote), so the cluster cannot recover by itself.
 
-### Fix direction
+### Fix
 
-- CheckQuorum must actually demote the leader to follower and drop its lease, without
-  bumping the term, so pre-vote can elect a leader with quorum contact.
-- Test: a 3-voter cluster where the leader's AppendEntries to both followers fail. The
-  leader must report `is_leader 0` within `ratio × election_timeout_max` plus one tick.
+Fork commit `ferrosadb/openraft@6ff62ce5` (branch `fix/checkquorum-steps-down`, on top of
+the pinned `04d8455c`) adds `Engine::check_quorum_step_down()`, which demotes at the
+current term: it records the resignation in a `leader_resigned` flag so `is_leader()` is
+false and `calc_server_state()` yields Follower with the vote untouched (bumping the term
+would defeat PreVote), emits `QuitLeader` so the runtime drops `leader_data`, and makes
+`handle_pre_vote_req`/`handle_vote_req` stop rejecting on behalf of a lease it has
+surrendered. The flag clears when a greater vote replaces the current one.
+
+Proof, both directions checked:
+
+- `tests/tests/life_cycle/t90_check_quorum_steps_leader_down.rs` isolates both followers
+  and requires the leader to become Follower with unchanged term and vote, then to grant
+  a peer's pre-vote, then the cluster to elect a new leader once it heals. On the parent
+  commit it fails with `Metrics{id:0, Leader, term:1 … since_last_ack:1953 ms}`; on
+  `6ff62ce5` it passes.
+- `Ferrosa/Topology/CheckQuorum.lean` states the four properties and also models the old
+  path as `buggyTick = engine.leader_step_down` applied to a still-voting leader, proving
+  that transition is the identity (`buggyTick_keeps_leadership`) and that the fix changes
+  the incident's own state (`the_fix_changes_the_incident_state`).
+
+`ferrosa` pins `6ff62ce5`; the full `ferrosa-cluster` suite (1,869 tests) is green on it.
 
 ## Open observation (not root-caused)
 
