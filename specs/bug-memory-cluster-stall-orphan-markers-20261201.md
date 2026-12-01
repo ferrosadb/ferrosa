@@ -1,6 +1,6 @@
 # Memory cluster stall: orphan eviction markers kept node2 down, and index reads did not fail over
 
-- Status: defect 1 fixed upstream (#681), recovery tool on `fix/evicted-marker-compaction-race`; defect 2 fix on `fix/index-read-replica-failover`; defect 3 fixed upstream (b676076bc, see `bug-node1-restart-refusal-and-stalled-lane.md`)
+- Status: defect 1 fixed upstream (#681), recovery tool on `fix/evicted-marker-compaction-race`; defect 2 open (t_28e42e38); defect 3 fixed upstream (b676076bc, see `bug-node1-restart-refusal-and-stalled-lane.md`)
 - Board: t_114970b9
 - Seen on: Ben's Mac 3-node dev cluster (`~/.ferrosa`, launchd `com.ferrosa.node1/2/3`), 2026-11-30 to 2026-12-01
 - Builds: node1 `0.36.1-logrecovery-eac0546e7`, node2 and node3 `0.36.1`
@@ -120,12 +120,14 @@ fires a fragment stream at **every** remote node. It returns `Err` on the first 
 cannot fire. Range reads already try the next replica (`streaming range read: failed
 to fire request, trying the next replica`); index reads do not.
 
-### Fix
+### Fix (open: t_28e42e38)
 
-See `fix/index-read-replica-failover`. When a remote cannot be fired, the read goes
-on without it if every token range that node replicates still has a live replica among
-the sources. If no live replica covers some range, it still fails loud, naming the
-range.
+Not fixed yet. The read needs the table's `ReplicationStrategy`, which
+`WritePath::index_read_stream` does not carry, so the fix has to reach its seven
+callers in ferrosa-cluster, ferrosa-cql, ferrosa-graph and ferrosa-sparql. With the
+strategy in hand, a remote that cannot be fired is skipped only while every token
+range still has a live source. Otherwise the read fails loud and names the uncovered
+range. The red test, the Lean obligation and the call sites are listed on t_28e42e38.
 
 ## Defect 3: the original stall
 
@@ -143,4 +145,4 @@ step-down, pair rejoin replay) covers a different failure, a leader that never
 demotes. It does not touch this lane path.
 
 Residual: node1 logged one `accord: Apply target is absent from local state — refusing
-ApplyOK` after its restart. It is tracked separately and was not reproduced as a stall.
+ApplyOK` after its restart. It is tracked as t_0f067612 and was not reproduced as a stall.
