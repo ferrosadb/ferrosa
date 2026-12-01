@@ -82,6 +82,11 @@ impl Node {
 fn spawn_node(extra_env: &[(&str, &str)]) -> Node {
     let mut alloc = PortAllocator::new();
     let ports = alloc_ports(&mut alloc);
+    // `tempdir()` makes its directory INSIDE `TMPDIR` and fails outright when that
+    // parent is missing, which it can be when a caller exports a scratch path that has
+    // since been pruned. A stale TMPDIR is not a defect in the node, so make the parent
+    // first instead of reporting "node data dir: NotFound".
+    std::fs::create_dir_all(std::env::temp_dir()).expect("create the temp parent");
     let dir = tempfile::tempdir().expect("node data dir");
     let log_path = dir.path().join("node.log");
     let log = std::fs::File::create(&log_path).expect("create node log");
