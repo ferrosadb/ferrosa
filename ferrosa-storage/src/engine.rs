@@ -17448,6 +17448,7 @@ mod tests {
     include!("engine_wiring_tests.rs");
     include!("engine_evicted_ranged_tests.rs");
     include!("engine_evictor_retire_race_tests.rs");
+    include!("engine_evicted_reconcile_tests.rs");
     include!("engine_outage_tests.rs");
     include!("engine_finalize_offload_tests.rs");
     include!("rrd_segment_tests.rs");
