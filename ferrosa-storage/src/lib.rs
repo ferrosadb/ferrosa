@@ -23,6 +23,7 @@ pub mod count;
 pub mod data_store;
 pub mod engine;
 pub(crate) mod evicted_read;
+pub mod evicted_reconcile;
 pub mod eviction_audit;
 pub mod eviction_marker;
 pub(crate) mod eviction_plan;
