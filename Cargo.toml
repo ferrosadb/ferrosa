@@ -53,7 +53,15 @@ exclude = ["ferrosa-jsonb-conformance"]
 # `098874df` (branch `ferrosa/no-chrono`) is `ecb9efa3` plus one commit that
 # replaces chrono with jiff in openraft's instant display and `since` macro:
 # RUSTSEC-2026-0543 marks every chrono release unmaintained.
-openraft = { git = "https://github.com/ferrosadb/openraft.git", rev = "04d8455c" }
+#
+# `6ff62ce5` (branch `fix/checkquorum-steps-down`) is `04d8455c` plus the
+# CheckQuorum step-down: `handle_tick_check_quorum` called `leader_step_down`,
+# upstream's membership path, which re-evaluated a still-voting leader straight
+# back to Leader. The node kept its lease from that phantom leadership and
+# rejected every peer's PreVote on it, so a 3-node cluster that lost one node
+# could not elect a replacement and failed writes with "required: 2, alive: 1"
+# until the dead node was restarted manually.
+openraft = { git = "https://github.com/ferrosadb/openraft.git", rev = "6ff62ce5" }
 
 # chrono and humantime are unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0542)
 # and every object_store release requires both. The ferrosadb/arrow-rs fork's

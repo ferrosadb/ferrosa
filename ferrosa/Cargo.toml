@@ -32,6 +32,14 @@ axum = { version = "0.8", features = ["ws"] }
 # makes the provider an explicit choice.
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 base64 = "0.22"
+# The process-wide crypto provider. `install_crypto_provider` (main.rs) installs
+# ring as THE default before anything builds a TLS client, because Sentry's reqwest
+# transport takes no provider argument and panics without one. Declared with the
+# `ring` feature so the provider is linked by construction: dropping ring is then a
+# compile error in `install_crypto_provider`, not a runtime panic on a node that
+# happens to have FERROSA_SENTRY_DSN set. Same 0.23 line ferrosa-net and
+# axum-server resolve, so the binary still links exactly one provider.
+rustls = { version = "0.23", features = ["ring"] }
 ferrosa-cdc = { path = "../ferrosa-cdc" }
 ferrosa-cluster = { path = "../ferrosa-cluster" }
 ferrosa-common = { path = "../ferrosa-common" }
@@ -70,8 +78,14 @@ tracing-appender = "0.2"
 # `rustls-no-provider`, not `rustls`. sentry's `rustls` feature pulls reqwest
 # with rustls, and reqwest reaches hyper-rustls, whose DEFAULT features include
 # `aws-lc-rs` — a second C crypto library beside the ring the rest of the
-# workspace uses. The no-provider variant takes the provider from the binary
-# instead, which is the one ferrosa-net installs.
+# workspace uses. The no-provider variant takes the PROCESS DEFAULT instead, and
+# that default is installed once at the top of `main` by
+# `install_crypto_provider` — NOT by ferrosa-net, which builds a ring provider
+# per config and installs none. The old comment here claimed ferrosa-net did it,
+# and every node with `FERROSA_SENTRY_DSN` set exited 101 at startup because of
+# it (maas-dev-v2-control, 2026-11-29 and 2026-12-01). This crate depends on
+# rustls with the `ring` feature below, so dropping ring makes
+# `install_crypto_provider` a compile error rather than a runtime panic.
 sentry = { version = "0.49", default-features = false, features = [
     "backtrace", "contexts", "panic", "reqwest", "rustls-no-provider",
 ] }
