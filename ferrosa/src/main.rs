@@ -2000,8 +2000,38 @@ fn inject_test_fault(fault: &str) {
     }
 }
 
+/// Install the process-wide rustls crypto provider, once, before anything builds a
+/// TLS client.
+///
+/// `ferrosa-net` and `ferrosa-cql` pass `rustls::crypto::ring::default_provider()`
+/// explicitly, so they do not need this. The Sentry SDK does: its reqwest transport
+/// takes no provider argument and builds its client against the process default, and
+/// `sentry` is compiled with `rustls-no-provider` (its `rustls` feature would pull
+/// hyper-rustls with aws-lc-rs as well, giving the binary two providers). Without this
+/// call a node with `FERROSA_SENTRY_DSN` set panicked at startup — reqwest
+/// `client.rs:2484`, exit 101 — on every build after 32179a99c. Nodes without a DSN
+/// never build that client, which is why CI stayed green while production could not
+/// start (maas-dev-v2-control, 2026-11-29 and 2026-12-01).
+///
+/// `Err` means a different provider is already installed. That is a defect in how the
+/// binary is assembled, not a condition to paper over, so it panics: the whole point
+/// of this call is that ring is the one provider, chosen once, at startup.
+fn install_crypto_provider() {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect(
+            "a rustls crypto provider was already installed; ferrosa installs ring exactly \
+             once, as the first thing the node does",
+        );
+}
+
 #[tokio::main]
 async fn main() {
+    // FIRST, before the allocator knobs, before the log, and before the Sentry client
+    // that needs it: one process-wide rustls crypto provider. See
+    // `install_crypto_provider` for why the SDK cannot get one for itself.
+    install_crypto_provider();
+
     // Apply jemalloc runtime knobs before any allocation-heavy setup (the tokio
     // runtimes below are built right after this). No-op when the FERROSA_JEMALLOC_*
     // vars are unset; see jemalloc_tuning.rs for why this cannot go through the
@@ -4411,6 +4441,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// The Sentry SDK's reqwest transport takes no provider argument and builds its
+    /// client against the PROCESS default, so `sentry::init` panics without one.
+    /// This asserts the guard is real: the client builds only because
+    /// `install_crypto_provider` ran first, and it panics if the provider is removed
+    /// from the binary or the dependency is flipped back to another feature.
+    /// (`ferrosa/tests/sentry_dsn_startup_process.rs` proves the same thing through
+    /// the actual startup path, with a DSN set.)
+    #[test]
+    fn sentry_builds_its_http_client_once_a_crypto_provider_is_installed() {
+        install_crypto_provider();
+        // `init` builds the transport, and the transport builds the reqwest client;
+        // without a process default that build panics, so returning IS the assertion.
+        let mut options = sentry::ClientOptions::default();
+        options.dsn = Some("https://k@example.invalid/1".parse().expect("dummy DSN"));
+        let _guard = sentry::init(options);
+    }
 
     /// t_396d4c80: `main` spawned two self-heal controllers, one gated on
     /// mere peer liveness. Startup is imperative code with no other seam to

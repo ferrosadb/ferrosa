@@ -32,6 +32,7 @@ import Ferrosa.Accord.Strict
 import Ferrosa.Accord.Edn
 import Ferrosa.Topology.ConsistencyLevels
 import Ferrosa.Topology.DcQuorum
+import Ferrosa.Topology.CheckQuorum
 import Ferrosa.Cql.Syntax
 import Ferrosa.Cql.Classify
 import Ferrosa.Cql.Conformance
@@ -46,6 +47,7 @@ import Ferrosa.Cql.RequestAccounting
 import Ferrosa.Storage.Recovery
 import Ferrosa.Storage.Tombstone
 import Ferrosa.Storage.Format
+import Ferrosa.Storage.EvictionMarker
 import Ferrosa.Sql.Semantics
 import Ferrosa.Sql.Expr
 import Ferrosa.Sql.Limit

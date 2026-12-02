@@ -6200,6 +6200,87 @@ async fn switchover_drains_admitted_writes_before_granting_the_peer_authority() 
     assert_eq!(read.rows[0].cells, mutation.rows[0].cells);
 }
 
+/// Nightly Docker Smoke, 2026-12-01: node1 was killed, node2 was promoted, node1 came
+/// back as secondary — and the promoted primary never replayed the write it had
+/// acknowledged while node1 was down. Phase 5's switchover then handed the primary
+/// role to a node missing that write, and `switched node1 failover1 did not become
+/// visible in 30s` failed the nightly.
+///
+/// The cause is ownership: the re-pair (and with it the catch-up schedule) runs on
+/// the side that RECONNECTS, which is the returning secondary. The primary holds the
+/// writes, so it is the side that must replay — and it has to do it when the peer's
+/// connection lands, not when a mode transition happens to run there.
+#[tokio::test]
+async fn a_reconnected_secondary_is_replayed_what_it_missed() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let storage = test_storage(dir.path());
+    let schema = test_schema();
+    install_kv(&schema, &storage, false);
+    let peer_storage = test_storage(peer_dir.path());
+    let peer_schema = test_schema();
+    install_kv(&peer_schema, &peer_storage, false);
+
+    let peer_id = Uuid::from_u128(2);
+    let peer_role = Arc::new(ArcSwap::from_pointee(PairRole::Secondary));
+    let sync = Arc::new(crate::pair::ddl::PairSchemaSyncHandler::new(
+        peer_schema,
+        peer_storage.clone(),
+        peer_role.clone(),
+    ));
+    let peer = start_switchover_peer(peer_id, sync, peer_role.clone()).await;
+    peer.registry.register(
+        MsgType::PairWriteForward,
+        Arc::new(HeldReplicaWrite {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            storage: peer_storage.clone(),
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }),
+    );
+    let controller = primary_paired_with(peer_id, &peer, storage.clone(), schema).await;
+
+    // A write the primary acknowledged while the peer was away: in the primary's
+    // commit log, never forwarded, because there was nobody to forward it to.
+    let mutation = verification_mutation();
+    let table = ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table);
+    for row in mutation.rows.clone() {
+        storage
+            .write(&table, &mutation.key, row, mutation.timestamp)
+            .unwrap();
+    }
+    storage.force_commit_log_sync().unwrap();
+    assert!(
+        peer_storage.read(&table, &mutation.key).unwrap().is_none(),
+        "precondition: the peer has never seen this write"
+    );
+
+    // The peer comes back, exactly as node1 did: an inbound connection, no mode change
+    // on the primary's side.
+    controller.on_inbound_peer(
+        (peer_id, peer.addr),
+        None,
+        Some(peer.addr.to_string()),
+        0,
+        None,
+        None,
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if peer_storage.read(&table, &mutation.key).unwrap().is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the primary never replayed what the reconnected secondary missed; a \
+             switchover would hand it acknowledged writes it does not have"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(**peer.role.load(), PairRole::Secondary);
+}
+
 // ── boot-state consensus gate (2026-10-10 boot decoupling) ────────────────────
 //
 // The internode listener now binds before the boot-time object-store work, so a

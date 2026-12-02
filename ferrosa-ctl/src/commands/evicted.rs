@@ -76,7 +76,12 @@ fn probe_liveness(data_dir: &Path) -> Result<Liveness, CtlError> {
     match std::fs::read_dir(&raft) {
         Ok(entries) => {
             for entry in entries {
-                candidates.push(entry?.path().join("db"));
+                // Sled keeps one directory per DC; plain files beside them
+                // (e.g. `<dc>.recovery.lock`) hold no sled lock.
+                let path = entry?.path();
+                if path.is_dir() {
+                    candidates.push(path.join("db"));
+                }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -206,16 +211,9 @@ pub fn build_plan(data_dir: &Path, log: &Path, tail_mb: u64) -> Result<Plan, Ctl
     Ok(plan)
 }
 
-/// `ferrosa-ctl sstable mark-evicted`. Dry run unless `apply`. Refuses a data
-/// directory whose node holds its lock; with `apply`, also refuses one it
-/// cannot prove stopped unless `assume_stopped`.
-pub fn sstable_mark_evicted(
-    data_dir: &Path,
-    log: &Path,
-    tail_mb: u64,
-    apply: bool,
-    assume_stopped: bool,
-) -> Result<(), CtlError> {
+/// Refuse a data directory whose node holds its lock; with `apply`, also one
+/// that cannot be proven stopped unless `assume_stopped`.
+fn require_stopped(data_dir: &Path, apply: bool, assume_stopped: bool) -> Result<(), CtlError> {
     match probe_liveness(data_dir)? {
         Liveness::Live(lock) => {
             return Err(format!(
@@ -239,6 +237,20 @@ pub fn sstable_mark_evicted(
         ),
         Liveness::Stopped => {}
     }
+    Ok(())
+}
+
+/// `ferrosa-ctl sstable mark-evicted`. Dry run unless `apply`. Refuses a data
+/// directory whose node holds its lock; with `apply`, also refuses one it
+/// cannot prove stopped unless `assume_stopped`.
+pub fn sstable_mark_evicted(
+    data_dir: &Path,
+    log: &Path,
+    tail_mb: u64,
+    apply: bool,
+    assume_stopped: bool,
+) -> Result<(), CtlError> {
+    require_stopped(data_dir, apply, assume_stopped)?;
 
     let plan = build_plan(data_dir, log, tail_mb)?;
     let verb = if apply { "marked" } else { "would mark" };
@@ -270,6 +282,73 @@ pub fn sstable_mark_evicted(
         println!("Re-run with --apply (node must be stopped).");
     }
     Ok(())
+}
+
+/// `ferrosa-ctl sstable reconcile-evicted`: classify every eviction marker
+/// against the node's manifest and object store (`FERROSA_S3_*` env) and, with
+/// `apply`, move aside the markers of generations compaction retired (ST-114).
+/// Any marker that is not provably retired fails the run, dry or not.
+pub async fn sstable_reconcile_evicted(
+    data_dir: &Path,
+    apply: bool,
+    assume_stopped: bool,
+) -> Result<(), CtlError> {
+    require_stopped(data_dir, apply, assume_stopped)?;
+    let config = ferrosa_storage::ObjectStoreConfig::from_env()
+        .map_err(|e| format!("S3 config (set FERROSA_S3_* env vars): {e}"))?;
+    let store = config
+        .build_object_store()
+        .map_err(|e| format!("build object store: {e}"))?;
+    reconcile_with_store(data_dir, store.as_ref(), &config.prefix, apply).await
+}
+
+/// [`sstable_reconcile_evicted`] against an explicit store.
+pub async fn reconcile_with_store(
+    data_dir: &Path,
+    store: &dyn object_store::ObjectStore,
+    prefix: &str,
+    apply: bool,
+) -> Result<(), CtlError> {
+    use ferrosa_storage::evicted_reconcile as rec;
+    let plan = rec::plan(data_dir, store, prefix).await?;
+    for f in &plan.findings {
+        println!("{}/{}: {}", f.table, f.generation, describe(&f.verdict));
+    }
+    let blocked = plan.blocking().next().is_some();
+    if apply || blocked {
+        // With a blocking marker `apply` refuses before moving anything, so a
+        // dry run fails loud with the same message an apply would.
+        let moved = rec::apply(data_dir, &plan)?;
+        println!("moved {moved} retired marker(s) to <table>/quarantine/orphan-markers/");
+    } else {
+        println!(
+            "DRY RUN: would move {} retired marker(s). Re-run with --apply (node must be stopped).",
+            plan.retired().count()
+        );
+    }
+    let tables: BTreeSet<&str> = plan.retired().map(|f| f.table.as_str()).collect();
+    if !tables.is_empty() {
+        println!(
+            "After the node starts, run anti-entropy repair on: {}",
+            tables.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn describe(verdict: &ferrosa_storage::evicted_reconcile::Verdict) -> String {
+    use ferrosa_storage::evicted_reconcile::Verdict;
+    match verdict {
+        Verdict::Local => "local again (startup clears it)".into(),
+        Verdict::Listed => "listed (served remote-backed)".into(),
+        Verdict::Retired { superseded_by } => {
+            format!("retired by compaction, superseded by {superseded_by}")
+        }
+        Verdict::UnlistedButStored { objects } => {
+            format!("BLOCKING: unlisted, but {objects} object(s) still stored")
+        }
+        Verdict::Lost => "BLOCKING: unlisted, nothing stored, no newer generation".into(),
+    }
 }
 
 #[cfg(test)]
@@ -401,6 +480,91 @@ mod tests {
         assert!(err.to_string().contains("--assume-stopped"), "{err}");
         assert!(!marker(dir.path(), "1").exists());
         sstable_mark_evicted(dir.path(), &log, 0, false, false).unwrap();
+    }
+
+    /// A data dir whose table holds an evictor marker for generation 1 and a
+    /// manifest (in an in-memory store) listing only generation `listed`.
+    async fn reconcile_fixture(
+        listed: &str,
+    ) -> (tempfile::TempDir, object_store::memory::InMemory) {
+        let dir = tempfile::tempdir().unwrap();
+        let table_dir = dir.path().join("sstables").join(T);
+        std::fs::create_dir_all(&table_dir).unwrap();
+        let real = EvictionRecord::bare(Trigger::FreeSpace, eviction_marker::SOURCE_EVICTOR);
+        eviction_marker::write_marker(&table_dir, "1", &real).unwrap();
+        let store = object_store::memory::InMemory::new();
+        let mut manifest = ferrosa_storage::manifest::Manifest::new();
+        manifest.add_sstable(
+            T,
+            ferrosa_storage::manifest::ManifestEntry {
+                id: listed.to_string(),
+                size: 1,
+                min_token: 0,
+                max_token: 0,
+                min_timestamp: 0,
+                max_timestamp: 0,
+            },
+        );
+        manifest.save_unconditional(&store, "p").await.unwrap();
+        (dir, store)
+    }
+
+    #[tokio::test]
+    async fn reconcile_dry_run_moves_nothing_and_apply_moves_the_retired_marker() {
+        let (dir, store) = reconcile_fixture("5").await;
+        reconcile_with_store(dir.path(), &store, "p", false)
+            .await
+            .unwrap();
+        assert!(marker(dir.path(), "1").exists(), "a dry run moves nothing");
+        reconcile_with_store(dir.path(), &store, "p", true)
+            .await
+            .unwrap();
+        assert!(!marker(dir.path(), "1").exists());
+        let kept = ferrosa_storage::evicted_reconcile::moved_marker_path(
+            &dir.path().join("sstables").join(T),
+            "1",
+        );
+        assert!(kept.exists(), "moved, not deleted");
+    }
+
+    #[tokio::test]
+    async fn reconcile_fails_loud_on_a_marker_that_is_not_retired_even_dry() {
+        // Generation 0 is older than the marker's 1: nothing could hold its rows.
+        let (dir, store) = reconcile_fixture("0").await;
+        for apply in [false, true] {
+            let err = reconcile_with_store(dir.path(), &store, "p", apply)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("refusing to reconcile"), "{err}");
+        }
+        assert!(marker(dir.path(), "1").exists());
+    }
+
+    /// Production node2, 2026-12-01: `raft/` holds a plain file
+    /// (`datacenter1.recovery.lock`) beside the per-DC sled directories. The
+    /// probe opened `<file>/db`, got ENOTDIR, and refused a stopped node.
+    #[test]
+    fn a_plain_file_under_raft_does_not_break_the_liveness_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let raft = dir.path().join("raft");
+        std::fs::create_dir_all(raft.join("datacenter1")).unwrap();
+        File::create(raft.join("datacenter1").join("db")).unwrap();
+        File::create(raft.join("datacenter1.recovery.lock")).unwrap();
+        assert_eq!(probe_liveness(dir.path()).unwrap(), Liveness::Stopped);
+    }
+
+    #[tokio::test]
+    async fn reconcile_refuses_a_running_node() {
+        let (dir, _store) = reconcile_fixture("5").await;
+        let raft = dir.path().join("raft").join("dc1");
+        std::fs::create_dir_all(&raft).unwrap();
+        let held = File::create(raft.join("db")).unwrap();
+        held.lock_exclusive().unwrap();
+        let err = sstable_reconcile_evicted(dir.path(), false, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("a node is running"), "{err}");
+        assert!(marker(dir.path(), "1").exists());
     }
 
     #[test]

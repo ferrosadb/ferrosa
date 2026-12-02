@@ -58,6 +58,21 @@ impl CatchUpGate {
         self.0.store(CATCH_UP_IN_PROGRESS, Ordering::SeqCst);
     }
 
+    /// Take the gate for a replay that is about to start, or report that one is
+    /// already in flight. A peer connection can arrive several times over (one per
+    /// lane), and the primary schedules the rejoin replay from the connection event,
+    /// so the schedule must be idempotent: one replay per reconnection.
+    pub fn try_begin(&self) -> bool {
+        self.0
+            .compare_exchange(
+                CATCH_UP_NOT_PENDING,
+                CATCH_UP_IN_PROGRESS,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
     /// The replay finished and every mutation was acknowledged.
     pub fn complete(&self) {
         self.0.store(CATCH_UP_NOT_PENDING, Ordering::SeqCst);
