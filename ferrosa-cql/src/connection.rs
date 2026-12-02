@@ -2201,7 +2201,17 @@ async fn handle_batch(
     }
 
     let mut cursor = &body[..];
-    let _batch_type = cursor.get_u8();
+    let batch_type = match batch_type_from_wire(cursor.get_u8()) {
+        Some(t) => t,
+        None => {
+            let err = CqlError::Protocol(format!(
+                "BATCH: unknown batch type byte {:#04x}; expected 0 (LOGGED), 1 (UNLOGGED) \
+                 or 2 (COUNTER)",
+                body[0]
+            ));
+            return HandleResult::Reply(Opcode::Error, err.encode_body());
+        }
+    };
     let n_statements = cursor.get_u16() as usize;
 
     if n_statements > 500 {
@@ -2312,29 +2322,65 @@ async fn handle_batch(
         ferrosa_cluster::consistency::ConsistencyLevel::One
     };
 
-    // Route each statement. BATCH is write-only — no pagination applies.
-    for stmt in statements {
-        let ctx = build_request_context(
-            auth_context,
-            current_keyspace,
-            cl,
-            peer,
-            protocol_version,
-            crate::paging::PagingParams::default(),
-        );
-        match crate::router::route(state, &ctx, stmt).await {
-            Ok(RouteResult::SetKeyspace(ks, _)) => {
-                *current_keyspace = Some(ks);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                return HandleResult::Reply(Opcode::Error, e.encode_body());
-            }
+    // Route the batch as ONE statement, through the same `route_batch` the TEXT
+    // form (`BEGIN BATCH … APPLY BATCH`) uses. Routing each member through
+    // `router::route` individually — the previous shape — was a fail-silent write
+    // path (t_70b83093):
+    //
+    //   * a conditional member never reached `route_batch`'s refusal, so a driver
+    //     BATCH carrying `IF` applied its unconditional members and answered void
+    //     success, with the condition never evaluated even when it was true;
+    //   * the batch type was read and discarded, so a LOGGED batch was not atomic:
+    //     members applied one by one, and a later failure left the earlier ones
+    //     written behind an error reply.
+    //
+    // Both are the same defect — one batch, two code paths — so there is now one
+    // path. `route_batch` owns the size cap, the per-member conditional
+    // authorization (Unavailable/Unauthorized take precedence), the conditional
+    // refusal and the atomic apply. A member that is not INSERT/UPDATE/DELETE is
+    // refused there too. BATCH stays write-only: no pagination applies.
+    let ctx = build_request_context(
+        auth_context,
+        current_keyspace,
+        cl,
+        peer,
+        protocol_version,
+        crate::paging::PagingParams::default(),
+    );
+    let batch = crate::ast::BatchStatement {
+        batch_type,
+        statements,
+        using_timestamp: None,
+    };
+    match crate::router::route(state, &ctx, crate::ast::Statement::Batch(batch)).await {
+        Ok(RouteResult::SetKeyspace(ks, _)) => {
+            *current_keyspace = Some(ks);
+            HandleResult::Reply(Opcode::Result, result::encode_void())
         }
+        Ok(RouteResult::Result(body)) => HandleResult::Reply(Opcode::Result, body),
+        Ok(_) => {
+            // SUBSCRIBE/UNSUBSCRIBE are not reachable from a batch member; refuse
+            // rather than answer a void success of unknown meaning.
+            let err = CqlError::Invalid("BATCH cannot carry a SUBSCRIBE statement".into());
+            HandleResult::Reply(Opcode::Error, err.encode_body())
+        }
+        Err(e) => HandleResult::Reply(Opcode::Error, e.encode_body()),
     }
+}
 
-    // BATCH returns a void result.
-    HandleResult::Reply(Opcode::Result, result::encode_void())
+/// Map the BATCH body's `[byte] <type>` onto the AST's [`BatchType`].
+///
+/// The wire values are Cassandra's: 0 LOGGED, 1 UNLOGGED, 2 COUNTER. An
+/// unrecognized byte returns `None` so the caller refuses it — reading the byte
+/// and treating anything else as LOGGED is how the batch type came to be
+/// discarded in the first place.
+fn batch_type_from_wire(code: u8) -> Option<crate::ast::BatchType> {
+    match code {
+        0 => Some(crate::ast::BatchType::Logged),
+        1 => Some(crate::ast::BatchType::Unlogged),
+        2 => Some(crate::ast::BatchType::Counter),
+        _ => None,
+    }
 }
 
 // ── REGISTER ─────────────────────────────────────────────────────────────

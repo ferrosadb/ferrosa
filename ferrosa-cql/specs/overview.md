@@ -88,6 +88,17 @@ replying `[applied]` (+ current values). A conditional inside a transaction bloc
 or any BATCH is rejected with `CqlError::ConditionalUnsupported`. A void/applied
 RESULT frame is encoded back.
 
+**One `route_batch`, two spellings.** Both `BEGIN BATCH … APPLY BATCH` and the
+protocol BATCH (opcode 0x0D) build an `ast::BatchStatement` and route it as
+`Statement::Batch`. `connection::handle_batch` decodes the members (and maps the
+type byte through `batch_type_from_wire`, refusing an unknown one), then hands the
+whole batch to `router::route_batch`; it does NOT route members one by one. That is
+what makes the conditional refusal, the size cap, the per-member authorization and
+LOGGED atomicity identical for a text client and a driver — before this, the opcode
+path applied a conditional batch's unconditional members and answered void, and
+dropped the batch type (CQL-32, t_70b83093). The contract is formalised in
+`specs/lean4/Ferrosa/Cql/Batch.lean`.
+
 **Read (SELECT).** Same front half; `router::route_select` resolves the table,
 plans the scan (`planner`, ORDER BY classification), reads `Partition`s from
 storage. Compound clustering slices such as

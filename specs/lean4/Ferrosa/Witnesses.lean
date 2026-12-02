@@ -23,6 +23,7 @@ import Ferrosa.Testing.Jepsen
 import Ferrosa.Commons.Flow
 import Ferrosa.Commons.Stream
 import Ferrosa.Cql.Subscribe
+import Ferrosa.Cql.Batch
 import Ferrosa.Flight.Subscribe
 import Ferrosa.Raft.Obligations
 import Ferrosa.Codec.Audit
@@ -530,3 +531,13 @@ import Ferrosa.Storage.SyncHealth
 #check Ferrosa.Codec.verified_record_consumes_exactly
 #check Ferrosa.Codec.another_formats_artifact_is_refused
 #check Ferrosa.Codec.canonicalise_is_per_record
+
+/-! ### CQL BATCH: the obligations, and the two red rows' witnesses -/
+
+#check Ferrosa.Cql.Batch.the_contract_refuses_a_conditional_batch_by_name
+#check Ferrosa.Cql.Batch.a_conditional_batch_is_never_acked
+#check Ferrosa.Cql.Batch.a_logged_batch_answers_the_failure_iff_a_member_was_rejected
+#check Ferrosa.Cql.Batch.one_batch_one_verdict
+#check Ferrosa.Cql.Batch.old_opcode_acks_a_conditional_batch
+#check Ferrosa.Cql.Batch.old_opcode_acks_a_batch_whose_condition_is_stale
+#check Ferrosa.Cql.Batch.ledger_has_two_red_items

@@ -36,6 +36,7 @@ import Ferrosa.Topology.CheckQuorum
 import Ferrosa.Cql.Syntax
 import Ferrosa.Cql.Classify
 import Ferrosa.Cql.Conformance
+import Ferrosa.Cql.Batch
 import Ferrosa.Cql.Lwt
 import Ferrosa.Cql.Refine
 import Ferrosa.Cql.Collections
