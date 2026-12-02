@@ -532,7 +532,12 @@ import Ferrosa.Storage.SyncHealth
 #check Ferrosa.Codec.another_formats_artifact_is_refused
 #check Ferrosa.Codec.canonicalise_is_per_record
 
-/-! ### CQL BATCH: the obligations, and the two red rows' witnesses -/
+/-! ### CQL BATCH: the obligations, and the two red rows' witnesses
+
+The four discharged rows come first, then the two theorems a red row cites to exhibit its gap, then
+the pin on the ledger's red count. Without this the batch ledger could cite a renamed or deleted
+theorem and nothing would fail.
+-/
 
 #check Ferrosa.Cql.Batch.the_contract_refuses_a_conditional_batch_by_name
 #check Ferrosa.Cql.Batch.a_conditional_batch_is_never_acked

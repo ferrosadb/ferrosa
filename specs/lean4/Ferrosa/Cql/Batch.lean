@@ -175,7 +175,13 @@ def oldOpcode (_b : Batch) : List String := ["void"]
 /-- The opcode decoder after the fix — the contract, applied to the whole batch. -/
 def newOpcode (b : Batch) : List String := step b
 
-/-! ### Witness batches -/
+/-! ### Witness batches
+
+Three batches, each the smallest shape that exhibits one defect: a conditional member beside an
+unconditional one (with the condition true, and with it stale), and a LOGGED batch whose second
+member the router rejected. Nothing here is a premise — each is a value the obligations below are
+checked against.
+-/
 
 /-- One conditional member that holds, and one unconditional member that applies. -/
 def bConditionalApplying : Batch := ⟨.logged, [⟨true, true⟩, ⟨false, true⟩]⟩
