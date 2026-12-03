@@ -27,6 +27,7 @@ import Ferrosa.Flight.Subscribe
 import Ferrosa.Broken
 import Ferrosa.Cql.AggregateObligations
 import Ferrosa.Cql.Subscribe
+import Ferrosa.Cql.Batch
 import Ferrosa.Storage.Recovery
 import Ferrosa.Storage.Tombstone
 import Ferrosa.Storage.Format
@@ -97,6 +98,7 @@ def areas : List Area := [
   ⟨"Ferrosa.Sql.Consistency", Ferrosa.Sql.Consistency.ledger, Ferrosa.Sql.Consistency.main⟩,
   ⟨"Ferrosa.Cdc.Subscribe", Ferrosa.Cdc.ledger, Ferrosa.Cdc.main⟩,
   ⟨"Ferrosa.Cql.Subscribe", Ferrosa.Cql.Subscribe.ledger, Ferrosa.Cql.Subscribe.main⟩,
+  ⟨"Ferrosa.Cql.Batch", Ferrosa.Cql.Batch.ledger, Ferrosa.Cql.Batch.main⟩,
   ⟨"Ferrosa.Flight.Subscribe", Ferrosa.Flight.ledger, Ferrosa.Flight.main⟩,
   ⟨"Ferrosa.Commons.Hll", Ferrosa.Commons.Hll.ledger, Ferrosa.Commons.Hll.main⟩,
   ⟨"Ferrosa.Testing.Jepsen", Ferrosa.Testing.Jepsen.ledger, Ferrosa.Testing.Jepsen.main⟩,
@@ -138,7 +140,7 @@ theorem area_keys_are_distinct : (areas.map (·.key)).Nodup := by decide
 
 /-- Pinned so that dropping a ledger with no reds — which the total cannot see — is still a build
     failure rather than a quietly smaller registry. -/
-theorem registered_ledger_count : areas.length = 26 := by decide
+theorem registered_ledger_count : areas.length = 27 := by decide
 
 /-! ## The total, derived
 
@@ -160,7 +162,7 @@ theorem ledgerTotal_is_the_registry_sum :
     two, the grant projection one, `6c270518` closed one, the projection layer added seven, the
     quarantine design added six, the memory-discipline audit added an area of thirty-six items
     with fourteen reds, and removing the SSTable reader's vector-returning scan closed one. -/
-theorem ledgerTotal_pinned : ledgerTotal = 113 := by decide
+theorem ledgerTotal_pinned : ledgerTotal = 115 := by decide
 
 /-- Print every registered ledger, with the header its area module prints. -/
 def printAllLedgers : IO Unit := do
@@ -183,6 +185,12 @@ structure Item where
   item : String
 
 def unimplemented : List Item := [
+  ⟨"CQL BATCH", "Batch CAS: a conditional BATCH applies atomically through Accord and returns [applied]",
+   "Ferrosa.Cql.Batch",
+   "Batch CAS: a conditional BATCH applies atomically through Accord and returns [applied]"⟩,
+  ⟨"CQL BATCH", "a conditional statement inside a BEGIN TRANSACTION block aborts the block",
+   "Ferrosa.Cql.Batch",
+   "a conditional statement inside a BEGIN TRANSACTION block aborts the block"⟩,
   ⟨"CQL aggregate", "COUNT(DISTINCT) merges across shards",
    "Ferrosa.Cql.AggregateObligations", "COUNT(DISTINCT) merges across shards"⟩,
   ⟨"CQL aggregate", "COUNT(ESTIMATE_DISTINCT) has a relative error bound",
@@ -396,7 +404,7 @@ theorem every_red_is_classified_exactly_once (a : Area) (ha : a ∈ areas) :
     (a.ledger.filter isRed).all (fun i => rows.count (a.key, i.name) == 1) = true := by
   obtain ⟨k, l, p⟩ := a
   simp only [areas, List.mem_cons, List.not_mem_nil, or_false] at ha
-  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
   all_goals decide
 
 /-- **(c)** Each area's rows number exactly that area's reds. -/
@@ -404,7 +412,7 @@ theorem per_area_counts (a : Area) (ha : a ∈ areas) :
     (rows.filter fun r => r.1 == a.key).length = redCount a.ledger := by
   obtain ⟨k, l, p⟩ := a
   simp only [areas, List.mem_cons, List.not_mem_nil, or_false] at ha
-  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
   all_goals decide
 
 /-- The pairs the discharged rows name: not part of the classification, but still checked. -/
@@ -436,13 +444,16 @@ theorem every_ledger_item_is_classified :
     Ferrosa.Broken.broken.length + unimplemented.length + nonDefects.length = ledgerTotal := by
   native_decide
 
-/-- Forty-three items have no code path yet, and the count is pinned so a row cannot disappear
+/-- Forty-five items have no code path yet, and the count is pinned so a row cannot disappear
     between commits without this failing. The local-read Jepsen row left for `discharged`; the
     Jepsen-evidence spec added three (the indeterminate split, the final read, and Elle's exit
     code), packet JE-2 closed the exit-code row, and the memory-discipline audit added five:
     no spill admission, no node-wide permit, no orphan reconciliation for the engine roots, no
-    check that the spill medium is not memory, and no PITR rewrap to hold to the transform rule. -/
-theorem unimplemented_has_the_right_length : unimplemented.length = 43 := by native_decide
+    check that the spill medium is not memory, and no PITR rewrap to hold to the transform rule.
+    The BATCH contract added two: Accord-backed Batch CAS, and a condition inside a
+    `BEGIN TRANSACTION` block. Both are now REFUSED loudly — the reds record that the feature the
+    documentation promises is absent, not that a client can be misled by it. -/
+theorem unimplemented_has_the_right_length : unimplemented.length = 45 := by native_decide
 
 /-- Eight, not seven: two rows were discharged into the ledger itself (see `discharged`), one new
     row records the refuted constant-probe claim in the MVCC ledger, and one records the staging

@@ -1,0 +1,16 @@
+[package]
+name = "txn-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+scylla = { version = "0.15" }
+tokio = { version = "1", features = ["full"] }
+
+[patch.crates-io]
+scylla = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "6b28c385eba88c59d4efeb865ed4b62cdd94fb92" }
+scylla-cql = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "6b28c385eba88c59d4efeb865ed4b62cdd94fb92" }
+scylla-macros = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "6b28c385eba88c59d4efeb865ed4b62cdd94fb92" }
