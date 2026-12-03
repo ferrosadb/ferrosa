@@ -327,3 +327,9 @@ aggregate IF NOT EXISTS returns before irrelevant proposed dependency validation
 ### Synchronization and verification update (2026-12-03)
 
 A BATCH at SERIAL is refused as one sentence without source indentation; conditional members at regular consistency are refused by route_batch. Batch flags/default timestamps remain the separately tracked follow-up t_c6b8ff58.
+
+Declared DESC and mixed clustering orders are honored by SELECT as introduced
+in prerequisite PR #699. Non-ascending partitions currently materialize the
+whole partition to reorder rows, and resumed pages re-read their partition.
+Reverse storage reads and index-path ordering remain follow-ups; this candidate
+does not claim zero-allocation or bounded-memory DESC scans.
