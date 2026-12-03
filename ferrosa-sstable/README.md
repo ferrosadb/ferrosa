@@ -662,3 +662,14 @@ and byte/corruption assertions are retained.
 `PartitionIter` exposes its current partition position, source serialization header and an independent read at that position. The liveness-count consumer uses these pinned-source bookmarks before iterator refill when cell values are necessary to resolve TTL/deletion visibility. `Row::is_visible_at` supplies the shared primary-key/cell TTL and row-deletion predicate used by the row bridge and exact single-row counter.
 
 Both cell materialization and projection skipping reject unknown cell-flag bits before interpreting payloads. Writers retain the existing cell encoding; this reader gate does not add sequence-first reconciliation or a new generation field.
+
+### Point-read cache synchronization
+
+File-descriptor and verified/decompressed chunk hits read immutable published
+maps, share the existing Arc payloads and update atomic recency. Cold insertions
+and invalidations still serialize; chunk count/estimated-byte budgets and FD
+capacity remain enforced. Decompression, CRC checks and positional I/O retain
+their existing semantics. Old published entries are released outside writer
+guards. Snapshots and caller-held Arcs can retain evicted resources; cache
+budgets describe cache ownership, not process RSS. Cold duplicate opens/decodes
+and an open racing invalidation are not canceled by these snapshots.

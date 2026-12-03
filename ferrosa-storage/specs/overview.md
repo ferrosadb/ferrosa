@@ -662,3 +662,13 @@ Read, compaction and repair cell comparison delegates to the same common orderin
 Reader compatibility: future WAL header versions are refused before entry decoding. Version emission is unchanged; generation-aware WAL/Pair payloads require a reader-first rollout.
 
 Deferred compaction and resident read merges share the same total cell order. The independent validation oracle states that order separately, including tombstone and TTL tie-breakers.
+
+### Synchronization and verification update (2026-12-03)
+
+Reader hits use immutable maps and acquisition pins; eviction must claim an idle entry before removal. Observer snapshots share retirement gates, and consolidator removal drains existing callbacks. Per-partition memtable locks are still present; reusable immutable-node publication remains outstanding.
+
+Periodic notification is bounded and coalesced rather than guarded by a writer-side
+wake mutex. Dirty-offset CAS and identity-checked removal preserve a newer mark
+racing conditional discard. The file-flush, marker and rotation locks retain their
+original durability responsibilities. Observer retirement completion parks on a
+bounded token rather than spinning while callbacks finish.

@@ -1,3 +1,6 @@
+//! Last revised: 2026-12-03
+//! Last changed: Atomically publish immutable observer lists; callbacks retain no registry guards.
+//! Correctness: Dispatch visits one snapshot and bounded async queues retain their fallback.
 //! Module: Compose commit log, memtable, flush, compaction, object storage, and cache.
 //! Correctness: Correct when admitted writes are durable before visibility and reads,
 //! replay, flush, and maintenance preserve table and cursor invariants.
@@ -21,6 +24,7 @@ mod recovery_status;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1682,8 +1686,8 @@ pub struct StorageEngine {
     upload_manager: Option<UploadManager>,
     compaction_upload_manager: Option<UploadManager>,
     local_cache: LocalCache,
-    observers: RwLock<Vec<Arc<dyn crate::observer::WriteObserver>>>,
-    async_observers: RwLock<Vec<AsyncObserverState>>,
+    observers: ArcSwap<Vec<Arc<ObserverSlot>>>,
+    async_observers: ArcSwap<Vec<AsyncObserverState>>,
     time_series_consolidators: RwLock<HashMap<TableId, TimeSeriesConsolidatorHandle>>,
     time_series_runtime_settings: Arc<TimeSeriesRuntimeSettings>,
     time_series_wasm_aggregates: RwLock<Option<Arc<dyn TimeSeriesWasmAggregateExecutor>>>,
@@ -2838,9 +2842,70 @@ const DEFAULT_TIME_SERIES_MATERIALIZATION_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(100);
 const DEFAULT_TIME_SERIES_MATERIALIZATION_BATCH_LIMIT: usize = 128;
 
+/// An immutable subscriber plus an atomic retirement gate. Dispatch acquires
+/// a short-lived use count, never a registry guard. Removal excludes new uses
+/// and drains old ones before schema changes may retire their destination.
+struct ObserverSlot {
+    observer: Arc<dyn crate::observer::WriteObserver>,
+    uses: AtomicUsize,
+    quiescent_tx: crossbeam_channel::Sender<()>,
+    quiescent_rx: crossbeam_channel::Receiver<()>,
+}
+
+const OBSERVER_RETIRED: usize = 1usize << (usize::BITS - 1);
+
+struct ObserverUse<'a>(&'a ObserverSlot);
+
+impl Drop for ObserverUse<'_> {
+    fn drop(&mut self) {
+        if self.0.uses.fetch_sub(1, Ordering::AcqRel) == OBSERVER_RETIRED + 1 {
+            self.0
+                .quiescent_tx
+                .try_send(())
+                .expect("one retirement completion per slot");
+        }
+    }
+}
+
+impl ObserverSlot {
+    fn new(observer: Arc<dyn crate::observer::WriteObserver>) -> Self {
+        let (quiescent_tx, quiescent_rx) = crossbeam_channel::bounded(1);
+        Self {
+            observer,
+            uses: AtomicUsize::new(0),
+            quiescent_tx,
+            quiescent_rx,
+        }
+    }
+
+    fn enter(&self) -> Option<ObserverUse<'_>> {
+        self.uses
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state < OBSERVER_RETIRED - 1).then_some(state + 1)
+            })
+            .ok()?;
+        Some(ObserverUse(self))
+    }
+
+    fn retire(&self) {
+        self.uses.fetch_or(OBSERVER_RETIRED, Ordering::AcqRel);
+    }
+
+    fn await_quiescence(&self) {
+        // A cold lifecycle operation, with the same obligation as the old
+        // registry write guard: it cannot complete while callbacks derive writes.
+        while self.uses.load(Ordering::Acquire) != OBSERVER_RETIRED {
+            self.quiescent_rx
+                .recv()
+                .expect("retirement completion sender exists");
+        }
+    }
+}
+
 /// State for a single async observer: the observer, its sender half, and a
 /// count of how often the write path had to derive inline because this
 /// observer's queue was full.
+#[derive(Clone)]
 struct AsyncObserverState {
     observer: Arc<dyn crate::observer::WriteObserver>,
     sender: tokio::sync::mpsc::Sender<(TableId, Arc<Mutation>)>,
@@ -3822,8 +3887,8 @@ impl StorageEngine {
             upload_manager,
             compaction_upload_manager,
             local_cache,
-            observers: RwLock::new(Vec::new()),
-            async_observers: RwLock::new(Vec::new()),
+            observers: ArcSwap::from_pointee(Vec::new()),
+            async_observers: ArcSwap::from_pointee(Vec::new()),
             time_series_consolidators: RwLock::new(HashMap::new()),
             time_series_runtime_settings: Arc::new(TimeSeriesRuntimeSettings::from_config(
                 &ConsolidationConfig::default(),
@@ -4108,8 +4173,8 @@ impl StorageEngine {
             upload_manager,
             compaction_upload_manager,
             local_cache,
-            observers: RwLock::new(Vec::new()),
-            async_observers: RwLock::new(Vec::new()),
+            observers: ArcSwap::from_pointee(Vec::new()),
+            async_observers: ArcSwap::from_pointee(Vec::new()),
             time_series_consolidators: RwLock::new(HashMap::new()),
             time_series_runtime_settings: Arc::new(TimeSeriesRuntimeSettings::from_config(
                 &ConsolidationConfig::default(),
@@ -4419,8 +4484,8 @@ impl StorageEngine {
             upload_manager,
             compaction_upload_manager,
             local_cache,
-            observers: RwLock::new(Vec::new()),
-            async_observers: RwLock::new(Vec::new()),
+            observers: ArcSwap::from_pointee(Vec::new()),
+            async_observers: ArcSwap::from_pointee(Vec::new()),
             time_series_consolidators: RwLock::new(HashMap::new()),
             time_series_runtime_settings: Arc::new(TimeSeriesRuntimeSettings::from_config(
                 &ConsolidationConfig::default(),
@@ -9105,7 +9170,12 @@ impl StorageEngine {
     pub fn register_observer(&self, observer: Arc<dyn crate::observer::WriteObserver>) {
         match observer.mode() {
             crate::observer::ObserverMode::Sync => {
-                self.observers.write().push(observer);
+                let observer = Arc::new(ObserverSlot::new(observer));
+                self.observers.rcu(|current| {
+                    let mut next = (**current).clone();
+                    next.push(Arc::clone(&observer));
+                    next
+                });
             }
             crate::observer::ObserverMode::Async => {
                 let capacity = self.async_observer_capacity;
@@ -9115,7 +9185,11 @@ impl StorageEngine {
                     sender: tx,
                     backpressure_count: Arc::new(AtomicU64::new(0)),
                 };
-                self.async_observers.write().push(state);
+                self.async_observers.rcu(|current| {
+                    let mut next = (**current).clone();
+                    next.push(state.clone());
+                    next
+                });
             }
         }
     }
@@ -9135,7 +9209,11 @@ impl StorageEngine {
             sender: tx,
             backpressure_count: Arc::new(AtomicU64::new(0)),
         };
-        self.async_observers.write().push(state);
+        self.async_observers.rcu(|current| {
+            let mut next = (**current).clone();
+            next.push(state.clone());
+            next
+        });
         rx
     }
 
@@ -9743,9 +9821,31 @@ impl StorageEngine {
         let Some(handle) = self.time_series_consolidators.write().remove(table_id) else {
             return;
         };
-        self.observers
-            .write()
-            .retain(|observer| !Arc::ptr_eq(observer, &handle.observer));
+        self.unregister_observer(&handle.observer);
+    }
+
+    fn unregister_observer(&self, removed: &Arc<dyn crate::observer::WriteObserver>) {
+        let previous = self.observers.rcu(|current| {
+            current
+                .iter()
+                .filter(|slot| !Arc::ptr_eq(&slot.observer, removed))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        // Retire every matching slot first, then wait. Older registry snapshots
+        // share these exact slots, so they cannot start work after retirement.
+        for slot in previous
+            .iter()
+            .filter(|slot| Arc::ptr_eq(&slot.observer, removed))
+        {
+            slot.retire();
+        }
+        for slot in previous
+            .iter()
+            .filter(|slot| Arc::ptr_eq(&slot.observer, removed))
+        {
+            slot.await_quiescence();
+        }
     }
 
     /// Registers an async observer and spawns an in-process drain task that
@@ -9817,8 +9917,12 @@ impl StorageEngine {
     /// Derived mutations produced by observers go through the commit log for
     /// durability and are written to the target table's memtable.
     fn dispatch_sync_observers(&self, table_id: &TableId, mutation: &Mutation) {
-        let observers = self.observers.read();
-        for obs in observers.iter() {
+        let observers = self.observers.load_full();
+        for slot in observers.iter() {
+            let Some(_in_flight) = slot.enter() else {
+                continue;
+            };
+            let obs = &slot.observer;
             if obs.mode() == crate::observer::ObserverMode::Sync && obs.watches_table(table_id) {
                 let derived = obs.on_write(table_id, mutation);
                 for dm in derived {
@@ -9850,12 +9954,12 @@ impl StorageEngine {
 
     fn has_observers_for_table(&self, table_id: &TableId) -> bool {
         self.observers
-            .read()
+            .load()
             .iter()
-            .any(|obs| obs.watches_table(table_id))
+            .any(|slot| slot.observer.watches_table(table_id))
             || self
                 .async_observers
-                .read()
+                .load()
                 .iter()
                 .any(|state| state.observer.watches_table(table_id))
     }
@@ -9892,7 +9996,7 @@ impl StorageEngine {
         table_id: &TableId,
         make_mutation: impl FnOnce() -> Mutation,
     ) {
-        let async_obs = self.async_observers.read();
+        let async_obs = self.async_observers.load_full();
         let mut interested = async_obs
             .iter()
             .filter(|state| state.observer.watches_table(table_id));
@@ -9932,9 +10036,9 @@ impl StorageEngine {
     }
 
     /// Publish the async-observer queue gauges from a caller that does NOT
-    /// already hold the observer lock (the drain loop, after applying a batch).
+    /// already own an observer snapshot (the drain loop, after applying a batch).
     fn publish_observer_queue_gauges(&self) {
-        let async_obs = self.async_observers.read();
+        let async_obs = self.async_observers.load_full();
         let (depth, capacity) = observer_queue_gauges(&async_obs, self.async_observer_capacity);
         crate::metrics::set_observer_queue(depth, capacity);
     }
@@ -9946,9 +10050,9 @@ impl StorageEngine {
     ///
     /// `apply_derived_mutation` writes straight to the commit log and the target
     /// memtable rather than calling `write`, so this cannot re-enter observer
-    /// dispatch. The caller holds `async_observers` read-locked across it, so an
-    /// observer that registers another observer from `derive_into` would
-    /// self-deadlock (the sync path has the same rule over `observers`).
+    /// dispatch. Dispatch owns an immutable subscriber snapshot, so callbacks
+    /// may register observers without retaining or waiting on a registry guard.
+    /// New subscribers join subsequent dispatches, never the in-flight snapshot.
     fn derive_inline_on_write_path(
         &self,
         observer: &dyn crate::observer::WriteObserver,
@@ -9972,7 +10076,7 @@ impl StorageEngine {
     /// `FERROSA_ASYNC_OBSERVER_QUEUE_CAPACITY`), so index maintenance is landing
     /// on the write path.
     pub fn observer_backpressure_count(&self) -> u64 {
-        let async_obs = self.async_observers.read();
+        let async_obs = self.async_observers.load_full();
         async_obs
             .iter()
             .map(|s| s.backpressure_count.load(Ordering::Relaxed))
@@ -17157,8 +17261,8 @@ impl StorageEngine {
             upload_manager,
             compaction_upload_manager,
             local_cache,
-            observers: RwLock::new(Vec::new()),
-            async_observers: RwLock::new(Vec::new()),
+            observers: ArcSwap::from_pointee(Vec::new()),
+            async_observers: ArcSwap::from_pointee(Vec::new()),
             time_series_consolidators: RwLock::new(HashMap::new()),
             time_series_runtime_settings: Arc::new(TimeSeriesRuntimeSettings::from_config(
                 &ConsolidationConfig::default(),
@@ -23368,6 +23472,213 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Vec::new()
         }
+    }
+
+    /// A callback may publish another observer without waiting on its own
+    /// registry read guard. The current dispatch keeps its original snapshot;
+    /// the newly published observer participates on the next write.
+    fn observer_registration_during_dispatch(mode: crate::observer::ObserverMode) {
+        use crate::observer::{ObserverMode, WriteObserver};
+        struct SnapshotObserver {
+            mode: ObserverMode,
+            calls: AtomicU64,
+            registration: Option<(
+                crossbeam_channel::Sender<()>,
+                crossbeam_channel::Receiver<()>,
+            )>,
+        }
+        impl WriteObserver for SnapshotObserver {
+            fn mode(&self) -> ObserverMode {
+                self.mode
+            }
+            fn tables(&self) -> Vec<TableId> {
+                vec![table_id()]
+            }
+            fn on_write(&self, _: &TableId, _: &Mutation) -> Vec<Mutation> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    if let Some((requested, completed)) = &self.registration {
+                        requested.send(()).unwrap();
+                        completed
+                            .recv_timeout(std::time::Duration::from_secs(2))
+                            .expect("observer registration blocked behind dispatch");
+                    }
+                }
+                Vec::new()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap(),
+        );
+        engine.register_table(test_schema()).unwrap();
+        let (requested_tx, requested_rx) = crossbeam_channel::bounded(1);
+        let (completed_tx, completed_rx) = crossbeam_channel::bounded(1);
+        let first = Arc::new(SnapshotObserver {
+            mode,
+            calls: AtomicU64::new(0),
+            registration: Some((requested_tx, completed_rx)),
+        });
+        let late = Arc::new(SnapshotObserver {
+            mode,
+            calls: AtomicU64::new(0),
+            registration: None,
+        });
+        // register_observer deliberately drops async receivers: the closed
+        // bounded queue exercises the real inline-fallback dispatch arm.
+        engine.register_observer(first.clone());
+        let registrar = {
+            let engine = engine.clone();
+            let late = late.clone();
+            std::thread::spawn(move || {
+                requested_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                engine.register_observer(late);
+                // If the old dispatch timed out, its read guard is now released.
+                // Still finish/join the thread before reporting that red.
+                let _ = completed_tx.send(());
+            })
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine
+                .write(
+                    &table_id(),
+                    &make_key("snapshot"),
+                    Arc::new(make_row(b"first", 1000)),
+                    1000,
+                )
+                .unwrap();
+        }));
+        registrar.join().unwrap();
+        assert!(
+            outcome.is_ok(),
+            "dispatch retained a registry guard across the callback"
+        );
+        assert_eq!(
+            late.calls.load(Ordering::Relaxed),
+            0,
+            "a newly registered observer must not join an in-flight snapshot"
+        );
+        engine
+            .write(
+                &table_id(),
+                &make_key("snapshot"),
+                Arc::new(make_row(b"second", 2000)),
+                2000,
+            )
+            .unwrap();
+        assert_eq!(first.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(late.calls.load(Ordering::Relaxed), 1);
+        let actual = engine
+            .read(&table_id(), &make_key("snapshot"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            actual.rows[0].cells[0].1.value.as_deref(),
+            Some(b"second".as_slice())
+        );
+    }
+
+    #[test]
+    fn sync_observer_can_register_during_dispatch() {
+        observer_registration_during_dispatch(crate::observer::ObserverMode::Sync);
+    }
+
+    #[test]
+    fn async_inline_observer_can_register_during_dispatch() {
+        observer_registration_during_dispatch(crate::observer::ObserverMode::Async);
+    }
+
+    #[test]
+    fn observer_removal_waits_for_in_flight_dispatch() {
+        use crate::observer::{ObserverMode, WriteObserver};
+        struct PausedObserver {
+            entered: crossbeam_channel::Sender<()>,
+            release: crossbeam_channel::Receiver<()>,
+            calls: AtomicU64,
+        }
+        impl WriteObserver for PausedObserver {
+            fn mode(&self) -> ObserverMode {
+                ObserverMode::Sync
+            }
+            fn tables(&self) -> Vec<TableId> {
+                vec![table_id()]
+            }
+            fn on_write(&self, _: &TableId, _: &Mutation) -> Vec<Mutation> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.entered.send(()).unwrap();
+                self.release
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+                Vec::new()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap(),
+        );
+        engine.register_table(test_schema()).unwrap();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let observer = Arc::new(PausedObserver {
+            entered: entered_tx,
+            release: release_rx,
+            calls: AtomicU64::new(0),
+        });
+        engine.register_observer(observer.clone());
+        let writer = {
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                engine
+                    .write(
+                        &table_id(),
+                        &make_key("retirement"),
+                        Arc::new(make_row(b"before", 1000)),
+                        1000,
+                    )
+                    .unwrap()
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let (removed_tx, removed_rx) = crossbeam_channel::bounded(1);
+        let remover = {
+            let engine = engine.clone();
+            let observer: Arc<dyn WriteObserver> = observer.clone();
+            std::thread::spawn(move || {
+                engine.unregister_observer(&observer);
+                removed_tx.send(()).unwrap();
+            })
+        };
+        let premature = removed_rx.recv_timeout(std::time::Duration::from_secs(1));
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        remover.join().unwrap();
+        assert!(
+            premature.is_err(),
+            "removal returned while an old callback could still derive writes"
+        );
+        removed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        engine
+            .write(
+                &table_id(),
+                &make_key("retirement"),
+                Arc::new(make_row(b"after", 2000)),
+                2000,
+            )
+            .unwrap();
+        assert_eq!(observer.calls.load(Ordering::Relaxed), 1);
+        let actual = engine
+            .read(&table_id(), &make_key("retirement"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            actual.rows[0].cells[0].1.value.as_deref(),
+            Some(b"after".as_slice())
+        );
     }
 
     #[test]
