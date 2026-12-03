@@ -1533,7 +1533,7 @@ fn apply_rotation_changes(
 /// the commit log onto a STALE persisted schema), the writer refuses the
 /// partition: `cell col_idx N is out of range (num_columns=M)`.
 ///
-/// See `specs/todo/bug-flush-cell-col-idx-out-of-range-audit-log.md`.
+/// See `specs/implemented/bug-flush-cell-col-idx-out-of-range-audit-log.md`.
 ///
 /// Memtable cells are in the FLAT ordinal space: statics at
 /// `0..static_columns.len()`, regulars after them (see
@@ -1567,6 +1567,36 @@ fn first_ordinal_outside_schema(
         }
     }
     None
+}
+
+/// Whether every flat ordinal of `bound` names the SAME column in `target`.
+///
+/// True only when the two schemas have identical static columns and
+/// `bound`'s regular columns are a name-and-type prefix of `target`'s, i.e.
+/// `target` only appended regular columns. A memtable replayed onto a stale
+/// bound schema can hold rows from BOTH sides of an `ALTER TABLE ADD`; only
+/// when the layouts agree on every shared ordinal can one schema encode all of
+/// them. A column that sorts before existing ones shifts their ordinals (see
+/// `specs/implemented/pre-alter-rows-stale-cell-ordinals.md`), and encoding the
+/// pre-ALTER rows under the shifted target would file their values under the
+/// wrong columns.
+fn target_preserves_bound_ordinals(bound: &TableSchema, target: &TableSchema) -> bool {
+    let same = |a: &ferrosa_common::schema::ColumnDefinition,
+                b: &ferrosa_common::schema::ColumnDefinition| {
+        a.name == b.name && a.type_name == b.type_name
+    };
+    bound.static_columns.len() == target.static_columns.len()
+        && bound
+            .static_columns
+            .iter()
+            .zip(&target.static_columns)
+            .all(|(a, b)| same(a, b))
+        && bound.regular_columns.len() <= target.regular_columns.len()
+        && bound
+            .regular_columns
+            .iter()
+            .zip(&target.regular_columns)
+            .all(|(a, b)| same(a, b))
 }
 
 /// One queued rotation and where to send its result.
@@ -5673,18 +5703,27 @@ impl<F: FlushTarget> TableStore<F> {
         // `update_table_schema`) can, encode under the target: that is the
         // schema the rows were actually written with.
         //
+        // The target is used ONLY when it keeps every bound ordinal meaning the
+        // same column (`target_preserves_bound_ordinals`): a replayed memtable
+        // can hold pre-ALTER rows too, and a column that sorts before existing
+        // ones shifts their ordinals, so encoding those rows under the target
+        // would file their values under the wrong columns. That case keeps the
+        // bound schema and the writer refuses loudly; nothing is dropped.
+        //
         // The scan only runs when the rotation actually changed the schema
         // (`flush_schema != target_schema`): an ordinary flush, or one whose
         // rotation changed only the catalog or nothing at all, is bound to the
         // target and cannot mismatch.
-        // See specs/todo/bug-flush-cell-col-idx-out-of-range-audit-log.md.
+        // See specs/implemented/bug-flush-cell-col-idx-out-of-range-audit-log.md.
         let (flush_schema, flush_catalog) = if Arc::ptr_eq(&bound_schema, target_schema) {
             (Arc::clone(&bound_schema), Arc::clone(&bound_catalog))
         } else {
             match first_ordinal_outside_schema(&partitions, &bound_schema) {
                 None => (Arc::clone(&bound_schema), Arc::clone(&bound_catalog)),
                 Some((idx, num_columns)) => {
-                    if first_ordinal_outside_schema(&partitions, target_schema).is_none() {
+                    if first_ordinal_outside_schema(&partitions, target_schema).is_none()
+                        && target_preserves_bound_ordinals(&bound_schema, target_schema)
+                    {
                         tracing::warn!(
                             keyspace = %bound_schema.keyspace,
                             table = %bound_schema.table,
@@ -5699,9 +5738,11 @@ impl<F: FlushTarget> TableStore<F> {
                         );
                         (Arc::clone(target_schema), Arc::clone(target_catalog))
                     } else {
-                        // Neither schema holds the rows. Keep the bound schema
-                        // so the writer's bounds check refuses loudly and names
-                        // the partition, and report the mismatch here with both
+                        // No schema encodes every row correctly: either the
+                        // target cannot hold them either, or it shifts the bound
+                        // schema's ordinals. Keep the bound schema so the
+                        // writer's bounds check refuses loudly and names the
+                        // partition, and report the mismatch here with both
                         // sides so the failure is not a bare col_idx number.
                         tracing::error!(
                             keyspace = %bound_schema.keyspace,
@@ -5710,8 +5751,11 @@ impl<F: FlushTarget> TableStore<F> {
                             bound_columns = num_columns,
                             target_columns = target_schema.static_columns.len()
                                 + target_schema.regular_columns.len(),
-                            "flush: a row carries a cell ordinal that fits neither the memtable's \
-                             bound schema nor the target schema; no schema can encode it"
+                            target_preserves_ordinals =
+                                target_preserves_bound_ordinals(&bound_schema, target_schema),
+                            "flush: a row carries a cell ordinal past the memtable's bound schema, \
+                             and the target schema either cannot hold it or shifts the bound \
+                             schema's ordinals; no schema encodes every row correctly"
                         );
                         (Arc::clone(&bound_schema), Arc::clone(&bound_catalog))
                     }

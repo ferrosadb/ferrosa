@@ -135,4 +135,26 @@ edge) and recovery once (`ferrosa/src/supervisor.rs`).
 - `an_unencodable_row_still_fails_loud_naming_the_table_and_both_schemas` —
   proves the bounds check is kept and the error names the table and both
   column counts.
+- `replayed_mixed_rows_with_appended_column_flush_and_survive_a_second_restart`
+  — one replayed memtable holding BOTH a pre-ALTER and a post-ALTER row; the
+  added column sorts last. Both rows read back with their own values after the
+  recovery flush and again after a second restart (nothing dropped from the
+  memtable or the commit log).
+- `replayed_mixed_rows_with_shifted_ordinals_refuse_rather_than_misattribute`
+  — the same, but the added column sorts FIRST, so the flat ordinals shift.
+
+**Ordinal-compatibility guard (review, 2026-12-03).** The first cut of the fix
+chose the target schema whenever it could hold every ordinal. Regular columns
+are sorted by name (`ferrosa-schema/src/convert.rs`), so `ADD a` to `(m, n)`
+gives `(a, m, n)`: a replayed memtable that also holds pre-ALTER rows would
+encode their `m` value as `a` — the misattribution
+`specs/implemented/pre-alter-rows-stale-cell-ordinals.md` fixed on the live
+path. `flush_sealed` now uses the target only when
+`target_preserves_bound_ordinals` holds (identical statics; bound regulars a
+name-and-type prefix of the target's). Otherwise it keeps the bound schema and
+the writer refuses loudly, as before the fix; the rows stay in the memtable and
+the commit log. The shifted test was red against the first cut (the flush
+succeeded and misfiled the value) and is green with the guard. Re-encoding a
+shifted mixed memtable correctly needs a per-row schema identity in the commit
+log; that is tracked separately on the board.
 

@@ -2,7 +2,7 @@
 //! against a STALE persisted table schema must still flush, and the added
 //! column must read back.
 //!
-//! Field shape (`specs/todo/bug-flush-cell-col-idx-out-of-range-audit-log.md`):
+//! Field shape (`specs/implemented/bug-flush-cell-col-idx-out-of-range-audit-log.md`):
 //! three nodes restarted onto a binary, replayed their commit log, and every
 //! flush of `agent_memory.audit_log` failed forever with
 //! `cell col_idx 5 is out of range (num_columns=4)`. The rows had been written
@@ -143,10 +143,25 @@ fn row(cells: &[(u16, &[u8])], ts: i64) -> Row {
     }
 }
 
+/// The same table after `ALTER TABLE ... ADD a text`. `a` sorts BEFORE `m`
+/// and `n`, so the flat ordinals SHIFT: `a`=0, `m`=1, `n`=2. A pre-ALTER row's
+/// `m`=0 means `a` under this schema, so the two layouts are NOT
+/// ordinal-compatible.
+fn post_alter_schema_sorting_first(table: &str) -> TableSchema {
+    let mut schema = pre_alter_schema(table);
+    schema.regular_columns.insert(0, column("a", UTF8));
+    schema
+}
+
 /// Write a stale `storage-schema.json` holding the pre-ALTER table, the way an
 /// older binary (or a crash before the post-ALTER persist) leaves it.
 fn write_stale_storage_schema(dir: &Path, table: &str) {
-    let stale = vec![pre_alter_schema(table)];
+    write_storage_schema(dir, pre_alter_schema(table));
+}
+
+/// Write `storage-schema.json` holding exactly `schema`.
+fn write_storage_schema(dir: &Path, schema: TableSchema) {
+    let stale = vec![schema];
     let bytes = serde_json::to_vec_pretty(&stale).unwrap();
     std::fs::write(dir.join("storage-schema.json"), bytes).unwrap();
     // A stale registry `schema.json` is the same hazard; make sure `open` reads
@@ -296,6 +311,137 @@ fn replayed_post_alter_rows_flush_against_the_stale_file_schema() {
     assert!(
         cells.iter().any(|(idx, v)| *idx == 0 && v == b"m1"),
         "the replayed original columns must also survive; got {cells:?}"
+    );
+}
+
+/// Leave a commit log whose ONE replayed memtable holds both a pre-ALTER row
+/// (`k1`: `m`, `n` at ordinals 0, 1) and a post-ALTER row (`k2`, whose cells
+/// are at `post_cells`), with the persisted schema file stale (pre-ALTER).
+/// Neither row is flushed, so restart replays both into a memtable bound to
+/// the stale schema.
+fn leave_mixed_commit_log(dir: &Path, table: &str, post_cells: &[(u16, &[u8])]) {
+    let engine = engine(dir);
+    let tid = TableId::new("ks", table);
+    engine.register_table(pre_alter_schema(table)).unwrap();
+    engine
+        .write(
+            &tid,
+            &key("k1"),
+            Arc::new(row(&[(0, b"m0"), (1, b"n0")], 1000)),
+            1000,
+        )
+        .unwrap();
+    // The post-ALTER row reaches the WAL under the pre-ALTER registration, the
+    // way a lagging replica or an older binary leaves it: the memtable's
+    // per-cell validator skips an ordinal past the schema.
+    engine
+        .write(&tid, &key("k2"), Arc::new(row(post_cells, 2000)), 2000)
+        .unwrap();
+    engine.force_commit_log_sync().unwrap();
+    drop(engine);
+    write_stale_storage_schema(dir, table);
+}
+
+/// The restart/replay variant with BOTH generations of row in one memtable,
+/// where the added column sorts LAST so every pre-ALTER ordinal means the same
+/// column under the target schema. The flush must encode under the target,
+/// both rows must read back with their own values, and both must survive a
+/// second restart (the data reached an SSTable or is still replayable: nothing
+/// in the memtable or the commit log was dropped).
+#[test]
+fn replayed_mixed_rows_with_appended_column_flush_and_survive_a_second_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = "mixed_append";
+    let tid = TableId::new("ks", table);
+    leave_mixed_commit_log(dir.path(), table, &[(0, b"m1"), (1, b"n1"), (2, b"z1")]);
+
+    {
+        let engine = reopen(dir.path());
+        engine
+            .update_table_schema(&tid, post_alter_schema(table))
+            .expect("an appended column keeps every pre-ALTER ordinal valid under the target");
+        engine.flush(&tid).expect("a later flush must also succeed");
+        assert_eq!(
+            read_cells(&engine, &tid, "k1"),
+            vec![(0, b"m0".to_vec()), (1, b"n0".to_vec())],
+            "the pre-ALTER row must keep m and n"
+        );
+        assert_eq!(
+            read_cells(&engine, &tid, "k2"),
+            vec![
+                (0, b"m1".to_vec()),
+                (1, b"n1".to_vec()),
+                (2, b"z1".to_vec())
+            ],
+            "the post-ALTER row must keep m, n and the added z"
+        );
+    }
+
+    // Second restart, now from a CURRENT schema file.
+    write_storage_schema(dir.path(), post_alter_schema(table));
+    let engine = reopen(dir.path());
+    assert_eq!(
+        read_cells(&engine, &tid, "k1"),
+        vec![(0, b"m0".to_vec()), (1, b"n0".to_vec())],
+        "k1 must survive the second restart"
+    );
+    assert_eq!(
+        read_cells(&engine, &tid, "k2"),
+        vec![
+            (0, b"m1".to_vec()),
+            (1, b"n1".to_vec()),
+            (2, b"z1".to_vec())
+        ],
+        "k2 must survive the second restart"
+    );
+}
+
+/// The same mixed memtable, but the added column `a` sorts FIRST, so the flat
+/// ordinals shift (`specs/implemented/pre-alter-rows-stale-cell-ordinals.md`).
+/// The target schema "fits" every ordinal, yet encoding the pre-ALTER row under
+/// it would silently file `m0` under `a`. No single schema encodes this
+/// memtable correctly, so the flush must REFUSE loudly through the writer's
+/// bounds check, and the rows must stay in the memtable and the commit log.
+#[test]
+fn replayed_mixed_rows_with_shifted_ordinals_refuse_rather_than_misattribute() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = "mixed_shift";
+    let tid = TableId::new("ks", table);
+    leave_mixed_commit_log(dir.path(), table, &[(0, b"a1"), (1, b"m1"), (2, b"n1")]);
+
+    {
+        let engine = reopen(dir.path());
+        let err = engine
+            .update_table_schema(&tid, post_alter_schema_sorting_first(table))
+            .expect_err("a target whose ordinals shifted must not be used to encode old rows");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("out of range") && msg.contains("ks.mixed_shift"),
+            "the refusal must be the writer's bounds check, naming the table; got: {msg}"
+        );
+        assert_eq!(
+            read_cells(&engine, &tid, "k1"),
+            vec![(0, b"m0".to_vec()), (1, b"n0".to_vec())],
+            "the refused rows must stay readable in the memtable, unaltered"
+        );
+    }
+
+    // Nothing was dropped from the commit log: a restart replays both rows.
+    write_stale_storage_schema(dir.path(), table);
+    let engine = reopen(dir.path());
+    assert_eq!(
+        read_cells(&engine, &tid, "k1"),
+        vec![(0, b"m0".to_vec()), (1, b"n0".to_vec())],
+        "k1 must still replay from the commit log"
+    );
+    assert_eq!(
+        read_cells(&engine, &tid, "k2"),
+        vec![
+            (0, b"a1".to_vec()),
+            (1, b"m1".to_vec()),
+            (2, b"n1".to_vec())
+        ],
+        "k2 must still replay from the commit log"
     );
 }
 
