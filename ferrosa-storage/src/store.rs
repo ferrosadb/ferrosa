@@ -1523,6 +1523,52 @@ fn apply_rotation_changes(
     )
 }
 
+/// Whether every cell ordinal in `partitions` fits `schema`, and the smallest
+/// offending ordinal if not.
+///
+/// A flush builds its SSTable `SerializationHeader` from the schema a sealed
+/// memtable was BOUND to and encodes the memtable's rows against it. If the
+/// rows carry a cell ordinal past that schema's columns (a column added by an
+/// `ALTER TABLE ADD` after the memtable was bound, or a memtable replayed from
+/// the commit log onto a STALE persisted schema), the writer refuses the
+/// partition: `cell col_idx N is out of range (num_columns=M)`.
+///
+/// See `specs/todo/bug-flush-cell-col-idx-out-of-range-audit-log.md`.
+///
+/// Memtable cells are in the FLAT ordinal space: statics at
+/// `0..static_columns.len()`, regulars after them (see
+/// `crate::ordinal_space`). So a clustered row's regular cells are valid up to
+/// `static_columns.len() + regular_columns.len()`, and a static row's cells up
+/// to `static_columns.len()`. This mirrors exactly what the writer refuses
+/// after `flat_into_sstable_space`. Returns the first offending
+/// `(col_idx, flat_column_count)` so the caller can name the mismatch loudly.
+fn first_ordinal_outside_schema(
+    partitions: &[Partition],
+    schema: &TableSchema,
+) -> Option<(u16, usize)> {
+    let num_static = schema.static_columns.len();
+    let flat_columns = num_static + schema.regular_columns.len();
+    let over = |cells: &[(u16, ferrosa_common::CellValue)], cap: usize| {
+        cells
+            .iter()
+            .map(|(idx, _)| *idx)
+            .find(|idx| usize::from(*idx) >= cap)
+    };
+    for partition in partitions {
+        if let Some(static_row) = &partition.static_row {
+            if let Some(idx) = over(&static_row.cells, num_static) {
+                return Some((idx, num_static));
+            }
+        }
+        for row in &partition.rows {
+            if let Some(idx) = over(&row.cells, flat_columns) {
+                return Some((idx, flat_columns));
+            }
+        }
+    }
+    None
+}
+
 /// One queued rotation and where to send its result.
 struct RotationRequest {
     kind: RotationKind,
@@ -5549,9 +5595,32 @@ impl<F: FlushTarget> TableStore<F> {
         }
         let mut outcome = FlushOutcome::NothingToFlush;
         for memtable in &sealed {
-            if self.flush_sealed(memtable, &target_catalog, &target_schema, total_start)?
-                == FlushOutcome::Published
-            {
+            let published = self
+                .flush_sealed(memtable, &target_catalog, &target_schema, total_start)
+                .map_err(|e| {
+                    // Name the table and both column counts on the error the
+                    // caller logs. On its own the writer's message is a bare
+                    // `cell col_idx N is out of range (num_columns=M)` with no
+                    // table, which made the field failure hard to place. Each
+                    // retry re-derives a message that must agree with the prior
+                    // one, so the reader can confirm the same memtable is
+                    // stuck rather than a new one.
+                    let bound = Arc::clone(&memtable.bound.schema);
+                    ferrosa_common::Error::InvalidData(format!(
+                        "flush {}.{}: memtable bound to schema with {} column(s) \
+                         ({} static + {} regular); rotation target schema has {} column(s) \
+                         ({} static + {} regular): {e}",
+                        bound.keyspace,
+                        bound.table,
+                        bound.static_columns.len() + bound.regular_columns.len(),
+                        bound.static_columns.len(),
+                        bound.regular_columns.len(),
+                        target_schema.static_columns.len() + target_schema.regular_columns.len(),
+                        target_schema.static_columns.len(),
+                        target_schema.regular_columns.len(),
+                    ))
+                })?;
+            if published == FlushOutcome::Published {
                 outcome = FlushOutcome::Published;
             }
         }
@@ -5571,11 +5640,11 @@ impl<F: FlushTarget> TableStore<F> {
         let old_active = Arc::clone(&sealed.memtable);
         let old_indexes = Arc::clone(&sealed.bound);
         let old_vector_indexes = Arc::clone(&sealed.vector_indexes);
-        // The schema and catalog the memtable's rows were written under. The
-        // flush serializes with these even if an ALTER has replaced them: the
-        // rows still carry the old ordinals.
-        let flush_schema = Arc::clone(&sealed.bound.schema);
-        let flush_catalog = Arc::clone(&sealed.bound.catalog);
+        // The schema and catalog the memtable was BOUND to when it took
+        // writes. The flush normally serializes with these even if an ALTER has
+        // replaced them, because the rows carry the bound schema's ordinals.
+        let bound_schema = Arc::clone(&sealed.bound.schema);
+        let bound_catalog = Arc::clone(&sealed.bound.catalog);
 
         // Snapshot the sealed memtable.
         let phase_start = Instant::now();
@@ -5590,6 +5659,65 @@ impl<F: FlushTarget> TableStore<F> {
             crate::metrics::FlushPhase::SnapshotMemtable,
             phase_start.elapsed(),
         );
+
+        // The rows must encode against the schema this flush writes their
+        // SSTable under. A memtable can be bound to a STALE schema while its
+        // rows carry newer ordinals: recovery replays a post-`ALTER TABLE ADD`
+        // commit log into a table registered from an out-of-date persisted
+        // schema file, so the memtable is bound to the pre-ALTER layout while
+        // the rows were encoded with the post-ALTER one. Encoding against the
+        // bound schema makes the writer refuse every such partition
+        // (`cell col_idx N is out of range`), wedging the table's flushes for
+        // good. When the bound schema cannot hold the rows but the rotation's
+        // TARGET schema (the committed one a recovering state machine hands to
+        // `update_table_schema`) can, encode under the target: that is the
+        // schema the rows were actually written with.
+        //
+        // The scan only runs when the rotation actually changed the schema
+        // (`flush_schema != target_schema`): an ordinary flush, or one whose
+        // rotation changed only the catalog or nothing at all, is bound to the
+        // target and cannot mismatch.
+        // See specs/todo/bug-flush-cell-col-idx-out-of-range-audit-log.md.
+        let (flush_schema, flush_catalog) = if Arc::ptr_eq(&bound_schema, target_schema) {
+            (Arc::clone(&bound_schema), Arc::clone(&bound_catalog))
+        } else {
+            match first_ordinal_outside_schema(&partitions, &bound_schema) {
+                None => (Arc::clone(&bound_schema), Arc::clone(&bound_catalog)),
+                Some((idx, num_columns)) => {
+                    if first_ordinal_outside_schema(&partitions, target_schema).is_none() {
+                        tracing::warn!(
+                            keyspace = %bound_schema.keyspace,
+                            table = %bound_schema.table,
+                            col_idx = idx,
+                            stale_columns = num_columns,
+                            target_columns = target_schema.static_columns.len()
+                                + target_schema.regular_columns.len(),
+                            "flush: the memtable's bound schema cannot hold its rows (a column \
+                             added after it was bound, e.g. a post-ALTER commit log replayed onto \
+                             a stale persisted schema); encoding under the target schema the rows \
+                             were written with"
+                        );
+                        (Arc::clone(target_schema), Arc::clone(target_catalog))
+                    } else {
+                        // Neither schema holds the rows. Keep the bound schema
+                        // so the writer's bounds check refuses loudly and names
+                        // the partition, and report the mismatch here with both
+                        // sides so the failure is not a bare col_idx number.
+                        tracing::error!(
+                            keyspace = %bound_schema.keyspace,
+                            table = %bound_schema.table,
+                            col_idx = idx,
+                            bound_columns = num_columns,
+                            target_columns = target_schema.static_columns.len()
+                                + target_schema.regular_columns.len(),
+                            "flush: a row carries a cell ordinal that fits neither the memtable's \
+                             bound schema nor the target schema; no schema can encode it"
+                        );
+                        (Arc::clone(&bound_schema), Arc::clone(&bound_catalog))
+                    }
+                }
+            }
+        };
 
         let total_rows: usize = partitions.iter().map(|p| p.rows.len()).sum();
         tracing::debug!(
