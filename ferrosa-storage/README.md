@@ -789,6 +789,18 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   preserves the write-time cell ordinals; reads and index backfills remap those
   physical ordinals through the per-SSTable header instead of interpreting old
   rows against the new layout.
+  A flush normally encodes a sealed memtable under the schema it was BOUND to,
+  because its rows carry that schema's ordinals. Recovery is the exception:
+  `open` registers tables from the persisted schema file before replaying the
+  commit log, so a node that restarts with a STALE field (a pre-ALTER table
+  from an older binary or a pre-persist crash) replays post-ALTER rows into a
+  memtable bound to the pre-ALTER layout. When the bound schema cannot hold the
+  rows' cell ordinals but the rotation's target (post-ALTER) schema can,
+  `flush_sealed` encodes under the target, so the recovered rows reach an
+  SSTable intact and the added column reads back. A row that fits NEITHER
+  schema still fails loud (the writer's `col_idx` bounds check is kept), and
+  the error names the table and both schemas' column counts. See
+  `specs/implemented/bug-flush-cell-col-idx-out-of-range-audit-log.md`.
   Boot-time
   `reload_indexes_from_system_schema(&PartitionKeyColumns)` returns an
   `IndexReloadOutcome` (`restored`/`skipped`); unresolvable rows emit one

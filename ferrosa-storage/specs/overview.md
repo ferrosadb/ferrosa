@@ -182,7 +182,12 @@ volume or changing query results.
    filtered-predicate clauses) through the old schema's column name, flushes
    dirty pre-ALTER rows under their old serialization header and publishes the
    new schema in the same memtable rotation, and index backfills remap current
-   column ordinals through each SSTable's stored header (ST-16).
+   column ordinals through each SSTable's stored header (ST-16). A flush that
+   finds a sealed memtable whose BOUND schema cannot hold its rows (recovery
+   replayed a post-ALTER commit log onto a stale persisted schema) encodes under
+   the rotation's target schema instead, so recovered rows reach an SSTable
+   intact; a row that fits neither schema still fails loud, naming the table and
+   both column counts.
 8. **Malformed data is quarantined, not dropped or crashed on.** A row that
    fails cell/clustering validation at flush/replay is written to a durable
    `quarantine/*.jsonl` and the counter `FLUSH_QUARANTINED_ROWS_TOTAL`
