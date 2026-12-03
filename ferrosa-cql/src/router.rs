@@ -25,6 +25,7 @@ use futures::StreamExt;
 use indexmap::IndexMap;
 use sha2::{Digest, Sha256};
 
+use crate::clustering_read_order::ClusteringReadOrder;
 use ferrosa_cluster::consistency::ConsistencyLevel;
 use ferrosa_cluster::pair::ddl::DdlOperation;
 use ferrosa_cluster::{DdlPath, WritePath};
@@ -650,6 +651,13 @@ fn safe_partition_key_filter_row_limit(
     if count_only_select || !s.order_by.is_empty() {
         return None;
     }
+    // Storage caps a partition's rows in ASCENDING clustering order. For a
+    // table declaring any DESC column that cap keeps the wrong end of the
+    // partition (`LIMIT 1` would return the oldest row, not the newest), so
+    // the whole partition is read and the declared order applied first.
+    if !ClusteringReadOrder::of_table(table_meta).is_storage_order() {
+        return None;
+    }
     let limit = s.limit.as_ref()?.as_literal()? as usize;
     if limit == 0 || s.where_clauses.is_empty() {
         return None;
@@ -1179,6 +1187,9 @@ struct PartitionRowContext<'a> {
     pk_indices: &'a [usize],
     ck_indices: &'a [usize],
     storage_to_table: &'a [usize],
+    /// The table's declared clustering order: rows are emitted in it, and a
+    /// page cursor is compared in it.
+    clustering_order: &'a ClusteringReadOrder,
 }
 
 struct SelectPredicateContext<'a> {
@@ -1250,14 +1261,19 @@ fn filter_rows_by_select_predicates(
 }
 
 async fn extend_rows_from_partitions(
-    partitions: &[ferrosa_sstable::types::Partition],
+    partitions: &mut [ferrosa_sstable::types::Partition],
     all_rows: &mut Vec<Vec<Option<CqlValue>>>,
-    all_col_names: &[String],
-    all_col_types: &[CqlType],
-    pk_indices: &[usize],
-    ck_indices: &[usize],
-    storage_to_table: &[usize],
+    row_context: PartitionRowContext<'_>,
 ) -> Result<(), CqlError> {
+    let PartitionRowContext {
+        all_col_names,
+        all_col_types,
+        pk_indices,
+        ck_indices,
+        storage_to_table,
+        clustering_order,
+    } = row_context;
+    clustering_order.order_partitions(partitions);
     for (idx, partition) in partitions.iter().enumerate() {
         let mut prows = bridge::partition_to_rows_with_storage_mapping(
             partition,
@@ -1285,14 +1301,19 @@ async fn extend_rows_from_partitions(
 /// projections) are served from a result cursor instead
 /// ([`serve_result_cursor`]).
 async fn extend_rows_from_partition_stream(
-    mut stream: ferrosa_cluster::write_path::PartitionResultStream,
+    stream: ferrosa_cluster::write_path::PartitionResultStream,
     all_rows: &mut Vec<Vec<Option<CqlValue>>>,
-    all_col_names: &[String],
-    all_col_types: &[CqlType],
-    pk_indices: &[usize],
-    ck_indices: &[usize],
-    storage_to_table: &[usize],
+    row_context: PartitionRowContext<'_>,
 ) -> Result<(), CqlError> {
+    let PartitionRowContext {
+        all_col_names,
+        all_col_types,
+        pk_indices,
+        ck_indices,
+        storage_to_table,
+        clustering_order,
+    } = row_context;
+    let mut stream = clustering_order.order_stream(stream);
     let mut processed_partitions = 0usize;
     while let Some(partition) = stream.next().await {
         let partition = partition?;
@@ -2339,18 +2360,21 @@ async fn build_result_cursor(
 
     let mut sorter = ExternalSorter::new(spool.path(), order.clone(), threshold);
     let mut kept: u64 = 0;
-    let mut stream = instrument_full_scan_rows(
-        q.state
-            .write_path
-            .load()
-            .range_read_stream_all_with(
-                q.table_id,
-                q.row_limit,
-                q.ctx.consistency,
-                q.table_strategy,
-            )
-            .await?,
-    );
+    let mut stream = q
+        .rows
+        .clustering_order
+        .order_stream(instrument_full_scan_rows(
+            q.state
+                .write_path
+                .load()
+                .range_read_stream_all_with(
+                    q.table_id,
+                    q.row_limit,
+                    q.ctx.consistency,
+                    q.table_strategy,
+                )
+                .await?,
+        ));
     let mut processed_partitions = 0usize;
     'scan: while let Some(partition) = stream.next().await {
         let partition = partition?;
@@ -2497,7 +2521,7 @@ struct StreamedPage {
 /// the union of all pages equals the whole scan with no gaps or duplicates,
 /// including a wide partition that spans pages.
 async fn collect_page_from_partition_stream(
-    mut stream: ferrosa_cluster::write_path::PartitionResultStream,
+    stream: ferrosa_cluster::write_path::PartitionResultStream,
     bound: crate::paging::ScanBound,
     resume: Option<StreamResumeCursor>,
     row_context: PartitionRowContext<'_>,
@@ -2528,6 +2552,8 @@ async fn collect_page_from_partition_stream(
     // row proves a continuation is needed.
     let mut more_rows_remain = false;
     let mut processed_partitions = 0usize;
+    let order = row_context.clustering_order;
+    let mut stream = order.order_stream(stream);
 
     'outer: while let Some(partition) = stream.next().await {
         let partition = partition?;
@@ -2542,9 +2568,11 @@ async fn collect_page_from_partition_stream(
             |pk_bytes, clustering, output_row| {
                 // Skip rows already returned on a previous page. Only applies to
                 // the partition the cursor stopped in; once we pass it (or land in
-                // a later partition), nothing is skipped.
+                // a later partition), nothing is skipped. "Already returned" is
+                // judged in the table's declared clustering order.
                 if let Some(ref cur) = resume {
-                    if pk_bytes == cur.partition_key.as_slice() && clustering <= cur.clustering_key
+                    if pk_bytes == cur.partition_key.as_slice()
+                        && !order.is_after(&clustering, &cur.clustering_key)
                     {
                         return ControlFlow::Continue(());
                     }
@@ -2689,7 +2717,7 @@ async fn collect_distinct_partition_page_from_stream(
 }
 
 async fn collect_filtered_page_from_partition_stream(
-    mut stream: ferrosa_cluster::write_path::PartitionResultStream,
+    stream: ferrosa_cluster::write_path::PartitionResultStream,
     bound: crate::paging::ScanBound,
     resume: Option<StreamResumeCursor>,
     row_context: PartitionRowContext<'_>,
@@ -2723,6 +2751,8 @@ async fn collect_filtered_page_from_partition_stream(
     let mut last_ck: Vec<u8> = Vec::new();
     let mut more_rows_remain = false;
     let mut processed_partitions = 0usize;
+    let order = row_context.clustering_order;
+    let mut stream = order.order_stream(stream);
 
     'outer: while let Some(partition) = stream.next().await {
         let partition = partition?;
@@ -2737,7 +2767,8 @@ async fn collect_filtered_page_from_partition_stream(
             row_context.storage_to_table,
             |pk_bytes, clustering, output_row| {
                 if let Some(ref cur) = resume {
-                    if pk_bytes == cur.partition_key.as_slice() && clustering <= cur.clustering_key
+                    if pk_bytes == cur.partition_key.as_slice()
+                        && !order.is_after(&clustering, &cur.clustering_key)
                     {
                         return ControlFlow::Continue(());
                     }
@@ -5845,6 +5876,12 @@ async fn route_prepared_select_fast_inner(
     }) {
         return None;
     }
+    // This path emits the partition's rows as storage holds them (ascending)
+    // and pushes LIMIT into storage. A table declaring a DESC clustering
+    // column is served by the general SELECT path, which applies its order.
+    if !ClusteringReadOrder::of_table(table_meta).is_storage_order() {
+        return None;
+    }
 
     let opcode = CqlOpcode::Select;
     let _guard = if state.query_tracker.enabled() {
@@ -6728,6 +6765,9 @@ async fn route_select_user_table_inner(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let storage_to_table = storage_to_table_indices(table_meta);
+    // The declared CLUSTERING ORDER BY. Storage is ascending; every source of
+    // partitions below hands its rows through this before they become rows.
+    let clustering_order = ClusteringReadOrder::of_table(table_meta);
     let table_id = TableId::new(&table_meta.keyspace, &table_meta.name);
     // User-defined functions in the projection, resolved once: the result
     // cursor and the generic tail both project with them.
@@ -6918,6 +6958,7 @@ async fn route_select_user_table_inner(
                             &row.clustering,
                         ))
                     });
+                    clustering_order.order_rows(&mut partition.rows);
                     let mut prows = bridge::partition_to_rows_with_storage_mapping(
                         &partition,
                         &all_col_names,
@@ -7285,6 +7326,8 @@ async fn route_select_user_table_inner(
                 .into_iter()
                 .collect()
         };
+        let mut partitions = partitions;
+        clustering_order.order_partitions(&mut partitions);
         let mut pk_rows = Vec::new();
         for partition in &partitions {
             pk_rows.extend(bridge::partition_to_rows_with_storage_mapping(
@@ -7536,15 +7579,19 @@ async fn route_select_user_table_inner(
                 "ANN OF served from vector index consult (no full scan)"
             );
 
+            let mut partitions = partitions;
             let mut ann_rows = Vec::new();
             extend_rows_from_partitions(
-                &partitions,
+                &mut partitions,
                 &mut ann_rows,
-                &all_col_names,
-                &all_col_types,
-                &pk_indices,
-                &ck_indices,
-                &storage_to_table,
+                PartitionRowContext {
+                    all_col_names: &all_col_names,
+                    all_col_types: &all_col_types,
+                    pk_indices: &pk_indices,
+                    ck_indices: &ck_indices,
+                    storage_to_table: &storage_to_table,
+                    clustering_order: &clustering_order,
+                },
             )
             .await?;
             ann_rows
@@ -7602,6 +7649,7 @@ async fn route_select_user_table_inner(
                                 pk_indices: &pk_indices,
                                 ck_indices: &ck_indices,
                                 storage_to_table: &storage_to_table,
+                                clustering_order: &clustering_order,
                             },
                             SelectPredicateContext {
                                 statement: s,
@@ -7620,15 +7668,19 @@ async fn route_select_user_table_inner(
                             paging_state: None,
                         });
                     }
+                    let mut partitions = partitions;
                     let mut all_rows = Vec::new();
                     extend_rows_from_partitions(
-                        &partitions,
+                        &mut partitions,
                         &mut all_rows,
-                        &all_col_names,
-                        &all_col_types,
-                        &pk_indices,
-                        &ck_indices,
-                        &storage_to_table,
+                        PartitionRowContext {
+                            all_col_names: &all_col_names,
+                            all_col_types: &all_col_types,
+                            pk_indices: &pk_indices,
+                            ck_indices: &ck_indices,
+                            storage_to_table: &storage_to_table,
+                            clustering_order: &clustering_order,
+                        },
                     )
                     .await?;
                     filter_rows_by_select_predicates(
@@ -7725,12 +7777,17 @@ async fn route_select_user_table_inner(
                             .index_read_stream(&table_id, index_name, &index_key, after.as_ref())
                             .await?,
                     );
+                    // Index results arrive and resume in INDEX order (the
+                    // cursor is an index row position), so they are not
+                    // regrouped into clustering order here.
+                    let index_order = ClusteringReadOrder::from_orders([]);
                     let row_context = PartitionRowContext {
                         all_col_names: &all_col_names,
                         all_col_types: &all_col_types,
                         pk_indices: &pk_indices,
                         ck_indices: &ck_indices,
                         storage_to_table: &storage_to_table,
+                        clustering_order: &index_order,
                     };
                     let predicate_context = SelectPredicateContext {
                         statement: s,
@@ -7821,12 +7878,15 @@ async fn route_select_user_table_inner(
                     )
                     .await?;
 
+                    // Index order, as for a single index (see above).
+                    let index_order = ClusteringReadOrder::from_orders([]);
                     let row_context = PartitionRowContext {
                         all_col_names: &all_col_names,
                         all_col_types: &all_col_types,
                         pk_indices: &pk_indices,
                         ck_indices: &ck_indices,
                         storage_to_table: &storage_to_table,
+                        clustering_order: &index_order,
                     };
                     let predicate_context = SelectPredicateContext {
                         statement: s,
@@ -8008,6 +8068,7 @@ async fn route_select_user_table_inner(
                                 pk_indices: &pk_indices,
                                 ck_indices: &ck_indices,
                                 storage_to_table: &storage_to_table,
+                                clustering_order: &clustering_order,
                             },
                         )
                         .await?;
@@ -8041,7 +8102,12 @@ async fn route_select_user_table_inner(
                                             cur.partition_key.as_slice(),
                                         ),
                                     ),
-                                    clustering: Some(cur.clustering_key.clone()),
+                                    // Storage skips the delivered prefix in
+                                    // ASCENDING order; for any other declared
+                                    // order the collector skips it instead.
+                                    clustering: clustering_order
+                                        .is_storage_order()
+                                        .then(|| cur.clustering_key.clone()),
                                 });
 
                         // The gate above guarantees `where_clauses.is_empty()`, so a
@@ -8085,6 +8151,7 @@ async fn route_select_user_table_inner(
                                 pk_indices: &pk_indices,
                                 ck_indices: &ck_indices,
                                 storage_to_table: &storage_to_table,
+                                clustering_order: &clustering_order,
                             },
                             progress.remaining_limit(),
                         )
@@ -8136,7 +8203,12 @@ async fn route_select_user_table_inner(
                                             cur.partition_key.as_slice(),
                                         ),
                                     ),
-                                    clustering: Some(cur.clustering_key.clone()),
+                                    // Storage skips the delivered prefix in
+                                    // ASCENDING order; for any other declared
+                                    // order the collector skips it instead.
+                                    clustering: clustering_order
+                                        .is_storage_order()
+                                        .then(|| cur.clustering_key.clone()),
                                 }
                             });
                             let stream = state
@@ -8159,6 +8231,7 @@ async fn route_select_user_table_inner(
                                     pk_indices: &pk_indices,
                                     ck_indices: &ck_indices,
                                     storage_to_table: &storage_to_table,
+                                    clustering_order: &clustering_order,
                                 },
                                 SelectPredicateContext {
                                     statement: s,
@@ -8203,6 +8276,7 @@ async fn route_select_user_table_inner(
                                     pk_indices: &pk_indices,
                                     ck_indices: &ck_indices,
                                     storage_to_table: &storage_to_table,
+                                    clustering_order: &clustering_order,
                                 },
                                 SelectPredicateContext {
                                     statement: s,
@@ -8247,6 +8321,7 @@ async fn route_select_user_table_inner(
                                     pk_indices: &pk_indices,
                                     ck_indices: &ck_indices,
                                     storage_to_table: &storage_to_table,
+                                    clustering_order: &clustering_order,
                                 },
                                 resolved_funcs: &select_funcs,
                             })
@@ -8357,7 +8432,7 @@ async fn route_select_user_table_inner(
                                 prepare_order_by_execution(state, ks, s, table_meta)?;
                             let mut spilled_sorted_rows: Option<Vec<Vec<Option<CqlValue>>>> = None;
                             let mut spilled_sort_did_spill = false;
-                            let partitions: Option<Vec<ferrosa_sstable::types::Partition>> =
+                            let mut partitions: Option<Vec<ferrosa_sstable::types::Partition>> =
                                 if count_only_select {
                                     // COUNT(*) must NEVER pre-materialize a capped Vec.
                                     // `range_read_limited_rows` clamps to the magic
@@ -8452,6 +8527,7 @@ async fn route_select_user_table_inner(
                                                 pk_indices: &pk_indices,
                                                 ck_indices: &ck_indices,
                                                 storage_to_table: &storage_to_table,
+                                                clustering_order: &clustering_order,
                                             },
                                             SelectPredicateContext {
                                                 statement: s,
@@ -8517,6 +8593,7 @@ async fn route_select_user_table_inner(
                                     pk_indices: &pk_indices,
                                     ck_indices: &ck_indices,
                                     storage_to_table: &storage_to_table,
+                                    clustering_order: &clustering_order,
                                 };
                                 let predicate_context = SelectPredicateContext {
                                     statement: s,
@@ -8591,22 +8668,28 @@ async fn route_select_user_table_inner(
                                 extend_rows_from_partition_stream(
                                     instrument_full_scan_rows(stream),
                                     &mut all_rows,
-                                    &all_col_names,
-                                    &all_col_types,
-                                    &pk_indices,
-                                    &ck_indices,
-                                    &storage_to_table,
+                                    PartitionRowContext {
+                                        all_col_names: &all_col_names,
+                                        all_col_types: &all_col_types,
+                                        pk_indices: &pk_indices,
+                                        ck_indices: &ck_indices,
+                                        storage_to_table: &storage_to_table,
+                                        clustering_order: &clustering_order,
+                                    },
                                 )
                                 .await?;
-                            } else if let Some(partitions) = partitions.as_ref() {
+                            } else if let Some(partitions) = partitions.as_mut() {
                                 extend_rows_from_partitions(
                                     partitions,
                                     &mut all_rows,
-                                    &all_col_names,
-                                    &all_col_types,
-                                    &pk_indices,
-                                    &ck_indices,
-                                    &storage_to_table,
+                                    PartitionRowContext {
+                                        all_col_names: &all_col_names,
+                                        all_col_types: &all_col_types,
+                                        pk_indices: &pk_indices,
+                                        ck_indices: &ck_indices,
+                                        storage_to_table: &storage_to_table,
+                                        clustering_order: &clustering_order,
+                                    },
                                 )
                                 .await?;
                             } else {
@@ -14904,6 +14987,7 @@ fn try_pk_in_lookup(
 
     // Iterate over each value in the IN list, build PK, and read.
     let in_col_type = &pk_types[in_col_idx];
+    let clustering_order = ClusteringReadOrder::of_table(table_meta);
     let mut all_rows = Vec::new();
 
     for term in in_terms {
@@ -14920,7 +15004,8 @@ fn try_pk_in_lookup(
         }
 
         let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
-        if let Some(partition) = engine.read(table_id, &decorated_key)? {
+        if let Some(mut partition) = engine.read(table_id, &decorated_key)? {
+            clustering_order.order_rows(&mut partition.rows);
             let mut prows = bridge::partition_to_rows_with_storage_mapping(
                 &partition,
                 all_col_names,
@@ -18264,6 +18349,9 @@ mod tests {
 
     /// Rows written with legacy nanosecond Accord stamps (t_cf637b6e).
     mod legacy_ns;
+
+    /// Declared `CLUSTERING ORDER BY (... DESC)` governs read order.
+    mod clustering_order;
 
     // ── select_accord_replicas: live-path replica selection ───────────────────
 
@@ -25824,12 +25912,14 @@ mod tests {
         let pk_indices = vec![0];
         let ck_indices = vec![1];
         let storage_to_table = Vec::new();
+        let clustering_order = ClusteringReadOrder::from_orders([]);
         let context = || PartitionRowContext {
             all_col_names: &names,
             all_col_types: &types,
             pk_indices: &pk_indices,
             ck_indices: &ck_indices,
             storage_to_table: &storage_to_table,
+            clustering_order: &clustering_order,
         };
 
         let page = collect_distinct_partition_page_from_stream(stream(), 2, None, context())

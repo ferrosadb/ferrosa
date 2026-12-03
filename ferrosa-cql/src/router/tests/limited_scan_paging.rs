@@ -418,6 +418,7 @@ async fn scan_page_collector_does_not_drain_the_upstream_result() {
             pk_indices: &[0],
             ck_indices: &[],
             storage_to_table: &[],
+            clustering_order: &ClusteringReadOrder::from_orders([]),
         },
         None,
     )

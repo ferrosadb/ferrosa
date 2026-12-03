@@ -1,0 +1,286 @@
+//! The order a table's rows are READ in, derived from its declared
+//! `CLUSTERING ORDER BY`.
+//!
+//! Storage keeps every partition's rows ascending by raw clustering bytes:
+//! the memtable, flush, SSTable row index, compaction, the replica merge and
+//! every resume cursor depend on that, and SSTables stay Cassandra-compatible
+//! because Cassandra also stores the column's bytes unchanged. A column
+//! declared `DESC` is therefore a READ-side property. Before this module the
+//! read path never applied it, so a `DESC` table read back ascending while
+//! `system_schema.columns` said `desc`
+//! (`specs/todo/bug-clustering-order-desc-ignored-on-read.md`).
+//!
+//! [`ClusteringReadOrder`] is derived once per query from the table metadata
+//! and carried to every place a SELECT turns partitions into rows. For a table
+//! whose clustering columns are all ascending it is the storage order and every
+//! method is a no-op, so ascending tables keep their exact behaviour and cost.
+//!
+//! Comparison is per clustering component on raw bytes, reversed for a `DESC`
+//! component. An ascending component therefore compares exactly as storage
+//! does, and a `DESC` component exactly reversed.
+//!
+//! Designed cost, documented: reordering needs a whole partition, so for a
+//! non-ascending table the fragments of a wide partition are folded back into
+//! one partition before its rows are emitted (`O(one partition)` resident),
+//! and no read may cap rows inside a partition before the reorder (the cap
+//! would keep the storage-first rows, not the declared-first ones).
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use ferrosa_cluster::write_path::PartitionResultStream;
+use ferrosa_schema::{ClusteringOrder, TableMetadata};
+use ferrosa_sstable::types::{Partition, Row};
+use futures::StreamExt as _;
+
+/// Per-component read direction of a table's clustering key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusteringReadOrder {
+    /// `true` at position `i` when clustering column `i` is declared `DESC`.
+    descending: Vec<bool>,
+}
+
+impl ClusteringReadOrder {
+    /// The read order a table declares.
+    pub fn of_table(table: &TableMetadata) -> Self {
+        Self::from_orders(table.clustering_key.iter().map(|(_, order)| *order))
+    }
+
+    /// The read order for a clustering key declared with `orders`, in key order.
+    pub fn from_orders(orders: impl IntoIterator<Item = ClusteringOrder>) -> Self {
+        Self {
+            descending: orders
+                .into_iter()
+                .map(|order| order == ClusteringOrder::Desc)
+                .collect(),
+        }
+    }
+
+    /// Whether reads already arrive in this order, so nothing needs reordering.
+    pub fn is_storage_order(&self) -> bool {
+        !self.descending.iter().any(|desc| *desc)
+    }
+
+    /// Compare two encoded clustering keys in declared read order.
+    pub fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+        if self.is_storage_order() {
+            return a.cmp(b);
+        }
+        if self.descending.len() == 1 {
+            // A single component is stored bare: the whole key is the value.
+            return b.cmp(a);
+        }
+        let mut left = Components::new(a);
+        let mut right = Components::new(b);
+        for desc in &self.descending {
+            let ordering = match (left.next(), right.next()) {
+                (Some(x), Some(y)) if *desc => y.cmp(x),
+                (Some(x), Some(y)) => x.cmp(y),
+                // A clustering prefix sorts before every key it prefixes.
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (None, None) => return Ordering::Equal,
+            };
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        Ordering::Equal
+    }
+
+    /// Whether a row at `clustering` comes AFTER `cursor` in read order, i.e.
+    /// it has not been delivered by a page that ended at `cursor`.
+    pub fn is_after(&self, clustering: &[u8], cursor: &[u8]) -> bool {
+        self.compare(clustering, cursor) == Ordering::Greater
+    }
+
+    /// Reorder one partition's storage-ordered rows into read order.
+    pub fn order_rows(&self, rows: &mut [Arc<Row>]) {
+        if self.is_storage_order() {
+            return;
+        }
+        if self.descending == [true] {
+            // Storage order exactly reversed: no comparisons needed.
+            rows.reverse();
+            return;
+        }
+        rows.sort_by(|x, y| self.compare(&x.clustering, &y.clustering));
+    }
+
+    /// Reorder every partition's rows into read order.
+    pub fn order_partitions(&self, partitions: &mut [Partition]) {
+        for partition in partitions {
+            self.order_rows(&mut partition.rows);
+        }
+    }
+
+    /// Wrap a partition stream so each partition arrives whole and in read
+    /// order. Consecutive fragments of one partition (wide partitions stream
+    /// as fragments) are folded first, because a fragment alone cannot be
+    /// reordered. Errors are forwarded in place, never swallowed.
+    pub fn order_stream(&self, stream: PartitionResultStream) -> PartitionResultStream {
+        if self.is_storage_order() {
+            return stream;
+        }
+        let state = FoldState {
+            inner: stream,
+            held: None,
+            done: false,
+            order: self.clone(),
+        };
+        Box::pin(futures::stream::unfold(state, FoldState::next_partition))
+    }
+}
+
+/// Folding state for [`ClusteringReadOrder::order_stream`].
+struct FoldState {
+    inner: PartitionResultStream,
+    held: Option<Partition>,
+    done: bool,
+    order: ClusteringReadOrder,
+}
+
+type FoldItem = ferrosa_cluster::error::Result<Partition>;
+
+impl FoldState {
+    fn finish(&mut self, mut partition: Partition) -> Partition {
+        self.order.order_rows(&mut partition.rows);
+        partition
+    }
+
+    async fn next_partition(mut self) -> Option<(FoldItem, Self)> {
+        if self.done {
+            return self.held.take().map(|p| {
+                let p = self.finish(p);
+                (Ok(p), self)
+            });
+        }
+        loop {
+            match self.inner.next().await {
+                Some(Ok(fragment)) => match self.held.as_mut() {
+                    Some(held) if held.key == fragment.key => held.rows.extend(fragment.rows),
+                    Some(_) => {
+                        let complete = self.held.replace(fragment).expect("held checked");
+                        let complete = self.finish(complete);
+                        return Some((Ok(complete), self));
+                    }
+                    None => self.held = Some(fragment),
+                },
+                // A failure is surfaced at once. The held partition is not
+                // emitted after it: the consumer aborts the query on the error.
+                Some(Err(error)) => {
+                    self.held = None;
+                    self.done = true;
+                    return Some((Err(error), self));
+                }
+                None => {
+                    self.done = true;
+                    let p = self.held.take()?;
+                    let p = self.finish(p);
+                    return Some((Ok(p), self));
+                }
+            }
+        }
+    }
+}
+
+/// The components of a multi-column clustering key: `[u16 len][bytes]` each.
+struct Components<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Components<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+}
+
+impl<'a> Iterator for Components<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let (len, rest) = self.bytes.split_first_chunk::<2>()?;
+        let len = usize::from(u16::from_be_bytes(*len));
+        if rest.len() < len {
+            // A truncated component compares as its remaining bytes, so a
+            // damaged key still sorts deterministically instead of vanishing.
+            self.bytes = &[];
+            return Some(rest);
+        }
+        let (component, rest) = rest.split_at(len);
+        self.bytes = rest;
+        Some(component)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn composite(parts: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in parts {
+            out.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    fn row(clustering: Vec<u8>) -> Arc<Row> {
+        Arc::new(Row {
+            clustering,
+            cells: Vec::new(),
+            deletion: ferrosa_sstable::types::DeletionTime::default(),
+            primary_key_liveness: ferrosa_sstable::types::LivenessInfo::default(),
+        })
+    }
+
+    #[test]
+    fn ascending_tables_keep_storage_order_untouched() {
+        let order = ClusteringReadOrder::from_orders([ClusteringOrder::Asc, ClusteringOrder::None]);
+        assert!(order.is_storage_order());
+        let mut rows = vec![row(vec![2]), row(vec![1])];
+        order.order_rows(&mut rows);
+        assert_eq!(
+            rows[0].clustering,
+            [2],
+            "storage order must not be re-sorted"
+        );
+    }
+
+    #[test]
+    fn a_single_desc_column_reverses_storage_order() {
+        let order = ClusteringReadOrder::from_orders([ClusteringOrder::Desc]);
+        let mut rows = vec![row(vec![1]), row(vec![2]), row(vec![3])];
+        order.order_rows(&mut rows);
+        let got: Vec<u8> = rows.iter().map(|r| r.clustering[0]).collect();
+        assert_eq!(got, [3, 2, 1]);
+        assert!(
+            order.is_after(&[1], &[2]),
+            "1 is read after 2 in DESC order"
+        );
+        assert!(!order.is_after(&[3], &[2]));
+    }
+
+    #[test]
+    fn mixed_components_each_follow_their_own_direction() {
+        let order = ClusteringReadOrder::from_orders([ClusteringOrder::Asc, ClusteringOrder::Desc]);
+        let mut rows = vec![
+            row(composite(&[&[1], &[1]])),
+            row(composite(&[&[1], &[2]])),
+            row(composite(&[&[2], &[1]])),
+            row(composite(&[&[2], &[2]])),
+        ];
+        order.order_rows(&mut rows);
+        let got: Vec<Vec<u8>> = rows.iter().map(|r| r.clustering.clone()).collect();
+        assert_eq!(
+            got,
+            [
+                composite(&[&[1], &[2]]),
+                composite(&[&[1], &[1]]),
+                composite(&[&[2], &[2]]),
+                composite(&[&[2], &[1]]),
+            ]
+        );
+    }
+}
