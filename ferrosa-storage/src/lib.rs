@@ -15,6 +15,8 @@
 //! - **Accord**: per-shard conflict detection for Accord transactions
 
 pub mod accord;
+#[cfg(test)]
+mod alter_flush_schema_tests;
 pub mod batchlog;
 pub mod cache;
 pub mod commitlog;
