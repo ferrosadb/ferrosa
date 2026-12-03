@@ -154,3 +154,9 @@ failed binds keep readiness false. This closes the startup window where an
 empty listener-status map could briefly make an occupied-port node look ready.
 
 SPARQL startup retains the controller’s shared write-path source. It does not freeze a standalone DirectWritePath before pairing. Subsequent operations observe the current deployment authority.
+
+Directory-lock ownership explicitly unlocks on `DirLock` drop before closing its
+file. A duplicated or transiently fork-inherited descriptor cannot prolong a
+released owner's lock. Process-lifetime node locks remain retained until exit.
+A deterministic duplicate-descriptor regression covers immediate reacquisition
+and verifies that closing the old duplicate cannot release the new owner's lock.

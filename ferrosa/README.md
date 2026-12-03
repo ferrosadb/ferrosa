@@ -436,3 +436,9 @@ SPARQL receives the same live write-path source as the session core. Role transi
 CQL routing and `system_views.table_access` share one `Arc<TableAccessTracker>`
 created by the binary. The counters describe routed CQL reads/writes, including
 prepared statements; they do not represent every protocol or physical disk I/O.
+
+Directory-lock ownership explicitly unlocks on `DirLock` drop before closing its
+file. A duplicated or transiently fork-inherited descriptor cannot prolong a
+released owner's lock. Process-lifetime node locks remain retained until exit.
+A deterministic duplicate-descriptor regression covers immediate reacquisition
+and verifies that closing the old duplicate cannot release the new owner's lock.
