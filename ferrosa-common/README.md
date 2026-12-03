@@ -374,3 +374,6 @@ is lazy, bidirectional and uses fixed stacks derived from the address-space heig
 bound. Exhaustion returns an error without changing the original sequence. Its
 zero-allocation guarantee requires payload handles whose Clone does not allocate.
 This is a memtable prerequisite, not an integrated memtable replacement.
+
+Allocation-probe unit tests serialize their process-global counter fixtures;
+production allocation recording remains atomic and gains no mutex.

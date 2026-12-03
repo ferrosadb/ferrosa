@@ -179,3 +179,6 @@ allocations also requires a nonallocating payload clone, such as `Arc::clone`.
 These are tested components, not an integrated MVCC memtable implementation.
 The memtable still uses its existing synchronization and allocation strategy;
 production capacity sizing and caller backpressure remain integration work.
+
+Allocation-probe unit tests serialize their process-global counter fixtures;
+production allocation recording remains atomic and gains no mutex.
