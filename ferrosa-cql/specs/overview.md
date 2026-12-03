@@ -323,3 +323,7 @@ actually changed; index removal resolves and authorizes its current owner there.
 Index creation validates the current parent/target columns and rebuilds filtered
 predicates from current types and storage ordinals before persistence. Existing
 aggregate IF NOT EXISTS returns before irrelevant proposed dependency validation.
+
+### Synchronization and verification update (2026-12-03)
+
+A BATCH at SERIAL is refused as one sentence without source indentation; conditional members at regular consistency are refused by route_batch. Batch flags/default timestamps remain the separately tracked follow-up t_c6b8ff58.

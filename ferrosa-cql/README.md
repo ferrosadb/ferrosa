@@ -547,3 +547,7 @@ actually changed; index removal resolves and authorizes its current owner there.
 Index creation validates the current parent/target columns and rebuilds filtered
 predicates from current types and storage ordinals before persistence. Existing
 aggregate IF NOT EXISTS returns before irrelevant proposed dependency validation.
+
+The BATCH-at-SERIAL refusal is a single client-facing sentence without source
+indentation. Only serial consistency routes a BATCH through the Accord decision;
+conditional members at regular consistency are rejected separately by route_batch.

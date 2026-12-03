@@ -375,8 +375,9 @@ async fn an_unlogged_batch_opcode_whose_member_is_conditional_is_refused_by_name
 /// **A BATCH cannot take the Accord single-statement path** (in-process, cluster
 /// mode).
 ///
-/// `route_decision` sends a BATCH to Accord whenever serial consistency is set or
-/// a member carries a condition, and `route_lwt_via_accord` materializes ONE
+/// `route_decision` sends a BATCH to Accord when serial consistency is set;
+/// conditional members at regular consistency are refused by `route_batch`.
+/// `route_lwt_via_accord` materializes ONE
 /// mutation — so falling through would apply a batch's first member and report
 /// success. The refusal must name the batch: in this fixture the Accord wiring is
 /// absent, which is exactly the shape whose old verdict was "LWT routing to Accord
@@ -435,6 +436,14 @@ async fn a_batch_at_serial_consistency_is_refused_by_name() {
     assert!(
         !text.contains("LWT routing to Accord is not yet implemented"),
         "the client must not be sent after an unrelated missing feature; got: {text}"
+    );
+    assert!(
+        !text.contains("  "),
+        "the refusal must not carry source indentation; got: {text:?}"
+    );
+    assert!(
+        text.contains("Batch CAS is not implemented; issue it at a non-serial consistency level"),
+        "the refusal must read as one sentence; got: {text:?}"
     );
 }
 
