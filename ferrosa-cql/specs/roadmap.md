@@ -25,6 +25,14 @@ real backlog is structural and security-shaped.
   rejected with `Unauthorized` before the condition is evaluated or the row is
   read, so no row data and no row-existence signal reaches a MODIFY-only
   principal.
+- **One BATCH path for both spellings (CQL-32, t_70b83093, 2026-12-02).** The
+  protocol BATCH opcode now builds one `BatchStatement` and routes it through
+  `route_batch`, so the text form and the driver form share the conditional
+  refusal, the size cap and LOGGED atomicity. Before this the opcode path applied
+  each member independently and answered void: a conditional member with a TRUE
+  condition left its row unchanged while the batch's unconditional member was
+  written, and the drop of the batch-type byte cost LOGGED atomicity. Wire tests:
+  `ferrosa-cql/tests/batch_conditional_wire.rs`. Lean: `Ferrosa/Cql/Batch.lean`.
 - **Conditional writes are evaluated on every path (t_cd5142b5 / CQL-25).**
   Standalone `IF`/`IF EXISTS`/`IF NOT EXISTS` run atomically under a
   per-partition lock and return `[applied]`; conditions in `BEGIN TRANSACTION`

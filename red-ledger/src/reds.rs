@@ -191,6 +191,22 @@ pub const REDS: &[Red] = &[
         claim_kind: ClaimKind::Design,
     },
     Red {
+        name: "cql_batch__a_conditional_statement_inside_a_begin_transaction_block_aborts_the_block",
+        module: "Ferrosa.Cql.Batch",
+        claim: "a conditional statement inside a BEGIN TRANSACTION block aborts the block",
+        why: "A staged TransactionWrite has no condition slot, so the statement is refused with ConditionalUnsupported rather than evaluated at COMMIT (tracked as t_6c7b36e2).",
+        witness: "Batch.old_opcode_acks_a_batch_whose_condition_is_stale",
+        claim_kind: ClaimKind::Design,
+    },
+    Red {
+        name: "cql_batch__batch_cas_a_conditional_batch_applies_atomically_through_accord_and_returns_applied",
+        module: "Ferrosa.Cql.Batch",
+        claim: "Batch CAS: a conditional BATCH applies atomically through Accord and returns [applied]",
+        why: "Accord Batch CAS is not implemented; the batch is refused instead. specs/reference/cql.md :275-282 documents it as supported, and that section is now corrected to say it is refused.",
+        witness: "Batch.old_opcode_acks_a_conditional_batch",
+        claim_kind: ClaimKind::Design,
+    },
+    Red {
         name: "flight_subscribe__plan_rs_can_produce_a_stream_ticket",
         module: "Ferrosa.Flight.Subscribe",
         claim: "plan.rs can produce a stream ticket",
