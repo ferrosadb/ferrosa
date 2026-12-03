@@ -285,6 +285,14 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   Conditions inside `BEGIN TRANSACTION` blocks and inside any `BATCH`
   (logged/unlogged/counter) are rejected with the typed
   `CqlError::ConditionalUnsupported` (code 0x2200) before anything is written.
+  That refusal is one decision, not two: `BEGIN BATCH … APPLY BATCH` and the
+  protocol BATCH (opcode 0x0D) both build an `ast::BatchStatement` and route it
+  through `route_batch`, so the same reply, the same M12 size cap, the same
+  per-member authorization and the same LOGGED atomicity apply to a text client
+  and a driver (CQL-32, t_70b83093 — the opcode handler used to apply members one
+  by one and answer void, which acked a conditional batch and broke LOGGED
+  atomicity). The contract is formalised in `specs/lean4/Ferrosa/Cql/Batch.lean`
+  (`one_batch_one_verdict`).
   **In cluster mode every condition, `IF NOT EXISTS` included, is evaluated on
   the statement's own row (t_7a0acbc8).** Replicas read the statement's row of
   the target table at the agreed `t` (`ReadPredicate::ReadClusteringRow`, which

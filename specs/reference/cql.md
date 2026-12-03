@@ -272,14 +272,22 @@ UPDATE users SET name = 'bob' WHERE id = 1 IF name = 'alice';
 -- DELETE with IF condition
 DELETE FROM users WHERE id = 1 IF name = 'bob';
 
--- Batch CAS
+-- A conditional member in a BATCH is REFUSED, not applied
 BEGIN BATCH
   INSERT INTO users (id, name) VALUES (1, 'alice') IF NOT EXISTS;
   INSERT INTO profiles (id, bio) VALUES (1, 'hello') IF NOT EXISTS;
 APPLY BATCH;
+-- ERROR 0x2200: IF conditions are not supported in a BATCH statement: the statement
+-- was rejected and nothing was written (issue the conditional statement on its own instead)
 ```
 
-Full LWT support via the Accord consensus protocol. INSERT IF NOT EXISTS, IF conditions on UPDATE/DELETE, and Batch CAS are all routed through `AccordCoordinator` when `SERIAL` or `LOCAL_SERIAL` consistency is requested. Returns a `[applied]` boolean column indicating whether the operation was performed.
+Single-statement LWT via the Accord consensus protocol. `INSERT … IF NOT EXISTS`, `IF` conditions on `UPDATE`/`DELETE` are routed through `AccordCoordinator` when `SERIAL` or `LOCAL_SERIAL` consistency is requested, and return an `[applied]` boolean column indicating whether the operation was performed.
+
+**Batch CAS is NOT implemented.** A `BATCH` — text form or protocol opcode 0x0D — that carries any conditional member is refused with `CqlError::ConditionalUnsupported` and writes nothing. This is deliberate: a batch path that cannot evaluate a condition must not apply its mutations unconditionally. Both spellings reach the same `route_batch`, so the refusal is identical whichever way the client sends it.
+
+A batch's atomicity obligation is per type: a `LOGGED` batch applies all of its members or none (one atomic commit-log group on a single node, the batchlog protocol on a cluster), while `UNLOGGED` carries no atomicity guarantee, as in Cassandra.
+
+Ferrosa's formal contract for this is [`specs/lean4/Ferrosa/Cql/Batch.lean`](../lean4/Ferrosa/Cql/Batch.lean): `step` is the specification, `a_conditional_batch_is_never_acked` and `a_logged_batch_answers_the_failure_iff_a_member_was_rejected` are the obligations, and `one_batch_one_verdict` proves the two spellings cannot disagree. Batch CAS itself is a red item in that module's ledger.
 
 **Counter Operations:**
 

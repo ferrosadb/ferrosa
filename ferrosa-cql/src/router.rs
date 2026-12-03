@@ -4318,6 +4318,31 @@ pub async fn route(
             _ => RoutingMode::Cluster,
         };
         if route_decision(mode, &stmt, ctx.serial_consistency) == RouteDecision::Accord {
+            // A BATCH is not an Accord transaction on this path: `route_batch`'s
+            // conditional refusal and `route_logged_batch`'s single atomic
+            // `write_batch` are what give a batch its contract, and there is no
+            // code path that stages a batch's writes into one Accord
+            // transaction. `route_lwt_via_accord` would take only the FIRST
+            // member (it materializes one mutation), so falling through would
+            // apply part of the batch and report success — a partial write on a
+            // linearizable path. Refuse by name instead, exactly as the
+            // conditional case is refused. This is reachable because
+            // `route_decision` sends a BATCH to Accord whenever serial
+            // consistency is set or a member is conditional.
+            //
+            // Reachability is why this is checked BEFORE the coordinator wiring
+            // test: in standalone or pair mode the wiring is absent, and the
+            // wrong refusal ("LWT routing to Accord is not yet implemented")
+            // would tell the client to wait for a feature that is not the one it
+            // needs.
+            //
+            // A blind LOGGED batch's atomicity lives in `route_batch` below,
+            // which both CQL spellings (text and the 0x0D opcode) reach.
+            if matches!(stmt, Statement::Batch(_)) {
+                return Err(CqlError::ConditionalUnsupported {
+                    scope: "a BATCH statement at SERIAL consistency (Batch CAS is not                             implemented; issue it at a non-serial consistency level or send                             the conditional statements individually)",
+                });
+            }
             // Route through the Accord consensus protocol when the coordinator
             // layer (PeerManager + replica list + HLC) has been wired in.
             // When those are absent (standalone tests, pair mode) fail loud per
