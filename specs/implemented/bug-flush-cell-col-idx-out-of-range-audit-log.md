@@ -20,7 +20,7 @@ executive_summary: >
 
 ## Observed
 
-- **Host:** GPU-PC (192.168.202.88), user-scope cluster node1–3 on CQL ports
+- **Host:** GPU-PC, user-scope cluster node1–3 on CQL ports
   19042–19044, `ferrosa 0.38.1-nightly`. Nodes started 2026-11-30 09:46:24 PST.
 - **First failure:** 2026-11-30T09:46:12 on node1, in the same minute the node
   started:
