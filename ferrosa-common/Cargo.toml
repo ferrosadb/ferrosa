@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+arc-swap = "1"
 bytes = "1"
 bytestring = { version = "1", features = ["serde"] }
 # `CancelToken`'s `closed` channel (decisions.md D7): the sole mechanism a
@@ -15,6 +16,8 @@ bytestring = { version = "1", features = ["serde"] }
 # (not ferrosa-storage) so a future ferrosa-sstable write pump can share the
 # exact same token as compaction.
 crossbeam-channel = "0.5"
+crossbeam-queue = "0.3"
+crossbeam-utils = "0.8"
 # `CqlValue::Jsonb` holds the validated value (T-150, dsm.md F1). ferrosa-jsonb is
 # a leaf crate, so this edge cannot form a cycle.
 ferrosa-jsonb = { path = "../ferrosa-jsonb" }
@@ -29,6 +32,8 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [features]
+# Optional benchmark-only admission lock counters; no cost in production builds.
+sync-probe = []
 test-generators = ["proptest"]
 # Installs a counting global allocator in the `ferrosa` binary and feeds
 # `mem_probe` with live-heap bytes, so a COMMIT's residency peak can be
@@ -37,6 +42,8 @@ test-generators = ["proptest"]
 alloc-probe = []
 
 [dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+allocation-counter = "0.8.1"
 proptest = "1"
 # The deployment-mode tests round-trip the enum; it moved here from
 # ferrosa-cluster, which already had serde_json.
@@ -45,3 +52,7 @@ serde_json = "1"
 tempfile = "3"
 # The `TaskPool` admission tests drive blocking jobs from a multi-thread runtime.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+
+[[bench]]
+name = "task_pool"
+harness = false

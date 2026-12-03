@@ -337,3 +337,40 @@ the clock contract.
 `reconcile_cmp` supplies the timestamp-first cell ordering used by memtable and read/compaction/repair merges. At equal timestamps a deletion wins, then the existing full-cell ordering resolves same-kind ties. The comparison borrows payloads and adds no stored fields; it does not make a later operation win every equal timestamp.
 
 Deferred readers can supply borrowed payload views to the canonical cell comparator. Resident and deferred comparisons use the same timestamp, tombstone and full-cell tie order without constructing owned values.
+
+### Admission lookup and Criterion checks
+
+Registered blocking-pool names resolve through an immutable published map. Each
+budget has process lifetime, matching the non-removable registry; ordinary lookup
+borrows that budget without cloning its Arc or acquiring the registration mutex.
+First registration/configuration remains serialized. Semaphore backpressure,
+capacity and cancellation semantics are unchanged.
+
+`cargo bench -p ferrosa-common --bench task_pool` measures warmed serial and
+four-client lookup. The benchmark separately counts calling-thread System heap
+allocations and asserts zero after warmup. With `--features sync-probe`, it also
+asserts zero admission-registry acquisitions/contention over 4096 warmed lookups.
+These counters do not measure semaphore, executor or storage locks. Criterion
+reports time/throughput; they do not identify lock ownership or allocation sites.
+
+CI runs the same harness against base and candidate on one runner in ABBA order,
+retains source hashes, allocation reports and Criterion output, and rejects a
+confident slowdown exceeding the initial 5% policy in both matched comparisons.
+Missing/malformed measurements fail closed. Shared hosted hardware remains a
+limitation; these component benchmarks do not replace clustered startup profiles.
+
+`reusable::ReusablePool` is a bounded primitive for preallocated immutable values.
+Unique loans allow mutation; freezing reuses the same allocation, snapshots share
+it, and the last reader makes it reclaimable. A uniqueness check also protects
+raw Arc readers and the final-drop window. Exhaustion returns `None`; it never
+grows the pool. Only candidates on the free queue are inspected, once per call.
+The primitive has zero-allocation and concurrent-reclamation tests. It is not yet
+integrated into the memtable, whose partition lock remains.
+
+`pooled_sequence::{SequencePool, Sequence}` provides a persistent rank-indexed
+AVL sequence over those reusable nodes. Insert/replace path-copy metadata and
+publish only on success. Snapshots and iterators share immutable nodes; iteration
+is lazy, bidirectional and uses fixed stacks derived from the address-space height
+bound. Exhaustion returns an error without changing the original sequence. Its
+zero-allocation guarantee requires payload handles whose Clone does not allocate.
+This is a memtable prerequisite, not an integrated memtable replacement.
