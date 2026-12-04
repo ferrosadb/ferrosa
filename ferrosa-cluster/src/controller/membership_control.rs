@@ -400,6 +400,9 @@ impl Drop for BootstrapLease {
     }
 }
 
+/// Wall-clock bound on the joiner-local bootstrap task, retries included.
+const JOINER_BOOTSTRAP_BUDGET: Duration = Duration::from_secs(300);
+
 fn launch_bootstrap(controller: &ModeController) -> Result<()> {
     let host = controller.local_host_id;
     let raft = controller
@@ -431,6 +434,9 @@ fn launch_bootstrap(controller: &ModeController) -> Result<()> {
     controller.spawn_tracked(async move {
         let _lease=lease;
         tracing::info!(%host,"joiner-local bootstrap task started");
+        // One budget bounds the whole task, including retries of a record that
+        // finds no Raft leader (t_79b85264); the outer timeout is the hang guard.
+        let retry=data_movement::joiner_leader_retry(JOINER_BOOTSTRAP_BUDGET);
         let work=async {
             let id=uuid_to_node_id(host);
             // The control lane can overtake the metadata append. Wait for the
@@ -444,11 +450,11 @@ fn launch_bootstrap(controller: &ModeController) -> Result<()> {
             let tables=data_movement::replicated_tables(&snapshot)?;
             let executor=data_movement::bootstrap_executor(storage,pm.clone(),&ring,id);
             let proposer=data_movement::ForwardingProposer { raft, peer_manager:pm, ring:ring_holder, schema_version:snapshot.version };
-            data_movement::bootstrap_data_verified(&proposer,&ring,id,&tables,&executor).await.map(|_|())
+            data_movement::joiner_bootstrap(&proposer,&ring,id,&tables,&executor,retry).await.map(|_|())
         };
         tokio::select! {
             _=cancel.cancelled()=>{},
-            result=tokio::time::timeout(Duration::from_secs(300),work)=>match result { Ok(Ok(()))=>{}, other=>tracing::error!(?other,"joining bootstrap failed; replica remains Joining") },
+            result=tokio::time::timeout(JOINER_BOOTSTRAP_BUDGET,work)=>match result { Ok(Ok(()))=>{}, other=>tracing::error!(?other,"joining bootstrap failed; replica remains Joining") },
         }
 
     });

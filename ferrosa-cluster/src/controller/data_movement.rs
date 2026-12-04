@@ -33,6 +33,8 @@ use crate::raft::{DataMovementEvidence, NodeState, RaftOp};
 use crate::ring::strategy::ReplicationStrategy;
 use crate::ring::TokenRing;
 
+use std::time::Duration;
+
 /// Partitions sent to one target per verified stream session.
 ///
 /// Bounds the per-target buffer the decommission holds in memory. The
@@ -694,6 +696,60 @@ pub async fn bootstrap_data_verified(
     Ok(evidence)
 }
 
+pub use crate::raft_forward::LeaderRetry;
+
+/// The joiner-local bootstrap's production schedule: retry until `budget` from
+/// now, backing off 100 ms .. 2 s between attempts.
+pub fn joiner_leader_retry(budget: Duration) -> LeaderRetry {
+    LeaderRetry::within(budget, Duration::from_millis(100), Duration::from_secs(2))
+}
+
+/// Whether `e` means "no Raft leader could take the proposal right now": an
+/// election is in progress, the forward target just stepped down, or the
+/// leader was unreachable. A later attempt can succeed once a leader is
+/// elected. Every other error is final.
+fn is_leaderless(e: &ClusterError) -> bool {
+    use crate::raft_forward::{FORWARD_LEADER_HOST_UNKNOWN, FORWARD_NO_LEADER};
+    match e {
+        ClusterError::NotLeader { .. } | ClusterError::Net(_) => true,
+        ClusterError::Internal(m) => {
+            m.starts_with(FORWARD_NO_LEADER) || m.contains(FORWARD_LEADER_HOST_UNKNOWN)
+        }
+        // A forwarded proposal reached a node that was no longer leader; its
+        // refusal comes back as openraft's ForwardToLeader text.
+        ClusterError::RaftError(m) => m.contains("has to forward request to"),
+        _ => false,
+    }
+}
+
+/// The joiner-local bootstrap (`membership_control::launch_bootstrap`): verify
+/// this replica's data, then commit `RecordBootstrapComplete`.
+///
+/// The record must reach the Raft leader, and a joiner often proposes it during
+/// an election (its own admission moves the voter set). A leaderless refusal is
+/// therefore retried, re-running the whole verified bootstrap each time: it is
+/// idempotent (anti-entropy converges, a range already in sync moves nothing),
+/// so the record always carries evidence from the attempt that landed. Retries
+/// stop at `retry.deadline`, which fails loud. Any other error fails on the
+/// first attempt. Logging reports edges only: the first leaderless refusal and
+/// the recovery (t_79b85264).
+pub async fn joiner_bootstrap(
+    proposer: &dyn MembershipProposer,
+    ring: &TokenRing,
+    joiner: u64,
+    tables: &[(TableId, ReplicationStrategy)],
+    executor: &dyn crate::repair::SessionExecutor,
+    retry: LeaderRetry,
+) -> Result<DataMovementEvidence> {
+    crate::raft_forward::retry_while_leaderless(
+        &format!("joiner bootstrap of node {joiner} (RecordBootstrapComplete)"),
+        retry,
+        is_leaderless,
+        || bootstrap_data_verified(proposer, ring, joiner, tables, executor),
+    )
+    .await
+}
+
 /// Verify data, record completion, and promote the application replica.
 /// Existing recovery callers retain their original verified promotion sequence.
 pub async fn bootstrap_verified(
@@ -1349,6 +1405,138 @@ mod tests {
         .expect_err("no source replica must abort");
         assert!(err.to_string().contains("no replica"), "{err}");
         assert!(proposer.ops.lock().unwrap().is_empty());
+    }
+
+    /// Proposer that fails with scripted errors before it accepts, or forever.
+    #[derive(Default)]
+    struct ScriptedProposer {
+        failures: StdMutex<std::collections::VecDeque<ClusterError>>,
+        forever: Option<fn() -> ClusterError>,
+        attempts: std::sync::atomic::AtomicUsize,
+        ops: StdMutex<Vec<RaftOp>>,
+    }
+
+    #[async_trait]
+    impl MembershipProposer for ScriptedProposer {
+        async fn propose(&self, op: RaftOp) -> Result<()> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(make) = self.forever {
+                return Err(make());
+            }
+            if let Some(e) = self.failures.lock().unwrap().pop_front() {
+                return Err(e);
+            }
+            self.ops.lock().unwrap().push(op);
+            Ok(())
+        }
+    }
+
+    fn fast_retry(budget: Duration) -> LeaderRetry {
+        LeaderRetry {
+            deadline: tokio::time::Instant::now() + budget,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+        }
+    }
+
+    /// t_79b85264: the merge-queue failure of
+    /// `verification_membership_sequential_three_four_five_preserves_rf5_canary`.
+    /// The joiner verified its data, then proposed `RecordBootstrapComplete`
+    /// during an election: the leader it forwarded to had just stepped down and
+    /// answered "has to forward request to: None, None". The bootstrap gave up
+    /// for good, and admission waited on bootstrap_complete until it timed out.
+    /// Every leaderless shape seen on that path must be retried until a leader
+    /// takes the record.
+    #[tokio::test]
+    async fn joiner_bootstrap_retries_the_record_while_no_leader_is_reachable() {
+        let proposer = ScriptedProposer {
+            failures: StdMutex::new(
+                [
+                    ClusterError::Internal("raft forward: no leader currently elected".into()),
+                    ClusterError::RaftError("has to forward request to: None, None".into()),
+                    ClusterError::NotLeader { leader_id: None },
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let evidence = joiner_bootstrap(
+            &proposer,
+            &ring_with_joiner(),
+            4,
+            &[(table(), rf2())],
+            &RecordingExecutor::default(),
+            fast_retry(Duration::from_secs(5)),
+        )
+        .await
+        .expect("the record must land once a leader is reachable");
+        assert_eq!(evidence.sessions, 4);
+        assert_eq!(
+            proposer.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "three leaderless refusals, then the accepted record"
+        );
+        assert!(matches!(
+            proposer.ops.lock().unwrap().as_slice(),
+            [RaftOp::RecordBootstrapComplete { node_id: 4, .. }]
+        ));
+    }
+
+    /// Negative control: a joiner that never reaches a leader fails loud,
+    /// promptly, at its deadline. It does not spin past it.
+    #[tokio::test]
+    async fn joiner_bootstrap_without_any_leader_fails_at_its_deadline() {
+        let proposer = ScriptedProposer {
+            forever: Some(|| ClusterError::NotLeader { leader_id: None }),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let err = joiner_bootstrap(
+            &proposer,
+            &ring_with_joiner(),
+            4,
+            &[(table(), rf2())],
+            &RecordingExecutor::default(),
+            fast_retry(Duration::from_millis(300)),
+        )
+        .await
+        .expect_err("no leader ever: the bootstrap must fail");
+        let waited = started.elapsed();
+        assert!(
+            err.to_string().contains("no reachable Raft leader"),
+            "the error must name the cause: {err}"
+        );
+        assert!(
+            waited >= Duration::from_millis(250) && waited < Duration::from_secs(3),
+            "must retry until, and stop at, the deadline: waited {waited:?}"
+        );
+        assert!(proposer.attempts.load(std::sync::atomic::Ordering::SeqCst) > 1);
+    }
+
+    /// Negative control: a refusal that no leader change can fix is not
+    /// retried. It surfaces on the first attempt.
+    #[tokio::test]
+    async fn joiner_bootstrap_does_not_retry_a_non_leader_error() {
+        let proposer = ScriptedProposer {
+            forever: Some(|| ClusterError::RaftError("Fatal: raft core stopped".into())),
+            ..Default::default()
+        };
+        let err = joiner_bootstrap(
+            &proposer,
+            &ring_with_joiner(),
+            4,
+            &[(table(), rf2())],
+            &RecordingExecutor::default(),
+            fast_retry(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("a fatal raft error must fail");
+        assert!(err.to_string().contains("raft core stopped"), "{err}");
+        assert_eq!(
+            proposer.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     /// The wrap range is covered on both sides of `i64::MIN`.
