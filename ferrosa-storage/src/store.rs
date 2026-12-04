@@ -1691,9 +1691,10 @@ fn scalar_index_from_rows(
     index_name: &str,
     partitions: &[Partition],
     key_component_counts: (usize, usize),
+    order: crate::index::PostingOrder,
 ) -> Arc<MemtableIndex> {
     let (pk_total, ck_total) = key_component_counts;
-    let index = Arc::new(MemtableIndex::new());
+    let index = Arc::new(MemtableIndex::new(order));
     let index_type = catalog.index_type_for(index_name);
     let find = |list: &[(String, usize)]| {
         list.iter()
@@ -1810,7 +1811,14 @@ fn new_indexes(catalog: Arc<IndexCatalog>, schema: Arc<TableSchema>) -> Arc<Memt
         .iter()
         .chain(catalog.indexed_clustering_columns.iter())
         .chain(catalog.indexed_partition_key_columns.iter())
-        .map(|(name, _)| (name.clone(), Arc::new(MemtableIndex::new())))
+        .map(|(name, _)| {
+            (
+                name.clone(),
+                Arc::new(MemtableIndex::new(crate::index::PostingOrder::for_schema(
+                    &schema,
+                ))),
+            )
+        })
         .collect();
     Arc::new(MemtableIndexes {
         catalog,
@@ -3364,16 +3372,24 @@ fn index_posting_sources<'a>(
     index_name: &str,
     key: &'a IndexKey,
     from: Option<&RowPosition>,
+    order: &crate::index::PostingOrder,
 ) -> Vec<PostingSource<'a>> {
     let mut sources: Vec<PostingSource<'a>> =
         Vec::with_capacity(view.sidecar_indexes.len() + memtables.len());
     for list in memtables {
         let postings = list.as_slice();
-        let start = postings.partition_point(|p| from.is_some_and(|start| p < start));
+        let start = postings.partition_point(|p| {
+            from.is_some_and(|start| order.owned_rows(p, start) == std::cmp::Ordering::Less)
+        });
         sources.push(Box::new(postings[start..].iter().map(RowPositionRef::from)));
     }
     for sidecar in view.sidecar_indexes.iter() {
         if let Some(reader) = sidecar.get(index_name) {
+            debug_assert_eq!(
+                reader.order(),
+                order,
+                "sidecar opened in another posting order"
+            );
             sources.push(Box::new(reader.postings_from(key, from)));
         }
     }
@@ -3446,29 +3462,134 @@ type SidecarEntryRef<'a> = (&'a [u8], RowPositionRef<'a>);
 /// One whole sidecar's entries, in `(key, row)` order.
 type SidecarEntrySource<'a> = Box<dyn Iterator<Item = SidecarEntryRef<'a>> + 'a>;
 
-struct MergedSidecarEntries<'a> {
-    sources: Vec<SidecarEntrySource<'a>>,
-    heads: std::collections::BinaryHeap<std::cmp::Reverse<(SidecarEntryRef<'a>, usize)>>,
-    previous: Option<SidecarEntryRef<'a>>,
+/// Something a k-way merge of index postings orders by a [`PostingOrder`]:
+/// a row position, or a whole `(index key, row)` sidecar entry. Postings are
+/// not `Ord` themselves, because their order needs the table's clustering
+/// types (t_81752c74).
+trait PostingMergeItem: Copy {
+    fn merge_cmp(&self, other: &Self, order: &crate::index::PostingOrder) -> std::cmp::Ordering;
 }
 
-impl<'a> MergedSidecarEntries<'a> {
-    fn new(readers: &[&'a SidecarReader]) -> Self {
-        let mut sources: Vec<SidecarEntrySource<'a>> = readers
-            .iter()
-            .map(|reader| Box::new(reader.entries_in_order()) as SidecarEntrySource<'a>)
-            .collect();
+impl PostingMergeItem for RowPositionRef<'_> {
+    fn merge_cmp(&self, other: &Self, order: &crate::index::PostingOrder) -> std::cmp::Ordering {
+        order.rows(*self, *other)
+    }
+}
+
+impl PostingMergeItem for SidecarEntryRef<'_> {
+    fn merge_cmp(&self, other: &Self, order: &crate::index::PostingOrder) -> std::cmp::Ordering {
+        order.entries(*self, *other)
+    }
+}
+
+/// One source's head in a posting merge heap. `BinaryHeap` is a max-heap, so
+/// the comparison is reversed: the smallest posting (then the lowest source)
+/// is popped first.
+struct MergeHead<'o, T> {
+    item: T,
+    source: usize,
+    order: &'o crate::index::PostingOrder,
+}
+
+impl<T: PostingMergeItem> Ord for MergeHead<'_, T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .item
+            .merge_cmp(&self.item, self.order)
+            .then_with(|| other.source.cmp(&self.source))
+    }
+}
+
+impl<T: PostingMergeItem> PartialOrd for MergeHead<'_, T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: PostingMergeItem> PartialEq for MergeHead<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl<T: PostingMergeItem> Eq for MergeHead<'_, T> {}
+
+/// The k-way merge both [`MergedSidecarEntries`] and [`OrderedPostings`]
+/// run: one head per source, each item yielded once. An item present in two
+/// sources surfaces from both consecutively and the second is dropped by
+/// comparison with the previous one, so no set of seen items is kept. Each
+/// `next` consumes at least one item, so the walk is bounded by the items
+/// present.
+struct PostingMerge<'a, T> {
+    sources: Vec<Box<dyn Iterator<Item = T> + 'a>>,
+    heads: std::collections::BinaryHeap<MergeHead<'a, T>>,
+    previous: Option<T>,
+    order: &'a crate::index::PostingOrder,
+}
+
+impl<'a, T: PostingMergeItem> PostingMerge<'a, T> {
+    fn new(
+        mut sources: Vec<Box<dyn Iterator<Item = T> + 'a>>,
+        order: &'a crate::index::PostingOrder,
+    ) -> Self {
         let mut heads = std::collections::BinaryHeap::with_capacity(sources.len());
-        for (index, source) in sources.iter_mut().enumerate() {
-            if let Some(first) = source.next() {
-                heads.push(std::cmp::Reverse((first, index)));
+        for (source, items) in sources.iter_mut().enumerate() {
+            if let Some(item) = items.next() {
+                heads.push(MergeHead {
+                    item,
+                    source,
+                    order,
+                });
             }
         }
         Self {
             sources,
             heads,
             previous: None,
+            order,
         }
+    }
+}
+
+impl<T: PostingMergeItem> Iterator for PostingMerge<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        loop {
+            let MergeHead { item, source, .. } = self.heads.pop()?;
+            if let Some(following) = self.sources[source].next() {
+                debug_assert!(
+                    following.merge_cmp(&item, self.order) != std::cmp::Ordering::Less,
+                    "index posting source out of posting order"
+                );
+                self.heads.push(MergeHead {
+                    item: following,
+                    source,
+                    order: self.order,
+                });
+            }
+            let repeat = self
+                .previous
+                .is_some_and(|previous| previous.merge_cmp(&item, self.order).is_eq());
+            if repeat {
+                continue;
+            }
+            self.previous = Some(item);
+            return Some(item);
+        }
+    }
+}
+
+/// K-way merge of whole sidecars in `(key, row)` posting order.
+struct MergedSidecarEntries<'a>(PostingMerge<'a, SidecarEntryRef<'a>>);
+
+impl<'a> MergedSidecarEntries<'a> {
+    fn new(readers: &[&'a SidecarReader], order: &'a crate::index::PostingOrder) -> Self {
+        let sources: Vec<SidecarEntrySource<'a>> = readers
+            .iter()
+            .map(|reader| Box::new(reader.entries_in_order()) as SidecarEntrySource<'a>)
+            .collect();
+        Self(PostingMerge::new(sources, order))
     }
 }
 
@@ -3476,46 +3597,20 @@ impl<'a> Iterator for MergedSidecarEntries<'a> {
     type Item = SidecarEntryRef<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let std::cmp::Reverse((entry, index)) = self.heads.pop()?;
-            if let Some(following) = self.sources[index].next() {
-                self.heads.push(std::cmp::Reverse((following, index)));
-            }
-            if self.previous == Some(entry) {
-                continue;
-            }
-            self.previous = Some(entry);
-            return Some(entry);
-        }
+        self.0.next()
     }
 }
 
-/// K-way merge of row-ordered posting sources, yielding each row once.
+/// K-way merge of posting sources in the table's [`PostingOrder`]
+/// (partition key bytes, then typed clustering), yielding each row once.
+/// See [`PostingMerge`] for the memory bound.
 ///
-/// Holds one head per source and the previous row: a row present in two
-/// sources surfaces from both consecutively and the second is dropped by
-/// comparison with the previous one, so no set of seen rows is kept. Each
-/// `next` consumes at least one posting, so the walk is bounded by the
-/// postings present.
-struct OrderedPostings<'a> {
-    sources: Vec<PostingSource<'a>>,
-    heads: std::collections::BinaryHeap<std::cmp::Reverse<(RowPositionRef<'a>, usize)>>,
-    previous: Option<RowPositionRef<'a>>,
-}
+/// [`PostingOrder`]: crate::index::PostingOrder
+struct OrderedPostings<'a>(PostingMerge<'a, RowPositionRef<'a>>);
 
 impl<'a> OrderedPostings<'a> {
-    fn new(mut sources: Vec<PostingSource<'a>>) -> Self {
-        let mut heads = std::collections::BinaryHeap::with_capacity(sources.len());
-        for (index, source) in sources.iter_mut().enumerate() {
-            if let Some(first) = source.next() {
-                heads.push(std::cmp::Reverse((first, index)));
-            }
-        }
-        Self {
-            sources,
-            heads,
-            previous: None,
-        }
+    fn new(sources: Vec<PostingSource<'a>>, order: &'a crate::index::PostingOrder) -> Self {
+        Self(PostingMerge::new(sources, order))
     }
 }
 
@@ -3523,21 +3618,7 @@ impl<'a> Iterator for OrderedPostings<'a> {
     type Item = RowPositionRef<'a>;
 
     fn next(&mut self) -> Option<RowPositionRef<'a>> {
-        loop {
-            let std::cmp::Reverse((position, index)) = self.heads.pop()?;
-            if let Some(following) = self.sources[index].next() {
-                debug_assert!(
-                    following >= position,
-                    "index posting source out of row order"
-                );
-                self.heads.push(std::cmp::Reverse((following, index)));
-            }
-            if self.previous == Some(position) {
-                continue;
-            }
-            self.previous = Some(position);
-            return Some(position);
-        }
+        self.0.next()
     }
 }
 
@@ -3547,6 +3628,23 @@ impl<F: FlushTarget> TableStore<F> {
     /// it parses the column types without allocating.
     pub fn clustering_order(&self) -> ferrosa_common::ClusteringComparator {
         ferrosa_common::ClusteringComparator::for_schema(&self.schema.load())
+    }
+
+    /// The order this table's index postings are filed, merged and resumed
+    /// in (t_81752c74): partition key bytes, then [`Self::clustering_order`].
+    pub fn posting_order(&self) -> crate::index::PostingOrder {
+        crate::index::PostingOrder::for_schema(&self.schema.load())
+    }
+
+    /// The clustering column types, in key order: what an index build job
+    /// carries so its sidecar is sorted in [`Self::posting_order`].
+    pub fn clustering_types(&self) -> Vec<String> {
+        self.schema
+            .load()
+            .clustering_columns
+            .iter()
+            .map(|column| column.type_name.clone())
+            .collect()
     }
 
     /// Create a new `TableStore` with an empty memtable and no SSTables.
@@ -5482,7 +5580,13 @@ impl<F: FlushTarget> TableStore<F> {
                     frozen.catalog.scalar_definition(name) == target.scalar_definition(name);
                 let index = match frozen.get(name) {
                     Some(index) if same_definition => Arc::clone(index),
-                    _ => scalar_index_from_rows(target, name, partitions, key_component_counts),
+                    _ => scalar_index_from_rows(
+                        target,
+                        name,
+                        partitions,
+                        key_component_counts,
+                        crate::index::PostingOrder::for_schema(&frozen.schema),
+                    ),
                 };
                 (name.clone(), index)
             })
@@ -6215,8 +6319,14 @@ impl<F: FlushTarget> TableStore<F> {
                     )
                 })
                 .collect();
+        // The memtable indexes kept their postings in this same order, so the
+        // sources stream to the writer already sorted.
+        let posting_order = self.posting_order();
         let sidecar_map: HashMap<String, SidecarReader> =
-            match self.flush_target.write_sidecars(gen, &sidecar_sources) {
+            match self
+                .flush_target
+                .write_sidecars(gen, &sidecar_sources, &posting_order)
+            {
                 Ok(readers) => readers,
                 Err(e) => {
                     // Fail loud and degrade visibly: this generation's indexes
@@ -6247,7 +6357,7 @@ impl<F: FlushTarget> TableStore<F> {
                             (!entries.is_empty()).then(|| {
                                 (
                                     (*index_name).to_string(),
-                                    SidecarReader::from_entries(entries),
+                                    SidecarReader::from_entries(entries, &posting_order),
                                 )
                             })
                         })
@@ -6681,9 +6791,10 @@ impl<F: FlushTarget> TableStore<F> {
                 map
             };
             let mut replay_ctx = None;
+            let order = self.clustering_order();
             old_active.for_each_partition(None, None, &mut |p| {
                 let images = by_key.get(&p.key).map(Vec::as_slice).unwrap_or(&[]);
-                if !segmented_partition_needs_replay(images, p) {
+                if !segmented_partition_needs_replay(images, p, &order) {
                     return true;
                 }
                 let (current_view, schema_now) =
@@ -11113,16 +11224,18 @@ impl<F: FlushTarget> TableStore<F> {
                     .push(reader);
             }
         }
+        let order = self.posting_order();
         let mut merged = HashMap::with_capacity(inputs_by_index.len());
         for (index_name, readers) in inputs_by_index {
             let path = output_dir.join(format!("{output_gen}-{index_name}.sidecar"));
             let written = crate::index::sidecar::SidecarWriter::write_sorted(
                 &path,
-                MergedSidecarEntries::new(&readers).map(|(key, position)| {
+                MergedSidecarEntries::new(&readers, &order).map(|(key, position)| {
                     Ok((IndexKey(key.to_vec()), position.to_owned_position()))
                 }),
+                &order,
             )
-            .and_then(|_| SidecarReader::open(&path))
+            .and_then(|_| SidecarReader::open(&path, &order))
             .map_err(|e| {
                 ferrosa_common::Error::InvalidFormat(format!(
                     "compaction: could not build the output sidecar for index '{index_name}' \
@@ -11698,7 +11811,11 @@ fn same_row_image(a: &Row, b: &Row) -> bool {
 /// generation holds the image to compare against; the union of the partition's
 /// generations is that image. Order is not compared — the union is assembled
 /// from several files, so it is compared in clustering order.
-fn segmented_partition_needs_replay(images: &[&Partition], late: &Partition) -> bool {
+fn segmented_partition_needs_replay(
+    images: &[&Partition],
+    late: &Partition,
+    order: &ferrosa_common::ClusteringComparator,
+) -> bool {
     if images.is_empty() {
         return true;
     }
@@ -11723,9 +11840,10 @@ fn segmented_partition_needs_replay(images: &[&Partition], late: &Partition) -> 
     }
     let mut flushed_rows: Vec<&Row> = union.rows.iter().map(|row| &**row).collect();
     let mut late_rows: Vec<&Row> = late.rows.iter().map(|row| &**row).collect();
-    // Sorted only to pair rows with equal keys; any total order works.
-    flushed_rows.sort_by(|x, y| x.clustering.cmp(&y.clustering)); // clustering-order: allow(pairs equal keys only)
-    late_rows.sort_by(|x, y| x.clustering.cmp(&y.clustering)); // clustering-order: allow(pairs equal keys only)
+    // Sorted to pair rows with equal keys, in the table's clustering order:
+    // the order every other row comparison in storage uses.
+    flushed_rows.sort_by(|x, y| order.compare(&x.clustering, &y.clustering));
+    late_rows.sort_by(|x, y| order.compare(&x.clustering, &y.clustering));
     flushed_rows
         .iter()
         .zip(&late_rows)
@@ -16079,10 +16197,10 @@ mod tests {
 
         let result = store.read(&key).unwrap().expect("partition must exist");
         assert_eq!(result.rows.len(), 150);
-        assert!(result
-            .rows
-            .windows(2)
-            .all(|pair| pair[0].clustering < pair[1].clustering)); // clustering-order: allow(test keys are opaque blob bytes)
+        let order = store.clustering_order();
+        assert!(result.rows.windows(2).all(|pair| order
+            .compare(&pair[0].clustering, &pair[1].clustering)
+            .is_lt()));
     }
 
     #[test]
@@ -16614,7 +16732,9 @@ mod tests {
             "only the keyed partition"
         );
         assert!(
-            delivered.windows(2).all(|w| w[0] < w[1]),
+            delivered
+                .windows(2)
+                .all(|w| store.posting_order().owned_rows(&w[0], &w[1]).is_lt()),
             "in clustering order, no duplicates"
         );
 
@@ -20058,7 +20178,8 @@ mod tests {
                 });
             }
         }
-        expected.sort();
+        let order = store.posting_order();
+        expected.sort_by(|a, b| order.owned_rows(a, b));
         assert_eq!(delivered, expected, "every tenant row, in row order, once");
         assert_eq!(
             INDEX_POINT_READS.with(|count| count.get()),

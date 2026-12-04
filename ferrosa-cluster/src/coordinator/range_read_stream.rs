@@ -2478,6 +2478,18 @@ impl ClusterCoordinator {
             .collect();
         drop(ring);
 
+        // The node streams arrive in the table's posting order (typed
+        // clustering, t_81752c74); the merge must compare in that same order.
+        let order = self
+            .storage
+            .clustering_order(table_id)
+            .map(|clustering| ferrosa_storage::index::PostingOrder::new(&clustering))
+            .ok_or_else(|| {
+                ClusterError::Internal(format!(
+                    "streaming index read: table {table_id} is not served by this node's \
+                     storage, so its posting order is unknown"
+                ))
+            })?;
         let resume = after.map(|cursor| ScanResume {
             key: ferrosa_common::key::DecoratedKey::new(ferrosa_common::key::PartitionKey::new(
                 cursor.partition_key.clone(),
@@ -2533,7 +2545,7 @@ impl ClusterCoordinator {
             }
         }
 
-        Ok(merge_index_streams_in_row_order(sources))
+        Ok(merge_index_streams_in_row_order(sources, order))
     }
 
     async fn coordinate_range_read_stream_all_with_projection(
@@ -2840,6 +2852,17 @@ fn index_hit_position(partition: &Partition) -> (&[u8], &[u8]) {
     (partition.key.key.as_bytes(), clustering)
 }
 
+/// [`index_hit_position`] as a posting, for comparing in a [`PostingOrder`].
+///
+/// [`PostingOrder`]: ferrosa_storage::index::PostingOrder
+fn index_hit_posting(partition: &Partition) -> ferrosa_storage::index::sidecar::RowPositionRef<'_> {
+    let (partition_key, clustering_key) = index_hit_position(partition);
+    ferrosa_storage::index::sidecar::RowPositionRef {
+        partition_key,
+        clustering_key,
+    }
+}
+
 /// Merge per-node index streams — each in row order — into one stream in row
 /// order, yielding each row once.
 ///
@@ -2888,13 +2911,17 @@ pub(crate) fn bounded_local_index_source(
 
 pub(crate) fn merge_index_streams_in_row_order(
     sources: Vec<ClusterPartitionStream>,
+    order: ferrosa_storage::index::PostingOrder,
 ) -> ClusterPartitionStream {
     struct Merge {
         sources: Vec<ClusterPartitionStream>,
         heads: Vec<Option<Partition>>,
         exhausted: Vec<bool>,
-        previous: Option<(Vec<u8>, Vec<u8>)>,
+        previous: Option<ferrosa_index::RowPosition>,
         failed: bool,
+        /// Every node yields its hits in the table's posting order: partition
+        /// key bytes, then TYPED clustering (t_81752c74).
+        order: ferrosa_storage::index::PostingOrder,
     }
     let node_count = sources.len();
     let merge = Merge {
@@ -2903,6 +2930,7 @@ pub(crate) fn merge_index_streams_in_row_order(
         exhausted: vec![false; node_count],
         previous: None,
         failed: false,
+        order,
     };
     Box::pin(futures::stream::unfold(merge, |mut merge| async move {
         if merge.failed {
@@ -2924,22 +2952,32 @@ pub(crate) fn merge_index_streams_in_row_order(
                     None => merge.exhausted[node] = true,
                 }
             }
+            let order = &merge.order;
             let smallest = merge
                 .heads
                 .iter()
                 .enumerate()
-                .filter_map(|(node, head)| head.as_ref().map(|p| (index_hit_position(p), node)))
-                .min()
+                .filter_map(|(node, head)| head.as_ref().map(|p| (index_hit_posting(p), node)))
+                .min_by(|(a, a_node), (b, b_node)| {
+                    order.rows(*a, *b).then_with(|| a_node.cmp(b_node))
+                })
                 .map(|(_, node)| node)?;
             let partition = merge.heads[smallest]
                 .take()
                 .expect("the smallest head was just observed");
-            let (partition_key, clustering) = index_hit_position(&partition);
-            let position = (partition_key.to_vec(), clustering.to_vec());
-            if merge.previous.as_ref() == Some(&position) {
+            let position = index_hit_posting(&partition);
+            let repeat = merge.previous.as_ref().is_some_and(|previous| {
+                order
+                    .rows(
+                        ferrosa_storage::index::sidecar::RowPositionRef::from(previous),
+                        position,
+                    )
+                    .is_eq()
+            });
+            if repeat {
                 continue;
             }
-            merge.previous = Some(position);
+            merge.previous = Some(position.to_owned_position());
             return Some((Ok(partition), merge));
         }
     }))
@@ -2951,6 +2989,58 @@ mod tests {
     use crate::consistency::ConsistencyLevel as CL;
     use ferrosa_common::key::{DecoratedKey, PartitionKey};
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Partition, Row};
+
+    /// The merge over opaque byte clustering keys (a `blob` column), which is
+    /// what these tests' hits carry. Shadows the glob-imported merge.
+    fn merge_index_streams_in_row_order(
+        sources: Vec<ClusterPartitionStream>,
+    ) -> ClusterPartitionStream {
+        super::merge_index_streams_in_row_order(
+            sources,
+            ferrosa_storage::index::PostingOrder::opaque_bytes(),
+        )
+    }
+
+    /// Node streams of a signed `int` clustering key merge in TYPED order,
+    /// replica copies dropped (t_81752c74). Negative control: the same
+    /// streams under raw byte order put `-1` after `1`.
+    #[tokio::test]
+    async fn index_streams_merge_in_typed_clustering_order() {
+        let int = |v: i32| v.to_be_bytes();
+        let streams = || {
+            vec![
+                replica(vec![index_hit(b"a", &int(-5)), index_hit(b"a", &int(1))]),
+                replica(vec![
+                    index_hit(b"a", &int(-5)),
+                    index_hit(b"a", &int(-1)),
+                    index_hit(b"a", &int(300)),
+                ]),
+            ]
+        };
+        let collect = |merged: ClusterPartitionStream| async move {
+            merged
+                .map(|hit| {
+                    let hit = hit.expect("no error");
+                    i32::from_be_bytes(hit.rows[0].clustering.as_slice().try_into().unwrap())
+                })
+                .collect::<Vec<_>>()
+                .await
+        };
+        let typed = ferrosa_storage::index::PostingOrder::new(
+            &ferrosa_common::ClusteringComparator::from_types(["int"]),
+        );
+        assert_eq!(
+            collect(super::merge_index_streams_in_row_order(streams(), typed)).await,
+            [-5, -1, 1, 300]
+        );
+        let bytes = ferrosa_storage::index::PostingOrder::new(
+            &ferrosa_common::ClusteringComparator::legacy_bytewise(),
+        );
+        assert_ne!(
+            collect(super::merge_index_streams_in_row_order(streams(), bytes)).await,
+            [-5, -1, 1, 300]
+        );
+    }
 
     /// One index hit as a node streams it: a partition carrying one row.
     fn index_hit(pk: &[u8], ck: &[u8]) -> crate::error::Result<Partition> {
@@ -4136,7 +4226,11 @@ mod tests {
                 .map(Arc::new)
                 .collect(),
         };
-        local3.rows.sort_by(|a, b| a.clustering.cmp(&b.clustering)); // clustering-order: allow(test keys are opaque blob bytes)
+        // The test keys are opaque bytes: a `blob` clustering column.
+        let blob = ferrosa_common::ClusteringComparator::from_types(["blob"]);
+        local3
+            .rows
+            .sort_by(|a, b| blob.compare(&a.clustering, &b.clustering));
         let remote3 = Partition {
             key: keys[3].clone(),
             deletion: DeletionTime::new(1500, 100), // suppresses local's ts=1000 rows
@@ -4863,7 +4957,9 @@ mod tests {
             if p.key == *ckey {
                 // Inclusive re-seek lands on the cursor partition; drop rows
                 // already past the cursor's clustering.
-                p2.rows.retain(|r| r.clustering > *ck); // clustering-order: allow(test keys are opaque blob bytes)
+                // Test keys are opaque bytes: a `blob` clustering column.
+                let blob = ferrosa_common::ClusteringComparator::from_types(["blob"]);
+                p2.rows.retain(|r| blob.compare(&r.clustering, ck).is_gt());
             }
             out.push(p2);
         }

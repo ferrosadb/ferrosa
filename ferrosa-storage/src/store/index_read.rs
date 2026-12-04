@@ -71,8 +71,9 @@ impl<F: FlushTarget> TableStore<F> {
         self.read_by_index_each_after(index_name, key, None, visitor)
     }
 
-    /// Visit the rows matching a secondary-index key in row order —
-    /// `(partition key, clustering)` bytes — strictly after `after` when
+    /// Visit the rows matching a secondary-index key in posting order —
+    /// partition key bytes, then the table's TYPED clustering order
+    /// ([`crate::index::PostingOrder`], t_81752c74) — strictly after `after` when
     /// given. The visitor owns back-pressure: [`std::ops::ControlFlow::Break`]
     /// ends the walk once a page is full, and the caller resumes it with the
     /// last row it kept as `after`.
@@ -111,6 +112,7 @@ impl<F: FlushTarget> TableStore<F> {
             return Ok(());
         };
 
+        let order = self.posting_order();
         let guard = self.view.load();
         self.refuse_index_read_over_quarantine(&guard, None, "read_by_index_each_after")?;
         let memtables = memtable_posting_lists(&guard, index_name, &lookup_key);
@@ -122,24 +124,35 @@ impl<F: FlushTarget> TableStore<F> {
             partition_key: cursor.partition_key.clone(),
             clustering_key: Vec::new(),
         });
-        let sources =
-            index_posting_sources(&guard, &memtables, index_name, &lookup_key, from.as_ref());
+        let sources = index_posting_sources(
+            &guard,
+            &memtables,
+            index_name,
+            &lookup_key,
+            from.as_ref(),
+            &order,
+        );
 
         // The partition last streamed whole: a row posting for it (a sidecar
         // written before partition postings) names a row already delivered.
         let mut streamed_partition: Option<&[u8]> = None;
-        for position in OrderedPostings::new(sources) {
+        for position in OrderedPostings::new(sources, &order) {
             if streamed_partition == Some(position.partition_key) {
                 continue;
             }
             let resume = after
                 .filter(|cursor| cursor.partition_key.as_slice() == position.partition_key)
                 .map(|cursor| cursor.clustering_key.as_slice());
+            // Postings arrive in typed clustering order, the order the cursor
+            // was delivered in, so everything up to it was already delivered.
+            let delivered = resume.is_some_and(|cursor| {
+                order.clustering_keys(position.clustering_key, cursor)
+                    != std::cmp::Ordering::Greater
+            });
             let flow = if position.clustering_key.is_empty() {
                 streamed_partition = Some(position.partition_key);
                 self.stream_partition_rows(position.partition_key, resume, visitor)?
-            } else if resume.is_some_and(|cursor| position.clustering_key <= cursor) {
-                // clustering-order: allow(index posting order: sidecar format, t_8f93be9a follow-up)
+            } else if delivered {
                 continue;
             } else {
                 self.visit_indexed_row(position, visitor)?
@@ -186,9 +199,14 @@ impl<F: FlushTarget> TableStore<F> {
         let threshold = usize::try_from(partitions / UNSELECTIVE_INDEX_SHARE_DENOMINATOR)
             .unwrap_or(usize::MAX)
             .max(UNSELECTIVE_INDEX_MIN_MATCHES);
+        let order = self.posting_order();
         let memtables = memtable_posting_lists(&guard, index_name, &lookup_key);
-        let sources = index_posting_sources(&guard, &memtables, index_name, &lookup_key, None);
-        Ok(OrderedPostings::new(sources).take(threshold).count() >= threshold)
+        let sources =
+            index_posting_sources(&guard, &memtables, index_name, &lookup_key, None, &order);
+        Ok(OrderedPostings::new(sources, &order)
+            .take(threshold)
+            .count()
+            >= threshold)
     }
 
     /// Point-read the one row a row posting names and hand it to `visitor`.
@@ -442,9 +460,16 @@ impl<F: FlushTarget> TableStore<F> {
                 _ => Vec::new(),
             },
         };
-        let sources =
-            index_posting_sources(&guard, &memtables, index_name, &lookup_key, Some(&seek));
-        let mut postings = OrderedPostings::new(sources)
+        let order = self.posting_order();
+        let sources = index_posting_sources(
+            &guard,
+            &memtables,
+            index_name,
+            &lookup_key,
+            Some(&seek),
+            &order,
+        );
+        let mut postings = OrderedPostings::new(sources, &order)
             .take_while(|position| position.partition_key == partition_key);
 
         let mut failure = None;
@@ -471,8 +496,11 @@ impl<F: FlushTarget> TableStore<F> {
                     "empty clustered index posting is unsupported; refusing a partition-wide fallback".into(),
                 ));
             }
-            if after.is_some_and(|cursor| position.clustering_key <= cursor) {
-                // clustering-order: allow(index posting order: sidecar format, t_8f93be9a follow-up)
+            let delivered = after.is_some_and(|cursor| {
+                order.clustering_keys(position.clustering_key, cursor)
+                    != std::cmp::Ordering::Greater
+            });
+            if delivered {
                 continue;
             }
             let flow = self.visit_indexed_row(position, &mut checked)?;
@@ -554,6 +582,7 @@ impl<F: FlushTarget> TableStore<F> {
             .iter()
             .filter_map(|sidecar| sidecar.get(index_name))
             .collect();
+        let order = self.posting_order();
         let mut head = GeoHead::default();
         let mut failure = None;
         for (start, end) in normalize_cell_ranges(ranges) {
@@ -567,7 +596,7 @@ impl<F: FlushTarget> TableStore<F> {
                         GeoCursor::sidecar(reader.entries_in_range(&start.0, &end.0))
                     }))
                     .collect();
-            while head.take_smallest(&mut cursors) {
+            while head.take_smallest(&mut cursors, &order) {
                 let position = RowPositionRef {
                     partition_key: &head.partition_key,
                     clustering_key: &head.clustering_key,
@@ -661,7 +690,7 @@ impl<'a> GeoCursor<'a> {
     }
 
     /// Step past the current posting.
-    fn advance(&mut self) {
+    fn advance(&mut self, order: &crate::index::PostingOrder) {
         match self {
             Self::Memtable { lists, current, at } => {
                 let Some(list) = current else {
@@ -677,8 +706,13 @@ impl<'a> GeoCursor<'a> {
                 let previous = *current;
                 *current = entries.next();
                 debug_assert!(
-                    current.is_none() || *current > previous,
-                    "sidecar range out of (key, row) order"
+                    match (previous, *current) {
+                        (Some(previous), Some(current)) => {
+                            order.entries(previous, current) == std::cmp::Ordering::Less
+                        }
+                        _ => true,
+                    },
+                    "sidecar range out of (key, row) posting order"
                 );
             }
         }
@@ -699,8 +733,15 @@ impl GeoHead {
     /// cursor that holds it, so a posting present in several sources is
     /// taken once. `false` when every cursor is exhausted. Each call
     /// advances at least one cursor, so the walk is bounded by the postings.
-    fn take_smallest(&mut self, cursors: &mut [GeoCursor<'_>]) -> bool {
-        let smallest = cursors.iter().filter_map(GeoCursor::head).min();
+    fn take_smallest(
+        &mut self,
+        cursors: &mut [GeoCursor<'_>],
+        order: &crate::index::PostingOrder,
+    ) -> bool {
+        let smallest = cursors
+            .iter()
+            .filter_map(GeoCursor::head)
+            .min_by(|a, b| order.entries(*a, *b));
         let Some((key, position)) = smallest else {
             return false;
         };
@@ -719,8 +760,11 @@ impl GeoHead {
             },
         );
         for cursor in cursors.iter_mut() {
-            if cursor.head() == Some(taken) {
-                cursor.advance();
+            if cursor
+                .head()
+                .is_some_and(|head| order.entries(head, taken).is_eq())
+            {
+                cursor.advance(order);
             }
         }
         true

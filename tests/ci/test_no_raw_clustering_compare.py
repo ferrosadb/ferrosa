@@ -68,11 +68,25 @@ class NoRawClusteringCompareTest(unittest.TestCase):
                     f"{rel}:{number} not reported:\n{result.stdout}",
                 )
 
-    def test_allow_tag_and_comments_pass(self):
+    def test_an_allow_tag_is_not_an_escape_hatch(self):
+        # There is no opt-out: a tagged raw comparison fails like any other
+        # (no waivers, t_81752c74). Opaque keys use
+        # ClusteringComparator::from_types(["blob"]).
         files = {
             "ferrosa-storage/src/x.rs": [
                 "    rows.sort_by(|a, b| a.clustering.cmp(&b.clustering)); "
                 "// clustering-order: allow(test keys are opaque bytes)",
+            ]
+        }
+        result = run_gate(files)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(
+            result.stdout.startswith("ferrosa-storage/src/x.rs:1:"), result.stdout
+        )
+
+    def test_comments_and_comparator_calls_pass(self):
+        files = {
+            "ferrosa-storage/src/x.rs": [
                 "    // a.clustering.cmp(&b.clustering) in prose",
                 "    let n = table_meta.clustering_key.len() > 3;",
                 "    order.compare(&a.clustering, &b.clustering)",

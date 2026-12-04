@@ -1167,13 +1167,13 @@ fn sidecar_installer(
     let tables = Arc::clone(tables);
     let pending_uploads = Arc::clone(pending_uploads);
     Arc::new(move |job, index_name, path| {
-        let reader = crate::index::sidecar::SidecarReader::open(path)
-            .map_err(|e| format!("map {}: {e}", path.display()))?;
         let table_id = TableId::new(&job.table.0, &job.table.1);
         let tables = tables.load();
         let state = tables
             .get(&table_id)
             .ok_or_else(|| format!("table {table_id} is not registered"))?;
+        let reader = crate::index::sidecar::SidecarReader::open(path, &state.store.posting_order())
+            .map_err(|e| format!("map {}: {e}", path.display()))?;
         if !state
             .store
             .install_sidecar(&job.sstable_id, index_name, reader)
@@ -1505,6 +1505,7 @@ fn eager_index_build_job(
         clustering_source,
         partition_key_source,
         filter_predicate,
+        clustering_types: store.clustering_types(),
     })
 }
 
@@ -5791,6 +5792,7 @@ impl StorageEngine {
                 &table_id.to_string(),
                 Self::startup_sstable_repair_mode(),
                 &mut index_failures,
+                &crate::index::PostingOrder::for_schema(&schema),
             );
 
         let flush_target = FileFlushTarget::new_starting_at(table_dir)?;
@@ -6966,6 +6968,7 @@ impl StorageEngine {
                             clustering_source: None,
                             partition_key_source: None,
                             filter_predicate: None,
+                            clustering_types: state.store.clustering_types(),
                         };
                         if let Err(e) = scheduler.submit(job) {
                             tracing::error!(%e, index_name, "reload: failed to submit fulltext reindex");
@@ -7288,6 +7291,7 @@ impl StorageEngine {
                     clustering_source: None,
                     partition_key_source: None,
                     filter_predicate: source_filter_predicate,
+                    clustering_types: state.store.clustering_types(),
                 };
                 if let Err(e) = scheduler.submit(job) {
                     tracing::error!(%e, "engine: failed to submit index backfill");
@@ -7361,6 +7365,7 @@ impl StorageEngine {
                     }),
                     partition_key_source: None,
                     filter_predicate: None,
+                    clustering_types: state.store.clustering_types(),
                 };
                 if let Err(e) = scheduler.submit(job) {
                     tracing::error!(%e, "engine: failed to submit clustering index backfill");
@@ -7482,6 +7487,7 @@ impl StorageEngine {
                     total: pk_total,
                 }),
                 filter_predicate: None,
+                clustering_types: state.store.clustering_types(),
             };
             let settled = self
                 .settle_generation(&table_dir, &sst_id)
@@ -7615,6 +7621,7 @@ impl StorageEngine {
         let backend = crate::index::LocalBackend::new(self.config.data_dir.clone());
         let result = crate::index::IndexBuildBackend::build(&backend, job)?;
         let sst_id = &job.sstable_id;
+        let order = state.store.posting_order();
         for (built_index, entries) in &result.sidecar_entries {
             if entries.is_empty() {
                 continue;
@@ -7622,19 +7629,20 @@ impl StorageEngine {
             // Persist, so the backfill survives a restart.
             let path = crate::index::scheduler::sidecar_output_dir(&self.config.data_dir, job)
                 .join(format!("{sst_id}-{built_index}.sidecar"));
-            crate::index::sidecar::SidecarWriter::write(&path, entries).map_err(|e| {
+            crate::index::sidecar::SidecarWriter::write(&path, entries, &order).map_err(|e| {
                 format!(
                     "sidecar for {sst_id} built but could NOT be written to {}: {e}",
                     path.display()
                 )
             })?;
             // And install, so it is usable now.
-            let reader = crate::index::sidecar::SidecarReader::open(&path).map_err(|e| {
-                format!(
-                    "sidecar for {sst_id} at {} cannot be reopened: {e}",
-                    path.display()
-                )
-            })?;
+            let reader =
+                crate::index::sidecar::SidecarReader::open(&path, &order).map_err(|e| {
+                    format!(
+                        "sidecar for {sst_id} at {} cannot be reopened: {e}",
+                        path.display()
+                    )
+                })?;
             if !state.store.install_sidecar(sst_id, built_index, reader) {
                 return Err(format!(
                     "backfilled sidecar for {sst_id} not installed — the SSTable left the \
@@ -8765,6 +8773,8 @@ impl StorageEngine {
             pool_table_key,
             repair_mode,
             &mut index_failures,
+            // These tests' sidecars carry opaque byte keys.
+            &crate::index::PostingOrder::opaque_bytes(),
         )
     }
 
@@ -8778,6 +8788,7 @@ impl StorageEngine {
         pool_table_key: &str,
         repair_mode: StartupSstableRepairMode,
         index_failures: &mut Vec<String>,
+        posting_order: &crate::index::PostingOrder,
     ) -> (
         Vec<crate::store::SstableDescriptor>,
         Vec<SSTableSidecarMap>,
@@ -9026,6 +9037,7 @@ impl StorageEngine {
                         table_dir,
                         gen,
                         index_failures,
+                        posting_order,
                     )));
                     ids.push((gen_str.clone(), sstable_dir));
                 }
@@ -9108,6 +9120,7 @@ impl StorageEngine {
         table_dir: &std::path::Path,
         gen: u64,
         index_failures: &mut Vec<String>,
+        posting_order: &crate::index::PostingOrder,
     ) -> HashMap<String, crate::index::sidecar::SidecarReader> {
         use crate::index::sidecar::SidecarReader;
 
@@ -9147,7 +9160,7 @@ impl StorageEngine {
             if name.starts_with(&sidecar_prefix) && name.ends_with(SIDECAR_SUFFIX) {
                 // Extract index name from "{gen}-{index_name}.sidecar"
                 let index_name = &name[sidecar_prefix.len()..name.len() - SIDECAR_SUFFIX.len()];
-                match SidecarReader::open(&entry.path()) {
+                match SidecarReader::open(&entry.path(), posting_order) {
                     Ok(reader) => {
                         sidecars.insert(index_name.to_string(), reader);
                     }
@@ -41607,7 +41620,7 @@ mod tests {
                 },
             );
 
-            // A real v2 sidecar image, uploaded as the generation's object.
+            // A real sidecar image, uploaded as the generation's object.
             let staging = tempfile::tempdir().unwrap();
             let sidecar_path = staging.path().join("1-val_idx.sidecar");
             crate::index::sidecar::SidecarWriter::write(
@@ -41619,6 +41632,7 @@ mod tests {
                         clustering_key: Vec::new(),
                     },
                 )],
+                &crate::index::PostingOrder::opaque_bytes(),
             )
             .unwrap();
             let sidecar_bytes = std::fs::read(&sidecar_path).unwrap();

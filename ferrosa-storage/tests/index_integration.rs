@@ -52,6 +52,7 @@ fn index_build_lifecycle() {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         })
         .expect("submit should succeed");
 
@@ -119,6 +120,7 @@ fn multiple_indexes_with_independent_staleness() {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         })
         .unwrap();
 

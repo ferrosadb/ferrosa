@@ -30,6 +30,7 @@ use super::*;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+use ferrosa_common::ClusteringComparator;
 use ferrosa_storage::external_sort::{ExternalSorter, SpillOrder, SpillRow};
 use ferrosa_storage::write_set_stage::{StagedWriteSet, WriteSetStage};
 
@@ -104,8 +105,9 @@ impl EdgeSource {
 }
 
 impl EntryRecord {
-    /// Source row order: edge table, then partition key, then clustering.
-    fn compare_source(&self, other: &EntryRecord) -> Ordering {
+    /// Source row order: edge table, then partition key, then clustering by
+    /// `grouping` (see [`EntryOrder`]).
+    fn compare_source(&self, other: &EntryRecord, grouping: &ClusteringComparator) -> Ordering {
         let edge_table = self.source_table.cmp(&other.source_table);
         if edge_table != Ordering::Equal {
             return edge_table;
@@ -114,7 +116,7 @@ impl EntryRecord {
         if key != Ordering::Equal {
             return key;
         }
-        self.source_clustering.cmp(&other.source_clustering) // clustering-order: allow(spill grouping key)
+        grouping.compare(&self.source_clustering, &other.source_clustering)
     }
 
     fn same_entry(&self, other: &EntryRecord) -> bool {
@@ -141,8 +143,24 @@ impl SpillRow for EntryRecord {
 
 /// Entry, then source row, then kind, then scan order: a total order, so the
 /// merge is deterministic whether or not it spilled.
-#[derive(Clone, Copy)]
-struct EntryOrder;
+///
+/// The sort only GROUPS records of one entry (and one source row) together;
+/// nothing reads rows back in this order. Records of many tables share one
+/// sort, so no single table's clustering types apply: clustering keys are
+/// compared as opaque values (a `blob` column), whose order is equal exactly
+/// when the bytes are equal — all a grouping needs.
+#[derive(Clone)]
+struct EntryOrder {
+    grouping: ClusteringComparator,
+}
+
+impl EntryOrder {
+    fn new() -> Self {
+        Self {
+            grouping: ClusteringComparator::from_types(["blob"]),
+        }
+    }
+}
 
 impl SpillOrder<EntryRecord> for EntryOrder {
     fn compare(&self, a: &EntryRecord, b: &EntryRecord) -> Ordering {
@@ -158,11 +176,11 @@ impl SpillOrder<EntryRecord> for EntryOrder {
         if key != Ordering::Equal {
             return key;
         }
-        let clustering = a.clustering.cmp(&b.clustering); // clustering-order: allow(spill grouping key)
+        let clustering = self.grouping.compare(&a.clustering, &b.clustering);
         if clustering != Ordering::Equal {
             return clustering;
         }
-        let source = a.compare_source(b);
+        let source = a.compare_source(b, &self.grouping);
         if source != Ordering::Equal {
             return source;
         }
@@ -214,14 +232,18 @@ impl DetachSpill {
                 _stage_dir: None,
                 sort_dir: None,
                 stage: WriteSetStage::with_threshold(&unused, u64::MAX),
-                sorter: ExternalSorter::new(unused, EntryOrder, u64::MAX),
+                sorter: ExternalSorter::new(unused, EntryOrder::new(), u64::MAX),
             });
         };
         let stage_dir = reserve_spill_dir(reserver.as_ref(), "detach-delete-batch")?;
         let sort_dir = reserve_spill_dir(reserver.as_ref(), "detach-delete-entries")?;
         Ok(Self {
             stage: WriteSetStage::with_threshold(stage_dir.path(), config.spill_threshold_bytes),
-            sorter: ExternalSorter::new(sort_dir.path(), EntryOrder, config.spill_threshold_bytes),
+            sorter: ExternalSorter::new(
+                sort_dir.path(),
+                EntryOrder::new(),
+                config.spill_threshold_bytes,
+            ),
             _stage_dir: Some(stage_dir),
             sort_dir: Some(sort_dir),
         })

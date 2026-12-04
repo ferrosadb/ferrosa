@@ -2493,7 +2493,16 @@ impl ClusterCoordinator {
                 data_present: false,
             });
         }
+        // Replicas yield the partition's matches in typed clustering order
+        // (t_81752c74); the merge must pick the least row in that order.
+        let order = self.storage.clustering_order(table_id).ok_or_else(|| {
+            ClusterError::Internal(format!(
+                "keyed index read: table {table_id} is not served by this node's storage, \
+                 so its clustering order is unknown"
+            ))
+        })?;
         let merge = KeyedIndexMerge {
+            order,
             verifier: KeyedIndexVerifier {
                 coordinator: Arc::clone(self),
                 table_id: table_id.clone(),
@@ -3168,6 +3177,8 @@ struct KeyedIndexSource {
 
 /// The coordinator-side merge of a keyed index read's replica streams.
 struct KeyedIndexMerge {
+    /// The table's clustering order, the order every replica streams in.
+    order: ferrosa_common::ClusteringComparator,
     verifier: KeyedIndexVerifier,
     sources: Vec<KeyedIndexSource>,
     failed: bool,
@@ -3233,18 +3244,20 @@ impl KeyedIndexMerge {
                 .iter()
                 .filter_map(|source| source.head.as_ref())
                 .map(|partition| partition.rows[0].clustering.as_slice())
-                .min()
+                .min_by(|a, b| self.order.compare(a, b))
                 .map(<[u8]>::to_vec)
             else {
                 return Ok(None);
             };
             let mut positives: Vec<u64> = Vec::with_capacity(self.sources.len());
             let mut copies: Vec<(u64, Partition)> = Vec::with_capacity(self.sources.len());
+            let order = &self.order;
             for source in &mut self.sources {
-                let same = source
-                    .head
-                    .as_ref()
-                    .is_some_and(|partition| partition.rows[0].clustering == clustering);
+                let same = source.head.as_ref().is_some_and(|partition| {
+                    order
+                        .compare(&partition.rows[0].clustering, &clustering)
+                        .is_eq()
+                });
                 let Some(partition) = source.head.take_if(|_| same) else {
                     continue;
                 };

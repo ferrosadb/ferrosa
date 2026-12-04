@@ -235,8 +235,18 @@ impl StorageEngine {
                 }
             }
         };
+        let Some(clustering) = self.clustering_order(table_id) else {
+            return RecoveryOutcome::Failed {
+                reason: format!(
+                    "table {table_id} is no longer registered, so the recovered generation's \
+                     index sidecars cannot be opened in its posting order"
+                ),
+            };
+        };
+        let posting_order = crate::index::PostingOrder::new(&clustering);
         let mut index_failures = Vec::new();
-        let sidecars = Self::load_sidecars_for_generation(table_dir, gen, &mut index_failures);
+        let sidecars =
+            Self::load_sidecars_for_generation(table_dir, gen, &mut index_failures, &posting_order);
         let installed = self.with_table_store(table_id, |store| {
             let live = store.install_recovered_generation(
                 &gen_str,

@@ -10,9 +10,9 @@
 # `.cmp`, `<`, `>`, `<=`, `>=`, `is_sorted_by`, `binary_search_by`, `min_by`
 # or `max_by` over clustering bytes anywhere else fails CI.
 #
-# A line may opt out with a trailing tag naming why the order does not matter:
-#     // clustering-order: allow(<reason>)
-# e.g. a sort used only to pair equal keys, or an index's own internal order.
+# There is no opt-out tag: a waiver here hid the index posting order bug
+# (t_81752c74). Keys that really are opaque bytes order through
+# `ClusteringComparator::from_types(["blob"])`, which says so in the code.
 #
 # Usage:
 #   scripts/ci-gates/no-raw-clustering-compare.sh          # this repo
@@ -57,9 +57,6 @@ for pat in "${PATTERNS[@]}"; do
   fi
   [ -z "$hits" ] && continue
   while IFS= read -r line; do
-    case "$line" in
-      *"clustering-order: allow("*) continue ;;
-    esac
     file="${line%%:*}"
     case "$file" in
       *"$EXCLUDE"*) continue ;;
@@ -82,8 +79,8 @@ if [ "$found" -gt 0 ]; then
 no-raw-clustering-compare: $found raw comparison(s) of clustering keys above.
 Order clustering keys with ferrosa_common::ClusteringComparator (built from the
 table's clustering column types), never by raw bytes: raw bytes put -1 after 1
-(t_8f93be9a). If the order truly does not matter, tag the line with
-    // clustering-order: allow(<reason>)
+(t_8f93be9a). Keys that are opaque bytes use
+ClusteringComparator::from_types(["blob"]). There is no opt-out tag.
 EOF
   exit 1
 fi

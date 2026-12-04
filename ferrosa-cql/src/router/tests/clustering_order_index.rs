@@ -215,3 +215,211 @@ async fn single_index_read_of_an_asc_table_stays_ascending() {
         assert_eq!(in_partition(&rows, 0), [1, 2, 3], "page size {page_size:?}");
     }
 }
+
+/// An ASCENDING table whose `int` clustering key holds signed values, with an
+/// index on `v` and one on `w` (t_81752c74). Index postings are kept in raw
+/// byte order, where a negative `int` (sign bit set) sorts AFTER every
+/// positive one, so the read path must put each partition's rows back into
+/// the column's type order, and a paged read must neither skip nor repeat a
+/// row when a page ends between the two orders.
+async fn indexed_signed_asc_table(state: &SharedState) {
+    exec(
+        state,
+        &format!(
+            "CREATE KEYSPACE IF NOT EXISTS {KS} WITH replication = \
+             {{'class': 'SimpleStrategy', 'replication_factor': 1}}"
+        ),
+    )
+    .await;
+    exec(
+        state,
+        "CREATE TABLE cidx.s (pk int, ck int, v int, w int, PRIMARY KEY (pk, ck))",
+    )
+    .await;
+    exec(state, "CREATE INDEX s_v ON cidx.s (v)").await;
+    exec(state, "CREATE INDEX s_w ON cidx.s (w)").await;
+    let first = [(0, 300), (0, -1), (1, 2), (0, 0), (1, -7)];
+    let second = [(0, -5), (1, -300), (0, 1), (1, 70)];
+    for (pk, ck) in first {
+        exec(
+            state,
+            &format!("INSERT INTO cidx.s (pk, ck, v, w) VALUES ({pk}, {ck}, 7, 1)"),
+        )
+        .await;
+    }
+    // A non-matching row inside each partition.
+    exec(
+        state,
+        "INSERT INTO cidx.s (pk, ck, v, w) VALUES (0, -2, 8, 1)",
+    )
+    .await;
+    exec(
+        state,
+        "INSERT INTO cidx.s (pk, ck, v, w) VALUES (1, 3, 8, 1)",
+    )
+    .await;
+    state
+        .engine
+        .flush(&ferrosa_storage::TableId::new(KS, "s"))
+        .unwrap_or_else(|e| panic!("flush {KS}.s: {e}"));
+    for (pk, ck) in second {
+        exec(
+            state,
+            &format!("INSERT INTO cidx.s (pk, ck, v, w) VALUES ({pk}, {ck}, 7, 1)"),
+        )
+        .await;
+    }
+}
+
+const S0: [i32; 5] = [-5, -1, 0, 1, 300];
+const S1: [i32; 4] = [-300, -7, 2, 70];
+
+fn assert_signed_partitions(rows: &[(i32, i32)], what: &str) {
+    assert_eq!(in_partition(rows, 0), S0, "{what}: rows {rows:?}");
+    assert_eq!(in_partition(rows, 1), S1, "{what}: rows {rows:?}");
+    assert_eq!(rows.len(), S0.len() + S1.len(), "{what}: rows {rows:?}");
+}
+
+#[tokio::test]
+async fn single_index_read_of_signed_int_clustering_is_in_type_order() {
+    let (state, _dir) = setup();
+    indexed_signed_asc_table(&state).await;
+    for page_size in [None, Some(1), Some(2), Some(3)] {
+        let rows = pk_ck_rows(&state, "SELECT pk, ck FROM cidx.s WHERE v = 7", page_size).await;
+        assert_signed_partitions(
+            &rows,
+            &format!("single-index read, page size {page_size:?}"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn index_intersection_of_signed_int_clustering_is_in_type_order() {
+    let (state, _dir) = setup();
+    indexed_signed_asc_table(&state).await;
+    for page_size in [None, Some(1), Some(2), Some(3)] {
+        let rows = pk_ck_rows(
+            &state,
+            "SELECT pk, ck FROM cidx.s WHERE v = 7 AND w = 1",
+            page_size,
+        )
+        .await;
+        assert_signed_partitions(
+            &rows,
+            &format!("index intersection, page size {page_size:?}"),
+        );
+    }
+}
+
+/// A composite `(int, text)` clustering key, half the rows flushed to an
+/// SSTable sidecar and half left in the memtable index. The stored encoding
+/// length-prefixes each component, so raw byte order compares the int's sign
+/// bit first and puts `-1` after `1` (t_81752c74).
+async fn indexed_composite_table(state: &SharedState) {
+    exec(
+        state,
+        &format!(
+            "CREATE KEYSPACE IF NOT EXISTS {KS} WITH replication = \
+             {{'class': 'SimpleStrategy', 'replication_factor': 1}}"
+        ),
+    )
+    .await;
+    exec(
+        state,
+        "CREATE TABLE cidx.c (pk int, a int, b text, v int, PRIMARY KEY (pk, a, b))",
+    )
+    .await;
+    exec(state, "CREATE INDEX c_v ON cidx.c (v)").await;
+    for (a, b) in [(1, "b"), (-1, "x"), (0, "zz")] {
+        exec(
+            state,
+            &format!("INSERT INTO cidx.c (pk, a, b, v) VALUES (0, {a}, '{b}', 7)"),
+        )
+        .await;
+    }
+    state
+        .engine
+        .flush(&ferrosa_storage::TableId::new(KS, "c"))
+        .unwrap_or_else(|e| panic!("flush {KS}.c: {e}"));
+    for (a, b) in [(-1, "a"), (1, "a"), (-20, "q")] {
+        exec(
+            state,
+            &format!("INSERT INTO cidx.c (pk, a, b, v) VALUES (0, {a}, '{b}', 7)"),
+        )
+        .await;
+    }
+}
+
+const C0: [(i32, &str); 6] = [
+    (-20, "q"),
+    (-1, "a"),
+    (-1, "x"),
+    (0, "zz"),
+    (1, "a"),
+    (1, "b"),
+];
+
+async fn composite_rows(
+    state: &SharedState,
+    cql: &str,
+    page_size: Option<i32>,
+) -> Vec<(i32, String)> {
+    let auth = dev_auth();
+    let ks = Some(KS.to_string());
+    let (rows, _pages) = collect_all_pages(state, &auth, &ks, cql, page_size).await;
+    rows.iter()
+        .map(|r| {
+            let b = match &r[1] {
+                Some(CqlValue::Text(s)) => s.as_str().to_string(),
+                other => panic!("expected a text cell, got {other:?}"),
+            };
+            (int_cell(&r[0]), b)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn index_reads_of_composite_clustering_are_in_type_order() {
+    let (state, _dir) = setup();
+    indexed_composite_table(&state).await;
+    let want: Vec<(i32, String)> = C0.iter().map(|(a, b)| (*a, b.to_string())).collect();
+    for page_size in [None, Some(1), Some(2), Some(3)] {
+        for cql in [
+            "SELECT a, b FROM cidx.c WHERE v = 7",
+            "SELECT a, b FROM cidx.c WHERE pk = 0 AND v = 7",
+        ] {
+            let rows = composite_rows(&state, cql, page_size).await;
+            assert_eq!(rows, want, "{cql}, page size {page_size:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn keyed_index_read_of_signed_int_clustering_is_in_type_order() {
+    let (state, _dir) = setup();
+    indexed_signed_asc_table(&state).await;
+    for page_size in [None, Some(1), Some(2), Some(3)] {
+        let rows = pk_ck_rows(
+            &state,
+            "SELECT pk, ck FROM cidx.s WHERE pk = 0 AND v = 7",
+            page_size,
+        )
+        .await;
+        assert_eq!(
+            rows.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
+            S0,
+            "keyed index read, page size {page_size:?}: rows {rows:?}"
+        );
+    }
+    let first = pk_ck_rows(
+        &state,
+        "SELECT pk, ck FROM cidx.s WHERE pk = 1 AND v = 7 LIMIT 1",
+        None,
+    )
+    .await;
+    assert_eq!(
+        first,
+        [(1, -300)],
+        "keyed index read LIMIT 1 must be the least ck"
+    );
+}

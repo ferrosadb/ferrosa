@@ -2695,7 +2695,9 @@ mod tests {
         let mut rows: Vec<Row> = (0..50)
             .map(|c| row(c, 0, format!("v{c}").as_bytes(), 1000))
             .collect();
-        rows.sort_by(|a, b| a.clustering.cmp(&b.clustering)); // clustering-order: allow(test keys are opaque blob bytes)
+        // Test keys are opaque bytes: a `blob` clustering column.
+        let blob = ferrosa_common::ClusteringComparator::from_types(["blob"]);
+        rows.sort_by(|a, b| blob.compare(&a.clustering, &b.clustering));
         let mut p = partition_with_rows(b"wide", rows);
         p.static_row = Some(Row {
             clustering: vec![],

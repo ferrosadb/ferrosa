@@ -157,10 +157,11 @@ pub struct IndexKey(pub Vec<u8>);
 /// Position of a row within an SSTable, identified by partition key and
 /// optional clustering key.
 ///
-/// Ordered by `(partition_key, clustering_key)` bytes — the field order is
-/// the sort order. Index postings are kept in this order so an index read
-/// can merge its sources and resume after a row without holding the result.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Deliberately NOT `Ord`. Index postings are ordered by partition key bytes
+/// and then by the table's TYPED clustering order, which needs the table's
+/// clustering column types; raw clustering bytes put `-1` after `1`
+/// (t_81752c74). Order positions with `ferrosa_storage::index::PostingOrder`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RowPosition {
     /// Partition key bytes.
     pub partition_key: Vec<u8>,
