@@ -1,3 +1,6 @@
+//! Last revised: 2026-12-03
+//! Last changed: Immutable descriptor snapshots remove the cache writer mutex from hits.
+//! Correctness: Positional reads share file ownership; eviction preserves active handles.
 //! Last revised: 2026-10-23
 //! Last changed: Add checked skipped-range validation to positional readers.
 //! Correctness: Cursor parity, corruption and ordinal-remap tests.
@@ -211,6 +214,13 @@ impl<R: ReadAt> ReadAt for CachedReadAt<R> {
     }
 }
 
+struct FdEntry {
+    file: std::sync::Arc<std::fs::File>,
+    last_used: std::sync::atomic::AtomicU64,
+}
+
+type FdEntries = std::collections::HashMap<std::path::PathBuf, std::sync::Arc<FdEntry>>;
+
 /// Bounded LRU cache of open file descriptors shared by all `FileReadAt`
 /// instances that route through it. Same path => one cached `Arc<File>`,
 /// reused by every read until the entry is evicted by capacity pressure
@@ -228,22 +238,29 @@ impl<R: ReadAt> ReadAt for CachedReadAt<R> {
 /// `ulimit -n 1024` keep enough descriptor headroom for writers, tempdirs,
 /// commit logs, and other crates.
 pub struct FdCache {
-    inner: std::sync::Mutex<lru::LruCache<std::path::PathBuf, std::sync::Arc<std::fs::File>>>,
+    inner: std::sync::Mutex<FdEntries>,
+    published: arc_swap::ArcSwap<FdEntries>,
+    capacity: usize,
+    clock: std::sync::atomic::AtomicU64,
     opens: std::sync::atomic::AtomicU64,
 }
 
 impl FdCache {
-    /// Build a cache with the given capacity. Pre-allocates the LRU index.
+    /// Build a bounded cache. Hits borrow immutable map snapshots and only
+    /// update an atomic recency stamp; registration and eviction are cold writes.
     pub fn with_capacity(capacity: std::num::NonZeroUsize) -> Self {
         Self {
-            inner: std::sync::Mutex::new(lru::LruCache::new(capacity)),
+            inner: std::sync::Mutex::new(FdEntries::new()),
+            published: arc_swap::ArcSwap::from_pointee(FdEntries::new()),
+            capacity: capacity.get(),
+            clock: std::sync::atomic::AtomicU64::new(0),
             opens: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// Number of entries currently held.
     pub fn len(&self) -> usize {
-        self.inner.lock().expect("fd cache poisoned").len()
+        self.published.load().len()
     }
 
     /// True when no entries are cached.
@@ -251,28 +268,43 @@ impl FdCache {
         self.len() == 0
     }
 
-    /// Whether `path` is currently cached.
+    /// Whether `path` is cached, without changing recency.
     pub fn contains(&self, path: &std::path::Path) -> bool {
-        // `peek` does not promote the entry — important if a caller is just
-        // sampling the cache (tests, metrics) and doesn't want to perturb
-        // LRU order.
-        self.inner
-            .lock()
-            .expect("fd cache poisoned")
-            .peek(path)
-            .is_some()
+        self.published.load().contains_key(path)
     }
 
-    /// Cumulative count of `File::open` calls made by this cache. A cheap
-    /// proxy for cache-miss rate: misses go up by one per open, hits do
-    /// not advance it.
+    /// Cumulative number of actual opens, including concurrent cold misses.
     pub fn opens_observed(&self) -> u64 {
         self.opens.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Drop `path`'s cached fd, if any. Idempotent.
+    fn touch(&self, entry: &FdEntry) -> std::sync::Arc<std::fs::File> {
+        use std::sync::atomic::Ordering::Relaxed;
+        entry
+            .last_used
+            .fetch_max(self.clock.fetch_add(1, Relaxed), Relaxed);
+        std::sync::Arc::clone(&entry.file)
+    }
+
+    fn evict_oldest(&self, entries: &mut FdEntries) {
+        let victim = entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|(key, _)| key.clone());
+        if let Some(victim) = victim {
+            entries.remove(&victim);
+        }
+    }
+
+    /// Eviction removes cache ownership; active readers retain their Arc<File>.
     fn invalidate(&self, path: &std::path::Path) {
-        let _ = self.inner.lock().expect("fd cache poisoned").pop(path);
+        let mut entries = self.inner.lock().expect("fd cache poisoned");
+        if entries.remove(path).is_none() {
+            return;
+        }
+        let previous = self.published.swap(std::sync::Arc::new(entries.clone()));
+        drop(entries);
+        drop(previous); // Closing old files must not retain the writer guard.
     }
 
     #[doc(hidden)]
@@ -280,34 +312,48 @@ impl FdCache {
         self.invalidate(path);
     }
 
-    /// Obtain a shared handle to `path`, opening + inserting on miss.
-    ///
-    /// On a hit the entry is promoted to most-recently-used. On a miss the
-    /// lock is dropped around the `open()` syscall so concurrent misses
-    /// do not serialise on the cache mutex; a re-check on reinsert keeps
-    /// the cache single-valued per path (a racing thread's `Arc<File>` is
-    /// dropped if it lost the race, closing its fd).
+    /// Hits do not acquire the writer mutex. Misses preserve the pre-open
+    /// eviction needed on low-RLIMIT hosts, and recheck before publishing.
     fn get_or_open(&self, path: &std::path::Path) -> Result<std::sync::Arc<std::fs::File>> {
+        if let Some(entry) = self.published.load().get(path) {
+            return Ok(self.touch(entry));
+        }
         {
-            let mut guard = self.inner.lock().expect("fd cache poisoned");
-            if let Some(f) = guard.get(path) {
-                return Ok(std::sync::Arc::clone(f));
+            let mut entries = self.inner.lock().expect("fd cache poisoned");
+            if let Some(entry) = entries.get(path) {
+                return Ok(self.touch(entry));
             }
-            if guard.len() >= guard.cap().get() {
-                // Make room before opening the next descriptor. `LruCache::put`
-                // would evict after insertion, but on low RLIMIT_NOFILE systems
-                // opening first can fail with EMFILE before the eviction happens.
-                guard.pop_lru();
+            if entries.len() >= self.capacity {
+                self.evict_oldest(&mut entries);
+                let previous = self.published.swap(std::sync::Arc::new(entries.clone()));
+                drop(entries);
+                drop(previous);
             }
         }
         let file = std::sync::Arc::new(std::fs::File::open(path)?);
         self.opens
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut guard = self.inner.lock().expect("fd cache poisoned");
-        if let Some(f) = guard.get(path) {
-            return Ok(std::sync::Arc::clone(f));
+        let mut entries = self.inner.lock().expect("fd cache poisoned");
+        if let Some(entry) = entries.get(path) {
+            return Ok(self.touch(entry));
         }
-        guard.put(path.to_path_buf(), std::sync::Arc::clone(&file));
+        // A different miss may have filled the reserved room while open ran.
+        if entries.len() >= self.capacity {
+            self.evict_oldest(&mut entries);
+        }
+        entries.insert(
+            path.to_path_buf(),
+            std::sync::Arc::new(FdEntry {
+                file: std::sync::Arc::clone(&file),
+                last_used: std::sync::atomic::AtomicU64::new(
+                    self.clock
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                ),
+            }),
+        );
+        let previous = self.published.swap(std::sync::Arc::new(entries.clone()));
+        drop(entries);
+        drop(previous);
         Ok(file)
     }
 }
@@ -1108,6 +1154,33 @@ mod tests {
 
     use super::{FdCache, FileReadAt, ReadAt, WriteAt};
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn cached_fd_hit_does_not_wait_for_cache_writer() {
+        let cache = Arc::new(FdCache::with_capacity(NonZeroUsize::new(2).unwrap()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock-free-hit.db");
+        std::fs::write(&path, b"immutable bytes").unwrap();
+        let reader = FileReadAt::open_with_cache(&path, cache.clone()).unwrap();
+        let mut initial = [0u8; 15];
+        reader.read_exact_at(&mut initial, 0).unwrap();
+        let opens = cache.opens_observed();
+        let writer = cache.inner.lock().unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let job = std::thread::spawn(move || {
+            let mut bytes = [0u8; 15];
+            reader.read_exact_at(&mut bytes, 0).unwrap();
+            tx.send(bytes).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(1));
+        drop(writer);
+        job.join().unwrap();
+        assert_eq!(
+            result.expect("fd cache hit waited for writer"),
+            *b"immutable bytes"
+        );
+        assert_eq!(cache.opens_observed(), opens);
+    }
 
     #[test]
     fn open_does_not_populate_cache() {

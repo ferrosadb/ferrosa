@@ -1,3 +1,7 @@
+//! Last revised: 2026-12-03
+//! Last changed: Publish Arc reader entries; hits update atomic recency without a writer guard.
+//! Correctness: Reader ownership survives eviction; cold changes serialize and publish snapshots.
+//!
 //! Bounded LRU pool of open SSTable readers.
 //!
 //! The storage engine must hold memory **bounded regardless of SSTable count**.
@@ -17,7 +21,8 @@
 //!   read-merge keeps a single operation's working set below the cap, so
 //!   breaches should be rare.
 //! - **No IO under the lock**: `get_or_open` opens the SSTable *outside* the
-//!   mutex (double-checked insert), so concurrent opens of distinct generations
+//!   cold writer mutex (double-checked insert); hits read an immutable snapshot.
+//!   Concurrent opens of distinct generations
 //!   proceed in parallel instead of serializing behind one lock.
 //!
 //! The pool is generic over key `K` and value `V` so it is unit-testable without
@@ -28,6 +33,8 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
 
 /// Default cap on simultaneously-resident readers. Override with
 /// `FERROSA_SSTABLE_READER_CACHE_CAP`.
@@ -61,16 +68,55 @@ pub fn configured_read_merge_fanin() -> usize {
 struct Entry<V> {
     value: Arc<V>,
     /// Logical clock stamp of the most recent access; lowest = least-recently-used.
-    last_used: u64,
+    last_used: AtomicU64,
+    /// Short acquisition pins close the race between idle testing and eviction.
+    /// The high bit excludes new pins after eviction has claimed this entry.
+    pins: AtomicUsize,
+}
+
+const EVICTING: usize = 1usize << (usize::BITS - 1);
+
+impl<V> Entry<V> {
+    fn acquire(&self) -> Option<Arc<V>> {
+        self.pins
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pins| {
+                (pins < EVICTING - 1).then_some(pins + 1)
+            })
+            .ok()?;
+        let value = Arc::clone(&self.value);
+        self.pins.fetch_sub(1, Ordering::Release);
+        Some(value)
+    }
+
+    fn claim_idle(&self) -> bool {
+        if self
+            .pins
+            .compare_exchange(0, EVICTING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        // A hit either cloned before this claim (and its Arc keeps us busy),
+        // or cannot clone until the claim is released. No active reader can
+        // slip between the final idle test and removal.
+        if Arc::strong_count(&self.value) == 1 {
+            return true;
+        }
+        self.pins.store(0, Ordering::Release);
+        false
+    }
 }
 
 /// Bounded LRU pool of open readers. See module docs.
 pub struct ReaderPool<K: Eq + Hash + Clone, V> {
-    inner: Mutex<HashMap<K, Entry<V>>>,
+    inner: Mutex<HashMap<K, Arc<Entry<V>>>>,
+    published: ArcSwap<HashMap<K, Arc<Entry<V>>>>,
     clock: AtomicU64,
     cap: usize,
     peak: AtomicUsize,
     soft_cap_breaches: AtomicU64,
+    #[cfg(test)]
+    before_evict: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl<K: Eq + Hash + Clone, V> ReaderPool<K, V> {
@@ -78,10 +124,13 @@ impl<K: Eq + Hash + Clone, V> ReaderPool<K, V> {
     pub fn new(cap: usize) -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            published: ArcSwap::from_pointee(HashMap::new()),
             clock: AtomicU64::new(0),
             cap: cap.max(1),
             peak: AtomicUsize::new(0),
             soft_cap_breaches: AtomicU64::new(0),
+            #[cfg(test)]
+            before_evict: Mutex::new(None),
         }
     }
 
@@ -92,7 +141,7 @@ impl<K: Eq + Hash + Clone, V> ReaderPool<K, V> {
 
     /// Current number of resident readers.
     pub fn resident(&self) -> usize {
-        self.inner.lock().expect("reader pool mutex poisoned").len()
+        self.published.load().len()
     }
 
     /// High-water mark of resident readers since creation (for tests + metrics).
@@ -122,10 +171,12 @@ impl<K: Eq + Hash + Clone, V> ReaderPool<K, V> {
     {
         // Fast path: already cached. Bump recency and return.
         {
-            let mut guard = self.inner.lock().expect("reader pool mutex poisoned");
-            if let Some(entry) = guard.get_mut(&key) {
-                entry.last_used = self.tick();
-                return Ok(Arc::clone(&entry.value));
+            let snapshot = self.published.load();
+            if let Some(entry) = snapshot.get(&key) {
+                if let Some(value) = entry.acquire() {
+                    entry.last_used.fetch_max(self.tick(), Ordering::Relaxed);
+                    return Ok(value);
+                }
             }
         }
 
@@ -135,35 +186,49 @@ impl<K: Eq + Hash + Clone, V> ReaderPool<K, V> {
         // Re-check under the lock: another thread may have opened it meanwhile.
         let mut guard = self.inner.lock().expect("reader pool mutex poisoned");
         if let Some(entry) = guard.get_mut(&key) {
-            entry.last_used = self.tick();
+            entry.last_used.fetch_max(self.tick(), Ordering::Relaxed);
             return Ok(Arc::clone(&entry.value));
         }
         let last_used = self.tick();
         guard.insert(
             key,
-            Entry {
+            Arc::new(Entry {
                 value: Arc::clone(&value),
-                last_used,
-            },
+                last_used: AtomicU64::new(last_used),
+                pins: AtomicUsize::new(0),
+            }),
         );
         self.enforce_cap(&mut guard);
+        let previous = self.published.swap(Arc::new(guard.clone()));
         let len = guard.len();
         self.peak.fetch_max(len, Ordering::Relaxed);
+        drop(guard);
+        drop(previous);
         Ok(value)
     }
 
     /// Evict least-recently-used **idle** readers until resident ≤ cap. A reader
     /// is idle when the pool holds the only reference (`strong_count == 1`); an
     /// in-use reader is never evicted (soft cap — logged + metered).
-    fn enforce_cap(&self, guard: &mut HashMap<K, Entry<V>>) {
+    fn enforce_cap(&self, guard: &mut HashMap<K, Arc<Entry<V>>>) {
         while guard.len() > self.cap {
             let victim = guard
                 .iter()
-                .filter(|(_, e)| Arc::strong_count(&e.value) == 1)
-                .min_by_key(|(_, e)| e.last_used)
+                .filter(|(_, e)| {
+                    Arc::strong_count(&e.value) == 1 && e.pins.load(Ordering::Acquire) == 0
+                })
+                .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone());
+            #[cfg(test)]
+            if let Some(hook) = self.before_evict.lock().unwrap().take() {
+                hook();
+            }
             match victim {
                 Some(key) => {
+                    let entry = &guard[&key];
+                    if !entry.claim_idle() {
+                        continue;
+                    }
                     guard.remove(&key);
                 }
                 None => {
@@ -186,20 +251,31 @@ impl<K: Eq + Hash + Clone, V> ReaderPool<K, V> {
     pub fn insert_arc(&self, key: K, value: Arc<V>) {
         let mut guard = self.inner.lock().expect("reader pool mutex poisoned");
         let last_used = self.tick();
-        guard.insert(key, Entry { value, last_used });
+        guard.insert(
+            key,
+            Arc::new(Entry {
+                value,
+                last_used: AtomicU64::new(last_used),
+                pins: AtomicUsize::new(0),
+            }),
+        );
         self.enforce_cap(&mut guard);
+        let previous = self.published.swap(Arc::new(guard.clone()));
         let len = guard.len();
         self.peak.fetch_max(len, Ordering::Relaxed);
+        drop(guard);
+        drop(previous);
     }
 
     /// Drop a reader from the pool — e.g. its generation was removed by a
     /// compaction/flush swap, so it must not be served or reopened. Any caller
     /// still holding an `Arc` keeps its reader alive until it finishes.
     pub fn remove(&self, key: &K) {
-        self.inner
-            .lock()
-            .expect("reader pool mutex poisoned")
-            .remove(key);
+        let mut guard = self.inner.lock().expect("reader pool mutex poisoned");
+        guard.remove(key);
+        let previous = self.published.swap(Arc::new(guard.clone()));
+        drop(guard);
+        drop(previous);
     }
 
     /// True if `key` currently has a resident entry. Test-only: lets swap
@@ -327,5 +403,56 @@ mod tests {
         }
         assert_eq!(pool.resident(), 32);
         assert!(pool.peak_resident() <= 64);
+    }
+    #[test]
+    fn cached_reader_hit_does_not_wait_for_cache_writer() {
+        let pool = Arc::new(ReaderPool::<u64, u64>::new(2));
+        let expected = pool.get_or_open(7, || Ok::<_, ()>(42)).unwrap();
+        let writer = pool.inner.lock().unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let reader = {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                tx.send(pool.get_or_open(7, || -> Result<u64, ()> {
+                    panic!("a cache hit reopened the reader")
+                }))
+                .unwrap();
+            })
+        };
+        let result = rx.recv_timeout(std::time::Duration::from_secs(1));
+        drop(writer);
+        reader.join().unwrap();
+        let actual = result.expect("cache hit waited for writer").unwrap();
+        assert!(Arc::ptr_eq(&actual, &expected));
+        assert_eq!(*actual, 42);
+    }
+    #[test]
+    fn a_hit_racing_eviction_keeps_its_reader_resident() {
+        let pool = Arc::new(ReaderPool::<u64, u64>::new(1));
+        drop(pool.get_or_open(1, || Ok::<_, ()>(11)).unwrap());
+        let held = Arc::new(Mutex::new(None));
+        let weak = Arc::downgrade(&pool);
+        let held_in_hook = held.clone();
+        *pool.before_evict.lock().unwrap() = Some(Box::new(move || {
+            let pool = weak.upgrade().unwrap();
+            *held_in_hook.lock().unwrap() = Some(
+                pool.get_or_open(1, || -> Result<u64, ()> {
+                    panic!("resident reader reopened")
+                })
+                .unwrap(),
+            );
+        }));
+        let second = pool.get_or_open(2, || Ok::<_, ()>(22)).unwrap();
+        let first = held.lock().unwrap().take().unwrap();
+        assert_eq!((*first, *second), (11, 22));
+        assert!(
+            pool.contains(&1),
+            "eviction dropped a reader that became active after selection"
+        );
+        assert_eq!(
+            pool.resident(),
+            2,
+            "the documented soft cap retains both active readers"
+        );
     }
 }

@@ -167,9 +167,10 @@ fn panic_on_any_thread_writes_a_final_log_line() {
 /// T-F3-2: `fatal_exit(3, "x")` drains the buffered log COMPLETELY and leaves
 /// `ferrosa exiting code=3 reason=x` as the last line.
 ///
-/// The writer is slowed to 100 us per line (hidden
-/// `FERROSA_TEST_LOG_WRITE_DELAY_US`), so 20,000 queued lines take seconds to
-/// drain, the way they do on a loaded machine. The full workspace run under
+/// The writer pauses once for two seconds (hidden
+/// `FERROSA_TEST_LOG_WRITE_DELAY_US`), so all 20,000 lines queue before it
+/// drains. One pause avoids accumulating OS timer rounding on every line.
+/// The full workspace run under
 /// load lost all but ~209 of them: `WorkerGuard::drop` waits at most 100 ms to
 /// queue its shutdown and 1 s for the writer (tracing-appender 0.2.5
 /// `non_blocking.rs`), then gives up silently.
@@ -177,7 +178,7 @@ fn panic_on_any_thread_writes_a_final_log_line() {
 fn fatal_exit_flushes_and_logs_reason() {
     let mut node = Node::start_with(
         Some("fatal-exit"),
-        &[("FERROSA_TEST_LOG_WRITE_DELAY_US", "100")],
+        &[("FERROSA_TEST_LOG_WRITE_DELAY_US", "2000000")],
     );
     let status = node.wait();
     let log = node.log();

@@ -31,7 +31,7 @@ const HOLDER_PID_MAX_BYTES: usize = 64;
 /// An exclusive lock on one directory, held while this value is alive.
 #[derive(Debug)]
 pub struct DirLock {
-    /// The open descriptor IS the lock; dropping it releases it.
+    /// Owns the lock. Drop explicitly unlocks before closing the descriptor.
     _file: File,
     dir: PathBuf,
 }
@@ -40,6 +40,16 @@ impl DirLock {
     /// The directory this lock covers.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        // Closing one descriptor does not release flock while a duplicate
+        // (including a transient fork inheritance) retains the description.
+        if let Err(error) = self._file.unlock() {
+            tracing::warn!(dir = %self.dir.display(), %error, "failed to unlock data directory");
+        }
     }
 }
 
@@ -254,6 +264,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         drop(lock_dir(dir.path()).expect("first lock"));
         lock_dir(dir.path()).expect("the lock is free once its holder is gone");
+    }
+
+    #[test]
+    fn releasing_the_owner_unlocks_even_when_a_descriptor_is_duplicated() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let held = lock_dir(dir.path()).expect("first lock");
+        // A fork can temporarily retain the same open file description before
+        // exec closes CLOEXEC descriptors. A clone reproduces that ownership.
+        let duplicate = held._file.try_clone().expect("duplicate descriptor");
+        drop(held);
+        let _next = lock_dir(dir.path()).expect("owner release must unlock immediately");
+        drop(duplicate);
+        assert!(matches!(lock_dir(dir.path()), Err(LockError::Held { .. })));
     }
 
     /// A lock file left by a dead process (a pid that no longer runs, a

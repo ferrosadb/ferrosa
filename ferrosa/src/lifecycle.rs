@@ -32,9 +32,9 @@ struct Sink {
 
 static SINK: OnceLock<Sink> = OnceLock::new();
 
-/// Hidden, test-only: microseconds the log writer sleeps per line, to make the
-/// node's log drain as slowly as it does on a loaded machine
-/// (`tests/last_line.rs`). Never set in production.
+/// Hidden, test-only: microseconds the writer pauses before its first line.
+/// A single pause creates a backlog without accumulating scheduler rounding
+/// over thousands of per-line sleeps (`tests/last_line.rs`). Never set in production.
 pub const TEST_LOG_WRITE_DELAY_ENV: &str = "FERROSA_TEST_LOG_WRITE_DELAY_US";
 
 /// Lines handed to the non-blocking writer (accepted or dropped).
@@ -60,7 +60,7 @@ impl<W: Write> Write for CountingWriter<W> {
 
     /// The writer thread calls this once per queued line.
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        if let Some(delay) = self.delay {
+        if let Some(delay) = self.delay.take() {
             std::thread::sleep(delay);
         }
         let written = self.inner.write_all(buf);

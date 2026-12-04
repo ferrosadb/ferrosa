@@ -1,3 +1,6 @@
+//! Last revised: 2026-12-03
+//! Last changed: Atomically track dirty offsets through immutable map publication and retirement CAS.
+//! Correctness: Discard cannot erase a concurrent newer dirty position.
 //! Segment: fixed-size byte buffer with lock-free CAS allocation.
 //!
 //! A `Segment` is the central building block of the commit log. Writers
@@ -92,10 +95,12 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use arc_swap::ArcSwap;
 use ferrosa_common::key::DecoratedKey;
 use ferrosa_sstable::types::Row;
 use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::config::{CommitLogPosition, CommitLogSyncMode, TableId};
 use super::descriptor::{SegmentDescriptor, HEADER_SIZE};
@@ -427,6 +432,9 @@ impl SegmentBuffer {
     }
 }
 
+#[cfg(test)]
+type DiscardCheckedHook = Box<dyn FnOnce(&Segment) + Send>;
+
 /// A fixed-size byte buffer with lock-free CAS allocation for commit log entries.
 ///
 /// The segment is `Send + Sync` because concurrent access to the buffer is
@@ -457,14 +465,12 @@ pub struct Segment {
 
     /// Tables with uncommitted data in this segment.
     ///
-    /// Stores only the **offset** — `segment_id` is implicit in `self.id`.
-    /// Using `DashMap<TableId, AtomicU64>` keeps the hot-path update
-    /// (`mark_table_dirty`, called on every write) lock-free in steady
-    /// state: a `get(table_id)` returns a shard-read-locked `Ref` and
-    /// `fetch_max` advances the offset atomically. The previous
-    /// `Mutex<HashMap<...>>` was a global serialization point for every
-    /// append into the active segment.
-    pub(crate) dirty_tables: DashMap<TableId, AtomicU64>,
+    /// Offsets are advanced with CAS through immutable table snapshots.
+    /// A retired sentinel and identity-checked removal prevent discard from
+    /// erasing a newer write. First table registration copies metadata only.
+    dirty_tables: ArcSwap<HashMap<TableId, Arc<AtomicU64>>>,
+    #[cfg(test)]
+    discard_checked_hook: Mutex<Option<DiscardCheckedHook>>,
 
     /// Number of writers currently between `allocate()` and `write_entry()`
     /// completion. `flush_to_disk()` waits for this to reach zero before
@@ -612,7 +618,9 @@ impl Segment {
             capacity: size,
             created_at: Instant::now(),
             path,
-            dirty_tables: DashMap::new(),
+            dirty_tables: ArcSwap::from_pointee(HashMap::new()),
+            #[cfg(test)]
+            discard_checked_hook: Mutex::new(None),
             in_flight_writers: AtomicU64::new(0),
             flush_waiters: AtomicU64::new(0),
             sealed: std::sync::atomic::AtomicBool::new(false),
@@ -661,7 +669,7 @@ impl Segment {
     ///
     /// This is the same as `allocate()` but also tracks the writer for
     /// `flush_to_disk()` coordination. The caller MUST call `writer_done()`
-    /// after writing the entry.
+    /// after writing the entry AND publishing all of its dirty-table positions.
     ///
     /// Used by `CommitLog::append()` to close the window between allocation
     /// and entry write where flush could read partially-written data.
@@ -692,10 +700,16 @@ impl Segment {
         }
     }
 
-    /// Decrements the in-flight writer count. Called after `write_entry()`
-    /// completes. Paired with the increment in [`allocate()`](Self::allocate).
+    /// Decrements the in-flight writer count after entry bytes and dirty-table
+    /// positions are published. Paired with `allocate_and_begin_write`. Rotation
+    /// may expose the segment to reclamation as soon as this fence drains.
     pub fn writer_done(&self) {
         self.in_flight_writers.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writers_in_flight_for_test(&self) -> u64 {
+        self.in_flight_writers.load(Ordering::SeqCst)
     }
 
     /// Spins until all in-flight writers have completed their entries.
@@ -1137,71 +1151,125 @@ impl Segment {
         *handle = None;
     }
 
-    /// Marks a table as having dirty (unflushed) data in this segment.
-    ///
-    /// Lock-free in steady state: hits `DashMap::get` (per-shard read
-    /// lock) and `AtomicU64::fetch_max`. Only the first write per
-    /// (segment, table) pair pays the shard-write-lock cost of insert.
+    /// Mark a table dirty without acquiring a map shard lock. Retired entries
+    /// cannot be revived: a racing writer publishes a new tracking identity.
     pub fn mark_table_dirty(&self, table_id: &TableId, position: CommitLogPosition) {
-        debug_assert_eq!(
-            position.segment_id, self.id,
-            "mark_table_dirty called with foreign segment_id"
+        debug_assert_eq!(position.segment_id, self.id);
+        assert_ne!(
+            position.offset,
+            u64::MAX,
+            "dirty offset collides with retirement sentinel"
         );
-        if let Some(existing) = self.dirty_tables.get(table_id) {
-            existing.fetch_max(position.offset, Ordering::Relaxed);
-            return;
-        }
-        // First-time insert for this table — pays a one-shot shard write lock.
-        // `or_insert_with` is atomic-enough: if a racing thread inserted
-        // between our `get` and `entry`, we still `fetch_max` the existing
-        // entry, never overwriting a higher offset.
-        let entry = self
-            .dirty_tables
-            .entry(table_id.clone())
-            .or_insert_with(|| AtomicU64::new(0));
-        entry.fetch_max(position.offset, Ordering::Relaxed);
-    }
-
-    /// Removes a table's entry if its recorded offset is ≤ `up_to_offset`.
-    /// Returns whether the segment is now empty of dirty tables.
-    pub fn discard_table_if_dominated(&self, table_id: &TableId, up_to_offset: u64) -> bool {
-        if let Some(entry) = self.dirty_tables.get(table_id) {
-            if entry.load(Ordering::Relaxed) <= up_to_offset {
-                drop(entry);
-                self.dirty_tables.remove(table_id);
+        loop {
+            let snapshot = self.dirty_tables.load();
+            if let Some(existing) = snapshot.get(table_id) {
+                let mut previous = existing.load(Ordering::Acquire);
+                while previous != u64::MAX {
+                    if previous >= position.offset {
+                        return;
+                    }
+                    match existing.compare_exchange_weak(
+                        previous,
+                        position.offset,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(actual) => previous = actual,
+                    }
+                }
+            }
+            let mut next = (**snapshot).clone();
+            next.insert(table_id.clone(), Arc::new(AtomicU64::new(position.offset)));
+            let previous = self
+                .dirty_tables
+                .compare_and_swap(&*snapshot, Arc::new(next));
+            if Arc::ptr_eq(&previous, &snapshot) {
+                return;
             }
         }
-        self.dirty_tables.is_empty()
     }
 
-    /// Unconditionally drop the table from the dirty set. Used by the
-    /// commit-log discard path when the discard threshold's `segment_id`
-    /// is strictly greater than this segment's id — meaning every offset
-    /// here is dominated.
+    /// Retire only the exact dominated position we observed. A newer mark
+    /// either wins the offset CAS or publishes a different identity; neither
+    /// may be removed by this discard operation.
+    pub fn discard_table_if_dominated(&self, table_id: &TableId, up_to_offset: u64) -> bool {
+        let snapshot = self.dirty_tables.load_full();
+        if let Some(entry) = snapshot.get(table_id) {
+            let observed = entry.load(Ordering::Acquire);
+            if observed != u64::MAX && observed <= up_to_offset {
+                #[cfg(test)]
+                if let Some(hook) = self.discard_checked_hook.lock().take() {
+                    hook(self);
+                }
+                if entry
+                    .compare_exchange(observed, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.remove_retired_table(table_id, entry);
+                }
+            }
+        }
+        self.is_dirty_empty()
+    }
+
+    fn remove_retired_table(&self, table_id: &TableId, retired: &Arc<AtomicU64>) {
+        self.dirty_tables.rcu(|current| {
+            if current
+                .get(table_id)
+                .is_none_or(|entry| !Arc::ptr_eq(entry, retired))
+            {
+                return Arc::clone(current);
+            }
+            let mut next = (**current).clone();
+            next.remove(table_id);
+            Arc::new(next)
+        });
+    }
+
+    /// All offsets in this segment are dominated by a newer segment's flush.
     pub fn discard_table_unconditional(&self, table_id: &TableId) -> bool {
-        self.dirty_tables.remove(table_id);
-        self.dirty_tables.is_empty()
+        let snapshot = self.dirty_tables.load_full();
+        if let Some(entry) = snapshot.get(table_id) {
+            entry.store(u64::MAX, Ordering::Release);
+            self.remove_retired_table(table_id, entry);
+        }
+        self.is_dirty_empty()
     }
 
-    /// Returns `true` when this segment has no dirty tables left.
+    /// True when no live table offset is tracked in this snapshot.
     pub fn is_dirty_empty(&self) -> bool {
-        self.dirty_tables.is_empty()
+        !self
+            .dirty_tables
+            .load()
+            .values()
+            .any(|offset| offset.load(Ordering::Acquire) != u64::MAX)
     }
 
-    /// Returns a snapshot of (table, latest-position) pairs currently
-    /// recorded as dirty in this segment.
+    /// Whether this table has unflushed data, without taking a shard lock.
+    pub(crate) fn is_table_dirty(&self, table_id: &TableId) -> bool {
+        self.dirty_tables
+            .load()
+            .get(table_id)
+            .is_some_and(|offset| offset.load(Ordering::Acquire) != u64::MAX)
+    }
+
+    /// Snapshot of table identities and their latest live offsets.
     pub fn dirty_table_positions(&self) -> Vec<(TableId, CommitLogPosition)> {
         self.dirty_tables
+            .load()
             .iter()
-            .map(|kv| {
-                let offset = kv.value().load(Ordering::Relaxed);
-                (
-                    kv.key().clone(),
-                    CommitLogPosition {
-                        segment_id: self.id,
-                        offset,
-                    },
-                )
+            .filter_map(|(table, offset)| {
+                let offset = offset.load(Ordering::Acquire);
+                (offset != u64::MAX).then(|| {
+                    (
+                        table.clone(),
+                        CommitLogPosition {
+                            segment_id: self.id,
+                            offset,
+                        },
+                    )
+                })
             })
             .collect()
     }
@@ -1563,6 +1631,36 @@ mod tests {
         // The flush stops before the head slot it reserved for the next section.
         let expected_len = segment.current_position() as usize - SYNC_MARKER_SIZE;
         assert_eq!(contents.len(), expected_len);
+    }
+
+    #[test]
+    fn discard_preserves_a_write_after_its_dominance_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let segment = Segment::new(1, 4096, dir.path());
+        let table = TableId::new("ks", "racing");
+        let before = CommitLogPosition {
+            segment_id: 1,
+            offset: 25,
+        };
+        let after = CommitLogPosition {
+            segment_id: 1,
+            offset: 100,
+        };
+        segment.mark_table_dirty(&table, before);
+        let racing_table = table.clone();
+        *segment.discard_checked_hook.lock() = Some(Box::new(move |segment| {
+            segment.mark_table_dirty(&racing_table, after);
+        }));
+        assert!(
+            !segment.discard_table_if_dominated(&table, before.offset),
+            "a concurrent write was erased by stale dirty-table removal"
+        );
+        assert_eq!(
+            segment.dirty_table_positions(),
+            vec![(table.clone(), after)]
+        );
+        assert!(segment.discard_table_if_dominated(&table, after.offset));
+        assert!(segment.dirty_table_positions().is_empty());
     }
 
     #[test]
