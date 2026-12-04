@@ -389,7 +389,20 @@ impl SstableDescriptor {
         let max_key = reader.largest_key_bytes().to_vec();
         let decoded_min = ferrosa_sstable::byte_comparable::decode(&min_key);
         let decoded_max = ferrosa_sstable::byte_comparable::decode(&max_key);
-        let legacy_format = decoded_min.is_err() || decoded_max.is_err();
+        // A clustering-order version 1 file (rows stored by raw bytes, before
+        // t_8f93be9a) whose key types order differently by type is a legacy
+        // file too: the same rewrite re-sorts it into comparator order.
+        let clustering_legacy = reader.rows_need_resort();
+        if clustering_legacy {
+            tracing::warn!(
+                generation = %gen,
+                dir = %dir.display(),
+                clustering_types = ?reader.header().clustering_types,
+                "SSTable stores rows in raw-byte clustering order (clustering-order version 1); \
+                 reads re-sort each partition and compaction rewrites it in type order (t_8f93be9a)"
+            );
+        }
+        let legacy_format = decoded_min.is_err() || decoded_max.is_err() || clustering_legacy;
         let min_token = decoded_min
             .map(|key| key.token.0)
             .unwrap_or_else(|_| Token::from_key(&min_key).0);
@@ -2249,8 +2262,8 @@ impl<R: ReadAt + Send + Sync + 'static> OwnedMerger<R> {
                 readers_ref,
                 mappings_ref,
                 wanted,
-                start,
-                end,
+                (start, end),
+                ferrosa_common::ClusteringComparator::for_schema(schema),
             )?,
             None => crate::range_merger::merger_for_sources_with_mappings(
                 active_iter,
@@ -2259,6 +2272,7 @@ impl<R: ReadAt + Send + Sync + 'static> OwnedMerger<R> {
                 mappings_ref,
                 start,
                 end,
+                ferrosa_common::ClusteringComparator::for_schema(schema),
             )?,
         };
         Ok(Self {
@@ -2360,7 +2374,11 @@ impl Delivered {
     /// What of `partition` has not been delivered yet. A key already passed
     /// whole is dropped; the rest of a key stopped mid-way keeps only rows
     /// past `last_clustering`, without the header the first fragment carried.
-    fn remainder(&self, partition: Arc<Partition>) -> Option<Arc<Partition>> {
+    fn remainder(
+        &self,
+        partition: Arc<Partition>,
+        order: &ferrosa_common::ClusteringComparator,
+    ) -> Option<Arc<Partition>> {
         if partition.key != self.key {
             return Some(partition);
         }
@@ -2373,7 +2391,7 @@ impl Delivered {
         if let Some(last) = &self.last_clustering {
             owned
                 .rows
-                .retain(|row| row.clustering.as_slice() > last.as_slice());
+                .retain(|row| order.compare(&row.clustering, last).is_gt());
         }
         owned.deletion = ferrosa_sstable::types::DeletionTime::LIVE;
         owned.static_row = None;
@@ -2516,7 +2534,10 @@ where
                 partition
             };
             let partition = match &self.skip {
-                Some(skip) if skip.key == partition.key => match skip.remainder(partition) {
+                Some(skip) if skip.key == partition.key => match skip.remainder(
+                    partition,
+                    &ferrosa_common::ClusteringComparator::for_schema(&self.schema),
+                ) {
                     Some(rest) => rest,
                     None => continue,
                 },
@@ -3016,6 +3037,7 @@ impl<F: FlushTarget> Drop for MergeReader<F> {
 fn merge_sstable_iters<R, Emit, Fail>(
     iters: &mut [ferrosa_sstable::reader::PartitionIter<'_, R>],
     mappings: &[ColumnOrdinalMapping],
+    order: &ferrosa_common::ClusteringComparator,
     end_token: i64,
     fail: Fail,
     mut emit: Emit,
@@ -3060,7 +3082,7 @@ where
         let merged = if group.len() == 1 {
             group.into_iter().next().expect("len 1")
         } else {
-            let mut m = merge::merge_partitions(group);
+            let mut m = merge::merge_partitions(group, order);
             merge::apply_deletions(&mut m);
             m
         };
@@ -3123,6 +3145,7 @@ fn clone_partition_limited(
     partition: &Partition,
     start_clustering: Option<&[u8]>,
     row_limit: usize,
+    order: &ferrosa_common::ClusteringComparator,
 ) -> Partition {
     if row_limit == 0 {
         return partition.clone();
@@ -3135,7 +3158,9 @@ fn clone_partition_limited(
         rows: partition
             .rows
             .iter()
-            .filter(|row| start_clustering.is_none_or(|start| row.clustering.as_slice() > start))
+            .filter(|row| {
+                start_clustering.is_none_or(|start| order.compare(&row.clustering, start).is_gt())
+            })
             .take(row_limit)
             .cloned()
             .collect(),
@@ -3517,6 +3542,13 @@ impl<'a> Iterator for OrderedPostings<'a> {
 }
 
 impl<F: FlushTarget> TableStore<F> {
+    /// The table's clustering order (t_8f93be9a): how this store orders a
+    /// partition's rows everywhere. Built from the current schema; building
+    /// it parses the column types without allocating.
+    pub fn clustering_order(&self) -> ferrosa_common::ClusteringComparator {
+        ferrosa_common::ClusteringComparator::for_schema(&self.schema.load())
+    }
+
     /// Create a new `TableStore` with an empty memtable and no SSTables.
     pub fn new(schema: TableSchema, flush_target: F, options: WriteOptions) -> Self {
         Self::new_with_indexes(schema, flush_target, options, vec![])
@@ -4563,14 +4595,24 @@ impl<F: FlushTarget> TableStore<F> {
         // Active memtable
         if let Some(p) = guard.active.get(key)? {
             memtable_hits += 1;
-            sources.push(clone_partition_limited(&p, start_clustering, row_limit));
+            sources.push(clone_partition_limited(
+                &p,
+                start_clustering,
+                row_limit,
+                &self.clustering_order(),
+            ));
         }
 
         // Flushing memtable
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
             if let Some(p) = flushing.get(key)? {
                 flushing_hits += 1;
-                sources.push(clone_partition_limited(&p, start_clustering, row_limit));
+                sources.push(clone_partition_limited(
+                    &p,
+                    start_clustering,
+                    row_limit,
+                    &self.clustering_order(),
+                ));
             }
         }
 
@@ -4683,9 +4725,9 @@ impl<F: FlushTarget> TableStore<F> {
         }
 
         let mut merged = if retain_projection_metadata {
-            merge::merge_projection_metadata(sources)
+            merge::merge_projection_metadata(sources, &self.clustering_order())
         } else {
-            merge::merge_partitions(sources)
+            merge::merge_partitions(sources, &self.clustering_order())
         };
         // Resolving the reserved-key tombstone can meet an SSTable the sources
         // above never opened; an unconsultable one drives the same fresh-view
@@ -4853,7 +4895,7 @@ impl<F: FlushTarget> TableStore<F> {
             return Ok((None, corrupt));
         }
 
-        let mut merged = merge::merge_partitions(sources);
+        let mut merged = merge::merge_partitions(sources, &self.clustering_order());
         // Resolve the table tombstone at most once per view: a batch of probes
         // against one view shares it (see `read_clustering_rows_batch`), and a
         // single-row probe caches it for nothing.
@@ -4983,6 +5025,7 @@ impl<F: FlushTarget> TableStore<F> {
     {
         let guard = self.view.load();
         let schema = self.schema.load();
+        let order = ferrosa_common::ClusteringComparator::for_schema(&schema);
         let mut partition_delete_at = ferrosa_sstable::types::DeletionTime::LIVE;
         let mut mem_row_iters: Vec<std::vec::IntoIter<Arc<Row>>> = Vec::new();
 
@@ -4991,7 +5034,7 @@ impl<F: FlushTarget> TableStore<F> {
                 partition_delete_at = partition.deletion;
             }
             let mut rows = partition.rows.clone();
-            rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+            rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
             mem_row_iters.push(rows.into_iter());
         }
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
@@ -5002,7 +5045,7 @@ impl<F: FlushTarget> TableStore<F> {
                     partition_delete_at = partition.deletion;
                 }
                 let mut rows = partition.rows.clone();
-                rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+                rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
                 mem_row_iters.push(rows.into_iter());
             }
         }
@@ -5072,7 +5115,7 @@ impl<F: FlushTarget> TableStore<F> {
             for row in mem_heads.iter().chain(sst_heads.iter()).flatten() {
                 if smallest
                     .as_ref()
-                    .map(|clustering| row.clustering < *clustering)
+                    .map(|clustering| order.compare(&row.clustering, clustering).is_lt())
                     .unwrap_or(true)
                 {
                     smallest = Some(row.clustering.clone());
@@ -7059,6 +7102,7 @@ impl<F: FlushTarget> TableStore<F> {
                 sstables_slice,
                 start_owned,
                 end_owned,
+                ferrosa_common::ClusteringComparator::for_schema(&schema),
             )?
         };
         let now_secs = std::time::SystemTime::now()
@@ -7437,7 +7481,8 @@ impl<F: FlushTarget> TableStore<F> {
         for p in matched {
             if let Some(last) = merged.last_mut() {
                 if last.key == p.key {
-                    *last = merge::merge_partitions(vec![last.clone(), p]);
+                    *last =
+                        merge::merge_partitions(vec![last.clone(), p], &self.clustering_order());
                     continue;
                 }
             }
@@ -7713,7 +7758,7 @@ impl<F: FlushTarget> TableStore<F> {
                 }
             } else {
                 let owned: Vec<Partition> = sources.into_iter().map(Arc::unwrap_or_clone).collect();
-                let mut merged = merge::merge_partitions(owned);
+                let mut merged = merge::merge_partitions(owned, &self.clustering_order());
                 merge::apply_table_deletion(&mut merged, table_delete);
                 Arc::new(merged)
             };
@@ -7918,6 +7963,7 @@ impl<F: FlushTarget> TableStore<F> {
         merge_sstable_iters(
             &mut iters,
             &mappings,
+            &ferrosa_common::ClusteringComparator::for_schema(schema),
             end_token,
             |idx, cause| {
                 self.merge_reader_failure("bounded_merge", "merge", &batch_readers[idx], cause)
@@ -8042,6 +8088,7 @@ impl<F: FlushTarget> TableStore<F> {
     {
         let guard = self.view.load();
         let schema = self.schema.load();
+        let order = ferrosa_common::ClusteringComparator::for_schema(&schema);
 
         // Vec-style partition sources, each pre-sorted by key: the active and
         // flushing memtables only (range-filtered, so bounded by matches). The
@@ -8239,7 +8286,7 @@ impl<F: FlushTarget> TableStore<F> {
                     let deletion = p.deletion;
                     let static_row = p.static_row;
                     let mut rows = p.rows;
-                    rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+                    rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
                     headers.push((key_p, deletion, static_row));
                     mem_row_iters.push(rows.into_iter());
                 }
@@ -8297,12 +8344,20 @@ impl<F: FlushTarget> TableStore<F> {
                         // across all live heads.
                         let mut smallest: Option<Vec<u8>> = None;
                         for r in mem_heads.iter().flatten() {
-                            if smallest.as_ref().map(|c| r.clustering < *c).unwrap_or(true) {
+                            if smallest
+                                .as_ref()
+                                .map(|c| order.compare(&r.clustering, c).is_lt())
+                                .unwrap_or(true)
+                            {
                                 smallest = Some(r.clustering.clone());
                             }
                         }
                         for r in sst_heads.iter().flatten() {
-                            if smallest.as_ref().map(|c| r.clustering < *c).unwrap_or(true) {
+                            if smallest
+                                .as_ref()
+                                .map(|c| order.compare(&r.clustering, c).is_lt())
+                                .unwrap_or(true)
+                            {
                                 smallest = Some(r.clustering.clone());
                             }
                         }
@@ -8558,7 +8613,7 @@ impl<F: FlushTarget> TableStore<F> {
             let mut merged = if group.len() == 1 {
                 group.into_iter().next().expect("len 1")
             } else {
-                crate::merge::merge_partitions(group)
+                crate::merge::merge_partitions(group, &self.clustering_order())
             };
             // A partition from ONE source needs suppression too: the
             // memtable's merge-on-write sets deletion markers without
@@ -11668,8 +11723,9 @@ fn segmented_partition_needs_replay(images: &[&Partition], late: &Partition) -> 
     }
     let mut flushed_rows: Vec<&Row> = union.rows.iter().map(|row| &**row).collect();
     let mut late_rows: Vec<&Row> = late.rows.iter().map(|row| &**row).collect();
-    flushed_rows.sort_by(|x, y| x.clustering.cmp(&y.clustering));
-    late_rows.sort_by(|x, y| x.clustering.cmp(&y.clustering));
+    // Sorted only to pair rows with equal keys; any total order works.
+    flushed_rows.sort_by(|x, y| x.clustering.cmp(&y.clustering)); // clustering-order: allow(pairs equal keys only)
+    late_rows.sort_by(|x, y| x.clustering.cmp(&y.clustering)); // clustering-order: allow(pairs equal keys only)
     flushed_rows
         .iter()
         .zip(&late_rows)
@@ -13897,6 +13953,7 @@ mod tests {
                 &sst_readers[..],
                 None,
                 None,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
             )
             .unwrap();
             let mut total = 0u64;
@@ -13984,6 +14041,7 @@ mod tests {
                     &readers[..],
                     None,
                     None,
+                    ferrosa_common::ClusteringComparator::from_types(["blob"]),
                 )
                 .unwrap()
             } else {
@@ -13993,6 +14051,7 @@ mod tests {
                     &readers[..],
                     None,
                     None,
+                    ferrosa_common::ClusteringComparator::from_types(["blob"]),
                 )
                 .unwrap()
             };
@@ -14103,6 +14162,7 @@ mod tests {
                 &readers[..],
                 None,
                 None,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
             )
             .unwrap();
             let mut total = 0u64;
@@ -14127,6 +14187,7 @@ mod tests {
                 &readers[..],
                 None,
                 None,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
             )
             .unwrap();
             let mut total = 0u64;
@@ -16021,7 +16082,7 @@ mod tests {
         assert!(result
             .rows
             .windows(2)
-            .all(|pair| pair[0].clustering < pair[1].clustering));
+            .all(|pair| pair[0].clustering < pair[1].clustering)); // clustering-order: allow(test keys are opaque blob bytes)
     }
 
     #[test]
@@ -20752,14 +20813,22 @@ mod scan_resume_tests {
     #[test]
     fn a_partition_delivered_whole_is_not_delivered_again() {
         let done = Delivered::advance(None, &partition("a", &[1, 2]), true);
-        assert!(done.remainder(Arc::new(partition("a", &[1, 2]))).is_none());
+        assert!(done
+            .remainder(
+                Arc::new(partition("a", &[1, 2])),
+                &ferrosa_common::ClusteringComparator::from_types(["blob"])
+            )
+            .is_none());
     }
 
     #[test]
     fn a_partition_stopped_mid_way_resumes_after_its_last_row_without_its_header() {
         let mid = Delivered::advance(None, &partition("a", &[1, 2, 3]), false);
         let rest = mid
-            .remainder(Arc::new(partition("a", &[1, 2, 3, 4, 5])))
+            .remainder(
+                Arc::new(partition("a", &[1, 2, 3, 4, 5])),
+                &ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
             .expect("rows 4 and 5 are still owed");
         let clustering: Vec<u8> = rest.rows.iter().map(|r| r.clustering[0]).collect();
         assert_eq!(clustering, vec![4, 5]);
@@ -20770,7 +20839,11 @@ mod scan_resume_tests {
         );
         assert!(rest.static_row.is_none());
         assert!(
-            mid.remainder(Arc::new(partition("a", &[2, 3]))).is_none(),
+            mid.remainder(
+                Arc::new(partition("a", &[2, 3])),
+                &ferrosa_common::ClusteringComparator::from_types(["blob"])
+            )
+            .is_none(),
             "a re-read fragment holding only delivered rows is dropped"
         );
     }
@@ -20779,7 +20852,10 @@ mod scan_resume_tests {
     fn a_later_partition_passes_through_unchanged() {
         let mid = Delivered::advance(None, &partition("a", &[1]), false);
         assert_eq!(
-            mid.remainder(Arc::new(partition("b", &[1]))),
+            mid.remainder(
+                Arc::new(partition("b", &[1])),
+                &ferrosa_common::ClusteringComparator::from_types(["blob"])
+            ),
             Some(Arc::new(partition("b", &[1])))
         );
     }

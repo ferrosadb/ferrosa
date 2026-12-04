@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use ferrosa_common::key::DecoratedKey;
 use ferrosa_common::schema::TableSchema;
+use ferrosa_common::ClusteringComparator;
 use ferrosa_common::{Error, Result};
 use ferrosa_sstable::reader::{PartitionIter, SSTableReader};
 use ferrosa_sstable::statistics::SerializationHeader;
@@ -592,7 +593,10 @@ impl<'a, R: ReadAt> MergeSource<'a, R> {
     ///
     /// Returns `Ok(None)` if the source was exhausted between peek and
     /// pop (race-free here — sources are not shared across threads).
-    fn pop_partition_header(&mut self) -> Result<Option<PoppedHeader>> {
+    fn pop_partition_header(
+        &mut self,
+        order: &ClusteringComparator,
+    ) -> Result<Option<PoppedHeader>> {
         match self {
             Self::Memtable { iter, peeked } => {
                 let Some(partition) = peeked.take().or_else(|| iter.next()) else {
@@ -600,13 +604,12 @@ impl<'a, R: ReadAt> MergeSource<'a, R> {
                 };
                 let header = match Arc::try_unwrap(partition) {
                     Ok(mut partition) => {
-                        if !partition
-                            .rows
-                            .is_sorted_by(|a, b| a.clustering <= b.clustering)
-                        {
+                        if !partition.rows.is_sorted_by(|a, b| {
+                            order.compare(&a.clustering, &b.clustering).is_le()
+                        }) {
                             partition
                                 .rows
-                                .sort_by(|a, b| a.clustering.cmp(&b.clustering));
+                                .sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
                         }
                         PoppedHeader {
                             key: partition.key,
@@ -616,19 +619,19 @@ impl<'a, R: ReadAt> MergeSource<'a, R> {
                         }
                     }
                     Err(partition) => {
-                        let order = if partition
-                            .rows
-                            .is_sorted_by(|a, b| a.clustering <= b.clustering)
-                        {
+                        let order = if partition.rows.is_sorted_by(|a, b| {
+                            order.compare(&a.clustering, &b.clustering).is_le()
+                        }) {
                             None
                         } else {
-                            let mut order: Vec<usize> = (0..partition.rows.len()).collect();
-                            order.sort_by(|&a, &b| {
-                                partition.rows[a]
-                                    .clustering
-                                    .cmp(&partition.rows[b].clustering)
+                            let mut positions: Vec<usize> = (0..partition.rows.len()).collect();
+                            positions.sort_by(|&a, &b| {
+                                order.compare(
+                                    &partition.rows[a].clustering,
+                                    &partition.rows[b].clustering,
+                                )
                             });
-                            Some(order)
+                            Some(positions)
                         };
                         PoppedHeader {
                             key: partition.key.clone(),
@@ -1191,6 +1194,7 @@ pub fn merger_for_sources<'a, R: ReadAt + Send + Sync + 'static>(
     sstables: &'a [Arc<SSTableReader<R>>],
     start: Option<DecoratedKey>,
     end: Option<DecoratedKey>,
+    order: ClusteringComparator,
 ) -> Result<RangeMerger<'a, R>> {
     build_merger_with_runs(
         active_iter,
@@ -1199,6 +1203,7 @@ pub fn merger_for_sources<'a, R: ReadAt + Send + Sync + 'static>(
         RunMode::Full,
         start,
         end,
+        order,
     )
 }
 
@@ -1211,9 +1216,10 @@ pub fn merger_for_sources_with_mappings<'a, R: ReadAt + Send + Sync + 'static>(
     mappings: &'a [ColumnOrdinalMapping],
     start: Option<DecoratedKey>,
     end: Option<DecoratedKey>,
+    order: ClusteringComparator,
 ) -> Result<RangeMerger<'a, R>> {
     if mappings.iter().all(ColumnOrdinalMapping::is_identity) {
-        return merger_for_sources(active_iter, flushing_iters, sstables, start, end);
+        return merger_for_sources(active_iter, flushing_iters, sstables, start, end, order);
     }
     build_merger_without_runs(
         active_iter,
@@ -1221,8 +1227,8 @@ pub fn merger_for_sources_with_mappings<'a, R: ReadAt + Send + Sync + 'static>(
         sstables,
         Some(mappings),
         RunMode::Full,
-        start,
-        end,
+        (start, end),
+        order,
     )
 }
 
@@ -1240,6 +1246,7 @@ pub fn merger_for_projected_sources<'a, R: ReadAt + Send + Sync + 'static>(
     wanted: &'a [u16],
     start: Option<DecoratedKey>,
     end: Option<DecoratedKey>,
+    order: ClusteringComparator,
 ) -> Result<RangeMerger<'a, R>> {
     build_merger_with_runs(
         active_iter,
@@ -1248,6 +1255,7 @@ pub fn merger_for_projected_sources<'a, R: ReadAt + Send + Sync + 'static>(
         RunMode::Projected(wanted),
         start,
         end,
+        order,
     )
 }
 
@@ -1258,8 +1266,8 @@ pub fn merger_for_projected_sources_with_mappings<'a, R: ReadAt + Send + Sync + 
     sstables: &'a [Arc<SSTableReader<R>>],
     mappings: &'a [ColumnOrdinalMapping],
     wanted: &'a [u16],
-    start: Option<DecoratedKey>,
-    end: Option<DecoratedKey>,
+    (start, end): (Option<DecoratedKey>, Option<DecoratedKey>),
+    order: ClusteringComparator,
 ) -> Result<RangeMerger<'a, R>> {
     if mappings.iter().all(ColumnOrdinalMapping::is_identity) {
         return merger_for_projected_sources(
@@ -1269,6 +1277,7 @@ pub fn merger_for_projected_sources_with_mappings<'a, R: ReadAt + Send + Sync + 
             wanted,
             start,
             end,
+            order,
         );
     }
     build_merger_without_runs(
@@ -1277,8 +1286,8 @@ pub fn merger_for_projected_sources_with_mappings<'a, R: ReadAt + Send + Sync + 
         sstables,
         Some(mappings),
         RunMode::Projected(wanted),
-        start,
-        end,
+        (start, end),
+        order,
     )
 }
 
@@ -1295,6 +1304,7 @@ pub fn merger_for_metadata_sources<'a, R: ReadAt + Send + Sync + 'static>(
     sstables: &'a [Arc<SSTableReader<R>>],
     start: Option<DecoratedKey>,
     end: Option<DecoratedKey>,
+    order: ClusteringComparator,
 ) -> Result<RangeMerger<'a, R>> {
     build_merger_with_runs(
         active_iter,
@@ -1303,6 +1313,7 @@ pub fn merger_for_metadata_sources<'a, R: ReadAt + Send + Sync + 'static>(
         RunMode::Metadata,
         start,
         end,
+        order,
     )
 }
 
@@ -1318,6 +1329,7 @@ pub fn merger_for_live_single_row_count<'a, R: ReadAt + Send + Sync + 'static>(
     schema: &'a TableSchema,
     force_full: bool,
 ) -> Result<RangeMerger<'a, R>> {
+    let order = ClusteringComparator::for_schema(schema);
     let mut merger = build_merger_with_runs(
         active_iter,
         flushing_iters,
@@ -1325,6 +1337,7 @@ pub fn merger_for_live_single_row_count<'a, R: ReadAt + Send + Sync + 'static>(
         RunMode::Metadata,
         start,
         end,
+        order,
     )?;
     merger.live_count = Some(LiveCount {
         schema,
@@ -1340,8 +1353,8 @@ fn build_merger_without_runs<'a, R: ReadAt + Send + Sync + 'static>(
     sstables: &'a [Arc<SSTableReader<R>>],
     mappings: Option<&'a [ColumnOrdinalMapping]>,
     mode: RunMode<'a>,
-    start: Option<DecoratedKey>,
-    end: Option<DecoratedKey>,
+    (start, end): (Option<DecoratedKey>, Option<DecoratedKey>),
+    order: ClusteringComparator,
 ) -> Result<RangeMerger<'a, R>> {
     let mut sources: Vec<MergeSource<'a, R>> = Vec::with_capacity(1 + sstables.len());
     sources.push(MergeSource::Memtable {
@@ -1379,7 +1392,7 @@ fn build_merger_without_runs<'a, R: ReadAt + Send + Sync + 'static>(
         });
     }
 
-    RangeMerger::new(sources, start, end)
+    RangeMerger::new(sources, start, end, order)
 }
 
 /// Shared back-end for the three `merger_for_*_sources` constructors:
@@ -1396,6 +1409,7 @@ fn build_merger_with_runs<'a, R: ReadAt + Send + Sync + 'static>(
     mode: RunMode<'a>,
     start: Option<DecoratedKey>,
     end: Option<DecoratedKey>,
+    order: ClusteringComparator,
 ) -> Result<RangeMerger<'a, R>> {
     // We can't actually keep the runs as `Vec<Vec<Arc<...>>>` because
     // SsTableRunIter borrows from a slice (`&'a [Arc<...>]`), and a
@@ -1456,7 +1470,7 @@ fn build_merger_with_runs<'a, R: ReadAt + Send + Sync + 'static>(
             peeked_key: None,
         });
     }
-    let mut merger = RangeMerger::new(sources, start, end)?;
+    let mut merger = RangeMerger::new(sources, start, end, order)?;
     merger.runs_arena = Some(runs_ptr);
     Ok(merger)
 }
@@ -1520,6 +1534,9 @@ pub struct RangeMerger<'a, R: ReadAt> {
     /// `Box::leak`'s output has to be re-wrapped manually.
     runs_arena: Option<*const [Vec<Arc<SSTableReader<R>>>]>,
     live_count: Option<LiveCount<'a>>,
+    /// The table's clustering order (t_8f93be9a): rows within a partition
+    /// are merged and checked for monotonicity in this order.
+    order: ClusteringComparator,
 }
 
 struct LiveCount<'a> {
@@ -1588,6 +1605,7 @@ impl<'a, R: ReadAt> RangeMerger<'a, R> {
         sources: Vec<MergeSource<'a, R>>,
         start: Option<DecoratedKey>,
         end: Option<DecoratedKey>,
+        order: ClusteringComparator,
     ) -> Result<Self> {
         let mut merger = Self {
             sources,
@@ -1598,6 +1616,7 @@ impl<'a, R: ReadAt> RangeMerger<'a, R> {
             active: None,
             runs_arena: None,
             live_count: None,
+            order,
         };
         // Prime the heap with one partition per non-empty source.
         // We need a Vec of indices to avoid double-borrowing `merger.sources`.
@@ -1756,6 +1775,7 @@ impl<'a, R: ReadAt> RangeMerger<'a, R> {
             // inline and untyped rather than scan-shaped.
             Arc::new(merge::merge_partitions(
                 group.into_iter().map(Arc::unwrap_or_clone).collect(),
+                &self.order,
             ))
         };
         Ok(Some(merged))
@@ -1843,7 +1863,7 @@ impl<'a, R: ReadAt> RangeMerger<'a, R> {
         let mut refill_srcs: Vec<usize> = Vec::with_capacity(srcs.len());
 
         for &src in &srcs {
-            let header = match self.sources[src].pop_partition_header()? {
+            let header = match self.sources[src].pop_partition_header(&self.order)? {
                 Some(h) => h,
                 // Source ended between peek and pop — refill (it is now
                 // exhausted) and skip. Mirrors next_merged_partition's
@@ -1975,7 +1995,10 @@ impl<'a, R: ReadAt> RangeMerger<'a, R> {
                 let active = self.active.as_ref().expect("active set");
                 let mut sk: Option<&[u8]> = None;
                 for head in active.heads.iter().flatten() {
-                    if sk.map(|c| head.clustering.as_slice() < c).unwrap_or(true) {
+                    if sk
+                        .map(|c| self.order.compare(&head.clustering, c).is_lt())
+                        .unwrap_or(true)
+                    {
                         sk = Some(head.clustering.as_slice());
                     }
                 }
@@ -2019,7 +2042,7 @@ impl<'a, R: ReadAt> RangeMerger<'a, R> {
                 // Refuse to serve a silent partial: error with a clear, actionable
                 // message (compaction rewrites the SSTable in sorted order).
                 if let Some(ref next_row) = next {
-                    if next_row.clustering.as_slice() < ck.as_slice() {
+                    if self.order.compare(&next_row.clustering, &ck).is_lt() {
                         let hx = |b: &[u8]| {
                             b[..b.len().min(24)]
                                 .iter()
@@ -2264,8 +2287,15 @@ mod tests {
     ) -> (Vec<Partition>, usize) {
         let empty_active: Box<dyn Iterator<Item = Arc<Partition>> + Send> =
             Box::new(std::iter::empty());
-        let mut merger =
-            merger_for_sources(empty_active, Vec::new(), sstables, None, None).unwrap();
+        let mut merger = merger_for_sources(
+            empty_active,
+            Vec::new(),
+            sstables,
+            None,
+            None,
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
+        )
+        .unwrap();
 
         let mut out: Vec<Partition> = Vec::new();
         let mut cur: Option<Partition> = None;
@@ -2326,8 +2356,15 @@ mod tests {
     fn drain_whole(sstables: &[Arc<SSTableReader<Vec<u8>>>]) -> Vec<Partition> {
         let empty_active: Box<dyn Iterator<Item = Arc<Partition>> + Send> =
             Box::new(std::iter::empty());
-        let mut merger =
-            merger_for_sources(empty_active, Vec::new(), sstables, None, None).unwrap();
+        let mut merger = merger_for_sources(
+            empty_active,
+            Vec::new(),
+            sstables,
+            None,
+            None,
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
+        )
+        .unwrap();
         let mut out = Vec::new();
         while let Some(p) = merger.next_merged_partition().unwrap() {
             out.push(Arc::unwrap_or_clone(p));
@@ -2368,6 +2405,7 @@ mod tests {
             &readers,
             None,
             None,
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
         )
         .unwrap();
         let merged = mm.next_merged_partition().unwrap().unwrap();
@@ -2385,6 +2423,7 @@ mod tests {
             &readers,
             None,
             None,
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
         )
         .unwrap();
         let mut cks: Vec<i32> = Vec::new();
@@ -2429,6 +2468,7 @@ mod tests {
             &readers,
             None,
             None,
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
         )
         .unwrap();
         let mut err = None;
@@ -2464,6 +2504,7 @@ mod tests {
             &readers,
             None,
             None,
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
         )
         .unwrap();
         let fragment = merger.next_fragment(4096).unwrap().unwrap();
@@ -2654,7 +2695,7 @@ mod tests {
         let mut rows: Vec<Row> = (0..50)
             .map(|c| row(c, 0, format!("v{c}").as_bytes(), 1000))
             .collect();
-        rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+        rows.sort_by(|a, b| a.clustering.cmp(&b.clustering)); // clustering-order: allow(test keys are opaque blob bytes)
         let mut p = partition_with_rows(b"wide", rows);
         p.static_row = Some(Row {
             clustering: vec![],
@@ -2891,6 +2932,7 @@ mod tests {
             &sstables,
             None,
             None,
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
         )
         .unwrap();
 
@@ -2931,6 +2973,7 @@ mod tests {
             &wanted,
             None,
             None,
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
         )
         .unwrap();
 

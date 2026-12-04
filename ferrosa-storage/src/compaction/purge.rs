@@ -1051,7 +1051,7 @@ mod tests {
         ) {
             let pol = policy(guard);
             let mut p = partition(DeletionTime::LIVE, rows);
-            p.rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+            p.rows.sort_by(|a, b| a.clustering.cmp(&b.clustering)); // clustering-order: allow(test keys are opaque bytes)
             p.rows.dedup_by(|a, b| a.clustering == b.clustering);
             let before = p.clone();
             purge_partition(&mut p, &pol);

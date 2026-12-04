@@ -488,10 +488,13 @@ pub(crate) fn merge_row_into_partition(
     let new_row = lift_static_cells(partition, new_row, schema)?;
     let static_delta = static_row_size(partition) - static_before;
 
-    // Binary search by clustering key
+    // Binary search by clustering key, in the table's clustering order
+    // (t_8f93be9a). Building the comparator parses the column types without
+    // allocating; comparing never allocates.
+    let order = ferrosa_common::ClusteringComparator::for_schema(schema);
     let pos = partition
         .rows
-        .binary_search_by(|existing| existing.clustering.cmp(&new_row.clustering));
+        .binary_search_by(|existing| order.compare(&existing.clustering, &new_row.clustering));
 
     let row_delta = match pos {
         // Row with same clustering key exists — merge cells

@@ -10007,6 +10007,19 @@ impl StorageEngine {
             .map(|s| TableSchema::clone(&s.schema()))
     }
 
+    /// The clustering order of `table_id`'s rows (t_8f93be9a): how storage
+    /// and every replica merge order a partition's rows. `None` when the
+    /// engine does not serve the table.
+    pub fn clustering_order(
+        &self,
+        table_id: &TableId,
+    ) -> Option<ferrosa_common::ClusteringComparator> {
+        self.tables
+            .load()
+            .get(table_id)
+            .map(|s| ferrosa_common::ClusteringComparator::for_schema(&s.schema()))
+    }
+
     /// The purge horizon a read digest uses for `table_id`: the `gc_before` second
     /// compaction compares local deletion times against
     /// ([`crate::compaction::purge::PurgePolicy::gc_before`]), taken now.

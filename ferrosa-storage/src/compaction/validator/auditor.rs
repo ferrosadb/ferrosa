@@ -13,11 +13,17 @@ use ferrosa_sstable::types::{Partition, Row};
 
 /// Audit `partition` and return the list of invariant violations. An empty
 /// vector means the partition is well formed.
-pub fn audit_partition(partition: &Partition) -> Vec<String> {
+pub fn audit_partition(
+    partition: &Partition,
+    order: &ferrosa_common::ClusteringComparator,
+) -> Vec<String> {
     let mut violations = Vec::new();
 
     for pair in partition.rows.windows(2) {
-        if pair[0].clustering >= pair[1].clustering {
+        if order
+            .compare(&pair[0].clustering, &pair[1].clustering)
+            .is_ge()
+        {
             violations.push(format!(
                 "rows not strictly ordered by clustering: {:?} >= {:?}",
                 pair[0].clustering, pair[1].clustering
@@ -69,6 +75,10 @@ fn audit_cell(col: u16, cell: &CellValue, violations: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    fn blob() -> ferrosa_common::ClusteringComparator {
+        ferrosa_common::ClusteringComparator::from_types(["blob"])
+    }
+
     use super::*;
     use ferrosa_common::key::{DecoratedKey, PartitionKey};
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo};
@@ -98,7 +108,7 @@ mod tests {
             row(b"c0", vec![(0, CellValue::live(b"a".to_vec(), 1))]),
             row(b"c1", vec![(0, CellValue::live(b"b".to_vec(), 1))]),
         ]);
-        assert!(audit_partition(&p).is_empty());
+        assert!(audit_partition(&p, &blob()).is_empty());
     }
 
     #[test]
@@ -107,7 +117,7 @@ mod tests {
             row(b"c1", vec![(0, CellValue::live(b"a".to_vec(), 1))]),
             row(b"c0", vec![(0, CellValue::live(b"b".to_vec(), 1))]),
         ]);
-        assert!(!audit_partition(&unordered).is_empty());
+        assert!(!audit_partition(&unordered, &blob()).is_empty());
 
         let dup_cols = partition(vec![row(
             b"c0",
@@ -116,6 +126,6 @@ mod tests {
                 (0, CellValue::live(b"b".to_vec(), 1)),
             ],
         )]);
-        assert!(!audit_partition(&dup_cols).is_empty());
+        assert!(!audit_partition(&dup_cols, &blob()).is_empty());
     }
 }

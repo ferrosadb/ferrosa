@@ -139,6 +139,7 @@ impl<F: FlushTarget> TableStore<F> {
                 streamed_partition = Some(position.partition_key);
                 self.stream_partition_rows(position.partition_key, resume, visitor)?
             } else if resume.is_some_and(|cursor| position.clustering_key <= cursor) {
+                // clustering-order: allow(index posting order: sidecar format, t_8f93be9a follow-up)
                 continue;
             } else {
                 self.visit_indexed_row(position, visitor)?
@@ -471,6 +472,7 @@ impl<F: FlushTarget> TableStore<F> {
                 ));
             }
             if after.is_some_and(|cursor| position.clustering_key <= cursor) {
+                // clustering-order: allow(index posting order: sidecar format, t_8f93be9a follow-up)
                 continue;
             }
             let flow = self.visit_indexed_row(position, &mut checked)?;

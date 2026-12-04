@@ -414,7 +414,7 @@ fn ref_posting_order(
 ) -> std::cmp::Ordering {
     a.0.cmp(b.0)
         .then_with(|| a.1.partition_key.cmp(b.1.partition_key))
-        .then_with(|| a.1.clustering_key.cmp(b.1.clustering_key))
+        .then_with(|| a.1.clustering_key.cmp(b.1.clustering_key)) // clustering-order: allow(index posting order: sidecar format, t_8f93be9a follow-up)
 }
 
 /// Serialize sorted, unique entries into a complete v2 image in memory — for
@@ -872,6 +872,7 @@ struct SpillPostingOrder;
 impl crate::external_sort::SpillOrder<SpillPosting> for SpillPostingOrder {
     fn compare(&self, a: &SpillPosting, b: &SpillPosting) -> std::cmp::Ordering {
         (&a.key, &a.partition_key, &a.clustering_key).cmp(&(
+            // clustering-order: allow(index posting order: sidecar format, t_8f93be9a follow-up)
             &b.key,
             &b.partition_key,
             &b.clustering_key,
