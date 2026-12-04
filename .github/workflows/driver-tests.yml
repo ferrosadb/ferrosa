@@ -10,11 +10,19 @@ name: Driver Smoke Tests
 on:
   push:
     branches: [main]
-  # Runs from the trusted default-branch workflow. The author gate below is
-  # therefore not editable by the pull request whose code will be tested.
-  pull_request_target:
-    # Path filter keeps cheap PRs (docs-only, specs-only) from spending
-    # ~15 min of CI on the multi-language driver matrix.
+  # `pull_request`, NOT `pull_request_target`: GitHub refuses to start that
+  # trigger in a public repository (default event policy, enforced from
+  # 2026-12-02), and a refused run ends as `startup_failure` with zero jobs and
+  # no log — that is what this workflow's PR runs were for a day (run
+  # 47230297095). The trigger's one appeal was running the trusted
+  # default-branch copy of this file; the suite needs neither secrets nor a
+  # write token, only a read of the code it tests, so `pull_request` gives the
+  # same coverage with a read-only GITHUB_TOKEN. scripts/ci/guard-no-pr-target-
+  # trigger.py keeps the blocked trigger out of every workflow here.
+  #
+  # The path filter keeps cheap PRs (docs-only, specs-only) from spending
+  # ~15 min of CI on the multi-language driver matrix.
+  pull_request:
     paths:
       - 'ferrosa-cql/**'
       - 'ferrosa-schema/**'
@@ -41,8 +49,10 @@ env:
 jobs:
   driver-smoke:
     name: Driver Smoke (${{ matrix.os }})
-    # Only the runner owner's PRs may execute code on organization runners.
-    if: github.event_name != 'pull_request_target' || github.event.pull_request.user.login == 'bkearns'
+    # Only the runner owner's PRs spend the driver matrix. This is a spend gate,
+    # not a safety gate: under `pull_request` a fork PR already runs with a
+    # read-only token and no secrets, so there is nothing to protect it from.
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'bkearns'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -55,7 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           submodules: true
 
       - name: Reuse prebuilt node image from GHCR if available
@@ -65,10 +75,9 @@ jobs:
         # local build (run-all.sh) if it never appears (e.g. fork PRs).
         continue-on-error: true
         run: |
-          # pull_request_target's github.sha is the default branch, not the PR
-          # checkout selected above. Its head tag records that exact artifact
-          # source, so the driver suite exercises this PR.
-          IMAGE="ghcr.io/${{ github.repository_owner }}/ferrosa-test-node:${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}"
+          # On a pull_request run `github.sha` is the merge commit, not the head
+          # ci.yml compiles the image from, so tag by the head SHA explicitly.
+          IMAGE="ghcr.io/${{ github.repository_owner }}/ferrosa-test-node:${{ github.event.pull_request.head.sha || github.sha }}"
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin || exit 0
           for i in $(seq 1 90); do
             if docker pull "$IMAGE" 2>/dev/null; then

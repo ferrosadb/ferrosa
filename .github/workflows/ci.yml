@@ -53,6 +53,17 @@ jobs:
         run: python3 -m unittest tests.ci.test_cluster_data_loss_workflow
       - name: Check Install Smoke workflow contract
         run: python3 -m unittest tests.ci.test_install_smoke_workflow
+      - name: Check Driver Smoke workflow contract
+        run: python3 -m unittest -q tests.ci.test_driver_smoke_workflow
+      # `pull_request_target` is blocked by default in a public repository, and a
+      # blocked run reports startup_failure with no jobs and no log, so the
+      # mistake is invisible from `gh run view`. Belt and braces: the guard also
+      # runs as its own job (`no workflow triggers pull_request_target`), but
+      # this one is the required check.
+      - name: No workflow triggers pull_request_target
+        run: |
+          python3 scripts/ci/guard-no-pr-target-trigger.py
+          python3 -m unittest -q tests.ci.test_guard_no_pr_target_trigger
       - name: Check Install Smoke script contract
         run: python3 -m unittest tests.ci.test_install_smoke_script
       - name: Check release binary path resolution
@@ -170,6 +181,22 @@ jobs:
         run: python3 scripts/guard-no-python-data-writes.py
       - name: Guard tests
         run: python3 -m unittest -q tests/ci/test_guard_no_python_data_writes.py
+
+  # GitHub refuses to START a `pull_request_target` run in a public repository
+  # (default event policy, enforced from 2026-12-02): the run is created, ends as
+  # `startup_failure` with zero jobs and zero check runs, and `gh run view` calls
+  # it a "workflow file issue". The API shows nothing else, so a workflow that
+  # opts into the trigger fails invisibly. Driver Smoke took a day of red pull
+  # requests before anyone read the run page (47230297095, 2026-12-03).
+  no-pr-target-trigger:
+    name: no workflow triggers pull_request_target
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: No blocked trigger
+        run: python3 scripts/ci/guard-no-pr-target-trigger.py
+      - name: Guard tests
+        run: python3 -m unittest -q tests/ci/test_guard_no_pr_target_trigger.py
 
   # Charon and Aeneas' Lean backend are what exhaust this host: charon reached
   # 21.5 GB and 24.4 GB resident on ferrosa-common, and on 2026-10-30 three
