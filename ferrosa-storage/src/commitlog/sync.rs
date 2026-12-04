@@ -1,3 +1,6 @@
+//! Last revised: 2026-12-03
+//! Last changed: Periodic writers coalesce bounded wake tokens without a writer-side mutex.
+//! Correctness: Atomic pending counters retain work; stop and byte-target notifications survive pre-wait races.
 //! Module: when commit-log segment buffers are fsynced, and when a write may
 //!   be acknowledged.
 //! Correctness: a write is acknowledged only while the sync machinery keeps up.
@@ -738,8 +741,10 @@ struct PeriodicShared {
     /// Signals the background thread to stop.
     stop_flag: AtomicBool,
 
-    /// Condvar used to wake the background thread early on stop.
-    wake: (Mutex<bool>, Condvar),
+    /// Coalesced notification token: a signal sent before a wait stays queued.
+    /// Capacity one bounds memory; predicates/counters carry the actual work.
+    wake_tx: crossbeam_channel::Sender<()>,
+    wake_rx: crossbeam_channel::Receiver<()>,
 
     /// Number of writes waiting for the next timed flush.
     pending: AtomicU64,
@@ -758,9 +763,16 @@ struct PeriodicShared {
     sync_now: AtomicBool,
 
     /// Test seam: hold the thread between its stop-flag check and taking the
-    /// wake lock until `stop()` has signalled (t_260afd25).
+    /// idle wait until `stop()` has signalled (t_260afd25).
     #[cfg(test)]
     hold_before_wait: AtomicBool,
+    #[cfg(test)]
+    idle_wait_hook: Mutex<
+        Option<(
+            crossbeam_channel::Sender<()>,
+            crossbeam_channel::Receiver<()>,
+        )>,
+    >,
 }
 
 const PERIODIC_THREAD: &str = "commitlog-periodic-sync";
@@ -780,12 +792,14 @@ impl PeriodicSync {
         flush_callback: FlushCallback,
     ) -> Self {
         let health = Arc::new(SyncHealth::new(batch.sync_stall_deadline));
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
         Self {
             shared: Arc::new(PeriodicShared {
                 sync_interval,
                 flush_callback,
                 stop_flag: AtomicBool::new(false),
-                wake: (Mutex::new(false), Condvar::new()),
+                wake_tx,
+                wake_rx,
                 pending: AtomicU64::new(0),
                 pending_bytes: AtomicU64::new(0),
                 batch,
@@ -793,6 +807,8 @@ impl PeriodicSync {
                 sync_now: AtomicBool::new(false),
                 #[cfg(test)]
                 hold_before_wait: AtomicBool::new(false),
+                #[cfg(test)]
+                idle_wait_hook: Mutex::new(None),
             }),
             handle: Mutex::new(None),
         }
@@ -842,12 +858,7 @@ impl PeriodicSync {
         let shared = &self.shared;
         shared.stop_flag.store(true, Ordering::Release);
 
-        {
-            let (lock, cvar) = &shared.wake;
-            let mut stopped = lock.lock();
-            *stopped = true;
-            cvar.notify_one();
-        }
+        shared.notify();
 
         if let Some(handle) = self.handle.lock().take() {
             join_sync_thread(PERIODIC_THREAD, handle);
@@ -867,20 +878,41 @@ impl PeriodicSync {
 }
 
 impl PeriodicShared {
+    fn notify(&self) {
+        match self.wake_tx.try_send(()) {
+            Ok(()) | Err(crossbeam_channel::TrySendError::Full(())) => {}
+            Err(crossbeam_channel::TrySendError::Disconnected(())) => {
+                panic!("periodic sync notification receiver disconnected")
+            }
+        }
+    }
+
+    /// True only for a timeout; disconnection is impossible while this shared
+    /// object retains both ends and is therefore a programming error.
+    fn wait_for_signal(&self, timeout: Duration) -> bool {
+        match self.wake_rx.recv_timeout(timeout) {
+            Ok(()) => false,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => true,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                panic!("periodic sync notification sender disconnected")
+            }
+        }
+    }
+
     /// Nothing to sync: no pending writes and every write covered.
     fn is_clean(&self) -> bool {
         self.pending.load(Ordering::Acquire) == 0 && self.health.all_durable()
     }
 
-    /// Park until `stop_inner` has set `stopped` and notified, then return:
-    /// the notification has been sent and nobody was waiting for it.
+    /// Park until stop was requested; the run loop must observe it before any
+    /// idle wait, even if the notification races with reaching that wait.
     #[cfg(test)]
     fn hold_until_stop_signalled(&self) {
         if !self.hold_before_wait.swap(false, Ordering::SeqCst) {
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !*self.wake.0.lock() {
+        while !self.stop_flag.load(Ordering::Acquire) {
             assert!(
                 Instant::now() < deadline,
                 "stop() never signalled the periodic sync thread"
@@ -895,12 +927,6 @@ impl PeriodicShared {
     fn run(&self) {
         while !self.stop_flag.load(Ordering::Acquire) {
             self.hold_until_stop_signalled();
-            let (lock, cvar) = &self.wake;
-            let mut stopped = lock.lock();
-            // Re-check under the lock. The `while` check ran without it, and a
-            // stop() that set the flag and notified between that check and
-            // here woke nobody: the idle wait below would then sleep the whole
-            // sync_interval while stop() blocks in join() (t_260afd25).
             if self.stop_flag.load(Ordering::Acquire) {
                 break;
             }
@@ -908,8 +934,13 @@ impl PeriodicShared {
             // no batch window.
             let urgent = self.sync_now.swap(false, Ordering::AcqRel);
             if !urgent && self.is_clean() {
-                let result = cvar.wait_for(&mut stopped, self.sync_interval);
-                if result.timed_out() && self.is_clean() {
+                #[cfg(test)]
+                if let Some((entered, release)) = self.idle_wait_hook.lock().take() {
+                    entered.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                let timed_out = self.wait_for_signal(self.sync_interval);
+                if timed_out && self.is_clean() {
                     PERIODIC_IDLE_FLUSH_SKIPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -930,13 +961,11 @@ impl PeriodicShared {
                 }
                 let remaining = self.batch.max_delay.saturating_sub(elapsed);
                 // Timing out is the normal way out of the batch window.
-                let _ = cvar.wait_for(&mut stopped, remaining.min(self.sync_interval));
+                self.wait_for_signal(remaining.min(self.sync_interval));
                 if self.stop_flag.load(Ordering::Acquire) {
                     break;
                 }
             }
-            drop(stopped);
-
             if self.stop_flag.load(Ordering::Acquire) {
                 break;
             }
@@ -995,15 +1024,9 @@ impl SyncStrategy for PeriodicSync {
         PENDING_WRITES.fetch_add(1, Ordering::Relaxed);
         PENDING_BYTES.fetch_add(bytes, Ordering::Relaxed);
         if previous == 0 || previous_bytes.saturating_add(bytes) >= shared.batch.target_bytes {
-            // Notify while holding `wake.lock`, for the same reason GroupSync
-            // does: the sync thread holds this lock when it checks `pending`
-            // and the batch's byte target before calling wait_for(). Without
-            // the lock a notification sent in that window is lost and the
-            // thread sleeps the whole sync interval, so a batch that reached
-            // target_bytes is not fsynced until the timer fires.
-            let (lock, cvar) = &shared.wake;
-            let _guard = lock.lock();
-            cvar.notify_one();
+            // A full channel already contains a wake token. No work count is
+            // stored in the channel, so coalescing cannot discard a mutation.
+            shared.notify();
         }
         match ack {
             AckPolicy::Durable => shared.health.admit(now),
@@ -1611,6 +1634,37 @@ mod tests {
         );
 
         sync.stop();
+    }
+
+    #[test]
+    fn periodic_writer_does_not_wait_for_the_idle_sync_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (segment, offset) = write_mutation(dir.path());
+        let sync = Arc::new(PeriodicSync::new(
+            Duration::from_secs(3600),
+            Arc::new(|| Ok(())),
+        ));
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        *sync.shared.idle_wait_hook.lock() = Some((entered_tx, release_rx));
+        sync.start().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let writer = {
+            let sync = sync.clone();
+            std::thread::spawn(move || {
+                done_tx
+                    .send(sync.on_write(&segment, offset, 128, AckPolicy::Durable))
+                    .unwrap();
+            })
+        };
+        let result = done_rx.recv_timeout(Duration::from_secs(1));
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        sync.stop();
+        result
+            .expect("periodic writer waited for idle sync critical section")
+            .unwrap();
     }
 
     #[test]

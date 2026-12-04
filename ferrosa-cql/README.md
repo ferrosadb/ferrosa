@@ -547,3 +547,13 @@ actually changed; index removal resolves and authorizes its current owner there.
 Index creation validates the current parent/target columns and rebuilds filtered
 predicates from current types and storage ordinals before persistence. Existing
 aggregate IF NOT EXISTS returns before irrelevant proposed dependency validation.
+
+The BATCH-at-SERIAL refusal is a single client-facing sentence without source
+indentation. Only serial consistency routes a BATCH through the Accord decision;
+conditional members at regular consistency are rejected separately by route_batch.
+
+Declared DESC and mixed clustering orders are honored by SELECT as introduced
+in prerequisite PR #699. Non-ascending partitions currently materialize the
+whole partition to reorder rows, and resumed pages re-read their partition.
+Reverse storage reads and index-path ordering remain follow-ups; this candidate
+does not claim zero-allocation or bounded-memory DESC scans.

@@ -1952,3 +1952,34 @@ the anchor and table incarnation inventory; this API does not authenticate the p
 prove the logical anchor, freeze donor writes, install files into a running engine,
 or authorize leaving Raft quarantine. Live activation must separately drain owners
 and reverify installed content. Changing staged files invalidates prior evidence.
+
+### Immutable cache and observer snapshots
+
+Reader-cache hits use published immutable maps and atomic recency. Acquisition
+pins prevent eviction from racing a new active reader; the existing soft capacity
+policy retains active readers. Cold insert/remove operations still serialize and
+publish bounded maps. Old map/reader destruction occurs after releasing the
+writer guard. In-flight cold opens can still race invalidation; callers must use
+the storage generation protocol rather than treat cache removal as a cancellation.
+
+Observer registration publishes immutable subscriber snapshots. Synchronous
+callbacks and async inline fallback retain no registry read guard, so registration
+can proceed during dispatch. Removal of synchronous consolidators retires shared
+subscriber slots and waits for active dispatches to finish before returning;
+captured older snapshots cannot activate retired slots. Async queues remain bounded
+and full/closed queues retain the existing inline derivation behavior.
+
+The memtable still uses its existing per-partition write lock. A reusable-node,
+zero-allocation immutable replacement is not implemented by these cache changes.
+
+Periodic commit-log writers now send coalesced notification tokens through a
+capacity-one channel; pending counters retain the work, and pre-wait notifications
+remain queued. Dirty-table tracking uses immutable map snapshots and per-entry
+CAS. Conditional discard retires only the exact observed offset and removes only
+that tracking identity, preserving a concurrent newer mark. Segment file/marker
+and rotation synchronization remains; append/durability ordering is unchanged.
+
+The append writer fence now covers dirty registration as well as entry bytes.
+Rotation drains that fence before exposing a closed segment to reclamation, so a
+different table's discard cannot erase a writer paused before registration.
+Both mutation-envelope and single-row append paths have replay/value regressions.

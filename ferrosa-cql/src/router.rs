@@ -4360,8 +4360,9 @@ pub async fn route(
             // apply part of the batch and report success — a partial write on a
             // linearizable path. Refuse by name instead, exactly as the
             // conditional case is refused. This is reachable because
-            // `route_decision` sends a BATCH to Accord whenever serial
-            // consistency is set or a member is conditional.
+            // `route_decision` sends a BATCH to Accord when serial consistency
+            // is set. Conditional members at regular consistency are refused
+            // separately by `route_batch`.
             //
             // Reachability is why this is checked BEFORE the coordinator wiring
             // test: in standalone or pair mode the wiring is absent, and the
@@ -4373,7 +4374,11 @@ pub async fn route(
             // which both CQL spellings (text and the 0x0D opcode) reach.
             if matches!(stmt, Statement::Batch(_)) {
                 return Err(CqlError::ConditionalUnsupported {
-                    scope: "a BATCH statement at SERIAL consistency (Batch CAS is not                             implemented; issue it at a non-serial consistency level or send                             the conditional statements individually)",
+                    scope: concat!(
+                        "a BATCH statement at SERIAL consistency (Batch CAS is not ",
+                        "implemented; issue it at a non-serial consistency level or send ",
+                        "the conditional statements individually)",
+                    ),
                 });
             }
             // Route through the Accord consensus protocol when the coordinator

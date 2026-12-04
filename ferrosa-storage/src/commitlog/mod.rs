@@ -495,6 +495,9 @@ fn is_zeroed_segment_header(path: &std::path::Path) -> ferrosa_common::Result<bo
 /// - **Rotation** briefly takes the `closed_segments` mutex to move the old segment.
 /// - **Discard** takes the `closed_segments` mutex and queries each
 ///   segment's own (lock-free) `dirty_tables` map.
+#[cfg(test)]
+type BeforeDirtyHook = Box<dyn FnOnce() + Send>;
+
 pub struct CommitLog {
     /// Commit log configuration.
     config: Config,
@@ -517,6 +520,8 @@ pub struct CommitLog {
     archived: Arc<Mutex<HashSet<u64>>>,
     /// Serializes rotation through final flush and closed-list publication.
     rotation: Mutex<()>,
+    #[cfg(test)]
+    before_dirty_hook: Mutex<Option<BeforeDirtyHook>>,
     /// Strict pair mode retains every unarchived segment before admission.
     strict_archive: std::sync::atomic::AtomicBool,
 
@@ -611,6 +616,8 @@ impl CommitLog {
             next_segment_id: AtomicU64::new(first_segment_id + 1),
             archived: Arc::new(Mutex::new(HashSet::new())),
             rotation: Mutex::new(()),
+            #[cfg(test)]
+            before_dirty_hook: Mutex::new(None),
             strict_archive: std::sync::atomic::AtomicBool::new(false),
             archive_tx: None,
             cdc: ArcSwapOption::empty(),
@@ -1046,7 +1053,6 @@ impl CommitLog {
 
         let write_start = Instant::now();
         let position = segment.write_entry(offset, mutation);
-        segment.writer_done();
         observe_duration(
             &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL,
             &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX,
@@ -1055,10 +1061,13 @@ impl CommitLog {
         COMMITLOG_APPENDS_TOTAL.fetch_add(1, Ordering::Relaxed);
         COMMITLOG_APPEND_BYTES_TOTAL.fetch_add(total_size as u64, Ordering::Relaxed);
 
-        // Track dirty table in this segment. `dirty_tables` on the segment
-        // is a `DashMap<TableId, AtomicU64>` so this is lock-free in steady
-        // state — no global commit-log-level mutex on the hot path.
+        // Track the table before releasing the writer fence. Registered tables
+        // use immutable snapshots and offset CAS, with no map-shard lock.
         let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        #[cfg(test)]
+        if let Some(hook) = self.before_dirty_hook.lock().take() {
+            hook();
+        }
         let mark_dirty_start = Instant::now();
         if let Some(tables) = batch_tables {
             for (index, table) in tables.iter().enumerate() {
@@ -1080,6 +1089,10 @@ impl CommitLog {
             &COMMITLOG_APPEND_MARK_DIRTY_MICROS_MAX,
             mark_dirty_start.elapsed(),
         );
+        // Rotation drains this fence before publishing a closed segment to GC.
+        // Include dirty registration: otherwise a completed entry can be
+        // reclaimed in the gap between writer_done and mark_table_dirty.
+        segment.writer_done();
 
         // Notify sync strategy. A refusal means the write is not durable:
         // return it before CDC announces the write as done.
@@ -1160,7 +1173,6 @@ impl CommitLog {
             row,
             timestamp,
         );
-        segment.writer_done();
         observe_duration(
             &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL,
             &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX,
@@ -1169,6 +1181,10 @@ impl CommitLog {
         COMMITLOG_APPENDS_TOTAL.fetch_add(1, Ordering::Relaxed);
         COMMITLOG_APPEND_BYTES_TOTAL.fetch_add(total_size as u64, Ordering::Relaxed);
 
+        #[cfg(test)]
+        if let Some(hook) = self.before_dirty_hook.lock().take() {
+            hook();
+        }
         let mark_dirty_start = Instant::now();
         segment.mark_table_dirty(table_id, position);
         observe_duration(
@@ -1176,6 +1192,10 @@ impl CommitLog {
             &COMMITLOG_APPEND_MARK_DIRTY_MICROS_MAX,
             mark_dirty_start.elapsed(),
         );
+        // Rotation drains this fence before publishing a closed segment to GC.
+        // Include dirty registration: otherwise a completed entry can be
+        // reclaimed in the gap between writer_done and mark_table_dirty.
+        segment.writer_done();
         let sync_notify_start = Instant::now();
         let synced =
             self.sync_strategy
@@ -1213,8 +1233,8 @@ impl CommitLog {
     ) -> ferrosa_common::Result<()> {
         let mut segments_to_delete = Vec::new();
 
-        // Iterate active + closed segments. Each segment's `dirty_tables`
-        // is a `DashMap` so per-segment removal is lock-free per-shard.
+        // Iterate active + closed segments. Dirty-table identities are published
+        // atomically; conditional removal cannot erase a newer registration.
         //
         // Ordering: `CommitLogPosition` sorts by `(segment_id, offset)`,
         // so for a segment whose id is strictly less than `position.segment_id`,
@@ -1391,7 +1411,7 @@ impl CommitLog {
             && closed
                 .iter()
                 .min_by_key(|segment| segment.id)
-                .is_some_and(|segment| segment.dirty_tables.contains_key(table_id))
+                .is_some_and(|segment| segment.is_table_dirty(table_id))
     }
 
     /// Returns the total in-memory buffer bytes held by all closed segments.
@@ -2275,6 +2295,111 @@ mod tests {
         );
 
         cl.shutdown().unwrap();
+    }
+
+    fn dirty_publication_precedes_writer_completion(single_row: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let cl = Arc::new(
+            CommitLog::new(CommitLogConfig {
+                segment_size: 4096,
+                ..CommitLogConfig::test_config(dir.path())
+            })
+            .unwrap(),
+        );
+        let flushed = simple_mutation();
+        let flushed_table = TableId::new(&flushed.keyspace, &flushed.table);
+        cl.append(&flushed).unwrap();
+        let old = cl.active.load_full();
+        let mut mutation = simple_mutation();
+        mutation.table = "pending_table".into();
+        let expected = mutation.clone();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        *cl.before_dirty_hook.lock() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        }));
+        let writer = {
+            let cl = cl.clone();
+            std::thread::spawn(move || {
+                if single_row {
+                    cl.append_single_row(
+                        &TableId::new(&mutation.keyspace, &mutation.table),
+                        &mutation.key,
+                        &mutation.rows[0],
+                        mutation.timestamp,
+                    )
+                } else {
+                    cl.append(&mutation)
+                }
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let writers_before_dirty = old.writers_in_flight_for_test();
+        let (rotated_tx, rotated_rx) = crossbeam_channel::bounded(1);
+        let rotation = {
+            let cl = cl.clone();
+            std::thread::spawn(move || {
+                cl.force_rotate().unwrap();
+                rotated_tx.send(()).unwrap();
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cl.active.load().id == old.id {
+            assert!(
+                Instant::now() < deadline,
+                "rotation did not publish its new active segment"
+            );
+            std::thread::yield_now();
+        }
+        let premature_rotation = rotated_rx.recv_timeout(Duration::from_secs(1));
+        let active = cl.active.load_full();
+        // A different table's completed flush must not erase the pending
+        // writer's segment, even though that writer has not registered dirtiness.
+        let discard = cl.discard_completed(
+            &flushed_table,
+            CommitLogPosition {
+                segment_id: active.id,
+                offset: 0,
+            },
+        );
+        release_tx.send(()).unwrap();
+        let written = writer.join().unwrap();
+        rotation.join().unwrap();
+        discard.unwrap();
+        written.unwrap();
+        let replay = cl
+            .replay_from(CommitLogPosition {
+                segment_id: 0,
+                offset: 0,
+            })
+            .unwrap();
+        cl.shutdown().unwrap();
+        assert_eq!(
+            writers_before_dirty, 1,
+            "writer fence ended before dirty registration"
+        );
+        assert!(
+            premature_rotation.is_err(),
+            "rotation completed before dirty registration"
+        );
+        let recovered = replay
+            .iter()
+            .find(|entry| entry.table == expected.table)
+            .expect("pending writer was lost after another table's discard");
+        assert_eq!(recovered.key, expected.key);
+        assert_eq!(recovered.rows, expected.rows);
+        assert_eq!(recovered.timestamp, expected.timestamp);
+    }
+
+    #[test]
+    fn append_dirty_publication_precedes_writer_completion() {
+        dirty_publication_precedes_writer_completion(false);
+    }
+
+    #[test]
+    fn single_row_dirty_publication_precedes_writer_completion() {
+        dirty_publication_precedes_writer_completion(true);
     }
 
     #[test]

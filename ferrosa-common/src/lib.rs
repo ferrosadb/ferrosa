@@ -35,6 +35,8 @@ pub mod hll;
 pub mod key;
 pub mod mem_probe;
 pub mod murmur3;
+pub mod pooled_sequence;
+pub mod reusable;
 pub mod schema;
 pub mod task_pool;
 pub mod temporal;

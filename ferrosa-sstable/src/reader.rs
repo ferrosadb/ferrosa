@@ -99,53 +99,97 @@ fn resolve_cache_value(value: Option<&str>, default: usize, max: usize) -> (usiz
 /// LRU cache with both a count cap and an estimated resident-byte cap. The
 /// 64-byte per-entry charge covers key/value handles and hash/LRU metadata;
 /// allocator overhead and Arcs held by callers are outside this cache budget.
+struct ChunkEntry {
+    bytes: Arc<Vec<u8>>,
+    last_used: std::sync::atomic::AtomicU64,
+}
+
+type ChunkEntries = std::collections::HashMap<usize, Arc<ChunkEntry>>;
+
+struct ChunkCacheState {
+    entries: ChunkEntries,
+    resident_bytes: usize,
+}
+
 struct ChunkCache {
-    entries: lru::LruCache<usize, Arc<Vec<u8>>>,
+    inner: Mutex<ChunkCacheState>,
+    published: arc_swap::ArcSwap<ChunkEntries>,
+    clock: std::sync::atomic::AtomicU64,
     max_entries: usize,
     max_bytes: usize,
-    resident_bytes: usize,
 }
 
 impl ChunkCache {
     fn new(config: ChunkCacheConfig) -> Self {
         Self {
-            entries: lru::LruCache::unbounded(),
+            inner: Mutex::new(ChunkCacheState {
+                entries: ChunkEntries::new(),
+                resident_bytes: 0,
+            }),
+            published: arc_swap::ArcSwap::from_pointee(ChunkEntries::new()),
+            clock: std::sync::atomic::AtomicU64::new(0),
             max_entries: config.max_entries,
             max_bytes: config.max_bytes,
-            resident_bytes: 0,
         }
     }
 
-    fn get(&mut self, key: &usize) -> Option<Arc<Vec<u8>>> {
-        self.entries.get(key).cloned()
+    fn touch(&self, entry: &ChunkEntry) -> Arc<Vec<u8>> {
+        entry.last_used.fetch_max(
+            self.clock.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        Arc::clone(&entry.bytes)
     }
 
-    fn insert(&mut self, key: usize, chunk: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
-        if let Some(existing) = self.entries.get(&key) {
-            return Arc::clone(existing);
-        }
+    fn get(&self, key: &usize) -> Option<Arc<Vec<u8>>> {
+        self.published
+            .load()
+            .get(key)
+            .map(|entry| self.touch(entry))
+    }
 
+    fn insert(&self, key: usize, chunk: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
         let charge = chunk_cache_charge(chunk.len());
         if charge > self.max_bytes {
             return chunk;
         }
-
-        while self.entries.len() >= self.max_entries
-            || self
+        let mut state = self.inner.lock().expect("sstable chunk cache poisoned");
+        if let Some(existing) = state.entries.get(&key) {
+            return self.touch(existing);
+        }
+        while state.entries.len() >= self.max_entries
+            || state
                 .resident_bytes
                 .checked_add(charge)
                 .is_none_or(|resident| resident > self.max_bytes)
         {
-            let Some((_, evicted)) = self.entries.pop_lru() else {
+            let victim = state
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                .map(|(key, _)| *key);
+            let Some(victim) = victim else {
                 break;
             };
-            self.resident_bytes = self
-                .resident_bytes
-                .saturating_sub(chunk_cache_charge(evicted.len()));
+            if let Some(evicted) = state.entries.remove(&victim) {
+                state.resident_bytes = state
+                    .resident_bytes
+                    .saturating_sub(chunk_cache_charge(evicted.bytes.len()));
+            }
         }
-
-        self.resident_bytes += charge;
-        self.entries.put(key, Arc::clone(&chunk));
+        state.resident_bytes += charge;
+        state.entries.insert(
+            key,
+            Arc::new(ChunkEntry {
+                bytes: Arc::clone(&chunk),
+                last_used: std::sync::atomic::AtomicU64::new(
+                    self.clock.fetch_add(1, Ordering::Relaxed),
+                ),
+            }),
+        );
+        let previous = self.published.swap(Arc::new(state.entries.clone()));
+        drop(state);
+        drop(previous);
         chunk
     }
 }
@@ -290,11 +334,11 @@ struct ChunkedCompressedData<'a, R: ReadAt> {
     data: &'a R,
     ci: &'a CompressionInfo,
     compressed_file_len: u64,
-    cache: &'a Mutex<ChunkCache>,
+    cache: &'a ChunkCache,
 }
 
 impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
-    fn new(data: &'a R, ci: &'a CompressionInfo, cache: &'a Mutex<ChunkCache>) -> Result<Self> {
+    fn new(data: &'a R, ci: &'a CompressionInfo, cache: &'a ChunkCache) -> Result<Self> {
         if ci.chunk_length == 0 {
             return Err(ferrosa_common::Error::InvalidFormat(
                 "compressed SSTable has zero chunk length".into(),
@@ -309,11 +353,8 @@ impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
     }
 
     fn chunk(&self, chunk_index: usize) -> Result<Arc<Vec<u8>>> {
-        {
-            let mut guard = self.cache.lock().expect("sstable chunk cache poisoned");
-            if let Some(chunk) = guard.get(&chunk_index) {
-                return Ok(chunk);
-            }
+        if let Some(chunk) = self.cache.get(&chunk_index) {
+            return Ok(chunk);
         }
 
         let chunk = Arc::new(read_compressed_chunk(
@@ -323,8 +364,7 @@ impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
             chunk_index,
         )?);
 
-        let mut guard = self.cache.lock().expect("sstable chunk cache poisoned");
-        Ok(guard.insert(chunk_index, chunk))
+        Ok(self.cache.insert(chunk_index, chunk))
     }
 }
 
@@ -366,11 +406,11 @@ struct ChunkedUncompressedData<'a, R: ReadAt> {
     data: &'a R,
     table: &'a ChunkCrcTable,
     data_len: u64,
-    cache: &'a Mutex<ChunkCache>,
+    cache: &'a ChunkCache,
 }
 
 impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
-    fn new(data: &'a R, table: &'a ChunkCrcTable, cache: &'a Mutex<ChunkCache>) -> Result<Self> {
+    fn new(data: &'a R, table: &'a ChunkCrcTable, cache: &'a ChunkCache) -> Result<Self> {
         let data_len = data.len()?;
         let expected = table.expected_chunk_count(data_len);
         if expected != table.crcs.len() as u64 {
@@ -390,14 +430,8 @@ impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
     }
 
     fn chunk(&self, chunk_index: usize) -> Result<Arc<Vec<u8>>> {
-        {
-            let mut guard = self
-                .cache
-                .lock()
-                .expect("sstable uncompressed chunk cache poisoned");
-            if let Some(chunk) = guard.get(&chunk_index) {
-                return Ok(chunk);
-            }
+        if let Some(chunk) = self.cache.get(&chunk_index) {
+            return Ok(chunk);
         }
 
         let Some(&expected_crc) = self.table.crcs.get(chunk_index) else {
@@ -418,11 +452,7 @@ impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
         }
 
         let chunk = Arc::new(bytes);
-        let mut guard = self
-            .cache
-            .lock()
-            .expect("sstable uncompressed chunk cache poisoned");
-        Ok(guard.insert(chunk_index, chunk))
+        Ok(self.cache.insert(chunk_index, chunk))
     }
 }
 
@@ -645,7 +675,7 @@ pub struct SSTableReader<R: ReadAt> {
     data: R,
     /// Bounded cache of decompressed compressed Data.db chunks. Point reads use
     /// this to avoid decompressing the whole SSTable for one partition/row.
-    decompressed_chunks: Mutex<ChunkCache>,
+    decompressed_chunks: ChunkCache,
     /// Parsed `CRC.db` (uncompressed tables only), loaded via
     /// [`Self::load_crc_table`]. `None` for compressed tables and for
     /// uncompressed tables whose `CRC.db` has not been (or cannot be)
@@ -653,7 +683,7 @@ pub struct SSTableReader<R: ReadAt> {
     crc_table: Option<ChunkCrcTable>,
     /// Bounded cache of CRC-verified raw Data.db chunks, mirroring
     /// `decompressed_chunks` for the uncompressed+CRC.db path.
-    verified_uncompressed_chunks: Mutex<ChunkCache>,
+    verified_uncompressed_chunks: ChunkCache,
     /// Parsed `Digest.crc32`, loaded via [`Self::load_digest`]. `None` when
     /// not loaded — [`Self::verify_digest`] then logs once and returns `Ok`.
     digest: Option<u32>,
@@ -739,9 +769,9 @@ impl<R: ReadAt> SSTableReader<R> {
             stored: header,
             header: normalised_header,
             data: components.data,
-            decompressed_chunks: Mutex::new(ChunkCache::new(cache_config)),
+            decompressed_chunks: ChunkCache::new(cache_config),
             crc_table: None,
-            verified_uncompressed_chunks: Mutex::new(ChunkCache::new(cache_config)),
+            verified_uncompressed_chunks: ChunkCache::new(cache_config),
             digest: None,
             crc_missing_warned: AtomicBool::new(false),
             digest_missing_warned: AtomicBool::new(false),
@@ -2213,39 +2243,77 @@ mod tests {
     }
 
     #[test]
+    fn verified_chunk_hit_does_not_wait_for_cache_writer() {
+        let data = Arc::new(b"verified bytes".to_vec());
+        let table = Arc::new(ChunkCrcTable {
+            chunk_size: data.len() as u32,
+            crcs: vec![crc32fast::hash(&data)],
+        });
+        let cache = Arc::new(ChunkCache::new(ChunkCacheConfig {
+            max_entries: 2,
+            max_bytes: 1024,
+        }));
+        let source = ChunkedUncompressedData::new(data.as_ref(), &table, &cache).unwrap();
+        let mut initial = [0u8; 14];
+        source.read_exact_at(&mut initial, 0).unwrap();
+        assert_eq!(initial, *b"verified bytes");
+        let writer = cache.inner.lock().unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let job = {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                let source = ChunkedUncompressedData::new(data.as_ref(), &table, &cache).unwrap();
+                let mut actual = [0u8; 14];
+                source.read_exact_at(&mut actual, 0).unwrap();
+                tx.send(actual).unwrap();
+            })
+        };
+        let actual = rx.recv_timeout(std::time::Duration::from_secs(1));
+        drop(writer);
+        job.join().unwrap();
+        assert_eq!(
+            actual.expect("verified chunk hit waited for cache writer"),
+            *b"verified bytes"
+        );
+    }
+
+    #[test]
     fn default_chunk_cache_budget_retains_128_common_64k_chunks() {
-        let mut cache = ChunkCache::new(ChunkCacheConfig {
+        let cache = ChunkCache::new(ChunkCacheConfig {
             max_entries: DEFAULT_DECOMPRESSED_CHUNK_CACHE_ENTRIES,
             max_bytes: DEFAULT_CHUNK_CACHE_BUDGET_BYTES,
         });
         for key in 0..DEFAULT_DECOMPRESSED_CHUNK_CACHE_ENTRIES {
             cache.insert(key, Arc::new(vec![0; 64 * 1024]));
         }
-        assert_eq!(cache.entries.len(), 128);
-        assert_eq!(cache.resident_bytes, DEFAULT_CHUNK_CACHE_BUDGET_BYTES);
+        assert_eq!(cache.inner.lock().unwrap().entries.len(), 128);
+        assert_eq!(
+            cache.inner.lock().unwrap().resident_bytes,
+            DEFAULT_CHUNK_CACHE_BUDGET_BYTES
+        );
     }
 
     #[test]
     fn chunk_cache_evicts_to_obey_entry_and_byte_budgets() {
-        let mut cache = ChunkCache::new(ChunkCacheConfig {
+        let cache = ChunkCache::new(ChunkCacheConfig {
             max_entries: 8,
             max_bytes: 200,
         });
         cache.insert(1, Arc::new(vec![1; 80]));
         cache.insert(2, Arc::new(vec![2; 80]));
-        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.inner.lock().unwrap().entries.len(), 1);
         assert!(cache.get(&1).is_none());
         assert!(cache.get(&2).is_some());
-        assert!(cache.resident_bytes <= cache.max_bytes);
+        assert!(cache.inner.lock().unwrap().resident_bytes <= cache.max_bytes);
 
-        let mut cache = ChunkCache::new(ChunkCacheConfig {
+        let cache = ChunkCache::new(ChunkCacheConfig {
             max_entries: 2,
             max_bytes: 10_000,
         });
         cache.insert(1, Arc::new(vec![1; 1]));
         cache.insert(2, Arc::new(vec![2; 1]));
         cache.insert(3, Arc::new(vec![3; 1]));
-        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.inner.lock().unwrap().entries.len(), 2);
         assert!(cache.get(&1).is_none());
         assert!(cache.get(&2).is_some());
         assert!(cache.get(&3).is_some());
@@ -2253,14 +2321,14 @@ mod tests {
 
     #[test]
     fn chunk_cache_skips_single_chunks_larger_than_its_budget() {
-        let mut cache = ChunkCache::new(ChunkCacheConfig {
+        let cache = ChunkCache::new(ChunkCacheConfig {
             max_entries: 4,
             max_bytes: 100,
         });
         let chunk = Arc::new(vec![0; 100]);
         assert!(Arc::ptr_eq(&cache.insert(1, Arc::clone(&chunk)), &chunk));
-        assert_eq!(cache.entries.len(), 0);
-        assert_eq!(cache.resident_bytes, 0);
+        assert_eq!(cache.inner.lock().unwrap().entries.len(), 0);
+        assert_eq!(cache.inner.lock().unwrap().resident_bytes, 0);
     }
 
     // -----------------------------------------------------------------------

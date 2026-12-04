@@ -98,6 +98,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocation-counter"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1597,6 +1603,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-skiplist"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2181,7 +2196,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2238,7 +2253,7 @@ checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
 
 [[package]]
 name = "ferrosa"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arc-swap",
  "axum 0.8.9",
@@ -2299,7 +2314,7 @@ version = "0.0.0"
 
 [[package]]
 name = "ferrosa-cdc"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "ferrosa-common",
  "ferrosa-sstable",
@@ -2308,7 +2323,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-cluster"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2346,11 +2361,16 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-common"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
+ "allocation-counter",
+ "arc-swap",
  "bytes",
  "bytestring",
+ "criterion",
  "crossbeam-channel",
+ "crossbeam-queue",
+ "crossbeam-utils",
  "ferrosa-jsonb",
  "num-bigint 0.4.6",
  "proptest",
@@ -2364,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-cql"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "ahash 0.8.12",
  "arc-swap",
@@ -2420,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-ctl"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2451,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-flight"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -2480,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-graph"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -2522,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-index"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "bincode",
  "crc32fast",
@@ -2536,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-index-builder"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "axum 0.8.9",
  "bytes",
@@ -2558,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-jepsen"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2583,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-jsonb"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "bytes",
  "num-bigint 0.4.6",
@@ -2595,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-loadgen"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "clap",
  "crossterm",
@@ -2620,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-net"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2651,14 +2671,14 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-plpgsql"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "ferrosa-postgres"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2703,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-row-bridge"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "ferrosa-common",
  "ferrosa-jsonb",
@@ -2716,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-sched"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "proptest",
  "tokio",
@@ -2724,7 +2744,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-schema"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -2751,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-session"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arc-swap",
  "ferrosa-cluster",
@@ -2766,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-sim"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "ferrosa-common",
  "proptest",
@@ -2776,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-sparql"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arc-swap",
  "axum 0.8.9",
@@ -2808,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-sql"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "ferrosa-common",
  "ferrosa-jsonb",
@@ -2827,8 +2847,9 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-sstable"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
+ "arc-swap",
  "crc32fast",
  "crossbeam-channel",
  "ferrosa-common",
@@ -2847,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-storage"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2890,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-udf"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "anyhow",
  "bumpalo",
@@ -2911,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-view"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "ferrosa-schema",
  "indexmap 2.14.0",
@@ -2923,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-worker"
-version = "0.38.7"
+version = "0.38.8"
 dependencies = [
  "ferrosa-common",
  "ferrosa-index",
@@ -3580,7 +3601,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "tokio",
  "tower-service",
  "tracing",
@@ -3816,7 +3837,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4423,7 +4444,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4964,7 +4985,7 @@ dependencies = [
  "oxilangtag",
  "oxiri",
  "rand 0.9.4",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -5764,7 +5785,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -5801,7 +5822,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "tracing",
  "windows-sys 0.59.0",
 ]
@@ -6596,7 +6617,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6655,7 +6676,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7356,7 +7377,7 @@ dependencies = [
  "oxrdf",
  "peg",
  "rand 0.9.4",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -7603,10 +7624,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9158,7 +9179,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
