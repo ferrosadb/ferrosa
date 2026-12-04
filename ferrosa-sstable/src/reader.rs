@@ -19,7 +19,7 @@ use crate::data::DataReader;
 use crate::io::{CachedReadAt, ReadAt};
 use crate::partition_index::{PartitionIndex, PartitionLookup};
 use crate::row_index::{lookup_clustering_in_entry, RowIndex};
-use crate::statistics::{read_statistics, SerializationHeader};
+use crate::statistics::{read_statistics, ClusteringRowOrder, SerializationHeader};
 use crate::types::Partition;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -682,6 +682,13 @@ pub struct SSTableReader<R: ReadAt> {
     /// decoding every preceding partition — the difference between
     /// O(matches) and O(table_size) per repair session.
     partition_token_offsets: std::sync::OnceLock<std::sync::Arc<Vec<(i64, u64)>>>,
+    /// Clustering-order version of this SSTable (t_8f93be9a).
+    row_order: ClusteringRowOrder,
+    /// The table's clustering order, ascending, from the header.
+    clustering_cmp: ferrosa_common::ClusteringComparator,
+    /// The order rows and row-index keys are ACTUALLY stored in:
+    /// `clustering_cmp` for version 2, raw bytes for a legacy version 1 file.
+    stored_order: ferrosa_common::ClusteringComparator,
 }
 
 impl<R: ReadAt> SSTableReader<R> {
@@ -698,7 +705,16 @@ impl<R: ReadAt> SSTableReader<R> {
         };
 
         let stats = read_statistics(&components.statistics)?;
+        let row_order = stats.stats.clustering_row_order(&stats.header);
         let header = stats.header;
+        let clustering_cmp =
+            ferrosa_common::ClusteringComparator::from_types(&header.clustering_types).ascending();
+        let stored_order = match row_order {
+            ClusteringRowOrder::Typed => clustering_cmp.clone(),
+            ClusteringRowOrder::LegacyBytewise => {
+                ferrosa_common::ClusteringComparator::legacy_bytewise()
+            }
+        };
         let mut normalised_header = header.clone();
         (
             normalised_header.min_timestamp,
@@ -732,7 +748,29 @@ impl<R: ReadAt> SSTableReader<R> {
             rows,
             partition_offsets: std::sync::OnceLock::new(),
             partition_token_offsets: std::sync::OnceLock::new(),
+            row_order,
+            clustering_cmp,
+            stored_order,
         })
+    }
+
+    /// Clustering-order version of this SSTable (t_8f93be9a).
+    pub fn clustering_row_order(&self) -> ClusteringRowOrder {
+        self.row_order
+    }
+
+    /// The table's clustering order (ascending), from the serialization header.
+    pub fn clustering_comparator(&self) -> &ferrosa_common::ClusteringComparator {
+        &self.clustering_cmp
+    }
+
+    /// Whether this SSTable's partitions store rows in an order other than
+    /// the table's clustering order: a clustering-order version 1 file whose
+    /// key types do not happen to order the same bytewise. Its rows must be
+    /// re-sorted before they are merged, and compaction rewrites it.
+    pub fn rows_need_resort(&self) -> bool {
+        self.row_order == ClusteringRowOrder::LegacyBytewise
+            && !self.clustering_cmp.is_bytewise_compatible()
     }
 
     /// Load and parse `CRC.db` bytes, enabling per-chunk verification of
@@ -1006,11 +1044,51 @@ impl<R: ReadAt> SSTableReader<R> {
         // chunks; for uncompressed tables with a loaded CRC.db, verify each
         // chunk as it is read.
         let source = self.data_source()?;
+        if self.rows_need_resort() {
+            return self.read_resorted_partition(&source, data_position, None, row_limit);
+        }
         let mut data_reader = DataReader::new(&source, &self.stored, data_position);
         if row_limit > 0 {
             data_reader.read_partition_prefix_rows(row_limit)
         } else {
             data_reader.read_partition_limited_rows(0)
+        }
+    }
+
+    /// Read a whole partition of a clustering-order version 1 file whose rows
+    /// are stored bytewise, put its rows in the table's clustering order, and
+    /// only then apply the exclusive `after` cursor and `row_limit`: on such a
+    /// file the first rows ON DISK are not the first rows of the partition
+    /// (t_8f93be9a). Designed cost, until compaction rewrites the file: the
+    /// whole partition is decoded.
+    fn read_resorted_partition(
+        &self,
+        source: &impl ReadAt,
+        data_position: u64,
+        after: Option<&[u8]>,
+        row_limit: usize,
+    ) -> Result<Option<Partition>> {
+        let mut data_reader = DataReader::new(source, &self.stored, data_position);
+        let Some(mut partition) = data_reader.read_partition_limited_rows(0)? else {
+            return Ok(None);
+        };
+        self.resort_rows(&mut partition.rows);
+        if let Some(start) = after {
+            partition.rows.retain(|row| {
+                self.clustering_cmp.compare(&row.clustering, start) == std::cmp::Ordering::Greater
+            });
+        }
+        if row_limit > 0 {
+            partition.rows.truncate(row_limit);
+        }
+        Ok(Some(partition))
+    }
+
+    /// Put one partition's rows, as decoded from this file, into the table's
+    /// clustering order. A no-op unless [`Self::rows_need_resort`].
+    pub fn resort_rows(&self, rows: &mut [Arc<crate::types::Row>]) {
+        if self.rows_need_resort() {
+            rows.sort_by(|a, b| self.clustering_cmp.compare(&a.clustering, &b.clustering));
         }
     }
 
@@ -1034,8 +1112,16 @@ impl<R: ReadAt> SSTableReader<R> {
             PartitionLookup::NotFound => return Ok(None),
         };
         let source = self.data_source()?;
+        if self.rows_need_resort() {
+            return self.read_resorted_partition(
+                &source,
+                data_position,
+                Some(start_clustering),
+                row_limit,
+            );
+        }
         let mut reader = DataReader::new(&source, &self.stored, data_position);
-        reader.read_partition_suffix_rows(start_clustering, row_limit)
+        reader.read_partition_suffix_rows(start_clustering, row_limit, &self.stored_order)
     }
 
     /// Return whether a point read should probe this SSTable for `key`.
@@ -1083,7 +1169,10 @@ impl<R: ReadAt> SSTableReader<R> {
         let (data_position, row_index_position) = match lookup {
             PartitionLookup::RowIndex { position } => {
                 let entry = RowIndex::read_entry(&self.rows, position)?;
-                let Some(row_offset) = lookup_clustering_in_entry(&self.rows, &entry, clustering)?
+                // The trie is keyed in the order the rows are stored in.
+                let mut probe = Vec::with_capacity(clustering.len() + 8);
+                self.stored_order.encode_sort_key(clustering, &mut probe);
+                let Some(row_offset) = lookup_clustering_in_entry(&self.rows, &entry, &probe)?
                 else {
                     return Ok(None);
                 };
@@ -1133,7 +1222,7 @@ impl<R: ReadAt> SSTableReader<R> {
             return Ok(None);
         };
         while let Some(row) = data_reader.read_next_clustered_row()? {
-            match row.clustering.as_slice().cmp(clustering) {
+            match self.stored_order.compare(&row.clustering, clustering) {
                 std::cmp::Ordering::Less => continue,
                 std::cmp::Ordering::Equal => {
                     return Ok(Some(Partition {
@@ -1300,6 +1389,8 @@ impl<R: ReadAt> SSTableReader<R> {
         Ok(PartitionIter {
             sst: self,
             pos: 0,
+            resorted: None,
+            stored_order: false,
             source: ReadSource::Scan(ScanData {
                 data: &self.data,
                 compression: self.compression_info.as_ref(),
@@ -1550,6 +1641,16 @@ pub struct PartitionIter<'a, R: ReadAt> {
     /// `CRC.db`), or directly (uncompressed, unchecked). Selected once at
     /// construction; see [`SSTableReader::data_source`].
     source: ReadSource<'a, R>,
+    /// The current partition's rows in the table's clustering order, for a
+    /// file whose rows are stored bytewise (clustering-order version 1,
+    /// t_8f93be9a). `Some` between [`Self::next_partition_header_only`] and
+    /// the row call that reports end-of-partition; `self.pos` is then already
+    /// past the partition. Designed cost, documented: such a file is read a
+    /// whole partition at a time until compaction rewrites it.
+    resorted: Option<std::collections::VecDeque<crate::types::Row>>,
+    /// Yield rows in STORED order even from a version 1 file (see
+    /// [`Self::in_stored_order`]).
+    stored_order: bool,
 }
 
 impl<'a, R: ReadAt> PartitionIter<'a, R> {
@@ -1559,7 +1660,50 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
             sst,
             pos: 0,
             source,
+            resorted: None,
+            stored_order: false,
         })
+    }
+
+    /// Yield rows in the order they are stored even when the file is a
+    /// clustering-order version 1 file. For a caller that re-sorts rows
+    /// itself with bounded memory (compaction's external sort) instead of
+    /// letting this iterator buffer each partition.
+    pub fn in_stored_order(mut self) -> Self {
+        self.stored_order = true;
+        self
+    }
+
+    /// Whether this iterator re-sorts each partition of a version 1 file.
+    fn resorts(&self) -> bool {
+        !self.stored_order && self.sst.rows_need_resort()
+    }
+
+    /// Next buffered row of a re-sorted partition: `Some(row)` while rows
+    /// remain, `Some(None)` once at end-of-partition, `None` when the
+    /// current partition is not buffered.
+    fn pop_resorted(&mut self) -> Option<Option<crate::types::Row>> {
+        let buffer = self.resorted.as_mut()?;
+        match buffer.pop_front() {
+            Some(row) => Some(Some(row)),
+            None => {
+                self.resorted = None;
+                Some(None)
+            }
+        }
+    }
+
+    /// Fail loudly where a stored-order-only API meets a re-sorted file:
+    /// value spans point into Data.db in STORED order.
+    fn refuse_spans_on_resorted(&self) -> Result<()> {
+        if self.resorts() {
+            return Err(ferrosa_common::Error::InvalidData(
+                "row value spans are unavailable on a clustering-order version 1 SSTable \
+                 (rows stored bytewise); read it a partition at a time (t_8f93be9a)"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Read metadata and bounds-checked pending spans. Before advancing or
@@ -1569,6 +1713,7 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
         row: &mut crate::types::Row,
         spans: &mut Vec<crate::data::ValueSpan>,
     ) -> Result<bool> {
+        self.refuse_spans_on_resorted()?;
         let mut reader = DataReader::new(&self.source, &self.sst.stored, self.pos);
         let present = reader.read_next_clustered_row_pending_into(row, spans)?;
         self.pos = reader.position();
@@ -1592,6 +1737,7 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
         row: &mut crate::types::Row,
         spans: &mut Vec<crate::data::ValueSpan>,
     ) -> Result<bool> {
+        self.refuse_spans_on_resorted()?;
         let mut reader = DataReader::new(&self.source, &self.sst.stored, self.pos);
         let present = reader.read_next_clustered_row_metadata_into(row, spans)?;
         self.pos = reader.position();
@@ -1638,6 +1784,24 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
             Option<crate::types::Row>,
         )>,
     > {
+        self.resorted = None;
+        if self.resorts() {
+            let Some(partition) = self.next_partition()? else {
+                return Ok(None);
+            };
+            self.resorted = Some(
+                partition
+                    .rows
+                    .into_iter()
+                    .map(Arc::unwrap_or_clone)
+                    .collect(),
+            );
+            return Ok(Some((
+                partition.key,
+                partition.deletion,
+                partition.static_row,
+            )));
+        }
         let header = &self.sst.stored;
         let mut reader = crate::data::DataReader::new(&self.source, header, self.pos);
         let result = reader.read_partition_header_only()?;
@@ -1658,6 +1822,9 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
     /// clustering key controls the pull rate, holding at most
     /// one row per source in flight at any moment.
     pub fn next_clustered_row(&mut self) -> Result<Option<crate::types::Row>> {
+        if let Some(buffered) = self.pop_resorted() {
+            return Ok(buffered);
+        }
         let header = &self.sst.stored;
         let mut reader = crate::data::DataReader::new(&self.source, header, self.pos);
         let result = reader.read_next_clustered_row()?;
@@ -1667,6 +1834,15 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
 
     /// Decode into a worker's reusable row storage instead of allocating a new row.
     pub fn next_clustered_row_into(&mut self, row: &mut crate::types::Row) -> Result<bool> {
+        if let Some(buffered) = self.pop_resorted() {
+            return Ok(match buffered {
+                Some(next) => {
+                    *row = next;
+                    true
+                }
+                None => false,
+            });
+        }
         let mut reader = DataReader::new(&self.source, &self.sst.stored, self.pos);
         let present = reader.read_next_clustered_row_into(row)?;
         self.pos = reader.position();
@@ -1681,6 +1857,12 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
         &mut self,
         wanted: &[u16],
     ) -> Result<Option<crate::types::Row>> {
+        if let Some(buffered) = self.pop_resorted() {
+            return Ok(buffered.map(|mut row| {
+                row.cells.retain(|(idx, _)| wanted.contains(idx));
+                row
+            }));
+        }
         let header = &self.sst.stored;
         let mut reader = crate::data::DataReader::new(&self.source, header, self.pos);
         let result = reader.read_next_clustered_row_projected(wanted)?;
@@ -1696,10 +1878,16 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
     ///
     /// Must be preceded by [`Self::next_partition_header_only`] — calling
     /// it without phase 1 mis-aligns the data pointer.
-    pub fn stream_clustered_rows<F>(&mut self, on_row: F) -> Result<()>
+    pub fn stream_clustered_rows<F>(&mut self, mut on_row: F) -> Result<()>
     where
         F: FnMut(&crate::types::Row) -> Result<()>,
     {
+        if self.resorted.is_some() {
+            while let Some(Some(row)) = self.pop_resorted() {
+                on_row(&row)?;
+            }
+            return Ok(());
+        }
         let header = &self.sst.stored;
         let mut reader = crate::data::DataReader::new(&self.source, header, self.pos);
         reader.stream_clustered_rows(on_row)?;
@@ -1731,6 +1919,13 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
     where
         F: FnMut(&crate::types::Row) -> Result<()>,
     {
+        if self.resorts() {
+            let Some(header) = self.next_partition_header_only()? else {
+                return Ok(None);
+            };
+            self.stream_clustered_rows(on_row)?;
+            return Ok(Some(header));
+        }
         let header = &self.sst.stored;
         let mut reader = crate::data::DataReader::new(&self.source, header, self.pos);
         let result = reader.read_partition_streaming(on_row)?;
@@ -1741,8 +1936,11 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
     pub fn next_partition(&mut self) -> Result<Option<crate::types::Partition>> {
         let header = &self.sst.stored;
         let mut reader = crate::data::DataReader::new(&self.source, header, self.pos);
-        let result = reader.read_partition()?;
+        let mut result = reader.read_partition()?;
         self.pos = reader.position();
+        if let (true, Some(partition)) = (self.resorts(), result.as_mut()) {
+            self.sst.resort_rows(&mut partition.rows);
+        }
         Ok(result)
     }
 
@@ -1780,9 +1978,21 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
     ) -> Result<Option<crate::types::Partition>> {
         let header = &self.sst.stored;
         let mut reader = crate::data::DataReader::new(&self.source, header, self.pos);
-        let result = reader.read_partition_projected(wanted)?;
+        let mut result = reader.read_partition_projected(wanted)?;
         self.pos = reader.position();
+        if let (true, Some(partition)) = (self.resorts(), result.as_mut()) {
+            self.sst.resort_rows(&mut partition.rows);
+        }
         Ok(result)
+    }
+
+    /// Whether this file's rows are stored out of the table's clustering
+    /// order (a clustering-order version 1 file). The row-at-a-time methods
+    /// yield rows in STORED order; callers that merge rows by clustering must
+    /// read such a file a whole partition at a time ([`Self::next_partition`]
+    /// re-sorts).
+    pub fn rows_need_resort(&self) -> bool {
+        self.sst.rows_need_resort()
     }
 
     /// Advance past the partition currently at `self.pos` WITHOUT
@@ -1865,6 +2075,11 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
     }
 
     pub fn skip_to_next_partition(&mut self) -> Result<()> {
+        if self.resorted.take().is_some() {
+            // A buffered (re-sorted) partition already left `pos` at the
+            // next partition's start.
+            return Ok(());
+        }
         let offsets = self.sst.partition_offsets();
         if offsets.is_empty() {
             // Cache build failed; fall back to body-decode advance.
