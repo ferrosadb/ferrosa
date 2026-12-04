@@ -458,6 +458,40 @@ impl TransactionRegistry {
         self.authorize(id, owner, now)
     }
 
+    /// Record that the transaction read something whose key set cannot be
+    /// expressed (a scan, `ALLOW FILTERING`, a system table). Refused at COMMIT
+    /// only when the transaction also wrote.
+    pub fn mark_unvalidated_read(&mut self, id: CqlTxnId, owner: &str) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            if entry.owner == owner {
+                entry.txn.mark_unvalidated_read();
+            }
+        }
+    }
+
+    /// Stage one `SELECT` read under an owned, open, not-yet-expired
+    /// transaction, so `COMMIT` can validate that the row it read is unchanged.
+    ///
+    /// This is the missing half of `t_362e2e8b`: the CQL front end read rows
+    /// inside a block without recording them, so the committer's refusal never
+    /// fired and a concurrent write was lost silently. FAILS LOUD on an unknown
+    /// id, a wrong owner, or an elapsed deadline, exactly like [`Self::stage`],
+    /// and POISONS the transaction if the read cannot be buffered.
+    pub fn stage_read(
+        &mut self,
+        id: CqlTxnId,
+        owner: &str,
+        now: Instant,
+        read: ferrosa_storage::accord::TransactionRead,
+    ) -> Result<(), CqlError> {
+        self.authorize(id, owner, now)?;
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .expect("entry present after a successful authorize");
+        entry.txn.stage_read(read)
+    }
+
     /// `ROLLBACK TRANSACTION <id>`: drop an owned transaction, discarding its
     /// buffer. No deadline check — rollback of an expired transaction is still a
     /// clean no-op abort. FAILS LOUD on unknown id or wrong owner (F1).
@@ -858,5 +892,104 @@ mod tests {
                 "invalid transaction registry settings must fail loudly"
             );
         }
+    }
+}
+
+/// Stage the partition keys one in-transaction statement reads.
+///
+/// A statement that names no partition key (an unfiltered scan, `ALLOW
+/// FILTERING`, a system table) reads more rows than a key set can express.
+/// Staging nothing would silently lose a concurrent write, so the transaction
+/// records that it holds an UNVALIDATED read. That is refused at COMMIT when
+/// the transaction also wrote — a read-then-write is the lost-update shape.
+/// A transaction that only read has nothing to lose and still commits, which is
+/// what keeps `BEGIN; SELECT * FROM system.local; ROLLBACK` working.
+pub fn stage_statement_reads(
+    state: &crate::router::SharedState,
+    id: CqlTxnId,
+    owner: &str,
+    now: Instant,
+    statement: &crate::ast::Statement,
+    default_keyspace: &str,
+) -> Result<(), CqlError> {
+    let keys = crate::transaction_keys::extract_keys(statement, default_keyspace);
+    if keys.read_set.is_empty() {
+        state.txn_registry.lock().mark_unvalidated_read(id, owner);
+        return Ok(());
+    }
+    let mut reg = state.txn_registry.lock();
+    for ((keyspace, table), keys) in keys.read_set {
+        for key in keys {
+            reg.stage_read(
+                id,
+                owner,
+                now,
+                ferrosa_storage::accord::TransactionRead {
+                    keyspace: keyspace.clone(),
+                    table: table.clone(),
+                    key,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod read_set_tests {
+    //! `t_362e2e8b`: the front end must stage what an in-transaction SELECT
+    //! read, so COMMIT can validate it, and must refuse a read it cannot
+    //! validate rather than commit a lost update.
+
+    use super::*;
+    use std::time::Instant;
+
+    fn registry() -> TransactionRegistry {
+        TransactionRegistry::default()
+    }
+
+    #[test]
+    fn a_staged_read_reaches_the_transactions_read_set() {
+        let mut r = registry();
+        let now = Instant::now();
+        let id = r.begin("owner", now, None).unwrap();
+        r.stage_read(
+            id,
+            "owner",
+            now,
+            ferrosa_storage::accord::TransactionRead {
+                keyspace: "ks".into(),
+                table: "t".into(),
+                key: b"a".to_vec(),
+            },
+        )
+        .unwrap();
+        let txn = r.take_for_commit(id, "owner", now).unwrap();
+        assert_eq!(
+            txn.staged_reads_len(),
+            1,
+            "the read is on the transaction, so COMMIT can validate it"
+        );
+    }
+
+    #[test]
+    fn staging_a_read_for_another_owner_is_refused() {
+        let mut r = registry();
+        let now = Instant::now();
+        let id = r.begin("owner", now, None).unwrap();
+        let refused = r.stage_read(
+            id,
+            "someone-else",
+            now,
+            ferrosa_storage::accord::TransactionRead {
+                keyspace: "ks".into(),
+                table: "t".into(),
+                key: b"a".to_vec(),
+            },
+        );
+        assert!(
+            refused.is_err(),
+            "a read staged by a non-owner must fail loud"
+        );
     }
 }
