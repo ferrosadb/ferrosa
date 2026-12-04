@@ -97,8 +97,16 @@ async fn desc_table_reads_newest_first_after_a_restart() {
             .flush(&ferrosa_storage::TableId::new(KS, table))
             .unwrap_or_else(|e| panic!("flush {KS}.{table}: {e}"));
     }
-    exec(&state, "INSERT INTO crestart.t (pk, ck, v) VALUES (0, 300, 0)").await;
-    exec(&state, "INSERT INTO crestart.a (pk, ck, v) VALUES (0, 300, 0)").await;
+    exec(
+        &state,
+        "INSERT INTO crestart.t (pk, ck, v) VALUES (0, 300, 0)",
+    )
+    .await;
+    exec(
+        &state,
+        "INSERT INTO crestart.a (pk, ck, v) VALUES (0, 300, 0)",
+    )
+    .await;
     // Shutdown flushes the memtable, so both writes are in SSTables.
     shut_down(state);
 
@@ -131,7 +139,11 @@ async fn desc_table_reads_newest_first_after_a_restart() {
 
     // A second restart with a write that only reached the commit log (no
     // flush, no shutdown): replay must land it in declared order too.
-    exec(&state, "INSERT INTO crestart.t (pk, ck, v) VALUES (0, 500, 0)").await;
+    exec(
+        &state,
+        "INSERT INTO crestart.t (pk, ck, v) VALUES (0, 500, 0)",
+    )
+    .await;
     drop(state);
     let state = reopen_state(dir.path());
     assert_eq!(

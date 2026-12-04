@@ -76,8 +76,16 @@ async fn indexed_desc_table(state: &SharedState) {
         .await;
     }
     // A non-matching row inside each partition.
-    exec(state, "INSERT INTO cidx.t (pk, ck, v, w) VALUES (0, 6, 8, 1)").await;
-    exec(state, "INSERT INTO cidx.t (pk, ck, v, w) VALUES (1, 25, 8, 1)").await;
+    exec(
+        state,
+        "INSERT INTO cidx.t (pk, ck, v, w) VALUES (0, 6, 8, 1)",
+    )
+    .await;
+    exec(
+        state,
+        "INSERT INTO cidx.t (pk, ck, v, w) VALUES (1, 25, 8, 1)",
+    )
+    .await;
     state
         .engine
         .flush(&ferrosa_storage::TableId::new(KS, "t"))
@@ -142,7 +150,10 @@ async fn index_intersection_of_a_desc_table_is_descending_within_each_partition(
             page_size,
         )
         .await;
-        assert_desc_partitions(&rows, &format!("index intersection, page size {page_size:?}"));
+        assert_desc_partitions(
+            &rows,
+            &format!("index intersection, page size {page_size:?}"),
+        );
     }
 }
 
@@ -150,7 +161,12 @@ async fn index_intersection_of_a_desc_table_is_descending_within_each_partition(
 async fn keyed_index_read_of_a_desc_table_is_descending() {
     let (state, _dir) = setup();
     indexed_desc_table(&state).await;
-    let rows = pk_ck_rows(&state, "SELECT pk, ck FROM cidx.t WHERE pk = 0 AND v = 7", None).await;
+    let rows = pk_ck_rows(
+        &state,
+        "SELECT pk, ck FROM cidx.t WHERE pk = 0 AND v = 7",
+        None,
+    )
+    .await;
     assert_eq!(
         rows.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
         P0,
@@ -162,7 +178,11 @@ async fn keyed_index_read_of_a_desc_table_is_descending() {
         None,
     )
     .await;
-    assert_eq!(first, [(1, 40)], "keyed index read LIMIT 1 must be the greatest ck");
+    assert_eq!(
+        first,
+        [(1, 40)],
+        "keyed index read LIMIT 1 must be the greatest ck"
+    );
 }
 
 /// Control: an ASC table's index read stays ascending.
