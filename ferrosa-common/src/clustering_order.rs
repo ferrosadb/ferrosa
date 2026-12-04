@@ -118,25 +118,49 @@ impl ColumnKind {
         }
     }
 
+    /// Case-insensitive, without allocating: comparators are built per write.
     fn parse_bare(bare: &str) -> ColumnKind {
-        let lower = bare.to_ascii_lowercase();
-        match lower.as_str() {
-            "bytetype" | "tinyint" => ColumnKind::SignedInt { width: 1 },
-            "shorttype" | "smallint" => ColumnKind::SignedInt { width: 2 },
-            "int32type" | "int" => ColumnKind::SignedInt { width: 4 },
-            "longtype" | "bigint" | "timestamptype" | "datetype" | "timestamp" | "timetype"
-            | "time" | "countercolumntype" | "counter" => ColumnKind::SignedInt { width: 8 },
-            "integertype" | "varint" => ColumnKind::Varint,
-            "decimaltype" | "decimal" => ColumnKind::Decimal,
-            "floattype" | "float" => ColumnKind::Float,
-            "doubletype" | "double" => ColumnKind::Double,
-            "uuidtype" | "uuid" => ColumnKind::Uuid,
-            "timeuuidtype" | "timeuuid" => ColumnKind::TimeUuid,
-            "lexicaluuidtype" => ColumnKind::LexicalUuid,
-            "booleantype" | "boolean" => ColumnKind::Bytes { fixed: Some(1) },
-            "simpledatetype" | "date" => ColumnKind::Bytes { fixed: Some(4) },
-            _ => ColumnKind::Bytes { fixed: None },
-        }
+        const NAMES: &[(&[&str], ColumnKind)] = &[
+            (&["ByteType", "tinyint"], ColumnKind::SignedInt { width: 1 }),
+            (
+                &["ShortType", "smallint"],
+                ColumnKind::SignedInt { width: 2 },
+            ),
+            (&["Int32Type", "int"], ColumnKind::SignedInt { width: 4 }),
+            (
+                &[
+                    "LongType",
+                    "bigint",
+                    "TimestampType",
+                    "DateType",
+                    "timestamp",
+                    "TimeType",
+                    "time",
+                    "CounterColumnType",
+                    "counter",
+                ],
+                ColumnKind::SignedInt { width: 8 },
+            ),
+            (&["IntegerType", "varint"], ColumnKind::Varint),
+            (&["DecimalType", "decimal"], ColumnKind::Decimal),
+            (&["FloatType", "float"], ColumnKind::Float),
+            (&["DoubleType", "double"], ColumnKind::Double),
+            (&["UUIDType", "uuid"], ColumnKind::Uuid),
+            (&["TimeUUIDType", "timeuuid"], ColumnKind::TimeUuid),
+            (&["LexicalUUIDType"], ColumnKind::LexicalUuid),
+            (
+                &["BooleanType", "boolean"],
+                ColumnKind::Bytes { fixed: Some(1) },
+            ),
+            (
+                &["SimpleDateType", "date"],
+                ColumnKind::Bytes { fixed: Some(4) },
+            ),
+        ];
+        NAMES
+            .iter()
+            .find(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(bare)))
+            .map_or(ColumnKind::Bytes { fixed: None }, |(_, kind)| *kind)
     }
 
     /// The exact width a valid non-empty value of this kind has, if fixed.
@@ -218,9 +242,27 @@ impl ClusteringComparator {
         }))
     }
 
+    /// The raw-byte order every ferrosa writer used before t_8f93be9a. Only
+    /// for reading SSTables of clustering-order version 1, whose rows and
+    /// row-index keys are in this order; never for ordering new data.
+    pub fn legacy_bytewise() -> Self {
+        Self::from_columns(std::iter::empty())
+    }
+
     /// The storage order of a table: its clustering columns ascending.
     pub fn for_schema(schema: &crate::schema::TableSchema) -> Self {
-        Self::from_types(schema.clustering_columns.iter().map(|c| c.type_name.as_str()))
+        Self::with_directions(
+            schema
+                .clustering_columns
+                .iter()
+                .map(|c| c.type_name.as_str()),
+            // Cancel any `ReversedType(...)` spelling: storage keeps every
+            // column ascending and `DESC` is applied when rows are read.
+            schema
+                .clustering_columns
+                .iter()
+                .map(|c| ColumnKind::parse(&c.type_name).1),
+        )
     }
 
     /// The same columns, every one ascending: the order storage keeps.
@@ -482,7 +524,9 @@ fn compare_valid(kind: ColumnKind, a: &[u8], b: &[u8]) -> Ordering {
         ColumnKind::Bytes { .. } => a.cmp(b),
         ColumnKind::SignedInt { .. } => {
             // Same width (validated): flipping the sign bit makes bytes order.
-            (a[0] ^ 0x80).cmp(&(b[0] ^ 0x80)).then_with(|| a[1..].cmp(&b[1..]))
+            (a[0] ^ 0x80)
+                .cmp(&(b[0] ^ 0x80))
+                .then_with(|| a[1..].cmp(&b[1..]))
         }
         ColumnKind::Varint => compare_varint(a, b),
         ColumnKind::Decimal => compare_decimal(a, b),

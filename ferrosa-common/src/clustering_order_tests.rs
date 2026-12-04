@@ -14,10 +14,6 @@ type DecodedKey = (Vec<u8>, i32, bool);
 
 const INT: &str = "org.apache.cassandra.db.marshal.Int32Type";
 
-fn cmp(types: &[&str], a: &[u8], b: &[u8]) -> Ordering {
-    ClusteringComparator::from_types(types).compare(a, b)
-}
-
 fn sort_key(c: &ClusteringComparator, v: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     c.encode_sort_key(v, &mut out);
@@ -86,8 +82,9 @@ fn cql_and_marshal_spellings_agree() {
     ] {
         assert_eq!(ColumnKind::parse(cql), ColumnKind::parse(marshal), "{cql}");
     }
-    let (kind, reversed) =
-        ColumnKind::parse("org.apache.cassandra.db.marshal.ReversedType(org.apache.cassandra.db.marshal.Int32Type)");
+    let (kind, reversed) = ColumnKind::parse(
+        "org.apache.cassandra.db.marshal.ReversedType(org.apache.cassandra.db.marshal.Int32Type)",
+    );
     assert_eq!(kind, ColumnKind::SignedInt { width: 4 });
     assert!(reversed);
 }
@@ -109,13 +106,34 @@ fn float_follows_java_float_compare() {
 #[test]
 fn decimal_orders_numerically_and_keeps_distinct_encodings_distinct() {
     let c = ClusteringComparator::from_types(["decimal"]);
-    let vals = [(0i64, 0i32), (1, 0), (-1, 0), (15, 1), (125, 1), (-125, 1), (25, 2), (-25, 2)];
-    let mut rows: Vec<Vec<u8>> = vals.iter().map(|(u, s)| decimal_bytes(i128::from(*u), *s)).collect();
-    rows.sort_by(|a, b| c.compare(a, b));
-    let want: Vec<Vec<u8>> = [(-125i64, 1i32), (-1, 0), (-25, 2), (0, 0), (25, 2), (1, 0), (15, 1), (125, 1)]
+    let vals = [
+        (0i64, 0i32),
+        (1, 0),
+        (-1, 0),
+        (15, 1),
+        (125, 1),
+        (-125, 1),
+        (25, 2),
+        (-25, 2),
+    ];
+    let mut rows: Vec<Vec<u8>> = vals
         .iter()
         .map(|(u, s)| decimal_bytes(i128::from(*u), *s))
         .collect();
+    rows.sort_by(|a, b| c.compare(a, b));
+    let want: Vec<Vec<u8>> = [
+        (-125i64, 1i32),
+        (-1, 0),
+        (-25, 2),
+        (0, 0),
+        (25, 2),
+        (1, 0),
+        (15, 1),
+        (125, 1),
+    ]
+    .iter()
+    .map(|(u, s)| decimal_bytes(i128::from(*u), *s))
+    .collect();
     assert_eq!(rows, want);
     // 1.0 and 1.00 are numerically equal but stay distinct, adjacent rows.
     let one_0 = decimal_bytes(10, 1);
@@ -162,12 +180,26 @@ fn decimal_beyond_sixteen_bytes_orders_numerically() {
 #[test]
 fn varint_orders_numerically() {
     let c = ClusteringComparator::from_types(["varint"]);
-    let vals = [0i128, 128, 1, 127, i64::MAX as i128, i64::MIN as i128, -1, -256, i128::MAX, i128::MIN];
+    let vals = [
+        0i128,
+        128,
+        1,
+        127,
+        i64::MAX as i128,
+        i64::MIN as i128,
+        -1,
+        -256,
+        i128::MAX,
+        i128::MIN,
+    ];
     let mut rows: Vec<Vec<u8>> = vals.iter().map(|v| varint_bytes(*v)).collect();
     rows.sort_by(|a, b| c.compare(a, b));
     let mut sorted = vals.to_vec();
     sorted.sort();
-    assert_eq!(rows, sorted.iter().map(|v| varint_bytes(*v)).collect::<Vec<_>>());
+    assert_eq!(
+        rows,
+        sorted.iter().map(|v| varint_bytes(*v)).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -213,7 +245,10 @@ fn empty_sorts_first_and_malformed_last() {
     let c = ClusteringComparator::from_types([INT]);
     let before = malformed_components_total();
     assert_eq!(c.compare(&[], &(-5i32).to_be_bytes()), Ordering::Less);
-    assert_eq!(c.compare(&[1, 2], &i32::MAX.to_be_bytes()), Ordering::Greater);
+    assert_eq!(
+        c.compare(&[1, 2], &i32::MAX.to_be_bytes()),
+        Ordering::Greater
+    );
     assert!(malformed_components_total() > before);
 }
 
