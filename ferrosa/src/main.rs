@@ -2486,7 +2486,16 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
         secrets: Box::new(ferrosa_schema::EnvSecretsProvider),
         mode: ferrosa_schema::DeploymentMode::Development,
     };
-    let schema = Arc::new(ferrosa_schema::Schema::new(schema_config)?);
+    let mut schema = ferrosa_schema::Schema::new(schema_config)?;
+    // FERROSA_AUTH_WARN (Sprint D soak) is a node-wide policy, not a per-call
+    // one: apply it to the schema here, at the single construction point, so
+    // every permission decision the node makes — the router's front-line check,
+    // a DDL's post-wait re-check at the point of mutation, and the internal
+    // writes that go through `Schema` — observes the same setting. The value is
+    // already resolved above (env → `StorageEngineConfig::auth_warn`) and is
+    // logged by `log_auth_warn_state`.
+    schema.set_auth_warn_mode(storage_auth_warn);
+    let schema = Arc::new(schema);
 
     // Dedicated subsystem runtimes. The main runtime stays supervisor-only;
     // work below is routed to an explicit pool.
