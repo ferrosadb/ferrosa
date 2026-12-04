@@ -1,0 +1,220 @@
+//! Leadership hand-off before a leader removes or demotes itself (t_79b85264).
+//!
+//! `MembershipChanger::transfer_leadership_away_from` used to report success
+//! as soon as the leader left the Leader state. When the transfer target's
+//! election then failed, the old leader could win the next election, and the
+//! caller acted on a hand-off that never happened. That is the merge-queue
+//! failure of `learner_lifecycle::demote_voter_to_learner_transfers_leader_first_if_needed`.
+//!
+//! These tests make the target's election fail on purpose: the harness drops
+//! every (pre)vote request a blocked node sends, while it still accepts the
+//! TimeoutNow and still answers append-entries, so it can depose the leader but
+//! never win. No timing luck is involved.
+
+mod common;
+
+use std::time::Duration;
+
+use uuid::Uuid;
+
+use common::raft_harness::TestCluster;
+use ferrosa_cluster::membership::{MembershipChanger, MembershipError};
+use ferrosa_cluster::raft::uuid_to_node_id;
+
+/// Seed voters of `TestCluster::with_voters(3)`.
+const SEEDS: [u64; 3] = [1, 2, 3];
+
+/// A 3-voter cluster plus a fourth voter `node_id` (host `host`) that leads.
+async fn cluster_led_by_a_new_voter(port: u16) -> (TestCluster, Uuid, u64) {
+    let cluster = TestCluster::with_voters(3).await;
+    cluster.pin_leadership(Duration::from_secs(10)).await;
+    let host = Uuid::new_v4();
+    let node_id = uuid_to_node_id(host);
+    cluster.add_pending_node(node_id).await;
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    MembershipChanger::new(
+        cluster.leader_node().raft.clone(),
+        cluster.membership_network(),
+    )
+    .add_voter(host, addr)
+    .await
+    .expect("add the fourth voter");
+
+    // Only the new voter may win an election from here on, so the transfer to
+    // it below cannot be won by anyone else.
+    for seed in SEEDS {
+        cluster.block_votes_from(seed, true);
+    }
+    cluster.unpin_leadership();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while cluster.current_leader_id() != Some(node_id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "setup: the new voter never became leader"
+        );
+        if let Some(raft) = cluster
+            .current_leader_id()
+            .and_then(|l| cluster.raft_for_node_id(l))
+        {
+            // Errors here are a race with an election already moving
+            // leadership; the loop re-checks who leads.
+            let _ = raft.trigger().transfer_to(node_id).await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    (cluster, host, node_id)
+}
+
+fn term_and_state(cluster: &TestCluster, node_id: u64) -> (u64, openraft::ServerState) {
+    let m = cluster
+        .raft_for_node_id(node_id)
+        .expect("raft handle")
+        .metrics()
+        .borrow()
+        .clone();
+    (m.current_term, m.state)
+}
+
+/// Turn tick-driven elections on `node_id` on or off. A TimeoutNow still
+/// makes it campaign either way.
+fn ticks(cluster: &TestCluster, node_id: u64, on: bool) {
+    cluster
+        .raft_for_node_id(node_id)
+        .expect("raft handle")
+        .runtime_config()
+        .elect(on);
+}
+
+/// openraft's own wait for a transfer target (`5 x election_timeout_max`,
+/// harness 400 ms) plus margin: by then the pre-fix hand-off had returned.
+const OLD_TRANSFER_WINDOW: Duration = Duration::from_millis(5 * 400 + 500);
+
+/// RED for t_79b85264, the merge-queue shape. The first target's candidacy
+/// deposes the leader (the voters, and the leader itself, see and grant its
+/// term) but the target never learns it won, and for longer than the transfer
+/// window nobody leads. A hand-off that returns on step-down reports
+/// `NotLeader { leader: None }` although no hand-off happened. The fixed
+/// hand-off waits until another voter is observed leading, and names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hand_off_waits_for_another_leader_after_the_old_one_steps_down() {
+    let (cluster, host, node_id) = cluster_led_by_a_new_voter(9995).await;
+    let first_target = SEEDS[0];
+    // The target's vote requests reach the voters, its replies are lost.
+    cluster.block_votes_from(first_target, false);
+    cluster.lose_vote_replies_to(first_target, true);
+
+    let release = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut delivered_at = None;
+        loop {
+            let (term, state) = term_and_state(&cluster, node_id);
+            if delivered_at.is_none() && cluster.timeout_now_delivered(first_target) >= 1 {
+                delivered_at = Some(tokio::time::Instant::now());
+            }
+            if let (Some(at), false) = (delivered_at, state == openraft::ServerState::Leader) {
+                // Deposed. Nobody may lead until the transfer window is over:
+                // the target stops campaigning, the old leader may not.
+                ticks(&cluster, node_id, false);
+                cluster.lose_vote_replies_to(first_target, false);
+                cluster.block_votes_from(first_target, true);
+                tokio::time::sleep_until(at + OLD_TRANSFER_WINDOW).await;
+                for seed in &SEEDS[1..] {
+                    cluster.block_votes_from(*seed, false);
+                }
+                return term;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first target's candidacy never deposed node {node_id} \
+                 (term {term}, state {state:?}, timeout_now to {first_target}: {})",
+                cluster.timeout_now_delivered(first_target)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let changer = MembershipChanger::new(
+        cluster.raft_for_node_id(node_id).expect("raft handle"),
+        cluster.membership_network(),
+    );
+    let (res, deposed_term) = tokio::join!(changer.demote_voter_to_learner(host), release);
+    ticks(&cluster, node_id, true);
+
+    let reported = match res {
+        Err(MembershipError::NotLeader {
+            leader_node_id: Some(l),
+        }) => l,
+        other => panic!(
+            "expected NotLeader naming the voter that took over (node {node_id} was deposed \
+             in term {deposed_term}), got {other:?}"
+        ),
+    };
+    assert!(
+        SEEDS[1..].contains(&reported),
+        "the hand-off must name a voter that could win, got {reported}"
+    );
+    cluster.shutdown().await;
+}
+
+/// RED for t_79b85264, the re-election shape. The first target cannot win, so
+/// the old leader still (or again) leads after the transfer window. The other
+/// voters can win only an election a transfer hands them. A hand-off that
+/// tries once leaves the old leader in charge; the fixed hand-off transfers
+/// again, to the next voter, and names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hand_off_retries_when_the_old_leader_still_leads() {
+    let (cluster, host, node_id) = cluster_led_by_a_new_voter(9997).await;
+    for seed in &SEEDS[1..] {
+        cluster.block_votes_until_transferred_to(*seed);
+        cluster.block_votes_from(*seed, false);
+    }
+    let changer = MembershipChanger::new(
+        cluster.raft_for_node_id(node_id).expect("raft handle"),
+        cluster.membership_network(),
+    );
+    let res = changer.demote_voter_to_learner(host).await;
+
+    match res {
+        Err(MembershipError::NotLeader {
+            leader_node_id: Some(l),
+        }) => assert_eq!(l, SEEDS[1], "the second attempt targets the next voter"),
+        other => panic!("expected NotLeader naming the voter that took over, got {other:?}"),
+    }
+    assert_eq!(cluster.timeout_now_delivered(SEEDS[0]), 1);
+    assert_eq!(cluster.timeout_now_delivered(SEEDS[1]), 1);
+    cluster.shutdown().await;
+}
+
+/// Negative control: no other voter can ever win. The hand-off must not
+/// report success, must not spin forever, and must fail by name after trying
+/// the other voters in turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hand_off_that_no_voter_can_win_fails_by_name() {
+    let (cluster, host, node_id) = cluster_led_by_a_new_voter(9996).await;
+    let changer = MembershipChanger::new(
+        cluster.raft_for_node_id(node_id).expect("raft handle"),
+        cluster.membership_network(),
+    );
+    let started = std::time::Instant::now();
+    let res = changer.demote_voter_to_learner(host).await;
+    let waited = started.elapsed();
+    match res {
+        Err(MembershipError::RaftError(msg)) => assert!(
+            msg.contains("demote_voter_to_learner: leadership transfer away from node")
+                && msg.contains("did not complete"),
+            "the failure must name the hand-off: {msg}"
+        ),
+        other => panic!("expected the hand-off to fail by name, got {other:?}"),
+    }
+    // Budget: max(5 s, 3 attempts x (5 + 2) x election_timeout_max 400 ms) = 8.4 s.
+    assert!(
+        waited < Duration::from_secs(12),
+        "the hand-off must stop at its budget, waited {waited:?}"
+    );
+    assert!(
+        cluster.timeout_now_delivered(SEEDS[0]) >= 1
+            && cluster.timeout_now_delivered(SEEDS[1]) >= 1,
+        "the hand-off must try the next voter after the first fails (deliveries: {:?})",
+        SEEDS.map(|s| cluster.timeout_now_delivered(s))
+    );
+    cluster.shutdown().await;
+}

@@ -299,6 +299,32 @@ pub(crate) fn must_hand_off_leadership_first(
     metrics.id == node_id || metrics.current_leader == Some(node_id)
 }
 
+/// Target of hand-off attempt `attempt` (0-based): `first` on the first
+/// attempt, then each other voter in turn, so a target that cannot win its
+/// election is not retried forever while another voter could.
+pub(crate) fn transfer_target_for_attempt(
+    metrics: &openraft::RaftMetrics<u64, openraft::BasicNode>,
+    self_node_id: u64,
+    first: u64,
+    attempt: usize,
+) -> u64 {
+    let mut others: Vec<u64> = metrics
+        .membership_config
+        .membership()
+        .voter_ids()
+        .filter(|&id| id != self_node_id)
+        .collect();
+    others.sort_unstable();
+    let Some(start) = others.iter().position(|&id| id == first) else {
+        // `first` left the voter set; the attempt order starts from the lowest.
+        return others
+            .get(attempt % others.len().max(1))
+            .copied()
+            .unwrap_or(first);
+    };
+    others[(start + attempt) % others.len()]
+}
+
 pub(crate) fn pick_transfer_target(
     metrics: &openraft::RaftMetrics<u64, openraft::BasicNode>,
     self_node_id: u64,
@@ -432,52 +458,179 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
         Duration::from_secs(10),
     ];
 
+    /// Most transfer attempts one hand-off makes. Each attempt targets the next
+    /// other voter, so an attempt whose target cannot win does not doom the next.
+    const LEADERSHIP_TRANSFER_ATTEMPTS: usize = 3;
+
+    /// Hand leadership from `node_id` (this node) to another voter, starting
+    /// with `target`, and return the leader that took it.
+    ///
+    /// Completes ONLY once a leader other than `node_id` is observed. Leaving
+    /// the Leader state is not enough: when the target's election fails, the
+    /// cluster is leaderless for a while and `node_id` can win the next election
+    /// again. Returning on step-down (the old behaviour) reported a hand-off
+    /// that never happened, and the caller's next step ran against the same
+    /// leader (`demote_voter_to_learner_transfers_leader_first_if_needed`,
+    /// t_79b85264). So while no other leader is seen this waits, and each time
+    /// `node_id` holds leadership again it re-triggers the transfer to the next
+    /// voter, at most [`Self::LEADERSHIP_TRANSFER_ATTEMPTS`] times. The budget is
+    /// [`Self::LEADERSHIP_TRANSFER_OBSERVE_MS`] or, per attempt, openraft's
+    /// transfer window (`5 × election_timeout_max`) plus a lease lapse and an
+    /// election, whichever is longer; exhausting it fails with a RaftError
+    /// naming the context, the attempts and the last transfer error.
+    ///
+    /// `must_hand_off_leadership_first` is deliberately permissive (a node
+    /// removing itself hands off first even when its metrics lag, ferrosa#526),
+    /// so this can run on a node that is not the leader. It then reports the
+    /// leader it observes, as every other path does.
     async fn transfer_leadership_away_from(
         &self,
         node_id: u64,
         target: u64,
         context: &str,
     ) -> Result<Option<u64>, MembershipError> {
-        let transfer_result = self.raft.trigger().transfer_to(target).await;
-        let deadline =
-            std::time::Instant::now() + Duration::from_millis(Self::LEADERSHIP_TRANSFER_OBSERVE_MS);
+        let election_max_ms = self.raft.config().election_timeout_max;
+        // Per attempt: openraft's transfer window (5 x election_timeout_max),
+        // plus one lease lapse and one election for the cluster to settle on a
+        // leader again before the next attempt.
+        let budget_ms = Self::LEADERSHIP_TRANSFER_OBSERVE_MS.max(
+            election_max_ms
+                .saturating_mul(5 + 2)
+                .saturating_mul(Self::LEADERSHIP_TRANSFER_ATTEMPTS as u64),
+        );
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(budget_ms);
+        let mut attempts = 0usize;
+        let mut last_error: Option<String> = None;
         loop {
             let m = self.raft.metrics().borrow().clone();
-            if m.current_leader.is_some() && m.current_leader != Some(node_id) {
-                return Ok(m.current_leader);
+            if let Some(leader) = m.current_leader.filter(|&l| l != node_id) {
+                if attempts > 1 {
+                    tracing::info!(
+                        context,
+                        node_id,
+                        new_leader = leader,
+                        attempts,
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "leadership hand-off recovered: another voter now leads"
+                    );
+                }
+                return Ok(Some(leader));
             }
-            // A node that does not hold leadership cannot give it away, and the
-            // answer for that condition is the one every other path already gives:
-            // NotLeader, carrying the leader we know of (possibly none yet).
-            //
-            // Reporting it as a RaftError instead made ONE condition -- "I am not
-            // the leader" -- return two different variants, decided by nothing but
-            // the timing between reading `metrics` and calling `transfer_to`. That
-            // is why `demote_voter_to_learner_transfers_leader_first_if_needed`
-            // failed on a loaded CI runner while passing 5/5 locally: the node had
-            // handed leadership away between the two, so `transfer_to` refused with
-            // "local node is not leader" and the caller was handed a RaftError it
-            // did not expect. `must_hand_off_leadership_first` is deliberately
-            // permissive here (a node removing itself must hand off first, even
-            // when its own metrics lag -- ferrosa#526), so the report is what has
-            // to be right, not the decision to try.
-            if m.state != openraft::ServerState::Leader {
-                return Err(MembershipError::NotLeader {
-                    leader_node_id: m.current_leader,
-                });
+            let now = tokio::time::Instant::now();
+            let leads = m.state == openraft::ServerState::Leader;
+            let out_of_attempts = attempts >= Self::LEADERSHIP_TRANSFER_ATTEMPTS;
+            if now >= deadline || (leads && out_of_attempts) {
+                tracing::error!(
+                    context,
+                    node_id,
+                    attempts,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    last_error = last_error.as_deref().unwrap_or("none"),
+                    "leadership hand-off failed: no other voter took leadership"
+                );
+                return Err(MembershipError::RaftError(format!(
+                    "{context}: leadership transfer away from node {node_id} did not complete: no \
+                     other leader observed after {attempts} transfer attempt(s) in {}ms (budget \
+                     {budget_ms}ms); node {node_id} is {:?} with leader {:?}; last transfer \
+                     error: {}",
+                    started.elapsed().as_millis(),
+                    m.state,
+                    m.current_leader,
+                    last_error.as_deref().unwrap_or("none"),
+                )));
             }
-            if std::time::Instant::now() >= deadline {
-                return match transfer_result {
-                    Ok(()) => Err(MembershipError::RaftError(format!(
-                        "{context}: leadership transfer dispatched but new leader not observed"
-                    ))),
-                    Err(e) => Err(MembershipError::RaftError(format!(
-                        "{context}: transfer_to({target}) failed and no replacement leader was observed: {e}"
-                    ))),
-                };
+            if !leads {
+                // Not leader and nobody else observed yet: an election is in
+                // progress. Wait for its outcome.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let remaining = deadline.saturating_duration_since(now);
+            if attempts > 0 {
+                // A failed attempt can leave this node "Leader" in a term the
+                // voters already left (the target and others campaigned while it
+                // was silent); a TimeoutNow from it is then refused as stale.
+                // Confirm leadership with a quorum round first: a stale leader
+                // learns the newer term and steps down, and the loop waits for
+                // the election instead of spending an attempt.
+                let confirmed =
+                    tokio::time::timeout(remaining, self.raft.ensure_linearizable()).await;
+                if let Err(e) = confirmed
+                    .map_err(|_| "timed out".to_string())
+                    .and_then(|r| r.map(|_| ()).map_err(|e| e.to_string()))
+                {
+                    last_error = Some(format!("leadership not confirmed before re-trigger: {e}"));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+            }
+            let to = transfer_target_for_attempt(&m, node_id, target, attempts);
+            attempts += 1;
+            if attempts == 2 {
+                tracing::warn!(
+                    context,
+                    node_id,
+                    target = to,
+                    last_error = last_error.as_deref().unwrap_or("none"),
+                    "leadership hand-off did not complete; node {node_id} leads again, \
+                     re-triggering the transfer (logged again only on recovery or failure)"
+                );
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self
+                .transfer_until_resolved(node_id, to, m.current_term, remaining)
+                .await
+            {
+                Ok(()) => {}
+                Err(e) => last_error = Some(format!("transfer_to({to}): {e}")),
+            }
         }
+    }
+
+    /// Run one `transfer_to(target)`, but stop waiting on it as soon as the
+    /// outcome is known from metrics: another node leads, or this node leads
+    /// again in a later term than `term` (the target's election failed and this
+    /// node won the next one). openraft's own wait for the target alone would
+    /// hold the hand-off for its full window after that.
+    async fn transfer_until_resolved(
+        &self,
+        node_id: u64,
+        target: u64,
+        term: u64,
+        within: Duration,
+    ) -> Result<(), String> {
+        let mut rx = self.raft.metrics();
+        let resolved = async move {
+            loop {
+                {
+                    let m = rx.borrow_and_update();
+                    let other = m.current_leader.is_some_and(|l| l != node_id);
+                    let led_again =
+                        m.state == openraft::ServerState::Leader && m.current_term > term;
+                    if other || led_again {
+                        return;
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        let trigger = self.raft.trigger();
+        let outcome = tokio::select! {
+            r = trigger.transfer_to(target) => r.map_err(|e| e.to_string()),
+            () = resolved => Ok(()),
+            () = tokio::time::sleep(within) => Err("hand-off budget exhausted".into()),
+        };
+        // The ferrosa openraft fork silences this leader's heartbeats once the
+        // target accepts TimeoutNow (so voters' leases lapse and the target can
+        // win) and never turns them back on. The attempt is over now: if this
+        // node leads again, a silent leader would let every follower time out
+        // and churn elections; if it follows, it must heartbeat the next time
+        // it wins. Either way heartbeats belong on.
+        self.raft.runtime_config().heartbeat(true);
+        outcome
     }
 
     /// W7.8 / I-30 — Drain in-flight Accord transactions for a DC swap.
