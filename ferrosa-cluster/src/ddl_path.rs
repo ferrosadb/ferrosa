@@ -282,45 +282,26 @@ impl DdlPath {
                 node_map,
                 relay,
             } => {
-                let committed = match execute_via_raft(raft, &op).await {
+                let resolve = |leader_node_id: u64| {
+                    node_map
+                        .read()
+                        .expect("node_map lock poisoned")
+                        .get(&leader_node_id)
+                        .copied()
+                };
+                let committed = match route_ddl_to_leader(raft, &op, resolve).await {
                     // Leader applied the DDL (client_write awaits leader apply),
                     // so read-your-writes already holds on this node.
-                    Ok(_committed_index) => Ok(()),
-                    Err(ClusterError::NotLeader {
-                        leader_id: Some(leader_node_id),
-                    }) => {
-                        // Resolve the Raft NodeId to a PeerManager UUID.
-                        let leader_uuid = node_map
-                            .read()
-                            .expect("node_map lock poisoned")
-                            .get(&leader_node_id)
-                            .copied();
-
-                        match leader_uuid {
-                            // Forward to the leader; `forward_ddl_to_leader` waits
-                            // for THIS node to apply before returning, so the
-                            // client sees its own write on this follower.
-                            Some(uuid) => {
-                                forward_ddl_to_leader(Some(raft), peer_manager, uuid, &op)
-                                    .await
-                                    .map(|_committed| ())
-                            }
-                            None => {
-                                // Leader UUID unknown — cannot forward.
-                                Err(ClusterError::Internal(format!(
-                                    "DDL forwarding failed: leader node_id={leader_node_id} \
-                                     not found in node map"
-                                )))
-                            }
-                        }
+                    Ok(DdlRoute::Committed(_index)) => Ok(()),
+                    // Forward to the leader; `forward_ddl_to_leader` waits for
+                    // THIS node to apply before returning, so the client sees
+                    // its own write on this follower.
+                    Ok(DdlRoute::Forward(uuid)) => {
+                        forward_ddl_to_leader(Some(raft), peer_manager, uuid, &op)
+                            .await
+                            .map(|_committed| ())
                     }
-                    Err(ClusterError::NotLeader { leader_id: None }) => {
-                        // Leader not yet elected — tell the client to retry.
-                        Err(ClusterError::Internal(
-                            "DDL forwarding failed: no Raft leader elected yet".into(),
-                        ))
-                    }
-                    Err(other) => Err(other),
+                    Err(e) => Err(e),
                 };
                 // Committed in THIS data center — that is the client's write.
                 // The other DCs are told afterwards, one copy each, and only a
@@ -1098,6 +1079,73 @@ pub async fn wait_for_local_apply(
 /// On an apply that was committed but refused on the applying node (the state
 /// machine folds a storage failure into `RaftResponse::Error`), this returns an
 /// error: a DROP that did not take effect must not be reported as success.
+/// Where a DDL went once a Raft leader was found for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DdlRoute {
+    /// This node led and committed it at this log index.
+    Committed(u64),
+    /// Another node leads; forward the DDL to this host.
+    Forward(Uuid),
+}
+
+/// Smallest wait for a Raft leader a DDL gets before it fails: the same bound
+/// as every other wait on the DDL path.
+const DDL_LEADER_WAIT_FLOOR: std::time::Duration = DDL_AGREEMENT_TIMEOUT;
+
+/// How long a DDL waits for a Raft leader: [`DDL_LEADER_WAIT_FLOOR`], or two
+/// election timeouts (a lapsed lease plus one election) when the configured
+/// elections are slower than that.
+pub fn ddl_leader_wait(raft: &FerrosRaft) -> std::time::Duration {
+    let two_elections =
+        std::time::Duration::from_millis(raft.config().election_timeout_max.saturating_mul(2));
+    DDL_LEADER_WAIT_FLOOR.max(two_elections)
+}
+
+/// Propose `op` on this node, or find the leader to forward it to, waiting a
+/// bounded time ([`ddl_leader_wait`]) for a leader to be elected.
+///
+/// Only refusals that prove nothing was proposed are retried: this node is not
+/// the leader and either no leader is elected yet (an election is in progress,
+/// as when a fault schedule pauses a node) or the named leader's host id is not
+/// in `resolve` yet. Those used to fail the DDL at once with "DDL forwarding
+/// failed: no Raft leader elected yet" (t_79b85264). A proposal that reached a
+/// leader is never retried here: its failure (for example
+/// [`ClusterError::DdlProposalNotAgreed`]) is returned as is. When no leader
+/// appears within the bound the DDL fails with an error naming DDL forwarding.
+pub async fn route_ddl_to_leader(
+    raft: &FerrosRaft,
+    op: &DdlOperation,
+    resolve: impl Fn(u64) -> Option<Uuid>,
+) -> Result<DdlRoute> {
+    let retry = crate::raft_forward::LeaderRetry::within(
+        ddl_leader_wait(raft),
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(500),
+    );
+    let attempt = || async {
+        match execute_via_raft(raft, op).await {
+            Ok(index) => Ok(DdlRoute::Committed(index)),
+            Err(ClusterError::NotLeader {
+                leader_id: Some(leader),
+            }) => resolve(leader)
+                .map(DdlRoute::Forward)
+                // The leader's host id is not known here yet: nothing was
+                // proposed, so this is retried like a missing leader.
+                .ok_or(ClusterError::NotLeader {
+                    leader_id: Some(leader),
+                }),
+            Err(other) => Err(other),
+        }
+    };
+    crate::raft_forward::retry_while_leaderless(
+        &format!("DDL forwarding failed for {}", ddl_op_target(op)),
+        retry,
+        |e| matches!(e, ClusterError::NotLeader { .. }),
+        attempt,
+    )
+    .await
+}
+
 #[doc(hidden)]
 pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u64> {
     // Name the statement for the failure path before the op is consumed: a DDL
