@@ -135,6 +135,12 @@ ferrosa-common ferrosa-jsonb` enforces it). Runtime dependencies are `bytes`,
 
 Not yet implemented: export, and an `io::Write` sink adapter.
 
+## Subtree copy (t_0c2d1c50)
+
+- `copy_value(ValueRef, Limits) -> JsonbValue` re-encodes one value of a cell as a cell
+  of its own. It is the result of SQL `jsonb -> key|index`. The walk uses an explicit
+  stack. Copying the root reproduces the cell byte for byte (`copy::tests`).
+
 ## Safety
 
 `#![forbid(unsafe_code)]`; clippy denies `unwrap_used`, `expect_used`, `panic` and

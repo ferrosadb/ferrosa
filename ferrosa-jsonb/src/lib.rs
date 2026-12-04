@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod builder;
+pub mod copy;
 pub mod encode;
 mod eq_hash;
 pub mod error;
@@ -28,6 +29,7 @@ pub use order::comparison_faults;
 pub use value::JsonbValue;
 
 pub use builder::{Encoded, JsonbBuilder};
+pub use copy::copy_value;
 pub use encode::{BIGDECIMAL_PRIMITIVE_ID, ENVELOPE};
 pub use print::{print_to_string, print_value, PrintError, TextStyle};
 pub use reader::{ArrayIter, ArrayRef, JsonbRef, ObjectIter, ObjectRef, ValueKind, ValueRef};

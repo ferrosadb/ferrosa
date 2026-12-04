@@ -274,6 +274,12 @@ pub(crate) enum Tok {
     RParen,
     /// The `||` string-concatenation operator (one token, not two pipes).
     Concat,
+    /// `->`: jsonb member or element.
+    Arrow,
+    /// `->>`: jsonb member or element as text.
+    ArrowText,
+    /// `?`: jsonb top-level key exists.
+    Question,
     /// The `::` cast operator (one token, not two colons).
     Cast,
     Eq,
@@ -467,8 +473,23 @@ fn lex_mode(sql: &str, lenient: bool) -> Result<Vec<Tok>, ParseError> {
                 toks.push(Tok::Plus);
                 i += 1;
             }
+            // `->` / `->>` before the lone minus. (`-1` never reaches here: the
+            // numeric arm above takes a minus followed by a digit.)
+            '-' if chars.get(i + 1) == Some(&'>') => {
+                if chars.get(i + 2) == Some(&'>') {
+                    toks.push(Tok::ArrowText);
+                    i += 3;
+                } else {
+                    toks.push(Tok::Arrow);
+                    i += 2;
+                }
+            }
             '-' => {
                 toks.push(Tok::Minus);
+                i += 1;
+            }
+            '?' => {
+                toks.push(Tok::Question);
                 i += 1;
             }
             // General scalar expressions (`parser_scalar`): division, modulo and

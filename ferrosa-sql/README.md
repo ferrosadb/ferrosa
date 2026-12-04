@@ -23,6 +23,12 @@ in-memory table in tests and by Ferrosa storage in production.
 
 **Parser** (`parse`, `parse_statement`):
 
+- jsonb field access in general expressions: `->` (object key or array index, negative
+  from the end), `->>` (the same as text: strings unquoted, JSON null as SQL NULL), `?`
+  (top-level key, string array element, or the string itself) and `jsonb_typeof(j)`.
+  They sit at PostgreSQL's "other operator" level with `||`. A missing key or the wrong
+  container gives NULL; a non-jsonb operand is `42883`. Model:
+  `specs/lean4/Ferrosa/Sql/JsonbAccess.lean`; tests `tests/jsonb_ops.rs`.
 - `SELECT pg_advisory_lock(k)` / `pg_try_advisory_lock(k)` / `pg_advisory_unlock(k)`, with one
   `bigint` key (literal or `$n`) and an optional alias, parses to
   `Statement::AdvisoryLock(AdvisoryCall)` for the front end, which owns the session

@@ -178,3 +178,54 @@ async fn a_cluster_node_refuses_taking_an_advisory_lock_rather_than_exclude_only
         .expect("unlock");
     assert!(!row.get::<_, bool>(0));
 }
+
+// ---- item 2: jsonb ->, ->>, ?, jsonb_typeof ----------------------------------------
+
+#[tokio::test]
+async fn mbx_cache_result_unwrap_migration_rewrites_only_wrapped_objects() {
+    let server = start_server_with_ddl().await;
+    let client = connect(server.port).await;
+    client
+        .batch_execute("CREATE TABLE action_results (id BIGINT PRIMARY KEY, result JSONB NOT NULL)")
+        .await
+        .expect("create");
+    client
+        .batch_execute(
+            "INSERT INTO action_results (id, result) VALUES \
+             (1, '{\"result\":{\"exit_code\":0}}'), \
+             (2, '{\"exit_code\":1}'), \
+             (3, '{\"result\":[1]}')",
+        )
+        .await
+        .expect("insert");
+    // Verbatim from mbx-cache's migration.
+    let changed = client
+        .execute(
+            "UPDATE action_results SET result = result -> 'result' WHERE result ? 'result' \
+             AND jsonb_typeof(result -> 'result') = 'object'",
+            &[],
+        )
+        .await
+        .expect("migration update");
+    assert_eq!(changed, 1);
+    let rows = client
+        .query(
+            "SELECT id, result ->> 'exit_code', jsonb_typeof(result) FROM action_results \
+             ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("read back");
+    let got: Vec<(i64, Option<String>, String)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (1, Some("0".to_string()), "object".to_string()),
+            (2, Some("1".to_string()), "object".to_string()),
+            (3, None, "object".to_string()),
+        ]
+    );
+}

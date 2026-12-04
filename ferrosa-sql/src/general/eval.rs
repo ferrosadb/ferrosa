@@ -456,6 +456,11 @@ fn function(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
             Ok(Value::Array(ArrayValue::new(elem, items)))
         }
         Func::JsonBuildObject => json_build_object(args, env),
+        Func::JsonbTypeof => match eval(&args[0], env)? {
+            Value::Null => Ok(Value::Null),
+            Value::Jsonb(doc) => json_typeof(&doc),
+            other => Err(no_json_operator("jsonb_typeof", &other)),
+        },
     }
 }
 
@@ -527,6 +532,9 @@ fn negate(v: Value, ty: ColumnType) -> R<Value> {
 pub(crate) fn arith(op: BinOp, a: Value, b: Value, ty: ColumnType) -> R<Value> {
     if a.is_null() || b.is_null() {
         return Ok(Value::Null);
+    }
+    if matches!(op, BinOp::JsonGet | BinOp::JsonGetText | BinOp::JsonHasKey) {
+        return json_op(op, a, b);
     }
     if op == BinOp::Concat {
         let mut s = text_of(&a)?;
@@ -985,6 +993,9 @@ fn op_symbol(op: BinOp) -> &'static str {
         BinOp::Div => "/",
         BinOp::Mod => "%",
         BinOp::Concat => "||",
+        BinOp::JsonGet => "->",
+        BinOp::JsonGetText => "->>",
+        BinOp::JsonHasKey => "?",
         _ => "?",
     }
 }
@@ -1043,6 +1054,137 @@ fn no_function(name: &str, arg: &Value) -> ExecError {
         "42883",
         format!("function {name}({}) does not exist", type_name(arg)),
     )
+}
+
+// ---- jsonb field access (`specs/lean4/Ferrosa/Sql/JsonbAccess.lean`) -------------
+
+fn json_fault(e: ferrosa_jsonb::JsonbError) -> ExecError {
+    ExecError::eval("22023", format!("invalid jsonb cell: {e}"))
+}
+
+fn no_json_operator(what: &str, v: &Value) -> ExecError {
+    ExecError::eval(
+        "42883",
+        format!("{what} is not defined for {}; it takes jsonb", type_name(v)),
+    )
+}
+
+/// `->`, `->>`, `?` on non-NULL operands.
+fn json_op(op: BinOp, a: Value, b: Value) -> R<Value> {
+    let Value::Jsonb(doc) = &a else {
+        return Err(no_json_operator(op_symbol(op), &a));
+    };
+    let view = doc.view().map_err(json_fault)?;
+    let root = view.root();
+    if op == BinOp::JsonHasKey {
+        let Value::Text(key) = &b else {
+            return Err(ExecError::eval("42883", "jsonb ? takes a text key"));
+        };
+        return json_has_key(root, key.as_str()).map(Value::Bool);
+    }
+    let Some(found) = json_member(root, &b)? else {
+        return Ok(Value::Null);
+    };
+    if op == BinOp::JsonGetText {
+        return json_text(found);
+    }
+    ferrosa_jsonb::copy_value(found, json_limits()?)
+        .map(Value::Jsonb)
+        .map_err(json_fault)
+}
+
+/// `j -> 'k'` (object member) or `j -> n` (array element, negative from the end).
+/// The wrong container, a missing key, or an index out of range is `None`.
+fn json_member<'a>(
+    root: ferrosa_jsonb::ValueRef<'a>,
+    selector: &Value,
+) -> R<Option<ferrosa_jsonb::ValueRef<'a>>> {
+    use ferrosa_jsonb::ValueKind;
+    let kind = root.kind().map_err(json_fault)?;
+    match (selector, kind) {
+        (Value::Text(key), ValueKind::Object) => root
+            .as_object()
+            .and_then(|o| o.get(key.as_str()))
+            .map_err(json_fault),
+        (Value::Int(i), ValueKind::Array) => {
+            let arr = root.as_array().map_err(json_fault)?;
+            let Some(n) = resolve_json_index(arr.len(), *i) else {
+                return Ok(None);
+            };
+            arr.get(n).map_err(json_fault)
+        }
+        (Value::Text(_) | Value::Int(_), _) => Ok(None),
+        (other, _) => Err(ExecError::eval(
+            "42883",
+            format!(
+                "jsonb -> takes a text key or an integer index, not {}",
+                type_name(other)
+            ),
+        )),
+    }
+}
+
+/// PostgreSQL's element index: 0-based, negative counts from the end
+/// (`JsonbAccess.resolveIndex`).
+fn resolve_json_index(len: usize, i: i64) -> Option<usize> {
+    if i >= 0 {
+        usize::try_from(i).ok().filter(|&n| n < len)
+    } else {
+        let back = usize::try_from(i.unsigned_abs()).ok()?;
+        len.checked_sub(back)
+    }
+}
+
+/// `->>` of a found value: a string unquoted, JSON null as SQL NULL, else its JSON text.
+fn json_text(v: ferrosa_jsonb::ValueRef<'_>) -> R<Value> {
+    use ferrosa_jsonb::ValueKind;
+    match v.kind().map_err(json_fault)? {
+        ValueKind::Null => Ok(Value::Null),
+        ValueKind::String => Ok(Value::Text(v.as_str().map_err(json_fault)?.into())),
+        _ => ferrosa_jsonb::print_to_string(v, ferrosa_jsonb::TextStyle::PgText, usize::MAX)
+            .map(|s| Value::Text(s.into()))
+            .map_err(|e| ExecError::eval("54000", format!("{e:?}"))),
+    }
+}
+
+/// `j ? 'k'`: an object's top-level key, an array's string element, or the string itself.
+fn json_has_key(root: ferrosa_jsonb::ValueRef<'_>, key: &str) -> R<bool> {
+    use ferrosa_jsonb::ValueKind;
+    match root.kind().map_err(json_fault)? {
+        ValueKind::Object => Ok(root
+            .as_object()
+            .and_then(|o| o.get(key))
+            .map_err(json_fault)?
+            .is_some()),
+        ValueKind::Array => {
+            for item in root.as_array().map_err(json_fault)?.iter() {
+                let item = item.map_err(json_fault)?;
+                if item.kind().map_err(json_fault)? == ValueKind::String
+                    && item.as_str().map_err(json_fault)? == key
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        ValueKind::String => Ok(root.as_str().map_err(json_fault)? == key),
+        ValueKind::Null | ValueKind::Bool | ValueKind::Number => Ok(false),
+    }
+}
+
+/// `jsonb_typeof(j)` (`JsonbAccess.typeOf`).
+fn json_typeof(doc: &ferrosa_jsonb::JsonbValue) -> R<Value> {
+    use ferrosa_jsonb::ValueKind;
+    let view = doc.view().map_err(json_fault)?;
+    let name = match view.root().kind().map_err(json_fault)? {
+        ValueKind::Null => "null",
+        ValueKind::Bool => "boolean",
+        ValueKind::Number => "number",
+        ValueKind::String => "string",
+        ValueKind::Array => "array",
+        ValueKind::Object => "object",
+    };
+    Ok(Value::Text(name.into()))
 }
 
 #[cfg(test)]

@@ -1125,6 +1125,12 @@ pub enum UnaryOp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
+    /// `jsonb -> text|int`: member or element, NULL when absent.
+    JsonGet,
+    /// `jsonb ->> text|int`: member or element as text.
+    JsonGetText,
+    /// `jsonb ? text`: top-level key (or string element) exists.
+    JsonHasKey,
     Add,
     Sub,
     Mul,

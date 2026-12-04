@@ -33,7 +33,7 @@ theorem the implementation must satisfy (the `TableLock.lean` pattern).
        with a WARNING, a second session blocks (`lock`) or gets false (`try`), and every
        hold is released when the session ends. Lean: mutual exclusion, re-entrancy count,
        release-on-disconnect. (Unblocks sqlx's migrator.)
-2. [ ] **jsonb `->`, `->>`, `?` and `jsonb_typeof`** — object key / array index lookup,
+2. [x] **jsonb `->`, `->>`, `?` and `jsonb_typeof`** — object key / array index lookup,
        text extraction, top-level key (or string array element) existence, type name.
        NULL on missing key or wrong container. Lean: `?` agrees with `->` being non-NULL
        on objects; `->>` is `->` rendered as text.
@@ -74,3 +74,10 @@ arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
    - **Blocker for the goal:** cluster nodes refuse with `0A000`, and ferrosa-memory is a
      3-node cluster. Prerequisite: t_b2d244ba (cross-node locks). Alternatively, a
      single-instance mbx-cache could run sqlx with migrator locking off.
+2. jsonb `->`, `->>`, `?`, `jsonb_typeof`.
+   - Lexer tokens `Arrow`/`ArrowText`/`Question`, and `BinOp::Json*` parsed with `||`.
+   - Typed in `general/mod.rs`; evaluated in `general/eval.rs` over the jsonb reader.
+   - `->` copies the member out with `ferrosa_jsonb::copy_value`.
+   - Over the wire, mbx-cache's unwrap migration UPDATE runs verbatim
+     (`pg_boxington.rs`).
+   - Not built: `#>`, `@>`, `?|`, `?&`.

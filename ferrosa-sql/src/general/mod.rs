@@ -197,6 +197,8 @@ pub(crate) enum Func {
     ArrayAppend(ArrayElem),
     /// `json_build_object(k1, v1, …)` over scalar values.
     JsonBuildObject,
+    /// `jsonb_typeof(jsonb)`: the top-level kind's name.
+    JsonbTypeof,
 }
 
 /// Plan-time type of an expression. `None` is an untyped NULL or parameter,
@@ -796,7 +798,15 @@ impl Compiler<'_> {
             ScalarExpr::Binary { op, left, right } => {
                 let (l, lt) = sub(left, ctx)?;
                 let (r, rt) = sub(right, ctx)?;
-                if !matches!(op, BinOp::And | BinOp::Or | BinOp::Concat) {
+                if !matches!(
+                    op,
+                    BinOp::And
+                        | BinOp::Or
+                        | BinOp::Concat
+                        | BinOp::JsonGet
+                        | BinOp::JsonGetText
+                        | BinOp::JsonHasKey
+                ) {
                     self.record(&l, rt);
                     self.record(&r, lt);
                 }
@@ -1406,6 +1416,23 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
         BinOp::And => (CExpr::And(l, r), Some(ColumnType::Bool)),
         BinOp::Or => (CExpr::Or(l, r), Some(ColumnType::Bool)),
         BinOp::Cmp(c) => (CExpr::Cmp(c, l, r), Some(ColumnType::Bool)),
+        BinOp::JsonGet | BinOp::JsonGetText | BinOp::JsonHasKey => {
+            json_operand(op_name(op), lt)?;
+            let ty = match op {
+                BinOp::JsonGet => ColumnType::Jsonb,
+                BinOp::JsonGetText => ColumnType::Text,
+                _ => ColumnType::Bool,
+            };
+            (
+                CExpr::Arith {
+                    op,
+                    left: l,
+                    right: r,
+                    ty,
+                },
+                Some(ty),
+            )
+        }
         BinOp::Concat => (
             CExpr::Arith {
                 op,
@@ -1530,6 +1557,11 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
             };
             (Func::ArrayAppend(elem), Some(ColumnType::Array(elem)))
         }
+        "jsonb_typeof" => {
+            arity(1..=1)?;
+            json_operand("jsonb_typeof", args[0])?;
+            (Func::JsonbTypeof, Some(ColumnType::Text))
+        }
         "json_build_object" => {
             if !args.len().is_multiple_of(2) {
                 return Err(ExecError::eval(
@@ -1587,5 +1619,27 @@ fn condition_has_subquery(e: &Expr) -> bool {
         Expr::Not(a) => condition_has_subquery(a),
         Expr::Scalar(s) => has_subquery(s),
         Expr::Compare { .. } => false,
+    }
+}
+
+/// The operator's spelling, for messages.
+fn op_name(op: BinOp) -> &'static str {
+    match op {
+        BinOp::JsonGet => "->",
+        BinOp::JsonGetText => "->>",
+        BinOp::JsonHasKey => "?",
+        _ => "operator",
+    }
+}
+
+/// A jsonb operator's left operand must be `jsonb` (an untyped one is checked when
+/// evaluated). PostgreSQL answers `42883` (no such operator) otherwise.
+fn json_operand(what: &str, ty: Ty) -> Result<(), ExecError> {
+    match ty {
+        None | Some(ColumnType::Jsonb) => Ok(()),
+        Some(other) => Err(ExecError::eval(
+            "42883",
+            format!("{what} is not defined for {other:?}; it takes jsonb"),
+        )),
     }
 }
