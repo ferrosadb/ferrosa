@@ -107,7 +107,7 @@ const OFFSET_SIZE: usize = 8;
 
 /// A row position borrowed from a sidecar mapping (or a memtable posting
 /// list). Like [`RowPosition`] it is not `Ord`: postings are ordered by
-/// [`PostingOrder`](super::PostingOrder), which compares clustering keys by
+/// [`PostingOrder`], which compares clustering keys by
 /// the table's column types (t_81752c74).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowPositionRef<'a> {
