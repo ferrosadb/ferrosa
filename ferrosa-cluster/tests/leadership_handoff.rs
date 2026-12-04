@@ -176,11 +176,16 @@ async fn hand_off_retries_when_the_old_leader_still_leads() {
     match res {
         Err(MembershipError::NotLeader {
             leader_node_id: Some(l),
-        }) => assert_eq!(l, SEEDS[1], "the second attempt targets the next voter"),
+        }) => assert!(
+            SEEDS[1..].contains(&l),
+            "a later attempt hands leadership to another voter, got {l}"
+        ),
         other => panic!("expected NotLeader naming the voter that took over, got {other:?}"),
     }
+    // The first target got its one TimeoutNow and could not win. Under load a
+    // later attempt can fail before dispatch (catch-up) and move on to the
+    // next voter, so which seed wins is not pinned.
     assert_eq!(cluster.timeout_now_delivered(SEEDS[0]), 1);
-    assert_eq!(cluster.timeout_now_delivered(SEEDS[1]), 1);
     cluster.shutdown().await;
 }
 
