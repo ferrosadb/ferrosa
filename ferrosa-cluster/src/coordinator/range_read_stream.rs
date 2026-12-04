@@ -825,6 +825,14 @@ async fn merge_local_and_single_remote_whole(
     remote_stream: ClusterPartitionStream,
     out_tx: mpsc::Sender<crate::error::Result<Partition>>,
 ) {
+    let order = match crate::write_path::table_clustering_order(&storage, &table_id) {
+        Ok(order) => order,
+        Err(e) => {
+            // The consumer may already be gone; there is no one else to tell.
+            let _ = out_tx.send(Err(e)).await;
+            return;
+        }
+    };
     let local_stream: ClusterPartitionStream = if let Some(wanted) = projected_regular_ordinals {
         Box::pin(
             storage
@@ -840,8 +848,14 @@ async fn merge_local_and_single_remote_whole(
                 .map(Arc::unwrap_or_clone)
         }))
     };
-    merge_local_and_single_remote_whole_streams(local_stream, remote_stream, row_limit, out_tx)
-        .await;
+    merge_local_and_single_remote_whole_streams(
+        local_stream,
+        remote_stream,
+        row_limit,
+        out_tx,
+        order,
+    )
+    .await;
 }
 
 /// Streams-in core of [`merge_local_and_single_remote_whole`], split out so the
@@ -851,6 +865,7 @@ async fn merge_local_and_single_remote_whole_streams(
     mut remote_stream: ClusterPartitionStream,
     row_limit: usize,
     out_tx: mpsc::Sender<crate::error::Result<Partition>>,
+    order: ferrosa_common::ClusteringComparator,
 ) {
     let mut local_next = next_fragment_bounded(&mut local_stream, "whole-merge").await;
     let mut remote_next = next_fragment_bounded(&mut remote_stream, "whole-merge").await;
@@ -910,7 +925,8 @@ async fn merge_local_and_single_remote_whole_streams(
                     local_next = Some(Ok(local));
                     remote_next = next_fragment_bounded(&mut remote_stream, "whole-merge").await;
                 } else {
-                    let merged = ferrosa_storage::merge::merge_partitions(vec![local, remote]);
+                    let merged =
+                        ferrosa_storage::merge::merge_partitions(vec![local, remote], &order);
                     if out_tx
                         .send(Ok(apply_row_limit(merged, row_limit)))
                         .await
@@ -1123,7 +1139,7 @@ where
 /// token-ordered, then clustering-ordered, 2-way row merge and RE-EMITS
 /// `<= K`-row fragments, so a single wide partition is never materialised on
 /// either side. Correctness mirrors `range_merger::next_fragment` and the
-/// whole-partition `merge_partitions(vec![local, remote])`:
+/// whole-partition `merge_partitions(vec![local, remote], &ferrosa_common::ClusteringComparator::from_types(["blob"]))`:
 ///
 /// - Per token, merged partition deletion is the max `marked_for_delete_at`
 ///   across replicas; the static row is cell-merged via `merge::merge_rows`
@@ -1140,6 +1156,14 @@ async fn merge_local_and_single_remote_fragmented(
     remote_stream: ClusterPartitionStream,
     out_tx: mpsc::Sender<crate::error::Result<Partition>>,
 ) {
+    let order = match crate::write_path::table_clustering_order(&storage, &table_id) {
+        Ok(order) => order,
+        Err(e) => {
+            // The consumer may already be gone; there is no one else to tell.
+            let _ = out_tx.send(Err(e)).await;
+            return;
+        }
+    };
     let local_stream: ClusterPartitionStream = if let Some(wanted) = projected_regular_ordinals {
         Box::pin(
             storage
@@ -1162,7 +1186,7 @@ async fn merge_local_and_single_remote_fragmented(
     let local = FragmentCursor::new(local_stream);
     let remote = FragmentCursor::new(remote_stream);
     let k = super::stream_request_handler::stream_chunk_row_cap();
-    run_fragment_merge(local, remote, k, out_tx).await;
+    run_fragment_merge(local, remote, k, out_tx, order).await;
 }
 
 /// Fold one source's partition header (`deletion` + `static_row`) into the
@@ -1241,6 +1265,7 @@ async fn run_fragment_merge_nway<S>(
     cursors: Vec<FragmentCursor<S>>,
     k: usize,
     out_tx: mpsc::Sender<crate::error::Result<Partition>>,
+    order: ferrosa_common::ClusteringComparator,
 ) where
     S: futures::Stream<Item = Result<Partition, ClusterError>> + Unpin,
 {
@@ -1262,7 +1287,7 @@ async fn run_fragment_merge_nway<S>(
     tokio::select! {
         biased;
         _ = out_tx.closed() => {}
-        _ = run_fragment_merge_nway_inner(cursors, k, &out_tx) => {}
+        _ = run_fragment_merge_nway_inner(cursors, k, &out_tx, &order) => {}
     }
 }
 
@@ -1270,6 +1295,7 @@ async fn run_fragment_merge_nway_inner<S>(
     cursors: Vec<FragmentCursor<S>>,
     k: usize,
     out_tx: &mpsc::Sender<crate::error::Result<Partition>>,
+    order: &ferrosa_common::ClusteringComparator,
 ) where
     S: futures::Stream<Item = Result<Partition, ClusterError>> + Unpin,
 {
@@ -1354,7 +1380,7 @@ async fn run_fragment_merge_nway_inner<S>(
             for h in heads.iter() {
                 if let Some(r) = h.as_ref() {
                     if smallest
-                        .map(|c| r.clustering.as_slice() < c)
+                        .map(|c| order.compare(&r.clustering, c).is_lt())
                         .unwrap_or(true)
                     {
                         smallest = Some(r.clustering.as_slice());
@@ -1415,11 +1441,12 @@ async fn run_fragment_merge<L, R>(
     remote: FragmentCursor<R>,
     k: usize,
     out_tx: mpsc::Sender<crate::error::Result<Partition>>,
+    order: ferrosa_common::ClusteringComparator,
 ) where
     L: futures::Stream<Item = Result<Partition, ClusterError>> + Unpin + Send + 'static,
     R: futures::Stream<Item = Result<Partition, ClusterError>> + Unpin + Send + 'static,
 {
-    run_fragment_merge_nway(vec![local.boxed(), remote.boxed()], k, out_tx).await;
+    run_fragment_merge_nway(vec![local.boxed(), remote.boxed()], k, out_tx, order).await;
 }
 
 /// Build one output fragment, draining `out_rows`. The FIRST fragment of a
@@ -2047,6 +2074,14 @@ async fn merge_local_and_remotes_fragmented(
     remote_streams: Vec<ClusterPartitionStream>,
     out_tx: mpsc::Sender<crate::error::Result<Partition>>,
 ) {
+    let order = match crate::write_path::table_clustering_order(&storage, &table_id) {
+        Ok(order) => order,
+        Err(e) => {
+            // The consumer may already be gone; there is no one else to tell.
+            let _ = out_tx.send(Err(e)).await;
+            return;
+        }
+    };
     let start = resume.as_ref().map(|r| r.key.clone());
     let local_stream: ClusterPartitionStream = if let Some(wanted) = projected_regular_ordinals {
         Box::pin(
@@ -2067,7 +2102,8 @@ async fn merge_local_and_remotes_fragmented(
                 }),
         )
     };
-    let local_stream = crate::write_path::resume_filtered_stream(local_stream, resume.as_ref());
+    let local_stream =
+        crate::write_path::resume_filtered_stream(local_stream, resume.as_ref(), order.clone());
 
     let mut cursors: Vec<FragmentCursor<BoxedFragmentStream>> =
         Vec::with_capacity(1 + remote_streams.len());
@@ -2077,7 +2113,7 @@ async fn merge_local_and_remotes_fragmented(
     }
 
     let k = super::stream_request_handler::stream_chunk_row_cap();
-    run_fragment_merge_nway(cursors, k, out_tx).await;
+    run_fragment_merge_nway(cursors, k, out_tx, order).await;
 }
 
 impl ClusterCoordinator {
@@ -2369,7 +2405,11 @@ impl ClusterCoordinator {
                             .map(Arc::unwrap_or_clone)
                     }),
             );
-            return Ok(crate::write_path::resume_filtered_stream(stream, resume));
+            return Ok(crate::write_path::resume_filtered_stream(
+                stream,
+                resume,
+                self.clustering_order(table_id)?,
+            ));
         }
 
         self.paged_multi_replica_stream(table_id, None, resume, &replicas)
@@ -2399,7 +2439,11 @@ impl ClusterCoordinator {
                             .map(Arc::unwrap_or_clone)
                     }),
             );
-            return Ok(crate::write_path::resume_filtered_stream(stream, resume));
+            return Ok(crate::write_path::resume_filtered_stream(
+                stream,
+                resume,
+                self.clustering_order(table_id)?,
+            ));
         }
 
         self.paged_multi_replica_stream(table_id, Some(wanted), resume, &replicas)
@@ -3256,7 +3300,13 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel(STREAM_RECEIVER_BUFFER);
         let cursors = vec![FragmentCursor::new(slow).boxed()];
         let merge = tokio::spawn(async move {
-            run_fragment_merge_nway(cursors, 4096, out_tx).await;
+            run_fragment_merge_nway(
+                cursors,
+                4096,
+                out_tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await;
         });
 
         let mut keys = Vec::new();
@@ -3290,7 +3340,13 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel(STREAM_RECEIVER_BUFFER);
         let cursors = vec![FragmentCursor::new(complete(&[b"a", b"b"])).boxed()];
         let merge = tokio::spawn(async move {
-            run_fragment_merge_nway(cursors, 4096, out_tx).await;
+            run_fragment_merge_nway(
+                cursors,
+                4096,
+                out_tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await;
         });
 
         let mut delivered = Vec::new();
@@ -3323,7 +3379,13 @@ mod tests {
             FragmentCursor::new(complete(&[b"b", b"c"])).boxed(),
         ];
         let merge = tokio::spawn(async move {
-            run_fragment_merge_nway(cursors, 4096, out_tx).await;
+            run_fragment_merge_nway(
+                cursors,
+                4096,
+                out_tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await;
         });
 
         let mut delivered = Vec::new();
@@ -3363,7 +3425,14 @@ mod tests {
 
         let (out_tx, mut out_rx) = mpsc::channel(STREAM_RECEIVER_BUFFER);
         let merge = tokio::spawn(async move {
-            merge_local_and_single_remote_whole_streams(local, remote, 0, out_tx).await;
+            merge_local_and_single_remote_whole_streams(
+                local,
+                remote,
+                0,
+                out_tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await;
         });
 
         let mut delivered = Vec::new();
@@ -3409,7 +3478,14 @@ mod tests {
 
         let (out_tx, mut out_rx) = mpsc::channel(STREAM_RECEIVER_BUFFER);
         let merge = tokio::spawn(async move {
-            merge_local_and_single_remote_whole_streams(local, remote, 0, out_tx).await;
+            merge_local_and_single_remote_whole_streams(
+                local,
+                remote,
+                0,
+                out_tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await;
         });
 
         let mut keys = Vec::new();
@@ -3475,7 +3551,13 @@ mod tests {
         ];
 
         let merge = tokio::spawn(async move {
-            run_fragment_merge_nway(cursors, 4096, out_tx).await;
+            run_fragment_merge_nway(
+                cursors,
+                4096,
+                out_tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await;
         });
 
         // Drain with a budget far below the 30 s product idle timeout: a merge
@@ -3791,7 +3873,15 @@ mod tests {
             FragmentCursor::new(failing),
         ];
         let (tx, mut rx) = mpsc::channel(8);
-        let driver = tokio::spawn(async move { run_fragment_merge_nway(cursors, 1, tx).await });
+        let driver = tokio::spawn(async move {
+            run_fragment_merge_nway(
+                cursors,
+                1,
+                tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await
+        });
 
         let first = rx.recv().await.expect("prefix must be delivered");
         assert!(first.is_ok());
@@ -3961,7 +4051,16 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1024);
         let lc = FragmentCursor::new(stream_of(local));
         let rc = FragmentCursor::new(stream_of(remote));
-        let driver = tokio::spawn(async move { run_fragment_merge(lc, rc, k, tx).await });
+        let driver = tokio::spawn(async move {
+            run_fragment_merge(
+                lc,
+                rc,
+                k,
+                tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await
+        });
         let mut out = Vec::new();
         while let Some(item) = rx.recv().await {
             out.push(item.expect("merge produced an error"));
@@ -3971,7 +4070,7 @@ mod tests {
     }
 
     /// The fragment-aware cross-replica merge must reproduce, per token, the
-    /// whole-partition `merge_partitions(vec![local, remote])` result —
+    /// whole-partition `merge_partitions(vec![local, remote], &ferrosa_common::ClusteringComparator::from_types(["blob"]))` result —
     /// byte-identical after flattening — for LWW conflicts, tombstones,
     /// static rows, and disjoint tokens, across several `k`.
     #[tokio::test]
@@ -4037,7 +4136,7 @@ mod tests {
                 .map(Arc::new)
                 .collect(),
         };
-        local3.rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+        local3.rows.sort_by(|a, b| a.clustering.cmp(&b.clustering)); // clustering-order: allow(test keys are opaque blob bytes)
         let remote3 = Partition {
             key: keys[3].clone(),
             deletion: DeletionTime::new(1500, 100), // suppresses local's ts=1000 rows
@@ -4051,10 +4150,16 @@ mod tests {
         // Whole-partition reference per token.
         let reference = {
             let mut r = vec![
-                ferrosa_storage::merge::merge_partitions(vec![local0.clone(), remote0.clone()]),
+                ferrosa_storage::merge::merge_partitions(
+                    vec![local0.clone(), remote0.clone()],
+                    &ferrosa_common::ClusteringComparator::from_types(["blob"]),
+                ),
                 local1.clone(),
                 remote2.clone(),
-                ferrosa_storage::merge::merge_partitions(vec![local3.clone(), remote3.clone()]),
+                ferrosa_storage::merge::merge_partitions(
+                    vec![local3.clone(), remote3.clone()],
+                    &ferrosa_common::ClusteringComparator::from_types(["blob"]),
+                ),
             ];
             r.sort_by(|a, b| a.key.cmp(&b.key));
             r
@@ -4101,7 +4206,15 @@ mod tests {
             .into_iter()
             .map(|s| FragmentCursor::new(stream_of(s)))
             .collect();
-        let driver = tokio::spawn(async move { run_fragment_merge_nway(cursors, k, tx).await });
+        let driver = tokio::spawn(async move {
+            run_fragment_merge_nway(
+                cursors,
+                k,
+                tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await
+        });
         let mut out = Vec::new();
         while let Some(item) = rx.recv().await {
             out.push(item.expect("nway merge produced an error"));
@@ -4165,7 +4278,15 @@ mod tests {
         ];
 
         let (tx, mut rx) = mpsc::channel(8);
-        let driver = tokio::spawn(async move { run_fragment_merge_nway(cursors, 1, tx).await });
+        let driver = tokio::spawn(async move {
+            run_fragment_merge_nway(
+                cursors,
+                1,
+                tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await
+        });
 
         let first = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
@@ -4289,6 +4410,7 @@ mod tests {
                 readers,
                 start,
                 None,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
             )
             .unwrap();
             let mut out = Vec::new();
@@ -4474,7 +4596,7 @@ mod tests {
     }
 
     /// The N-way (multi-replica) fragment merge must reproduce, per token, the
-    /// whole-partition `merge_partitions(vec![s0, s1, s2])` result —
+    /// whole-partition `merge_partitions(vec![s0, s1, s2], &ferrosa_common::ClusteringComparator::from_types(["blob"]))` result —
     /// byte-identical after flattening — for LWW across THREE replicas,
     /// tombstones, static rows, and disjoint tokens, across several `k`, while
     /// no emitted fragment exceeds `k` rows (bounded memory across all sources).
@@ -4593,7 +4715,7 @@ mod tests {
     }
 
     /// The N-way (multi-replica) fragment merge must reproduce, per token, the
-    /// whole-partition `merge_partitions(vec![s0, s1, s2])` result —
+    /// whole-partition `merge_partitions(vec![s0, s1, s2], &ferrosa_common::ClusteringComparator::from_types(["blob"]))` result —
     #[tokio::test]
     async fn fragment_nway_replica_merge_equiv_whole_partition_merge() {
         let mut keys = [dk(b"alpha"), dk(b"bravo"), dk(b"charlie"), dk(b"delta")];
@@ -4666,13 +4788,15 @@ mod tests {
 
         let reference = {
             let mut r = vec![
-                ferrosa_storage::merge::merge_partitions(vec![
-                    s0k0.clone(),
-                    s1k0.clone(),
-                    s2k0.clone(),
-                ]),
+                ferrosa_storage::merge::merge_partitions(
+                    vec![s0k0.clone(), s1k0.clone(), s2k0.clone()],
+                    &ferrosa_common::ClusteringComparator::from_types(["blob"]),
+                ),
                 s1k1.clone(),
-                ferrosa_storage::merge::merge_partitions(vec![s0k2.clone(), s2k2.clone()]),
+                ferrosa_storage::merge::merge_partitions(
+                    vec![s0k2.clone(), s2k2.clone()],
+                    &ferrosa_common::ClusteringComparator::from_types(["blob"]),
+                ),
             ];
             r.sort_by(|a, b| a.key.cmp(&b.key));
             r
@@ -4739,7 +4863,7 @@ mod tests {
             if p.key == *ckey {
                 // Inclusive re-seek lands on the cursor partition; drop rows
                 // already past the cursor's clustering.
-                p2.rows.retain(|r| r.clustering > *ck);
+                p2.rows.retain(|r| r.clustering > *ck); // clustering-order: allow(test keys are opaque blob bytes)
             }
             out.push(p2);
         }
@@ -4894,7 +5018,15 @@ mod tests {
             .into_iter()
             .map(|s| FragmentCursor::new(stream_of(s)))
             .collect();
-        let driver = tokio::spawn(async move { run_fragment_merge_nway(cursors, k, mid_tx).await });
+        let driver = tokio::spawn(async move {
+            run_fragment_merge_nway(
+                cursors,
+                k,
+                mid_tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await
+        });
         let (out_tx, mut out_rx) = mpsc::channel(1024);
         let capper =
             tokio::spawn(
@@ -4965,7 +5097,10 @@ mod tests {
 
         let whole = {
             let mut r = vec![
-                ferrosa_storage::merge::merge_partitions(vec![s0k0.clone(), s1k0.clone()]),
+                ferrosa_storage::merge::merge_partitions(
+                    vec![s0k0.clone(), s1k0.clone()],
+                    &ferrosa_common::ClusteringComparator::from_types(["blob"]),
+                ),
                 s1k1.clone(),
                 s0k2.clone(),
             ];

@@ -63,6 +63,22 @@ use crate::raft::IndexNodeStatus;
 
 use super::ClusterCoordinator;
 
+impl ClusterCoordinator {
+    /// The clustering order of `table_id` (t_8f93be9a): replica copies of a
+    /// partition are merged in it. An unknown table fails loudly; ordering
+    /// its rows any other way would mis-merge them.
+    pub(crate) fn clustering_order(
+        &self,
+        table_id: &TableId,
+    ) -> crate::error::Result<ferrosa_common::ClusteringComparator> {
+        self.storage.clustering_order(table_id).ok_or_else(|| {
+            ClusterError::Internal(format!(
+                "no local schema for {table_id}: cannot order its clustering keys"
+            ))
+        })
+    }
+}
+
 #[cfg(test)]
 #[path = "keyed_index_verification_tests.rs"]
 mod keyed_index_verification_tests;
@@ -1622,7 +1638,10 @@ impl ClusterCoordinator {
         let mut result_partition = if partitions.is_empty() {
             None
         } else {
-            Some(ferrosa_storage::merge::merge_partitions(partitions))
+            Some(ferrosa_storage::merge::merge_partitions(
+                partitions,
+                &self.clustering_order(table_id)?,
+            ))
         };
         if row_limit > 0 {
             if let Some(partition) = result_partition.as_mut() {
@@ -2197,6 +2216,7 @@ impl ClusterCoordinator {
                 .coordinate_range_read_stream_limited_rows(table_id, limit, row_limit)
                 .await;
         }
+        let order = self.clustering_order(table_id)?;
 
         // LEGACY path (`FERROSA_BULK_STREAMING_RANGE_READ=0`, a documented
         // degraded mixed-version opt-out). A per-replica window is a RESOURCE
@@ -2338,7 +2358,7 @@ impl ClusterCoordinator {
                 if group.len() == 1 {
                     group.into_iter().next().unwrap()
                 } else {
-                    ferrosa_storage::merge::merge_partitions(group)
+                    ferrosa_storage::merge::merge_partitions(group, &order)
                 }
             })
             .collect();
@@ -3271,7 +3291,10 @@ impl KeyedIndexVerifier {
                 ClusterError::Internal("keyed index merge lost its only copy".into())
             })?
         } else {
-            ferrosa_storage::merge::merge_partitions(copies)
+            ferrosa_storage::merge::merge_partitions(
+                copies,
+                &self.coordinator.clustering_order(&self.table_id)?,
+            )
         };
         let certified = self
             .replicas

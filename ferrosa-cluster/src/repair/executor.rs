@@ -588,7 +588,7 @@ impl InMemoryRepairStore {
                 None => dst.rows.push(row),
             }
         }
-        dst.rows.sort_by(|x, y| x.clustering.cmp(&y.clustering));
+        dst.rows.sort_by(|x, y| x.clustering.cmp(&y.clustering)); // clustering-order: allow(test double over opaque blob keys)
     }
 
     /// Snapshot the current contents — used in test assertions.

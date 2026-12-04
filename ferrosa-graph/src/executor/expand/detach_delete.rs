@@ -114,7 +114,7 @@ impl EntryRecord {
         if key != Ordering::Equal {
             return key;
         }
-        self.source_clustering.cmp(&other.source_clustering)
+        self.source_clustering.cmp(&other.source_clustering) // clustering-order: allow(spill grouping key)
     }
 
     fn same_entry(&self, other: &EntryRecord) -> bool {
@@ -158,7 +158,7 @@ impl SpillOrder<EntryRecord> for EntryOrder {
         if key != Ordering::Equal {
             return key;
         }
-        let clustering = a.clustering.cmp(&b.clustering);
+        let clustering = a.clustering.cmp(&b.clustering); // clustering-order: allow(spill grouping key)
         if clustering != Ordering::Equal {
             return clustering;
         }
