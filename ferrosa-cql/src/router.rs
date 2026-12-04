@@ -18350,6 +18350,7 @@ mod tests {
     /// Rows written with legacy nanosecond Accord stamps (t_cf637b6e).
     mod legacy_ns;
 
+    mod clustering_numeric_order;
     /// Declared `CLUSTERING ORDER BY (... DESC)` governs read order.
     mod clustering_order;
 

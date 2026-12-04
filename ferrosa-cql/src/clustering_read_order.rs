@@ -1,10 +1,11 @@
 //! The order a table's rows are READ in, derived from its declared
 //! `CLUSTERING ORDER BY`.
 //!
-//! Storage keeps every partition's rows ascending by raw clustering bytes:
-//! the memtable, flush, SSTable row index, compaction, the replica merge and
-//! every resume cursor depend on that, and SSTables stay Cassandra-compatible
-//! because Cassandra also stores the column's bytes unchanged. A column
+//! Storage keeps every partition's rows ascending in the clustering columns'
+//! CQL type order ([`ClusteringComparator`], t_8f93be9a): the memtable,
+//! flush, SSTable row index, compaction, the replica merge and every resume
+//! cursor depend on that, and SSTables stay Cassandra-compatible because the
+//! column's value bytes are stored unchanged. A column
 //! declared `DESC` is therefore a READ-side property. Before this module the
 //! read path never applied it, so a `DESC` table read back ascending while
 //! `system_schema.columns` said `desc`
@@ -15,9 +16,10 @@
 //! whose clustering columns are all ascending it is the storage order and every
 //! method is a no-op, so ascending tables keep their exact behaviour and cost.
 //!
-//! Comparison is per clustering component on raw bytes, reversed for a `DESC`
-//! component. An ascending component therefore compares exactly as storage
-//! does, and a `DESC` component exactly reversed.
+//! Comparison is the one clustering comparator, per component in the column's
+//! CQL type order, reversed for a `DESC` component. An ascending component
+//! therefore compares exactly as storage does, and a `DESC` component exactly
+//! reversed.
 //!
 //! Designed cost, documented: reordering needs a whole partition, so for a
 //! non-ascending table the fragments of a wide partition are folded back into
@@ -29,6 +31,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use ferrosa_cluster::write_path::PartitionResultStream;
+use ferrosa_common::ClusteringComparator;
 use ferrosa_schema::{ClusteringOrder, TableMetadata};
 use ferrosa_sstable::types::{Partition, Row};
 use futures::StreamExt as _;
@@ -38,22 +41,52 @@ use futures::StreamExt as _;
 pub struct ClusteringReadOrder {
     /// `true` at position `i` when clustering column `i` is declared `DESC`.
     descending: Vec<bool>,
+    /// The clustering columns' type order, with the declared directions.
+    order: ClusteringComparator,
 }
 
 impl ClusteringReadOrder {
     /// The read order a table declares.
     pub fn of_table(table: &TableMetadata) -> Self {
-        Self::from_orders(table.clustering_key.iter().map(|(_, order)| *order))
+        let types = table.clustering_key.iter().map(|(name, _)| {
+            match table.columns.get(name) {
+                Some(column) => ferrosa_schema::cql_to_marshal_type(&column.column_type),
+                None => {
+                    // Metadata whose clustering key names a column it does
+                    // not define is corrupt; order that component as bytes
+                    // and say so rather than refuse every read of the table.
+                    tracing::error!(
+                        keyspace = %table.keyspace,
+                        table = %table.name,
+                        column = %name,
+                        "clustering key names an undefined column; ordering it as raw bytes"
+                    );
+                    "blob".to_string()
+                }
+            }
+        });
+        Self::new(types, table.clustering_key.iter().map(|(_, order)| *order))
     }
 
-    /// The read order for a clustering key declared with `orders`, in key order.
+    /// The read order for clustering columns of opaque byte values declared
+    /// with `orders`, in key order.
     pub fn from_orders(orders: impl IntoIterator<Item = ClusteringOrder>) -> Self {
-        Self {
-            descending: orders
-                .into_iter()
-                .map(|order| order == ClusteringOrder::Desc)
-                .collect(),
-        }
+        let orders: Vec<ClusteringOrder> = orders.into_iter().collect();
+        Self::new(orders.iter().map(|_| "blob"), orders.iter().copied())
+    }
+
+    /// The read order for clustering columns of `types` declared with
+    /// `orders`, both in key order.
+    pub fn new<S: AsRef<str>>(
+        types: impl IntoIterator<Item = S>,
+        orders: impl IntoIterator<Item = ClusteringOrder>,
+    ) -> Self {
+        let descending: Vec<bool> = orders
+            .into_iter()
+            .map(|order| order == ClusteringOrder::Desc)
+            .collect();
+        let order = ClusteringComparator::with_directions(types, descending.iter().copied());
+        Self { descending, order }
     }
 
     /// Whether reads already arrive in this order, so nothing needs reordering.
@@ -63,29 +96,7 @@ impl ClusteringReadOrder {
 
     /// Compare two encoded clustering keys in declared read order.
     pub fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
-        if self.is_storage_order() {
-            return a.cmp(b);
-        }
-        if self.descending.len() == 1 {
-            // A single component is stored bare: the whole key is the value.
-            return b.cmp(a);
-        }
-        let mut left = Components::new(a);
-        let mut right = Components::new(b);
-        for desc in &self.descending {
-            let ordering = match (left.next(), right.next()) {
-                (Some(x), Some(y)) if *desc => y.cmp(x),
-                (Some(x), Some(y)) => x.cmp(y),
-                // A clustering prefix sorts before every key it prefixes.
-                (None, Some(_)) => Ordering::Less,
-                (Some(_), None) => Ordering::Greater,
-                (None, None) => return Ordering::Equal,
-            };
-            if ordering != Ordering::Equal {
-                return ordering;
-            }
-        }
-        Ordering::Equal
+        self.order.compare(a, b)
     }
 
     /// Whether a row at `clustering` comes AFTER `cursor` in read order, i.e.
@@ -224,35 +235,6 @@ impl FoldState {
                 }
             }
         }
-    }
-}
-
-/// The components of a multi-column clustering key: `[u16 len][bytes]` each.
-struct Components<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> Components<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-}
-
-impl<'a> Iterator for Components<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<&'a [u8]> {
-        let (len, rest) = self.bytes.split_first_chunk::<2>()?;
-        let len = usize::from(u16::from_be_bytes(*len));
-        if rest.len() < len {
-            // A truncated component compares as its remaining bytes, so a
-            // damaged key still sorts deterministically instead of vanishing.
-            self.bytes = &[];
-            return Some(rest);
-        }
-        let (component, rest) = rest.split_at(len);
-        self.bytes = rest;
-        Some(component)
     }
 }
 
