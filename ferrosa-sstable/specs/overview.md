@@ -348,3 +348,7 @@ and byte/corruption assertions are retained.
 `PartitionIter` exposes its current partition position, source serialization header and an independent read at that position. The liveness-count consumer uses these pinned-source bookmarks before iterator refill when cell values are necessary to resolve TTL/deletion visibility. `Row::is_visible_at` supplies the shared primary-key/cell TTL and row-deletion predicate used by the row bridge and exact single-row counter.
 
 Reader compatibility: unknown cell-flag bits are refused by value and projection-skip decoders. Existing cell encoding remains unchanged; generation-aware reconciliation is not implemented by this gate.
+
+### Synchronization and verification update (2026-12-03)
+
+FD and chunk cache hits use immutable published maps with atomic recency; cold cache changes serialize and retain count/estimated-byte caps. Active readers retain Arcs. Concurrent cold work may still duplicate, and invalidation does not cancel an in-flight open.

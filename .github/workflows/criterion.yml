@@ -1,0 +1,48 @@
+name: Criterion performance
+on:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: criterion-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  criterion:
+    name: Criterion admission regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
+      - name: Check regression gate controls
+        run: python3 -m unittest -q tests.ci.test_criterion_gate
+      - name: Compare identical harnesses on the same runner
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base="${PR_BASE:-${QUEUE_BASE:-${PUSH_BASE:-}}}"
+          if [[ -z "$base" || "$base" == 0000000000000000000000000000000000000000 ]]; then
+            base=$(git rev-parse HEAD^)
+          fi
+          scripts/run-criterion-ab.sh "$base"
+      - name: Enforce instrumented zero-allocation and zero-registry-lock budgets
+        run: |
+          FERROSA_BENCH_ALLOCATIONS="$PWD/criterion-results/instrumented-allocations.json" \
+          FERROSA_BENCH_LOCKS="$PWD/criterion-results/instrumented-locks.json" \
+            cargo bench -p ferrosa-common --bench task_pool --features sync-probe -- --test
+      - name: Retain timing, allocations, environment and verdicts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: criterion-${{ github.sha }}
+          path: criterion-results/
+          if-no-files-found: error
+          retention-days: 14
