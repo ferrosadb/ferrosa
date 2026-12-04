@@ -112,6 +112,21 @@ struct NodeRegistryInner {
     /// Node IDs that are isolated entirely — both inbound (delivery to
     /// the node) and outbound (calls from the node) error out.
     isolated: BTreeSet<u64>,
+    /// Nodes whose outbound (pre)vote requests fail as `Unreachable`. Every
+    /// other RPC from them (append-entries replies, TimeoutNow acks) still
+    /// flows, so such a node can accept a leadership transfer but can never
+    /// win the election that follows it.
+    vote_blocked: BTreeSet<u64>,
+    /// Nodes whose (pre)vote requests are DELIVERED, but whose replies are
+    /// lost: voters see the candidate's term (and may grant it, deposing the
+    /// leader), yet the candidate never learns it won.
+    vote_replies_lost: BTreeSet<u64>,
+    /// Nodes whose (pre)vote requests fail until a TimeoutNow reaches them:
+    /// they cannot win an election on their own, only one a leadership
+    /// transfer hands them.
+    votes_blocked_until_timeout_now: BTreeSet<u64>,
+    /// TimeoutNow (leadership-transfer) directives delivered, per target.
+    timeout_now_delivered: HashMap<u64, usize>,
     /// Every snapshot a node started delivering (first chunk handed to the
     /// target's dispatcher), in order. Lets a test assert how many snapshots a
     /// leader sent and which index each one carried.
@@ -183,6 +198,58 @@ impl NodeRegistry {
         let mut g = self.inner.lock().expect("registry lock");
         g.partitions.clear();
         g.isolated.clear();
+        g.vote_blocked.clear();
+        g.vote_replies_lost.clear();
+        g.votes_blocked_until_timeout_now.clear();
+    }
+
+    fn set_votes_blocked_until_timeout_now(&self, node_id: u64) {
+        let mut g = self.inner.lock().expect("registry lock");
+        g.votes_blocked_until_timeout_now.insert(node_id);
+    }
+
+    /// A TimeoutNow is about to reach `target`: its votes flow from now on.
+    fn release_votes_on_timeout_now(&self, target: u64) {
+        let mut g = self.inner.lock().expect("registry lock");
+        g.votes_blocked_until_timeout_now.remove(&target);
+    }
+
+    fn set_vote_replies_lost(&self, node_id: u64, lost: bool) {
+        let mut g = self.inner.lock().expect("registry lock");
+        if lost {
+            g.vote_replies_lost.insert(node_id);
+        } else {
+            g.vote_replies_lost.remove(&node_id);
+        }
+    }
+
+    fn vote_replies_lost(&self, from: u64) -> bool {
+        let g = self.inner.lock().expect("registry lock");
+        g.vote_replies_lost.contains(&from)
+    }
+
+    fn set_votes_blocked(&self, node_id: u64, blocked: bool) {
+        let mut g = self.inner.lock().expect("registry lock");
+        if blocked {
+            g.vote_blocked.insert(node_id);
+        } else {
+            g.vote_blocked.remove(&node_id);
+        }
+    }
+
+    fn record_timeout_now(&self, target: u64) {
+        let mut g = self.inner.lock().expect("registry lock");
+        *g.timeout_now_delivered.entry(target).or_default() += 1;
+    }
+
+    fn timeout_now_delivered(&self, target: u64) -> usize {
+        let g = self.inner.lock().expect("registry lock");
+        g.timeout_now_delivered.get(&target).copied().unwrap_or(0)
+    }
+
+    fn votes_blocked(&self, from: u64) -> bool {
+        let g = self.inner.lock().expect("registry lock");
+        g.vote_blocked.contains(&from) || g.votes_blocked_until_timeout_now.contains(&from)
     }
 
     fn record_snapshot_send(&self, send: SnapshotSend) {
@@ -310,6 +377,9 @@ impl RaftNetwork<FerrosRaftConfig> for InProcessNetwork {
         if self.registry.is_partitioned(self.self_node_id, self.target) {
             return Err(self.unreachable("partition"));
         }
+        if self.registry.votes_blocked(self.self_node_id) {
+            return Err(self.unreachable("vote requests blocked"));
+        }
         let sender = self
             .registry
             .sender(self.target)
@@ -319,8 +389,13 @@ impl RaftNetwork<FerrosRaftConfig> for InProcessNetwork {
             .send(RpcEnvelope::Vote { rpc, reply: tx })
             .await
             .map_err(|_| self.unreachable("receiver dropped"))?;
-        rx.await
-            .map_err(|_| RPCError::Network(NetworkError::new(&ChannelClosed("vote reply"))))
+        let reply = rx
+            .await
+            .map_err(|_| RPCError::Network(NetworkError::new(&ChannelClosed("vote reply"))))?;
+        if self.registry.vote_replies_lost(self.self_node_id) {
+            return Err(self.unreachable("vote reply lost"));
+        }
+        Ok(reply)
     }
 
     /// W4.14 — leadership-transfer directive.  Routes through the
@@ -338,11 +413,13 @@ impl RaftNetwork<FerrosRaftConfig> for InProcessNetwork {
             .registry
             .sender(self.target)
             .ok_or_else(|| self.unreachable("no registered receiver"))?;
+        self.registry.release_votes_on_timeout_now(self.target);
         let (tx, rx) = oneshot::channel();
         sender
             .send(RpcEnvelope::TimeoutNow { rpc, reply: tx })
             .await
             .map_err(|_| self.unreachable("receiver dropped"))?;
+        self.registry.record_timeout_now(self.target);
         rx.await
             .map_err(|_| RPCError::Network(NetworkError::new(&ChannelClosed("timeout_now reply"))))
     }
@@ -1051,7 +1128,33 @@ impl TestCluster {
         self.registry.isolate(node_id);
     }
 
-    /// Heal every recorded partition / isolation.
+    /// Make every (pre)vote request `node_id` sends fail, or let them through
+    /// again. The node still accepts a leadership transfer, so this is how a
+    /// test makes the transfer target's election fail on purpose.
+    pub fn block_votes_from(&self, node_id: u64, blocked: bool) {
+        self.registry.set_votes_blocked(node_id, blocked);
+    }
+
+    /// Fail every (pre)vote request `node_id` sends until a leadership transfer
+    /// (TimeoutNow) reaches it. It cannot win an election on its own, only one
+    /// a transfer hands it.
+    pub fn block_votes_until_transferred_to(&self, node_id: u64) {
+        self.registry.set_votes_blocked_until_timeout_now(node_id);
+    }
+
+    /// Deliver `node_id`'s (pre)vote requests but lose every reply, or stop
+    /// losing them. The voters see (and may grant) its candidacy, deposing the
+    /// leader, but the candidate itself never wins.
+    pub fn lose_vote_replies_to(&self, node_id: u64, lost: bool) {
+        self.registry.set_vote_replies_lost(node_id, lost);
+    }
+
+    /// How many leadership-transfer (TimeoutNow) directives reached `target`.
+    pub fn timeout_now_delivered(&self, target: u64) -> usize {
+        self.registry.timeout_now_delivered(target)
+    }
+
+    /// Heal every recorded partition / isolation, and every vote block.
     pub fn heal(&self) {
         self.registry.heal_all();
     }
