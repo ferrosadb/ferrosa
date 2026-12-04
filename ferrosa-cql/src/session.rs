@@ -223,6 +223,10 @@ pub struct CqlTransaction {
     /// agreed commit timestamp and returned from `COMMIT` (read-in-transaction),
     /// positionally aligned with the rows in [`CommitReads`].
     reads: Vec<TransactionRead>,
+    /// Set when a statement read something whose key set cannot be expressed
+    /// (a scan, a system table). A COMMIT that also wrote refuses, because an
+    /// unvalidated read beside a write is the lost-update shape (t_362e2e8b).
+    unvalidated_read: bool,
     max_statements: usize,
 }
 
@@ -250,6 +254,7 @@ impl CqlTransaction {
             poisoned: false,
             buffer: Vec::new(),
             reads: Vec::new(),
+            unvalidated_read: false,
             max_statements,
         }
     }
@@ -318,6 +323,11 @@ impl CqlTransaction {
         Ok(())
     }
 
+    /// Record that this transaction read something with no expressible key set.
+    pub fn mark_unvalidated_read(&mut self) {
+        self.unvalidated_read = true;
+    }
+
     /// Number of `SELECT` reads buffered so far.
     pub fn staged_reads_len(&self) -> usize {
         self.reads.len()
@@ -352,13 +362,29 @@ impl CqlTransaction {
             self.reads.clear();
             self.open = false;
             self.poisoned = false;
+            self.unvalidated_read = false;
             return Err(CqlError::Invalid(
                 "transaction aborted by an earlier failed statement; ROLLBACK required".to_string(),
+            ));
+        }
+        // A read this transaction could not key beside a write is the lost-update
+        // shape (t_362e2e8b): the row it read may have changed and nothing can
+        // prove otherwise. Refuse loudly rather than commit the write.
+        if self.unvalidated_read && !self.buffer.is_empty() {
+            self.buffer.clear();
+            self.reads.clear();
+            self.open = false;
+            self.unvalidated_read = false;
+            return Err(CqlError::Invalid(
+                "this transaction read a range or a system table and then wrote, so its \
+                 read set cannot be validated at COMMIT; name a partition key or ROLLBACK"
+                    .to_string(),
             ));
         }
         let writes = std::mem::take(&mut self.buffer);
         let reads = std::mem::take(&mut self.reads);
         self.open = false;
+        self.unvalidated_read = false;
         committer
             .commit_with_reads(writes, reads)
             .await
@@ -376,6 +402,7 @@ impl CqlTransaction {
         self.reads.clear();
         self.open = false;
         self.poisoned = false;
+        self.unvalidated_read = false;
         Ok(())
     }
 }
@@ -546,5 +573,114 @@ mod tests {
         // COMMIT now fails (poisoned) and applies nothing — never a partial commit.
         assert!(tx.commit(&committer).await.is_err());
         assert!(committer.committed().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod read_set_validation_tests {
+    //! The defect `t_362e2e8b` names: a COMMIT inside a transaction block must
+    //! refuse when a row it read changed. Ferrosa's own committer already
+    //! refuses a non-empty read-set rather than fabricating row-absence — the
+    //! hole is that the CQL front end never stages a read, so that refusal is
+    //! unreachable and a lost update commits silently.
+
+    use super::*;
+    use ferrosa_storage::accord::{
+        CommitError, MockTransactionCommitter, TransactionRead, TransactionWrite,
+    };
+
+    fn read(ks: &str, table: &str, key: &[u8]) -> TransactionRead {
+        TransactionRead {
+            keyspace: ks.to_string(),
+            table: table.to_string(),
+            key: key.to_vec(),
+        }
+    }
+
+    fn write() -> TransactionWrite {
+        TransactionWrite {
+            keyspace: "ks".to_string(),
+            key: b"a".to_vec(),
+            mutation: b"m".to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cql_commit_refuses_a_changed_read() {
+        // The committer refuses a staged read-set it cannot validate. A COMMIT
+        // that staged a read must surface that refusal, never a Committed
+        // outcome with the concurrent write lost.
+        let committer = MockTransactionCommitter::with_result(Err(CommitError {
+            reason: "read-set validation unavailable".to_string(),
+        }));
+        let mut tx = CqlTransaction::new();
+        tx.begin().unwrap();
+        tx.stage_read(read("ks", "t", b"a")).unwrap();
+        tx.stage(write()).unwrap();
+
+        let refused = tx.commit(&committer).await;
+        assert!(
+            refused.is_err(),
+            "a COMMIT whose read cannot be validated must refuse; a Committed \
+             outcome here is the silent lost update t_362e2e8b reports"
+        );
+    }
+
+    #[test]
+    fn a_transaction_with_a_staged_read_is_not_committable_without_validation() {
+        // The front end must stage the read for the committer to see it. This
+        // asserts the shape: a begun transaction that read a row carries it, so
+        // the refusal above is reachable at all.
+        let mut tx = CqlTransaction::new();
+        tx.begin().unwrap();
+        assert_eq!(tx.staged_reads_len(), 0, "nothing read yet");
+        tx.stage_read(read("ks", "t", b"a")).unwrap();
+        assert_eq!(
+            tx.staged_reads_len(),
+            1,
+            "a read inside the block is buffered, so COMMIT can validate it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transaction_that_scanned_and_wrote_refuses_at_commit() {
+        // A read whose key set cannot be expressed (a scan, a system table)
+        // beside a write is the lost-update shape: the row it read may have
+        // changed and nothing can prove otherwise.
+        let committer = MockTransactionCommitter::new();
+        let mut tx = CqlTransaction::new();
+        tx.begin().unwrap();
+        tx.mark_unvalidated_read();
+        tx.stage(write()).unwrap();
+        let refused = tx.commit(&committer).await;
+        assert!(
+            refused.is_err(),
+            "a scan followed by a write must refuse at COMMIT, not lose the update"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transaction_that_only_scanned_still_commits() {
+        // Nothing was written, so nothing can be lost: BEGIN; SELECT *;
+        // ROLLBACK/COMMIT is a legitimate read-only form and must keep working.
+        let committer = MockTransactionCommitter::new();
+        let mut tx = CqlTransaction::new();
+        tx.begin().unwrap();
+        tx.mark_unvalidated_read();
+        let (outcome, _) = tx.commit(&committer).await.unwrap();
+        assert_eq!(outcome, CommitOutcome::Committed);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_with_no_reads_still_commits() {
+        // The fix must not make every transaction refuse: a write-only
+        // transaction has nothing to validate and must still commit.
+        let committer = MockTransactionCommitter::new();
+        let mut tx = CqlTransaction::new();
+        tx.begin().unwrap();
+        tx.stage(write()).unwrap();
+        let (outcome, reads) = tx.commit(&committer).await.unwrap();
+        assert_eq!(outcome, CommitOutcome::Committed);
+        assert!(reads.rows.is_empty(), "no staged reads, no returned rows");
     }
 }

@@ -3678,7 +3678,12 @@ async fn route_in_transaction(
             stage_dml(state, ctx, owner, now, id, inner)
         }
         Statement::Select(_) => {
+            // Record what this SELECT read, so COMMIT can refuse when a row it
+            // read changed. Without this the committer's read-set refusal is
+            // unreachable and a concurrent write is lost silently (t_362e2e8b).
             state.txn_registry.lock().ensure_active(id, owner, now)?;
+            let default_ks = ctx.current_keyspace.clone().unwrap_or_default();
+            crate::txn_registry::stage_statement_reads(state, id, owner, now, inner, &default_ks)?;
             route(state, ctx, inner.clone()).await
         }
         _ => Err(CqlError::Invalid(
