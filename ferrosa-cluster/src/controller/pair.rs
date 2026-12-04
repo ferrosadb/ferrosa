@@ -24,21 +24,52 @@ use crate::write_path::WritePath;
 use super::token::send_schema_sync_to_peer;
 use super::{ClusterStateHolder, ModeController, PairContext};
 
+/// How long one replayed mutation waits for a `Data` lane that is still
+/// redialling before the catch-up is reported failed. Bounded, because a lane
+/// that never comes up must still fail the catch-up rather than hold the
+/// switchover gate open.
+const REPLAY_LANE_RETRY_BUDGET: Duration = Duration::from_secs(10);
+
 /// Pause between replay attempts while the `Data` lane is reconnecting.
 const REPLAY_LANE_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
-/// How long one replayed mutation waits for a `Data` lane that is still
-/// redialling before the catch-up is reported failed.
+/// Send one replayed mutation on the `Data` lane, waiting out a lane that is
+/// still in its redial ladder.
 ///
 /// A rejoined peer registers as soon as its FIRST lane lands, and the digest
-/// that starts this replay travels on `Bulk`, so the replay routinely begins
-/// while `Data` is still on the redial ladder: nightly Docker Smoke
-/// 2026-12-04 read the very first refusal as "catch-up FAILED" and then
+/// that starts the replay travels on `Bulk`, so the replay routinely begins
+/// while `Data` is still reconnecting: nightly Docker Smoke 2026-12-04 read
+/// that refusal, which never left this process, as "catch-up FAILED" and then
 /// refused every switchover to a peer that was 150 ms from being reachable.
-/// The refusal never left this process, so it is not an answer from the peer.
-/// Bounded, because a lane that never comes up must still fail the catch-up
-/// rather than hold the switchover gate open.
-const REPLAY_LANE_RETRY_BUDGET: Duration = Duration::from_secs(10);
+async fn send_replay_mutation(
+    pm: &ferrosa_net::peer::PeerManager,
+    peer_host_id: Uuid,
+    body: bytes::Bytes,
+) -> ferrosa_net::error::Result<Message> {
+    let deadline = Instant::now() + REPLAY_LANE_RETRY_BUDGET;
+    loop {
+        let attempt = pm
+            .send_with_timeout(
+                peer_host_id,
+                Message::PairWriteForward(body.clone()),
+                Lane::Data,
+                Duration::from_secs(5),
+            )
+            .await;
+        // Only a lane that refused the request before it left this process is
+        // retried; anything the peer answers, and every other transport error,
+        // decides the catch-up on the spot.
+        match attempt {
+            Err(NetError::Reconnecting) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(NetError::Reconnecting);
+                };
+                tokio::time::sleep(REPLAY_LANE_RETRY_INTERVAL.min(remaining)).await;
+            }
+            other => return other,
+        }
+    }
+}
 
 /// Replay the local commit log to a rejoined peer. Returns `true` only when
 /// every mutation was acknowledged by the peer.
@@ -77,44 +108,20 @@ async fn replay_commit_log_to_peer(
     tracing::info!(count = mutations.len(), "replaying data to rejoined peer");
     for mutation in &mutations {
         let body = encode_mutation(mutation);
-        let deadline = Instant::now() + REPLAY_LANE_RETRY_BUDGET;
-        loop {
-            // Bounded per mutation: a peer that stops answering must fail the
-            // catch-up, not hold the switchover gate open forever.
-            match pm
-                .send_with_timeout(
-                    peer_host_id,
-                    Message::PairWriteForward(body.clone()),
-                    Lane::Data,
-                    Duration::from_secs(5),
-                )
-                .await
-            {
-                Ok(Message::PairWriteAck(_)) => break,
-                Ok(other) => {
-                    tracing::warn!(
-                        response = ?other.msg_type(),
-                        "catch-up replay: peer did not ack a mutation; catch-up FAILED"
-                    );
-                    return false;
-                }
-                // The lane refused the mutation before it left this process, so
-                // the peer has not answered yet: wait for the redial instead of
-                // reading the refusal as "the peer is missing writes".
-                Err(NetError::Reconnecting) => {
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        tracing::warn!(
-                            budget = ?REPLAY_LANE_RETRY_BUDGET,
-                            "catch-up replay send failed; catch-up FAILED e=lane still reconnecting"
-                        );
-                        return false;
-                    };
-                    tokio::time::sleep(REPLAY_LANE_RETRY_INTERVAL.min(remaining)).await;
-                }
-                Err(e) => {
-                    tracing::warn!(%e, "catch-up replay send failed; catch-up FAILED");
-                    return false;
-                }
+        // Bounded per mutation: a peer that stops answering must fail the
+        // catch-up, not hold the switchover gate open forever.
+        match send_replay_mutation(pm, peer_host_id, body).await {
+            Ok(Message::PairWriteAck(_)) => {}
+            Ok(other) => {
+                tracing::warn!(
+                    response = ?other.msg_type(),
+                    "catch-up replay: peer did not ack a mutation; catch-up FAILED"
+                );
+                return false;
+            }
+            Err(e) => {
+                tracing::warn!(%e, "catch-up replay send failed; catch-up FAILED");
+                return false;
             }
         }
     }
