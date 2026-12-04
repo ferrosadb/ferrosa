@@ -2402,15 +2402,35 @@ impl AccordCoordinatorDriver {
             let self_is_replica =
                 self_id != uuid::Uuid::nil() && self.replica_ids.contains(&self_id);
             if is_snapshot_barrier {
-                if let Some(local_sm) = &self.local_accord_state {
-                    if crate::accord::handlers::await_conflicting_deps_applied(
-                        local_sm, &key, commit_t,
-                    )
-                    .await
-                    {
+                // With no local accord state there is no dep-wait to run, so
+                // abstaining refused the snapshot on every attempt and a
+                // restarted replica never became readable (t_cb407a8c). The
+                // Commit phase above already proved the slow quorum, so the
+                // barrier defers to it instead of refusing forever.
+                let deps_applied = match &self.local_accord_state {
+                    Some(local_sm) => {
+                        crate::accord::handlers::await_conflicting_deps_applied(
+                            local_sm, &key, commit_t,
+                        )
+                        .await
+                    }
+                    None => false,
+                };
+                match snapshot_barrier_decision(self.local_accord_state.is_some(), deps_applied)
+                {
+                    BarrierDecision::DeferToCommit => {
+                        tracing::debug!(
+                            txn_id = ?txn_id,
+                            "accord: snapshot barrier has no local accord state; deferring to \
+                             the commit phase's quorum proof"
+                        );
+                        local_snapshot_vote = true;
+                    }
+                    BarrierDecision::WaitResult(true) => {
                         votes_true += 1;
                         local_snapshot_vote = true;
-                    } else {
+                    }
+                    BarrierDecision::WaitResult(false) => {
                         tracing::error!(
                             txn_id = ?txn_id,
                             "accord: coordinator local snapshot barrier timed out — abstaining"
@@ -2556,7 +2576,16 @@ impl AccordCoordinatorDriver {
             // availability cannot block a snapshot on this coordinator.
             if is_snapshot_barrier && !local_snapshot_vote {
                 return Err(AccordDriverError::Network(
-                    "PostgreSQL snapshot barrier dependencies were not applied locally".into(),
+                    match snapshot_barrier_refusal(self.local_accord_state.is_some()) {
+                        BarrierRefusal::DepsNotApplied => {
+                            "PostgreSQL snapshot barrier dependencies were not applied locally"
+                                .to_string()
+                        }
+                        BarrierRefusal::NoLocalState => {
+                            "PostgreSQL snapshot barrier has no local accord state to wait on"
+                                .to_string()
+                        }
+                    },
                 ));
             }
 
@@ -3667,6 +3696,139 @@ pub(crate) async fn deliver_no_write_finalize(
         .into_iter()
         .flatten()
         .collect()
+}
+
+/// Why a snapshot barrier could not vote for itself.
+///
+/// Two causes, told apart because the operator's next move differs and the
+/// single message ran them together: one is a slow applier worth retrying, the
+/// other is a coordinator configured with nothing to wait on, which never gets
+/// better and must not be retried blindly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarrierRefusal {
+    /// Local state exists, and its dependency apply has not landed in time.
+    DepsNotApplied,
+    /// No local accord state was attached, so the dep-wait cannot run at all.
+    NoLocalState,
+}
+
+/// Which refusal a failed local barrier vote is.
+///
+/// A coordinator with no `local_accord_state` cannot run the dep-wait, so
+/// abstaining tells the caller it will never succeed: the error it names is the
+/// configuration, not the applier's progress.
+#[must_use]
+pub fn snapshot_barrier_refusal(has_local_state: bool) -> BarrierRefusal {
+    if has_local_state {
+        BarrierRefusal::DepsNotApplied
+    } else {
+        BarrierRefusal::NoLocalState
+    }
+}
+
+/// What a snapshot barrier does when it has nothing local to wait on.
+///
+/// A coordinator with no `local_accord_state` cannot run the dep-wait, so
+/// abstaining turns a configuration gap into a permanent refusal: the restarted
+/// replica's snapshot is refused on every attempt and the node never becomes
+/// readable (t_cb407a8c's cluster run). The Commit phase before this arm has
+/// already proved the Accord slow quorum, so with no local view to protect the
+/// barrier must DEFER to that proof rather than refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarrierDecision {
+    /// The local dep-wait ran and its answer stands.
+    WaitResult(bool),
+    /// Nothing local to wait on: the commit phase's proof is all there is.
+    DeferToCommit,
+}
+
+/// The barrier's decision, given whether it could run a local dep-wait at all.
+#[must_use]
+pub fn snapshot_barrier_decision(has_local_state: bool, deps_applied: bool) -> BarrierDecision {
+    if has_local_state {
+        BarrierDecision::WaitResult(deps_applied)
+    } else {
+        BarrierDecision::DeferToCommit
+    }
+}
+
+#[cfg(test)]
+mod barrier_refusal_tests {
+    //! A snapshot barrier on a coordinator with no local accord state.
+    //!
+    //! t_cb407a8c's cluster run: a restarted replica could never serve a
+    //! PostgreSQL snapshot —
+    //!
+    //!   SQLSTATE 58000 ... PostgreSQL snapshot barrier dependencies were not
+    //!   applied locally (detail None)
+    //!
+    //! The barrier arm only set `local_snapshot_vote` when a local accord state
+    //! was attached, so with `local_accord_state: None` it abstained on EVERY
+    //! attempt and the row never became readable. The two causes are different
+    //! findings: a dep-wait that timed out is worth retrying, and a coordinator
+    //! with nothing to wait on never will be.
+
+    use super::*;
+
+    #[test]
+    fn a_coordinator_with_no_local_state_is_told_it_has_none_to_wait_on() {
+        // RED as written: the single message names the applier, so an operator
+        // reads a configuration fault as a transient stall and retries forever.
+        assert_eq!(
+            snapshot_barrier_refusal(false),
+            BarrierRefusal::NoLocalState,
+            "with no local accord state the dep-wait cannot run at all, so the \
+             refusal must say that rather than blame a dependency apply"
+        );
+    }
+
+    #[test]
+    fn a_coordinator_with_local_state_reports_the_dependency_wait() {
+        assert_eq!(
+            snapshot_barrier_refusal(true),
+            BarrierRefusal::DepsNotApplied,
+            "a real dep-wait timeout is the applier's progress, worth retrying"
+        );
+    }
+
+    #[test]
+    fn a_barrier_with_no_local_state_defers_rather_than_refusing() {
+        // RED as written against the old arm: it abstained, so the refusal at
+        // the call site fired on every attempt and the node never served a
+        // snapshot. The Commit phase already proved the slow quorum, so with no
+        // local view to protect there is nothing left to wait for.
+        assert_eq!(
+            snapshot_barrier_decision(false, false),
+            BarrierDecision::DeferToCommit,
+            "with no local state there is no dep-wait to fail; refusing forever is \
+             what made a restarted replica unreadable"
+        );
+    }
+
+    #[test]
+    fn a_barrier_with_local_state_still_honours_its_dep_wait() {
+        assert_eq!(
+            snapshot_barrier_decision(true, true),
+            BarrierDecision::WaitResult(true)
+        );
+        // A real timeout still abstains: this must not become a rubber stamp.
+        assert_eq!(
+            snapshot_barrier_decision(true, false),
+            BarrierDecision::WaitResult(false),
+            "a dep-wait that genuinely timed out must still refuse"
+        );
+    }
+
+    #[test]
+    fn the_two_refusals_are_distinct() {
+        // A single predicate that returned one cause for both inputs would pass
+        // either assertion above on its own.
+        assert_ne!(
+            snapshot_barrier_refusal(false),
+            snapshot_barrier_refusal(true),
+            "the two causes must be distinguishable or the message is the old one"
+        );
+    }
 }
 
 #[cfg(test)]
