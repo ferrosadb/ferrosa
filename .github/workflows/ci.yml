@@ -49,6 +49,14 @@ jobs:
         run: |
           python3 scripts/ci-gates/guard-unsafe.py
           python3 -m unittest -q tests.ci.test_guard_unsafe
+      # Clustering keys are ordered by ONE type-aware comparator
+      # (ferrosa_common::ClusteringComparator, t_8f93be9a). A raw byte compare of
+      # clustering keys anywhere else puts -1 after 1; this fails on one, and its
+      # tests prove it goes red on the reverted pre-fix lines.
+      - name: No raw byte compares of clustering keys
+        run: |
+          bash scripts/ci-gates/no-raw-clustering-compare.sh
+          python3 -m unittest -q tests.ci.test_no_raw_clustering_compare
       - name: Check Cluster Data Loss workflow contract
         run: python3 -m unittest tests.ci.test_cluster_data_loss_workflow
       - name: Check Install Smoke workflow contract
