@@ -93,13 +93,14 @@ fn regenerate() {
         .unwrap_or_else(|e| panic!("mkdir {}: {e}", path.parent().unwrap().display()));
 
     let entries = golden_entries();
-    SidecarWriter::write(path, &entries).expect("write golden sidecar");
+    let order = ferrosa_storage::index::PostingOrder::opaque_bytes();
+    SidecarWriter::write(path, &entries, &order).expect("write golden sidecar");
 
     // `write` sorts and dedups before writing, so the file's posting count is
     // derived from what the reader sees, not from the input length. Assert on
     // the read side so a dedup that collapsed postings the fixture intended to
     // be distinct cannot slip through as a smaller-but-consistent corpus.
-    let read_back = SidecarReader::open(path).expect("open the sidecar just written");
+    let read_back = SidecarReader::open(path, &order).expect("open the sidecar just written");
     let key = IndexKey(HOT_KEY.to_vec());
     let mut hot_postings = 0usize;
     read_back

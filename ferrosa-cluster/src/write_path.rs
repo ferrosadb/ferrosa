@@ -71,13 +71,14 @@ pub fn filter_resumed_fragment(
     mut partition: Partition,
     resume_key: &[u8],
     resume_clustering: &[u8],
+    order: &ferrosa_common::ClusteringComparator,
 ) -> Option<Partition> {
     if partition.key.key.as_bytes() != resume_key {
         return Some(partition);
     }
     partition
         .rows
-        .retain(|row| row.clustering.as_slice() > resume_clustering);
+        .retain(|row| order.compare(&row.clustering, resume_clustering).is_gt());
     let carries_header = partition.static_row.is_some()
         || partition.deletion != ferrosa_sstable::types::DeletionTime::LIVE;
     if partition.rows.is_empty() && !carries_header {
@@ -106,6 +107,7 @@ pub fn filter_resumed_fragment(
 pub(crate) fn resume_filtered_stream(
     stream: PartitionResultStream,
     resume: Option<&ScanResume>,
+    order: ferrosa_common::ClusteringComparator,
 ) -> PartitionResultStream {
     let Some(resume) = resume else { return stream };
     let Some(clustering) = resume.clustering.clone() else {
@@ -121,7 +123,7 @@ pub(crate) fn resume_filtered_stream(
         if p.key.key.as_bytes() == key {
             for row in &p.rows {
                 if let Some(ref last) = last_clustering {
-                    if row.clustering.as_slice() < last.as_slice() {
+                    if order.compare(&row.clustering, last).is_lt() {
                         let hx = |b: &[u8]| crate::hex::lower_prefix(b, 24);
                         return Err(ClusterError::Storage(ferrosa_common::Error::InvalidData(
                             format!(
@@ -140,7 +142,7 @@ pub(crate) fn resume_filtered_stream(
                 last_clustering = Some(row.clustering.clone());
             }
         }
-        Ok(filter_resumed_fragment(p, &key, &clustering))
+        Ok(filter_resumed_fragment(p, &key, &clustering, &order))
     });
     Box::pin(checked.filter_map(|res| async move {
         match res {
@@ -168,6 +170,20 @@ fn local_range_stream(
     Box::pin(stream)
 }
 
+/// The clustering order of `table_id` as the local engine serves it
+/// (t_8f93be9a). Rows of a partition are resumed, merged and checked for
+/// monotonicity in this order; an unknown table fails loudly.
+pub(crate) fn table_clustering_order(
+    engine: &StorageEngine,
+    table_id: &TableId,
+) -> crate::error::Result<ferrosa_common::ClusteringComparator> {
+    engine.clustering_order(table_id).ok_or_else(|| {
+        crate::error::ClusterError::Internal(format!(
+            "no local schema for {table_id}: cannot order its clustering keys"
+        ))
+    })
+}
+
 /// Fragmented (intra-partition streaming) range stream with an optional
 /// resume position. Used by the coordinator-side paging cursor to resume an
 /// unbounded `SELECT *` scan at the last partition key (and, for a wide
@@ -185,7 +201,10 @@ fn local_range_stream_from(
             item.map_err(crate::error::ClusterError::Storage)
                 .map(Arc::unwrap_or_clone)
         });
-    resume_filtered_stream(Box::pin(stream), resume)
+    match table_clustering_order(&engine, table_id) {
+        Ok(order) => resume_filtered_stream(Box::pin(stream), resume, order),
+        Err(e) => Box::pin(futures::stream::once(async move { Err(e) })),
+    }
 }
 
 fn local_projected_range_stream_from(
@@ -200,7 +219,10 @@ fn local_projected_range_stream_from(
             item.map_err(crate::error::ClusterError::Storage)
                 .map(Arc::unwrap_or_clone)
         });
-    resume_filtered_stream(Box::pin(stream), resume)
+    match table_clustering_order(&engine, table_id) {
+        Ok(order) => resume_filtered_stream(Box::pin(stream), resume, order),
+        Err(e) => Box::pin(futures::stream::once(async move { Err(e) })),
+    }
 }
 
 fn local_projected_range_stream(
@@ -2271,7 +2293,11 @@ mod tests {
             key: DecoratedKey::new(PartitionKey::new(key.to_vec())),
             clustering: Some(vec![0x05]),
         };
-        let mut out = resume_filtered_stream(stream, Some(&resume));
+        let mut out = resume_filtered_stream(
+            stream,
+            Some(&resume),
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
+        );
         let mut saw_err = false;
         while let Some(item) = out.next().await {
             if let Err(e) = item {
@@ -2312,7 +2338,11 @@ mod tests {
             key: DecoratedKey::new(PartitionKey::new(key.to_vec())),
             clustering: Some(vec![0x05]),
         };
-        let mut out = resume_filtered_stream(stream, Some(&resume));
+        let mut out = resume_filtered_stream(
+            stream,
+            Some(&resume),
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
+        );
         let mut delivered: Vec<u8> = Vec::new();
         while let Some(item) = out.next().await {
             let p = item.expect("monotonic prefix drop must not error");

@@ -36,6 +36,7 @@ fn first_fragment_retains_shared_source_without_cloning_the_body() {
         }],
         None,
         None,
+        ferrosa_common::ClusteringComparator::from_types(["blob"]),
     )
     .unwrap();
     let (first, bytes) =
@@ -70,6 +71,7 @@ fn first_fragment_moves_unique_sorted_rows_without_sort_scratch() {
         }],
         None,
         None,
+        ferrosa_common::ClusteringComparator::from_types(["blob"]),
     )
     .unwrap();
     let (first, bytes) =
@@ -93,6 +95,7 @@ fn shared_unsorted_rows_preserve_ordering_without_mutating_the_source() {
         }],
         None,
         None,
+        ferrosa_common::ClusteringComparator::from_types(["blob"]),
     )
     .unwrap();
     let mut seen = Vec::new();

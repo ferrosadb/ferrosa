@@ -781,10 +781,14 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
     /// after `start_clustering`, stopping after `row_limit` retained rows.
     /// Prefix rows are decoded one at a time and immediately discarded; the
     /// partition tail is not decoded once the requested suffix is full.
+    ///
+    /// `order` is the order this file's rows are stored in (the reader's
+    /// stored order), so "after" agrees with the order the rows arrive in.
     pub fn read_partition_suffix_rows(
         &mut self,
         start_clustering: &[u8],
         row_limit: usize,
+        order: &ferrosa_common::ClusteringComparator,
     ) -> Result<Option<Partition>> {
         debug_assert!(row_limit > 0, "suffix reads require a positive row limit");
         let file_len = self.reader.len()?;
@@ -793,7 +797,8 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
         }
         let (key_bytes, deletion) = self.read_partition_header()?;
         let key = DecoratedKey::new(PartitionKey::new(key_bytes));
-        let (static_row, rows) = self.read_rows_suffix_limited(start_clustering, row_limit)?;
+        let (static_row, rows) =
+            self.read_rows_suffix_limited(start_clustering, row_limit, order)?;
         Ok(Some(Partition {
             key,
             deletion,
@@ -1323,6 +1328,7 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
         &mut self,
         start_clustering: &[u8],
         row_limit: usize,
+        order: &ferrosa_common::ClusteringComparator,
     ) -> Result<(Option<Row>, Vec<Arc<Row>>)> {
         let file_len = self.reader.len()?;
         let mut static_row = None;
@@ -1354,7 +1360,9 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
             let row = self.read_row(flags, is_static)?;
             if is_static {
                 static_row = Some(row);
-            } else if row.clustering.as_slice() > start_clustering {
+            } else if order.compare(&row.clustering, start_clustering)
+                == std::cmp::Ordering::Greater
+            {
                 rows.push(Arc::new(row));
                 if rows.len() >= row_limit {
                     break;

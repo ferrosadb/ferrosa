@@ -20,8 +20,14 @@ use support::sidecar_golden::{
     distinct_key, golden_entries, golden_sidecar_path, GOLDEN_N, HOT_KEY,
 };
 
+/// The checked-in file is a VERSION 2 sidecar, written by a build before the
+/// typed posting order (sidecar v3, t_81752c74). Its keys are opaque bytes,
+/// so its table order is bytewise compatible and the reader maps it as it is
+/// — it must never be rewritten (an incompatible order would convert it in
+/// place, which would also show up as a dirty checked-in file).
 fn open_golden() -> SidecarReader {
-    SidecarReader::open(&golden_sidecar_path()).unwrap_or_else(|e| {
+    let order = ferrosa_storage::index::PostingOrder::opaque_bytes();
+    SidecarReader::open(&golden_sidecar_path(), &order).unwrap_or_else(|e| {
         panic!(
             "opening the checked-in golden sidecar failed: {e}. A failure here means the \
              current reader cannot read sidecar bytes this project already wrote — a format \

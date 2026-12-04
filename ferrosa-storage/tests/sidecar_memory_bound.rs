@@ -38,6 +38,7 @@ use std::ops::ControlFlow;
 
 use ferrosa_index::{IndexKey, RowPosition};
 use ferrosa_storage::index::sidecar::{SidecarReader, SidecarWriter};
+use ferrosa_storage::index::PostingOrder;
 // Only the `slow-tests` writer test builds a memtable index; importing it
 // unconditionally leaves an unused import in the default build, which CI's
 // `clippy --all-targets -D warnings` rejects.
@@ -111,7 +112,7 @@ fn measure_peak<R>(f: impl FnOnce() -> R) -> (R, i64) {
 fn write_sidecar(dir: &std::path::Path, n: usize) -> std::path::PathBuf {
     let path = dir.join(format!("7-idx_by_tenant-{n}.sidecar"));
     let entries: Vec<(IndexKey, RowPosition)> = fixture_entries(n);
-    SidecarWriter::write(&path, &entries).expect("write sidecar");
+    SidecarWriter::write(&path, &entries, &PostingOrder::opaque_bytes()).expect("write sidecar");
     path
 }
 
@@ -151,7 +152,7 @@ fn fixture_entries(n: usize) -> Vec<(IndexKey, RowPosition)> {
 /// Open the sidecar and walk every posting of the hot key, returning how
 /// many it holds.
 fn open_and_walk(path: &std::path::Path) -> usize {
-    let reader = SidecarReader::open(path).expect("open sidecar");
+    let reader = SidecarReader::open(path, &PostingOrder::opaque_bytes()).expect("open sidecar");
     let key = IndexKey(b"tenant-hot".to_vec());
     let mut walked = 0usize;
     reader
@@ -204,7 +205,7 @@ fn opening_and_walking_a_sidecar_holds_a_bounded_heap_independent_of_its_size() 
 /// rejects the dead code that would otherwise result.
 #[cfg(feature = "slow-tests")]
 fn memtable_index_with(n: usize) -> MemtableIndex {
-    let index = MemtableIndex::new();
+    let index = MemtableIndex::new(PostingOrder::opaque_bytes());
     for (key, position) in fixture_entries(n) {
         index.insert(key, position);
     }
@@ -248,10 +249,20 @@ mod sidecar {
             let large_path = dir.path().join("9-idx_large.sidecar");
 
             let (small_written, small_peak) = measure_peak(|| {
-                SidecarWriter::write_from_source(&small_path, &small_index.pin()).unwrap()
+                SidecarWriter::write_from_source(
+                    &small_path,
+                    &small_index.pin(),
+                    small_index.order(),
+                )
+                .unwrap()
             });
             let (large_written, large_peak) = measure_peak(|| {
-                SidecarWriter::write_from_source(&large_path, &large_index.pin()).unwrap()
+                SidecarWriter::write_from_source(
+                    &large_path,
+                    &large_index.pin(),
+                    large_index.order(),
+                )
+                .unwrap()
             });
 
             assert_eq!(small_written, SMALL_N as u64 * 2, "every posting written");

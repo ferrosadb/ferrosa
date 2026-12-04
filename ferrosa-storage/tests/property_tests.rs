@@ -83,8 +83,8 @@ proptest! {
         let p_a = make_partition("k1", b"val_a", ts_a);
         let p_b = make_partition("k1", b"val_b", ts_b);
 
-        let m1 = merge_partitions(vec![p_a.clone(), p_b.clone()]);
-        let m2 = merge_partitions(vec![p_b, p_a]);
+        let m1 = merge_partitions(vec![p_a.clone(), p_b.clone()], &ferrosa_common::ClusteringComparator::from_types(["blob"]));
+        let m2 = merge_partitions(vec![p_b, p_a], &ferrosa_common::ClusteringComparator::from_types(["blob"]));
 
         prop_assert_eq!(m1.rows[0].cells[0].1.timestamp, m2.rows[0].cells[0].1.timestamp);
         prop_assert_eq!(m1.rows[0].cells[0].1.value.clone(), m2.rows[0].cells[0].1.value.clone());
@@ -98,7 +98,7 @@ proptest! {
         let p_low = make_partition("k1", b"low", ts_low);
         let p_high = make_partition("k1", b"high", ts_high);
 
-        let merged = merge_partitions(vec![p_low, p_high]);
+        let merged = merge_partitions(vec![p_low, p_high], &ferrosa_common::ClusteringComparator::from_types(["blob"]));
         prop_assert_eq!(merged.rows[0].cells[0].1.timestamp, ts_high);
         prop_assert_eq!(merged.rows[0].cells[0].1.value.as_deref(), Some(b"high".as_slice()));
     }

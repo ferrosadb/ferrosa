@@ -144,9 +144,33 @@ pub trait StreamRangeReader: Send + Sync {
     fn io_progress(&self) -> u64 {
         0
     }
+
+    /// The clustering order of `table_id`'s rows (t_8f93be9a). A resumed
+    /// range read drops the already-delivered rows `<=` the resume
+    /// clustering in this order. A reader that cannot say refuses resumed
+    /// reads rather than guess an order.
+    fn clustering_order(
+        &self,
+        table_id: &TableId,
+    ) -> ferrosa_common::Result<ferrosa_common::ClusteringComparator> {
+        Err(ferrosa_common::Error::InvalidData(format!(
+            "this reader does not know the clustering order of {table_id}"
+        )))
+    }
 }
 
 impl StreamRangeReader for Arc<ferrosa_storage::StorageEngine> {
+    fn clustering_order(
+        &self,
+        table_id: &TableId,
+    ) -> ferrosa_common::Result<ferrosa_common::ClusteringComparator> {
+        ferrosa_storage::StorageEngine::clustering_order(self.as_ref(), table_id).ok_or_else(|| {
+            ferrosa_common::Error::InvalidData(format!(
+                "no local schema for {table_id}: cannot order its clustering keys"
+            ))
+        })
+    }
+
     fn range_iter<'a>(
         &'a self,
         table_id: &TableId,
@@ -371,6 +395,24 @@ async fn pump_stream_request<R, S>(
             "streaming index request must include both index_name and index_key".into(),
         )),
     };
+    // A resumed range read filters by clustering order; resolve it up front
+    // so an unknown order fails the request instead of mis-filtering rows.
+    let resume_order = match (&req.start_clustering, &req.index_name) {
+        (Some(_), None) => match reader.clustering_order(&table_id) {
+            Ok(order) => Some(order),
+            Err(e) => {
+                tracing::warn!(
+                    request_id = req.request_id,
+                    keyspace = req.keyspace,
+                    table = req.table,
+                    "stream request: resume refused: {e}"
+                );
+                send_truncated_done(&req, sink, &cancel).await;
+                return;
+            }
+        },
+        _ => None,
+    };
     let mut stream = match stream_result {
         Ok(s) => s,
         Err(e) => {
@@ -440,7 +482,7 @@ async fn pump_stream_request<R, S>(
             next = stream.next() => match next {
                 Some(Ok(partition)) => {
                     items_pulled = items_pulled.saturating_add(1);
-                    let partition = match resume_filter_rows(partition, &start_key, &req) {
+                    let partition = match resume_filter_rows(partition, &start_key, &req, resume_order.as_ref()) {
                         Some(p) => p,
                         None => continue,
                     };
@@ -586,12 +628,14 @@ fn resume_filter_rows(
     partition: Partition,
     start_key: &Option<ferrosa_common::key::DecoratedKey>,
     req: &RangeReadStreamRequestPayload,
+    order: Option<&ferrosa_common::ClusteringComparator>,
 ) -> Option<Partition> {
-    let (Some(resume_ck), Some(start)) = (req.start_clustering.as_deref(), start_key.as_ref())
+    let (Some(resume_ck), Some(start), Some(order)) =
+        (req.start_clustering.as_deref(), start_key.as_ref(), order)
     else {
         return Some(partition);
     };
-    crate::write_path::filter_resumed_fragment(partition, start.key.as_bytes(), resume_ck)
+    crate::write_path::filter_resumed_fragment(partition, start.key.as_bytes(), resume_ck, order)
 }
 
 /// Hand one frame of a streamed response to `sink`, bounded by
@@ -971,6 +1015,13 @@ mod tests {
         partitions: Vec<Partition>,
     }
     impl StreamRangeReader for StaticReader {
+        /// The fixtures' clustering keys are opaque blobs.
+        fn clustering_order(
+            &self,
+            _table_id: &TableId,
+        ) -> ferrosa_common::Result<ferrosa_common::ClusteringComparator> {
+            Ok(ferrosa_common::ClusteringComparator::from_types(["blob"]))
+        }
         fn range_iter<'a>(
             &'a self,
             _table_id: &TableId,

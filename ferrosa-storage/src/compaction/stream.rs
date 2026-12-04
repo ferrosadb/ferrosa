@@ -127,14 +127,14 @@ impl SpillRow for OrderedRow {
         self.row.retained_bytes() + 8
     }
 }
+/// Spill order for re-sorting a legacy input's partition: the table's
+/// clustering order (t_8f93be9a), then input position.
 #[derive(Clone)]
-struct ClusteringOrder;
+struct ClusteringOrder(ferrosa_common::ClusteringComparator);
 impl SpillOrder<OrderedRow> for ClusteringOrder {
     fn compare(&self, a: &OrderedRow, b: &OrderedRow) -> std::cmp::Ordering {
-        a.row
-            .0
-            .clustering
-            .cmp(&b.row.0.clustering)
+        self.0
+            .compare(&a.row.0.clustering, &b.row.0.clustering)
             .then(a.ordinal.cmp(&b.ordinal))
     }
 }
@@ -152,6 +152,8 @@ struct Source<'a> {
     previous_key: Option<(i64, Vec<u8>)>,
     mapping: &'a ColumnOrdinalMapping,
     legacy: bool,
+    /// The table's clustering order.
+    order: ferrosa_common::ClusteringComparator,
 }
 impl Source<'_> {
     fn next_row(&mut self) -> Result<()> {
@@ -191,7 +193,11 @@ impl Source<'_> {
             }
         };
         if let Some(row) = &mut self.head {
-            if row.clustering < self.previous_ck {
+            if self
+                .order
+                .compare(&row.clustering, &self.previous_ck)
+                .is_lt()
+            {
                 return Err(Error::InvalidData(
                     "compaction input rows out of clustering order; requires legacy rewrite".into(),
                 ));
@@ -238,7 +244,8 @@ impl Source<'_> {
         self.previous_ck.clear();
         if self.legacy {
             std::fs::create_dir_all(dir)?;
-            let mut sorter = ExternalSorter::new(dir, ClusteringOrder, 4 * 1024 * 1024);
+            let mut sorter =
+                ExternalSorter::new(dir, ClusteringOrder(self.order.clone()), 4 * 1024 * 1024);
             let mut ordinal = 0;
             while let Some(row) = self.iter.next_clustered_row()? {
                 cancel
@@ -523,6 +530,7 @@ pub(super) struct Inputs<'a> {
 /// Only the head row of each source and the reusable output row are resident.
 fn next_merged_row(
     sources: &mut [Source<'_>],
+    order: &ferrosa_common::ClusteringComparator,
     group: &[usize],
     ck: &mut Vec<u8>,
     out: &mut Row,
@@ -532,7 +540,7 @@ fn next_merged_row(
     let Some(smallest) = group
         .iter()
         .filter_map(|&i| sources[i].head.as_ref())
-        .min_by(|a, b| a.clustering.cmp(&b.clustering))
+        .min_by(|a, b| order.compare(&a.clustering, &b.clustering))
     else {
         return Ok(None);
     };
@@ -582,10 +590,16 @@ pub(super) fn compact<F: FnMut(usize)>(
         mappings,
     } = inputs;
     let table = task.table_id.to_string();
+    let order = ferrosa_common::ClusteringComparator::for_schema(&task.schema);
     let mut sources = Vec::with_capacity(readers.len());
     for (i, reader) in readers.iter().enumerate() {
         let mut source = Source {
-            iter: reader.scan_iter().map_err(|e| e.to_string())?,
+            // Stored order: a legacy input is re-sorted below by the bounded
+            // external sorter, not buffered whole by the iterator.
+            iter: reader
+                .scan_iter()
+                .map_err(|e| e.to_string())?
+                .in_stored_order(),
             header: None,
             head: None,
             spare: None,
@@ -597,7 +611,10 @@ pub(super) fn compact<F: FnMut(usize)>(
             previous_ck: Vec::new(),
             previous_key: None,
             mapping: &mappings[i],
-            legacy: task.inputs[i].legacy_format,
+            // The reader is the authority on clustering order: a version 1
+            // file is re-sorted even if its descriptor predates the flag.
+            legacy: task.inputs[i].legacy_format || reader.rows_need_resort(),
+            order: order.clone(),
         };
         source
             .next_partition(&staging.join(format!("sort-{i}")), cancel)
@@ -690,6 +707,7 @@ pub(super) fn compact<F: FnMut(usize)>(
         }
         while let Some(consumed) = next_merged_row(
             &mut sources,
+            &order,
             &group,
             &mut ck,
             &mut merged_row,

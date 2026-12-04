@@ -460,10 +460,12 @@ pub trait FlushTarget {
     ///
     /// The default implementation is a no-op (in-memory targets do not
     /// persist sidecar files).
+    /// Every source yields its postings in `order`, the table's posting order.
     fn write_sidecars(
         &self,
         _generation: u64,
         sidecars: &[(&str, &dyn crate::index::sidecar::SidecarSource)],
+        order: &crate::index::PostingOrder,
     ) -> Result<HashMap<String, crate::index::sidecar::SidecarReader>> {
         // No file to map, so this target has to hold an image. It collects
         // once, straight from the source — the caller never builds a `Vec` for
@@ -477,7 +479,7 @@ pub trait FlushTarget {
             visit_postings(*source, &mut entries)?;
             readers.insert(
                 (*index_name).to_string(),
-                crate::index::sidecar::SidecarReader::from_entries(entries),
+                crate::index::sidecar::SidecarReader::from_entries(entries, order),
             );
         }
         Ok(readers)
@@ -2698,6 +2700,7 @@ impl FlushTarget for FileFlushTarget {
         &self,
         generation: u64,
         sidecars: &[(&str, &dyn crate::index::sidecar::SidecarSource)],
+        order: &crate::index::PostingOrder,
     ) -> Result<HashMap<String, crate::index::sidecar::SidecarReader>> {
         use crate::index::sidecar::{SidecarReader, SidecarWriter};
 
@@ -2709,8 +2712,8 @@ impl FlushTarget for FileFlushTarget {
             let path = self
                 .base_dir
                 .join(format!("{generation}-{index_name}.sidecar"));
-            let mapped = SidecarWriter::write_from_source(&path, *source)
-                .and_then(|_written| SidecarReader::open(&path));
+            let mapped = SidecarWriter::write_from_source(&path, *source, order)
+                .and_then(|_written| SidecarReader::open(&path, order));
             let reader = match mapped {
                 Ok(reader) => reader,
                 Err(e) => {
@@ -2729,7 +2732,7 @@ impl FlushTarget for FileFlushTarget {
                     if entries.is_empty() {
                         continue;
                     }
-                    SidecarReader::from_entries(entries)
+                    SidecarReader::from_entries(entries, order)
                 }
             };
             readers.insert((*index_name).to_string(), reader);
