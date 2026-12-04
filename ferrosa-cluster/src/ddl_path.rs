@@ -950,7 +950,7 @@ const DDL_AGREEMENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::fr
 
 /// Wait until every voter in the current membership has replicated (appended)
 /// up to `committed_index`. Returns either when everyone catches up or when
-/// [`DDL_AGREEMENT_TIMEOUT`] expires (caller logs the partial agreement and
+/// `DDL_AGREEMENT_TIMEOUT` expires (caller logs the partial agreement and
 /// proceeds — the eventual-consistency guarantee still holds). Deterministic
 /// same-node read-your-writes is handled separately by [`wait_for_local_apply`]
 /// on a forwarding follower; this barrier only drives cross-node replication.
@@ -1069,7 +1069,7 @@ pub async fn wait_for_local_apply(
 /// Propose a DDL operation through Raft consensus.
 ///
 /// On success the state machine has applied the command on all live nodes
-/// (subject to [`DDL_AGREEMENT_TIMEOUT`]).
+/// (subject to `DDL_AGREEMENT_TIMEOUT`).
 ///
 /// On `ForwardToLeader` the caller receives [`ClusterError::NotLeader`] with
 /// the leader hint. The [`DdlPath::Cluster`] arm in `execute()` catches this
@@ -1092,7 +1092,7 @@ pub enum DdlRoute {
 /// as every other wait on the DDL path.
 const DDL_LEADER_WAIT_FLOOR: std::time::Duration = DDL_AGREEMENT_TIMEOUT;
 
-/// How long a DDL waits for a Raft leader: [`DDL_LEADER_WAIT_FLOOR`], or two
+/// How long a DDL waits for a Raft leader: `DDL_LEADER_WAIT_FLOOR`, or two
 /// election timeouts (a lapsed lease plus one election) when the configured
 /// elections are slower than that.
 pub fn ddl_leader_wait(raft: &FerrosRaft) -> std::time::Duration {
