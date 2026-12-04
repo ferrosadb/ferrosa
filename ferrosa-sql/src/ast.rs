@@ -35,6 +35,9 @@ pub enum Statement {
     /// A no-`FROM` expression query (`SELECT 1`, `SELECT version()`,
     /// `SELECT $1`, `SELECT 'a' || 'b'`) — yields exactly one row.
     SelectExprs(Vec<ScalarItem>),
+    /// `SELECT pg_[try_]advisory_lock(k)` / `pg_advisory_unlock(k)`: a session-level
+    /// advisory lock call, evaluated by the front end (it owns the session).
+    AdvisoryLock(AdvisoryCall),
     /// `BEGIN` / `START TRANSACTION`, preserving an explicitly requested
     /// isolation level. `None` means the session default.
     Begin { isolation: Option<IsolationLevel> },
@@ -709,6 +712,34 @@ pub enum Returning {
     Star,
     /// `RETURNING col, col, ...` — the named columns, in the order written.
     Columns(Vec<String>),
+}
+
+/// Which session-level advisory lock function a call names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvisoryOp {
+    /// `pg_advisory_lock(k)`: wait until the key is free (or already ours), take it.
+    Lock,
+    /// `pg_try_advisory_lock(k)`: take the key if free (or already ours), else `false`.
+    TryLock,
+    /// `pg_advisory_unlock(k)`: release one hold; `false` if this session holds none.
+    Unlock,
+}
+
+/// The `bigint` key of an advisory lock call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvisoryKey {
+    Literal(i64),
+    /// A `$N` placeholder (1-based), bound as `int8`.
+    Param(usize),
+}
+
+/// A one-key, session-level advisory lock call (`specs/lean4/Ferrosa/Sql/AdvisoryLock.lean`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvisoryCall {
+    pub op: AdvisoryOp,
+    pub key: AdvisoryKey,
+    /// The result column's `AS` name; PostgreSQL names it after the function otherwise.
+    pub alias: Option<String>,
 }
 
 /// One projected scalar in a no-`FROM` SELECT, with an optional `AS` alias.

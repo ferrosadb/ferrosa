@@ -23,6 +23,10 @@ in-memory table in tests and by Ferrosa storage in production.
 
 **Parser** (`parse`, `parse_statement`):
 
+- `SELECT pg_advisory_lock(k)` / `pg_try_advisory_lock(k)` / `pg_advisory_unlock(k)`, with one
+  `bigint` key (literal or `$n`) and an optional alias, parses to
+  `Statement::AdvisoryLock(AdvisoryCall)` for the front end, which owns the session
+  (`src/parser_advisory.rs`, `tests/advisory_parse.rs`). No other shape matches.
 - Boolean expressions nest (parentheses, `NOT`) at most `MAX_EXPR_DEPTH`
   (256) levels; deeper is `ParseError::TooDeep` (PG `54001`). The parser
   recurses per level, so an unbounded depth overflows the worker stack and
@@ -255,7 +259,7 @@ an owned, `Send` iterator, and `RowStream`/`TryRowStream` are `Send`.
 | Area | Items |
 |------|-------|
 | Parse | `parse`, `parse_statement`, `ParseError` |
-| AST | `Statement`, `SelectStmt`, `InsertStmt`, `UpdateStmt`, `DeleteStmt`, `CreateTableStmt`, `DropTableStatement`, `TruncateStatement`, `VacuumStmt`, `AnalyzeStmt`, `Expr`, `Operand`, `Term`, `CastTarget`, `Projection`, `SelectItem` (with `SelectItem::alias()`), `OrderItem`, `ScalarItem`, `ScalarValue`, `AggArg` |
+| AST | `Statement`, `SelectStmt`, `InsertStmt`, `UpdateStmt`, `DeleteStmt`, `CreateTableStmt`, `DropTableStatement`, `TruncateStatement`, `VacuumStmt`, `AnalyzeStmt`, `Expr`, `Operand`, `Term`, `CastTarget`, `Projection`, `SelectItem` (with `SelectItem::alias()`), `OrderItem`, `ScalarItem`, `ScalarValue`, `AggArg`, `AdvisoryCall`, `AdvisoryOp`, `AdvisoryKey` |
 | Plan | `execute_streaming`, `RowSink`, `open_cursor`, `RowCursor`, `execute`, `execute_with`, `describe`, `infer_param_types`, `QueryResult`, `ExecError` |
 | Operators | `seq_scan`, `filter`, `project`, `hash_join`, `sort`, `hash_aggregate`, `dedup`, `limit_offset`, `fallible`, `try_filter`, `try_project`, `Predicate`, `CmpOp`, `AggFunc`, `SortKey`, `SortDir`, `RowStream`, `TryRowStream` |
 | Spill | `SpillCtx`, `SpillReserver`, `DirReserver`, `SpillStats`, `SpillError`, `default_temp_root`, `sweep_orphaned_temp_dirs` |

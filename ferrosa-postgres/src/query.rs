@@ -1904,6 +1904,7 @@ pub(crate) fn is_utility(stmt: &Statement) -> bool {
         | Statement::DropIndex(_) => true,
         Statement::Select(_)
         | Statement::SelectExprs(_)
+        | Statement::AdvisoryLock(_)
         | Statement::Begin { .. }
         | Statement::Commit
         | Statement::Rollback
@@ -1952,6 +1953,11 @@ async fn execute_statement(
         Statement::Select(_) => vec![error_response(
             "XX000",
             "internal error: a table SELECT reached the non-streaming path",
+        )],
+        // Needs the session: dispatched by `server.rs` before this point.
+        Statement::AdvisoryLock(_) => vec![error_response(
+            "XX000",
+            "internal error: an advisory lock call reached the session-less path",
         )],
         // Routed to `dml_general` by `execute_query_streaming`.
         Statement::Dml(_) => vec![error_response(

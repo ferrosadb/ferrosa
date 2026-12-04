@@ -173,6 +173,9 @@ pub(crate) fn parse_scalar_expression(sql: &str) -> Result<crate::ast::ScalarExp
 pub fn parse_statement(sql: &str) -> Result<Statement, ParseError> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let toks = lex_statement(trimmed)?;
+    if let Some(call) = crate::parser_advisory::match_advisory(&toks) {
+        return Ok(call);
+    }
     let mut p = Parser::new(toks);
     match p.peek() {
         Some(Tok::Select) => {

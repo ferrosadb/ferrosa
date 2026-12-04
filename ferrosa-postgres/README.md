@@ -1145,6 +1145,26 @@ Scans consume each owned storage partition through the row bridge, retaining tex
 
 The PostgreSQL consumer pulls owned rows lazily from `OwnedPartitionRows`, without collecting a second decoded partition buffer. A decoding failure terminates the iterator and records a statement failure; a streamed prefix never becomes a successful truncated result.
 
+## Session-level advisory locks
+
+`SELECT pg_advisory_lock(k)`, `pg_try_advisory_lock(k)` and `pg_advisory_unlock(k)` with one
+`bigint` key (a literal or `$n`, bound as `int8`) and an optional alias. This is the shape
+sqlx's migrator uses. Both protocols are supported, and the column is described as
+PostgreSQL does (`void` for the lock, `bool` for the try and the unlock).
+`src/advisory.rs`; model `specs/lean4/Ferrosa/Sql/AdvisoryLock.lean`.
+
+- One table per node (`AdvisoryHub`, owned by `procedural::Procedural`). Holds are
+  re-entrant: n locks need n unlocks. A disconnect releases every key the session holds.
+- `pg_advisory_lock` waits for the key. A wait that would close a wait-for cycle is refused
+  with `40P01`. A session may hold up to `MAX_KEYS_PER_SESSION` (4096) keys (`53200`).
+- Unlocking a key the session does not hold returns `false`. PostgreSQL also sends a
+  WARNING; here it is logged instead.
+- **Cluster:** a cluster node refuses lock and try with `0A000`, as it refuses `LISTEN`.
+  A per-node table there would not exclude sessions on other nodes. Cross-node locks are
+  forge t_b2d244ba.
+- Not built: the two-key forms, `_shared` locks, and transaction-level
+  `pg_advisory_xact_lock`. These fall to the general grammar, which refuses the function.
+
 ## PL/pgSQL, triggers and LISTEN/NOTIFY (D13)
 
 Statements of this lane are recognised by `ferrosa_plpgsql::utility::parse_utility` before

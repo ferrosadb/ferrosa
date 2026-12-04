@@ -65,6 +65,8 @@ pub enum PreparedKind {
     /// `LISTEN`/`UNLISTEN`/`NOTIFY`, `SELECT pg_notify(…)`. Ecto sends these through the
     /// extended protocol, so they must prepare like any other statement.
     Procedural(Box<ferrosa_plpgsql::utility::Utility>),
+    /// `SELECT pg_[try_]advisory_lock($1)` / `pg_advisory_unlock($1)` (`crate::advisory`).
+    Advisory(ferrosa_sql::AdvisoryCall),
 }
 
 /// A prepared statement: the parsed query plus the client-declared parameter
@@ -140,6 +142,9 @@ pub struct Session {
     listener: Option<crate::notify::Listener>,
     /// The process id this session's notifications carry, allocated on first use.
     notify_pid: Option<i32>,
+    /// This session's advisory locks, created by its first advisory call; dropping the
+    /// session (disconnect) releases them.
+    advisory: Option<crate::advisory::AdvisorySession>,
 }
 
 /// A query suspended by `max_rows`, waiting for the next `Execute`.
@@ -195,6 +200,7 @@ impl Session {
             txn_notes: crate::notify::TxnNotes::default(),
             listener: None,
             notify_pid: None,
+            advisory: None,
         }
     }
 
@@ -364,6 +370,14 @@ impl Session {
 
     /// Whether the session is inside an aborted transaction block (only
     /// `COMMIT`/`ROLLBACK` are accepted until it ends — PG `25P02`).
+    /// This session's advisory lock handle on `hub`, created on first use.
+    pub(crate) fn advisory(
+        &mut self,
+        hub: &std::sync::Arc<crate::advisory::AdvisoryHub>,
+    ) -> &mut crate::advisory::AdvisorySession {
+        self.advisory.get_or_insert_with(|| hub.session())
+    }
+
     pub fn in_failed_txn(&self) -> bool {
         matches!(self.txn, TransactionStatus::Failed)
     }
@@ -626,6 +640,7 @@ impl Session {
             Ok(Statement::Update(upd)) => PreparedKind::Update(upd),
             Ok(Statement::Delete(del)) => PreparedKind::Delete(del),
             Ok(Statement::Dml(d)) => PreparedKind::Dml(d),
+            Ok(Statement::AdvisoryLock(call)) => PreparedKind::Advisory(call),
             Ok(stmt) if crate::query::is_utility(&stmt) => PreparedKind::Utility(Box::new(stmt)),
             Ok(_) => {
                 // BEGIN/COMMIT/ROLLBACK/SET reach the backend via simple Query.

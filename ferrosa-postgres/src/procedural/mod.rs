@@ -25,6 +25,8 @@ pub use functions::FunctionBackend;
 /// functions run on this node, and the compiled functions by source hash.
 pub struct Procedural {
     pub(crate) hub: Arc<NotifyHub>,
+    /// The node's session-level advisory lock table (`crate::advisory`).
+    pub(crate) advisory: Arc<crate::advisory::AdvisoryHub>,
     pub(crate) backend: FunctionBackend,
     pub(crate) functions: functions::FunctionCache,
 }
@@ -43,6 +45,7 @@ impl Procedural {
         }
         Self {
             hub: Arc::new(NotifyHub::default()),
+            advisory: Arc::new(crate::advisory::AdvisoryHub::default()),
             backend,
             functions: functions::FunctionCache::default(),
         }

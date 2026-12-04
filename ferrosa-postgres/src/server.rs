@@ -972,6 +972,17 @@ async fn execute_simple_inner<O: ReplySink>(
                 tag: "ROLLBACK".to_string(),
             }])
         }
+        // Advisory locks belong to the session, not the transaction.
+        ferrosa_sql::Statement::AdvisoryLock(call) => {
+            let msgs = crate::advisory::execute(ctx, session, &call, &[], &[], true).await;
+            if msgs
+                .iter()
+                .any(|m| matches!(m, BackendMessage::ErrorResponse { .. }))
+            {
+                session.mark_txn_failed();
+            }
+            Ok(msgs)
+        }
         // LOCK needs the session: it takes ownership held by the transaction.
         ferrosa_sql::Statement::Lock(lock) => {
             let msgs = crate::lock::lock_tables(ctx, session, &lock).await;
@@ -1941,6 +1952,14 @@ pub(crate) async fn describe(
                         BackendMessage::NoData,
                     ]
                 }
+                PreparedKind::Advisory(call) => {
+                    let param_oids = crate::advisory::param_oids(&call, &declared);
+                    session.set_param_oids(name, param_oids.clone());
+                    vec![
+                        extended::parameter_description(&param_oids),
+                        crate::advisory::describe(&call, &[]),
+                    ]
+                }
                 PreparedKind::Procedural(statement) => {
                     let param_oids = crate::procedural::param_oids(&statement, &declared);
                     // Stored on the statement and also described to the client.
@@ -2031,6 +2050,9 @@ pub(crate) async fn describe(
                 }
                 PreparedKind::Procedural(statement) => {
                     vec![crate::procedural::describe(&statement)]
+                }
+                PreparedKind::Advisory(call) => {
+                    vec![crate::advisory::describe(&call, &result_formats)]
                 }
             }
         }
@@ -2332,7 +2354,8 @@ fn portal_select(
         | PreparedKind::Delete(_)
         | PreparedKind::Dml(_)
         | PreparedKind::Utility(_)
-        | PreparedKind::Procedural(_) => None,
+        | PreparedKind::Procedural(_)
+        | PreparedKind::Advisory(_) => None,
     }
 }
 
@@ -2732,6 +2755,19 @@ async fn execute_portal_inner(
             let msgs =
                 execute_dml_firing(ctx, session, &statement, &params, returning_opts, 0).await;
             execute_dml(session, msgs)
+        }
+        PreparedKind::Advisory(call) => {
+            let msgs =
+                crate::advisory::execute(ctx, session, &call, &params, &result_formats, false)
+                    .await;
+            if msgs
+                .iter()
+                .any(|m| matches!(m, BackendMessage::ErrorResponse { .. }))
+            {
+                session.mark_txn_failed();
+                session.mark_error();
+            }
+            msgs
         }
         PreparedKind::Procedural(statement) => {
             let msgs = crate::procedural::execute(

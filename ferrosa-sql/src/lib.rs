@@ -14,6 +14,7 @@ pub mod catalog;
 pub mod exec;
 mod general;
 pub mod parser;
+mod parser_advisory;
 mod parser_dml;
 mod parser_scalar;
 pub mod plan;
@@ -22,6 +23,7 @@ pub mod spill;
 pub mod types;
 
 pub use ast::SelectStmt;
+pub use ast::{AdvisoryCall, AdvisoryKey, AdvisoryOp};
 pub use ast::{
     AggArg, AlterOperation, AlterTableStmt, AnalyzeStmt, ArithOp, BinOp, CastTarget, ColumnDef,
     CopyFormatKind, CopyFromStdinStmt, CreateTableStmt, Cte, DeleteStmt, DmlAction, DmlStmt,

@@ -321,6 +321,18 @@ and prompt blocked EOF/Terminate (t_b254fd86), distributed RC (t_b6306006), and 
 COPY contention semantics (t_4c825e03). Snapshot maximum age is a Ferrosa resource
 policy, not native PostgreSQL default transaction-timeout parity.
 
+## Session advisory locks (t_0c2d1c50 item 1)
+
+| Failure mode | Effect | Mitigation |
+|---|---|---|
+| Lock handed out on one node while another node's session holds the same key | Two migrators run at once | A cluster node refuses lock/try with `0A000` (`a_cluster_node_refuses_taking_an_advisory_lock_rather_than_exclude_only_locally`). Cross-node locks: t_b2d244ba |
+| Disconnect leaves a hold behind | Key locked forever | `AdvisorySession::drop` releases every hold and wakes waiters (`a_blocked_lock_proceeds_when_the_holder_disconnects`; Lean `release_drops_owner`) |
+| Unlock by a non-owner frees the key | Mutual exclusion lost | Unlock checks the owner and returns `false` (`unlocking_a_key_not_held_is_false_and_frees_nothing`; Lean `unlock_not_held`) |
+| A partial unlock of a re-entrant hold frees the key | Mutual exclusion lost | Hold count (`a_key_taken_twice_needs_two_unlocks`; Lean `partial_unlock_still_excludes`) |
+| Two sessions wait for each other's keys | Both hang forever | Wait-for cycle check, `40P01` (`a_deadlocked_wait_is_refused_with_40p01`) |
+| A release between the check and the wait is missed | Waiter hangs | `Notified` is enabled before the table is checked |
+| A session takes unbounded keys | Memory growth | 4096 keys per session (`53200`); count saturates to `53200` |
+
 ## D13 PL/pgSQL, triggers, LISTEN/NOTIFY
 
 | Failure mode | Effect | Mitigation |
