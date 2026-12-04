@@ -107,10 +107,39 @@ impl ClusteringReadOrder {
         rows.sort_by(|x, y| self.compare(&x.clustering, &y.clustering));
     }
 
-    /// Reorder every partition's rows into read order.
-    pub fn order_partitions(&self, partitions: &mut [Partition]) {
-        for partition in partitions {
+    /// Reorder every partition's rows into read order. Consecutive fragments
+    /// of one partition (a keyed index consult yields one row per item) are
+    /// folded into one partition first, because a fragment alone cannot be
+    /// reordered — the same fold [`Self::order_stream`] applies to a stream.
+    pub fn order_partitions(&self, partitions: &mut Vec<Partition>) {
+        if self.is_storage_order() {
+            return;
+        }
+        fold_adjacent_fragments(partitions);
+        for partition in partitions.iter_mut() {
             self.order_rows(&mut partition.rows);
+        }
+    }
+
+    /// The row position a secondary-index walk resumes strictly after, for a
+    /// page that ended at `cursor`.
+    ///
+    /// The index walks rows in storage order. For a table in storage order the
+    /// cursor itself is the resume point. For any other declared order the
+    /// delivered rows of the cursor's partition are not a storage-order
+    /// prefix, so the walk reopens that whole partition (`(pk, [])` sorts
+    /// before every row of `pk`) and the page collector drops the delivered
+    /// rows by comparing in declared order ([`Self::is_after`]).
+    pub fn index_resume_position(
+        &self,
+        cursor: ferrosa_index::RowPosition,
+    ) -> ferrosa_index::RowPosition {
+        if self.is_storage_order() {
+            return cursor;
+        }
+        ferrosa_index::RowPosition {
+            partition_key: cursor.partition_key,
+            clustering_key: Vec::new(),
         }
     }
 
@@ -130,6 +159,20 @@ impl ClusteringReadOrder {
         };
         Box::pin(futures::stream::unfold(state, FoldState::next_partition))
     }
+}
+
+/// Fold runs of adjacent partitions with the same key into one partition,
+/// keeping the first fragment's key, deletion and static row (as
+/// [`ClusteringReadOrder::order_stream`] does).
+fn fold_adjacent_fragments(partitions: &mut Vec<Partition>) {
+    let mut folded: Vec<Partition> = Vec::with_capacity(partitions.len());
+    for fragment in partitions.drain(..) {
+        match folded.last_mut() {
+            Some(held) if held.key == fragment.key => held.rows.extend(fragment.rows),
+            _ => folded.push(fragment),
+        }
+    }
+    *partitions = folded;
 }
 
 /// Folding state for [`ClusteringReadOrder::order_stream`].

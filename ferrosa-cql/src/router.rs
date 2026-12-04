@@ -1261,7 +1261,7 @@ fn filter_rows_by_select_predicates(
 }
 
 async fn extend_rows_from_partitions(
-    partitions: &mut [ferrosa_sstable::types::Partition],
+    partitions: &mut Vec<ferrosa_sstable::types::Partition>,
     all_rows: &mut Vec<Vec<Option<CqlValue>>>,
     row_context: PartitionRowContext<'_>,
 ) -> Result<(), CqlError> {
@@ -1342,7 +1342,7 @@ async fn extend_rows_from_partition_stream(
 /// stream immediately so the storage worker and remote replica can cancel
 /// instead of scanning the remaining postings.
 async fn collect_index_rows_with_limit(
-    mut stream: ferrosa_cluster::write_path::PartitionResultStream,
+    stream: ferrosa_cluster::write_path::PartitionResultStream,
     row_context: PartitionRowContext<'_>,
     predicate_context: SelectPredicateContext<'_>,
     limit: Option<usize>,
@@ -1350,6 +1350,8 @@ async fn collect_index_rows_with_limit(
     if limit == Some(0) {
         return Ok(Vec::new());
     }
+    // Each partition's rows in the declared clustering order (t_9d61cfdc).
+    let mut stream = row_context.clustering_order.order_stream(stream);
     let mut rows = Vec::new();
     while let Some(partition) = stream.next().await {
         let partition = partition?;
@@ -7764,7 +7766,13 @@ async fn route_select_user_table_inner(
                     } else {
                         None
                     };
-                    let after = resume.as_ref().map(StreamResumeCursor::row_position);
+                    // Index rows arrive in storage order and each partition's
+                    // rows are put in the declared clustering order by the
+                    // collectors below (t_9d61cfdc), so a non-ascending table
+                    // resumes by reopening the cursor's partition.
+                    let after = resume.as_ref().map(|cursor| {
+                        clustering_order.index_resume_position(cursor.row_position())
+                    });
                     let index_stream = instrument_index_rows(
                         state
                             .write_path
@@ -7772,17 +7780,13 @@ async fn route_select_user_table_inner(
                             .index_read_stream(&table_id, index_name, &index_key, after.as_ref())
                             .await?,
                     );
-                    // Index results arrive and resume in INDEX order (the
-                    // cursor is an index row position), so they are not
-                    // regrouped into clustering order here.
-                    let index_order = ClusteringReadOrder::from_orders([]);
                     let row_context = PartitionRowContext {
                         all_col_names: &all_col_names,
                         all_col_types: &all_col_types,
                         pk_indices: &pk_indices,
                         ck_indices: &ck_indices,
                         storage_to_table: &storage_to_table,
-                        clustering_order: &index_order,
+                        clustering_order: &clustering_order,
                     };
                     let predicate_context = SelectPredicateContext {
                         statement: s,
@@ -7861,7 +7865,10 @@ async fn route_select_user_table_inner(
                     } else {
                         None
                     };
-                    let after = resume.as_ref().map(StreamResumeCursor::row_position);
+                    // Declared order and resume as for a single index (above).
+                    let after = resume.as_ref().map(|cursor| {
+                        clustering_order.index_resume_position(cursor.row_position())
+                    });
                     let index_stream = read_index_intersection_stream(
                         state,
                         &table_id,
@@ -7873,15 +7880,13 @@ async fn route_select_user_table_inner(
                     )
                     .await?;
 
-                    // Index order, as for a single index (see above).
-                    let index_order = ClusteringReadOrder::from_orders([]);
                     let row_context = PartitionRowContext {
                         all_col_names: &all_col_names,
                         all_col_types: &all_col_types,
                         pk_indices: &pk_indices,
                         ck_indices: &ck_indices,
                         storage_to_table: &storage_to_table,
-                        clustering_order: &index_order,
+                        clustering_order: &clustering_order,
                     };
                     let predicate_context = SelectPredicateContext {
                         statement: s,
@@ -18348,6 +18353,12 @@ mod tests {
     /// Declared `CLUSTERING ORDER BY (... DESC)` governs read order.
     mod clustering_order;
 
+    /// Index reads of a DESC table follow the declared order (t_9d61cfdc).
+    mod clustering_order_index;
+
+    /// DESC order survives a restart and schema reload (t_25bab77a).
+    mod clustering_order_restart;
+
     // ── select_accord_replicas: live-path replica selection ───────────────────
 
     fn simple_replication_params(rf: usize) -> ReplicationParams {
@@ -18451,17 +18462,73 @@ mod tests {
         overrides: impl FnOnce(&mut StorageEngineConfig),
     ) -> (SharedState, TempDir) {
         let dir = TempDir::new().unwrap();
+        let (state, _) = state_in_dir(dir.path(), EngineOpen::Fresh, index_backend, overrides);
+        (state, dir)
+    }
 
+    /// How [`state_in_dir`] builds its storage engine.
+    enum EngineOpen {
+        /// A new data directory: `StorageEngine::new`.
+        Fresh,
+        /// A restart over an existing one: `StorageEngine::open`, which hands
+        /// back the commit-log mutations that were never flushed.
+        Restart,
+    }
+
+    /// Restart in place: build a fresh engine and schema registry over the
+    /// data directory a previous `SharedState` wrote, restoring the schema the
+    /// way node startup does (`ferrosa/src/main.rs`: `load_local_schema` →
+    /// `Schema::apply_snapshot` → `register_user_tables_with_storage`). The
+    /// caller drops the old state first, so nothing in memory survives: the
+    /// tables, their clustering order and the rows come back from disk only.
+    fn reopen_state(dir: &std::path::Path) -> SharedState {
+        let (state, replayed) = state_in_dir(
+            dir,
+            EngineOpen::Restart,
+            ferrosa_storage::index::IndexBackendConfig::Local,
+            |_| {},
+        );
+        let snapshot = ferrosa_storage::schema_snapshot::SchemaSnapshotStore::new(dir)
+            .load()
+            .expect("schema snapshot must load on restart")
+            .expect("schema snapshot must exist on restart");
+        state
+            .schema
+            .apply_snapshot(snapshot)
+            .expect("schema snapshot must apply on restart");
+        for table_meta in state.schema.snapshot().tables.values() {
+            if ferrosa_schema::is_system_keyspace(&table_meta.keyspace) {
+                continue;
+            }
+            state
+                .engine
+                .register_table(table_meta.to_storage_schema())
+                .expect("user table must register with storage on restart");
+        }
+        // main.rs replays the commit log once the user tables are registered.
+        state
+            .engine
+            .replay_mutations(replayed)
+            .expect("commit-log replay on restart");
+        state
+    }
+
+    fn state_in_dir(
+        dir: &std::path::Path,
+        open_mode: EngineOpen,
+        index_backend: ferrosa_storage::index::IndexBackendConfig,
+        overrides: impl FnOnce(&mut StorageEngineConfig),
+    ) -> (SharedState, Vec<ferrosa_storage::commitlog::Mutation>) {
         let commit_log = CommitLogConfig {
             segment_size: 4096,
             max_segment_age: std::time::Duration::from_secs(60),
             sync_strategy: SyncStrategyConfig::Batch,
             batch: Default::default(),
-            log_dir: dir.path().join("commitlog"),
-            checkpoint_dir: dir.path().join("commitlog"),
+            log_dir: dir.join("commitlog"),
+            checkpoint_dir: dir.join("commitlog"),
             archive: None,
         };
-        let compaction = CompactionConfig::from_env(dir.path().join("compaction"));
+        let compaction = CompactionConfig::from_env(dir.join("compaction"));
         let engine_config = StorageEngineConfig {
             commit_log,
             compaction,
@@ -18471,7 +18538,7 @@ mod tests {
             flush_threshold_bytes: 4096,
             memtable_backpressure_bytes: u64::MAX,
             flush_max_age_secs: 5,
-            data_dir: dir.path().to_path_buf(),
+            data_dir: dir.to_path_buf(),
             index_backend,
             write_verify: true,
             auth_enabled: false,
@@ -18482,7 +18549,13 @@ mod tests {
         };
         let mut engine_config = engine_config;
         overrides(&mut engine_config);
-        let engine = Arc::new(StorageEngine::new(engine_config, None).unwrap());
+        let (engine, replayed) = match open_mode {
+            EngineOpen::Fresh => (StorageEngine::new(engine_config, None).unwrap(), Vec::new()),
+            // Node startup over existing commit-log segments (main.rs):
+            // `open` collects the unflushed mutations for replay.
+            EngineOpen::Restart => StorageEngine::open(engine_config, None).unwrap(),
+        };
+        let engine = Arc::new(engine);
         // Real startup registers the system tables unconditionally (main.rs:802);
         // mirror that so the harness reflects standalone mode (system_auth.* must
         // exist for grant persistence — t_fb280b30).
@@ -18560,7 +18633,7 @@ mod tests {
             )),
             result_cursors: Default::default(),
         };
-        (state, dir)
+        (state, replayed)
     }
 
     fn dev_auth() -> AuthContext {
