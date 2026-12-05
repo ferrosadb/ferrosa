@@ -46,12 +46,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ferrosa_common::accord::{HybridLogicalClock, Timestamp, TxnId};
+use ferrosa_common::key::DecoratedKey;
+use ferrosa_common::PartitionKey;
 use ferrosa_storage::accord::{
     CommitError, CommitOutcome, CommitReads, TransactionCommitter, TransactionRead,
     TransactionWrite,
 };
-use ferrosa_common::key::DecoratedKey;
-use ferrosa_common::PartitionKey;
 use ferrosa_storage::row_watermark::Raised;
 use ferrosa_storage::{StorageEngine, TableId};
 
@@ -571,7 +571,9 @@ mod tests {
         (c, applied)
     }
 
-    fn committer_stamped(stamps: Stamps) -> (LocalTransactionCommitter, Arc<Recording>, Arc<Stamps>) {
+    fn committer_stamped(
+        stamps: Stamps,
+    ) -> (LocalTransactionCommitter, Arc<Recording>, Arc<Stamps>) {
         let applier = Arc::new(Recording::default());
         let stamps = Arc::new(stamps);
         let state = Arc::new(LocalCommitState::new(1, RETAIN));
@@ -609,8 +611,14 @@ mod tests {
         assert!(applied.applied.lock().is_empty(), "nothing was applied");
         let calls = stamps.calls.lock().clone();
         assert_eq!(calls.len(), 2, "{calls:?}");
-        assert_eq!(calls[0].0, "raise", "the watermark is raised first: {calls:?}");
-        assert!(calls[0].1 > cell_timestamp(snapshot), "to the commit timestamp");
+        assert_eq!(
+            calls[0].0, "raise",
+            "the watermark is raised first: {calls:?}"
+        );
+        assert!(
+            calls[0].1 > cell_timestamp(snapshot),
+            "to the commit timestamp"
+        );
         assert_eq!(calls[1].0, "newest");
     }
 
@@ -620,12 +628,18 @@ mod tests {
     async fn a_write_inside_the_skew_margin_refuses() {
         let (c, applied, stamps) = committer_stamped(Stamps::default());
         let snapshot = c.begin_postgres_snapshot("ks").await.unwrap();
-        stamps.newest.lock().insert(b"a".to_vec(), cell_timestamp(snapshot));
+        stamps
+            .newest
+            .lock()
+            .insert(b"a".to_vec(), cell_timestamp(snapshot));
         let (outcome, _) = c
             .commit_with_reads(vec![write(b"a", 5)], vec![read(b"a")], Some(snapshot))
             .await
             .unwrap();
-        assert!(aborted_reason(&outcome).contains("too close"), "{outcome:?}");
+        assert!(
+            aborted_reason(&outcome).contains("too close"),
+            "{outcome:?}"
+        );
         assert!(applied.applied.lock().is_empty());
     }
 
@@ -659,7 +673,10 @@ mod tests {
             .commit_with_reads(vec![write(b"a", 5)], vec![read(b"a")], Some(snapshot))
             .await
             .unwrap();
-        assert!(aborted_reason(&outcome).contains("in flight"), "{outcome:?}");
+        assert!(
+            aborted_reason(&outcome).contains("in flight"),
+            "{outcome:?}"
+        );
         assert!(applied.applied.lock().is_empty());
 
         let (c, applied, _) = committer_stamped(Stamps {

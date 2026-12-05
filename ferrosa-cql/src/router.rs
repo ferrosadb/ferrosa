@@ -3738,7 +3738,12 @@ fn encode_commit_reads(
         }));
     }
     let names = ["[read]", "keyspace", "table", "[json]"].map(String::from);
-    let types = vec![CqlType::Int, CqlType::Varchar, CqlType::Varchar, CqlType::Varchar];
+    let types = vec![
+        CqlType::Int,
+        CqlType::Varchar,
+        CqlType::Varchar,
+        CqlType::Varchar,
+    ];
     Ok(result::encode_rows(
         &names,
         &types,
@@ -3750,7 +3755,13 @@ fn encode_commit_reads(
 
 /// The column layout `partition_to_rows_with_storage_mapping` needs for a
 /// whole-row decode of a table.
-type RowLayout = (Vec<String>, Vec<CqlType>, Vec<usize>, Vec<usize>, Vec<usize>);
+type RowLayout = (
+    Vec<String>,
+    Vec<CqlType>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<usize>,
+);
 
 fn table_row_layout(
     schema: &Schema,
