@@ -26,8 +26,8 @@
 //! Rows hash into a fixed number of buckets per table, so memory is fixed per
 //! registered table and nothing grows with traffic. A collision only makes a
 //! watermark higher than its row needs: a spurious, retryable refusal, never a
-//! missed one. Watermarks are not persisted: after a restart they start at
-//! zero (ADR-025 records this residual).
+//! missed one. Watermarks are not persisted: after a restart every one is
+//! absent (ADR-025 records this residual, t_0ed46dd2).
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
@@ -36,10 +36,35 @@ use std::sync::Arc;
 /// Buckets per table. Fixed: 1024 × 12 bytes per registered table.
 const BUCKETS: usize = 1024;
 
-/// A bucket no transaction has raised. It holds nothing back: a row no
-/// transaction touched admits every stamp, `i64::MIN` included (legacy
-/// tombstones carry it). A raise always leaves a bucket above this value.
-const UNMARKED: i64 = i64::MIN;
+/// One bucket's watermark: absent until a transaction raises it.
+///
+/// Read only through [`Mark::get`], which returns `None` for a bucket no
+/// transaction raised. An absent mark holds nothing back: a row no transaction
+/// touched admits every stamp, `i64::MIN` included (legacy tombstones carry
+/// it). There is no atomic `Option<i64>`, so absence is stored as the one raw
+/// value a raise can never write: [`Mark::raise`] lifts a raise to `i64::MIN`
+/// to `i64::MIN + 1`, which refuses a write stamped `i64::MIN` exactly as a
+/// mark at `i64::MIN` would (and `i64::MIN + 1` as well: a spurious,
+/// retryable refusal, never a missed one).
+struct Mark(AtomicI64);
+
+impl Mark {
+    const ABSENT_RAW: i64 = i64::MIN;
+
+    fn absent() -> Self {
+        Self(AtomicI64::new(Self::ABSENT_RAW))
+    }
+
+    fn get(&self) -> Option<i64> {
+        let raw = self.0.load(Ordering::SeqCst);
+        (raw != Self::ABSENT_RAW).then_some(raw)
+    }
+
+    fn raise(&self, to: i64) {
+        self.0
+            .fetch_max(to.max(Self::ABSENT_RAW + 1), Ordering::SeqCst);
+    }
+}
 
 /// What raising a watermark proved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,14 +79,14 @@ pub enum Raised {
 
 /// One table's row watermarks, in cell-timestamp units (microseconds).
 pub struct RowWatermarks {
-    marks: Box<[AtomicI64]>,
+    marks: Box<[Mark]>,
     in_flight: Box<[AtomicU32]>,
 }
 
 impl Default for RowWatermarks {
     fn default() -> Self {
         Self {
-            marks: (0..BUCKETS).map(|_| AtomicI64::new(UNMARKED)).collect(),
+            marks: (0..BUCKETS).map(|_| Mark::absent()).collect(),
             in_flight: (0..BUCKETS).map(|_| AtomicU32::new(0)).collect(),
         }
     }
@@ -109,23 +134,20 @@ impl RowWatermarks {
             table: Arc::clone(self),
             bucket: b,
         };
-        let watermark = self.marks[b].load(Ordering::SeqCst);
-        if watermark != UNMARKED && timestamp <= watermark {
-            return Err(StaleWrite {
+        match self.marks[b].get() {
+            Some(watermark) if timestamp <= watermark => Err(StaleWrite {
                 timestamp,
                 watermark,
-            });
+            }),
+            _ => Ok(guard),
         }
-        Ok(guard)
     }
 
     /// Raise `key`'s watermark to at least `to`, then report whether any write
     /// was in flight on its bucket.
     pub fn raise(&self, key: &[u8], to: i64) -> Raised {
         let b = bucket(key);
-        // Never leave the bucket UNMARKED: a raise to `i64::MIN` must still
-        // hold back a write stamped `i64::MIN`.
-        self.marks[b].fetch_max(to.max(UNMARKED + 1), Ordering::SeqCst);
+        self.marks[b].raise(to);
         if self.in_flight[b].load(Ordering::SeqCst) == 0 {
             Raised::Proven
         } else {
@@ -133,9 +155,10 @@ impl RowWatermarks {
         }
     }
 
-    /// The watermark `key` is currently held to (inspection and tests).
-    pub fn watermark(&self, key: &[u8]) -> i64 {
-        self.marks[bucket(key)].load(Ordering::SeqCst)
+    /// The watermark `key` is currently held to, `None` when no transaction
+    /// raised it (inspection and tests).
+    pub fn watermark(&self, key: &[u8]) -> Option<i64> {
+        self.marks[bucket(key)].get()
     }
 }
 
@@ -179,7 +202,7 @@ mod tests {
         let w = Arc::new(RowWatermarks::default());
         w.raise(b"k", 10);
         w.raise(b"k", 3);
-        assert_eq!(w.watermark(b"k"), 10);
+        assert_eq!(w.watermark(b"k"), Some(10));
     }
 
     #[test]
@@ -200,6 +223,7 @@ mod tests {
     #[test]
     fn an_untouched_row_admits_every_timestamp_even_the_minimum() {
         let w = Arc::new(RowWatermarks::default());
+        assert_eq!(w.watermark(b"k"), None);
         assert!(w.admit(b"k", i64::MIN).is_ok());
     }
 
