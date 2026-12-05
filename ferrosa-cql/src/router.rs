@@ -4566,6 +4566,150 @@ fn replica_write_error(state: &SharedState) -> Option<CqlError> {
     }
 }
 
+/// The "transactional table" advisory (ADR-025 point 10, FMEA CL-90): a
+/// plain write to a table carrying [`TRANSACTION_ADVISORY_EXTENSION`] must be
+/// acknowledged by replicas that intersect every quorum a transaction's read
+/// and COMMIT validation ask, or a write acknowledged by a replica those never
+/// asked escapes validation
+/// (`Ferrosa.Accord.CommitValidationCluster.oneWrite_not_serializable`).
+/// Returns the refusal for the first such write in `stmt`, `None` otherwise.
+///
+/// This is checked by EVERY coordinator, because the advisory is part of the
+/// schema each node holds (Raft-replicated on a cluster). It runs after the
+/// Accord (SERIAL) branch: a conditional write commits through Accord.
+///
+/// [`TRANSACTION_ADVISORY_EXTENSION`]: ferrosa_common::schema::TRANSACTION_ADVISORY_EXTENSION
+fn transactional_write_error(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    stmt: &Statement,
+) -> Option<CqlError> {
+    let (keyspace, table) = match stmt {
+        Statement::Insert(s) => (&s.keyspace, &s.table),
+        Statement::Update(s) => (&s.keyspace, &s.table),
+        Statement::Delete(s) => (&s.keyspace, &s.table),
+        Statement::Batch(batch) => {
+            return batch
+                .statements
+                .iter()
+                .find_map(|member| transactional_write_error(state, ctx, member));
+        }
+        _ => return None,
+    };
+    // An unresolvable keyspace is reported by the statement's own route.
+    let keyspace = resolve_keyspace(keyspace, ctx.current_keyspace).ok()?;
+    transactional_table_write_error(state, keyspace, table, ctx.consistency)
+}
+
+/// [`transactional_write_error`] for one target table.
+fn transactional_table_write_error(
+    state: &SharedState,
+    keyspace: &str,
+    table: &str,
+    consistency: ConsistencyLevel,
+) -> Option<CqlError> {
+    let snap = state.schema.snapshot();
+    let table_meta = snap.tables.get(&(keyspace.to_string(), table.to_string()))?;
+    if !ferrosa_common::schema::has_transaction_advisory(&table_meta.extensions) {
+        return None;
+    }
+    // Fail closed: an advisory table whose replication cannot be read has no
+    // quorum to check against, so the write is refused rather than admitted.
+    let strategy = match snap.keyspaces.get(keyspace).map(|km| {
+        ferrosa_cluster::ring::strategy::ReplicationStrategy::try_from(&km.replication)
+    }) {
+        Some(Ok(strategy)) => strategy,
+        Some(Err(error)) => {
+            return Some(CqlError::Invalid(format!(
+                "{keyspace}.{table} is a transactional table, but the replication of keyspace \
+                 {keyspace} cannot be read ({error}), so no write consistency can be shown to \
+                 meet QUORUM; refusing"
+            )))
+        }
+        None => {
+            return Some(CqlError::Invalid(format!(
+                "{keyspace}.{table} is a transactional table, but keyspace {keyspace} is not in \
+                 this node's schema; refusing"
+            )))
+        }
+    };
+    let reason = below_transactional_quorum(consistency, &strategy)?;
+    Some(CqlError::Invalid(format!(
+        "{keyspace}.{table} is a transactional table (a CQL transaction reads it), so a plain \
+         write to it must use QUORUM or stronger{}: {reason}. Retry at QUORUM",
+        if strategy.dc_replication_factors().values().filter(|rf| **rf > 0).count() > 1 {
+            " (QUORUM or EACH_QUORUM across data centres)"
+        } else {
+            ""
+        }
+    )))
+}
+
+/// Why `consistency` does not intersect every quorum of `strategy`, or `None`
+/// when it does (`Quorums.inter` in `Ferrosa.Accord.CommitValidationCluster`).
+///
+/// A level is strong enough when the replicas it waits for are a majority of
+/// all replicas: QUORUM, ALL, SERIAL, EACH_QUORUM (a majority in every data
+/// centre is a majority overall) and DC_QUORUM (it includes a node quorum),
+/// and ONE/TWO/THREE/LOCAL_* only when their count reaches that majority on a
+/// single data centre. Across data centres every LOCAL_* level is refused:
+/// two LOCAL_QUORUMs in different data centres share no replica.
+pub(crate) fn below_transactional_quorum(
+    consistency: ConsistencyLevel,
+    strategy: &ferrosa_cluster::ring::strategy::ReplicationStrategy,
+) -> Option<String> {
+    let total = strategy.replication_factor();
+    let quorum = total / 2 + 1;
+    let data_centres = strategy
+        .dc_replication_factors()
+        .values()
+        .filter(|rf| **rf > 0)
+        .count();
+    match consistency {
+        ConsistencyLevel::Quorum
+        | ConsistencyLevel::All
+        | ConsistencyLevel::Serial
+        | ConsistencyLevel::EachQuorum
+        | ConsistencyLevel::DcQuorum => None,
+        ConsistencyLevel::LocalQuorum
+        | ConsistencyLevel::LocalSerial
+        | ConsistencyLevel::LocalOne
+            if data_centres > 1 =>
+        {
+            Some(format!(
+                "{} waits for one data centre only, and the keyspace spans {data_centres}",
+                consistency_name(consistency)
+            ))
+        }
+        other => {
+            let waits_for = other.block_for(total);
+            (waits_for < quorum).then(|| {
+                format!(
+                    "{} waits for {waits_for} of {total} replicas, below the quorum of {quorum}",
+                    consistency_name(other)
+                )
+            })
+        }
+    }
+}
+
+/// The CQL spelling of a consistency level, for error messages.
+fn consistency_name(consistency: ConsistencyLevel) -> &'static str {
+    match consistency {
+        ConsistencyLevel::One => "ONE",
+        ConsistencyLevel::Two => "TWO",
+        ConsistencyLevel::Three => "THREE",
+        ConsistencyLevel::Quorum => "QUORUM",
+        ConsistencyLevel::All => "ALL",
+        ConsistencyLevel::LocalOne => "LOCAL_ONE",
+        ConsistencyLevel::LocalQuorum => "LOCAL_QUORUM",
+        ConsistencyLevel::EachQuorum => "EACH_QUORUM",
+        ConsistencyLevel::Serial => "SERIAL",
+        ConsistencyLevel::LocalSerial => "LOCAL_SERIAL",
+        ConsistencyLevel::DcQuorum => "DC_QUORUM",
+    }
+}
+
 fn replica_read_statement(statement: &Statement) -> bool {
     match statement {
         Statement::Select(_)
@@ -4708,6 +4852,10 @@ pub async fn route(
                 }
             }
         }
+    }
+
+    if let Some(error) = transactional_write_error(state, ctx, &stmt) {
+        return Err(error);
     }
 
     let result = match stmt {
@@ -9929,6 +10077,15 @@ pub async fn route_prepared_insert_fast(
     }
     if s.if_not_exists || s.columns.len() != s.values.len() {
         return None;
+    }
+    // CL-90: the prepared fast path bypasses `route()`, so it checks the
+    // advisory itself. An unresolvable keyspace falls back to the generic path.
+    if let Ok(keyspace) = resolve_keyspace(&s.keyspace, ctx.current_keyspace) {
+        if let Some(error) =
+            transactional_table_write_error(state, keyspace, &s.table, ctx.consistency)
+        {
+            return Some(Err(error));
+        }
     }
     if s.values
         .iter()
