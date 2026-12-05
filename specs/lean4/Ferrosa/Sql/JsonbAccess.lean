@@ -84,10 +84,12 @@ def typeOf : J → String
   | .arr _ => "array"
   | .obj _ => "object"
 
+/-- On an object, `j ? k` holds exactly when `j -> k` is not NULL. -/
 theorem has_key_iff_get (kvs : List (String × J)) (k : String) :
     hasKey (.obj kvs) k = true ↔ (getKey (.obj kvs) k).isSome = true := by
   simp [hasKey, getKey]
 
+/-- `j ->> k` is `j -> k` rendered as text. -/
 theorem get_text_is_render_get (render : J → String) (j : J) (k : String) :
     getKeyText render j k = (getKey j k).bind (renderText render) := rfl
 
@@ -103,12 +105,14 @@ theorem get_text_json_null (render : J → String) (kvs : List (String × J)) (k
     getKeyText render (.obj kvs) k = none ∧ (getKey (.obj kvs) k).isSome = true := by
   simp [getKeyText, getKey, h, renderText]
 
+/-- A key lookup on anything but an object is NULL. -/
 theorem get_scalar_none (k : String) :
     getKey .null k = none ∧ (∀ b, getKey (.bool b) k = none) ∧
     (∀ n, getKey (.num n) k = none) ∧ (∀ s, getKey (.str s) k = none) ∧
     (∀ xs, getKey (.arr xs) k = none) := by
   refine ⟨rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl⟩
 
+/-- An array index on an object is NULL. -/
 theorem index_object_none (kvs : List (String × J)) (i : Int) :
     getIndex (.obj kvs) i = none := rfl
 
@@ -122,6 +126,7 @@ theorem index_nonneg (xs : List J) (n : Nat) (h : n < xs.length) :
     getIndex (.arr xs) (n : Int) = xs[n]? := by
   simp [getIndex, resolveIndex, h]
 
+/-- `jsonb_typeof` always returns one of PostgreSQL's six type names. -/
 theorem typeof_total (j : J) :
     typeOf j ∈ ["null", "boolean", "number", "string", "array", "object"] := by
   cases j <;> simp [typeOf]

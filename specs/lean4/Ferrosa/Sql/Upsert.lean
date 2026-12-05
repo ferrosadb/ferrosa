@@ -54,6 +54,7 @@ def stepUpdate (f : V → V → V) (s : St K V) (k : K) (v : V) : Option (St K V
     | some old => some ⟨upd s.table k (f old v), k :: s.claimed, s.count + 1⟩
     | none => some ⟨upd s.table k v, k :: s.claimed, s.count + 1⟩
 
+/-- `DO NOTHING` never changes a row that already exists. -/
 theorem nothing_keeps_existing (s : St K V) (k j : K) (v r : V) (h : s.table j = some r) :
     (stepNothing s k v).table j = some r := by
   unfold stepNothing
@@ -67,20 +68,24 @@ theorem nothing_keeps_existing (s : St K V) (k j : K) (v r : V) (h : s.table j =
       · subst hj; rw [h] at hk; exact absurd hk (by simp)
       · simp [hj, h]
 
+/-- `DO NOTHING` inserts a proposed row whose key has no row and was not claimed earlier in the statement. -/
 theorem nothing_inserts_fresh (s : St K V) (k : K) (v : V)
     (hc : k ∉ s.claimed) (ht : s.table k = none) :
     (stepNothing s k v).table k = some v := by
   simp [stepNothing, hc, ht, upd]
 
+/-- `DO UPDATE` writes `f old excluded`: the update sees the existing row and counts once. -/
 theorem update_sees_old (f : V → V → V) (s : St K V) (k : K) (v old : V)
     (hc : k ∉ s.claimed) (ht : s.table k = some old) :
     stepUpdate f s k v = some ⟨upd s.table k (f old v), k :: s.claimed, s.count + 1⟩ := by
   simp [stepUpdate, hc, ht]
 
+/-- A second proposed row for a key already claimed in the same `DO UPDATE` fails the statement (21000). -/
 theorem update_twice_fails (f : V → V → V) (s : St K V) (k : K) (v : V)
     (hc : k ∈ s.claimed) : stepUpdate f s k v = none := by
   simp [stepUpdate, hc]
 
+/-- A proposed row changes no other key's row, under either action. -/
 theorem step_other_keys (f : V → V → V) (s : St K V) (k j : K) (v : V) (hj : j ≠ k) :
     (stepNothing s k v).table j = s.table j ∧
       ∀ s', stepUpdate f s k v = some s' → s'.table j = s.table j := by
@@ -97,6 +102,7 @@ theorem step_other_keys (f : V → V → V) (s : St K V) (k j : K) (v : V) (hj :
     · exact absurd h (by simp)
     · split at h <;> (cases h; simp [upd, hj])
 
+/-- A row skipped by `DO NOTHING` does not count toward the command tag. -/
 theorem nothing_counts_only_inserts (s : St K V) (k : K) (v r : V)
     (ht : s.table k = some r) : (stepNothing s k v).count = s.count := by
   unfold stepNothing

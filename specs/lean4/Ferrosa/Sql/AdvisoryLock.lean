@@ -51,9 +51,11 @@ abbrev State := Key → Option Hold
 def upd (st : State) (k : Key) (v : Option Hold) : State :=
   fun k' => if k' = k then v else st k'
 
+/-- Writing `v` at `k` and reading `k` back gives `v`. -/
 @[simp] theorem upd_same (st : State) (k : Key) (v : Option Hold) : upd st k v k = v := by
   simp [upd]
 
+/-- Writing at `k` leaves every other key's hold unchanged. -/
 @[simp] theorem upd_other (st : State) (k k' : Key) (v : Option Hold) (h : k' ≠ k) :
     upd st k v k' = st k' := by
   simp [upd, h]
@@ -87,6 +89,7 @@ def release (st : State) (s : Session) : State :=
 /-- Well-formed: a recorded hold has a positive count. -/
 def WF (st : State) : Prop := ∀ k h, st k = some h → 0 < h.count
 
+/-- When `pg_advisory_lock` may proceed (the key is free or already ours), it does exactly what a successful `pg_advisory_try_lock` does. -/
 theorem lock_is_successful_try (st : State) (s : Session) (k : Key) (_h : lockEnabled st s k) :
     lock st s k = (tryLock st s k).2 := rfl
 
@@ -127,6 +130,7 @@ def unlockN (s : Session) (k : Key) : Nat → State → State
   | 0, st => st
   | n + 1, st => unlockN s k n (unlock st s k).2
 
+/-- Locking a key the session already holds `c + 1` times, `n` more times, leaves it held `c + 1 + n` times (re-entrancy counts). -/
 theorem lockN_count (s : Session) (k : Key) :
     ∀ (n c : Nat) (st : State), st k = some ⟨s, c + 1⟩ →
       lockN s k n st k = some ⟨s, c + 1 + n⟩
@@ -140,6 +144,7 @@ theorem lockN_count (s : Session) (k : Key) :
     congr 2
     omega
 
+/-- A session holding a key `n > 0` times frees it after exactly `n` unlocks. -/
 theorem unlockN_count (s : Session) (k : Key) :
     ∀ (n : Nat) (st : State), st k = some ⟨s, n⟩ → 0 < n → unlockN s k n st k = none
   | 0, _, _, hpos => absurd hpos (Nat.lt_irrefl 0)
@@ -211,6 +216,7 @@ theorem release_keeps_others (st : State) (s : Session) (k : Key) (h : Hold)
     (hk : st k = some h) (hne : h.owner ≠ s) : release st s k = some h := by
   simp [release, hk, hne]
 
+/-- A try-lock keeps every hold's count positive (well-formedness). -/
 theorem tryLock_preserves_wf (st : State) (s : Session) (k : Key) (hw : WF st) :
     WF (tryLock st s k).2 := by
   intro k' h' hk'
@@ -230,6 +236,7 @@ theorem tryLock_preserves_wf (st : State) (s : Session) (k : Key) (hw : WF st) :
       · rw [upd_other _ _ _ _ e] at hk'; exact hw k' h' hk'
     · simp only [ho, ↓reduceIte] at hk'; exact hw k' h' hk'
 
+/-- An unlock keeps every hold's count positive: the last unlock removes the hold rather than leaving a zero count. -/
 theorem unlock_preserves_wf (st : State) (s : Session) (k : Key) (hw : WF st) :
     WF (unlock st s k).2 := by
   intro k' h' hk'
@@ -248,6 +255,7 @@ theorem unlock_preserves_wf (st : State) (s : Session) (k : Key) (hw : WF st) :
       · rw [upd_other _ _ _ _ e] at hk'; exact hw k' h' hk'
     · simp only [ho, ↓reduceIte] at hk'; exact hw k' h' hk'
 
+/-- Releasing a session's holds on disconnect keeps the state well-formed. -/
 theorem release_preserves_wf (st : State) (s : Session) (hw : WF st) : WF (release st s) := by
   intro k h hk
   unfold release at hk

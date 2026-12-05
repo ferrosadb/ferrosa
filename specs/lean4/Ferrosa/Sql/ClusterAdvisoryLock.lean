@@ -63,7 +63,12 @@ def upd (st : Locks) (k : Key) (v : Option LockRow) : Locks :=
 def cas (st : Locks) (k : Key) (expected new : Option LockRow) : Bool × Locks :=
   if st k = expected then (true, upd st k new) else (false, st)
 
-/-! ## 1. The CAS layer -/
+/-! ## 1. The CAS layer
+
+  Every change to a lock row is one compare-and-set against the row as read, so
+  two nodes racing for the same key cannot both apply: the loser's expected row
+  is stale and its write is refused.
+-/
 
 /-- `pg_try_advisory_lock` as the engine issues it: read the row, then CAS. -/
 def tryLock (st : Locks) (o : Owner) (k : Key) : Bool × Locks :=
@@ -79,10 +84,12 @@ def unlock (st : Locks) (o : Owner) (k : Key) : Bool × Locks :=
       cas st k (some r) (if r.count ≤ 1 then none else some ⟨o, r.count - 1⟩)
     else (false, st)
 
+/-- A compare-and-set against a row that has changed applies nothing and reports failure. -/
 theorem cas_stale_fails (st : Locks) (k : Key) (e n : Option LockRow) (h : st k ≠ e) :
     cas st k e n = (false, st) := by
   simp [cas, h]
 
+/-- A compare-and-set against the row as read applies the new row and reports success. -/
 theorem cas_fresh_applies (st : Locks) (k : Key) (e n : Option LockRow) (h : st k = e) :
     cas st k e n = (true, upd st k n) := by
   simp [cas, h]
@@ -122,6 +129,7 @@ theorem unlock_other_noop (st : Locks) (o : Owner) (k : Key) (r : LockRow)
 def takeover (st : Locks) (k : Key) (seen : LockRow) (o : Owner) : Bool × Locks :=
   cas st k (some seen) (some ⟨o, 1⟩)
 
+/-- A takeover applies only if the row is still the one the contender saw; any change in between makes it fail. -/
 theorem takeover_needs_unchanged (st : Locks) (k : Key) (seen : LockRow) (o : Owner)
     (h : st k ≠ some seen) : takeover st k seen o = (false, st) :=
   cas_stale_fails st k _ _ h

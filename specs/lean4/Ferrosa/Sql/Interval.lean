@@ -55,19 +55,23 @@ def sub (t : Int) (i : Iv) : Int := t - span i
 /-- PostgreSQL's comparison key for an interval (months are 30 days). -/
 def cmpKey (months : Int) (i : Iv) : Int := (months * 30 + i.days) * dayMicros + i.micros
 
+/-- Negating an interval negates its span. -/
 theorem span_neg (i : Iv) : span (neg i) = - span i := by
   simp only [span, neg]
   rw [Int.neg_mul]
   omega
 
+/-- `t - i` is `t + (-i)`. -/
 theorem sub_is_add_neg (t : Int) (i : Iv) : sub t i = add t (neg i) := by
   simp only [sub, add, span_neg]
   omega
 
+/-- Adding then subtracting the same interval returns the original timestamp. -/
 theorem add_sub_cancel (t : Int) (i : Iv) : sub (add t i) i = t := by
   simp only [sub, add]
   omega
 
+/-- Subtracting a positive interval moves a timestamp strictly earlier (`t - i < t`). -/
 theorem sub_pos_lt (t : Int) (i : Iv) (h : 0 < span i) : sub t i < t := by
   simp only [sub]
   omega
@@ -83,6 +87,7 @@ theorem days_positive (n : Int) (h : 0 < n) : 0 < span ⟨n, 0⟩ := by
   simp only [span, dayMicros]
   omega
 
+/-- Adding a positive number of days strictly increases an interval's comparison key. -/
 theorem cmp_key_monotone_days (m : Int) (i : Iv) (d : Int) (h : 0 < d) :
     cmpKey m i < cmpKey m ⟨i.days + d, i.micros⟩ := by
   simp only [cmpKey, dayMicros]

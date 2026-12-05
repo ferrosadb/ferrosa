@@ -35,10 +35,12 @@ def rowAt (arrays : List (List V)) (i : Nat) : List (Option V) :=
 def unnest (arrays : List (List V)) : List (List (Option V) × Nat) :=
   (List.range (maxLen arrays)).map (fun i => (rowAt arrays i, i + 1))
 
+/-- UNNEST yields exactly as many rows as its longest array. -/
 theorem rows_length (arrays : List (List V)) :
     (unnest arrays).length = maxLen arrays := by
   simp [unnest]
 
+/-- Row `i`, column `j` is element `i` of array `j`, or NULL past that array's end. -/
 theorem cell_is_element (arrays : List (List V)) (i j : Nat)
     (hi : i < maxLen arrays) (hj : j < arrays.length) :
     ∃ row, (unnest arrays)[i]? = some row ∧ row.1[j]? = some (arrays[j][i]?) := by
@@ -46,10 +48,12 @@ theorem cell_is_element (arrays : List (List V)) (i j : Nat)
   · simp [unnest, hi]
   · simp [rowAt, hj]
 
+/-- `WITH ORDINALITY` gives row `i` the ordinal `i + 1`. -/
 theorem ordinal_is_one_based (arrays : List (List V)) (i : Nat) (hi : i < maxLen arrays) :
     ((unnest arrays)[i]?).map Prod.snd = some (i + 1) := by
   simp [unnest, hi]
 
+/-- UNNEST of a single array yields its elements, one per row, in order. -/
 theorem single_array_roundtrip (a : List V) :
     (unnest [a]).map (fun r => r.1) = a.map (fun v => [some v]) := by
   apply List.ext_getElem
