@@ -150,6 +150,25 @@ slow-timeout = { period = "600s", terminate-after = 1 }
 filter = "binary(adjacency_deploy_heal) and test(slow::deploy_heal_at_memory_cluster_scale)"
 threads-required = "num-test-threads"
 
+# `leadership_handoff` asserts an 8.4s hand-off budget and drives a real raft
+# cluster through multi-second leader transfers. Measured (2026-12-05, PR #711):
+# under a QoS-clamped runtime the whole tokio poller went unpolled for ~6s (an
+# 800ms timer fired at +5.9s) and 2 of 28 runs could not reach a second voter.
+# No loop inside an 8.4s budget survives a 6s stall -- the test's own doc comment
+# records this at `hand_off_that_no_voter_can_win_fails_by_name`.
+#
+# The tell that this was scheduling and not a raft regression: #711 changed no
+# raft file, 11,448 of 11,449 tests passed, and the binary is green in isolation,
+# under 24 CPU burners, and in the full 2,141-test cluster run in parallel. It
+# fails only on the runner that clamps QoS.
+#
+# Every comparable binary already carries a group (sidecar_memory_bound,
+# accord::perf, bulk_write_stability, adjacency_deploy_heal); this one was added
+# without one. `timing-sensitive` is the group that exists for exactly this.
+[[profile.default.overrides]]
+filter = "binary(leadership_handoff)"
+test-group = "timing-sensitive"
+
 [profile.default]
 # A test that hangs must not hang CI. This is a backstop, not a budget: normal
 # tests finish in milliseconds, and the overrides above carry the real limits.
