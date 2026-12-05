@@ -1038,54 +1038,7 @@ impl StorageEngineConfig {
     /// — including the auth-rollout coverage in
     /// `ferrosa-cql/tests/auth_warn_mode.rs` — can construct the same
     /// shape without duplicating every field.
-    /// Raise this PROCESS's soft `RLIMIT_NOFILE` floor, once, for a test run.
-    ///
-    /// A `cargo test` binary runs every test as a thread of ONE process, so the
-    /// soft limit is shared by 1800+ concurrent fixtures rather than being
-    /// per-test. Measured on the cluster suite: peak ~440 open fds at 18 test
-    /// threads, oscillating (153 -> 436 -> 226 -> 196 -> 62 -> 0) and ending at
-    /// zero, so the requirement is a CONCURRENCY floor with headroom, not an
-    /// unbounded or leaking need.
-    ///
-    /// macOS inherits a 256 default into a new login session, which the suite
-    /// exceeds and then fails with `TooManyOpenFiles` from whichever fixture
-    /// happened to be opening a tempdir — an error that names the victim, not
-    /// the cause, and has been misread as a product regression.
-    ///
-    /// Raising it here rather than in a shell (`ulimit -n 8192`) makes the suite
-    /// self-sufficient: it must pass for someone who has not read a README. It
-    /// raises ONLY when the current soft limit is below the floor, so a caller
-    /// that deliberately set a tighter limit (or a CI runner that set it
-    /// higher) is left alone, and it never lowers anything.
-    fn raise_test_fd_floor() {
-        /// Headroom over the measured ~440 peak so a slower machine with more
-        /// interleaved fixtures does not hit the ceiling. Not a target: the
-        /// soft limit is an allowance, and nothing here opens 8192 files.
-        const FLOOR: u64 = 8192;
-
-        #[cfg(unix)]
-        {
-            // SAFETY: getrlimit/setrlimit with an initialized rlimit for a fixed
-            // resource is sound; no pointers escape and the struct is local.
-            unsafe {
-                let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-                if libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) != 0 {
-                    return;
-                }
-                let mut limit = limit.assume_init();
-                if limit.rlim_cur >= FLOOR {
-                    return;
-                }
-                // Clamp to the HARD limit: raising past it fails with EPERM and
-                // would leave the process worse off than the default.
-                limit.rlim_cur = FLOOR.min(limit.rlim_max);
-                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
-            }
-        }
-    }
-
     pub fn test_config(dir: &Path) -> Self {
-        Self::raise_test_fd_floor();
         Self {
             commit_log: CommitLogConfig::test_config(dir),
             compaction: CompactionConfig::from_env(dir.join("compaction")),
@@ -42768,37 +42721,6 @@ mod storage_schema_persist_tests {
             disk_time <= bound,
             "{CREATES} serial CREATEs beside {FLUSHERS} flushers took {elapsed:?}, of which \
              {disk_time:?} ({writes} writes) on snapshot writes; bound {bound:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod fd_floor_tests {
-    //! The suite must be runnable without a shell ritual.
-
-    /// After a test fixture has been built, the process's soft fd limit is at
-    /// least the concurrency floor. Measured peak was ~440 at 18 test threads;
-    /// the macOS login default of 256 is what made 1873 parallel fixtures fail
-    /// with `TooManyOpenFiles`.
-    #[test]
-    #[cfg(unix)]
-    fn a_test_fixture_leaves_room_for_the_rest_of_the_suite() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let _ = super::StorageEngineConfig::test_config(dir.path());
-
-        // SAFETY: getrlimit on a fixed resource with an owned, initialized
-        // rlimit struct.
-        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) };
-        assert_eq!(rc, 0, "getrlimit must succeed on unix");
-        // SAFETY: guarded by the successful getrlimit return code.
-        let limit = unsafe { limit.assume_init() };
-
-        assert!(
-            limit.rlim_cur >= 1024,
-            "a test run leaves the process {} fds, which the cluster suite exceeds; \
-             fixtures must raise the floor (measured peak ~440 at 18 threads)",
-            limit.rlim_cur
         );
     }
 }
