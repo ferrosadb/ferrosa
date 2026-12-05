@@ -261,7 +261,7 @@ fn scan(
                 .iter()
                 .map(|e| unnest_items(eval(e, &env)?))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(computed(zip_longest(&arrays, *ordinality)))
+            Ok(Box::new(zip_longest(arrays, *ordinality).map(Ok)))
         }
     }
 }
@@ -283,21 +283,20 @@ fn unnest_items(v: Value) -> Result<Vec<Value>, ExecError> {
 }
 
 /// Row `i` holds element `i` of every array, NULL past an array's end, then the
-/// 1-based ordinal when asked (`Unnest.lean`).
-fn zip_longest(arrays: &[Vec<Value>], ordinality: bool) -> Vec<Row> {
+/// 1-based ordinal when asked (`Unnest.lean`). Rows are produced lazily: only the
+/// argument arrays (already evaluated values) are held, never the zipped rows.
+fn zip_longest(arrays: Vec<Vec<Value>>, ordinality: bool) -> impl Iterator<Item = Row> + Send {
     let n = arrays.iter().map(Vec::len).max().unwrap_or(0);
-    (0..n)
-        .map(|i| {
-            let mut row: Vec<Value> = arrays
-                .iter()
-                .map(|a| a.get(i).cloned().unwrap_or(Value::Null))
-                .collect();
-            if ordinality {
-                row.push(Value::Int(i as i64 + 1));
-            }
-            Row(row)
-        })
-        .collect()
+    (0..n).map(move |i| {
+        let mut row: Vec<Value> = arrays
+            .iter()
+            .map(|a| a.get(i).cloned().unwrap_or(Value::Null))
+            .collect();
+        if ordinality {
+            row.push(Value::Int(i as i64 + 1));
+        }
+        Row(row)
+    })
 }
 
 /// Evaluate `f` over `row`, lending the row to subqueries when the query needs
