@@ -36,6 +36,11 @@ use std::sync::Arc;
 /// Buckets per table. Fixed: 1024 × 12 bytes per registered table.
 const BUCKETS: usize = 1024;
 
+/// A bucket no transaction has raised. It holds nothing back: a row no
+/// transaction touched admits every stamp, `i64::MIN` included (legacy
+/// tombstones carry it). A raise always leaves a bucket above this value.
+const UNMARKED: i64 = i64::MIN;
+
 /// What raising a watermark proved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Raised {
@@ -56,7 +61,7 @@ pub struct RowWatermarks {
 impl Default for RowWatermarks {
     fn default() -> Self {
         Self {
-            marks: (0..BUCKETS).map(|_| AtomicI64::new(i64::MIN)).collect(),
+            marks: (0..BUCKETS).map(|_| AtomicI64::new(UNMARKED)).collect(),
             in_flight: (0..BUCKETS).map(|_| AtomicU32::new(0)).collect(),
         }
     }
@@ -105,7 +110,7 @@ impl RowWatermarks {
             bucket: b,
         };
         let watermark = self.marks[b].load(Ordering::SeqCst);
-        if timestamp <= watermark {
+        if watermark != UNMARKED && timestamp <= watermark {
             return Err(StaleWrite {
                 timestamp,
                 watermark,
@@ -118,7 +123,9 @@ impl RowWatermarks {
     /// was in flight on its bucket.
     pub fn raise(&self, key: &[u8], to: i64) -> Raised {
         let b = bucket(key);
-        self.marks[b].fetch_max(to, Ordering::SeqCst);
+        // Never leave the bucket UNMARKED: a raise to `i64::MIN` must still
+        // hold back a write stamped `i64::MIN`.
+        self.marks[b].fetch_max(to.max(UNMARKED + 1), Ordering::SeqCst);
         if self.in_flight[b].load(Ordering::SeqCst) == 0 {
             Raised::Proven
         } else {
@@ -186,6 +193,22 @@ mod tests {
         );
         drop(admitted);
         assert_eq!(w.raise(b"k", 10), Raised::Proven);
+    }
+
+    /// A row no transaction touched holds no write back, whatever its stamp:
+    /// legacy data carries `i64::MIN` tombstones (legacy_ns_compat_tests).
+    #[test]
+    fn an_untouched_row_admits_every_timestamp_even_the_minimum() {
+        let w = Arc::new(RowWatermarks::default());
+        assert!(w.admit(b"k", i64::MIN).is_ok());
+    }
+
+    #[test]
+    fn a_raise_to_the_minimum_still_holds_a_write_stamped_at_it() {
+        let w = Arc::new(RowWatermarks::default());
+        assert_eq!(w.raise(b"k", i64::MIN), Raised::Proven);
+        assert!(w.admit(b"k", i64::MIN).is_err());
+        assert!(w.admit(b"k", i64::MIN + 2).is_ok());
     }
 
     #[test]
