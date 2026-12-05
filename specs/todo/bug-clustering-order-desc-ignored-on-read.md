@@ -146,5 +146,18 @@ emitted, and a resumed page re-reads the partition it stopped in and skips the
 delivered prefix. Removing that needs a reverse-order storage read (a reversed
 slice in the SSTable row index); that is follow-up work.
 
-Not covered by this fix: secondary-index result streams keep index order (their
-cursor is an index row position), and geo reads are unchanged.
+Not covered by this fix: geo reads are unchanged.
+
+## Follow-ups (branch `fix/clustering-order-followups`)
+
+- Secondary-index reads (t_9d61cfdc): the single-index, intersection and
+  keyed in-partition arms apply the declared order. A non-ascending table's
+  index page resumes by reopening the cursor's partition
+  (`ClusteringReadOrder::index_resume_position`). Tests are in
+  `ferrosa-cql/src/router/tests/clustering_order_index.rs`.
+- Restart (t_25bab77a): `clustering_order_restart.rs` covers write, flush,
+  shutdown, reopen from `schema.json` and commit-log replay, then a
+  newest-first read.
+- Signed numeric clustering keys sort by bytes: see
+  `bug-signed-clustering-keys-sort-bytewise.md` (t_8f93be9a). It is red and
+  not fixed, because the fix changes on-disk order.

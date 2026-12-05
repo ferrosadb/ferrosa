@@ -14,6 +14,8 @@ use arc_swap::ArcSwap;
 use ferrosa_index::{IndexKey, RowPosition};
 use parking_lot::Mutex;
 
+use crate::index::PostingOrder;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Color {
     Red,
@@ -110,20 +112,25 @@ impl Iterator for PostingListRange {
 pub struct MemtableIndex {
     root: ArcSwap<Option<Arc<Node>>>,
     write_lock: Mutex<()>,
-}
-
-impl Default for MemtableIndex {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// The order each key's postings are kept in: the table's
+    /// [`PostingOrder`], shared with its sidecars so the two merge and
+    /// resume consistently (t_81752c74).
+    order: PostingOrder,
 }
 
 impl MemtableIndex {
-    pub fn new() -> Self {
+    /// An empty index of a table whose postings are ordered by `order`.
+    pub fn new(order: PostingOrder) -> Self {
         Self {
             root: ArcSwap::from_pointee(None),
             write_lock: Mutex::new(()),
+            order,
         }
+    }
+
+    /// The order this index keeps each key's postings in.
+    pub fn order(&self) -> &PostingOrder {
+        &self.order
     }
 
     /// Insert a key-value pair. Produces a new root via path-copying.
@@ -132,7 +139,7 @@ impl MemtableIndex {
         let _guard = self.write_lock.lock();
         let current_root = self.root.load();
         let current: Option<Arc<Node>> = (**current_root).clone();
-        let new_root = Self::insert_node(current, key, pos);
+        let new_root = Self::insert_node(&self.order, current, key, pos);
         // Force root to black (Okasaki invariant)
         let blackened = Arc::new(Node {
             color: Color::Black,
@@ -282,7 +289,12 @@ impl MemtableIndex {
 
     // -- Private helpers --
 
-    fn insert_node(node: Option<Arc<Node>>, key: IndexKey, pos: RowPosition) -> Arc<Node> {
+    fn insert_node(
+        order: &PostingOrder,
+        node: Option<Arc<Node>>,
+        key: IndexKey,
+        pos: RowPosition,
+    ) -> Arc<Node> {
         match node {
             None => Arc::new(Node {
                 color: Color::Red,
@@ -293,7 +305,7 @@ impl MemtableIndex {
             }),
             Some(n) => match key.cmp(&n.key) {
                 std::cmp::Ordering::Less => {
-                    let new_left = Self::insert_node(n.left.clone(), key, pos);
+                    let new_left = Self::insert_node(order, n.left.clone(), key, pos);
                     Self::balance(
                         n.color,
                         n.key.clone(),
@@ -303,7 +315,7 @@ impl MemtableIndex {
                     )
                 }
                 std::cmp::Ordering::Greater => {
-                    let new_right = Self::insert_node(n.right.clone(), key, pos);
+                    let new_right = Self::insert_node(order, n.right.clone(), key, pos);
                     Self::balance(
                         n.color,
                         n.key.clone(),
@@ -316,9 +328,14 @@ impl MemtableIndex {
                     // Same key: insert the position in row order, once. Ordered
                     // postings let an index read merge this list with the
                     // sidecars' and resume from a cursor holding nothing but
-                    // the previous row (t_50c8bc7d). A rewrite of a row posts
-                    // the same position again, which is not a second match.
-                    let Err(at) = n.values.binary_search(&pos) else {
+                    // the previous row (t_50c8bc7d). Row order is the table's
+                    // typed posting order, never raw clustering bytes
+                    // (t_81752c74). A rewrite of a row posts the same
+                    // position again, which is not a second match.
+                    let Err(at) = n
+                        .values
+                        .binary_search_by(|probe| order.owned_rows(probe, &pos))
+                    else {
                         return n;
                     };
                     let mut new_values = n.values.clone();
@@ -593,11 +610,32 @@ mod tests {
         }
     }
 
+    /// A key's postings are kept in the table's TYPED order: signed `int`
+    /// clustering keys by value, not by bytes (t_81752c74). Negative control:
+    /// the same inserts under a raw-byte order come back `-1` after `1`.
+    #[test]
+    fn postings_are_kept_in_typed_clustering_order() {
+        let ints = PostingOrder::new(&ferrosa_common::ClusteringComparator::from_types(["int"]));
+        let walk = |order: PostingOrder| {
+            let index = MemtableIndex::new(order);
+            for ck in [300i32, -1, 0, -5, 1, -1] {
+                index.insert(IndexKey(b"k".to_vec()), pos(b"p", &ck.to_be_bytes()));
+            }
+            index
+                .lookup(&IndexKey(b"k".to_vec()))
+                .into_iter()
+                .map(|p| i32::from_be_bytes(p.clustering_key.as_slice().try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(walk(ints), [-5, -1, 0, 1, 300]);
+        assert_eq!(walk(PostingOrder::raw_bytes()), [0, 1, 300, -5, -1]);
+    }
+
     /// The lazy range walk yields exactly what `range` collects, in the same
     /// order, and a walk opened before an insert does not see it.
     #[test]
     fn posting_lists_in_range_matches_range_and_holds_its_snapshot() {
-        let index = MemtableIndex::new();
+        let index = MemtableIndex::new(PostingOrder::opaque_bytes());
         for key in 0u8..64 {
             for row in 0u8..3 {
                 index.insert(IndexKey(vec![key]), pos(&[row], &[key]));
@@ -632,7 +670,7 @@ mod tests {
 
     #[test]
     fn insert_and_lookup_roundtrip() {
-        let index = MemtableIndex::new();
+        let index = MemtableIndex::new(PostingOrder::opaque_bytes());
         let key = IndexKey(b"alice".to_vec());
         let row = pos(b"pk1", b"ck1");
 
@@ -650,7 +688,7 @@ mod tests {
     /// must not post it twice.
     #[test]
     fn a_keys_postings_are_kept_in_row_order_and_unique() {
-        let index = MemtableIndex::new();
+        let index = MemtableIndex::new(PostingOrder::opaque_bytes());
         let key = IndexKey(b"tenant-a".to_vec());
         for row in [
             pos(b"pk3", b""),
@@ -680,14 +718,14 @@ mod tests {
 
     #[test]
     fn lookup_missing_key_returns_empty() {
-        let index = MemtableIndex::new();
+        let index = MemtableIndex::new(PostingOrder::opaque_bytes());
         let results = index.lookup(&IndexKey(b"ghost".to_vec()));
         assert!(results.is_empty());
     }
 
     #[test]
     fn multiple_rows_same_key() {
-        let index = MemtableIndex::new();
+        let index = MemtableIndex::new(PostingOrder::opaque_bytes());
         let key = IndexKey(b"shared".to_vec());
 
         index.insert(key.clone(), pos(b"pk1", b"ck1"));
@@ -702,7 +740,7 @@ mod tests {
 
     #[test]
     fn range_query_returns_correct_subset() {
-        let index = MemtableIndex::new();
+        let index = MemtableIndex::new(PostingOrder::opaque_bytes());
         index.insert(IndexKey(b"aaa".to_vec()), pos(b"pk1", b"ck1"));
         index.insert(IndexKey(b"bbb".to_vec()), pos(b"pk2", b"ck2"));
         index.insert(IndexKey(b"ccc".to_vec()), pos(b"pk3", b"ck3"));
@@ -716,14 +754,14 @@ mod tests {
 
     #[test]
     fn empty_tree_range_returns_empty() {
-        let index = MemtableIndex::new();
+        let index = MemtableIndex::new(PostingOrder::opaque_bytes());
         let results = index.range(&IndexKey(b"a".to_vec()), &IndexKey(b"z".to_vec()));
         assert!(results.is_empty());
     }
 
     #[test]
     fn iter_returns_all_entries_sorted() {
-        let index = MemtableIndex::new();
+        let index = MemtableIndex::new(PostingOrder::opaque_bytes());
         index.insert(IndexKey(b"ccc".to_vec()), pos(b"pk3", b"ck3"));
         index.insert(IndexKey(b"aaa".to_vec()), pos(b"pk1", b"ck1"));
         index.insert(IndexKey(b"bbb".to_vec()), pos(b"pk2", b"ck2"));
@@ -739,7 +777,7 @@ mod tests {
     #[test]
     fn insert_is_persistent_original_unchanged() {
         // Core FP invariant: insert returns a new tree, original is unchanged
-        let index = MemtableIndex::new();
+        let index = MemtableIndex::new(PostingOrder::opaque_bytes());
         index.insert(IndexKey(b"first".to_vec()), pos(b"pk1", b"ck1"));
 
         // Take a snapshot of the current root
@@ -773,7 +811,7 @@ mod concurrent_tests {
 
     #[test]
     fn concurrent_read_write_10_threads() {
-        let index = Arc::new(MemtableIndex::new());
+        let index = Arc::new(MemtableIndex::new(PostingOrder::opaque_bytes()));
         let num_threads = 10;
         let inserts_per_thread = 100;
 
@@ -823,7 +861,7 @@ mod concurrent_tests {
 
     #[test]
     fn concurrent_stress_10_writers_10_readers() {
-        let index = Arc::new(MemtableIndex::new());
+        let index = Arc::new(MemtableIndex::new(PostingOrder::opaque_bytes()));
         let barrier = Arc::new(std::sync::Barrier::new(20));
 
         let writers: Vec<_> = (0..10)

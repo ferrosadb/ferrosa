@@ -123,7 +123,8 @@ pub fn generate(seed: u64) -> Corpus {
             if rows.is_empty() {
                 continue;
             }
-            rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+            let order = ferrosa_common::ClusteringComparator::for_schema(&schema());
+            rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
             partitions.push(Partition {
                 key: DecoratedKey::new(PartitionKey::new(format!("k{k:02}").into_bytes())),
                 deletion: DeletionTime::LIVE,

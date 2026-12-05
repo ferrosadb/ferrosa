@@ -59,7 +59,10 @@ fn partition(rows: Vec<Row>) -> Partition {
 fn compaction_reconciliation_retains_storage() {
     let mut p = partition((0..512).rev().map(row).collect());
     let before = events();
-    merge::ensure_partition_rows_sorted(&mut p);
+    merge::ensure_partition_rows_sorted(
+        &mut p,
+        &ferrosa_common::ClusteringComparator::from_types(["blob"]),
+    );
     let folding = events() - before;
     assert!(p
         .rows

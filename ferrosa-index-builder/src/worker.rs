@@ -60,6 +60,12 @@ pub struct BuildRequest {
     /// (deserializes to `None`) for every other index type.
     #[serde(default)]
     pub filter_predicate: Option<ferrosa_index::FilterPredicate>,
+    /// The table's clustering column types, in key order. The sidecar's
+    /// postings are sorted in the typed order they define (sidecar v3,
+    /// t_81752c74). A node that omits the field predates v3 and could not
+    /// read the file this builder writes, so such a request is refused.
+    #[serde(default)]
+    pub clustering_types: Option<Vec<String>>,
 }
 
 /// Response returned from a completed build.
@@ -322,6 +328,7 @@ impl WorkerPool {
 
         // Build the index using LocalBackend (blocking — run on a thread).
         let job = build_job(req)?;
+        let posting_order = job.posting_order();
 
         let job_dir_clone = job_dir.clone();
         let build_result = tokio::task::spawn_blocking(move || {
@@ -342,7 +349,7 @@ impl WorkerPool {
             let sidecar_filename = format!("{}-{index_name}.sidecar", req.sstable_id);
             let local_sidecar = job_dir.join(&sidecar_filename);
 
-            SidecarWriter::write(&local_sidecar, entries)
+            SidecarWriter::write(&local_sidecar, entries, &posting_order)
                 .map_err(|e| format!("write sidecar: {e}"))?;
 
             let sidecar_bytes = tokio::fs::read(&local_sidecar)
@@ -404,6 +411,12 @@ impl BuildRequest {
 /// the HTTP path.
 fn build_job(req: &BuildRequest) -> Result<IndexBuildJob, String> {
     let index_type = parse_index_type(&req.index_type)?;
+    let clustering_types = req.clustering_types.clone().ok_or_else(|| {
+        "build request has no clustering_types: the requesting node predates sidecar \
+         format v3 (typed posting order) and could not read the sidecar this builder \
+         writes; upgrade the node"
+            .to_string()
+    })?;
     Ok(IndexBuildJob {
         sstable_id: req.sstable_id.clone(),
         index_name: req.index_name.clone(),
@@ -415,6 +428,7 @@ fn build_job(req: &BuildRequest) -> Result<IndexBuildJob, String> {
         clustering_source: req.clustering_source,
         partition_key_source: req.partition_key_source,
         filter_predicate: req.filter_predicate.clone(),
+        clustering_types,
     })
 }
 
@@ -480,6 +494,7 @@ mod tests {
             "index_type": "filtered",
             "s3_endpoint": "memory://",
             "s3_bucket": "b",
+            "clustering_types": ["blob"],
             "table": ["ks", "tbl"],
             "column_position": 0,
             "priority": "normal",
@@ -504,6 +519,7 @@ mod tests {
             "index_type": "btree",
             "s3_endpoint": "memory://",
             "s3_bucket": "b",
+            "clustering_types": ["blob"],
             "table": ["ks", "tbl"],
             "column_position": 0,
             "priority": "normal",
@@ -512,6 +528,36 @@ mod tests {
         assert!(req.filter_predicate.is_none());
         let job = build_job(&req).unwrap();
         assert!(job.filter_predicate.is_none());
+    }
+
+    /// The clustering types reach the job, whose posting order sorts signed
+    /// `int` keys by value (sidecar v3, t_81752c74); a request without them
+    /// comes from a node that cannot read v3 and is refused, not built in a
+    /// guessed order.
+    #[test]
+    fn build_request_threads_clustering_types_and_refuses_their_absence() {
+        let mut json = serde_json::json!({
+            "job_id": "job-1",
+            "sstable_id": "gen-1",
+            "index_name": "v_idx",
+            "index_type": "btree",
+            "table": ["ks", "tbl"],
+            "column_position": 0,
+            "priority": "normal",
+            "clustering_types": ["int"],
+        });
+        let req: BuildRequest = serde_json::from_value(json.clone()).unwrap();
+        let job = build_job(&req).unwrap();
+        assert_eq!(job.clustering_types, ["int"]);
+        assert!(job
+            .posting_order()
+            .clustering_keys(&(-1i32).to_be_bytes(), &1i32.to_be_bytes())
+            .is_lt());
+
+        json.as_object_mut().unwrap().remove("clustering_types");
+        let old: BuildRequest = serde_json::from_value(json).unwrap();
+        let error = build_job(&old).unwrap_err();
+        assert!(error.contains("clustering_types"), "{error}");
     }
 
     #[test]
@@ -523,6 +569,7 @@ mod tests {
             "index_type": "btree",
             "s3_endpoint": "memory://",
             "s3_bucket": "b",
+            "clustering_types": ["blob"],
             "table": ["ks", "tbl"],
             "column_position": 1,
             "clustering_source": {
@@ -559,6 +606,7 @@ mod tests {
             "index_type": "btree",
             "s3_endpoint": "memory://",
             "s3_bucket": "b",
+            "clustering_types": ["blob"],
             "table": ["ks", "tbl"],
             "column_position": 0,
             "partition_key_source": {
@@ -613,6 +661,7 @@ mod tests {
                 partition_key_source: None,
                 priority: "normal".into(),
                 filter_predicate: None,
+                clustering_types: Some(vec!["blob".into()]),
             })
             .await;
 
@@ -662,6 +711,7 @@ mod tests {
             partition_key_source: None,
             priority: "normal".into(),
             filter_predicate: None,
+            clustering_types: Some(vec!["blob".into()]),
         }
     }
 

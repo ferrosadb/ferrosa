@@ -21,6 +21,11 @@ pub struct ManifestEntry {
     /// Secondary indexes declared on this table: (index_name, column_position).
     #[serde(default)]
     pub indexes: Vec<(String, usize)>,
+    /// The table's clustering column types, in key order: the sidecar's
+    /// posting order (v3, t_81752c74). An entry without them is passed on as
+    /// such, and the build refuses it loudly rather than guess an order.
+    #[serde(default)]
+    pub clustering_types: Option<Vec<String>>,
 }
 
 /// Run the pull-mode loop. Polls the manifest endpoint at `poll_interval`,
@@ -87,6 +92,7 @@ pub async fn run(
                             priority: "normal".into(),
                             // Pull mode rebuilds btree indexes only; no partial predicate.
                             filter_predicate: None,
+                            clustering_types: entry.clustering_types.clone(),
                         };
 
                         let pool = Arc::clone(&pool);

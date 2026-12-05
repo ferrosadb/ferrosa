@@ -233,9 +233,9 @@ since  = "2026-11-04"
 
 [[allow]]
 file   = "ferrosa-storage/src/index/sidecar.rs"
-item   = "open"
+item   = "open_bounded"
 kind   = "mmap"
-reason = "published sidecars are immutable: every writer renames a complete temp file into place and nothing truncates or rewrites a published file, so the mapped bytes cannot change under the reader."
+reason = "published sidecars are immutable: every writer renames a complete temp file into place and nothing truncates or rewrites a published file, so the mapped bytes cannot change under the reader. The site moved here when `open` became the bounded-memory entry point that re-enters itself once after a v1/v2 conversion (t_81752c74)."
 owner  = "storage"
 since  = "2026-11-04"
 
