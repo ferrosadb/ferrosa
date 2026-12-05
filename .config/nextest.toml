@@ -90,6 +90,19 @@ test-group = "timing-sensitive"
 slow-timeout = { period = "900s", terminate-after = 1 }
 
 [[profile.default.overrides]]
+# `bulk_write_stability` asserts absolute write-latency bounds (sequential p99
+# under 100 ms, probe p99 under 300 ms) and every test in it is `#[serial]`,
+# because they hammer one pair's commit log and a burst writer next to a
+# latency probe measures the burst. `#[serial]` is a process-local lock, so
+# under nextest (one process per test) it excludes nothing -- the same defect
+# as the range-scan mutex above. Merge-group run 47555571043 ran the 256-way
+# burst writer, the probe test and the sequential test at once: p99 100.13 ms
+# and probe p99 316.5 ms, red. The group restores the serialization the
+# attribute was written for; the bounds are unchanged.
+filter = "binary(bulk_write_stability)"
+test-group = "timing-sensitive"
+
+[[profile.default.overrides]]
 # Tests asserting absolute wall-clock bounds (accord perf) measure contention.
 # Keep them off the wide parallel run; they are already skipped on PR CI.
 filter = "test(/accord::perf/)"
