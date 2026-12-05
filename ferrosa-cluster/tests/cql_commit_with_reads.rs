@@ -143,9 +143,9 @@ async fn an_untouched_read_row_commits_and_returns_its_reads() {
         matches!(outcome, CommitOutcome::Committed),
         "an untouched read set must commit, got {outcome:?}"
     );
-    // The rows themselves: this fixture is a committer with no storage behind
-    // it, so the agreed row bytes are not readable here. That OWED assertion
-    // belongs at the live reproducer (case J), which reads the row back.
+    // The row bytes are asserted by
+    // `commit_returns_the_rows_the_transaction_read` below, which is RED: the
+    // production committer returns no rows yet.
     let _ = reads;
 }
 
@@ -225,5 +225,119 @@ async fn an_untouched_read_commits_against_a_real_snapshot() {
     assert!(
         matches!(outcome, CommitOutcome::Committed),
         "a read row nothing touched must commit, got {outcome:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The FEATURE these exist for: trust_zone needs a revision compare-and-swap.
+// ---------------------------------------------------------------------------
+//
+// `TrustStore::commit(ChangeSet, expected_revision)` must apply its writes and
+// its revision check atomically, or apply nothing. The only CQL shape for that
+// is
+//
+//     BEGIN TRANSACTION
+//     SELECT revision FROM trust_zone.zone WHERE k = 'a' IN TRANSACTION <id>
+//     ... writes ...
+//     COMMIT TRANSACTION <id>
+//
+// so the contract these tests state is the one that shape must honour. Two
+// halves, and BOTH are needed before TrustStore::commit can be built:
+//
+//   1. the revision the transaction READ comes back from COMMIT, so the caller
+//      can report `Conflict { current }` rather than guessing;
+//   2. a revision that moved after the read makes COMMIT refuse, retryably,
+//      with nothing applied.
+//
+// These are written at the committer boundary because that is the highest level
+// that can be driven today: `route()` reaches a committer only through
+// `SessionCore::accord_enabled()`, which requires a `WritePath::Cluster` plus a
+// live peer manager and Accord clock, and no fixture in this workspace builds
+// one. Lifting these to `route()` is the follow-on, and it does not change the
+// contract they state.
+
+/// The read rows must come BACK from the commit.
+///
+/// RED as written: `AccordTransactionCommitter::commit_with_reads` returns
+/// `CommitReads::default()` — no rows — so the caller cannot read the revision
+/// it compared against and `TrustStore::commit` cannot report
+/// `Conflict { current }`. The trait contract already promises these rows
+/// (`CommitReads`: "rows[i] is the agreed row bytes for the i-th
+/// TransactionRead"), and `MockTransactionCommitter::with_read_rows` already
+/// implements them, so this is the production side failing to honour a contract
+/// the trait and the mock both state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_returns_the_rows_the_transaction_read() {
+    let cluster = committer();
+    let snapshot = cluster
+        .begin_postgres_snapshot(ferrosa_storage::accord::CQL_SNAPSHOT_KEYSPACE)
+        .await
+        .expect("BEGIN takes a snapshot");
+
+    let (outcome, reads) = cluster
+        .commit_with_reads(
+            writes().to_resident().expect("resident"),
+            vec![read_of(b"row-a"), read_of(b"never-written")],
+            Some(snapshot),
+        )
+        .await
+        .expect("the commit must reach a decision");
+
+    assert!(
+        matches!(outcome, CommitOutcome::Committed),
+        "nothing touched these rows, got {outcome:?}"
+    );
+    assert_eq!(
+        reads.rows.len(),
+        2,
+        "one row per staged read, positionally aligned with the read set; \
+         TrustStore::commit reads rows[0] as the revision it compared against \
+         (got {} rows)",
+        reads.rows.len()
+    );
+}
+
+/// The revision CAS: a revision that moved after the read refuses the commit.
+///
+/// This is the shape `TrustStore::commit(ChangeSet, expected_revision)` needs —
+/// read the revision, decide, write, and FAIL if the revision moved meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trust_zone_revision_cas_refuses_when_the_revision_moved() {
+    let cluster = committer();
+
+    // BEGIN: take the snapshot the revision is read at.
+    let snapshot = cluster
+        .begin_postgres_snapshot(ferrosa_storage::accord::CQL_SNAPSHOT_KEYSPACE)
+        .await
+        .expect("BEGIN takes a snapshot");
+
+    // The revision this transaction read is 'row-a'.
+    // Another writer bumps it before this transaction commits.
+    let bumped = cluster
+        .commit(vec![TransactionWrite {
+            keyspace: "trust_zone".to_string(),
+            key: b"row-a".to_vec(),
+            mutation: vec![2],
+        }])
+        .await
+        .expect("the concurrent revision bump commits");
+    assert!(matches!(bumped, CommitOutcome::Committed));
+
+    // COMMIT against the snapshot that predates the bump.
+    let (outcome, _reads) = cluster
+        .commit_with_reads(
+            writes().to_resident().expect("resident"),
+            vec![read_of(b"row-a")],
+            Some(snapshot),
+        )
+        .await
+        .expect("the commit must reach a decision, not error");
+
+    assert!(
+        matches!(outcome, CommitOutcome::Aborted { .. }),
+        "the revision moved after this transaction read it, so the CAS must \
+         refuse (TrustStore::commit turns this into Conflict {{ current }}); \
+         committing here applies a ChangeSet against a stale revision. \
+         Got {outcome:?}"
     );
 }
