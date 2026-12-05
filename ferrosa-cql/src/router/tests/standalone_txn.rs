@@ -161,6 +161,134 @@ async fn standalone_stale_read_is_refused_and_nothing_applied() {
     );
 }
 
+/// CL-90 (t_f3a9ba6a), the t_362e2e8b live shape: a PLAIN, non-transactional
+/// `UPDATE` lands between this transaction's SELECT and its COMMIT. COMMIT
+/// must refuse with the retryable conflict and the plain write must survive;
+/// committing here overwrites it unseen.
+#[tokio::test]
+async fn standalone_plain_write_between_select_and_commit_is_refused() {
+    let (state, _dir) = setup();
+    let auth = dev_auth();
+    trust_zone(&state, &auth).await;
+    let mut ours = Session::new(&state, &auth);
+    let mut theirs = Session::new(&state, &auth);
+
+    let id = ours.begin().await;
+    assert_eq!(ours.revision(&format!(" IN TRANSACTION {id}")).await, 1);
+    theirs
+        .run("UPDATE tz.zone SET revision = 50 WHERE k = 'a'")
+        .await
+        .expect("a plain UPDATE outside any transaction");
+    ours.run(&format!(
+        "UPDATE tz.zone SET revision = 2 WHERE k = 'a' IN TRANSACTION {id}"
+    ))
+    .await
+    .expect("stage 2");
+    let refused = ours.run(&format!("COMMIT TRANSACTION {id}")).await;
+
+    let Err(error) = refused else {
+        panic!("COMMIT overwrote a plain write it never read: the CL-90 lost update");
+    };
+    assert!(
+        matches!(error, CqlError::ReadConflict(_)),
+        "a plain write to a read row is a ReadConflict, got {error:?}"
+    );
+    assert_eq!(error.error_code(), 0x2200, "retryable: {error}");
+    assert_eq!(ours.revision("").await, 50, "the plain write survives");
+}
+
+fn wall_us() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch");
+    i64::try_from(since.as_micros()).expect("fits")
+}
+
+/// CL-90, the late-arriving plain write (`lateWrite_not_serializable` in
+/// `Ferrosa.Accord.CommitValidation`): a plain write stamped at or below the
+/// snapshot that lands after the transaction read the row, or stamped between
+/// the snapshot and the commit that lands after COMMIT validated, would be
+/// ordered before the transaction although it never saw it. Both are refused
+/// (the row watermark), here driven with `USING TIMESTAMP`, the way a backdated
+/// client write reaches storage; the transaction then commits.
+#[tokio::test]
+async fn standalone_late_plain_write_stamped_before_the_commit_is_refused() {
+    let (state, _dir) = setup();
+    let auth = dev_auth();
+    trust_zone(&state, &auth).await;
+    let mut ours = Session::new(&state, &auth);
+    let mut theirs = Session::new(&state, &auth);
+
+    let before_begin = wall_us();
+    let id = ours.begin().await;
+    assert_eq!(ours.revision(&format!(" IN TRANSACTION {id}")).await, 1);
+    let early = theirs
+        .run(&format!(
+            "UPDATE tz.zone USING TIMESTAMP {} SET revision = 40 WHERE k = 'a'",
+            before_begin - 1_000
+        ))
+        .await;
+    assert!(
+        early.is_err(),
+        "a write stamped before the snapshot landing after the read must be refused"
+    );
+    let between = wall_us();
+    ours.run(&format!(
+        "UPDATE tz.zone SET revision = 2 WHERE k = 'a' IN TRANSACTION {id}"
+    ))
+    .await
+    .expect("stage 2");
+    ours.run(&format!("COMMIT TRANSACTION {id}"))
+        .await
+        .unwrap_or_else(|e| panic!("the refused write left the row unchanged: {e}"));
+    let late = theirs
+        .run(&format!(
+            "UPDATE tz.zone USING TIMESTAMP {between} SET revision = 41 WHERE k = 'a'"
+        ))
+        .await;
+    assert!(
+        late.is_err(),
+        "a write stamped before the commit landing after it must be refused"
+    );
+    assert_eq!(ours.revision("").await, 2, "the transaction's write stands");
+    theirs
+        .run("UPDATE tz.zone SET revision = 3 WHERE k = 'a'")
+        .await
+        .expect("a server-stamped plain write after the commit is admitted");
+    assert_eq!(ours.revision("").await, 3);
+}
+
+/// Negative controls for CL-90: a plain write that finished BEFORE the
+/// transaction began, or that touches a different row, does not refuse it.
+#[tokio::test]
+async fn standalone_plain_write_before_begin_or_to_another_row_does_not_refuse() {
+    let (state, _dir) = setup();
+    let auth = dev_auth();
+    trust_zone(&state, &auth).await;
+    let mut ours = Session::new(&state, &auth);
+    let mut theirs = Session::new(&state, &auth);
+
+    theirs
+        .run("UPDATE tz.zone SET revision = 5 WHERE k = 'a'")
+        .await
+        .expect("plain write before BEGIN");
+    let id = ours.begin().await;
+    assert_eq!(ours.revision(&format!(" IN TRANSACTION {id}")).await, 5);
+    theirs
+        .run("INSERT INTO tz.zone (k, revision) VALUES ('b', 7)")
+        .await
+        .expect("plain write to another row");
+    ours.run(&format!(
+        "UPDATE tz.zone SET revision = 6 WHERE k = 'a' IN TRANSACTION {id}"
+    ))
+    .await
+    .expect("stage 6");
+    ours.run(&format!("COMMIT TRANSACTION {id}"))
+        .await
+        .unwrap_or_else(|e| panic!("neither plain write touched what we read since BEGIN: {e}"));
+    assert_eq!(ours.revision("").await, 6);
+}
+
 /// A write to a DIFFERENT row does not refuse a transaction (row granular, as
 /// on the Accord path; t_5504f601).
 #[tokio::test]

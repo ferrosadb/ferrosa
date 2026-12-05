@@ -3785,7 +3785,14 @@ async fn route_in_transaction(
             // commit would validate nothing: the lost update with a green
             // test (ADR-025).
             match transaction_read_of(state, ctx, select) {
-                Some(read) => state.txn_registry.lock().stage_read(id, owner, now, read)?,
+                Some(read) => {
+                    let proven = hold_read_row_to_snapshot(state, owner, id, &read)?;
+                    let mut registry = state.txn_registry.lock();
+                    registry.stage_read(id, owner, now, read)?;
+                    if !proven {
+                        registry.mark_unvalidated_read(id, owner);
+                    }
+                }
                 None => state.txn_registry.lock().mark_unvalidated_read(id, owner),
             }
             route(state, ctx, inner.clone()).await
@@ -3794,6 +3801,44 @@ async fn route_in_transaction(
             "only INSERT/UPDATE/DELETE/SELECT may be scoped with IN TRANSACTION".to_string(),
         )),
     }
+}
+
+/// `ReadReg` (ADR-025, CL-90; `Ferrosa.Accord.CommitValidation`): before a
+/// standalone transaction reads a row, raise the row's watermark to the
+/// transaction's snapshot, so a plain write stamped at or below the snapshot
+/// that lands after this read is refused instead of hiding behind the
+/// snapshot from COMMIT's data check. Returns `false` when a plain write was
+/// in flight on the row and may have been admitted against the old watermark:
+/// the read is then recorded as unvalidated, and COMMIT refuses beside a write.
+fn hold_read_row_to_snapshot(
+    state: &SharedState,
+    owner: &str,
+    id: crate::txn_registry::CqlTxnId,
+    read: &ferrosa_storage::accord::TransactionRead,
+) -> Result<bool, CqlError> {
+    use crate::session::SnapshotOrigin;
+    let Some((snapshot, SnapshotOrigin::Local)) = state.txn_registry.lock().snapshot_of(id, owner)
+    else {
+        // Accord: the cluster half of CL-90 is not built (t_f3a9ba6a). No
+        // snapshot: COMMIT refuses a read set without one.
+        return Ok(true);
+    };
+    let WritePath::Direct(engine) = &**state.write_path.load() else {
+        // The node left standalone mode: COMMIT refuses the origin mismatch.
+        return Ok(true);
+    };
+    let raised = engine
+        .raise_row_watermark(
+            &TableId::new(&read.keyspace, &read.table),
+            &read.key,
+            ferrosa_cluster::accord::local_commit::cell_timestamp(snapshot),
+        )
+        .map_err(|error| {
+            CqlError::ServerError(format!(
+                "could not hold the row this transaction reads to its snapshot: {error}"
+            ))
+        })?;
+    Ok(raised == ferrosa_storage::row_watermark::Raised::Proven)
 }
 
 /// Build a [`TransactionWrite`] from a DML statement and stage it under `id`. A

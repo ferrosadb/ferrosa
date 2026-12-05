@@ -1895,6 +1895,18 @@ struct TableState {
     /// deliberately never stamp it: they touch every table and would make
     /// everything look hot. Lock-free so the read path pays one relaxed store.
     last_foreground_read_unix_ms: AtomicU64,
+    /// Per-row timestamp watermarks raised by CQL transactions; a plain write
+    /// at or below its row's watermark is refused (ADR-025, CL-90).
+    row_watermarks: Arc<crate::row_watermark::RowWatermarks>,
+}
+
+/// Whether an atomic batch is held to the row watermarks (ADR-025, CL-90).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watermarks {
+    /// A plain write: refused at or below its row's watermark.
+    Enforce,
+    /// A transaction committer's validated write-set, at its agreed timestamp.
+    AgreedCommit,
 }
 
 #[derive(Clone, Copy)]
@@ -5840,6 +5852,7 @@ impl StorageEngine {
             write_pressure_percent: Arc::new(AtomicU64::new(0)),
             in_write_soft_zone: AtomicBool::new(false),
             last_foreground_read_unix_ms: AtomicU64::new(0),
+            row_watermarks: Arc::default(),
         })
     }
 
@@ -10427,6 +10440,7 @@ impl StorageEngine {
                 timestamp,
             );
 
+            let _admitted = self.admit_plain_write(table_id, &mutation.key, timestamp)?;
             // Append to commit log.
             let cl_pos = self.commit_log.append(&mutation)?;
 
@@ -10493,16 +10507,43 @@ impl StorageEngine {
     /// larger than a fresh commit-log segment) fails the whole set before
     /// anything is appended. A staging or decode failure fails loud.
     pub fn write_atomic_batch<S: WriteSetSource>(&self, source: S) -> ferrosa_common::Result<()> {
-        self.write_atomic_batch_inner(source, None)
+        self.write_atomic_batch_inner(source, None, Watermarks::Enforce)
+    }
+
+    /// [`Self::write_atomic_batch`] for a write-set a transaction committer
+    /// already validated and stamped at its agreed commit timestamp. The
+    /// committer raised the rows' watermarks to that very timestamp, so the
+    /// plain-write watermark check would refuse the transaction's own writes;
+    /// it is skipped here and only here (ADR-025, CL-90).
+    pub fn write_committed_transaction<S: WriteSetSource>(
+        &self,
+        source: S,
+    ) -> ferrosa_common::Result<()> {
+        self.write_atomic_batch_inner(source, None, Watermarks::AgreedCommit)
     }
 
     fn write_atomic_batch_inner<S: WriteSetSource>(
         &self,
         source: S,
         record: Option<Mutation>,
+        watermarks: Watermarks,
     ) -> ferrosa_common::Result<()> {
         if source.is_empty_set() {
             return Ok(());
+        }
+        // Admit every plain write against its row watermark before anything is
+        // appended, and hold the admissions until the memtable apply is done:
+        // one guard per mutation of the inbound batch.
+        let mut admitted = Vec::new();
+        if watermarks == Watermarks::Enforce {
+            source.for_each_mutation(&mut |m| {
+                admitted.push(self.admit_plain_write(
+                    &TableId::new(&m.keyspace, &m.table),
+                    &m.key,
+                    m.timestamp,
+                )?);
+                Ok(())
+            })?;
         }
 
         if let Some(record) = &record {
