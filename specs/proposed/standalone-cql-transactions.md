@@ -92,7 +92,7 @@ sequenceDiagram
 
 ## API additions
 
-- `ferrosa_cluster::accord::local_commit::{LocalCommitState, LocalTransactionCommitter, MAX_TRACKED_KEYS}`.
+- `ferrosa_cluster::accord::local_commit::{LocalCommitState, LocalTransactionCommitter}` (marks retained for the configured max transaction timeout; see ADR-025 point 5).
 - `ferrosa_cql::session::SnapshotOrigin`, plus `CqlTransaction::take_snapshot(ts, origin)` and
   `snapshot_origin()`.
 - `TransactionRegistry::local_commit_state()`.

@@ -291,6 +291,15 @@ pub struct TransactionRegistry {
     local_commit: Arc<ferrosa_cluster::accord::local_commit::LocalCommitState>,
 }
 
+/// The node's standalone commit history, keeping marks for as long as the
+/// longest transaction this registry admits may stay open (ADR-025). A mark
+/// older than that can concern no live transaction: the reaper ended it.
+fn local_commit_history(
+    max_timeout: Duration,
+) -> Arc<ferrosa_cluster::accord::local_commit::LocalCommitState> {
+    Arc::new(ferrosa_cluster::accord::local_commit::LocalCommitState::new(0, max_timeout))
+}
+
 impl Default for TransactionRegistry {
     fn default() -> Self {
         Self::with_config(TransactionRegistryConfig::default())
@@ -308,7 +317,7 @@ impl TransactionRegistry {
             default_timeout,
             max_timeout,
             reaper_sweep_interval: REAPER_SWEEP_INTERVAL,
-            local_commit: Arc::default(),
+            local_commit: local_commit_history(max_timeout),
         }
     }
 
@@ -321,7 +330,7 @@ impl TransactionRegistry {
             default_timeout: config.default_timeout,
             max_timeout: config.max_timeout,
             reaper_sweep_interval: config.reaper_sweep_interval,
-            local_commit: Arc::default(),
+            local_commit: local_commit_history(config.max_timeout),
         }
     }
 
@@ -855,6 +864,38 @@ mod tests {
         assert_eq!(config.default_timeout, DEFAULT_OPEN_TIMEOUT);
         assert_eq!(config.max_timeout, MAX_OPEN_TIMEOUT);
         assert_eq!(config.reaper_sweep_interval, REAPER_SWEEP_INTERVAL);
+    }
+
+    /// ADR-025: the standalone commit history keeps marks for exactly the
+    /// CONFIGURED maximum transaction lifetime, not a duplicated constant, on
+    /// both construction paths.
+    #[tokio::test]
+    async fn local_commit_history_retains_marks_for_the_configured_max_timeout() {
+        let config = TransactionRegistryConfig::from_overrides(
+            None,
+            None,
+            Some("20000"),
+            Some("90000"),
+            None,
+        )
+        .unwrap();
+        let configured = TransactionRegistry::with_config(config);
+        assert_eq!(
+            configured.local_commit_state().retention().await,
+            Duration::from_millis(90_000)
+        );
+        let explicit = TransactionRegistry::new(4, DEFAULT_OPEN_TIMEOUT, Duration::from_secs(42));
+        assert_eq!(
+            explicit.local_commit_state().retention().await,
+            Duration::from_secs(42)
+        );
+        assert_eq!(
+            TransactionRegistry::default()
+                .local_commit_state()
+                .retention()
+                .await,
+            MAX_OPEN_TIMEOUT
+        );
     }
 
     #[test]

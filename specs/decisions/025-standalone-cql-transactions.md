@@ -55,9 +55,17 @@ Proposed. The product axis is **locked**:
    later than the snapshot refuses with `Aborted` ("nothing was applied, retry"). The router reports
    that as 0x2200. Otherwise the writes apply atomically at `t = clock.now()` and their marks are
    recorded.
-5. **Bounded.** There are at most `MAX_TRACKED_KEYS` marks. On overflow the index folds into a
-   floor, and older snapshots are refused, logged at WARN. The fold can cause a spurious abort but
-   never a missed one.
+5. **Bounded by time, not count.** A mark matters only to a transaction whose snapshot predates
+   it, and no CQL transaction stays open past the registry's configured maximum timeout
+   (`FERROSA_CQL_TRANSACTION_MAX_TIMEOUT_MS`, default 600 s): the reaper ends it. So the index
+   keeps marks newer than the horizon `now − retention`, where `retention` is that configured
+   maximum, passed in when `TransactionRegistry` builds `LocalCommitState`. Every commit prunes
+   the marks older than its horizon (in commit order, amortized O(1)). A snapshot older than the
+   horizon is refused as stale, retryably, logged at WARN, whether or not a pruned mark concerned
+   it. A pruned mark is older than every snapshot the index still accepts, so pruning can cause a
+   spurious abort but never a missed one. An earlier draft capped the index at a key count and
+   folded it into a floor on overflow; the OOM audit rejects a count cap as the wrong shape, and
+   the transaction lifetime already gives the real bound.
 6. **Mode change mid-transaction refuses.** Each snapshot records its `SnapshotOrigin`. A COMMIT
    whose committer origin differs (standalone to cluster) is a retryable `ReadConflict`.
 7. **The #708 rule stays.** A read set without a snapshot is refused in `CqlTransaction::commit`
