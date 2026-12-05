@@ -155,7 +155,12 @@ fn pending_overhead(m: &Mutation) -> usize {
     overhead
 }
 
-fn merged(base: Option<Partition>, mutations: Vec<Arc<Mutation>>, limit: usize) -> Partition {
+fn merged(
+    base: Option<Partition>,
+    mutations: Vec<Arc<Mutation>>,
+    limit: usize,
+    order: &ferrosa_common::ClusteringComparator,
+) -> Partition {
     let mut parts: Vec<_> = base.into_iter().collect();
     // The overlay retains shared handles only. Materialize the consumed key,
     // never unrelated pending partitions. Payload staging remains byte-bounded.
@@ -168,7 +173,7 @@ fn merged(base: Option<Partition>, mutations: Vec<Arc<Mutation>>, limit: usize) 
             rows: mutation.rows,
         });
     }
-    let mut partition = ferrosa_storage::merge_partitions(parts);
+    let mut partition = ferrosa_storage::merge_partitions(parts, order);
     // Keep the live rows; each is moved, never copied.
     let rows = std::mem::take(&mut partition.rows);
     for row in rows {
@@ -180,6 +185,21 @@ fn merged(base: Option<Partition>, mutations: Vec<Arc<Mutation>>, limit: usize) 
         partition.rows.truncate(limit);
     }
     partition
+}
+
+impl LocalTransaction {
+    /// The clustering order of `table_id` (t_8f93be9a): staged and committed
+    /// rows are merged in it. An unknown table fails loudly.
+    fn clustering_order(
+        &self,
+        table_id: &TableId,
+    ) -> ferrosa_common::Result<ferrosa_common::ClusteringComparator> {
+        self.storage.clustering_order(table_id).ok_or_else(|| {
+            invalid(format!(
+                "no local schema for {table_id}: cannot order its clustering keys"
+            ))
+        })
+    }
 }
 
 #[async_trait]
@@ -194,7 +214,7 @@ impl GraphWrite for LocalTransaction {
         if parts.is_empty() && base.is_none() {
             return Ok(None);
         }
-        let partition = merged(base, parts, 0);
+        let partition = merged(base, parts, 0, &self.clustering_order(table_id)?);
         Ok((!partition.rows.is_empty() || partition.static_row.is_some()).then_some(partition))
     }
 
@@ -216,6 +236,9 @@ impl GraphWrite for LocalTransaction {
         let mut overlay = self.overlay(table_id).map_err(ClusterError::Storage)?;
         // Do not push a limit below reconciliation: a pending tombstone could
         // remove the limited prefix and hide a later committed row.
+        let order = self
+            .clustering_order(table_id)
+            .map_err(ClusterError::Storage)?;
         let mut base = self.path.range_read_stream_all(table_id, 0).await?;
         let deadline = self.deadline;
         Ok(Box::pin(async_stream::try_stream! {
@@ -223,11 +246,11 @@ impl GraphWrite for LocalTransaction {
                 if Instant::now() >= deadline { Err(ClusterError::Storage(invalid("transaction timeout expired")))?; }
                 let partition = partition?;
                 let parts = overlay.remove(&partition.key).unwrap_or_default();
-                let partition = merged(Some(partition), parts, row_limit);
+                let partition = merged(Some(partition), parts, row_limit, &order);
                 if !partition.rows.is_empty() || partition.static_row.is_some() { yield partition; }
             }
             for parts in overlay.into_values() {
-                let partition = merged(None, parts, row_limit);
+                let partition = merged(None, parts, row_limit, &order);
                 if !partition.rows.is_empty() || partition.static_row.is_some() { yield partition; }
             }
         }))

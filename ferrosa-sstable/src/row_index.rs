@@ -124,6 +124,9 @@ impl<R: ReadAt> RowIndex<R> {
 }
 
 /// Look up a clustering key using an already-parsed row-index entry.
+/// `clustering_key` is the trie key: for a clustering-order version 2 file
+/// the comparator's sort key (`ClusteringComparator::encode_sort_key`), for a
+/// version 1 file the raw clustering bytes (t_8f93be9a).
 pub fn lookup_clustering_in_entry<R: ReadAt>(
     reader: &R,
     entry: &RowIndexEntry,

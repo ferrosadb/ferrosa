@@ -47,8 +47,18 @@ mod tests {
         let b = partition(vec![(0, CellValue::live(b"bbb".to_vec(), 5))], 5);
 
         let oracle = oracle_merge(&[a.clone(), b.clone()]);
-        let ab = merge_partitions(vec![a.clone(), b.clone()]);
-        let ba = merge_partitions(vec![b, a]);
+        let ab = merge_partitions(
+            vec![a.clone(), b.clone()],
+            &ferrosa_common::ClusteringComparator::for_schema(
+                &crate::compaction::validator::corpus::schema(),
+            ),
+        );
+        let ba = merge_partitions(
+            vec![b, a],
+            &ferrosa_common::ClusteringComparator::for_schema(
+                &crate::compaction::validator::corpus::schema(),
+            ),
+        );
 
         assert_eq!(ab, ba, "merge_partitions must be order-independent");
         assert_eq!(ab, oracle, "merge_partitions must match the oracle");
@@ -62,8 +72,18 @@ mod tests {
         let del = partition(vec![(0, CellValue::tombstone(7, 100))], 7);
 
         let oracle = oracle_merge(&[write.clone(), del.clone()]);
-        let ab = merge_partitions(vec![write.clone(), del.clone()]);
-        let ba = merge_partitions(vec![del, write]);
+        let ab = merge_partitions(
+            vec![write.clone(), del.clone()],
+            &ferrosa_common::ClusteringComparator::for_schema(
+                &crate::compaction::validator::corpus::schema(),
+            ),
+        );
+        let ba = merge_partitions(
+            vec![del, write],
+            &ferrosa_common::ClusteringComparator::for_schema(
+                &crate::compaction::validator::corpus::schema(),
+            ),
+        );
 
         assert_eq!(ab, ba, "merge must be order-independent");
         assert_eq!(ab, oracle, "merge must match the oracle");
@@ -85,11 +105,24 @@ mod tests {
         let expected = oracle_merge(&[lower.clone(), higher.clone()]);
         assert_eq!(expected.rows[0].cells[0].1.ttl, 90);
         assert_eq!(
-            merge_partitions(vec![lower.clone(), higher.clone()]),
+            merge_partitions(
+                vec![lower.clone(), higher.clone()],
+                &ferrosa_common::ClusteringComparator::for_schema(
+                    &crate::compaction::validator::corpus::schema()
+                )
+            ),
             expected
         );
         assert_eq!(oracle_merge(&[higher.clone(), lower.clone()]), expected);
-        assert_eq!(merge_partitions(vec![higher, lower]), expected);
+        assert_eq!(
+            merge_partitions(
+                vec![higher, lower],
+                &ferrosa_common::ClusteringComparator::for_schema(
+                    &crate::compaction::validator::corpus::schema()
+                )
+            ),
+            expected
+        );
     }
 }
 
@@ -168,24 +201,24 @@ mod prop_tests {
             sources in prop::collection::vec(arb_partition(), 1..4)
         ) {
             let oracle = oracle_merge(&sources);
-            let forward = merge_partitions(sources.clone());
+            let forward = merge_partitions(sources.clone(), &ferrosa_common::ClusteringComparator::for_schema(&crate::compaction::validator::corpus::schema()));
             let mut reversed = sources.clone();
             reversed.reverse();
-            let backward = merge_partitions(reversed);
+            let backward = merge_partitions(reversed, &ferrosa_common::ClusteringComparator::for_schema(&crate::compaction::validator::corpus::schema()));
 
             prop_assert_eq!(&forward, &backward, "merge must be order-independent");
             prop_assert_eq!(&forward, &oracle, "merge must match the oracle");
 
             // The merged output (and the oracle) must satisfy format invariants.
             prop_assert!(
-                audit_partition(&forward).is_empty(),
+                audit_partition(&forward, &ferrosa_common::ClusteringComparator::for_schema(&crate::compaction::validator::corpus::schema())).is_empty(),
                 "merge output violated format invariants: {:?}",
-                audit_partition(&forward)
+                audit_partition(&forward, &ferrosa_common::ClusteringComparator::for_schema(&crate::compaction::validator::corpus::schema()))
             );
             prop_assert!(
-                audit_partition(&oracle).is_empty(),
+                audit_partition(&oracle, &ferrosa_common::ClusteringComparator::for_schema(&crate::compaction::validator::corpus::schema())).is_empty(),
                 "oracle output violated format invariants: {:?}",
-                audit_partition(&oracle)
+                audit_partition(&oracle, &ferrosa_common::ClusteringComparator::for_schema(&crate::compaction::validator::corpus::schema()))
             );
         }
     }

@@ -633,18 +633,17 @@ mod tests {
                 .write_all(&wire)
                 .await
                 .expect("write the COPY payload");
-            // Drain the server's reply until it closes its end.
+            // Drain the server's reply until it closes its end. Only EOF ends this loop: the
+            // server half outlives `drive`, so any silence budget here is a race — it can fire
+            // while `drive` is still staging rows, close this half of the pipe, and turn the
+            // server's trailing `write_all` into `BrokenPipe`. The `drop(server)` below is what
+            // produces the EOF this loop waits for.
             let mut reply = Vec::new();
             let mut buf = vec![0u8; 1 << 16];
             loop {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    client.read(&mut buf),
-                )
-                .await
-                {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                    Ok(Ok(n)) => reply.extend_from_slice(&buf[..n]),
+                match client.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => reply.extend_from_slice(&buf[..n]),
                 }
             }
             reply
