@@ -111,7 +111,9 @@ impl CqlError {
             Self::ReadTimeout { .. } => 0x1200,
             Self::SyntaxError(_) => 0x2000,
             Self::Unauthorized(_) => 0x2100,
-            Self::Invalid(_) | Self::ConditionalUnsupported { .. } | Self::ReadConflict(_) => 0x2200,
+            Self::Invalid(_) | Self::ConditionalUnsupported { .. } | Self::ReadConflict(_) => {
+                0x2200
+            }
             Self::ConfigError(_) => 0x2300,
             Self::AlreadyExists { .. } => 0x2400,
             Self::Unprepared(_) => 0x2500,
@@ -863,10 +865,14 @@ mod read_conflict_tests {
     #[test]
     fn the_message_says_nothing_was_applied() {
         // A caller that retries deserves to know the retry is safe.
-        let rendered = format!("{}", CqlError::ReadConflict(
-            "a row this transaction read changed before it committed; nothing was \
-             applied, retry".into()
-        ));
+        let rendered = format!(
+            "{}",
+            CqlError::ReadConflict(
+                "a row this transaction read changed before it committed; nothing was \
+             applied, retry"
+                    .into()
+            )
+        );
         assert!(rendered.contains("nothing was applied"), "{rendered}");
     }
 }

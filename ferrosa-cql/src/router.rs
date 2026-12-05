@@ -3346,7 +3346,9 @@ pub async fn route_transactional(
     let owner = ctx.auth.role.as_str();
     match stmt {
         Statement::BeginTransaction { timeout_ms } => {
-            Some(begin_transaction(state, owner, shim, now, *timeout_ms))
+            // The arm produces the Option, so the error is reported as
+            // `Some(Err(..))` rather than `?`ing out of an Option-returning fn.
+            Some(begin_transaction(state, owner, shim, now, *timeout_ms).await)
         }
         Statement::TransactionBlock {
             timeout_ms,
@@ -3511,7 +3513,7 @@ async fn route_transaction_block(
     rollback: bool,
 ) -> Result<RouteResult, CqlError> {
     let owner = ctx.auth.role.as_str();
-    begin_transaction(state, owner, shim, now, timeout_ms)?;
+    begin_transaction(state, owner, shim, now, timeout_ms).await?;
     let id = shim.ok_or_else(|| {
         CqlError::ServerError("transaction block did not receive a transaction id".to_string())
     })?;
@@ -3562,7 +3564,7 @@ fn encode_txn_id_row(id: crate::txn_registry::CqlTxnId) -> BytesMut {
 
 /// `BEGIN TRANSACTION [USING TIMEOUT <ms>]`: mint an id, bind it to the connection
 /// (compat shim), and return it. FAILS LOUD on a nested bare BEGIN.
-fn begin_transaction(
+async fn begin_transaction(
     state: &SharedState,
     owner: &str,
     shim: &mut Option<crate::txn_registry::CqlTxnId>,
@@ -3571,6 +3573,30 @@ fn begin_transaction(
 ) -> Result<RouteResult, CqlError> {
     let timeout = timeout_ms.map(std::time::Duration::from_millis);
     let id = { state.txn_registry.lock().begin(owner, now, timeout) }?;
+
+    // Take the transaction's snapshot now (t_45a5ff18). Every read staged under
+    // this id is taken at this position in the Accord order, so a later write to
+    // a row it reads is ordered AFTER the snapshot and COMMIT refuses. A snapshot
+    // is only meaningful where a committer can publish the barrier: with no
+    // committer (standalone, no Accord) there is no transaction machinery
+    // anyway, and COMMIT refuses a read set without a snapshot rather than
+    // committing a lost update.
+    if let Some(committer) = state.accord_transaction_committer() {
+        use ferrosa_storage::accord::CQL_SNAPSHOT_KEYSPACE;
+        let snapshot = committer
+            .begin_postgres_snapshot(CQL_SNAPSHOT_KEYSPACE)
+            .await
+            .map_err(|error| {
+                CqlError::ServerError(format!(
+                    "transaction snapshot could not be taken: {}",
+                    error.reason
+                ))
+            })?;
+        state
+            .txn_registry
+            .lock()
+            .take_snapshot(id, owner, snapshot)?;
+    }
     // Rebind the connection's compat-shim to the newest transaction (last-wins).
     //
     // The txn-id model has NO connection-scoped "nested" transaction: a client may

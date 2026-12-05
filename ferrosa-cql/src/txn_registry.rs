@@ -395,6 +395,29 @@ impl TransactionRegistry {
         Ok(id)
     }
 
+    /// Record the snapshot an owned, open transaction's reads are taken at.
+    ///
+    /// # Errors
+    /// FAILS LOUD on an unknown id, or one owned by a different connection (F1).
+    pub fn take_snapshot(
+        &mut self,
+        id: CqlTxnId,
+        owner: &str,
+        snapshot: ferrosa_common::accord::Timestamp,
+    ) -> Result<(), CqlError> {
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .ok_or_else(|| CqlError::Invalid(format!("unknown transaction {id}")))?;
+        if entry.owner != owner {
+            return Err(CqlError::Invalid(format!(
+                "transaction {id} belongs to another connection"
+            )));
+        }
+        entry.txn.take_snapshot(snapshot);
+        Ok(())
+    }
+
     /// Stage one DML write under an owned, open, not-yet-expired transaction.
     ///
     /// FAILS LOUD on unknown id, wrong owner (F1), or an elapsed deadline (the

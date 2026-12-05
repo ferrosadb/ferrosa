@@ -23,7 +23,8 @@ use uuid::Uuid;
 
 use ferrosa_common::accord::HybridLogicalClock;
 use ferrosa_storage::accord::{
-    CommitError, CommitOutcome, StagedAccordWriteSet, TransactionCommitter, TransactionWrite,
+    CommitError, CommitOutcome, CommitReads, StagedAccordWriteSet, TransactionCommitter,
+    TransactionRead, TransactionWrite,
 };
 
 use crate::accord::apply::StorageApplier;
@@ -203,6 +204,82 @@ impl TransactionCommitter for AccordTransactionCommitter {
                 reason: error.to_string(),
             })?;
         Ok(CommitOutcome::Committed)
+    }
+
+    /// COMMIT a CQL transaction that READ rows, validating the read set against
+    /// the snapshot the transaction took at `BEGIN` (t_45a5ff18).
+    ///
+    /// The validation is not implemented here: it is Accord's own. Each read is
+    /// registered under [`postgres_read_key`], which is the namespaced form for
+    /// a READ OF THAT ROW, and the state machine's PreAccept refuses with
+    /// [`SnapshotStale`] when any of those rows has a high-water mark later than
+    /// the transaction's snapshot. Supplying `snapshot_ts` is what turns that
+    /// check on — with `None` the state machine skips it entirely, which is why
+    /// an override that registered read keys but passed no snapshot committed a
+    /// lost update.
+    ///
+    /// Row-granular on purpose: unlike [`Self::commit_postgres`], no table-level
+    /// or write-watermark key is appended. A CQL read names ONE row, so a write
+    /// to a DIFFERENT row of the same table must commit — refusing it is the
+    /// false refusal `t_5504f601` fixed for conditional statements.
+    async fn commit_with_reads(
+        &self,
+        writes: Vec<TransactionWrite>,
+        reads: Vec<TransactionRead>,
+        snapshot_ts: Option<ferrosa_common::accord::Timestamp>,
+    ) -> Result<(CommitOutcome, CommitReads), CommitError> {
+        use ferrosa_storage::accord::conflict_index::postgres_read_key;
+
+        // A write-only transaction is the pre-existing shape; never drive a read
+        // phase for a set that has none.
+        if reads.is_empty() {
+            return self
+                .commit(writes)
+                .await
+                .map(|outcome| (outcome, CommitReads::default()));
+        }
+
+        // The read registrations are APPENDED after the staged payloads, so the
+        // staged region stays an exact prefix (the driver's requirement).
+        let mut driven: Vec<TransactionWrite> = writes;
+        let keyspace = reads
+            .first()
+            .map(|read| read.keyspace.clone())
+            .unwrap_or_default();
+        for read in &reads {
+            driven.push(TransactionWrite {
+                keyspace: keyspace.clone(),
+                key: postgres_read_key(&read.key),
+                mutation: Vec::new(),
+            });
+        }
+
+        match drive_accord(self, driven, ReadPredicate::Always, snapshot_ts).await {
+            Ok(_) => {}
+            // A row this transaction read moved after its snapshot. Nothing was
+            // applied; a fresh read resolves it, so this is a clean retryable
+            // abort rather than an error.
+            Err(AccordDriverError::SnapshotStale) => {
+                return Ok((
+                    CommitOutcome::Aborted {
+                        reason: "a row this transaction read changed before it committed; \
+                                 nothing was applied, retry"
+                            .to_string(),
+                    },
+                    CommitReads::default(),
+                ));
+            }
+            Err(error) => {
+                return Err(CommitError {
+                    reason: error.to_string(),
+                });
+            }
+        }
+
+        // The rows THEMSELVES are the SELECT-in-transaction slice's to return;
+        // reporting absence here would be the fabrication the trait default
+        // exists to prevent, so nothing is claimed about them.
+        Ok((CommitOutcome::Committed, CommitReads::default()))
     }
 
     async fn begin_postgres_snapshot(

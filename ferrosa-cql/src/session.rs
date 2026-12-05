@@ -227,6 +227,12 @@ pub struct CqlTransaction {
     /// (a scan, a system table). A COMMIT that also wrote refuses, because an
     /// unvalidated read beside a write is the lost-update shape (t_362e2e8b).
     unvalidated_read: bool,
+    /// The snapshot this transaction's reads were taken at, from
+    /// `begin_postgres_snapshot` at `BEGIN`. `None` before the barrier is taken
+    /// (and on a bare `CqlTransaction` used without a committer), in which case
+    /// COMMIT cannot validate the read set and refuses rather than committing a
+    /// lost update (t_45a5ff18).
+    snapshot: Option<ferrosa_common::accord::Timestamp>,
     max_statements: usize,
 }
 
@@ -255,6 +261,7 @@ impl CqlTransaction {
             buffer: Vec::new(),
             reads: Vec::new(),
             unvalidated_read: false,
+            snapshot: None,
             max_statements,
         }
     }
@@ -280,7 +287,25 @@ impl CqlTransaction {
         self.poisoned = false;
         self.buffer.clear();
         self.reads.clear();
+        self.snapshot = None;
         Ok(())
+    }
+
+    /// Record the snapshot this transaction's reads are taken at.
+    ///
+    /// Taken once, at `BEGIN`, by the handler that owns the committer: it is
+    /// `begin_postgres_snapshot`, which publishes an Accord barrier so the
+    /// snapshot has a position in the same order the writes will be ordered in.
+    /// A later write to any row this transaction reads is then ordered after the
+    /// snapshot and PreAccept refuses the commit.
+    pub fn take_snapshot(&mut self, snapshot: ferrosa_common::accord::Timestamp) {
+        self.snapshot = Some(snapshot);
+    }
+
+    /// The snapshot this transaction's reads are taken at, if it was taken.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<ferrosa_common::accord::Timestamp> {
+        self.snapshot
     }
 
     /// Buffer one DML write. FAILS LOUD (and POISONS the transaction) if no
@@ -381,12 +406,28 @@ impl CqlTransaction {
                     .to_string(),
             ));
         }
+        // A read set cannot be validated without the snapshot the reads were
+        // taken at. Committing anyway is the lost update itself (t_362e2e8b), so
+        // refuse rather than report a success nobody can justify. The handler
+        // takes the snapshot at BEGIN; this only fires when a caller drove
+        // `CqlTransaction` directly without doing so.
+        if !self.reads.is_empty() && self.snapshot.is_none() {
+            self.buffer.clear();
+            self.reads.clear();
+            self.open = false;
+            return Err(CqlError::Invalid(
+                "this transaction read rows but took no snapshot at BEGIN, so its read set \
+                 cannot be validated at COMMIT; ROLLBACK and retry"
+                    .to_string(),
+            ));
+        }
         let writes = std::mem::take(&mut self.buffer);
         let reads = std::mem::take(&mut self.reads);
+        let snapshot = self.snapshot.take();
         self.open = false;
         self.unvalidated_read = false;
         committer
-            .commit_with_reads(writes, reads)
+            .commit_with_reads(writes, reads, snapshot)
             .await
             .map_err(|e| CqlError::ServerError(format!("transaction commit failed: {}", e.reason)))
     }
