@@ -441,6 +441,20 @@ impl TransactionRegistry {
         Ok(())
     }
 
+    /// The snapshot an owned transaction took at BEGIN, and the history it
+    /// belongs to. `None` for an unknown id, another owner, or no snapshot.
+    pub fn snapshot_of(
+        &self,
+        id: CqlTxnId,
+        owner: &str,
+    ) -> Option<(
+        ferrosa_common::accord::Timestamp,
+        crate::session::SnapshotOrigin,
+    )> {
+        let entry = self.entries.get(&id).filter(|entry| entry.owner == owner)?;
+        Some((entry.txn.snapshot()?, entry.txn.snapshot_origin()?))
+    }
+
     /// Stage one DML write under an owned, open, not-yet-expired transaction.
     ///
     /// FAILS LOUD on unknown id, wrong owner (F1), or an elapsed deadline (the

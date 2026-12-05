@@ -133,6 +133,9 @@ impl StorageEngine {
             phase_start.elapsed(),
         );
 
+        // Held until the memtable insert below is done (ADR-025, CL-90).
+        let _admitted = self.admit_plain_write(table_id, key, timestamp)?;
+
         // 1. Append to commit log for durability.
         let phase_start = Instant::now();
         let cl_pos = match self
@@ -252,6 +255,80 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Admit a plain write of `key` stamped `timestamp` against its row's
+    /// timestamp watermark (ADR-025, CL-90). A CQL transaction that read the
+    /// row at snapshot `ts_s`, or committed it at `ts_c`, raised the watermark;
+    /// a write stamped at or below it would be ordered before that transaction
+    /// although the transaction never saw it, so it is refused before it
+    /// reaches the commit log. A server-stamped write is newer than any raised
+    /// watermark except in that race; a backdating `USING TIMESTAMP` is
+    /// refused on every row a transaction has read or written.
+    pub(super) fn admit_plain_write(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<crate::row_watermark::Admitted> {
+        let tables = self.tables.load();
+        let state = tables.get(table_id).ok_or_else(|| {
+            ferrosa_common::Error::InvalidFormat(format!("table not registered: {table_id}"))
+        })?;
+        state
+            .row_watermarks
+            .admit(key.key.as_bytes(), timestamp)
+            .map_err(|stale| {
+                ferrosa_common::Error::InvalidData(format!(
+                    "write to {table_id} refused: its timestamp {} is not newer than {}, the \
+                     timestamp a CQL transaction read or committed this row at; a later \
+                     timestamp would be ordered before a transaction that never saw it. \
+                     Retry without a backdated USING TIMESTAMP",
+                    stale.timestamp, stale.watermark
+                ))
+            })
+    }
+
+    /// Raise `key`'s row watermark in `table_id` to at least `to` (cell
+    /// timestamp units, microseconds) and report whether every later plain
+    /// write to the row is proven to be held to it (ADR-025, CL-90).
+    pub fn raise_row_watermark(
+        &self,
+        table_id: &TableId,
+        key: &[u8],
+        to: i64,
+    ) -> ferrosa_common::Result<crate::row_watermark::Raised> {
+        let tables = self.tables.load();
+        let state = tables.get(table_id).ok_or_else(|| {
+            ferrosa_common::Error::InvalidFormat(format!("table not registered: {table_id}"))
+        })?;
+        Ok(state.row_watermarks.raise(key, to))
+    }
+
+    /// The newest write timestamp stored for partition `key` of `table_id`:
+    /// the largest cell, liveness, row-deletion, static-row or
+    /// partition-deletion timestamp the merged read returns. `None` when the
+    /// partition holds nothing. A failed read is an error, never `None`.
+    pub fn newest_write_timestamp(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+    ) -> ferrosa_common::Result<Option<i64>> {
+        let Some(partition) = self.read(table_id, key)? else {
+            return Ok(None);
+        };
+        let mut newest: Option<i64> = None;
+        let mut see = |ts: i64| newest = Some(newest.map_or(ts, |n| n.max(ts)));
+        if partition.deletion != ferrosa_sstable::types::DeletionTime::LIVE {
+            see(partition.deletion.marked_for_delete_at);
+        }
+        if let Some(row) = &partition.static_row {
+            crate::row_watermark::visit_row_timestamps(row, &mut see);
+        }
+        for row in &partition.rows {
+            crate::row_watermark::visit_row_timestamps(row, &mut see);
+        }
+        Ok(newest)
+    }
+
     /// Apply a batch of mixed ops atomically and durably (single fsync group).
     ///
     /// All-or-nothing: every op lowers to a [`Mutation`] and the whole set is
@@ -271,7 +348,7 @@ impl StorageEngine {
             &mutations,
             self.commit_log.max_entry_size(),
         )?;
-        self.write_atomic_batch_inner(mutations, Some(record))
+        self.write_atomic_batch_inner(mutations, Some(record), Watermarks::Enforce)
     }
 }
 

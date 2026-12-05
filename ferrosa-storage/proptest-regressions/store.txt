@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc a9015ddaa480fb46b31055feaa46308f581b29f060eb2151b30ff5aa935b32c1 # shrinks to n_sstables = 33, distinct_keys = 1
+cc 444386cdd4a261286ce41b27b81d219e3b5dded4f401623bd24bfdc9e991c586 # shrinks to n_sstables = 10, distinct_keys = 4

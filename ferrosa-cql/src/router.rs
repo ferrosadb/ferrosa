@@ -3667,19 +3667,182 @@ async fn commit_transaction(
                 .into(),
         ));
     }
+    // Which table each staged read names, in staging order: bounded by the
+    // transaction's own statement cap.
+    let read_tables: Vec<(String, String)> = txn
+        .staged_reads()
+        .iter()
+        .map(|read| (read.keyspace.clone(), read.table.clone()))
+        .collect();
     match txn.commit(committer.as_ref()).await {
-        // A write-only transaction acks with void. Read-in-transaction (returning
-        // the buffered SELECT's rows from COMMIT) is wired in the
-        // SELECT-in-transaction slice; a write-only COMMIT never carries reads.
-        Ok((CommitOutcome::Committed, _reads)) => {
+        // A write-only transaction acks with void, as it always has. One that
+        // read returns the rows it read, as of its snapshot (CL-92, ADR-025).
+        Ok((CommitOutcome::Committed, _)) if read_tables.is_empty() => {
             Ok(RouteResult::Result(crate::result::encode_void()))
         }
+        Ok((CommitOutcome::Committed, reads)) => Ok(RouteResult::Result(encode_commit_reads(
+            &state.schema,
+            &read_tables,
+            &reads,
+        )?)),
         // A clean abort applied nothing and a fresh read resolves it, on both
         // committers: the retryable conflict, never a generic Invalid that a
         // caller cannot tell from a malformed statement (3524b5903).
         Ok((CommitOutcome::Aborted { reason }, _)) => Err(CqlError::ReadConflict(reason)),
         Err(e) => Err(e),
     }
+}
+
+/// COMMIT's read rows over the CQL wire (CL-92, ADR-025 point 9). One ROWS
+/// result spans every table the transaction read: columns `[read] int` (the
+/// read's position in the read set), `keyspace text`, `table text` and
+/// `[json] text`, the row decoded with its table's schema into a JSON object
+/// (the `SELECT JSON` shape). A read whose row was absent at the snapshot
+/// yields one row with a null `[json]`; a partition read yields one row per
+/// stored clustering row. A count that does not match the read set, or a row
+/// that does not decode, fails loud: a read is never reported absent.
+fn encode_commit_reads(
+    schema: &Schema,
+    read_tables: &[(String, String)],
+    reads: &ferrosa_storage::accord::CommitReads,
+) -> Result<BytesMut, CqlError> {
+    if reads.rows.len() != read_tables.len() {
+        return Err(CqlError::ServerError(format!(
+            "the transaction committed, but its committer returned {} read rows for {} reads; \
+             refusing to report a read as absent",
+            reads.rows.len(),
+            read_tables.len()
+        )));
+    }
+    let mut rows: Vec<Vec<Option<CqlValue>>> = Vec::with_capacity(read_tables.len());
+    for (index, ((ks, table), row)) in read_tables.iter().zip(&reads.rows).enumerate() {
+        let position = CqlValue::Int(i32::try_from(index).map_err(|_| {
+            CqlError::ServerError("transaction read set position overflows int".into())
+        })?);
+        let decoded = match row {
+            None => Vec::new(),
+            Some(bytes) => decode_commit_read_json(schema, ks, table, bytes)?,
+        };
+        let jsons: Vec<Option<String>> = if decoded.is_empty() {
+            vec![None]
+        } else {
+            decoded.into_iter().map(Some).collect()
+        };
+        rows.extend(jsons.into_iter().map(|json| {
+            vec![
+                Some(position.clone()),
+                Some(CqlValue::Text(ks.clone().into())),
+                Some(CqlValue::Text(table.clone().into())),
+                json.map(|j| CqlValue::Text(j.into())),
+            ]
+        }));
+    }
+    let names = ["[read]", "keyspace", "table", "[json]"].map(String::from);
+    let types = vec![
+        CqlType::Int,
+        CqlType::Varchar,
+        CqlType::Varchar,
+        CqlType::Varchar,
+    ];
+    Ok(result::encode_rows(
+        &names,
+        &types,
+        "system",
+        "transaction_reads",
+        &rows,
+    ))
+}
+
+/// The column layout `partition_to_rows_with_storage_mapping` needs for a
+/// whole-row decode of a table.
+type RowLayout = (
+    Vec<String>,
+    Vec<CqlType>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<usize>,
+);
+
+fn table_row_layout(
+    schema: &Schema,
+    table_meta: &TableMetadata,
+    ks: &str,
+) -> Result<RowLayout, CqlError> {
+    let all_col_names: Vec<String> = table_meta.columns.keys().cloned().collect();
+    let all_col_types: Vec<CqlType> = table_meta
+        .columns
+        .values()
+        .map(|c| resolve_col_type(&c.column_type, ks, schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pk_indices: Vec<usize> = table_meta
+        .partition_key
+        .iter()
+        .filter_map(|name| table_meta.columns.get_index_of(name))
+        .collect();
+    let ck_indices: Vec<usize> = table_meta
+        .clustering_key
+        .iter()
+        .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
+        .collect();
+    Ok((
+        all_col_names,
+        all_col_types,
+        pk_indices,
+        ck_indices,
+        storage_to_table_indices(table_meta),
+    ))
+}
+
+/// Decode one committed read (a serialized single-partition mutation) into
+/// one JSON object per stored row, with its table's schema.
+fn decode_commit_read_json(
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    bytes: &[u8],
+) -> Result<Vec<String>, CqlError> {
+    let mutation = ferrosa_storage::Mutation::deserialize_from(bytes).map_err(|e| {
+        CqlError::ServerError(format!(
+            "failed to decode a committed read row of {ks}.{table}: {e}"
+        ))
+    })?;
+    let snap = schema.snapshot();
+    let table_meta = snap
+        .tables
+        .get(&(ks.to_string(), table.to_string()))
+        .ok_or_else(|| CqlError::Invalid(format!("table {ks}.{table} not found")))?;
+    let (names, types, pk, ck, storage_to_table) = table_row_layout(schema, table_meta, ks)?;
+    let partition = ferrosa_sstable::types::Partition {
+        key: mutation.key.clone(),
+        deletion: ferrosa_sstable::types::DeletionTime::LIVE,
+        static_row: None,
+        rows: mutation.rows,
+    };
+    let rows = bridge::partition_to_rows_with_storage_mapping(
+        &partition,
+        &names,
+        &types,
+        &pk,
+        &ck,
+        &storage_to_table,
+    )?;
+    Ok(rows
+        .iter()
+        .map(|values| {
+            let fields: Vec<String> = names
+                .iter()
+                .zip(values)
+                .map(|(name, value)| {
+                    let json = value
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), bridge::cql_value_to_json);
+                    let key = bridge::cql_value_to_json(&CqlValue::Text(name.clone().into()));
+                    format!("{key}: {json}")
+                })
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        })
+        .collect())
 }
 
 /// The partition one in-transaction SELECT reads, keyed with the storage
@@ -3785,7 +3948,14 @@ async fn route_in_transaction(
             // commit would validate nothing: the lost update with a green
             // test (ADR-025).
             match transaction_read_of(state, ctx, select) {
-                Some(read) => state.txn_registry.lock().stage_read(id, owner, now, read)?,
+                Some(read) => {
+                    let proven = hold_read_row_to_snapshot(state, owner, id, &read)?;
+                    let mut registry = state.txn_registry.lock();
+                    registry.stage_read(id, owner, now, read)?;
+                    if !proven {
+                        registry.mark_unvalidated_read(id, owner);
+                    }
+                }
                 None => state.txn_registry.lock().mark_unvalidated_read(id, owner),
             }
             route(state, ctx, inner.clone()).await
@@ -3794,6 +3964,44 @@ async fn route_in_transaction(
             "only INSERT/UPDATE/DELETE/SELECT may be scoped with IN TRANSACTION".to_string(),
         )),
     }
+}
+
+/// `ReadReg` (ADR-025, CL-90; `Ferrosa.Accord.CommitValidation`): before a
+/// standalone transaction reads a row, raise the row's watermark to the
+/// transaction's snapshot, so a plain write stamped at or below the snapshot
+/// that lands after this read is refused instead of hiding behind the
+/// snapshot from COMMIT's data check. Returns `false` when a plain write was
+/// in flight on the row and may have been admitted against the old watermark:
+/// the read is then recorded as unvalidated, and COMMIT refuses beside a write.
+fn hold_read_row_to_snapshot(
+    state: &SharedState,
+    owner: &str,
+    id: crate::txn_registry::CqlTxnId,
+    read: &ferrosa_storage::accord::TransactionRead,
+) -> Result<bool, CqlError> {
+    use crate::session::SnapshotOrigin;
+    let Some((snapshot, SnapshotOrigin::Local)) = state.txn_registry.lock().snapshot_of(id, owner)
+    else {
+        // Accord: the cluster half of CL-90 is not built (t_f3a9ba6a). No
+        // snapshot: COMMIT refuses a read set without one.
+        return Ok(true);
+    };
+    let WritePath::Direct(engine) = &**state.write_path.load() else {
+        // The node left standalone mode: COMMIT refuses the origin mismatch.
+        return Ok(true);
+    };
+    let raised = engine
+        .raise_row_watermark(
+            &TableId::new(&read.keyspace, &read.table),
+            &read.key,
+            ferrosa_cluster::accord::local_commit::cell_timestamp(snapshot),
+        )
+        .map_err(|error| {
+            CqlError::ServerError(format!(
+                "could not hold the row this transaction reads to its snapshot: {error}"
+            ))
+        })?;
+    Ok(raised == ferrosa_storage::row_watermark::Raised::Proven)
 }
 
 /// Build a [`TransactionWrite`] from a DML statement and stage it under `id`. A
@@ -3857,23 +4065,8 @@ fn decode_agreed_row_to_map(
         .get(&(ks.to_string(), table.to_string()))
         .ok_or_else(|| CqlError::Invalid(format!("table {ks}.{table} not found")))?;
 
-    let all_col_names: Vec<String> = table_meta.columns.keys().cloned().collect();
-    let all_col_types: Vec<CqlType> = table_meta
-        .columns
-        .values()
-        .map(|c| resolve_col_type(&c.column_type, ks, schema))
-        .collect::<Result<Vec<_>, _>>()?;
-    let pk_indices: Vec<usize> = table_meta
-        .partition_key
-        .iter()
-        .filter_map(|name| table_meta.columns.get_index_of(name))
-        .collect();
-    let ck_indices: Vec<usize> = table_meta
-        .clustering_key
-        .iter()
-        .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
-        .collect();
-    let storage_to_table = storage_to_table_indices(table_meta);
+    let (all_col_names, all_col_types, pk_indices, ck_indices, storage_to_table) =
+        table_row_layout(schema, table_meta, ks)?;
 
     let rows: Vec<_> = mutation
         .rows

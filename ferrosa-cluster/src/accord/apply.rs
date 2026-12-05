@@ -1358,7 +1358,7 @@ impl EngineStorageApplier {
         // this replaces is gone, not merely consumed. Atomicity is unchanged: it is
         // still a single all-or-nothing batch, never split across calls.
         self.engine
-            .write_atomic_batch(AccordWriteSet {
+            .write_committed_transaction(AccordWriteSet {
                 mutations,
                 survivors: &survivors,
                 op_count,
