@@ -954,8 +954,14 @@ Key columns are NOT NULL by construction.
   for a write path (enum labels, `NOT NULL`, CHECKs) on the complete, typed new row.
 - **SET UNLOGGED** is recorded (`pg.unlogged`), not applied: the table stays durable, which
   is stronger than requested. `DROP CONSTRAINT` of a key or foreign key is `0A000`.
-- A `CHECK` written inside `CREATE TABLE` is still refused by name (`0A000`); Oban adds its
-  checks with `ALTER TABLE`.
+- An inline `CHECK` in `CREATE TABLE` (column or table level) becomes the same
+  `pg.check.<name>` constraint `ADD CHECK` records, enforced on INSERT and UPDATE with
+  `23514` (`ddl::inline_check_extensions`). Unnamed ones get PostgreSQL's names:
+  `<table>_<col>_check` when the expression reads one column, else `<table>_check`,
+  numbered when taken. An unknown column is `42703`, a duplicate name `42710`.
+  Identifiers are not truncated to PostgreSQL's 63 bytes. `ADD COLUMN ... CHECK` is
+  refused; add the column, then `ADD CHECK`. Tests: `inline_check_constraints_are_enforced`,
+  `unnamed_table_checks_get_distinct_names` (`tests/pg_oban_ddl.rs`).
 
 ### `CREATE INDEX` / `DROP INDEX` (`pg_index`)
 

@@ -880,6 +880,10 @@ pub(crate) async fn execute_create_table(
             .filter(|def| def.serial)
             .map(|def| crate::pg_default::serial_extension(&def.name)),
     );
+    match inline_check_extensions(stmt) {
+        Ok(checks) => table.extensions.extend(checks),
+        Err(refusal) => return vec![refusal],
+    }
     if let Err(error) = env.schema.check_create_table_jsonb(&table) {
         return vec![schema_refusal(&error)];
     }
@@ -957,6 +961,68 @@ fn existing_table_reply(
 
 /// Build the `TableMetadata` for `stmt` in `keyspace`, or the refusal.
 ///
+/// Inline `CHECK`s as the `pg.check.<name>` extensions `ALTER TABLE ... ADD CHECK`
+/// writes, so one enforcement path covers both (pg-mbx-cache-sql item 4).
+///
+/// Unnamed constraints get PostgreSQL's names: `<table>_<column>_check` when the
+/// expression reads exactly one column, else `<table>_check`, numbered `1`, `2`, ...
+/// when taken. A duplicate explicit name is `42710`; an unknown column is `42703`.
+fn inline_check_extensions(
+    stmt: &CreateTableStmt,
+) -> Result<Vec<(String, String)>, BackendMessage> {
+    let table = &stmt.name.table;
+    for check in &stmt.checks {
+        if let Some(missing) = check
+            .columns
+            .iter()
+            .find(|c| !stmt.columns.iter().any(|d| &d.name == *c))
+        {
+            return Err(error_response(
+                "42703",
+                &format!("column \"{missing}\" does not exist"),
+            ));
+        }
+    }
+    let mut taken: Vec<String> = Vec::with_capacity(stmt.checks.len());
+    for name in stmt.checks.iter().filter_map(|c| c.name.as_ref()) {
+        if taken.contains(name) {
+            return Err(error_response(
+                "42710",
+                &format!("constraint \"{name}\" for relation \"{table}\" already exists"),
+            ));
+        }
+        taken.push(name.clone());
+    }
+    let mut out = Vec::with_capacity(stmt.checks.len());
+    for check in &stmt.checks {
+        let name = match &check.name {
+            Some(name) => name.clone(),
+            None => {
+                let base = match check.columns.as_slice() {
+                    [only] => format!("{table}_{only}_check"),
+                    _ => format!("{table}_check"),
+                };
+                // At most one candidate per constraint is taken, so this ends within
+                // `checks.len() + 1` tries.
+                let name = (0..=stmt.checks.len())
+                    .map(|n| {
+                        if n == 0 {
+                            base.clone()
+                        } else {
+                            format!("{base}{n}")
+                        }
+                    })
+                    .find(|candidate| !taken.contains(candidate))
+                    .expect("a free name among checks.len() + 1 candidates");
+                taken.push(name.clone());
+                name
+            }
+        };
+        out.push(crate::pg_constraint::check_extension(&name, &check.sql));
+    }
+    Ok(out)
+}
+
 /// The first primary-key column is the partition key and the rest are
 /// clustering columns in declared order, ascending (D10). Columns keep their
 /// declared order.

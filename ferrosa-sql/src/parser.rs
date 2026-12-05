@@ -3304,12 +3304,9 @@ mod tests {
     fn pg_ddl_out_of_scope_clause_named_in_error() {
         // Each clause fails with a typed error whose message names it (D10);
         // the per-clause tests below pin the exact variant. `FOREIGN KEY` is no
-        // longer in this list — it parses and is enforced (see the foreign-key tests).
+        // longer in this list — it parses and is enforced (see the foreign-key tests),
+        // and neither is an inline CHECK (`inline_checks_are_recorded_with_their_columns`).
         let cases = [
-            (
-                "CREATE TABLE t (id int PRIMARY KEY, n int, CHECK (n > 0))",
-                "CHECK",
-            ),
             ("CREATE TABLE t (id serial PRIMARY KEY)", "SERIAL"),
             ("CREATE TABLE other.t (id int PRIMARY KEY)", "schema"),
         ];
@@ -3509,19 +3506,38 @@ mod tests {
     }
 
     #[test]
-    fn check_table_and_column_are_refused_by_name() {
+    fn inline_checks_are_recorded_with_their_columns() {
+        let t = create(
+            "CREATE TABLE t (id int PRIMARY KEY, n int CHECK (n > 0), m int, \
+             CONSTRAINT c CHECK (n < m), CHECK (m > 0))",
+        );
+        let got: Vec<_> = t
+            .checks
+            .iter()
+            .map(|c| (c.name.as_deref(), c.columns.join(","), c.sql.as_str()))
+            .collect();
         assert_eq!(
-            refused("CREATE TABLE t (id int PRIMARY KEY, n int, CHECK (n > 0))"),
+            got,
+            vec![
+                (None, "n".to_string(), "n > 0"),
+                (Some("c"), "n,m".to_string(), "n < m"),
+                (None, "m".to_string(), "m > 0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn check_on_add_column_and_inherit_forms_are_refused_by_name() {
+        assert_eq!(
+            refused("ALTER TABLE t ADD COLUMN n int CHECK (n > 0)"),
             UnsupportedClause::Check
         );
-        assert_eq!(
-            refused("CREATE TABLE t (id int PRIMARY KEY, n int CHECK (n > 0))"),
-            UnsupportedClause::Check
-        );
-        assert_eq!(
-            refused("CREATE TABLE t (id int PRIMARY KEY, n int, CONSTRAINT c CHECK (n > 0))"),
-            UnsupportedClause::Check
-        );
+        for sql in [
+            "CREATE TABLE t (id int PRIMARY KEY, n int CHECK (n > 0) NO INHERIT)",
+            "CREATE TABLE t (id int PRIMARY KEY, n int, CHECK (n > 0) NOT VALID)",
+        ] {
+            assert!(parse_statement(sql).is_err(), "{sql}");
+        }
     }
 
     #[test]

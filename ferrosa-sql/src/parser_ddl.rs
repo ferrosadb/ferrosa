@@ -12,9 +12,9 @@
 
 use super::{ParseError, Parser, Tok};
 use crate::ast::{
-    AlterOperation, AlterTableStmt, AnalyzeStmt, ColumnDef, CopyFormatKind, CopyFromStdinStmt,
-    CreateTableStmt, DropTableStatement, ForeignKeyConstraint, PgType, Statement, TableRef,
-    TruncateStatement, UnsupportedClause, VacuumStmt,
+    AlterOperation, AlterTableStmt, AnalyzeStmt, CheckConstraint, ColumnDef, CopyFormatKind,
+    CopyFromStdinStmt, CreateTableStmt, DropTableStatement, ForeignKeyConstraint, PgType,
+    Statement, TableRef, TruncateStatement, UnsupportedClause, VacuumStmt,
 };
 
 /// The one schema a table may be qualified with. Other schemas are refused
@@ -67,8 +67,9 @@ impl Parser {
         let mut columns: Vec<ColumnDef> = Vec::new();
         let mut table_pk: Option<Vec<String>> = None;
         let mut foreign_keys: Vec<ForeignKeyConstraint> = Vec::new();
+        let mut checks: Vec<CheckConstraint> = Vec::new();
         loop {
-            self.parse_table_element(&mut columns, &mut table_pk, &mut foreign_keys)?;
+            self.parse_table_element(&mut columns, &mut table_pk, &mut foreign_keys, &mut checks)?;
             match self.next() {
                 Some(Tok::Comma) => {}
                 Some(Tok::RParen) => break,
@@ -89,6 +90,7 @@ impl Parser {
             columns,
             table_pk,
             foreign_keys,
+            checks,
             storage_parameters,
         )
     }
@@ -173,11 +175,18 @@ impl Parser {
         columns: &mut Vec<ColumnDef>,
         table_pk: &mut Option<Vec<String>>,
         foreign_keys: &mut Vec<ForeignKeyConstraint>,
+        checks: &mut Vec<CheckConstraint>,
     ) -> Result<(), ParseError> {
         if self.peek_is_kw("CONSTRAINT") {
             self.next();
             let name = self.ident()?; // constraint name; the constraint kind follows
+            if self.peek_is_kw("CHECK") {
+                return self.parse_inline_check(Some(name), checks);
+            }
             return self.parse_table_constraint(table_pk, Some(name), foreign_keys);
+        }
+        if self.peek_is_kw("CHECK") {
+            return self.parse_inline_check(None, checks);
         }
         if let Some(Tok::Ident(w)) = self.peek() {
             if matches!(
@@ -187,7 +196,7 @@ impl Parser {
                 return self.parse_table_constraint(table_pk, None, foreign_keys);
             }
         }
-        let (col, reference) = self.parse_column_def()?;
+        let (col, reference) = self.parse_column_def(checks)?;
         // A column-level `REFERENCES` is a foreign-key constraint on that column. Fold it
         // into the table's constraint list.
         if let Some(reference) = reference {
@@ -220,7 +229,6 @@ impl Parser {
                 foreign_keys.push(fk);
                 Ok(())
             }
-            "CHECK" => Err(ParseError::UnsupportedClause(UnsupportedClause::Check)),
             "UNIQUE" => Err(ParseError::UnsupportedClause(UnsupportedClause::Unique)),
             _ => Err(ParseError::Unexpected {
                 expected: "PRIMARY KEY, FOREIGN KEY, CHECK or UNIQUE",
@@ -644,7 +652,14 @@ impl Parser {
     fn parse_add_column_def(
         &mut self,
     ) -> Result<(ColumnDef, Option<ForeignKeyConstraint>), ParseError> {
-        self.parse_column_def()
+        let mut checks = Vec::new();
+        let parsed = self.parse_column_def(&mut checks)?;
+        if !checks.is_empty() {
+            // Not wired: ADD COLUMN would have to validate the new constraint against
+            // existing rows. Use ADD COLUMN, then ADD CHECK.
+            return Err(ParseError::UnsupportedClause(UnsupportedClause::Check));
+        }
+        Ok(parsed)
     }
 
     /// `ADD [CONSTRAINT <name>] FOREIGN KEY (<cols>) REFERENCES <parent> [(<pcols>)]`.
@@ -685,6 +700,7 @@ impl Parser {
     /// (it names this column as the referencing side).
     fn parse_column_def(
         &mut self,
+        checks: &mut Vec<CheckConstraint>,
     ) -> Result<(ColumnDef, Option<ForeignKeyConstraint>), ParseError> {
         let name = self.ident()?;
         let serial = self.parse_serial_type()?;
@@ -709,6 +725,22 @@ impl Parser {
         while let Some(tok) = self.peek() {
             if matches!(tok, Tok::Comma | Tok::RParen) {
                 break;
+            }
+            if self.peek_is_kw("CONSTRAINT") {
+                self.next();
+                let name = self.ident()?;
+                if !self.peek_is_kw("CHECK") {
+                    return Err(ParseError::Unexpected {
+                        expected: "CHECK after a column-level CONSTRAINT name",
+                        found: name,
+                    });
+                }
+                self.parse_inline_check(Some(name), checks)?;
+                continue;
+            }
+            if self.peek_is_kw("CHECK") {
+                self.parse_inline_check(None, checks)?;
+                continue;
             }
             self.parse_column_constraint(&mut def, &mut reference)?;
         }
@@ -765,7 +797,6 @@ impl Parser {
                 });
                 Ok(())
             }
-            "CHECK" => Err(ParseError::UnsupportedClause(UnsupportedClause::Check)),
             "UNIQUE" => Err(ParseError::UnsupportedClause(UnsupportedClause::Unique)),
             _ => Err(ParseError::Unexpected {
                 expected: "column constraint",
@@ -1116,6 +1147,7 @@ fn finish_create_table(
     mut columns: Vec<ColumnDef>,
     table_pk: Option<Vec<String>>,
     foreign_keys: Vec<ForeignKeyConstraint>,
+    checks: Vec<CheckConstraint>,
     storage_parameters: Vec<(String, String)>,
 ) -> Result<Statement, ParseError> {
     if columns.is_empty() {
@@ -1155,6 +1187,7 @@ fn finish_create_table(
         columns,
         primary_key,
         foreign_keys,
+        checks,
         storage_parameters,
     })))
 }

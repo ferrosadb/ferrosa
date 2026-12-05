@@ -40,7 +40,7 @@ theorem the implementation must satisfy (the `TableLock.lean` pattern).
 3. [x] **interval** — `'N days'::interval`, `$1::interval` with a text bind (OID 25 or
        1186), `timestamptz - interval`, `timestamptz + interval`, comparison with the
        result. Lean: day/µs arithmetic round-trips, `t - i < t` for positive `i`.
-4. [ ] **Inline `CHECK` in `CREATE TABLE`** (column and table level), enforced on
+4. [x] **Inline `CHECK` in `CREATE TABLE`** (column and table level), enforced on
        INSERT/UPDATE with SQLSTATE 23514, reusing `ALTER TABLE … ADD CHECK`.
 5. [ ] **`(VALUES …) AS v(cols)` in FROM**, including correlated to the outer row
        inside `EXISTS` (mbx-cache sweep).
@@ -91,3 +91,11 @@ arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
    - Tests: `ferrosa-sql/tests/interval.rs`, `general::interval::tests`,
      `ferrosa-postgres/tests/pg_interval_wire.rs`, `query::tests::interval_params_*`.
    - Not built: interval columns, ISO 8601 input, `interval * n`, `date ± interval`.
+4. Inline `CHECK` in `CREATE TABLE`.
+   - Parser records `CreateTableStmt::checks` (name, columns read, canonical SQL); the
+     front end writes the `pg.check.<name>` extensions `ADD CHECK` writes, so the one
+     enforcement path (`pg_constraint::check_row`, 23514) covers both.
+   - PostgreSQL default names (`<table>_<col>_check` / `<table>_check`, numbered).
+   - Tests: `parser::tests::inline_checks_*`, `pg_oban_ddl.rs`
+     `inline_check_constraints_are_enforced`, `unnamed_table_checks_get_distinct_names`.
+   - Not built: `CHECK` on `ADD COLUMN` (refused), 63-byte name truncation.

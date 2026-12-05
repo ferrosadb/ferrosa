@@ -1195,6 +1195,76 @@ async fn check_constraints_are_enforced() {
     );
 }
 
+/// Inline CHECK in CREATE TABLE (pg-mbx-cache-sql item 4): column and table level,
+/// named and unnamed, recorded as the constraints `ADD CHECK` records and enforced on
+/// INSERT and UPDATE with 23514. Unnamed ones get PostgreSQL's names.
+#[tokio::test]
+async fn inline_check_constraints_are_enforced() {
+    let fx = start().await;
+    let c = &fx.client;
+    c.batch_execute(
+        "CREATE TABLE blobs (\
+           id bigint PRIMARY KEY, \
+           size bigint NOT NULL CHECK (size >= 0), \
+           lo int, hi int, \
+           kind text CONSTRAINT kind_known CHECK (kind IN ('a', 'b')), \
+           CHECK (lo <= hi), \
+           CONSTRAINT hi_small CHECK (hi < 100))",
+    )
+    .await
+    .expect("CREATE TABLE with inline CHECKs");
+    let check = |name: &str| extension(&fx, "blobs", &format!("pg.check.{name}"));
+    assert_eq!(check("blobs_size_check").as_deref(), Some("size >= 0"));
+    assert!(check("kind_known").is_some());
+    assert!(check("blobs_check").is_some());
+    assert!(check("hi_small").is_some());
+
+    c.batch_execute("INSERT INTO blobs (id, size, lo, hi, kind) VALUES (1, 0, 1, 2, 'a')")
+        .await
+        .expect("a row satisfying every check");
+    for bad in [
+        "INSERT INTO blobs (id, size, lo, hi, kind) VALUES (2, -1, 1, 2, 'a')",
+        "INSERT INTO blobs (id, size, lo, hi, kind) VALUES (3, 0, 5, 2, 'a')",
+        "INSERT INTO blobs (id, size, lo, hi, kind) VALUES (4, 0, 1, 200, 'a')",
+        "INSERT INTO blobs (id, size, lo, hi, kind) VALUES (5, 0, 1, 2, 'z')",
+        "UPDATE blobs SET size = -5 WHERE id = 1",
+        "UPDATE blobs SET lo = 9 WHERE id = 1",
+    ] {
+        assert_eq!(code(c.batch_execute(bad).await), "23514", "{bad}");
+    }
+    assert_eq!(
+        rows(c, "SELECT size, lo FROM blobs WHERE id = 1").await,
+        vec![vec![Some("0".into()), Some("1".into())]],
+        "a refused write changes nothing"
+    );
+    // NULL satisfies a CHECK, as in PostgreSQL.
+    c.batch_execute("INSERT INTO blobs (id, size) VALUES (6, 1)")
+        .await
+        .expect("NULL operands make the check unknown, which passes");
+}
+
+/// Unnamed CHECKs reading one column are named after it and numbered when the name is
+/// taken, as PostgreSQL names them; an unknown column is refused at CREATE.
+#[tokio::test]
+async fn unnamed_table_checks_get_distinct_names() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE two (id int PRIMARY KEY, a int, CHECK (a > 0), CHECK (a < 9))")
+        .await
+        .expect("create");
+    let check = |name: &str| extension(&fx, "two", &format!("pg.check.{name}"));
+    assert_eq!(check("two_a_check").as_deref(), Some("a > 0"));
+    assert_eq!(check("two_a_check1").as_deref(), Some("a < 9"));
+    assert_eq!(
+        code(
+            fx.client
+                .batch_execute("CREATE TABLE bad (id int PRIMARY KEY, CHECK (nope > 0))")
+                .await
+        ),
+        "42703"
+    );
+}
+
 /// SET UNLOGGED (census 47) is recorded, not applied: ferrosa keeps the table durable,
 /// which is stronger than what was asked.
 #[tokio::test]

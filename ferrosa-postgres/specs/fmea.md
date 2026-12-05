@@ -352,3 +352,7 @@ policy, not native PostgreSQL default transaction-timeout parity.
 | PL/pgSQL query result gathered whole | Memory growth | Host `fetch` pulls at most the requested rows from the portal stream; EXISTS and scalar reads stop after one row |
 | Function compiled differently on two nodes | Divergent trigger behaviour | Cache keyed by the stored envelope's hash; same source, same compile |
 
+
+| ID | Failure mode | Effect | Mitigation |
+|---|---|---|---|
+| PG-CHECK-INLINE | An inline `CREATE TABLE ... CHECK` accepted but not enforced, or enforced by a second path that disagrees with `ADD CHECK` | Rows violating a declared constraint are stored | Inline checks become the same `pg.check.<name>` extension `ADD CHECK` writes, so `pg_constraint::check_row` is the only enforcement (23514; NULL passes). An unknown column is refused at CREATE (`42703`), not at the first write. Tests: `inline_check_constraints_are_enforced` (four INSERTs and two UPDATEs refused, refused writes change nothing), `unnamed_table_checks_get_distinct_names` |

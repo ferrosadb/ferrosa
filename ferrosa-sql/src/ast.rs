@@ -262,6 +262,18 @@ pub enum CopyFormatKind {
 /// generate the PostgreSQL default name (`<table>_<col>_fkey`). A `name` is
 /// carried for a table-level constraint but is `None` for a column-level
 /// `REFERENCES`, which PostgreSQL also auto-names.
+/// An inline `CHECK (<expr>)` of a `CREATE TABLE`, the expression as canonical SQL.
+/// `columns` are the distinct columns the expression reads, in first-use order. The
+/// front end checks they exist and derives PostgreSQL's default name from them
+/// (`<table>_<column>_check` when exactly one, else `<table>_check`), the rule
+/// PostgreSQL applies to column and table checks alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckConstraint {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub sql: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyConstraint {
     pub name: Option<String>,
@@ -363,6 +375,8 @@ pub struct CreateTableStmt {
     /// faithfully; the executor resolves the parent and either enforces the constraint or
     /// refuses it by name.
     pub foreign_keys: Vec<ForeignKeyConstraint>,
+    /// Inline `CHECK` constraints, column-level and table-level, in the order written.
+    pub checks: Vec<CheckConstraint>,
     /// The `WITH (key = value, ...)` table storage parameters, in the order written
     /// and with each key lowercased. **Recorded, not applied.** ferrosa is an
     /// LSM/SSTable store with no heap pages and no autovacuum, so these hints have no
@@ -1274,6 +1288,17 @@ impl ScalarExpr {
                 found
             }
         }
+    }
+
+    /// The distinct column names this expression reads (not inside subqueries), in
+    /// first-use order.
+    pub fn column_names(&self, out: &mut Vec<String>) {
+        if let ScalarExpr::Column(c) = self {
+            if !out.contains(&c.name) {
+                out.push(c.name.clone());
+            }
+        }
+        self.for_each_child(|child| child.column_names(out));
     }
 
     /// Visit each direct child expression (not into subqueries).

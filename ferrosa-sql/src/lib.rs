@@ -25,12 +25,13 @@ pub mod types;
 pub use ast::SelectStmt;
 pub use ast::{AdvisoryCall, AdvisoryKey, AdvisoryOp};
 pub use ast::{
-    AggArg, AlterOperation, AlterTableStmt, AnalyzeStmt, ArithOp, BinOp, CastTarget, ColumnDef,
-    CopyFormatKind, CopyFromStdinStmt, CreateTableStmt, Cte, DeleteStmt, DmlAction, DmlStmt,
-    DropTableStatement, Expr, ForeignKeyConstraint, InsertStmt, IsolationLevel, JoinClause,
-    JoinKind, LockStrength, LockWait, Operand, OrderItem, PgType, Projection, Returning, RowLock,
-    ScalarExpr, ScalarItem, ScalarValue, SelectItem, SetExpr, Statement, Term, TruncateStatement,
-    TypeName, UnaryOp, UnsupportedClause, UpdateStmt, VacuumStmt,
+    AggArg, AlterOperation, AlterTableStmt, AnalyzeStmt, ArithOp, BinOp, CastTarget,
+    CheckConstraint, ColumnDef, CopyFormatKind, CopyFromStdinStmt, CreateTableStmt, Cte,
+    DeleteStmt, DmlAction, DmlStmt, DropTableStatement, Expr, ForeignKeyConstraint, InsertStmt,
+    IsolationLevel, JoinClause, JoinKind, LockStrength, LockWait, Operand, OrderItem, PgType,
+    Projection, Returning, RowLock, ScalarExpr, ScalarItem, ScalarValue, SelectItem, SetExpr,
+    Statement, Term, TruncateStatement, TypeName, UnaryOp, UnsupportedClause, UpdateStmt,
+    VacuumStmt,
 };
 pub use ast::{
     AlterTypeStmt, CommentStmt, CreateIndexStmt, CreateTypeStmt, DropIndexStmt, LockMode, LockStmt,

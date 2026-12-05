@@ -106,8 +106,11 @@ in-memory table in tests and by Ferrosa storage in production.
   into `Statement::CreateTable`. Types: smallint/int/bigint, real/double
   precision, numeric(p,s), boolean, text, varchar(n), bytea, uuid, date, time,
   timestamp[tz], inet, `jsonb`, `json` (`PgType::storage()` maps `json` to
-  `jsonb`, D11). Double-quoted identifiers are supported. Refused by name with
-  `ParseError::UnsupportedClause`: `CHECK`,
+  `jsonb`, D11). Double-quoted identifiers are supported. Inline `CHECK (<expr>)`,
+  column- or table-level and optionally `CONSTRAINT <name>`, is recorded on
+  `CreateTableStmt::checks` with the columns it reads (`ScalarExpr::column_names`);
+  `NO INHERIT`/`NOT VALID` there, and `CHECK` on `ALTER TABLE ... ADD COLUMN`, are
+  refused. Refused by name with `ParseError::UnsupportedClause`:
   `SERIAL` types, `DEFAULT`, a schema other than `public`, `UNIQUE`. An optional
   trailing `WITH (key = value, ...)` storage-parameter clause is parsed and each
   accepted pair is recorded on `CreateTableStmt::storage_parameters` — `fillfactor`

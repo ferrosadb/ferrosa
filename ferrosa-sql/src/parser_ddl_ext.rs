@@ -9,8 +9,8 @@
 
 use super::{ParseError, Parser, Tok};
 use crate::ast::{
-    AlterOperation, AlterTypeStmt, CommentStmt, CreateIndexStmt, CreateTypeStmt, DropIndexStmt,
-    LockMode, LockStmt, Statement,
+    AlterOperation, AlterTypeStmt, CheckConstraint, CommentStmt, CreateIndexStmt, CreateTypeStmt,
+    DropIndexStmt, LockMode, LockStmt, Statement,
 };
 
 impl Parser {
@@ -404,19 +404,7 @@ impl Parser {
         &mut self,
         name: Option<String>,
     ) -> Result<AlterOperation, ParseError> {
-        self.expect_ident_kw("CHECK")?;
-        self.expect(&Tok::LParen, "(")?;
-        let start = self.pos;
-        let mut depth = 1usize;
-        while depth > 0 {
-            match self.next() {
-                Some(Tok::LParen) => depth += 1,
-                Some(Tok::RParen) => depth -= 1,
-                Some(_) => {}
-                None => return Err(ParseError::UnexpectedEnd),
-            }
-        }
-        let sql = self.parse_expression_slice(start, self.pos - 1, "a CHECK expression")?;
+        let sql = self.parse_check_body()?;
         let not_valid = if matches!(self.peek(), Some(Tok::Not)) {
             self.next();
             self.expect_ident_kw("VALID")?;
@@ -429,6 +417,42 @@ impl Parser {
             sql,
             not_valid,
         })
+    }
+
+    /// An inline `CHECK (<expr>)` in `CREATE TABLE`. `NO INHERIT` and `NOT VALID` are
+    /// refused: ferrosa has no table inheritance, and a new table has no rows to skip.
+    pub(super) fn parse_inline_check(
+        &mut self,
+        name: Option<String>,
+        checks: &mut Vec<CheckConstraint>,
+    ) -> Result<(), ParseError> {
+        let sql = self.parse_check_body()?;
+        let mut columns = Vec::new();
+        crate::parser::parse_scalar_expression(&sql)?.column_names(&mut columns);
+        if self.peek_is_kw("NO") || matches!(self.peek(), Some(Tok::Not)) {
+            return Err(ParseError::UnsupportedAlter(
+                "NO INHERIT / NOT VALID on a CREATE TABLE CHECK".into(),
+            ));
+        }
+        checks.push(CheckConstraint { name, columns, sql });
+        Ok(())
+    }
+
+    /// `CHECK ( <expr> )`, returning the expression as canonical SQL.
+    fn parse_check_body(&mut self) -> Result<String, ParseError> {
+        self.expect_ident_kw("CHECK")?;
+        self.expect(&Tok::LParen, "(")?;
+        let start = self.pos;
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.next() {
+                Some(Tok::LParen) => depth += 1,
+                Some(Tok::RParen) => depth -= 1,
+                Some(_) => {}
+                None => return Err(ParseError::UnexpectedEnd),
+            }
+        }
+        self.parse_expression_slice(start, self.pos - 1, "a CHECK expression")
     }
 
     /// `CONSTRAINT [IF EXISTS] name` after `DROP`.
