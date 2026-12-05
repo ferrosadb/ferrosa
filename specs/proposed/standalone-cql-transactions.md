@@ -25,8 +25,9 @@ reads through Accord.
   refusing a stale read retryably with nothing applied.
 - **Goal (CL-92):** COMMIT returns, per staged read, the row as the transaction read it (at its
   snapshot), from both committers.
+- **Goal (CL-90, standalone):** validate reads against every writer, plain writes included.
 - **Non-goals:** encoding those rows into the CQL `COMMIT` response (the router still acks void);
-  validating against non-transactional writers (FMEA CL-90); pair mode.
+  the cluster half of CL-90; pair mode.
 
 ## Current state (main and #708)
 
@@ -55,7 +56,10 @@ flowchart TD
     O -->|no| RC[ReadConflict 0x2200, retry]
     O -->|yes| V{read mark later than snapshot?}
     V -->|yes| AB[Aborted, nothing applied, 0x2200]
-    V -->|no| RD[read each read row at snapshot s]
+    V -->|no| W[raise each read row watermark to commit ts c]
+    W --> DC{newest stored write of a read row later than s minus margin, in flight, or unreadable?}
+    DC -->|yes| AB2[Aborted or CommitError, nothing applied]
+    DC -->|no| RD[read each read row at snapshot s]
     RD -->|read failed| RF[CommitError, nothing applied]
     RD --> AP[apply_writeset atomically, record marks]
     AP --> RR[Committed plus CommitReads rows]
@@ -115,6 +119,8 @@ sequenceDiagram
 | AC7 | Committer receives read set and snapshot, rows returned as the committer reports them | `session::tests::cql_txn_commit_returns_staged_reads_rows` |
 | AC8 | Accord COMMIT returns one row per read, as of the snapshot (CL-92) | `cql_commit_with_reads::{commit_returns_the_rows_the_transaction_read, commit_returns_each_read_row_as_of_the_snapshot}` |
 | AC9 | Standalone COMMIT returns one row per read, as of the snapshot (CL-92) | `local_commit::tests::standalone_commit_returns_the_rows_the_transaction_read` |
+| AC11 | A plain write between SELECT and COMMIT refuses 0x2200 and survives (CL-90, standalone) | `standalone_txn::standalone_plain_write_between_select_and_commit_is_refused` |
+| AC12 | A plain write stamped before the commit that lands late is refused (row watermark) | `standalone_txn::standalone_late_plain_write_stamped_before_the_commit_is_refused`, `row_watermark::tests::*` |
 | AC10 | Rows that cannot be returned refuse, never read as absent | `cql_commit_with_reads::{a_read_set_is_refused_when_its_rows_cannot_be_returned, a_non_replica_coordinator_refuses_rather_than_reporting_absence, a_read_set_without_a_snapshot_is_refused}`, `local_commit::tests::a_failed_read_back_refuses_with_nothing_applied` |
 
 ## Plan
@@ -126,9 +132,10 @@ sequenceDiagram
    coordinator (cluster). `commit_returns_the_rows_the_transaction_read` is green. Follow-ons: a
    quorum read of the rows so a non-replica coordinator can answer, and encoding the rows into the
    CQL COMMIT response.
-3. **Sprint 3:** cover non-transactional writers (FMEA CL-90). Either plain writes register marks
-   (standalone: engine write hook, cluster: route through Accord), or plain writes to tables read
-   in transactions are refused by schema flag.
+3. **Sprint 3 (standalone half landed in this PR):** cover non-transactional writers (FMEA CL-90)
+   with option (c), validation against the data, plus the row watermark
+   (ADR-025 point 8; proof `Ferrosa.Accord.CommitValidation.commit_validation_strictly_serializable`).
+   The cluster half waits on the stakeholder's answer on t_f3a9ba6a.
 4. **Sprint 4:** in ferrosa-memory, implement `CqlStorage::commit` on this shape and prove it
    against a standalone node and a 3-node cluster.
 

@@ -71,23 +71,65 @@ Proposed. The product axis is **locked**:
 7. **The #708 rule stays.** A read set without a snapshot is refused in `CqlTransaction::commit`
    and again inside `LocalTransactionCommitter`.
 
+8. **Reads are validated against the data, plain writes included (CL-90).** Stakeholder decision
+   (2026-12-05): option (c). At COMMIT, for each read row, the committer reads the row's newest
+   stored write timestamp and refuses (`ReadConflict` 0x2200, nothing applied) when it is newer
+   than the snapshot, or inside the skew margin of it. Plain writes stay plain: no commit marks, no
+   Accord routing. The Lean proof showed the data check alone is not enough
+   (`Ferrosa.Accord.CommitValidation.lateWrite_not_serializable`): a plain write stamped at or
+   below the snapshot, or between snapshot and commit, that lands after the read passes the check
+   and is ordered before a transaction that never saw it. So a per-row timestamp watermark (a
+   CockroachDB-style timestamp cache, `ferrosa_storage::row_watermark`) is part of the design:
+   - **ReadReg**: a transactional SELECT raises its row's watermark to the snapshot before it reads;
+   - **ValReg**: COMMIT raises each read row's watermark to the commit timestamp before it checks;
+   - a plain write stamped at or below its row's watermark is refused before the commit log.
+   A write between admission and memtable insert is counted per bucket; a raise that finds one in
+   flight cannot prove the write saw it, so the read is recorded unvalidated (COMMIT refuses beside
+   a write) or the commit refuses. A row whose newest write cannot be read refuses. With these
+   rules every history is strictly serializable in commit-timestamp order, plain writes at their
+   stored timestamps: **`Ferrosa.Accord.CommitValidation.commit_validation_strictly_serializable`**
+   (`specs/lean4`), under the named premises that timestamps respect real time and are distinct.
+   - **Skew margin.** `STANDALONE_SKEW_MARGIN_US = 1`. The HLC max drift bounds how far the
+     snapshot clock can lead the cell-timestamp clock. On a standalone node both are the host's
+     wall clock (the HLC merges no remote timestamp), and both are truncated to microseconds, so
+     the bound is one truncation step. A stored write within it refuses retryably and logs at
+     WARN. A cluster compares stamps from different hosts and needs its HLC max drift instead.
+   - **`USING TIMESTAMP`.** The simplest correct rule turned out to be the watermark itself: a
+     backdated plain write (client `USING TIMESTAMP` at or below the watermark) is refused on every
+     row a transaction has read since the node started. No table flag is needed, and rows no
+     transaction read are untouched.
+   - **Bounded memory.** 1024 buckets per registered table (12 KiB), fixed; a collision only raises
+     a watermark (a spurious, retryable refusal). The commit marks of point 5 stay beside the data
+     check: they cover transactional conflicts without a storage read.
+   - **Residual.** Watermarks are in memory. After a restart a backdated `USING TIMESTAMP` write to a
+     row read before the restart is not refused, which breaks the real-time premise for that write.
+     Server-stamped writes are unaffected. Tracked on the board.
+   - **Cluster.** Not built: see "Cluster half" below.
+
 ## Alternatives rejected
 
 - **Single-node installs offer no CQL transactions.** Rejected by the stakeholder.
 - **Run single-node installs as a one-node Raft/Accord cluster.** This is an installer and
   deployment change with formation and port implications. It is also not what "standalone" means
   to existing installs.
-- **Validate by cell write-time in storage.** A plain write whose timestamp was assigned before
-  validation but that applied after it would be overwritten unseen. That is a silent lost update.
+- **(a) Plain writes register commit marks** (an engine write hook on standalone, Accord routing or
+  a mark visible to PreAccept on cluster). Rejected by the stakeholder (2026-12-05): it adds
+  per-write state to every plain write and, on cluster, puts plain writes on the Accord path.
+- **(b) Refuse plain writes to tables read in transactions.** Rejected: it breaks ordinary CQL.
+- **Validate by cell write-time in storage, alone.** A plain write whose timestamp was assigned
+  before validation but that applied after it would be overwritten unseen. This is why option (c)
+  carries the row watermark; the proof's counterexample is exactly this history.
 - **Commit unvalidated on standalone.** This is the lost update itself (t_362e2e8b).
 
 ## Consequences and required controls
 
-- The guarantee matches the Accord path: **transactions are validated against other committed
-  transactions**. A NON-transactional plain write to a row a transaction read is not in either
-  history: plain cluster writes go through `ClusterCoordinator`, not Accord, and plain standalone
-  writes go straight to the engine. Trust tables are written only through `TrustStore::commit`, so
-  Trust Center is covered. The general gap is FMEA CL-90 and is tracked on the board.
+- On a standalone node, transactions are validated against every writer, plain writes included
+  (point 8, FMEA CL-90 standalone half).
+- **Cluster half (open, t_f3a9ba6a).** On a cluster a plain write acknowledged at `ONE` (or any CL
+  whose replica set does not intersect the validation read's) can land on a replica the commit's
+  validation never asked; the proof file names the history. Raising a watermark on a replica
+  that later receives a hinted write with an older stamp would refuse an acknowledged write. The
+  options and the question are on the task.
 - Both committers return `CommitReads` rows, one per staged read, as of the transaction's snapshot:
   the value it compared against (FMEA CL-92, fixed). A row that cannot be read back refuses the
   commit; it is never reported absent. The CQL router still acks COMMIT with void, so a CQL client
