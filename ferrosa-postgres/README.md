@@ -30,8 +30,8 @@ register, exact-key predicate/phantom, and write-skew histories. Its single-repl
 schedule checks history validity and convergence on the active quorum; it does
 not establish post-resume catch-up for the paused replica or mixed
 CQL/PostgreSQL serializability.
-Other query gaps include `ON CONFLICT`, `UPDATE`/`DELETE … RETURNING`, and
-`= ANY($N)` / IN-lists.
+Other query gaps include `UPDATE`/`DELETE … RETURNING` and `= ANY($N)` / IN-lists.
+`INSERT … ON CONFLICT` is supported; see below.
 
 ## Scan and count ownership
 
@@ -122,8 +122,20 @@ latest change have not yet been measured.
   RETURNING col,…` / `RETURNING *` echoes the just-written values as a `DataRow`
   (built in-memory — no storage read-back), exactly what Ecto needs to recover a
   generated/echoed key. RETURNING rows honor the portal's result formats (binary
-  works). `UPDATE`/`DELETE … RETURNING`, `ON CONFLICT`, and `= ANY($N)` are
-  **not yet supported** and fail loud (`0A000`/parse error), never silently.
+  works). `UPDATE`/`DELETE … RETURNING` and `= ANY($N)` are **not yet supported**
+  and fail loud (`0A000`/parse error), never silently.
+- **`INSERT … ON CONFLICT` (pg-mbx-cache-sql items 8, 9)** — `[(key cols)] DO NOTHING`
+  and `(key cols) DO UPDATE SET col = <expr>, …`. The target must be exactly the primary
+  key (`42P10`); `DO UPDATE` needs one (`42601`). Each proposed row takes its writer
+  stripe, then reads the existing row with `read_current_row_for_update`, so the read
+  joins the serializable read set. `DO NOTHING` skips a row whose key exists or was
+  claimed earlier in the statement; `DO UPDATE` runs the UPDATE path with
+  `excluded.col` bound to the proposed value and other columns reading the existing
+  row, and a second proposed row for one key is `21000`. The tag counts inserted plus
+  updated rows; `RETURNING` reports those rows only. Refused: `ON CONSTRAINT`, a
+  `WHERE` on the target or the update, and tables with triggers (`0A000`). Model
+  `specs/lean4/Ferrosa/Sql/Upsert.lean`; tests `tests/pg_on_conflict.rs`. A plain
+  INSERT of an existing key still overwrites it (no `23505`).
 - **Corrupt stored cells fail the query (t_cf7ca2cc)** — the shared row bridge
   returns `RowDecodeError`; the streaming scan records a failure naming
   `keyspace.table` and the column, so the client gets an error rather than a NULL

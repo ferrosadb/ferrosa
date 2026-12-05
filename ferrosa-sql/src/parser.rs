@@ -3,10 +3,10 @@
 use std::fmt;
 
 use crate::ast::{
-    AggArg, ArithOp, BinOp, CastTarget, ColumnRef, Cte, DeleteStmt, Expr, InsertStmt,
-    IsolationLevel, Join, JoinClause, JoinKind, Operand, OrderItem, Projection, Returning,
-    ScalarExpr, ScalarItem, ScalarValue, SelectItem, SelectStmt, SetExpr, Statement, TableRef,
-    Term, UnsupportedClause, UpdateStmt,
+    AggArg, ArithOp, BinOp, CastTarget, ColumnRef, ConflictAction, Cte, DeleteStmt, Expr,
+    InsertStmt, IsolationLevel, Join, JoinClause, JoinKind, OnConflict, Operand, OrderItem,
+    Projection, Returning, ScalarExpr, ScalarItem, ScalarValue, SelectItem, SelectStmt, SetExpr,
+    Statement, TableRef, Term, UnsupportedClause, UpdateStmt,
 };
 use crate::exec::{AggFunc, CmpOp, SortDir};
 use crate::types::Value;
@@ -1192,9 +1192,7 @@ impl Parser {
             rows.push(self.parse_values_row(&columns)?);
         }
 
-        // ON CONFLICT is recognized to fail loud (out of scope), never silently
-        // ignored — a client that relies on upsert semantics must learn it.
-        self.reject_on_conflict()?;
+        let on_conflict = self.parse_on_conflict()?;
         let returning = self.parse_returning()?;
         self.expect_end()?;
 
@@ -1202,6 +1200,7 @@ impl Parser {
             table,
             columns,
             rows,
+            on_conflict,
             returning,
         })))
     }
@@ -1303,20 +1302,52 @@ impl Parser {
         Ok(Some(Returning::Columns(cols)))
     }
 
-    /// Fail loud on an `ON CONFLICT` clause: upsert/`DO` semantics are out of
-    /// scope, and silently dropping the clause would change the statement's
-    /// meaning. A bare `ON` not followed by `CONFLICT` is left for the caller's
-    /// `expect_end`/`parse_returning` to reject in context.
-    fn reject_on_conflict(&mut self) -> Result<(), ParseError> {
-        if matches!(self.peek(), Some(Tok::On))
-            && matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(w)) if w.eq_ignore_ascii_case("CONFLICT"))
-        {
-            return Err(ParseError::Unexpected {
-                expected: "no ON CONFLICT (not yet supported)",
-                found: "ON CONFLICT".to_string(),
-            });
+    /// `ON CONFLICT [(col, ...)] DO NOTHING | DO UPDATE SET col = <expr>, ...`.
+    /// `ON CONSTRAINT name` and a `WHERE` on either the target or the update are
+    /// refused by name rather than ignored. A bare `ON` not followed by `CONFLICT` is
+    /// left for the caller's `expect_end`/`parse_returning` to reject in context.
+    fn parse_on_conflict(&mut self) -> Result<Option<OnConflict>, ParseError> {
+        let is_conflict = matches!(self.peek(), Some(Tok::On))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(w)) if w.eq_ignore_ascii_case("CONFLICT"));
+        if !is_conflict {
+            return Ok(None);
         }
-        Ok(())
+        self.next(); // ON
+        self.next(); // CONFLICT
+        let target = if matches!(self.peek(), Some(Tok::LParen)) {
+            self.parse_paren_ident_list()?
+        } else if matches!(self.peek(), Some(Tok::On)) {
+            return Err(ParseError::UnsupportedAlter(
+                "ON CONFLICT ON CONSTRAINT (name the key columns instead)".into(),
+            ));
+        } else {
+            Vec::new()
+        };
+        if matches!(self.peek(), Some(Tok::Where)) {
+            return Err(ParseError::UnsupportedAlter(
+                "a WHERE on an ON CONFLICT target".into(),
+            ));
+        }
+        self.expect_ident_kw("DO")?;
+        let action = if self.peek_is_kw("NOTHING") {
+            self.next();
+            ConflictAction::Nothing
+        } else {
+            self.expect_ident_kw("UPDATE")?;
+            self.expect_ident_kw("SET")?;
+            let mut assignments = vec![self.parse_set_assignment()?];
+            while matches!(self.peek(), Some(Tok::Comma)) {
+                self.next();
+                assignments.push(self.parse_set_assignment()?);
+            }
+            if matches!(self.peek(), Some(Tok::Where)) {
+                return Err(ParseError::UnsupportedAlter(
+                    "a WHERE on ON CONFLICT DO UPDATE".into(),
+                ));
+            }
+            ConflictAction::Update(assignments)
+        };
+        Ok(Some(OnConflict { target, action }))
     }
 
     /// Parse `[schema.]table` with NO trailing alias — for DML targets, where a
@@ -2926,14 +2957,55 @@ mod tests {
     }
 
     #[test]
-    fn parse_statement_insert_on_conflict_is_clear_error() {
-        let err = parse_statement("INSERT INTO t (id) VALUES (1) ON CONFLICT DO NOTHING")
-            .expect_err("ON CONFLICT must be rejected, not silently ignored");
-        // The error message names ON CONFLICT so the boundary is explicit.
-        assert!(
-            err.to_string().contains("ON CONFLICT"),
-            "error should mention ON CONFLICT, got: {err}"
+    fn insert_on_conflict_parses_both_actions() {
+        let Statement::Insert(ins) =
+            parse_statement("INSERT INTO t (id) VALUES (1) ON CONFLICT DO NOTHING").unwrap()
+        else {
+            panic!("not an insert")
+        };
+        assert_eq!(
+            ins.on_conflict,
+            Some(OnConflict {
+                target: vec![],
+                action: ConflictAction::Nothing
+            })
         );
+        let Statement::Insert(ins) = parse_statement(
+            "INSERT INTO t (a, b, n) VALUES (1, 2, 3) ON CONFLICT (a, b) \
+             DO UPDATE SET n = t.n + EXCLUDED.n RETURNING a",
+        )
+        .unwrap() else {
+            panic!("not an insert")
+        };
+        let oc = ins.on_conflict.expect("ON CONFLICT recorded");
+        assert_eq!(oc.target, vec!["a".to_string(), "b".to_string()]);
+        let ConflictAction::Update(sets) = oc.action else {
+            panic!("DO UPDATE")
+        };
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].0, "n");
+        assert!(ins.returning.is_some());
+    }
+
+    #[test]
+    fn on_conflict_forms_without_semantics_here_are_refused_by_name() {
+        for (sql, named) in [
+            (
+                "INSERT INTO t (id) VALUES (1) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING",
+                "ON CONSTRAINT",
+            ),
+            (
+                "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) WHERE id > 0 DO NOTHING",
+                "WHERE",
+            ),
+            (
+                "INSERT INTO t (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 3 WHERE t.n < 9",
+                "WHERE",
+            ),
+        ] {
+            let err = parse_statement(sql).expect_err(sql);
+            assert!(err.to_string().contains(named), "{sql}: {err}");
+        }
     }
 
     #[test]

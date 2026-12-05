@@ -59,6 +59,7 @@ import Ferrosa.Sql.AdvisoryLock
 import Ferrosa.Sql.JsonbAccess
 import Ferrosa.Sql.ClusterAdvisoryLock
 import Ferrosa.Sql.Interval
+import Ferrosa.Sql.Upsert
 import Ferrosa.Sql.SimpleSplit
 import Ferrosa.Bolt.Session
 import Ferrosa.Sparql.Semantics

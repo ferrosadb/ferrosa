@@ -683,7 +683,7 @@ impl Parser {
     }
 
     /// `( ident [, ident]* )` — the column list of a table-level PRIMARY KEY.
-    fn parse_paren_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
+    pub(super) fn parse_paren_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
         self.expect(&Tok::LParen, "(")?;
         let mut names = vec![self.ident()?];
         while matches!(self.peek(), Some(Tok::Comma)) {

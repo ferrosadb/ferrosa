@@ -513,7 +513,27 @@ pub struct InsertStmt {
     /// column in `columns` (checked at parse time). A single-row INSERT is a
     /// one-element `rows`.
     pub rows: Vec<Vec<ScalarValue>>,
+    /// `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...`, if present.
+    pub on_conflict: Option<OnConflict>,
     pub returning: Option<Returning>,
+}
+
+/// An `INSERT`'s `ON CONFLICT` clause. `target` is the conflict target's columns as
+/// written (empty when omitted); the front end requires it to name the primary key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnConflict {
+    pub target: Vec<String>,
+    pub action: ConflictAction,
+}
+
+/// What a conflicting proposed row does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictAction {
+    /// Skip the proposed row.
+    Nothing,
+    /// Update the existing row. A [`SetExpr::Column`] qualified `excluded` reads the
+    /// proposed row; any other column reads the existing row.
+    Update(Vec<(String, SetExpr)>),
 }
 
 /// `UPDATE [schema.]table SET col = <expr>, ... WHERE col = val [AND ...]

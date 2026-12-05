@@ -48,9 +48,9 @@ theorem the implementation must satisfy (the `TableLock.lean` pattern).
        and `UPDATE … FROM`; arrays of unequal length pad with NULL; ordinality is
        1-based in array order. Lean: zip-longest + ordinality model.
 7. [x] **`int8[]` parameter binds** (OID 1016, text and binary).
-8. [ ] **`INSERT … ON CONFLICT DO NOTHING`** — duplicate primary key leaves the row
+8. [x] **`INSERT … ON CONFLICT DO NOTHING`** — duplicate primary key leaves the row
        and reports `INSERT 0 0`.
-9. [ ] **`INSERT … ON CONFLICT (pk) DO UPDATE SET …`** referencing the target table's
+9. [x] **`INSERT … ON CONFLICT (pk) DO UPDATE SET …`** referencing the target table's
        current row (`namespace_blobs.created_at`), reports `INSERT 0 1`. Lean: upsert
        contract (exactly one row per key; DO UPDATE sees the old row).
 10. [ ] **End to end** — every statement in mbx-cache's `postgres.rs` and its sqlx
@@ -104,3 +104,14 @@ arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
      OID 20, 8-byte BE items, NULLs kept), text via `parse_text_array`.
    - Tests: `tests/pg_int8_array_wire.rs` (tokio-postgres `Vec<i64>`/`Vec<Option<i64>>`,
      empty), `query::tests::int8_array_params_*`.
+8–9. `INSERT … ON CONFLICT`.
+   - AST `InsertStmt::on_conflict` (`OnConflict { target, action: Nothing | Update }`).
+   - `query::conflict_action` validates the target (primary key only, `42P10`;
+     `DO UPDATE` needs one, `42601`); `conflict_outcome` takes the row's writer stripe,
+     reads the existing row (`read_current_row_for_update`), skips / inserts / updates.
+     `DO UPDATE` reuses `build_update_mutation` with `excluded.col` bound as literals.
+   - Lean `Ferrosa/Sql/Upsert.lean`. Tests `tests/pg_on_conflict.rs` (mutation-checked),
+     `parser::tests::insert_on_conflict_*`.
+   - Found on the way, needed for item 10 (forge, see below): `timestamptz` table DDL is
+     refused (`42704`); a cast in `VALUES` (`$4::timestamp`) does not parse; a string
+     literal into a `timestamp` column has no text coercion (`0A000`).

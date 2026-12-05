@@ -247,7 +247,9 @@ Sourced from in-code fail-loud `0A000`/preview gaps, the FMEA
 
 - **`UPDATE`/`DELETE … RETURNING`** (FMEA PG-3) — today fail loud `0A000`; only
   `INSERT … RETURNING` is wired.
-- **`ON CONFLICT` (upsert)** — today a parse error; the common ORM upsert idiom.
+- **`ON CONFLICT` follow-ups** — `ON CONSTRAINT`, `WHERE` on the target / the update,
+  tables with triggers; and `23505` for a plain INSERT of an existing key (today it
+  overwrites, Cassandra-style).
 - **`= ANY($N)` / IN-list parameter expansion** — Ecto `where: x in ^ids`.
 - **Multi-row `INSERT ... VALUES`** — **DONE.** `INSERT` of one or more rows executes
   every row; `execute_insert` builds and validates the whole statement first and applies
