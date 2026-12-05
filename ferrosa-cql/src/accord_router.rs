@@ -484,7 +484,9 @@ pub fn encode_batch_cas_result(
 fn term_to_cql_value_simple(term: &Term) -> Option<CqlValue> {
     match term {
         Term::StringLiteral(s) => Some(CqlValue::Text(s.clone().into())),
-        Term::IntegerLiteral(n) => Some(CqlValue::Int(*n as i32)),
+        // Keep the full value: `values_eq`/`cmp_values` compare integers by value
+        // across widths, so the variant chosen here does not matter, the bits do.
+        Term::IntegerLiteral(n) => Some(CqlValue::Bigint(*n)),
         Term::FloatLiteral(f) => Some(CqlValue::Double(f.to_bits())),
         Term::BoolLiteral(b) => Some(CqlValue::Boolean(*b)),
         Term::UuidLiteral(u) => Some(CqlValue::Uuid(*u)),
@@ -1709,6 +1711,39 @@ mod tests {
                 result.applied,
                 "IF v = {literal} must apply when the {label} column holds \
                  {stored:?}"
+            );
+        }
+    }
+
+    /// A literal wider than `i32` must keep its value. `term_to_cql_value_simple`
+    /// cast every integer literal with `as i32`, so `IF v = 1229782938247303441`
+    /// compared the column against a truncated number: a compare-and-set on a
+    /// large bigint never applied (and `!=` applied against the equal value).
+    /// Found by the cluster advisory-lock store (t_b2d244ba), whose conditions
+    /// carry 64-bit node ids.
+    #[test]
+    fn if_conditions_keep_literals_wider_than_i32() {
+        for big in [
+            1_229_782_938_247_303_441i64,
+            i64::MIN,
+            i64::from(i32::MAX) + 1,
+        ] {
+            let mut row: HashMap<String, Option<CqlValue>> = HashMap::new();
+            row.insert("v".to_string(), Some(CqlValue::Bigint(big)));
+            let cond = |operator| {
+                vec![IfCondition {
+                    column: "v".into(),
+                    operator,
+                    value: Term::IntegerLiteral(big),
+                }]
+            };
+            assert!(
+                eval_if_conditions(&cond(IfOperator::Eq), false, Some(row.clone())).applied,
+                "IF v = {big} must apply when the bigint column holds {big}"
+            );
+            assert!(
+                !eval_if_conditions(&cond(IfOperator::NotEq), false, Some(row.clone())).applied,
+                "IF v != {big} must not apply when the bigint column holds {big}"
             );
         }
     }
