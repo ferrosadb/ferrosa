@@ -46,7 +46,11 @@ namespace Ferrosa.Accord.CommitValidationCluster
 open Ferrosa.Accord
 open Ferrosa.Accord.CommitValidation
 
-/-! ## Visibility as a parameter -/
+/-! ## Visibility as a parameter
+
+The single-copy proof uses one fact about visibility: a write to a read key was visible
+exactly when it is ordered earlier. Here visibility is a parameter `vis`, so the same proof
+covers any model that supplies that fact, the replicated one included. -/
 
 /-- Who a read saw: `vis x r y` holds when read `r` of `x` returned `y`'s writes. -/
 abbrev Vis := Item → (Key × Nat) → Item → Bool
@@ -84,6 +88,7 @@ theorem findTxn_recsBy {vis : Vis} {its : List Item} (hnd : (its.map Item.id).No
   rw [this, find_item hnd hx]
   rfl
 
+/-- Under a visibility that obeys `VisRun`, what a read of `x` saw is the keyspace after the items listed before `x`. -/
 theorem observedBy_eq_prefix {vis : Vis} {its : List Item} (run : VisRun vis its)
     {pre post : List Item} {x : Item} (hsplit : its = pre ++ x :: post) {r : Key × Nat}
     (hr : r ∈ x.reads) : observedBy vis its x r = stateOf pre r.1 := by
@@ -124,6 +129,7 @@ theorem observedBy_eq_prefix {vis : Vis} {its : List Item} (run : VisRun vis its
   rw [hpre, hself, hpost]
   simp
 
+/-- Replaying any suffix of a `VisRun`, starting from the keyspace its prefix leaves, agrees with every committed record in it. -/
 theorem orderOk_fromBy {vis : Vis} {its : List Item} (run : VisRun vis its) :
     ∀ post pre, its = pre ++ post →
       orderOkFrom (recsBy vis its) (stateOf pre) (post.map Item.id) = true := by
@@ -144,6 +150,7 @@ theorem orderOk_fromBy {vis : Vis} {its : List Item} (run : VisRun vis its) :
       rw [stateOf_snoc]
       exact ih (pre ++ [x]) (by rw [hsplit]; simp)
 
+/-- The timestamp order lists every item of a `VisRun` exactly once. -/
 theorem coversAll_tsOrderBy {vis : Vis} {its : List Item} (run : VisRun vis its) :
     coversAll (recsBy vis its) (tsOrder its) = true := by
   unfold coversAll tsOrder
@@ -159,6 +166,7 @@ theorem coversAll_tsOrderBy {vis : Vis} {its : List Item} (run : VisRun vis its)
     rw [findTxn_recsBy run.nodup hy]
     rfl
 
+/-- The timestamp order of a `VisRun` respects real time. -/
 theorem realTimeOk_tsOrderBy {vis : Vis} {its : List Item} (run : VisRun vis its) :
     realTimeOk (recsBy vis its) (tsOrder its) = true := by
   unfold realTimeOk
@@ -211,7 +219,12 @@ theorem Run.toVisRun {its : List Item} (run : Run its) : VisRun singleCopyVis it
     exact visible_iff_earlier run hx hy hr hne hw
   realTime := run.realTime
 
-/-! ## The replicated protocol -/
+/-! ## The replicated protocol
+
+Each write lands on some replicas at some instants. A read, a validation and a write each
+reach a quorum, any two quorums share a replica, and the advisory fence refuses a write
+acknowledged by fewer than a quorum. These rules give the visibility fact the generic proof
+needs. -/
 
 /-- A replica, by index. -/
 abbrev Replica := Nat
@@ -287,6 +300,7 @@ theorem landedBefore_true {p : Placement} {y : TxnId} {k : Key} {ρ : Replica} {
     exact ⟨a, ha, of_decide_eq_true h⟩
   · cases h
 
+/-- A write that landed on replica `ρ` at `a`, and is not reported as landed before `t`, landed at or after `t`. -/
 theorem landedBefore_false {p : Placement} {y : TxnId} {k : Key} {ρ : Replica} {t a : Nat}
     (ha : p.landed y k ρ = some a) (h : landedBefore p y k ρ t = false) : ¬ a < t := by
   unfold landedBefore at h
@@ -326,6 +340,7 @@ theorem ClusterRun.visIff {q : Quorums} {p : Placement} {its : List Item}
     · have := run.valReg x hx r hr y hy hne hw ρ1 hρ1v a1 ha1 hval
       omega
 
+/-- A run that obeys the replicated protocol is a `VisRun` under its placement's visibility: quorum intersection gives the visibility fact. -/
 theorem ClusterRun.toVisRun {q : Quorums} {p : Placement} {its : List Item}
     (run : ClusterRun q p its) : VisRun p.vis its where
   sorted := run.sorted

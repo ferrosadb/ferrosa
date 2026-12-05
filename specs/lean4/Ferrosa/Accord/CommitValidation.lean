@@ -36,7 +36,12 @@ namespace Ferrosa.Accord.CommitValidation
 
 open Ferrosa.Accord
 
-/-! ## Items: transactions and plain writes, as storage and the clock see them -/
+/-! ## Items: transactions and plain writes, as storage and the clock see them
+
+An item is one committed unit: a CQL transaction (reads at real-time instants, then writes at
+its commit timestamp) or a plain write (no reads, one write at its stored timestamp). A read
+sees every value that reached storage before it, in timestamp order, and the client's record
+of an item is built from what its reads saw. -/
 
 /-- One committed item. A CQL transaction reads first (each read at a real-time
     instant) and then writes, all at its commit timestamp `ts`. A plain write is an item
@@ -107,8 +112,12 @@ structure Run (its : List Item) : Prop where
   /-- Premise: timestamps respect real time (HLC causality, no backdated stamps). -/
   realTime : ∀ a ∈ its, ∀ b ∈ its, a.completeUs ≤ b.invokeUs → a.ts < b.ts
 
-/-! ## Visibility is timestamp order -/
+/-! ## Visibility is timestamp order
 
+The three watermark rules together pin down visibility: a write to a key a transaction read
+was visible to that read exactly when the write's timestamp is below the transaction's. -/
+
+/-- An item that does not write `k` contributes no values to `k`. -/
 theorem valsTo_nil_of_not_writes {y : Item} {k : Key} (h : ¬ Writes y k) : y.valsTo k = [] := by
   unfold Item.valsTo
   rw [List.map_eq_nil_iff, List.filter_eq_nil_iff]
@@ -139,17 +148,22 @@ theorem visible_iff_earlier {its : List Item} (run : Run its) {x y : Item} (hx :
     · have := run.valReg x hx r hr y hy hne hw hv
       omega
 
-/-! ## Replaying the order -/
+/-! ## Replaying the order
+
+Replaying the items in timestamp order reproduces every committed record: the keyspace before
+an item is the values of the items listed before it, and that is exactly what its reads saw. -/
 
 /-- The keyspace after replaying `pre`. -/
 def stateOf (pre : List Item) : State := fun k => pre.flatMap (Item.valsTo k)
 
+/-- Replaying reads leaves the keyspace unchanged. -/
 theorem runOps_reads (s : State) (ks : List (Key × Nat)) :
     s.runOps (ks.map (fun r => Op.read r.1)) = s := by
   induction ks generalizing s with
   | nil => rfl
   | cons a rest ih => simpa [State.runOps, State.step] using ih s
 
+/-- Replaying writes appends, to each key, the values written to it in order. -/
 theorem runOps_writes (s : State) (ws : List (Key × Val)) (k : Key) :
     (s.runOps (ws.map (fun w => Op.append w.1 w.2))) k =
       s k ++ (ws.filter (fun w => w.1 == k)).map Prod.snd := by
@@ -166,6 +180,7 @@ theorem runOps_writes (s : State) (ws : List (Key × Val)) (k : Key) :
           exact fun e => h e.symm
         simp [h, h']
 
+/-- An item's reads, replayed from `s`, return the value of `s` at each read key: its own writes come after its reads. -/
 theorem readsOf_ops (s : State) (x : Item) :
     s.readsOf x.ops = x.reads.map (fun r => s r.1) := by
   unfold Item.ops
@@ -178,6 +193,7 @@ theorem readsOf_ops (s : State) (x : Item) :
       | cons w rest ih => simp [State.readsOf, State.step, ih]
   | cons a rest ih => simp [State.readsOf, State.step, ih]
 
+/-- Replaying one more item extends the replayed prefix by that item. -/
 theorem stateOf_snoc (pre : List Item) (x : Item) :
     (stateOf pre).runOps x.ops = stateOf (pre ++ [x]) := by
   funext k
@@ -185,6 +201,7 @@ theorem stateOf_snoc (pre : List Item) (x : Item) :
   rw [← State.runOps_append, runOps_reads, runOps_writes]
   simp [stateOf, List.flatMap_append, Item.valsTo]
 
+/-- With distinct ids, looking up an item's id finds that item. -/
 theorem find_item {its : List Item} (hnd : (its.map Item.id).Nodup) {x : Item} (hx : x ∈ its) :
     its.find? (fun y => y.id == x.id) = some x := by
   induction its with
@@ -201,6 +218,7 @@ theorem find_item {its : List Item} (hnd : (its.map Item.id).Nodup) {x : Item} (
           exact List.mem_map_of_mem h
         simp [hne, ih hnd.2 h]
 
+/-- With distinct ids, looking up an item's id in the committed set finds its record. -/
 theorem findTxn_recs {its : List Item} (hnd : (its.map Item.id).Nodup) {x : Item} (hx : x ∈ its) :
     findTxn (recs its) x.id = some (x.toRec its) := by
   unfold findTxn recs
@@ -211,6 +229,7 @@ theorem findTxn_recs {its : List Item} (hnd : (its.map Item.id).Nodup) {x : Item
   rw [this, find_item hnd hx]
   rfl
 
+/-- `flatMap` over a list depends only on the function's values at the list's members. -/
 theorem flatMap_congr' {α β : Type} {f g : α → List β} : ∀ {l : List α},
     (∀ a ∈ l, f a = g a) → l.flatMap f = l.flatMap g
   | [], _ => rfl
@@ -257,6 +276,7 @@ theorem observed_eq_prefix {its : List Item} (run : Run its) {pre post : List It
   rw [hpre, hself, hpost]
   simp
 
+/-- Replaying any suffix of the run, starting from the keyspace its prefix leaves, agrees with every committed record in it. -/
 theorem orderOk_from {its : List Item} (run : Run its) :
     ∀ post pre, its = pre ++ post →
       orderOkFrom (recs its) (stateOf pre) (post.map Item.id) = true := by
@@ -276,8 +296,12 @@ theorem orderOk_from {its : List Item} (run : Run its) :
       rw [stateOf_snoc]
       exact ih (pre ++ [x]) (by rw [hsplit]; simp)
 
-/-! ## Covering, and real time -/
+/-! ## Covering, and real time
 
+The timestamp order is a valid serial order: it names each committed item once, and it never
+places an item before one that completed before it started. -/
+
+/-- Removing duplicates from a list that has none leaves it unchanged. -/
 theorem eraseDups_of_nodup : ∀ (l : List Nat), l.Nodup → l.eraseDups = l
   | [], _ => rfl
   | a :: as, h => by
@@ -290,6 +314,7 @@ theorem eraseDups_of_nodup : ∀ (l : List Nat), l.Nodup → l.eraseDups = l
         simpa using this
       rw [hf, eraseDups_of_nodup as h.2]
 
+/-- The timestamp order lists every committed item exactly once. -/
 theorem coversAll_tsOrder {its : List Item} (run : Run its) :
     coversAll (recs its) (tsOrder its) = true := by
   unfold coversAll tsOrder
@@ -305,6 +330,7 @@ theorem coversAll_tsOrder {its : List Item} (run : Run its) :
     rw [findTxn_recs run.nodup hy]
     rfl
 
+/-- An entry `(i, id)` of `idxFrom n l` names position `i - n` of `l`, and that position holds `id`. -/
 theorem mem_idxFrom : ∀ (l : List TxnId) (n i : Nat) (id : TxnId), (i, id) ∈ idxFrom n l →
     ∃ h : i - n < l.length, n ≤ i ∧ l[i - n] = id
   | [], _, _, _, h => by cases h
@@ -318,6 +344,7 @@ theorem mem_idxFrom : ∀ (l : List TxnId) (n i : Nat) (id : TxnId), (i, id) ∈
         simp only [this, List.getElem_cons_succ]
         exact hget
 
+/-- The timestamp order respects real time: an item that completed before another began is ordered before it. -/
 theorem realTimeOk_tsOrder {its : List Item} (run : Run its) :
     realTimeOk (recs its) (tsOrder its) = true := by
   unfold realTimeOk
@@ -344,7 +371,10 @@ theorem realTimeOk_tsOrder {its : List Item} (run : Run its) :
     omega
   · rfl
 
-/-! ## The theorem -/
+/-! ## The theorem
+
+Put together: replay agrees with every record, the order covers the committed set, and it
+respects real time, so a run that obeys the protocol is strictly serializable. -/
 
 /-- **CL-90 (ADR-025): option (c) with the timestamp watermark is strictly serializable.**
     Every run that obeys the protocol (`Run`) commits a set of transactions and plain
