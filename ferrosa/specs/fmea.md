@@ -146,3 +146,18 @@ PostgreSQL is registered as starting before the web readiness endpoint is
 exposed. It becomes up only after its background TCP bind succeeds; pending or
 failed binds keep readiness false. This closes the startup window where an
 empty listener-status map could briefly make an occupied-port node look ready.
+
+## Cluster-wide PostgreSQL advisory locks (`t_b2d244ba`)
+
+`src/advisory_store.rs` is the `ferrosa_postgres::advisory_cluster::AdvisoryLockStore`
+this binary installs: the `ferrosa_pg_advisory` keyspace (RF 3, created on first use),
+changed only by CQL lightweight transactions through this node's router, so every
+change is an Accord conditional write. Protocol failure modes and the known gaps are in
+`ferrosa-postgres/specs/fmea.md`.
+
+| Failure mode | Effect | Mitigation |
+|---|---|---|
+| An LWT result the store cannot read | A wrong `[applied]` would grant or drop a lock | `applied()` decodes strictly and returns an error, never a verdict; the engine treats an error as "renewal not done" and fences at the deadline. Tests: `a_truncated_or_foreign_result_is_an_error_not_a_verdict` |
+| Fewer than a quorum of the 3 replicas reachable | No lock can be taken or renewed | Lock calls fail with `58000`; holders fence after 5 s. Exclusion is kept, availability is not |
+| `u64` node ids and incarnations in `bigint` columns | Wrong owner compared | Stored bit-cast; `u64_fields_round_trip_through_bigint`. Conditions on them needed CQL-32 (`ferrosa-cql/specs/fmea.md`) |
+| End to end on real processes | — | `tests/pg_advisory_cluster_process.rs`: three nodes, sessions on different nodes exclude each other, unlock and disconnect release |

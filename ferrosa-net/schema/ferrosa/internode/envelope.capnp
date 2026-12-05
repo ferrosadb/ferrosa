@@ -603,7 +603,15 @@ struct PgMvccValue {
     # A one-dimensional array: `ferrosa_sql::ArrayElem` ordinal, then the
     # elements (each itself a value; NULL elements are `nullValue`).
     arrayValue @15 :PgMvccArray;
+    # `Value::Interval`: the three fields, unnormalized.
+    intervalValue @16 :PgMvccInterval;
   }
+}
+
+struct PgMvccInterval {
+  months @0 :Int32;
+  days @1 :Int32;
+  micros @2 :Int64;
 }
 
 struct PgMvccArray {

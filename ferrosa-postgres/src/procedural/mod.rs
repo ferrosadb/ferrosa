@@ -25,6 +25,10 @@ pub use functions::FunctionBackend;
 /// functions run on this node, and the compiled functions by source hash.
 pub struct Procedural {
     pub(crate) hub: Arc<NotifyHub>,
+    /// The node's session-level advisory lock table (`crate::advisory`).
+    pub(crate) advisory: Arc<crate::advisory::AdvisoryHub>,
+    /// The cluster-wide lock table, on a node that has one (`crate::advisory_cluster`).
+    pub(crate) cluster_advisory: Option<Arc<crate::advisory_cluster::ClusterLocks>>,
     pub(crate) backend: FunctionBackend,
     pub(crate) functions: functions::FunctionCache,
 }
@@ -43,9 +47,25 @@ impl Procedural {
         }
         Self {
             hub: Arc::new(NotifyHub::default()),
+            advisory: Arc::new(crate::advisory::AdvisoryHub::default()),
+            cluster_advisory: None,
             backend,
             functions: functions::FunctionCache::default(),
         }
+    }
+
+    /// Serve advisory locks cluster-wide through `store` as node `node_id`. Without
+    /// this, a cluster node refuses `pg_advisory_lock`/`pg_try_advisory_lock` (`0A000`).
+    pub fn with_cluster_advisory(
+        mut self,
+        node_id: u64,
+        store: Arc<dyn crate::advisory_cluster::AdvisoryLockStore>,
+        timing: crate::advisory_cluster::ClusterTiming,
+    ) -> Self {
+        self.cluster_advisory = Some(Arc::new(crate::advisory_cluster::ClusterLocks::new(
+            node_id, store, timing,
+        )));
+        self
     }
 
     /// The interpreter backend, for tests.

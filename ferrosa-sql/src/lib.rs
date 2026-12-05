@@ -14,6 +14,7 @@ pub mod catalog;
 pub mod exec;
 mod general;
 pub mod parser;
+mod parser_advisory;
 mod parser_dml;
 mod parser_scalar;
 pub mod plan;
@@ -22,13 +23,15 @@ pub mod spill;
 pub mod types;
 
 pub use ast::SelectStmt;
+pub use ast::{AdvisoryCall, AdvisoryKey, AdvisoryOp};
 pub use ast::{
-    AggArg, AlterOperation, AlterTableStmt, AnalyzeStmt, ArithOp, BinOp, CastTarget, ColumnDef,
-    CopyFormatKind, CopyFromStdinStmt, CreateTableStmt, Cte, DeleteStmt, DmlAction, DmlStmt,
-    DropTableStatement, Expr, ForeignKeyConstraint, InsertStmt, IsolationLevel, JoinClause,
-    JoinKind, LockStrength, LockWait, Operand, OrderItem, PgType, Projection, Returning, RowLock,
-    ScalarExpr, ScalarItem, ScalarValue, SelectItem, SetExpr, Statement, Term, TruncateStatement,
-    TypeName, UnaryOp, UnsupportedClause, UpdateStmt, VacuumStmt,
+    AggArg, AlterOperation, AlterTableStmt, AnalyzeStmt, ArithOp, BinOp, CastTarget,
+    CheckConstraint, ColumnDef, ConflictAction, CopyFormatKind, CopyFromStdinStmt, CreateTableStmt,
+    Cte, DeleteStmt, DmlAction, DmlStmt, DropTableStatement, Expr, ForeignKeyConstraint,
+    InsertStmt, IsolationLevel, JoinClause, JoinKind, LockStrength, LockWait, OnConflict, Operand,
+    OrderItem, PgType, Projection, Returning, RowLock, RowSource, ScalarExpr, ScalarItem,
+    ScalarValue, SelectItem, SetExpr, Statement, Term, TruncateStatement, TypeName, UnaryOp,
+    UnsupportedClause, UpdateStmt, VacuumStmt,
 };
 pub use ast::{
     AlterTypeStmt, CommentStmt, CreateIndexStmt, CreateTypeStmt, DropIndexStmt, LockMode, LockStmt,
@@ -39,7 +42,9 @@ pub use exec::{
     try_filter, try_project, AggFunc, AggSpec, AggregateError, CmpOp, Predicate, RowStream,
     SortDir, SortKey, TryRowStream,
 };
-pub use general::{cast_type_supported, compile_default, DefaultExpr};
+pub use general::{
+    cast_type_supported, compile_default, format_interval, parse_interval, DefaultExpr,
+};
 pub use parser::{parse, parse_statement, ParseError, MAX_EXPR_DEPTH};
 pub use plan::{
     describe, describe_dml, execute, execute_streaming, execute_with, infer_dml_param_types,
@@ -51,4 +56,4 @@ pub use spill::{
     default_temp_root, sweep_orphaned_temp_dirs, DirReserver, SpillCtx, SpillError, SpillReserver,
     SpillStats,
 };
-pub use types::{ArrayElem, ArrayValue, Column, ColumnType, RelSchema, Row, Value};
+pub use types::{ArrayElem, ArrayValue, Column, ColumnType, Interval, RelSchema, Row, Value};

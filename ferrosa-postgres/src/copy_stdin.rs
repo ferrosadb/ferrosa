@@ -414,6 +414,7 @@ async fn insert_rows(
         table: stmt.table.clone(),
         columns: columns.to_vec(),
         rows: vec![Vec::new()],
+        on_conflict: None,
         returning: None,
     };
 

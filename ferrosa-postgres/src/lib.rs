@@ -12,6 +12,8 @@
 //! **types** (`messages`) — the pure, infra-free foundation (harness layer H1)
 //! that the connection state machine and SCRAM exchange build on.
 
+pub mod advisory;
+pub mod advisory_cluster;
 pub(crate) mod authz;
 pub mod catalog;
 mod catalog_stream;

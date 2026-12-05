@@ -75,6 +75,57 @@ pub enum Value {
     /// `oid[]`, ...). Elements may be NULL. The items are shared (`Arc<[Value]>`)
     /// so an array moves through scans, joins and projections without copying.
     Array(ArrayValue),
+    /// `interval` (OID 1186), value-only: no column of this type is stored.
+    Interval(Interval),
+}
+
+/// A PostgreSQL `interval`: months, days and microseconds, kept separate (`'1 day'`
+/// is not normalized into `'24 hours'`). Equality, hashing and ordering use
+/// PostgreSQL's comparison key, in which a month is 30 days and a day 24 hours, so
+/// `'1 day' = '24 hours'` holds and the two are one GROUP BY / DISTINCT key, as in
+/// PostgreSQL (`specs/lean4/Ferrosa/Sql/Interval.lean`, `day_eq_24h_key`).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Interval {
+    pub months: i32,
+    pub days: i32,
+    pub micros: i64,
+}
+
+impl Interval {
+    /// Microseconds in one day, in the comparison key.
+    pub const DAY_MICROS: i64 = 86_400_000_000;
+
+    /// PostgreSQL's linear comparison key, in microseconds. Cannot overflow `i128`.
+    pub fn cmp_key(&self) -> i128 {
+        let days = i128::from(self.months) * 30 + i128::from(self.days);
+        days * i128::from(Self::DAY_MICROS) + i128::from(self.micros)
+    }
+}
+
+impl PartialEq for Interval {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_key() == other.cmp_key()
+    }
+}
+
+impl Eq for Interval {}
+
+impl std::hash::Hash for Interval {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.cmp_key().hash(state);
+    }
+}
+
+impl PartialOrd for Interval {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Interval {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_key().cmp(&other.cmp_key())
+    }
 }
 
 /// The element type of a [`Value::Array`] / [`ColumnType::Array`].
@@ -186,6 +237,7 @@ impl Value {
             (Value::Array(a), Value::Array(b)) if a.elem == b.elem => {
                 cmp_arrays(&a.items, &b.items)
             }
+            (Value::Interval(a), Value::Interval(b)) => Some(a.cmp(b)),
             // Cross-type and NULL are UNKNOWN. Listed by first operand so a new
             // `Value` variant is a compile error here, not a silent UNKNOWN.
             (
@@ -204,7 +256,8 @@ impl Value {
                 | Value::Jsonb(_)
                 | Value::JsonPath(_)
                 | Value::TextArray(_)
-                | Value::Array(_),
+                | Value::Array(_)
+                | Value::Interval(_),
                 _,
             ) => None,
         }
@@ -292,6 +345,8 @@ pub enum ColumnType {
     Json,
     /// `jsonpath` (OID 4072).
     JsonPath,
+    /// `interval` (OID 1186); value-only.
+    Interval,
     /// `text[]` (OID 1009); value-only.
     TextArray,
     /// A one-dimensional array of `ArrayElem` (`int8[]`, `jsonb[]`, `oid[]`, ...).
