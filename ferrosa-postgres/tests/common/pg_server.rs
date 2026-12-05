@@ -361,7 +361,7 @@ async fn start_server_configured(
     start_server_full(rows, limits, accord, enable_ddl, Default::default()).await
 }
 
-async fn start_server_full(
+pub async fn start_server_full(
     rows: usize,
     limits: ferrosa_postgres::PortalLimits,
     accord: AccordAccess,

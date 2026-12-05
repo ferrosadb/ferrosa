@@ -11,6 +11,10 @@ Sourced from the FMEA gaps ([fmea.md](fmea.md)), the in-code `TODO`
 
 ## Recently addressed
 
+- **Cluster-wide PostgreSQL advisory locks (t_b2d244ba).** `advisory_store.rs` keeps the
+  lock table in the `ferrosa_pg_advisory` keyspace via Accord LWTs; checked on three real
+  processes (`tests/pg_advisory_cluster_process.rs`).
+
 - **One crash-safe local schema owner (FMEA FE-11).** `schema.json` now has a
   discriminator and one bounded streaming publication path. Startup validates
   it before storage opens, quarantines unreadable/legacy-array evidence, and

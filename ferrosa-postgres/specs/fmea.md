@@ -325,7 +325,12 @@ policy, not native PostgreSQL default transaction-timeout parity.
 
 | Failure mode | Effect | Mitigation |
 |---|---|---|
-| Lock handed out on one node while another node's session holds the same key | Two migrators run at once | A cluster node refuses lock/try with `0A000` (`a_cluster_node_refuses_taking_an_advisory_lock_rather_than_exclude_only_locally`). Cross-node locks: t_b2d244ba |
+| Lock handed out on one node while another node's session holds the same key | Two migrators run at once | Cluster-wide table: one CAS per change on a linearizable store (`advisory_cluster.rs`; Lean `no_two_owners`; `sessions_on_two_listeners_exclude_each_other_over_the_wire`, `ferrosa/tests/pg_advisory_cluster_process.rs`). Without a configured store a cluster node refuses with `0A000` |
+| A crashed node's holds never released | Key locked forever | Liveness row renewed every 1 s; after 20 s of silence another node marks the incarnation dead and takes the key (`a_crashed_nodes_keys_are_taken_over_only_after_the_takeover_wait`) |
+| A partitioned holder keeps working while another node takes its key | Two holders | The holder fences 5 s after its last renewal began and closes its lock-holding connections (`57P01`). Takeover waits 20 s on the taker's clock. Lean `fence_before_takeover` (needs rates within 3x). Tests: `a_partitioned_holder_fences_before_another_node_takes_over`, `a_fenced_node_terminates_its_lock_holding_connections` |
+| A late renewal after being declared dead | Zombie holder | The renewal is a CAS against the row last renewed; the dead mark changes it, so the CAS fails and the node fences |
+| **Known gap:** a COMMIT handed to Accord just before its node fences | It can land after the takeover | Not closed. Closing it needs fencing tokens on writes, which advisory locks do not carry. PostgreSQL has the same window when a backend dies after flushing its commit |
+| **Known gap:** an advisory-lock deadlock on a cluster node | Both sessions wait until one ends | The cluster table has no wait-for graph, for same-node or cross-node cycles. A standalone node's table still refuses a cycle with `40P01` |
 | Disconnect leaves a hold behind | Key locked forever | `AdvisorySession::drop` releases every hold and wakes waiters (`a_blocked_lock_proceeds_when_the_holder_disconnects`; Lean `release_drops_owner`) |
 | Unlock by a non-owner frees the key | Mutual exclusion lost | Unlock checks the owner and returns `false` (`unlocking_a_key_not_held_is_false_and_frees_nothing`; Lean `unlock_not_held`) |
 | A partial unlock of a re-entrant hold frees the key | Mutual exclusion lost | Hold count (`a_key_taken_twice_needs_two_unlocks`; Lean `partial_unlock_still_excludes`) |

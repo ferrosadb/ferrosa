@@ -1159,9 +1159,23 @@ PostgreSQL does (`void` for the lock, `bool` for the try and the unlock).
   with `40P01`. A session may hold up to `MAX_KEYS_PER_SESSION` (4096) keys (`53200`).
 - Unlocking a key the session does not hold returns `false`. PostgreSQL also sends a
   WARNING; here it is logged instead.
-- **Cluster:** a cluster node refuses lock and try with `0A000`, as it refuses `LISTEN`.
-  A per-node table there would not exclude sessions on other nodes. Cross-node locks are
-  forge t_b2d244ba.
+- **Cluster (t_b2d244ba):** a cluster node configured with
+  `Procedural::with_cluster_advisory` keeps the lock table cluster-wide
+  (`src/advisory_cluster.rs`; model `specs/lean4/Ferrosa/Sql/ClusterAdvisoryLock.lean`).
+  - Every change is a compare-and-set on one row of a linearizable store. The `ferrosa`
+    binary's store (`ferrosa/src/advisory_store.rs`) uses Accord conditional writes on the
+    `ferrosa_pg_advisory` keyspace (RF 3).
+  - Each node renews a liveness row every second. A node that cannot complete a renewal
+    within 5 s of starting one **fences**: its lock-holding connections are closed with
+    FATAL `57P01`, and the next use starts a new incarnation.
+  - Another node takes a silent node's keys only after 20 s without a renewal, and only by
+    first marking that node's incarnation dead.
+  - `ClusterTiming::new` refuses timings without `fence * 3 < takeover`. The Lean theorem
+    `fence_before_takeover` shows that fencing then precedes takeover. This needs no
+    synchronized clocks, only clocks whose rates differ by less than a factor of three.
+  - A cluster node without a configured store still refuses lock/try with `0A000`.
+  - Not provided on a cluster node: deadlock detection (a cycle waits until a session
+    ends). Also open: the commit-after-fence window in `specs/fmea.md`.
 - Not built: the two-key forms, `_shared` locks, and transaction-level
   `pg_advisory_xact_lock`. These fall to the general grammar, which refuses the function.
 

@@ -145,6 +145,8 @@ pub struct Session {
     /// This session's advisory locks, created by its first advisory call; dropping the
     /// session (disconnect) releases them.
     advisory: Option<crate::advisory::AdvisorySession>,
+    /// This session's cluster-wide advisory locks (`crate::advisory_cluster`).
+    cluster_advisory: Option<crate::advisory_cluster::ClusterSession>,
 }
 
 /// A query suspended by `max_rows`, waiting for the next `Execute`.
@@ -201,6 +203,7 @@ impl Session {
             listener: None,
             notify_pid: None,
             advisory: None,
+            cluster_advisory: None,
         }
     }
 
@@ -376,6 +379,25 @@ impl Session {
         hub: &std::sync::Arc<crate::advisory::AdvisoryHub>,
     ) -> &mut crate::advisory::AdvisorySession {
         self.advisory.get_or_insert_with(|| hub.session())
+    }
+
+    /// This session's cluster lock handle, if it has used one.
+    pub(crate) fn cluster_advisory_mut(
+        &mut self,
+    ) -> &mut Option<crate::advisory_cluster::ClusterSession> {
+        &mut self.cluster_advisory
+    }
+
+    /// A receiver that turns `true` when this session's cluster advisory node fences.
+    pub(crate) fn advisory_fence(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.cluster_advisory.as_ref().map(|c| c.fenced())
+    }
+
+    /// Whether this session's cluster advisory node has fenced.
+    pub(crate) fn is_advisory_fenced(&self) -> bool {
+        self.cluster_advisory
+            .as_ref()
+            .is_some_and(|c| *c.fenced().borrow())
     }
 
     pub fn in_failed_txn(&self) -> bool {

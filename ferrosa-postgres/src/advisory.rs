@@ -33,6 +33,11 @@ pub enum AdvisoryError {
     Deadlock { key: i64 },
     /// `53200`: the session holds too many distinct keys, or one key too many times.
     TooManyLocks,
+    /// `58000`: the cluster lock store could not be reached.
+    Unavailable(String),
+    /// `57P01`: this node fenced (it lost contact with the cluster lock store long
+    /// enough that another node may take its keys); the session's locks are gone.
+    Fenced,
 }
 
 impl AdvisoryError {
@@ -40,6 +45,8 @@ impl AdvisoryError {
         match self {
             AdvisoryError::Deadlock { .. } => "40P01",
             AdvisoryError::TooManyLocks => "53200",
+            AdvisoryError::Unavailable(_) => "58000",
+            AdvisoryError::Fenced => "57P01",
         }
     }
 
@@ -52,6 +59,12 @@ impl AdvisoryError {
                 "out of shared memory: a session may hold at most {MAX_KEYS_PER_SESSION} \
                  advisory locks"
             ),
+            AdvisoryError::Unavailable(why) => {
+                format!("advisory lock unavailable: {why}")
+            }
+            AdvisoryError::Fenced => "terminating connection: this node lost contact with \
+                 the cluster advisory lock table, so its advisory locks were released"
+                .to_string(),
         }
     }
 }
@@ -296,17 +309,31 @@ pub(crate) async fn execute(
             "current transaction is aborted, commands ignored until end of transaction block",
         )];
     }
-    if call.op != AdvisoryOp::Unlock && ctx.accord.committer().is_some() {
-        return vec![error_response(
-            "0A000",
-            "advisory locks are not supported on a cluster node: the lock table is per node, \
-             so a session on another node would not be excluded",
-        )];
-    }
     let key = match resolve_key(call.key, params) {
         Ok(key) => key,
         Err(error) => return vec![error],
     };
+    let cluster = ctx.accord.committer().is_some();
+    if cluster {
+        if let Some(locks) = &ctx.procedural.cluster_advisory {
+            let value = match key {
+                None => None,
+                Some(key) => match run_cluster(session, locks, call.op, key).await {
+                    Ok(outcome) => Some(encode(outcome, result_format(result_formats) == 1)),
+                    Err(error) => return vec![error_response(error.sqlstate(), &error.message())],
+                },
+            };
+            return rows(call, result_formats, with_description, value);
+        }
+        if call.op != AdvisoryOp::Unlock {
+            return vec![error_response(
+                "0A000",
+                "advisory locks are not supported on this cluster node: no cluster-wide lock \
+                 table is configured, and a per-node table would not exclude sessions on \
+                 other nodes",
+            )];
+        }
+    }
     let binary = result_format(result_formats) == 1;
     let value = match key {
         // The functions are strict: a NULL key takes nothing and returns NULL.
@@ -319,6 +346,16 @@ pub(crate) async fn execute(
             }
         }
     };
+    rows(call, result_formats, with_description, value)
+}
+
+/// The one-row result of a call.
+fn rows(
+    call: &AdvisoryCall,
+    result_formats: &[i16],
+    with_description: bool,
+    value: Option<Vec<u8>>,
+) -> Vec<BackendMessage> {
     let mut msgs = Vec::with_capacity(3);
     if with_description {
         msgs.push(describe(call, result_formats));
@@ -330,6 +367,36 @@ pub(crate) async fn execute(
         tag: "SELECT 1".to_string(),
     });
     msgs
+}
+
+/// Run one call against the cluster-wide table.
+async fn run_cluster(
+    session: &mut crate::extended::Session,
+    locks: &crate::advisory_cluster::ClusterLocks,
+    op: AdvisoryOp,
+    key: i64,
+) -> Result<Outcome, AdvisoryError> {
+    let slot = session.cluster_advisory_mut();
+    if slot.is_none() {
+        *slot = Some(locks.session().await?);
+    }
+    let Some(handle) = slot.as_mut() else {
+        return Err(AdvisoryError::Unavailable("no cluster session".into()));
+    };
+    match op {
+        AdvisoryOp::Lock => handle.lock(key).await.map(|()| Outcome::Void),
+        AdvisoryOp::TryLock => handle.try_lock(key).await.map(Outcome::Bool),
+        AdvisoryOp::Unlock => {
+            let released = handle.unlock(key).await?;
+            if !released {
+                tracing::warn!(
+                    key,
+                    "pg_advisory_unlock: this session does not hold the lock"
+                );
+            }
+            Ok(Outcome::Bool(released))
+        }
+    }
 }
 
 /// What a call returned: `void` (the blocking lock) or a boolean.

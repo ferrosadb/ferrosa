@@ -13,6 +13,10 @@ Sourced from in-code fail-loud `0A000`/preview gaps, the FMEA
 
 ## Done (recent)
 
+- **Cluster-wide session advisory locks (t_b2d244ba).** `advisory_cluster.rs`: one CAS per
+  change on a linearizable store, liveness renewal with fencing before takeover
+  (Lean `ClusterAdvisoryLock.lean`). The `ferrosa` binary backs it with Accord LWTs.
+  Open: cluster deadlock detection (t_80a27d47), commit-after-fence window (t_c2424925).
 - Single-column scan/count keys avoid per-key vectors. MVCC keys use immutable
   shared slices with borrowed lookup. Composite-key spills, hash-set growth and
   the COUNT callback mutex remain; no throughput gain is claimed without a
