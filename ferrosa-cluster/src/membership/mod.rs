@@ -299,6 +299,38 @@ pub(crate) fn must_hand_off_leadership_first(
     metrics.id == node_id || metrics.current_leader == Some(node_id)
 }
 
+/// How one hand-off attempt failed, by whether its TimeoutNow went out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AttemptError {
+    /// Refused before dispatch because this node was not leader (its Leader
+    /// metric was stale). The target was never tried.
+    BeforeDispatch(String),
+    /// Refused before dispatch because the target had not caught up.
+    Lagging(String),
+    /// The TimeoutNow was dispatched (or the attempt ran out of budget) and no
+    /// other voter took leadership.
+    Failed(String),
+}
+
+impl From<openraft::error::TransferError<u64>> for AttemptError {
+    fn from(e: openraft::error::TransferError<u64>) -> Self {
+        use openraft::error::TransferError;
+        match e {
+            TransferError::NotLeader => Self::BeforeDispatch(e.to_string()),
+            TransferError::TargetTooFarBehind { .. } => Self::Lagging(e.to_string()),
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for AttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeDispatch(e) | Self::Lagging(e) | Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
 /// When a leadership hand-off should campaign to take leadership back: after
 /// an attempt failed and before this node leads again, at most once per
 /// `interval` (one `election_timeout_max`, so its own campaigns never collide).
@@ -537,6 +569,15 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
     /// so while an attempt is in flight, so it cannot pre-empt a target that is
     /// still inside its window.
     ///
+    /// Only an attempt whose TimeoutNow went out spends one of the
+    /// [`Self::LEADERSHIP_TRANSFER_ATTEMPTS`] and moves on to the next voter.
+    /// One refused before dispatch because this node's Leader metric was stale
+    /// retries the same voter (it was never tried); a voter that fails catch-up
+    /// twice running is passed over without spending an attempt. The quorum
+    /// round that confirms leadership before a re-trigger is bounded by two
+    /// election timeouts, so one round that cannot finish no longer consumes
+    /// the rest of the budget.
+    ///
     /// `must_hand_off_leadership_first` is deliberately permissive (a node
     /// removing itself hands off first even when its metrics lag, ferrosa#526),
     /// so this can run on a node that is not the leader. It then reports the
@@ -558,9 +599,16 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
         );
         let started = tokio::time::Instant::now();
         let deadline = started + Duration::from_millis(budget_ms);
+        // `attempts` counts TimeoutNow dispatches; `voter` indexes the voter
+        // the next one goes to. An attempt that fails BEFORE dispatch (a stale
+        // Leader metric, a target still catching up) spends neither.
         let mut attempts = 0usize;
+        let mut voter = 0usize;
+        let mut lagging = 0usize;
+        let mut warned_retrigger = false;
         let mut last_error: Option<String> = None;
-        let mut reclaim = Reclaim::new(Duration::from_millis(election_max_ms));
+        let election_max = Duration::from_millis(election_max_ms);
+        let mut reclaim = Reclaim::new(election_max);
         loop {
             let m = self.raft.metrics().borrow().clone();
             if let Some(leader) = m.current_leader.filter(|&l| l != node_id) {
@@ -609,7 +657,6 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             }
-            reclaim.led();
             let remaining = deadline.saturating_duration_since(now);
             if attempts > 0 {
                 // A failed attempt can leave this node "Leader" in a term the
@@ -617,9 +664,12 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
                 // was silent); a TimeoutNow from it is then refused as stale.
                 // Confirm leadership with a quorum round first: a stale leader
                 // learns the newer term and steps down, and the loop waits for
-                // the election instead of spending an attempt.
+                // the election instead of spending an attempt. The round gets
+                // two election timeouts, never the whole remaining budget: a
+                // round that cannot complete must not starve the next voter.
+                let confirm_within = remaining.min(election_max.saturating_mul(2));
                 let confirmed =
-                    tokio::time::timeout(remaining, self.raft.ensure_linearizable()).await;
+                    tokio::time::timeout(confirm_within, self.raft.ensure_linearizable()).await;
                 if let Err(e) = confirmed
                     .map_err(|_| "timed out".to_string())
                     .and_then(|r| r.map(|_| ()).map_err(|e| e.to_string()))
@@ -629,9 +679,12 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
                     continue;
                 }
             }
-            let to = transfer_target_for_attempt(&m, node_id, target, attempts);
-            attempts += 1;
-            if attempts == 2 {
+            // Leadership is confirmed (or this is the first attempt): a
+            // failed attempt's reclaim is over.
+            reclaim.led();
+            let to = transfer_target_for_attempt(&m, node_id, target, voter);
+            if attempts == 1 && !warned_retrigger {
+                warned_retrigger = true;
                 tracing::warn!(
                     context,
                     node_id,
@@ -646,10 +699,30 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
                 .transfer_until_resolved(node_id, to, m.current_term, remaining)
                 .await
             {
-                Ok(()) => {}
-                Err(e) => {
+                Ok(()) => {
+                    attempts += 1;
+                    voter += 1;
+                }
+                Err(AttemptError::Failed(e)) => {
+                    attempts += 1;
+                    voter += 1;
+                    lagging = 0;
                     last_error = Some(format!("transfer_to({to}): {e}"));
                     reclaim.attempt_failed();
+                }
+                Err(AttemptError::BeforeDispatch(e)) => {
+                    last_error = Some(format!("transfer_to({to}) before dispatch: {e}"));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(AttemptError::Lagging(e)) => {
+                    // A voter that cannot catch up twice running is passed over
+                    // for the next one, without spending an attempt.
+                    lagging += 1;
+                    if lagging >= 2 {
+                        voter += 1;
+                        lagging = 0;
+                    }
+                    last_error = Some(format!("transfer_to({to}) before dispatch: {e}"));
                 }
             }
         }
@@ -689,7 +762,7 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
         target: u64,
         term: u64,
         within: Duration,
-    ) -> Result<(), String> {
+    ) -> Result<(), AttemptError> {
         let mut rx = self.raft.metrics();
         let resolved = async move {
             loop {
@@ -709,9 +782,11 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
         };
         let trigger = self.raft.trigger();
         let outcome = tokio::select! {
-            r = trigger.transfer_to(target) => r.map_err(|e| e.to_string()),
+            r = trigger.transfer_to(target) => r.map_err(AttemptError::from),
             () = resolved => Ok(()),
-            () = tokio::time::sleep(within) => Err("hand-off budget exhausted".into()),
+            () = tokio::time::sleep(within) => {
+                Err(AttemptError::Failed("hand-off budget exhausted".into()))
+            }
         };
         // The ferrosa openraft fork silences this leader's heartbeats once the
         // target accepts TimeoutNow (so voters' leases lapse and the target can
@@ -1287,6 +1362,33 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// Only a dispatched attempt spends an attempt: a stale-Leader refusal and
+    /// a lagging target are told apart from a TimeoutNow that went out.
+    #[test]
+    fn attempt_errors_are_classified_by_whether_the_timeout_now_went_out() {
+        use openraft::error::TransferError;
+        assert!(matches!(
+            AttemptError::from(TransferError::<u64>::NotLeader),
+            AttemptError::BeforeDispatch(_)
+        ));
+        assert!(matches!(
+            AttemptError::from(TransferError::<u64>::TargetTooFarBehind {
+                target: 2,
+                matched: None,
+                leader_last: None,
+            }),
+            AttemptError::Lagging(_)
+        ));
+        let dispatched = [
+            TransferError::<u64>::Timeout,
+            TransferError::TargetRefused(2),
+            TransferError::Network("lost".into()),
+        ];
+        assert!(dispatched
+            .into_iter()
+            .all(|e| matches!(AttemptError::from(e), AttemptError::Failed(_))));
+    }
 
     /// A hand-off never campaigns before an attempt has failed: that would
     /// pre-empt a target still inside its window.
