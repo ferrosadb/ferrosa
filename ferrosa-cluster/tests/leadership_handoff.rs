@@ -114,8 +114,10 @@ async fn hand_off_waits_for_another_leader_after_the_old_one_steps_down() {
             if let (Some(at), false) = (delivered_at, state == openraft::ServerState::Leader) {
                 // Deposed. Nobody may lead until the transfer window is over:
                 // the target stops campaigning, the old leader may not.
+                // Block the target's votes BEFORE anything else and keep its
+                // replies lost: unsetting the loss first opened a window in
+                // which its next vote round could win.
                 ticks(&cluster, node_id, false);
-                cluster.lose_vote_replies_to(first_target, false);
                 cluster.block_votes_from(first_target, true);
                 tokio::time::sleep_until(at + OLD_TRANSFER_WINDOW).await;
                 for seed in &SEEDS[1..] {
@@ -192,6 +194,13 @@ async fn hand_off_retries_when_the_old_leader_still_leads() {
 /// Negative control: no other voter can ever win. The hand-off must not
 /// report success, must not spin forever, and must fail by name after trying
 /// the other voters in turn.
+///
+/// Known limit of the 8.4 s budget (measured 2026-12-05, PR #708): under
+/// `taskpolicy -b` (efficiency cores, lowest priority) with 100 competing CPU
+/// burners, the whole tokio runtime went unpolled for ~6 s (an 800 ms timeout
+/// fired at +5.9 s), and 2 of 28 runs could not reach a second voter. No loop
+/// inside an 8.4 s budget survives a 6 s stall. Under equal-priority load (100
+/// burners, no QoS clamp) every run dispatched to all three voters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hand_off_that_no_voter_can_win_fails_by_name() {
     let (cluster, host, node_id) = cluster_led_by_a_new_voter(9996).await;
@@ -220,6 +229,58 @@ async fn hand_off_that_no_voter_can_win_fails_by_name() {
             && cluster.timeout_now_delivered(SEEDS[1]) >= 1,
         "the hand-off must try the next voter after the first fails (deliveries: {:?})",
         SEEDS.map(|s| cluster.timeout_now_delivered(s))
+    );
+    cluster.shutdown().await;
+}
+
+/// A node whose tick elections are disabled must not campaign, not even to
+/// take back leadership after a failed hand-off attempt. No voter can win
+/// here, so the old leader is deposed after the first attempt and nobody
+/// leads; the hand-off must wait (and fail by name), never force an election.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hand_off_never_campaigns_when_tick_elections_are_off() {
+    let (cluster, host, node_id) = cluster_led_by_a_new_voter(9994).await;
+    let raft = cluster.raft_for_node_id(node_id).expect("raft handle");
+    let start_term = raft.metrics().borrow().current_term;
+    ticks(&cluster, node_id, false);
+    // Every metrics change the old leader publishes during the hand-off.
+    let campaigned = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let watcher = {
+        let mut rx = raft.metrics();
+        let campaigned = campaigned.clone();
+        tokio::spawn(async move {
+            loop {
+                {
+                    let m = rx.borrow_and_update();
+                    let own_vote = m.vote.leader_id().voted_for() == Some(node_id);
+                    let newer = m.vote.leader_id().get_term() > start_term;
+                    if m.state == openraft::ServerState::Candidate || (own_vote && newer) {
+                        campaigned
+                            .lock()
+                            .expect("watch lock")
+                            .get_or_insert((m.current_term, m.state));
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    let res = MembershipChanger::new(raft.clone(), cluster.membership_network())
+        .demote_voter_to_learner(host)
+        .await;
+    watcher.abort();
+    ticks(&cluster, node_id, true);
+    assert!(
+        res.is_err(),
+        "no voter can win, so the hand-off cannot succeed: {res:?}"
+    );
+    let seen = *campaigned.lock().expect("watch lock");
+    assert_eq!(
+        seen, None,
+        "node {node_id} campaigned during the hand-off (term, state) with tick elections \
+         off; the hand-off began in term {start_term}"
     );
     cluster.shutdown().await;
 }
