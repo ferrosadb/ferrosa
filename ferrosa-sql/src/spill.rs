@@ -224,7 +224,7 @@ pub fn canonical_cmp(a: &Value, b: &Value) -> Ordering {
                 unscaled: uy,
                 scale: sy,
             },
-        ) => ux.cmp(uy).then(sx.cmp(sy)),
+        ) => then(ux.cmp(uy), sx.cmp(sy)),
         // jsonb: D18 value order, whose Equal is value equality (`1` == `1.0`),
         // matching `Value`'s `Eq`/`Hash` so groups and DISTINCT agree (D2a).
         (Value::Jsonb(x), Value::Jsonb(y)) => x.cmp(y),
@@ -234,14 +234,16 @@ pub fn canonical_cmp(a: &Value, b: &Value) -> Ordering {
         (Value::Interval(x), Value::Interval(y)) => x.cmp(y),
         // Element type first, then element-wise canonical order, then length:
         // Equal exactly when the arrays are structurally equal.
-        (Value::Array(x), Value::Array(y)) => x.elem.cmp(&y.elem).then_with(|| {
-            x.items
+        (Value::Array(x), Value::Array(y)) => match x.elem.cmp(&y.elem) {
+            Ordering::Equal => x
+                .items
                 .iter()
                 .zip(y.items.iter())
                 .map(|(a, b)| canonical_cmp(a, b))
                 .find(|o| *o != Ordering::Equal)
-                .unwrap_or_else(|| x.items.len().cmp(&y.items.len()))
-        }),
+                .unwrap_or_else(|| x.items.len().cmp(&y.items.len())),
+            other => other,
+        },
         // Unreachable: equal tags imply the same variant.
         _ => Ordering::Equal,
     }
@@ -329,7 +331,7 @@ impl SpillOrder<SeqRow> for SqlOrder {
             SqlOrder::Canonical(cols) => canonical_cols_cmp(&a.row, &b.row, cols.as_deref()),
             SqlOrder::Seq => Ordering::Equal,
         };
-        primary.then(a.seq.cmp(&b.seq)).then(a.seq2.cmp(&b.seq2))
+        then(then(primary, a.seq.cmp(&b.seq)), a.seq2.cmp(&b.seq2))
     }
 }
 
@@ -1008,6 +1010,15 @@ impl<I: Iterator<Item = Result<SeqRow, SpillError>>> Lookahead<I> {
         let head = self.head.take();
         self.head = self.iter.next();
         head
+    }
+}
+
+/// `first.then(second)`: `second` breaks a tie in `first`.
+fn then(first: Ordering, second: Ordering) -> Ordering {
+    if first == Ordering::Equal {
+        second
+    } else {
+        first
     }
 }
 

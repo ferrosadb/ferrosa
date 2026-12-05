@@ -19,8 +19,9 @@
   * Every operator is strict: a NULL operand gives NULL (handled by the evaluator,
     outside this model).
 
-  The implementation is `ferrosa-sql/src/general/eval.rs` (`json_get`, `json_get_text`,
-  `json_has_key`, `jsonb_typeof`) over `ferrosa-jsonb`'s reader. Objects here are
+  The implementation is `ferrosa-jsonb/src/access.rs` (`member`, `element`, `text`,
+  `has_key`, `type_name`, `resolve_index`), called from `json_op` and `json_typeof` in
+  `ferrosa-sql/src/general/eval.rs`. Objects here are
   association lists with distinct keys, which is what a jsonb cell holds after its
   last-key-wins normalization.
 

@@ -76,7 +76,9 @@ arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
      single-instance mbx-cache could run sqlx with migrator locking off.
 2. jsonb `->`, `->>`, `?`, `jsonb_typeof`.
    - Lexer tokens `Arrow`/`ArrowText`/`Question`, and `BinOp::Json*` parsed with `||`.
-   - Typed in `general/mod.rs`; evaluated in `general/eval.rs` over the jsonb reader.
+   - Typed in `general/mod.rs`; evaluated in `general/eval.rs` through
+     `ferrosa_jsonb::access` (whole cells in and out, so the Lean extraction of
+     `ferrosa-sql` references five jsonb externals, not the ten borrowed reader items).
    - `->` copies the member out with `ferrosa_jsonb::copy_value`.
    - Over the wire, mbx-cache's unwrap migration UPDATE runs verbatim
      (`pg_boxington.rs`).

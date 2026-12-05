@@ -95,9 +95,11 @@ pub(crate) fn open_top(
 }
 
 fn now_micros() -> i64 {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    // A clock before 1970 reads as the epoch.
+    let since = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d,
+        Err(_) => std::time::Duration::ZERO,
+    };
     i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
 }
 
@@ -286,7 +288,12 @@ fn unnest_items(v: Value) -> Result<Vec<Value>, ExecError> {
 /// 1-based ordinal when asked (`Unnest.lean`). Rows are produced lazily: only the
 /// argument arrays (already evaluated values) are held, never the zipped rows.
 fn zip_longest(arrays: Vec<Vec<Value>>, ordinality: bool) -> impl Iterator<Item = Row> + Send {
-    let n = arrays.iter().map(Vec::len).max().unwrap_or(0);
+    let mut n = 0;
+    for a in &arrays {
+        if a.len() > n {
+            n = a.len();
+        }
+    }
     (0..n).map(move |i| {
         let mut row: Vec<Value> = arrays
             .iter()

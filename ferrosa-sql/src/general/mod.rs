@@ -537,7 +537,13 @@ impl Compiler<'_> {
             parent,
         };
         let exprs: Vec<&ScalarExpr> = match rows {
-            RowSource::Values { rows, .. } => rows.iter().flatten().collect(),
+            RowSource::Values { rows, .. } => {
+                let mut all = Vec::new();
+                for row in rows {
+                    all.extend(row.iter());
+                }
+                all
+            }
             RowSource::Unnest { args, .. } => args.iter().collect(),
         };
         if exprs.iter().any(|e| has_subquery(e)) {
@@ -550,7 +556,7 @@ impl Compiler<'_> {
         };
         match rows {
             RowSource::Values { rows, columns } => {
-                let width = rows.first().map_or(0, Vec::len);
+                let width = if rows.is_empty() { 0 } else { rows[0].len() };
                 if rows.iter().any(|r| r.len() != width) {
                     return Err(ExecError::eval(
                         "42601",
@@ -1251,11 +1257,25 @@ fn item_expr(item: &SelectItem) -> (ScalarExpr, String) {
     }
 }
 
+/// `name` after its last `.` (all of it when unqualified).
+fn unqualified(name: &str) -> &str {
+    let b = name.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'.' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    name.split_at(start).1
+}
+
 /// PostgreSQL's default output name for an unaliased expression.
 fn default_name(expr: &ScalarExpr) -> String {
     match expr {
         ScalarExpr::Column(c) => c.name.clone(),
-        ScalarExpr::Func { name, .. } => name.rsplit('.').next().unwrap_or(name).to_string(),
+        ScalarExpr::Func { name, .. } => unqualified(name).to_string(),
         ScalarExpr::Aggregate { func, .. } => aggregate_name(*func).to_string(),
         ScalarExpr::Cast { expr, ty } => match &**expr {
             ScalarExpr::Column(_) | ScalarExpr::Func { .. } => default_name(expr),

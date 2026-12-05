@@ -1099,120 +1099,49 @@ fn no_json_operator(what: &str, v: &Value) -> ExecError {
 
 /// `->`, `->>`, `?` on non-NULL operands.
 fn json_op(op: BinOp, a: Value, b: Value) -> R<Value> {
+    use ferrosa_jsonb::access;
     let Value::Jsonb(doc) = &a else {
         return Err(no_json_operator(op_symbol(op), &a));
     };
-    let view = doc.view().map_err(json_fault)?;
-    let root = view.root();
     if op == BinOp::JsonHasKey {
         let Value::Text(key) = &b else {
             return Err(ExecError::eval("42883", "jsonb ? takes a text key"));
         };
-        return json_has_key(root, key.as_str()).map(Value::Bool);
+        return access::has_key(doc, key.as_str())
+            .map(Value::Bool)
+            .map_err(json_fault);
     }
-    let Some(found) = json_member(root, &b)? else {
+    let found = match &b {
+        Value::Text(key) => access::member(doc, key.as_str(), json_limits()?),
+        Value::Int(i) => access::element(doc, *i, json_limits()?),
+        other => {
+            return Err(ExecError::eval(
+                "42883",
+                format!(
+                    "jsonb -> takes a text key or an integer index, not {}",
+                    type_name(other)
+                ),
+            ))
+        }
+    }
+    .map_err(json_fault)?;
+    let Some(found) = found else {
         return Ok(Value::Null);
     };
-    if op == BinOp::JsonGetText {
-        return json_text(found);
+    if op != BinOp::JsonGetText {
+        return Ok(Value::Jsonb(found));
     }
-    ferrosa_jsonb::copy_value(found, json_limits()?)
-        .map(Value::Jsonb)
-        .map_err(json_fault)
-}
-
-/// `j -> 'k'` (object member) or `j -> n` (array element, negative from the end).
-/// The wrong container, a missing key, or an index out of range is `None`.
-fn json_member<'a>(
-    root: ferrosa_jsonb::ValueRef<'a>,
-    selector: &Value,
-) -> R<Option<ferrosa_jsonb::ValueRef<'a>>> {
-    use ferrosa_jsonb::ValueKind;
-    let kind = root.kind().map_err(json_fault)?;
-    match (selector, kind) {
-        (Value::Text(key), ValueKind::Object) => root
-            .as_object()
-            .and_then(|o| o.get(key.as_str()))
-            .map_err(json_fault),
-        (Value::Int(i), ValueKind::Array) => {
-            let arr = root.as_array().map_err(json_fault)?;
-            let Some(n) = resolve_json_index(arr.len(), *i) else {
-                return Ok(None);
-            };
-            arr.get(n).map_err(json_fault)
-        }
-        (Value::Text(_) | Value::Int(_), _) => Ok(None),
-        (other, _) => Err(ExecError::eval(
-            "42883",
-            format!(
-                "jsonb -> takes a text key or an integer index, not {}",
-                type_name(other)
-            ),
-        )),
-    }
-}
-
-/// PostgreSQL's element index: 0-based, negative counts from the end
-/// (`JsonbAccess.resolveIndex`).
-fn resolve_json_index(len: usize, i: i64) -> Option<usize> {
-    if i >= 0 {
-        usize::try_from(i).ok().filter(|&n| n < len)
-    } else {
-        let back = usize::try_from(i.unsigned_abs()).ok()?;
-        len.checked_sub(back)
-    }
-}
-
-/// `->>` of a found value: a string unquoted, JSON null as SQL NULL, else its JSON text.
-fn json_text(v: ferrosa_jsonb::ValueRef<'_>) -> R<Value> {
-    use ferrosa_jsonb::ValueKind;
-    match v.kind().map_err(json_fault)? {
-        ValueKind::Null => Ok(Value::Null),
-        ValueKind::String => Ok(Value::Text(v.as_str().map_err(json_fault)?.into())),
-        _ => ferrosa_jsonb::print_to_string(v, ferrosa_jsonb::TextStyle::PgText, usize::MAX)
-            .map(|s| Value::Text(s.into()))
-            .map_err(|e| ExecError::eval("54000", format!("{e:?}"))),
-    }
-}
-
-/// `j ? 'k'`: an object's top-level key, an array's string element, or the string itself.
-fn json_has_key(root: ferrosa_jsonb::ValueRef<'_>, key: &str) -> R<bool> {
-    use ferrosa_jsonb::ValueKind;
-    match root.kind().map_err(json_fault)? {
-        ValueKind::Object => Ok(root
-            .as_object()
-            .and_then(|o| o.get(key))
-            .map_err(json_fault)?
-            .is_some()),
-        ValueKind::Array => {
-            for item in root.as_array().map_err(json_fault)?.iter() {
-                let item = item.map_err(json_fault)?;
-                if item.kind().map_err(json_fault)? == ValueKind::String
-                    && item.as_str().map_err(json_fault)? == key
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        ValueKind::String => Ok(root.as_str().map_err(json_fault)? == key),
-        ValueKind::Null | ValueKind::Bool | ValueKind::Number => Ok(false),
+    match access::text(&found) {
+        Ok(Some(s)) => Ok(Value::Text(s.into())),
+        Ok(None) => Ok(Value::Null),
+        Err(e) => Err(ExecError::eval("54000", format!("{e:?}"))),
     }
 }
 
 /// `jsonb_typeof(j)` (`JsonbAccess.typeOf`).
 fn json_typeof(doc: &ferrosa_jsonb::JsonbValue) -> R<Value> {
-    use ferrosa_jsonb::ValueKind;
-    let view = doc.view().map_err(json_fault)?;
-    let name = match view.root().kind().map_err(json_fault)? {
-        ValueKind::Null => "null",
-        ValueKind::Bool => "boolean",
-        ValueKind::Number => "number",
-        ValueKind::String => "string",
-        ValueKind::Array => "array",
-        ValueKind::Object => "object",
-    };
-    Ok(Value::Text(name.into()))
+    let name = ferrosa_jsonb::access::type_name(doc).map_err(json_fault)?;
+    Ok(Value::Text(String::from(name).into()))
 }
 
 #[cfg(test)]

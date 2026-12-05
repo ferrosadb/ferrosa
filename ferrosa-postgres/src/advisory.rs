@@ -8,9 +8,11 @@
 //!
 //! A blocking `lock` waits for the key, and refuses with `40P01` instead of waiting when
 //! the wait would close a cycle in the wait-for graph (PostgreSQL's deadlock detector
-//! does the same for advisory locks). A session may hold at most
-//! [`MAX_KEYS_PER_SESSION`] distinct keys (`53200` beyond), PostgreSQL's
-//! "out of shared memory" for its bounded lock table.
+//! does the same for advisory locks). A session may hold a bounded number of distinct
+//! keys (`53200` beyond), PostgreSQL's "out of shared memory" for its bounded lock
+//! table. The bound is the operator's setting [`LOCKS_PER_SESSION_ENV`]
+//! (`FERROSA_PG_ADVISORY_LOCKS_PER_SESSION`, default [`DEFAULT_LOCKS_PER_SESSION`]),
+//! as PostgreSQL's is `max_locks_per_transaction`.
 //!
 //! Scope: one node. Sessions on different nodes would not exclude each other, so a
 //! cluster node refuses `pg_advisory_lock`/`pg_try_advisory_lock` with `0A000` (as it
@@ -23,16 +25,39 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::Notify;
 
-/// Distinct keys one session may hold at once (`53200` beyond).
-pub const MAX_KEYS_PER_SESSION: usize = 4096;
+/// The setting naming how many distinct keys one session may hold at once.
+pub const LOCKS_PER_SESSION_ENV: &str = "FERROSA_PG_ADVISORY_LOCKS_PER_SESSION";
+
+/// Distinct keys one session may hold at once when [`LOCKS_PER_SESSION_ENV`] is unset.
+pub const DEFAULT_LOCKS_PER_SESSION: usize = 4096;
+
+/// Resolve [`LOCKS_PER_SESSION_ENV`] from its raw value: unset or blank is
+/// [`DEFAULT_LOCKS_PER_SESSION`], a positive whole number is itself, and anything else
+/// is an `Err` naming the value (never a silent fallback to the default).
+pub fn locks_per_session_from(value: Option<&str>) -> Result<usize, String> {
+    let raw = match value {
+        None => return Ok(DEFAULT_LOCKS_PER_SESSION),
+        Some(raw) if raw.trim().is_empty() => return Ok(DEFAULT_LOCKS_PER_SESSION),
+        Some(raw) => raw,
+    };
+    // Parsed as i64 (whose parser the crate already uses) and range-checked, so a
+    // negative count is named as such rather than as a parse failure.
+    match raw.trim().parse::<i64>() {
+        Ok(n) if n > 0 => Ok(n as usize),
+        _ => Err(format!(
+            "{LOCKS_PER_SESSION_ENV}={raw:?} must be a positive whole number of advisory locks"
+        )),
+    }
+}
 
 /// Why an advisory call was refused, with its SQLSTATE.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvisoryError {
     /// `40P01`: waiting would deadlock (the holder is, transitively, waiting for us).
     Deadlock { key: i64 },
-    /// `53200`: the session holds too many distinct keys, or one key too many times.
-    TooManyLocks,
+    /// `53200`: the session holds too many distinct keys (`limit` is the configured
+    /// bound), or one key too many times.
+    TooManyLocks { limit: usize },
     /// `58000`: the cluster lock store could not be reached.
     Unavailable(String),
     /// `57P01`: this node fenced (it lost contact with the cluster lock store long
@@ -44,7 +69,7 @@ impl AdvisoryError {
     pub fn sqlstate(&self) -> &'static str {
         match self {
             AdvisoryError::Deadlock { .. } => "40P01",
-            AdvisoryError::TooManyLocks => "53200",
+            AdvisoryError::TooManyLocks { .. } => "53200",
             AdvisoryError::Unavailable(_) => "58000",
             AdvisoryError::Fenced => "57P01",
         }
@@ -55,9 +80,9 @@ impl AdvisoryError {
             AdvisoryError::Deadlock { key } => {
                 format!("deadlock detected waiting for advisory lock {key}")
             }
-            AdvisoryError::TooManyLocks => format!(
-                "out of shared memory: a session may hold at most {MAX_KEYS_PER_SESSION} \
-                 advisory locks"
+            AdvisoryError::TooManyLocks { limit } => format!(
+                "out of shared memory: a session may hold at most {limit} advisory locks \
+                 ({LOCKS_PER_SESSION_ENV})"
             ),
             AdvisoryError::Unavailable(why) => {
                 format!("advisory lock unavailable: {why}")
@@ -83,14 +108,37 @@ struct Table {
 }
 
 /// The node's advisory lock table, shared by every PostgreSQL session on it.
-#[derive(Default)]
 pub struct AdvisoryHub {
     table: Mutex<Table>,
     freed: Notify,
     next_session: AtomicU64,
+    /// Distinct keys one session may hold at once.
+    limit: usize,
+}
+
+/// A hub with [`DEFAULT_LOCKS_PER_SESSION`].
+impl Default for AdvisoryHub {
+    fn default() -> Self {
+        Self::with_limit(DEFAULT_LOCKS_PER_SESSION)
+    }
 }
 
 impl AdvisoryHub {
+    /// A hub whose sessions may each hold `limit` distinct keys.
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            table: Mutex::new(Table::default()),
+            freed: Notify::new(),
+            next_session: AtomicU64::new(0),
+            limit,
+        }
+    }
+
+    /// Distinct keys one session may hold at once.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// A handle for one connection. Dropping it releases everything it holds.
     pub fn session(self: &Arc<Self>) -> AdvisorySession {
         AdvisorySession {
@@ -188,12 +236,16 @@ impl AdvisorySession {
             hold.count = hold
                 .count
                 .checked_add(1)
-                .ok_or(AdvisoryError::TooManyLocks)?;
+                .ok_or(AdvisoryError::TooManyLocks {
+                    limit: self.hub.limit,
+                })?;
             return Ok(Attempt::Taken);
         }
         let mine = table.holds.values().filter(|h| h.owner == self.id).count();
-        if mine >= MAX_KEYS_PER_SESSION {
-            return Err(AdvisoryError::TooManyLocks);
+        if mine >= self.hub.limit {
+            return Err(AdvisoryError::TooManyLocks {
+                limit: self.hub.limit,
+            });
         }
         table.holds.insert(
             key,
@@ -563,20 +615,55 @@ mod tests {
     }
 
     #[test]
-    fn a_session_is_capped_at_max_keys() {
+    fn a_session_is_capped_at_the_default_limit() {
         let hub = hub();
         let mut a = hub.session();
-        for key in 0..MAX_KEYS_PER_SESSION as i64 {
+        for key in 0..DEFAULT_LOCKS_PER_SESSION as i64 {
             assert_eq!(a.try_lock(key), Ok(true));
         }
         let err = a
-            .try_lock(MAX_KEYS_PER_SESSION as i64)
-            .expect_err("one key past the cap");
+            .try_lock(DEFAULT_LOCKS_PER_SESSION as i64)
+            .expect_err("one key past the limit");
         assert_eq!(err.sqlstate(), "53200");
         assert_eq!(
             a.try_lock(0),
             Ok(true),
             "re-taking a held key is not a new key"
         );
+    }
+
+    #[test]
+    fn a_configured_limit_replaces_the_default() {
+        let hub = Arc::new(AdvisoryHub::with_limit(2));
+        let mut a = hub.session();
+        assert_eq!(a.try_lock(1), Ok(true));
+        assert_eq!(a.try_lock(2), Ok(true));
+        let err = a.try_lock(3).expect_err("a third key is past a limit of 2");
+        assert_eq!(err, AdvisoryError::TooManyLocks { limit: 2 });
+        assert!(
+            err.message().contains("at most 2 advisory locks"),
+            "{}",
+            err.message()
+        );
+        let mut b = hub.session();
+        assert_eq!(b.try_lock(3), Ok(true), "the limit is per session");
+    }
+
+    #[test]
+    fn the_limit_setting_defaults_when_unset_or_blank() {
+        assert_eq!(locks_per_session_from(None), Ok(DEFAULT_LOCKS_PER_SESSION));
+        assert_eq!(
+            locks_per_session_from(Some("  ")),
+            Ok(DEFAULT_LOCKS_PER_SESSION)
+        );
+        assert_eq!(locks_per_session_from(Some(" 64 ")), Ok(64));
+    }
+
+    #[test]
+    fn the_limit_setting_refuses_anything_but_a_positive_count() {
+        for bad in ["0", "-1", "lots", "1.5"] {
+            let err = locks_per_session_from(Some(bad)).expect_err(bad);
+            assert!(err.contains(LOCKS_PER_SESSION_ENV), "{err}");
+        }
     }
 }

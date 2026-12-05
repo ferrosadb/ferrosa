@@ -195,8 +195,11 @@ impl LocalTransaction {
         table_id: &TableId,
     ) -> ferrosa_common::Result<ferrosa_common::ClusteringComparator> {
         self.storage.clustering_order(table_id).ok_or_else(|| {
+            // The fields, not `TableId`'s `Display` (same text): the Lean extraction
+            // cannot elaborate that impl (`specs/lean/gaps/`).
             invalid(format!(
-                "no local schema for {table_id}: cannot order its clustering keys"
+                "no local schema for {}.{}: cannot order its clustering keys",
+                table_id.keyspace, table_id.table
             ))
         })
     }

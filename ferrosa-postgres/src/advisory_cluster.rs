@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
-use crate::advisory::{AdvisoryError, MAX_KEYS_PER_SESSION};
+use crate::advisory::{AdvisoryError, DEFAULT_LOCKS_PER_SESSION};
 
 /// The store could not be read or written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,13 +163,14 @@ impl ClusterTiming {
         fence_after: Duration,
         takeover_after: Duration,
     ) -> Result<Self, String> {
-        if renew.is_zero() || renew.saturating_mul(2) > fence_after {
+        // In nanoseconds (u128), where the multiples cannot overflow.
+        if renew.as_nanos() == 0 || renew.as_nanos() * 2 > fence_after.as_nanos() {
             return Err(format!(
                 "advisory lock renewal {renew:?} must be positive and fit twice in the fence \
                  deadline {fence_after:?}"
             ));
         }
-        if fence_after.saturating_mul(3) >= takeover_after {
+        if fence_after.as_nanos() * 3 >= takeover_after.as_nanos() {
             return Err(format!(
                 "advisory lock fence deadline {fence_after:?} must be under a third of the \
                  takeover wait {takeover_after:?}"
@@ -248,6 +249,7 @@ impl AdvisoryNode {
             node: Arc::clone(self),
             id: self.next_session.fetch_add(1, Ordering::Relaxed),
             held: HashMap::new(),
+            limit: DEFAULT_LOCKS_PER_SESSION,
         }
     }
 
@@ -374,6 +376,8 @@ pub struct ClusterSession {
     id: u64,
     /// The rows this session last wrote: only this session changes them.
     held: HashMap<i64, LockRow>,
+    /// Distinct keys this session may hold at once.
+    limit: usize,
 }
 
 fn store_error(error: StoreError) -> AdvisoryError {
@@ -462,7 +466,7 @@ impl ClusterSession {
             let count = row
                 .count
                 .checked_add(1)
-                .ok_or(AdvisoryError::TooManyLocks)?;
+                .ok_or(AdvisoryError::TooManyLocks { limit: self.limit })?;
             let new = LockRow { count, ..row };
             if !store
                 .cas_lock_row(key, Some(row), Some(new))
@@ -474,8 +478,8 @@ impl ClusterSession {
             self.held.insert(key, new);
             return Ok(Attempt::Taken);
         }
-        if self.held.len() >= MAX_KEYS_PER_SESSION {
-            return Err(AdvisoryError::TooManyLocks);
+        if self.held.len() >= self.limit {
+            return Err(AdvisoryError::TooManyLocks { limit: self.limit });
         }
         let current = store.lock_row(key).await.map_err(store_error)?;
         if let Some(row) = current {
@@ -548,11 +552,20 @@ impl ClusterSession {
 }
 
 impl Drop for ClusterSession {
+    // `len() > 0`, not `!is_empty()`: the Lean extraction has no model of
+    // `HashMap::is_empty`, and each unmodeled call is a counted gap (`specs/lean/gaps/`).
+    #[allow(clippy::len_zero)]
     fn drop(&mut self) {
-        if self.held.is_empty() || self.node.is_fenced() {
+        if self.node.is_fenced() {
             return;
         }
-        guard(&self.node.orphans).extend(self.held.drain());
+        let held = std::mem::take(&mut self.held);
+        if held.len() > 0 {
+            let mut orphans = guard(&self.node.orphans);
+            for pair in held {
+                orphans.push(pair);
+            }
+        }
     }
 }
 
@@ -564,6 +577,8 @@ pub struct ClusterLocks {
     store: Arc<dyn AdvisoryLockStore>,
     timing: ClusterTiming,
     current: tokio::sync::Mutex<Option<Arc<AdvisoryNode>>>,
+    /// Distinct keys each session may hold at once.
+    limit: usize,
 }
 
 impl ClusterLocks {
@@ -573,7 +588,15 @@ impl ClusterLocks {
             store,
             timing,
             current: tokio::sync::Mutex::new(None),
+            limit: DEFAULT_LOCKS_PER_SESSION,
         }
+    }
+
+    /// Sessions may each hold `limit` distinct keys (default
+    /// [`DEFAULT_LOCKS_PER_SESSION`]).
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
     }
 
     /// A session on the live incarnation, starting one if there is none or it fenced.
@@ -589,6 +612,8 @@ impl ClusterLocks {
                 node
             }
         };
-        Ok(node.session())
+        let mut session = node.session();
+        session.limit = self.limit;
+        Ok(session)
     }
 }

@@ -310,7 +310,8 @@ pub(crate) enum Tok {
 /// they can only surface as a named refusal or an `Unexpected` error.
 fn lex_statement(sql: &str) -> Result<Vec<Tok>, ParseError> {
     match lex_mode(sql, false) {
-        Err(first) if sql.trim_start().to_ascii_uppercase().starts_with("CREATE") => {
+        // `trim`, not `trim_start`: trailing space cannot change a prefix test.
+        Err(first) if sql.trim().to_ascii_uppercase().starts_with("CREATE") => {
             lex_mode(sql, true).map_err(|_| first)
         }
         result => result,

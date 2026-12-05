@@ -97,7 +97,10 @@ struct Quantity {
 }
 
 fn quantity(text: &str) -> Option<Quantity> {
-    let (neg, digits) = match text.as_bytes().first()? {
+    if text.is_empty() {
+        return None;
+    }
+    let (neg, digits) = match text.as_bytes()[0] {
         b'-' => (true, &text[1..]),
         b'+' => (false, &text[1..]),
         _ => (false, text),
@@ -109,7 +112,7 @@ fn quantity(text: &str) -> Option<Quantity> {
     }
     // Nine fractional digits are below a microsecond of any unit up to a millennium's
     // month count; further digits cannot change the result.
-    let frac = &frac[..frac.len().min(9)];
+    let frac = frac.split_at(frac.len().min(9)).0;
     Some(Quantity {
         neg,
         whole: if whole.is_empty() {
@@ -122,15 +125,30 @@ fn quantity(text: &str) -> Option<Quantity> {
         } else {
             frac.parse().ok()?
         },
-        frac_den: 10i64.pow(u32::try_from(frac.len()).ok()?),
+        frac_den: pow10(frac.len()),
     })
+}
+
+/// `10^n` for the at most nine fractional digits `quantity` keeps.
+fn pow10(n: usize) -> i64 {
+    let mut p = 1i64;
+    let mut i = 0;
+    while i < n {
+        p *= 10;
+        i += 1;
+    }
+    p
 }
 
 /// `round(num * scale / den)`, half away from zero, in `i128` so it cannot overflow.
 fn scaled(num: i64, scale: i64, den: i64) -> Option<i64> {
-    let p = i128::from(num) * i128::from(scale);
-    let d = i128::from(den);
-    i64::try_from((p + d / 2) / d).ok()
+    let p = num as i128 * scale as i128;
+    let d = den as i128;
+    let q = (p + d / 2) / d;
+    if q < i64::MIN as i128 || q > i64::MAX as i128 {
+        return None;
+    }
+    Some(q as i64)
 }
 
 fn apply(acc: &mut Acc, q: &Quantity, u: Unit) -> Option<()> {
@@ -160,7 +178,10 @@ fn apply(acc: &mut Acc, q: &Quantity, u: Unit) -> Option<()> {
 
 /// `[-+]h:mm[:ss[.frac]]`; hours are unbounded, minutes and seconds below 60.
 fn clock(token: &str) -> Option<i64> {
-    let (neg, rest) = match token.as_bytes().first()? {
+    if token.is_empty() {
+        return None;
+    }
+    let (neg, rest) = match token.as_bytes()[0] {
         b'-' => (true, &token[1..]),
         b'+' => (false, &token[1..]),
         _ => (false, token),
@@ -175,7 +196,10 @@ fn clock(token: &str) -> Option<i64> {
             frac_num: 0,
             frac_den: 1,
         },
-        Some(s) => quantity(s).filter(|q| !q.neg && !s.starts_with('+'))?,
+        Some(s) => match quantity(s) {
+            Some(q) if !q.neg && !s.starts_with('+') => q,
+            _ => return None,
+        },
     };
     if parts.next().is_some() || minutes > 59 || seconds.whole > 59 {
         return None;
@@ -196,18 +220,47 @@ fn digits(s: &str) -> Option<i64> {
 }
 
 /// Split one whitespace-separated chunk into a number and a glued unit (`30days`).
+// The byte ranges, not `u8::is_ascii_alphabetic`: the Lean extraction has no model of
+// that method, and each unmodeled call is a counted gap (`specs/lean/gaps/`).
+#[allow(clippy::manual_is_ascii_check)]
 fn split_glued(chunk: &str) -> (&str, &str) {
     let at = chunk
-        .find(|c: char| c.is_ascii_alphabetic())
+        .bytes()
+        .position(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z'))
         .unwrap_or(chunk.len());
     chunk.split_at(at)
+}
+
+/// ASCII whitespace, as PostgreSQL's interval input splits on it.
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// The whitespace-separated words of `s`.
+fn words(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && is_space(b[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < b.len() && !is_space(b[i]) {
+            i += 1;
+        }
+        if i > start {
+            out.push(s.split_at(i).0.split_at(start).1);
+        }
+    }
+    out
 }
 
 /// Parse PostgreSQL's verbose interval input.
 pub(crate) fn parse(input: &str) -> R<Interval> {
     let lower = input.trim().to_ascii_lowercase();
-    let mut words: Vec<&str> = lower.split_whitespace().collect();
-    if words.first() == Some(&"@") {
+    let mut words: Vec<&str> = words(&lower);
+    if !words.is_empty() && words[0] == "@" {
         words.remove(0);
     }
     let ago = words.last() == Some(&"ago");
@@ -231,9 +284,9 @@ pub(crate) fn parse(input: &str) -> R<Interval> {
         let q = quantity(number).ok_or_else(|| bad(input))?;
         let word = if !glued.is_empty() {
             glued
-        } else if let Some(next) = words.get(i).filter(|w| unit(w).is_some()) {
+        } else if i < words.len() && unit(words[i]).is_some() {
             i += 1;
-            next
+            words[i - 1]
         } else {
             "seconds"
         };
@@ -281,7 +334,12 @@ pub(crate) fn format(iv: &Interval) -> String {
         } else if negative_before {
             out.push('+');
         }
-        let abs = iv.micros.unsigned_abs();
+        // |micros| as u64 without `unsigned_abs`: i64::MIN has no i64 absolute value.
+        let abs = if iv.micros < 0 {
+            (-(iv.micros as i128)) as u64
+        } else {
+            iv.micros as u64
+        };
         let (h, rest) = (abs / HOUR as u64, abs % HOUR as u64);
         let (m, rest) = (rest / MINUTE as u64, rest % MINUTE as u64);
         let (s, frac) = (rest / SECOND as u64, rest % SECOND as u64);
@@ -297,8 +355,8 @@ pub(crate) fn format(iv: &Interval) -> String {
 /// `-i`, field by field.
 pub(crate) fn negate(iv: &Interval) -> R<Interval> {
     Ok(Interval {
-        months: iv.months.checked_neg().ok_or_else(overflow)?,
-        days: iv.days.checked_neg().ok_or_else(overflow)?,
+        months: i32::try_from(-(iv.months as i64)).map_err(|_| overflow())?,
+        days: i32::try_from(-(iv.days as i64)).map_err(|_| overflow())?,
         micros: iv.micros.checked_neg().ok_or_else(overflow)?,
     })
 }

@@ -1192,7 +1192,9 @@ PostgreSQL does (`void` for the lock, `bool` for the try and the unlock).
 - One table per node (`AdvisoryHub`, owned by `procedural::Procedural`). Holds are
   re-entrant: n locks need n unlocks. A disconnect releases every key the session holds.
 - `pg_advisory_lock` waits for the key. A wait that would close a wait-for cycle is refused
-  with `40P01`. A session may hold up to `MAX_KEYS_PER_SESSION` (4096) keys (`53200`).
+  with `40P01`. A session may hold up to `FERROSA_PG_ADVISORY_LOCKS_PER_SESSION` distinct keys
+  (default 4096; `53200` beyond, like PostgreSQL's `max_locks_per_transaction`). A value
+  that is not a positive whole number stops the node at startup rather than falling back.
 - Unlocking a key the session does not hold returns `false`. PostgreSQL also sends a
   WARNING; here it is logged instead.
 - **Cluster (t_b2d244ba):** a cluster node configured with

@@ -355,15 +355,3 @@ reason = "t_110dd8a5: sparse historical rows must be owned by each re-scannable 
 owner = "storage"
 expires = "2026-12-31"
 
-
-# ---------------------------------------------------------------------------
-# Resource quotas the result-cap name heuristic matches, but which cap no result
-# ---------------------------------------------------------------------------
-
-[[allow]]
-path = "ferrosa-postgres/src/advisory.rs"
-rule = "server-side-result-cap"
-symbol = "MAX_KEYS_PER_SESSION"
-reason = "t_0c2d1c50: a per-session quota on distinct advisory-lock keys held at once (PostgreSQL's lock table is bounded too; beyond it the call fails 53200). It bounds server memory per session; no query result passes through it, so there is nothing to page or stream."
-owner = "postgres"
-expires = "2027-06-30"

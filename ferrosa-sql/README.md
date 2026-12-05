@@ -55,7 +55,14 @@ in-memory table in tests and by Ferrosa storage in production.
   (top-level key, string array element, or the string itself) and `jsonb_typeof(j)`.
   They sit at PostgreSQL's "other operator" level with `||`. A missing key or the wrong
   container gives NULL; a non-jsonb operand is `42883`. Model:
-  `specs/lean4/Ferrosa/Sql/JsonbAccess.lean`; tests `tests/jsonb_ops.rs`.
+  `specs/lean4/Ferrosa/Sql/JsonbAccess.lean`; tests `tests/jsonb_ops.rs`. Evaluation
+  goes through `ferrosa_jsonb::access` (whole cells in and out).
+- Lean gap discipline: each std or cross-crate item this crate calls that Aeneas does
+  not model is a counted `sorry` (`specs/lean/gaps/baseline.json`, a ceiling). The
+  interval parser, VALUES/UNNEST and the jsonb operators therefore use byte loops and
+  already-modeled calls (for example `pow10` instead of `i64::pow`, `words` instead of
+  `split_whitespace`), and some older calls were rewritten the same way to pay for the
+  five `ferrosa_jsonb::access` entry points.
 - `SELECT pg_advisory_lock(k)` / `pg_try_advisory_lock(k)` / `pg_advisory_unlock(k)`, with one
   `bigint` key (literal or `$n`) and an optional alias, parses to
   `Statement::AdvisoryLock(AdvisoryCall)` for the front end, which owns the session

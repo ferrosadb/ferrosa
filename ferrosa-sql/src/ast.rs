@@ -1513,7 +1513,9 @@ impl TableRef {
         match self.rows.as_deref() {
             None => {}
             Some(RowSource::Values { rows, .. }) => {
-                rows.iter().flatten().for_each(|e| e.collect_tables(out))
+                for row in rows {
+                    row.iter().for_each(|e| e.collect_tables(out));
+                }
             }
             Some(RowSource::Unnest { args, .. }) => args.iter().for_each(|e| e.collect_tables(out)),
         }

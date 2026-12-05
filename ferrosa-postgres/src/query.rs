@@ -174,7 +174,14 @@ fn array_text_needs_quotes(text: &[u8]) -> bool {
         || text.eq_ignore_ascii_case(b"NULL")
         || text
             .iter()
-            .any(|b| matches!(b, b'{' | b'}' | b',' | b'"' | b'\\') || b.is_ascii_whitespace())
+            // `is_ascii_whitespace`'s set spelled out (space, \t, \n, \x0C, \r): the Lean
+            // extraction has no model of that method.
+            .any(|b| {
+                matches!(
+                    b,
+                    b'{' | b'}' | b',' | b'"' | b'\\' | b' ' | b'\t' | b'\n' | 0x0c | b'\r'
+                )
+            })
 }
 
 /// PostgreSQL `array_send` for a one-dimensional array: ndim, has-null flag,
@@ -3759,7 +3766,14 @@ fn conflict_action<'s>(
     let mut target = clause.target.clone();
     key.sort();
     target.sort();
-    target.dedup();
+    // Adjacent duplicates out, by index (sorted, so all duplicates are adjacent).
+    let mut unique: Vec<String> = Vec::with_capacity(target.len());
+    for t in target {
+        if unique.is_empty() || unique[unique.len() - 1] != t {
+            unique.push(t);
+        }
+    }
+    let target = unique;
     if key.is_empty() || key != target {
         return Err(error_response(
             "42P10",
@@ -3870,7 +3884,9 @@ fn conflict_outcome(
     };
     let (mutation, assigned) = build_update_mutation(&target, row.pk, row.ck, Some(&current))?;
     let mut new_row = current;
-    new_row.extend(assigned);
+    for (column, value) in assigned {
+        new_row.insert(column, value);
+    }
     Ok(ConflictOutcome::Update(
         PgWrite(mutation, cx.meta.id),
         new_row,

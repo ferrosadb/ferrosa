@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod builder;
 pub mod copy;
 pub mod encode;

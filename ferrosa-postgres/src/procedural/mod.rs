@@ -54,6 +54,19 @@ impl Procedural {
         }
     }
 
+    /// Let each session hold `limit` distinct advisory keys
+    /// (`FERROSA_PG_ADVISORY_LOCKS_PER_SESSION`, resolved by
+    /// [`crate::advisory::locks_per_session_from`]). Call before
+    /// [`Self::with_cluster_advisory`], which takes the limit from here.
+    pub fn with_advisory_limit(mut self, limit: usize) -> Self {
+        assert!(
+            self.cluster_advisory.is_none(),
+            "with_advisory_limit must come before with_cluster_advisory"
+        );
+        self.advisory = Arc::new(crate::advisory::AdvisoryHub::with_limit(limit));
+        self
+    }
+
     /// Serve advisory locks cluster-wide through `store` as node `node_id`. Without
     /// this, a cluster node refuses `pg_advisory_lock`/`pg_try_advisory_lock` (`0A000`).
     pub fn with_cluster_advisory(
@@ -62,9 +75,10 @@ impl Procedural {
         store: Arc<dyn crate::advisory_cluster::AdvisoryLockStore>,
         timing: crate::advisory_cluster::ClusterTiming,
     ) -> Self {
-        self.cluster_advisory = Some(Arc::new(crate::advisory_cluster::ClusterLocks::new(
-            node_id, store, timing,
-        )));
+        self.cluster_advisory = Some(Arc::new(
+            crate::advisory_cluster::ClusterLocks::new(node_id, store, timing)
+                .with_limit(self.advisory.limit()),
+        ));
         self
     }
 

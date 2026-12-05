@@ -112,7 +112,10 @@ impl Eq for Interval {}
 
 impl std::hash::Hash for Interval {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.cmp_key().hash(state);
+        // The i128 key as two i64 halves (equal keys, equal halves).
+        let key = self.cmp_key();
+        ((key >> 64) as i64).hash(state);
+        (key as i64).hash(state);
     }
 }
 

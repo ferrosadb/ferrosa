@@ -881,7 +881,11 @@ pub(crate) async fn execute_create_table(
             .map(|def| crate::pg_default::serial_extension(&def.name)),
     );
     match inline_check_extensions(stmt) {
-        Ok(checks) => table.extensions.extend(checks),
+        Ok(checks) => {
+            for (key, value) in checks {
+                table.extensions.insert(key, value);
+            }
+        }
         Err(refusal) => return vec![refusal],
     }
     if let Err(error) = env.schema.check_create_table_jsonb(&table) {

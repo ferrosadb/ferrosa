@@ -141,6 +141,17 @@ Not yet implemented: export, and an `io::Write` sink adapter.
   of its own. It is the result of SQL `jsonb -> key|index`. The walk uses an explicit
   stack. Copying the root reproduces the cell byte for byte (`copy::tests`).
 
+## Access operators (t_0c2d1c50)
+
+- `access::{member, element, text, has_key, type_name}` are SQL `j -> 'k'`, `j -> n`,
+  `->>`, `j ? 'k'` and `jsonb_typeof(j)` over whole cells (`&JsonbValue` in, owned values
+  out), with `access::resolve_index` for PostgreSQL's negative-from-the-end element
+  index (`specs/lean4/Ferrosa/Sql/JsonbAccess.lean`). `ferrosa-sql` calls only these
+  five, never the borrowed reader types, so its Lean extraction references five
+  unmodeled externals instead of ten (`specs/lean/gaps/`).
+- `print::escape_of` decides escapes by code point rather than by switching on a
+  `char`, which the Lean extraction cannot translate.
+
 ## Safety
 
 `#![forbid(unsafe_code)]`; clippy denies `unwrap_used`, `expect_used`, `panic` and
