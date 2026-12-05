@@ -47,7 +47,7 @@ theorem the implementation must satisfy (the `TableLock.lean` pattern).
 6. [ ] **`UNNEST(a, b, …) [WITH ORDINALITY] AS r(cols)` in FROM**, in SELECT, JOIN
        and `UPDATE … FROM`; arrays of unequal length pad with NULL; ordinality is
        1-based in array order. Lean: zip-longest + ordinality model.
-7. [ ] **`int8[]` parameter binds** (OID 1016, text and binary).
+7. [x] **`int8[]` parameter binds** (OID 1016, text and binary).
 8. [ ] **`INSERT … ON CONFLICT DO NOTHING`** — duplicate primary key leaves the row
        and reports `INSERT 0 0`.
 9. [ ] **`INSERT … ON CONFLICT (pk) DO UPDATE SET …`** referencing the target table's
@@ -99,3 +99,8 @@ arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
    - Tests: `parser::tests::inline_checks_*`, `pg_oban_ddl.rs`
      `inline_check_constraints_are_enforced`, `unnamed_table_checks_get_distinct_names`.
    - Not built: `CHECK` on `ADD COLUMN` (refused), 63-byte name truncation.
+7. `int8[]` parameters.
+   - `query::decode_param_int8_array`: binary via `pg_array::decode_binary_array` (element
+     OID 20, 8-byte BE items, NULLs kept), text via `parse_text_array`.
+   - Tests: `tests/pg_int8_array_wire.rs` (tokio-postgres `Vec<i64>`/`Vec<Option<i64>>`,
+     empty), `query::tests::int8_array_params_*`.

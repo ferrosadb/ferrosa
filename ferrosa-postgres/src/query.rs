@@ -436,7 +436,7 @@ impl ParamError {
 
 /// Parameter type OIDs the decoder maps. Anything else (except `0`,
 /// unspecified) is refused rather than decoded as text.
-const SUPPORTED_PARAM_OIDS: [i32; 23] = [
+const SUPPORTED_PARAM_OIDS: [i32; 24] = [
     16,
     17,
     19,
@@ -460,11 +460,14 @@ const SUPPORTED_PARAM_OIDS: [i32; 23] = [
     3802,
     PARAM_OID_TEXT_ARRAY,
     PARAM_OID_JSONB_ARRAY,
+    PARAM_OID_INT8_ARRAY,
 ];
 
 /// `text[]` and `jsonb[]` parameter OIDs (`pg_array`).
 const PARAM_OID_TEXT_ARRAY: i32 = 1009;
 const PARAM_OID_JSONB_ARRAY: i32 = 3807;
+/// `int8[]` (`bigint[]`) parameter OID.
+const PARAM_OID_INT8_ARRAY: i32 = 1016;
 
 /// `json` (D11: stored as jsonb) and `jsonb` parameter OIDs.
 const PARAM_OID_JSON: i32 = 114;
@@ -506,6 +509,9 @@ pub(crate) fn decode_param_checked(
     }
     if matches!(type_oid, PARAM_OID_TEXT_ARRAY | PARAM_OID_JSONB_ARRAY) {
         return decode_param_array(format, raw);
+    }
+    if type_oid == PARAM_OID_INT8_ARRAY {
+        return decode_param_int8_array(format, raw);
     }
     if format == 1 {
         decode_param_binary(type_oid, raw)
@@ -553,6 +559,43 @@ fn decode_param_array(format: i16, raw: &[u8]) -> Result<SqlValue, ParamError> {
     std::str::from_utf8(raw)
         .map(|text| SqlValue::Text(text.to_string().into()))
         .map_err(|_| ParamError::new("22021", "array parameter is not valid UTF-8".to_string()))
+}
+
+/// `int8[]` parameter. Binary is `array_recv` with element OID 20 (another element
+/// type under OID 1016 is `42804`); text is the array literal, each element a decimal
+/// `bigint` or `NULL`.
+fn decode_param_int8_array(format: i16, raw: &[u8]) -> Result<SqlValue, ParamError> {
+    if format == 1 {
+        return match decode_param_array(1, raw)? {
+            SqlValue::Array(a) if a.elem == ferrosa_sql::ArrayElem::BigInt => {
+                Ok(SqlValue::Array(a))
+            }
+            _ => Err(ParamError::new(
+                "42804",
+                "an int8[] parameter carried an array of another element type".to_string(),
+            )),
+        };
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| ParamError::new("22021", "array parameter is not valid UTF-8".to_string()))?;
+    let items = crate::pg_array::parse_text_array(text)
+        .map_err(|_| ParamError::new("22P02", format!("malformed int8[] literal: \"{text}\"")))?;
+    let values = items
+        .into_iter()
+        .map(|item| match item {
+            None => Ok(SqlValue::Null),
+            Some(s) => s.trim().parse::<i64>().map(SqlValue::Int).map_err(|_| {
+                ParamError::new(
+                    "22P02",
+                    format!("invalid input syntax for type bigint: \"{s}\""),
+                )
+            }),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(SqlValue::Array(ferrosa_sql::ArrayValue::new(
+        ferrosa_sql::ArrayElem::BigInt,
+        values,
+    )))
 }
 
 /// jsonb / json parameter: parse under the configured limits (D14b).
@@ -6860,6 +6903,27 @@ mod tests {
     }
 
     // ── Text decode (parse the canonical forms) ───────────────────────────
+
+    /// `int8[]` (OID 1016) as a text literal, and the refusals.
+    #[test]
+    fn int8_array_params_decode_from_text_and_refuse_bad_input() {
+        assert_eq!(
+            decode_param(0, 1016, Some(b"{1, -2,NULL}")),
+            SqlValue::Array(ferrosa_sql::ArrayValue::new(
+                ferrosa_sql::ArrayElem::BigInt,
+                vec![SqlValue::Int(1), SqlValue::Int(-2), SqlValue::Null],
+            ))
+        );
+        assert_eq!(param_err(0, 1016, b"{1,x}").sqlstate, "22P02");
+        // A binary text[] (element OID 25) sent under int8[].
+        let mut text_array = Vec::new();
+        for word in [1i32, 0, 25, 1, 1] {
+            text_array.extend_from_slice(&word.to_be_bytes());
+        }
+        text_array.extend_from_slice(&1i32.to_be_bytes());
+        text_array.push(b'a');
+        assert_eq!(param_err(1, 1016, &text_array).sqlstate, "42804");
+    }
 
     /// `interval` (OID 1186) in both formats, and its result encodings.
     #[test]

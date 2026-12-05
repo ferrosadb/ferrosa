@@ -982,7 +982,10 @@ yet projected into `pg_class`/`pg_index`. Both statements are transactional DDL.
 one-dimensional array columns stored as a **frozen** CQL list, so the array is one cell and
 an empty array (`'{}'`) stays distinct from NULL. Input: PostgreSQL's array text form
 (`'{a,"b c"}'`, quoted elements, backslash escapes) for literals and text parameters, and
-`array_recv`'s binary form for `text[]`/`jsonb[]` parameters (OIDs 1009/3807). Output is
+`array_recv`'s binary form for `text[]`/`jsonb[]` parameters (OIDs 1009/3807). `int8[]`
+parameters (OID 1016) decode in both formats straight to a `bigint` array, NULL elements
+kept (a value, not a stored column); a binary array of another element type under 1016 is
+`42804` (`tests/pg_int8_array_wire.rs`). Output is
 W1's `array_out`/`array_send`; the binary header carries the column's element OID even for
 an empty array. Refused, never substituted: a NULL element (`0A000` — a CQL list cannot
 hold NULL), a multi-dimensional or size-bounded array type (`0A000`), a malformed literal
