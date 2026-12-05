@@ -210,9 +210,12 @@ impl TransactionCommitter for AccordTransactionCommitter {
     /// the snapshot the transaction took at `BEGIN` (t_45a5ff18).
     ///
     /// The validation is not implemented here: it is Accord's own. Each read is
-    /// registered under [`postgres_read_key`], which is the namespaced form for
+    /// registered under
+    /// [`postgres_read_key`](ferrosa_storage::accord::conflict_index::postgres_read_key),
+    /// which is the namespaced form for
     /// a READ OF THAT ROW, and the state machine's PreAccept refuses with
-    /// [`SnapshotStale`] when any of those rows has a high-water mark later than
+    /// [`SnapshotStale`](crate::accord::coordinator::AccordDriverError::SnapshotStale)
+    /// when any of those rows has a high-water mark later than
     /// the transaction's snapshot. Supplying `snapshot_ts` is what turns that
     /// check on — with `None` the state machine skips it entirely, which is why
     /// an override that registered read keys but passed no snapshot committed a
