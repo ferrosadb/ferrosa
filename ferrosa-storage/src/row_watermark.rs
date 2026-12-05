@@ -270,8 +270,14 @@ mod tests {
         assert!(w.admit(b"other", 50).is_err(), "below the floor, any row");
         assert!(w.admit(b"k", 101).is_ok());
         w.raise(b"k", 200);
-        assert!(w.admit(b"k", 150).is_err(), "the row mark is above the floor");
-        assert!(w.admit(b"other", 150).is_ok(), "another row is held to the floor only");
+        assert!(
+            w.admit(b"k", 150).is_err(),
+            "the row mark is above the floor"
+        );
+        assert!(
+            w.admit(b"other", 150).is_ok(),
+            "another row is held to the floor only"
+        );
         w.raise_floor(10);
         assert_eq!(w.floor(), Some(100), "a floor never lowers");
     }

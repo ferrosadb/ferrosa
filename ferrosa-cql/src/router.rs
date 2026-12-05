@@ -4609,35 +4609,44 @@ fn transactional_table_write_error(
     consistency: ConsistencyLevel,
 ) -> Option<CqlError> {
     let snap = state.schema.snapshot();
-    let table_meta = snap.tables.get(&(keyspace.to_string(), table.to_string()))?;
+    let table_meta = snap
+        .tables
+        .get(&(keyspace.to_string(), table.to_string()))?;
     if !ferrosa_common::schema::has_transaction_advisory(&table_meta.extensions) {
         return None;
     }
     // Fail closed: an advisory table whose replication cannot be read has no
     // quorum to check against, so the write is refused rather than admitted.
-    let strategy = match snap.keyspaces.get(keyspace).map(|km| {
-        ferrosa_cluster::ring::strategy::ReplicationStrategy::try_from(&km.replication)
-    }) {
-        Some(Ok(strategy)) => strategy,
-        Some(Err(error)) => {
-            return Some(CqlError::Invalid(format!(
-                "{keyspace}.{table} is a transactional table, but the replication of keyspace \
+    let strategy =
+        match snap.keyspaces.get(keyspace).map(|km| {
+            ferrosa_cluster::ring::strategy::ReplicationStrategy::try_from(&km.replication)
+        }) {
+            Some(Ok(strategy)) => strategy,
+            Some(Err(error)) => {
+                return Some(CqlError::Invalid(format!(
+                    "{keyspace}.{table} is a transactional table, but the replication of keyspace \
                  {keyspace} cannot be read ({error}), so no write consistency can be shown to \
                  meet QUORUM; refusing"
-            )))
-        }
-        None => {
-            return Some(CqlError::Invalid(format!(
+                )))
+            }
+            None => {
+                return Some(CqlError::Invalid(format!(
                 "{keyspace}.{table} is a transactional table, but keyspace {keyspace} is not in \
                  this node's schema; refusing"
             )))
-        }
-    };
+            }
+        };
     let reason = below_transactional_quorum(consistency, &strategy)?;
     Some(CqlError::Invalid(format!(
         "{keyspace}.{table} is a transactional table (a CQL transaction reads it), so a plain \
          write to it must use QUORUM or stronger{}: {reason}. Retry at QUORUM",
-        if strategy.dc_replication_factors().values().filter(|rf| **rf > 0).count() > 1 {
+        if strategy
+            .dc_replication_factors()
+            .values()
+            .filter(|rf| **rf > 0)
+            .count()
+            > 1
+        {
             " (QUORUM or EACH_QUORUM across data centres)"
         } else {
             ""

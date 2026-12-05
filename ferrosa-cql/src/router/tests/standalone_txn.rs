@@ -451,9 +451,7 @@ async fn a_below_quorum_write_to_an_advisory_table_is_refused_and_the_row_is_unc
         ConsistencyLevel::Two,
     ] {
         s.ctx.consistency = cl;
-        let refused = s
-            .run("UPDATE ks.adv SET revision = 9 WHERE k = 'a'")
-            .await;
+        let refused = s.run("UPDATE ks.adv SET revision = 9 WHERE k = 'a'").await;
         match refused {
             Err(CqlError::Invalid(message)) => assert!(
                 message.contains("transaction") && message.contains("QUORUM"),
@@ -474,7 +472,11 @@ async fn a_below_quorum_write_to_an_advisory_table_is_refused_and_the_row_is_unc
         );
     }
     s.ctx.consistency = ConsistencyLevel::Quorum;
-    assert_eq!(revision_of(&mut s, "adv").await, 1, "the refused writes left the row");
+    assert_eq!(
+        revision_of(&mut s, "adv").await,
+        1,
+        "the refused writes left the row"
+    );
 
     s.run("UPDATE ks.adv SET revision = 2 WHERE k = 'a'")
         .await
@@ -519,7 +521,11 @@ async fn the_prepared_insert_fast_path_refuses_a_below_quorum_advisory_write() {
         outcome.as_ref().map(shown)
     );
     s.ctx.consistency = ConsistencyLevel::Quorum;
-    assert_eq!(revision_of(&mut s, "adv").await, 1, "the refused write left the row");
+    assert_eq!(
+        revision_of(&mut s, "adv").await,
+        1,
+        "the refused write left the row"
+    );
 }
 
 /// Multi-DC: LOCAL_QUORUM does not intersect across data centres, so it is
@@ -597,7 +603,11 @@ async fn after_a_restart_a_write_backdated_below_boot_to_an_advisory_table_is_re
         "a write stamped before the restart must be refused on an advisory table: {}",
         shown(&backdated)
     );
-    assert_eq!(revision_of(&mut s, "adv").await, 1, "the refused write left the row");
+    assert_eq!(
+        revision_of(&mut s, "adv").await,
+        1,
+        "the refused write left the row"
+    );
 
     s.run("UPDATE ks.adv SET revision = 2 WHERE k = 'a'")
         .await
