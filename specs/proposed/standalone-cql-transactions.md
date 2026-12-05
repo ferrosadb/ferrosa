@@ -26,8 +26,8 @@ reads through Accord.
 - **Goal (CL-92):** COMMIT returns, per staged read, the row as the transaction read it (at its
   snapshot), from both committers.
 - **Goal (CL-90, standalone):** validate reads against every writer, plain writes included.
-- **Non-goals:** encoding those rows into the CQL `COMMIT` response (the router still acks void);
-  the cluster half of CL-90; pair mode.
+- **Goal (CL-92 wire):** a COMMIT that read returns those rows as a ROWS result (ADR-025 point 9).
+- **Non-goals:** the cluster half of CL-90; a quorum read for a non-replica coordinator; pair mode.
 
 ## Current state (main and #708)
 
@@ -90,7 +90,7 @@ sequenceDiagram
         L->>E: apply_writeset at t
         L->>L: record marks at t
         L-->>R: Committed, CommitReads rows
-        R-->>C: void
+        R-->>C: ROWS of the read rows, void when nothing was read
     end
 ```
 
@@ -121,6 +121,7 @@ sequenceDiagram
 | AC9 | Standalone COMMIT returns one row per read, as of the snapshot (CL-92) | `local_commit::tests::standalone_commit_returns_the_rows_the_transaction_read` |
 | AC11 | A plain write between SELECT and COMMIT refuses 0x2200 and survives (CL-90, standalone) | `standalone_txn::standalone_plain_write_between_select_and_commit_is_refused` |
 | AC12 | A plain write stamped before the commit that lands late is refused (row watermark) | `standalone_txn::standalone_late_plain_write_stamped_before_the_commit_is_refused`, `row_watermark::tests::*` |
+| AC13 | COMMIT returns the read revision over the wire; a write-only COMMIT stays void | `standalone_txn::commit_returns_the_read_revision_over_the_wire` |
 | AC10 | Rows that cannot be returned refuse, never read as absent | `cql_commit_with_reads::{a_read_set_is_refused_when_its_rows_cannot_be_returned, a_non_replica_coordinator_refuses_rather_than_reporting_absence, a_read_set_without_a_snapshot_is_refused}`, `local_commit::tests::a_failed_read_back_refuses_with_nothing_applied` |
 
 ## Plan

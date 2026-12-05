@@ -106,6 +106,16 @@ Proposed. The product axis is **locked**:
      Server-stamped writes are unaffected. Tracked on the board.
    - **Cluster.** Not built: see "Cluster half" below.
 
+9. **COMMIT returns its read rows over the CQL wire (CL-92).** A COMMIT whose transaction staged
+   reads answers with one ROWS result (keyspace `system`, table `transaction_reads`) spanning
+   every table read: `[read] int` (position in the read set), `keyspace text`, `table text`,
+   `[json] text` (the row decoded with its table's schema, the `SELECT JSON` shape; one row per
+   stored clustering row; null when the row was absent at the snapshot). A JSON column is what lets
+   one result carry rows of different tables. Compatibility: a write-only COMMIT still answers
+   void, so existing clients that only write see no change; a client that read inside the
+   transaction gets ROWS where it got void, which drivers accept for any statement. A read-count
+   mismatch or an undecodable row fails loud.
+
 ## Alternatives rejected
 
 - **Single-node installs offer no CQL transactions.** Rejected by the stakeholder.
@@ -132,5 +142,6 @@ Proposed. The product axis is **locked**:
   options and the question are on the task.
 - Both committers return `CommitReads` rows, one per staged read, as of the transaction's snapshot:
   the value it compared against (FMEA CL-92, fixed). A row that cannot be read back refuses the
-  commit; it is never reported absent. The CQL router still acks COMMIT with void, so a CQL client
-  reads the revision from the in-transaction SELECT, which a successful COMMIT proves current.
+  commit; it is never reported absent. The router returns them over the wire (point 9). A
+  coordinator that is not a replica of a read key still refuses rather than quorum-reading
+  (t_c399429f).
