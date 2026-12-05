@@ -22,6 +22,7 @@
 mod constant;
 mod dml;
 mod eval;
+mod interval;
 pub(crate) mod run;
 
 pub use constant::{compile_default, DefaultExpr};
@@ -1197,8 +1198,20 @@ fn literal_type(v: &Value) -> Ty {
         Value::Date(_) => Some(ColumnType::Date),
         Value::Time(_) => Some(ColumnType::Time),
         Value::Array(a) => Some(ColumnType::Array(a.elem)),
+        Value::Interval(_) => Some(ColumnType::Interval),
         _ => None,
     }
+}
+
+/// PostgreSQL interval text input (`'30 days'`), for front ends decoding a text
+/// parameter bound as `interval` (OID 1186). Errors carry SQLSTATE 22007/22008.
+pub fn parse_interval(text: &str) -> Result<crate::types::Interval, ExecError> {
+    interval::parse(text)
+}
+
+/// PostgreSQL interval text output (`IntervalStyle = postgres`).
+pub fn format_interval(iv: &crate::types::Interval) -> String {
+    interval::format(iv)
 }
 
 /// Whether the engine implements a cast to `ty` (`::regclass` is the front end's).
@@ -1266,6 +1279,7 @@ fn scalar_type(name: &str) -> Option<ColumnType> {
         "date" => ColumnType::Date,
         "jsonb" => ColumnType::Jsonb,
         "json" => ColumnType::Json,
+        "interval" => ColumnType::Interval,
         _ => return None,
     })
 }
@@ -1443,7 +1457,10 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
             Some(ColumnType::Text),
         ),
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-            let ty = numeric_result(lt, rt)?;
+            let ty = match interval_result(op, lt, rt)? {
+                Some(ty) => ty,
+                None => numeric_result(lt, rt)?,
+            };
             (
                 CExpr::Arith {
                     op,
@@ -1455,6 +1472,31 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
             )
         }
     })
+}
+
+/// The result type of `+`/`-` with an interval operand (`None`: no interval
+/// involved). An untyped side (a parameter) takes the type the other side needs.
+fn interval_result(op: BinOp, l: Ty, r: Ty) -> Result<Option<ColumnType>, ExecError> {
+    use ColumnType::{Interval, Timestamp, TimestampTz};
+    if l != Some(Interval) && r != Some(Interval) {
+        return Ok(None);
+    }
+    let ty = match (op, l, r) {
+        (BinOp::Add | BinOp::Sub, Some(t @ (Timestamp | TimestampTz)), _) => t,
+        (BinOp::Add, Some(Interval), Some(t @ (Timestamp | TimestampTz))) => t,
+        (BinOp::Add | BinOp::Sub, Some(Interval), Some(Interval)) => Interval,
+        // `$1 - interval`: mbx-cache's `now() - $1::interval` shape with a bound
+        // timestamp. Evaluation refuses a non-timestamp value by name (42883).
+        (BinOp::Add | BinOp::Sub, None, Some(Interval)) => TimestampTz,
+        (BinOp::Add, Some(Interval), None) => TimestampTz,
+        _ => {
+            return Err(ExecError::eval(
+                "42883",
+                format!("operator does not exist: {l:?} {} {r:?}", op_name(op)),
+            ))
+        }
+    };
+    Ok(Some(ty))
 }
 
 /// PostgreSQL's numeric promotion: int4 < int8 < numeric < float8.

@@ -37,7 +37,7 @@ theorem the implementation must satisfy (the `TableLock.lean` pattern).
        text extraction, top-level key (or string array element) existence, type name.
        NULL on missing key or wrong container. Lean: `?` agrees with `->` being non-NULL
        on objects; `->>` is `->` rendered as text.
-3. [ ] **interval** — `'N days'::interval`, `$1::interval` with a text bind (OID 25 or
+3. [x] **interval** — `'N days'::interval`, `$1::interval` with a text bind (OID 25 or
        1186), `timestamptz - interval`, `timestamptz + interval`, comparison with the
        result. Lean: day/µs arithmetic round-trips, `t - i < t` for positive `i`.
 4. [ ] **Inline `CHECK` in `CREATE TABLE`** (column and table level), enforced on
@@ -81,3 +81,13 @@ arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
    - Over the wire, mbx-cache's unwrap migration UPDATE runs verbatim
      (`pg_boxington.rs`).
    - Not built: `#>`, `@>`, `?|`, `?&`.
+3. interval.
+   - `Value::Interval` (months, days, µs; Eq/Hash/Ord by PostgreSQL's 30-day key) in
+     `ferrosa-sql/src/general/interval.rs`: verbose text input, postgres-style output,
+     `timestamp ± interval` (month clamp, then days, then µs), `interval ± interval`.
+   - Typing: an untyped `$n` facing an interval in `+`/`-` is a timestamptz.
+   - Wire: OID 1186 text and binary params and results; MVCC codec member
+     `intervalValue`. Lean `Ferrosa/Sql/Interval.lean` (registered).
+   - Tests: `ferrosa-sql/tests/interval.rs`, `general::interval::tests`,
+     `ferrosa-postgres/tests/pg_interval_wire.rs`, `query::tests::interval_params_*`.
+   - Not built: interval columns, ISO 8601 input, `interval * n`, `date ± interval`.

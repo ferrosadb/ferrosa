@@ -45,6 +45,12 @@ latest change have not yet been measured.
 
 ## What's implemented
 
+- **`interval` (OID 1186):** text parameters (OID 25 under `$1::interval`, or 1186)
+  and binary 1186 (interval_send's micros/days/months); results in text
+  (`IntervalStyle = postgres`) and binary. Value-only: no interval column. Stored row
+  changes carry it as `PgMvccValue.intervalValue` (`ferrosa-net` envelope).
+  `tests/pg_interval_wire.rs`.
+
 - **Wire protocol (v3)** — startup, the sans-IO [`Connection`] phase machine
   (`AwaitingStartup → [AwaitingTls →] Authenticating → Ready → Closed`), and
   message framing (`codec` / `messages`).

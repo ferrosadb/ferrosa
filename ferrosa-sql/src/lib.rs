@@ -41,7 +41,9 @@ pub use exec::{
     try_filter, try_project, AggFunc, AggSpec, AggregateError, CmpOp, Predicate, RowStream,
     SortDir, SortKey, TryRowStream,
 };
-pub use general::{cast_type_supported, compile_default, DefaultExpr};
+pub use general::{
+    cast_type_supported, compile_default, format_interval, parse_interval, DefaultExpr,
+};
 pub use parser::{parse, parse_statement, ParseError, MAX_EXPR_DEPTH};
 pub use plan::{
     describe, describe_dml, execute, execute_streaming, execute_with, infer_dml_param_types,
@@ -53,4 +55,4 @@ pub use spill::{
     default_temp_root, sweep_orphaned_temp_dirs, DirReserver, SpillCtx, SpillError, SpillReserver,
     SpillStats,
 };
-pub use types::{ArrayElem, ArrayValue, Column, ColumnType, RelSchema, Row, Value};
+pub use types::{ArrayElem, ArrayValue, Column, ColumnType, Interval, RelSchema, Row, Value};

@@ -23,6 +23,15 @@ in-memory table in tests and by Ferrosa storage in production.
 
 **Parser** (`parse`, `parse_statement`):
 
+- `interval` (`Value::Interval`, `ColumnType::Interval`; value-only, no interval column is
+  stored): `'30 days'::interval` and `$1::interval` from text, PostgreSQL's verbose input
+  (units from microseconds to millennia, `hh:mm:ss`, fractions, `@`/`ago`) and
+  `IntervalStyle = postgres` output. `timestamp[tz] ± interval` applies months (day of
+  month clamped), then days, then microseconds; `interval ± interval` is field-wise.
+  Months, days and microseconds stay separate; equality, hashing and ordering use
+  PostgreSQL's key (30-day months), so `'1 day' = '24 hours'`. ISO 8601 and SQL-standard
+  input are refused (`22007`). `src/general/interval.rs`; `parse_interval` /
+  `format_interval` are public for front ends. Model `specs/lean4/Ferrosa/Sql/Interval.lean`.
 - jsonb field access in general expressions: `->` (object key or array index, negative
   from the end), `->>` (the same as text: strings unquoted, JSON null as SQL NULL), `?`
   (top-level key, string array element, or the string itself) and `jsonb_typeof(j)`.

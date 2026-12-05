@@ -1366,7 +1366,8 @@ pub(crate) fn value_heap_bytes(value: &Value) -> usize {
         | Value::Timestamp(_)
         | Value::Date(_)
         | Value::Time(_)
-        | Value::Inet(_) => 0,
+        | Value::Inet(_)
+        | Value::Interval(_) => 0,
         Value::Bytea(bytes) => bytes.len(),
         Value::Text(text) => text.len(),
         Value::JsonPath(text) => text.len(),

@@ -151,6 +151,7 @@ fn value_heap_bytes(v: &Value) -> usize {
         // a sort of large documents never reach the spill threshold.
         Value::Jsonb(doc) => doc.as_bytes().len(),
         Value::JsonPath(text) => text.capacity(),
+        Value::Interval(_) => 0,
         // Element slots plus string capacity; a NULL element costs its slot only.
         Value::TextArray(items) => {
             items.capacity() * std::mem::size_of::<Option<String>>()
@@ -229,6 +230,8 @@ pub fn canonical_cmp(a: &Value, b: &Value) -> Ordering {
         (Value::Jsonb(x), Value::Jsonb(y)) => x.cmp(y),
         (Value::JsonPath(x), Value::JsonPath(y)) => x.cmp(y),
         (Value::TextArray(x), Value::TextArray(y)) => x.cmp(y),
+        // The comparison key, which is what `Interval`'s `Eq` uses.
+        (Value::Interval(x), Value::Interval(y)) => x.cmp(y),
         // Element type first, then element-wise canonical order, then length:
         // Equal exactly when the arrays are structurally equal.
         (Value::Array(x), Value::Array(y)) => x.elem.cmp(&y.elem).then_with(|| {
@@ -263,6 +266,7 @@ fn type_tag(v: &Value) -> u8 {
         Value::JsonPath(_) => 13,
         Value::TextArray(_) => 14,
         Value::Array(_) => 15,
+        Value::Interval(_) => 16,
     }
 }
 

@@ -268,6 +268,12 @@ fn write_value(value: &Value, builder: pg_mvcc_value::Builder<'_>) {
                 write_value(item, list.reborrow().get(index as u32));
             }
         }
+        Value::Interval(iv) => {
+            let mut interval = op.init_interval_value();
+            interval.set_months(iv.months);
+            interval.set_days(iv.days);
+            interval.set_micros(iv.micros);
+        }
         Value::TextArray(items) => {
             let mut list = op.init_text_array_value(items.len() as u32);
             for (index, item) in items.iter().enumerate() {
@@ -388,6 +394,15 @@ fn read_value(reader: pg_mvcc_value::Reader<'_>) -> Result<Value, String> {
                 )?;
                 Value::Array(ferrosa_sql::ArrayValue::new(elem, items))
             }
+            op::IntervalValue(interval) => {
+                let interval = interval
+                    .map_err(|error| format!("read PostgreSQL MVCC interval value: {error}"))?;
+                Value::Interval(ferrosa_sql::Interval {
+                    months: interval.get_months(),
+                    days: interval.get_days(),
+                    micros: interval.get_micros(),
+                })
+            }
             op::TextArrayValue(list) => {
                 let list =
                     list.map_err(|error| format!("read PostgreSQL MVCC text[] value: {error}"))?;
@@ -466,6 +481,11 @@ mod tests {
             jsonb(r#"{"a":[1.0,{"b":2}],"s":"x"}"#),
             Value::JsonPath("$.a[0]".into()),
             Value::TextArray(vec![Some("one".into()), None, Some(String::new())]),
+            Value::Interval(ferrosa_sql::Interval {
+                months: 14,
+                days: -3,
+                micros: 7_200_000_001,
+            }),
             Value::Array(ferrosa_sql::ArrayValue::new(
                 ferrosa_sql::ArrayElem::BigInt,
                 vec![Value::Int(1), Value::Null, Value::Int(-3)],

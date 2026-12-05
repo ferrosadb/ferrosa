@@ -130,6 +130,7 @@ fn render_value(value: &SqlValue) -> Result<Option<Vec<u8>>, EncodeError> {
         // PostgreSQL jsonb text (D26), or a typed error for a corrupt cell.
         SqlValue::Jsonb(doc) => crate::jsonb_wire::render_text(doc)?,
         SqlValue::Array(array) => render_array_text(array)?,
+        SqlValue::Interval(iv) => ferrosa_sql::format_interval(iv).into_bytes(),
         SqlValue::JsonPath(_) | SqlValue::TextArray(_) => {
             return Err(EncodeError::unsupported(
                 "result format for jsonpath and text[] values is not supported yet (T-161b)",
@@ -435,7 +436,7 @@ impl ParamError {
 
 /// Parameter type OIDs the decoder maps. Anything else (except `0`,
 /// unspecified) is refused rather than decoded as text.
-const SUPPORTED_PARAM_OIDS: [i32; 22] = [
+const SUPPORTED_PARAM_OIDS: [i32; 23] = [
     16,
     17,
     19,
@@ -453,6 +454,7 @@ const SUPPORTED_PARAM_OIDS: [i32; 22] = [
     1083,
     1114,
     1184,
+    1186,
     1700,
     2950,
     3802,
@@ -616,6 +618,9 @@ fn decode_param_text(type_oid: i32, raw: &[u8]) -> Result<SqlValue, ParamError> 
         17 => decode_bytea_hex_text(s).ok_or_else(|| bad("not a hex-format bytea")),
         1114 => parse_timestamp_text(s).ok_or_else(|| bad("not a timestamp")),
         1184 => parse_timestamptz_text(s).ok_or_else(|| bad("not a timestamptz")),
+        1186 => ferrosa_sql::parse_interval(s)
+            .map(SqlValue::Interval)
+            .map_err(|e| ParamError::new("22007", format!("interval parameter: {e}"))),
         1082 => parse_date_text(s).ok_or_else(|| bad("not a date")),
         1083 => parse_time_text(s).ok_or_else(|| bad("not a time")),
         869 => s
@@ -811,6 +816,15 @@ fn decode_param_binary(type_oid: i32, raw: &[u8]) -> Result<SqlValue, ParamError
         1083 => int(8).map(SqlValue::Time),
         // inet (869): the Postgres inet binary (family, bits, is_cidr, len, addr).
         869 => decode_inet_binary(raw).ok_or_else(|| bad("malformed inet")),
+        // interval (1186): interval_send's BE i64 micros, i32 days, i32 months.
+        1186 => match <[u8; 16]>::try_from(raw) {
+            Ok(b) => Ok(SqlValue::Interval(ferrosa_sql::Interval {
+                micros: i64::from_be_bytes(b[0..8].try_into().expect("8 of 16 bytes")),
+                days: i32::from_be_bytes(b[8..12].try_into().expect("4 of 16 bytes")),
+                months: i32::from_be_bytes(b[12..16].try_into().expect("4 of 16 bytes")),
+            })),
+            Err(_) => Err(bad("wrong length")),
+        },
         // Binary numeric params are out of scope (text-only).
         1700 => Err(ParamError::new(
             "0A000",
@@ -979,6 +993,14 @@ pub fn encode_value(
         // jsonb_send: version byte 0x01 then the PostgreSQL text form (D11, D26).
         SqlValue::Jsonb(doc) => Some(crate::jsonb_wire::render_binary(doc)?),
         SqlValue::Array(array) => Some(encode_array_binary(array, col_type)?),
+        // interval_send: BE i64 micros, i32 days, i32 months.
+        SqlValue::Interval(iv) => {
+            let mut out = Vec::with_capacity(16);
+            out.extend_from_slice(&iv.micros.to_be_bytes());
+            out.extend_from_slice(&iv.days.to_be_bytes());
+            out.extend_from_slice(&iv.months.to_be_bytes());
+            Some(out)
+        }
         SqlValue::JsonPath(_) | SqlValue::TextArray(_) => {
             return Err(EncodeError::unsupported(&format!(
                 "no binary codec for {col_type:?} (T-161b)"
@@ -1566,6 +1588,7 @@ fn value_type_name(value: &SqlValue) -> &'static str {
         SqlValue::Inet(_) => "inet",
         SqlValue::Jsonb(_) => "jsonb",
         SqlValue::JsonPath(_) => "jsonpath",
+        SqlValue::Interval(_) => "interval",
         SqlValue::TextArray(_) => "text[]",
         SqlValue::Array(array) => match array.elem {
             ferrosa_sql::ArrayElem::Int => "integer[]",
@@ -5821,6 +5844,7 @@ fn value_column_type(v: &SqlValue) -> ColumnType {
         SqlValue::Inet(_) => ColumnType::Inet,
         SqlValue::Jsonb(_) => ColumnType::Jsonb,
         SqlValue::JsonPath(_) => ColumnType::JsonPath,
+        SqlValue::Interval(_) => ColumnType::Interval,
         SqlValue::TextArray(_) => ColumnType::TextArray,
         SqlValue::Array(array) => ColumnType::Array(array.elem),
     }
@@ -6836,6 +6860,28 @@ mod tests {
     }
 
     // ── Text decode (parse the canonical forms) ───────────────────────────
+
+    /// `interval` (OID 1186) in both formats, and its result encodings.
+    #[test]
+    fn interval_params_decode_and_results_encode_in_both_formats() {
+        let iv = SqlValue::Interval(ferrosa_sql::Interval {
+            months: 14,
+            days: -3,
+            micros: 7_200_000_000,
+        });
+        assert_eq!(
+            decode_param(0, 1186, Some(b"1 year 2 mons -3 days 02:00:00")),
+            iv
+        );
+        let binary = encode_value(1, ColumnType::Interval, &iv).expect("binary interval");
+        assert_eq!(binary.len(), 16);
+        assert_eq!(decode_param(1, 1186, Some(&binary)), iv);
+        assert_eq!(
+            encode_value(0, ColumnType::Interval, &iv),
+            Some(b"1 year 2 mons -3 days +02:00:00".to_vec())
+        );
+        assert_eq!(column_type_oid(ColumnType::Interval), 1186);
+    }
 
     #[test]
     fn decode_param_text_for_new_types() {

@@ -524,6 +524,7 @@ fn negate(v: Value, ty: ColumnType) -> R<Value> {
         Value::Int(n) => int_result(n.checked_neg(), ty),
         Value::Float(x) => Ok(Value::float(-x.0)),
         Value::Numeric { unscaled, scale } => Ok(Value::numeric(-unscaled, scale)),
+        Value::Interval(iv) => super::interval::negate(&iv).map(Value::Interval),
         other => Err(no_operator("-", &other, &other)),
     }
 }
@@ -542,12 +543,32 @@ pub(crate) fn arith(op: BinOp, a: Value, b: Value, ty: ColumnType) -> R<Value> {
         return Ok(Value::Text(s.into()));
     }
     match (&a, &b) {
+        (Value::Interval(_), _) | (_, Value::Interval(_)) => interval_arith(op, &a, &b),
         (Value::Int(x), Value::Int(y)) => int_arith(op, *x, *y, ty),
         (Value::Float(_), _) | (_, Value::Float(_)) => float_arith(op, as_f64(&a)?, as_f64(&b)?),
         (Value::Numeric { .. } | Value::Int(_), Value::Numeric { .. } | Value::Int(_)) => {
             numeric_arith(op, as_numeric(&a)?, as_numeric(&b)?)
         }
         _ => Err(no_operator(op_symbol(op), &a, &b)),
+    }
+}
+
+/// `timestamp ± interval`, `interval + timestamp`, `interval ± interval`.
+fn interval_arith(op: BinOp, a: &Value, b: &Value) -> R<Value> {
+    use super::interval::{add, add_to_timestamp, negate};
+    match (op, a, b) {
+        (BinOp::Add, Value::Timestamp(t), Value::Interval(i))
+        | (BinOp::Add, Value::Interval(i), Value::Timestamp(t)) => {
+            add_to_timestamp(*t, i).map(Value::Timestamp)
+        }
+        (BinOp::Sub, Value::Timestamp(t), Value::Interval(i)) => {
+            add_to_timestamp(*t, &negate(i)?).map(Value::Timestamp)
+        }
+        (BinOp::Add, Value::Interval(x), Value::Interval(y)) => add(x, y).map(Value::Interval),
+        (BinOp::Sub, Value::Interval(x), Value::Interval(y)) => {
+            add(x, &negate(y)?).map(Value::Interval)
+        }
+        _ => Err(no_operator(op_symbol(op), a, b)),
     }
 }
 
@@ -677,6 +698,11 @@ pub(crate) fn cast(v: Value, ty: ColumnType) -> R<Value> {
             other => Err(cannot_cast(&other, ty)),
         },
         ColumnType::Array(elem) => cast_array(v, elem),
+        ColumnType::Interval => match v {
+            Value::Interval(_) => Ok(v),
+            Value::Text(t) => super::interval::parse(t.as_str()).map(Value::Interval),
+            other => Err(cannot_cast(&other, ty)),
+        },
         ColumnType::Jsonb => match v {
             Value::Jsonb(_) => Ok(v),
             Value::Text(t) => {
@@ -785,7 +811,7 @@ fn parse_time_micros(t: &str) -> Option<i64> {
 }
 
 /// Howard Hinnant's civil-to-days algorithm, the inverse of `civil_from_days`.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(super) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
@@ -915,6 +941,7 @@ pub(crate) fn text_of(v: &Value) -> R<String> {
             .map_err(|e| ExecError::eval("54000", format!("{e:?}")))?
         }
         Value::Timestamp(micros) => timestamp_text(*micros),
+        Value::Interval(iv) => super::interval::format(iv),
         Value::Array(a)
             if a.elem == ArrayElem::Text
                 || a.elem == ArrayElem::Int
@@ -960,7 +987,7 @@ fn timestamp_text(micros: i64) -> String {
 }
 
 /// Howard Hinnant's days-to-civil algorithm (proleptic Gregorian).
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub(super) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -1016,6 +1043,7 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
         Value::Numeric { .. } => "numeric",
         Value::Jsonb(_) => "jsonb",
         Value::JsonPath(_) => "jsonpath",
+        Value::Interval(_) => "interval",
         Value::TextArray(_) | Value::Array(_) => "array",
     }
 }
