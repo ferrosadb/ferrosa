@@ -233,7 +233,20 @@ pub struct CqlTransaction {
     /// COMMIT cannot validate the read set and refuses rather than committing a
     /// lost update (t_45a5ff18).
     snapshot: Option<ferrosa_common::accord::Timestamp>,
+    /// Which committer issued `snapshot`. A snapshot is only comparable with the
+    /// history that issued it, so COMMIT refuses when the node's committer
+    /// changed underneath the transaction (standalone -> cluster) (ADR-025).
+    snapshot_origin: Option<SnapshotOrigin>,
     max_statements: usize,
+}
+
+/// The commit history a transaction's snapshot belongs to (ADR-025).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotOrigin {
+    /// Taken through Accord (`begin_postgres_snapshot` on a cluster committer).
+    Accord,
+    /// Taken from this node's standalone commit history.
+    Local,
 }
 
 /// Max DML writes buffered in one transaction before it is poisoned. A client
@@ -262,6 +275,7 @@ impl CqlTransaction {
             reads: Vec::new(),
             unvalidated_read: false,
             snapshot: None,
+            snapshot_origin: None,
             max_statements,
         }
     }
@@ -288,6 +302,7 @@ impl CqlTransaction {
         self.buffer.clear();
         self.reads.clear();
         self.snapshot = None;
+        self.snapshot_origin = None;
         Ok(())
     }
 
@@ -298,8 +313,19 @@ impl CqlTransaction {
     /// snapshot has a position in the same order the writes will be ordered in.
     /// A later write to any row this transaction reads is then ordered after the
     /// snapshot and PreAccept refuses the commit.
-    pub fn take_snapshot(&mut self, snapshot: ferrosa_common::accord::Timestamp) {
+    pub fn take_snapshot(
+        &mut self,
+        snapshot: ferrosa_common::accord::Timestamp,
+        origin: SnapshotOrigin,
+    ) {
         self.snapshot = Some(snapshot);
+        self.snapshot_origin = Some(origin);
+    }
+
+    /// Which commit history issued this transaction's snapshot, if one was taken.
+    #[must_use]
+    pub fn snapshot_origin(&self) -> Option<SnapshotOrigin> {
+        self.snapshot_origin
     }
 
     /// The snapshot this transaction's reads are taken at, if it was taken.
@@ -424,6 +450,7 @@ impl CqlTransaction {
         let writes = std::mem::take(&mut self.buffer);
         let reads = std::mem::take(&mut self.reads);
         let snapshot = self.snapshot.take();
+        self.snapshot_origin = None;
         self.open = false;
         self.unvalidated_read = false;
         committer
@@ -520,6 +547,13 @@ mod tests {
             MockTransactionCommitter::with_read_rows(vec![Some(b"row-a".to_vec()), None]);
         let mut tx = CqlTransaction::new();
         tx.begin().unwrap();
+        // BEGIN takes the snapshot from the committer, exactly as the router's
+        // `begin_transaction` does; the reads below are validated against it.
+        let snapshot = committer
+            .begin_postgres_snapshot(ferrosa_storage::accord::CQL_SNAPSHOT_KEYSPACE)
+            .await
+            .unwrap();
+        tx.take_snapshot(snapshot, SnapshotOrigin::Local);
         tx.stage_read(tr("ks", "t", b"a")).unwrap();
         tx.stage_read(tr("ks", "t", b"b")).unwrap();
         tx.stage(tw("ks", b"a")).unwrap();
@@ -543,6 +577,25 @@ mod tests {
             vec![vec![tw("ks", b"a")]],
             "the write-set still reaches the committer alongside the reads"
         );
+    }
+
+    /// Negative control for the test above: the same read-then-write with NO
+    /// snapshot is refused before the committer sees anything (t_45a5ff18).
+    #[tokio::test]
+    async fn cql_txn_commit_refuses_reads_without_a_snapshot() {
+        use ferrosa_storage::accord::MockTransactionCommitter;
+        let committer =
+            MockTransactionCommitter::with_read_rows(vec![Some(b"row-a".to_vec()), None]);
+        let mut tx = CqlTransaction::new();
+        tx.begin().unwrap();
+        tx.stage_read(tr("ks", "t", b"a")).unwrap();
+        tx.stage(tw("ks", b"a")).unwrap();
+
+        let refused = tx.commit(&committer).await;
+
+        assert!(refused.is_err(), "an unvalidated read set must not commit");
+        assert!(committer.committed().is_empty(), "nothing reached the committer");
+        assert!(!tx.is_open(), "the refused transaction is closed");
     }
 
     #[tokio::test]

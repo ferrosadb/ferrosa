@@ -3574,14 +3574,13 @@ async fn begin_transaction(
     let timeout = timeout_ms.map(std::time::Duration::from_millis);
     let id = { state.txn_registry.lock().begin(owner, now, timeout) }?;
 
-    // Take the transaction's snapshot now (t_45a5ff18). Every read staged under
-    // this id is taken at this position in the Accord order, so a later write to
-    // a row it reads is ordered AFTER the snapshot and COMMIT refuses. A snapshot
-    // is only meaningful where a committer can publish the barrier: with no
-    // committer (standalone, no Accord) there is no transaction machinery
-    // anyway, and COMMIT refuses a read set without a snapshot rather than
-    // committing a lost update.
-    if let Some(committer) = state.accord_transaction_committer() {
+    // Take the transaction's snapshot now (t_45a5ff18, ADR-025). Every read
+    // staged under this id is validated against it, so a later committed write
+    // to a row it reads makes COMMIT refuse. On a cluster the snapshot is an
+    // Accord barrier; on a standalone node it comes from the node's one local
+    // commit history. A node with neither (pair mode, unavailable) takes none,
+    // and COMMIT refuses there rather than committing a lost update.
+    if let Some((committer, origin)) = node_committer(state) {
         use ferrosa_storage::accord::CQL_SNAPSHOT_KEYSPACE;
         let snapshot = committer
             .begin_postgres_snapshot(CQL_SNAPSHOT_KEYSPACE)
@@ -3595,7 +3594,7 @@ async fn begin_transaction(
         state
             .txn_registry
             .lock()
-            .take_snapshot(id, owner, snapshot)?;
+            .take_snapshot(id, owner, snapshot, origin)?;
     }
     // Rebind the connection's compat-shim to the newest transaction (last-wins).
     //
@@ -3651,14 +3650,23 @@ async fn commit_transaction(
     let id = resolve_txn_id(explicit_id, *shim, "COMMIT")?;
     let mut txn = { state.txn_registry.lock().take_for_commit(id, owner, now) }?;
     clear_shim_if(shim, id);
-    let committer = match state.accord_transaction_committer() {
-        Some(c) => c,
-        None => {
-            return Err(CqlError::Invalid(
-                "multi-statement transactions require cluster mode (Accord)".into(),
-            ));
-        }
+    let Some((committer, origin)) = node_committer(state) else {
+        return Err(CqlError::Invalid(
+            "multi-statement transactions require a standalone node or cluster mode \
+             (Accord); this node is in neither"
+                .into(),
+        ));
     };
+    // A snapshot is comparable only with the history that issued it. If the
+    // node changed mode between BEGIN and COMMIT, the read set cannot be
+    // validated: refuse retryably rather than compare across histories.
+    if txn.snapshot_origin().is_some_and(|taken| taken != origin) {
+        return Err(CqlError::ReadConflict(
+            "this node changed transaction mode after the transaction began, so its read \
+             set cannot be validated; nothing was applied, retry"
+                .into(),
+        ));
+    }
     match txn.commit(committer.as_ref()).await {
         // A write-only transaction acks with void. Read-in-transaction (returning
         // the buffered SELECT's rows from COMMIT) is wired in the
@@ -3671,6 +3679,63 @@ async fn commit_transaction(
         }
         Err(e) => Err(e),
     }
+}
+
+/// The partition one in-transaction SELECT reads, keyed with the storage
+/// partition-key bytes a staged write to that row carries. `None` when the
+/// SELECT does not pin exactly one partition (a scan, an IN list, a system
+/// table): the caller records an unvalidated read, which COMMIT refuses beside a
+/// write.
+fn transaction_read_of(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    select: &SelectStatement,
+) -> Option<ferrosa_storage::accord::TransactionRead> {
+    let ks = resolve_keyspace(&select.keyspace, ctx.current_keyspace).ok()?;
+    let snap = state.schema.snapshot();
+    let table_meta = snap.tables.get(&(ks.to_string(), select.table.clone()))?;
+    let pk_values = extract_pk_values(
+        &select.where_clauses,
+        &table_meta.partition_key,
+        table_meta,
+        ks,
+        &state.schema,
+    )
+    .ok()?;
+    let pk_types: Vec<CqlType> = table_meta
+        .partition_key
+        .iter()
+        .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, &state.schema))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let key = bridge::build_decorated_key(&pk_values, &pk_types).ok()?;
+    Some(ferrosa_storage::accord::TransactionRead {
+        keyspace: ks.to_string(),
+        table: select.table.clone(),
+        key: key.key.as_bytes().to_vec(),
+    })
+}
+
+/// The committer this node offers CQL transactions through, and the history its
+/// snapshots belong to (ADR-025): Accord on a cluster, the node's one local
+/// commit history on a standalone node, and `None` in any other mode.
+fn node_committer(
+    state: &SharedState,
+) -> Option<(
+    Arc<dyn ferrosa_storage::accord::TransactionCommitter>,
+    crate::session::SnapshotOrigin,
+)> {
+    use crate::session::SnapshotOrigin;
+    if let Some(committer) = state.accord_transaction_committer() {
+        return Some((committer, SnapshotOrigin::Accord));
+    }
+    let WritePath::Direct(engine) = &**state.write_path.load() else {
+        return None;
+    };
+    let history = state.txn_registry.lock().local_commit_state();
+    let committer =
+        ferrosa_cluster::accord::local_commit::LocalTransactionCommitter::new(engine.clone(), history);
+    Some((Arc::new(committer), SnapshotOrigin::Local))
 }
 
 /// `ROLLBACK [TRANSACTION [<id>]]`: drop the transaction from the registry. No
@@ -3708,8 +3773,18 @@ async fn route_in_transaction(
             // read changed. Without this the committer's read-set refusal is
             // unreachable and a concurrent write is lost silently (t_362e2e8b).
             state.txn_registry.lock().ensure_active(id, owner, now)?;
-            let default_ks = ctx.current_keyspace.clone().unwrap_or_default();
-            crate::txn_registry::stage_statement_reads(state, id, owner, now, inner, &default_ks)?;
+            let Statement::Select(select) = inner else {
+                unreachable!("matched Statement::Select above");
+            };
+            // The read is keyed EXACTLY as a staged write to the same row is
+            // (`build_transaction_write`: the storage partition-key bytes).
+            // A key of any other encoding never meets the write's, so the
+            // commit would validate nothing: the lost update with a green
+            // test (ADR-025).
+            match transaction_read_of(state, ctx, select) {
+                Some(read) => state.txn_registry.lock().stage_read(id, owner, now, read)?,
+                None => state.txn_registry.lock().mark_unvalidated_read(id, owner),
+            }
             route(state, ctx, inner.clone()).await
         }
         _ => Err(CqlError::Invalid(
@@ -18385,6 +18460,7 @@ mod tests {
 
     /// Rows written with legacy nanosecond Accord stamps (t_cf637b6e).
     mod legacy_ns;
+    mod standalone_txn;
 
     mod clustering_numeric_order;
     /// Declared `CLUSTERING ORDER BY (... DESC)` governs read order.
@@ -19792,7 +19868,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_transactional_handles_begin_rollback_and_fails_commit_in_standalone() {
+    async fn route_transactional_handles_begin_rollback_and_commit_in_standalone() {
         let (state, _dir) = setup();
         let auth = dev_auth();
         let ctx = RequestContext {
@@ -19850,7 +19926,8 @@ mod tests {
         ));
         assert!(shim.is_none(), "ROLLBACK clears the shim binding");
 
-        // COMMIT in standalone mode (no Accord committer) must fail loud.
+        // COMMIT in standalone mode goes through the node's local committer
+        // (ADR-025): a single node offers transactions as a cluster does.
         route_transactional(
             &state,
             &ctx,
@@ -19868,9 +19945,10 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(committed, Some(Err(_))),
-            "COMMIT without a cluster committer must fail loud, not fake success"
+            matches!(committed, Some(Ok(_))),
+            "an empty transaction commits on a standalone node"
         );
+        assert!(shim.is_none(), "COMMIT clears the shim binding");
     }
 
     #[tokio::test]

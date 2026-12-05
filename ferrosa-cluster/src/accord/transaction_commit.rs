@@ -27,7 +27,7 @@ use ferrosa_storage::accord::{
     TransactionRead, TransactionWrite,
 };
 
-use crate::accord::apply::StorageApplier;
+use crate::accord::apply::{StorageApplier, StorageReader};
 use crate::accord::coordinator::{AccordCoordinatorDriver, AccordDriverError};
 use crate::accord::transport::AccordTransport;
 use crate::accord::wire::ReadPredicate;
@@ -254,8 +254,10 @@ impl TransactionCommitter for AccordTransactionCommitter {
             });
         }
 
-        match drive_accord(self, driven, ReadPredicate::Always, snapshot_ts).await {
-            Ok(_) => {}
+        // Refuse BEFORE driving when the rows cannot be returned (CL-92).
+        let reader = Arc::clone(self.reader_for(&reads)?);
+        let t = match drive_accord(self, driven, ReadPredicate::Always, snapshot_ts).await {
+            Ok(t) => t,
             // A row this transaction read moved after its snapshot. Nothing was
             // applied; a fresh read resolves it, so this is a clean retryable
             // abort rather than an error.
@@ -274,12 +276,11 @@ impl TransactionCommitter for AccordTransactionCommitter {
                     reason: error.to_string(),
                 });
             }
-        }
+        };
 
-        // The rows THEMSELVES are the SELECT-in-transaction slice's to return;
-        // reporting absence here would be the fabrication the trait default
-        // exists to prevent, so nothing is claimed about them.
-        Ok((CommitOutcome::Committed, CommitReads::default()))
+        // The rows the transaction read, as of its agreed `t` (CL-92).
+        let rows = read_rows_at(reader.as_ref(), &reads, t)?;
+        Ok((CommitOutcome::Committed, rows))
     }
 
     async fn begin_postgres_snapshot(

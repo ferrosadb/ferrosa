@@ -287,6 +287,8 @@ pub struct TransactionRegistry {
     default_timeout: Duration,
     max_timeout: Duration,
     reaper_sweep_interval: Duration,
+    /// Standalone commit history; see [`Self::local_commit_state`].
+    local_commit: Arc<ferrosa_cluster::accord::local_commit::LocalCommitState>,
 }
 
 impl Default for TransactionRegistry {
@@ -306,6 +308,7 @@ impl TransactionRegistry {
             default_timeout,
             max_timeout,
             reaper_sweep_interval: REAPER_SWEEP_INTERVAL,
+            local_commit: Arc::default(),
         }
     }
 
@@ -318,7 +321,17 @@ impl TransactionRegistry {
             default_timeout: config.default_timeout,
             max_timeout: config.max_timeout,
             reaper_sweep_interval: config.reaper_sweep_interval,
+            local_commit: Arc::default(),
         }
+    }
+
+    /// This node's ONE standalone commit history (ADR-025). The registry is
+    /// already the node-wide home of CQL transaction state, so every standalone
+    /// COMMIT on this node validates against the same marks.
+    pub fn local_commit_state(
+        &self,
+    ) -> Arc<ferrosa_cluster::accord::local_commit::LocalCommitState> {
+        Arc::clone(&self.local_commit)
     }
 
     /// Build a shared (Arc + Mutex) registry with the production defaults —
@@ -404,6 +417,7 @@ impl TransactionRegistry {
         id: CqlTxnId,
         owner: &str,
         snapshot: ferrosa_common::accord::Timestamp,
+        origin: crate::session::SnapshotOrigin,
     ) -> Result<(), CqlError> {
         let entry = self
             .entries
@@ -414,7 +428,7 @@ impl TransactionRegistry {
                 "transaction {id} belongs to another connection"
             )));
         }
-        entry.txn.take_snapshot(snapshot);
+        entry.txn.take_snapshot(snapshot, origin);
         Ok(())
     }
 
@@ -916,46 +930,6 @@ mod tests {
             );
         }
     }
-}
-
-/// Stage the partition keys one in-transaction statement reads.
-///
-/// A statement that names no partition key (an unfiltered scan, `ALLOW
-/// FILTERING`, a system table) reads more rows than a key set can express.
-/// Staging nothing would silently lose a concurrent write, so the transaction
-/// records that it holds an UNVALIDATED read. That is refused at COMMIT when
-/// the transaction also wrote — a read-then-write is the lost-update shape.
-/// A transaction that only read has nothing to lose and still commits, which is
-/// what keeps `BEGIN; SELECT * FROM system.local; ROLLBACK` working.
-pub fn stage_statement_reads(
-    state: &crate::router::SharedState,
-    id: CqlTxnId,
-    owner: &str,
-    now: Instant,
-    statement: &crate::ast::Statement,
-    default_keyspace: &str,
-) -> Result<(), CqlError> {
-    let keys = crate::transaction_keys::extract_keys(statement, default_keyspace);
-    if keys.read_set.is_empty() {
-        state.txn_registry.lock().mark_unvalidated_read(id, owner);
-        return Ok(());
-    }
-    let mut reg = state.txn_registry.lock();
-    for ((keyspace, table), keys) in keys.read_set {
-        for key in keys {
-            reg.stage_read(
-                id,
-                owner,
-                now,
-                ferrosa_storage::accord::TransactionRead {
-                    keyspace: keyspace.clone(),
-                    table: table.clone(),
-                    key,
-                },
-            )?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
