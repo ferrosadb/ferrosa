@@ -6,8 +6,9 @@ component: transaction-manager
 executive_summary: >
   Validated `BEGIN; SELECT; UPDATE; COMMIT` on a standalone node (ADR-025), with the same
   no-lost-update refusal as the Accord path from #708. Includes the current and proposed flows,
-  acceptance criteria mapped to tests, and a short plan. Still owed: returning COMMIT's read rows,
-  and validating against non-transactional writers.
+  acceptance criteria mapped to tests, and a short plan. Both committers return the rows the
+  transaction read (CL-92). Still owed: validating against non-transactional writers (CL-90) and
+  carrying the returned rows out over the CQL wire.
 ---
 
 # Standalone CQL read-then-write transactions
@@ -22,8 +23,10 @@ reads through Accord.
 
 - **Goal:** on a standalone node, BEGIN takes a real snapshot, and COMMIT validates the read set,
   refusing a stale read retryably with nothing applied.
-- **Non-goals:** returning row bytes from COMMIT (`CommitReads`); validating against
-  non-transactional writers (FMEA CL-90); pair mode.
+- **Goal (CL-92):** COMMIT returns, per staged read, the row as the transaction read it (at its
+  snapshot), from both committers.
+- **Non-goals:** encoding those rows into the CQL `COMMIT` response (the router still acks void);
+  validating against non-transactional writers (FMEA CL-90); pair mode.
 
 ## Current state (main and #708)
 
@@ -52,7 +55,10 @@ flowchart TD
     O -->|no| RC[ReadConflict 0x2200, retry]
     O -->|yes| V{read mark later than snapshot?}
     V -->|yes| AB[Aborted, nothing applied, 0x2200]
-    V -->|no| AP[apply_writeset atomically, record marks]
+    V -->|no| RD[read each read row at snapshot s]
+    RD -->|read failed| RF[CommitError, nothing applied]
+    RD --> AP[apply_writeset atomically, record marks]
+    AP --> RR[Committed plus CommitReads rows]
 ```
 
 ## Standalone commit sequence
@@ -76,9 +82,10 @@ sequenceDiagram
         L-->>R: Aborted (nothing applied)
         R-->>C: 0x2200 retry
     else unchanged
+        L->>E: read each read row as of s
         L->>E: apply_writeset at t
         L->>L: record marks at t
-        L-->>R: Committed
+        L-->>R: Committed, CommitReads rows
         R-->>C: void
     end
 ```
@@ -89,6 +96,11 @@ sequenceDiagram
 - `ferrosa_cql::session::SnapshotOrigin`, plus `CqlTransaction::take_snapshot(ts, origin)` and
   `snapshot_origin()`.
 - `TransactionRegistry::local_commit_state()`.
+- `LocalTransactionCommitter::with_parts(applier, reader, state)` (replaces `with_applier`).
+- `AccordTransactionCommitter::with_row_reader(reader)`; production wires an
+  `EngineStorageReader` in `ferrosa-session`. Without one, a commit with a read set is refused.
+  A coordinator that is not a replica of a read key refuses rather than reporting the row absent.
+- A clean `CommitOutcome::Aborted` maps to `CqlError::ReadConflict` (0x2200) at the router.
 
 ## Acceptance criteria
 
@@ -101,14 +113,19 @@ sequenceDiagram
 | AC5 | Folded history refuses older snapshots | `local_commit::tests::a_folded_history_refuses_an_older_snapshot_rather_than_forgetting` |
 | AC6 | Accord path unchanged | `ferrosa-cluster/tests/cql_commit_with_reads.rs` (I, J, revision CAS) |
 | AC7 | Committer receives read set and snapshot, rows returned as the committer reports them | `session::tests::cql_txn_commit_returns_staged_reads_rows` |
+| AC8 | Accord COMMIT returns one row per read, as of the snapshot (CL-92) | `cql_commit_with_reads::{commit_returns_the_rows_the_transaction_read, commit_returns_each_read_row_as_of_the_snapshot}` |
+| AC9 | Standalone COMMIT returns one row per read, as of the snapshot (CL-92) | `local_commit::tests::standalone_commit_returns_the_rows_the_transaction_read` |
+| AC10 | Rows that cannot be returned refuse, never read as absent | `cql_commit_with_reads::{a_read_set_is_refused_when_its_rows_cannot_be_returned, a_non_replica_coordinator_refuses_rather_than_reporting_absence, a_read_set_without_a_snapshot_is_refused}`, `local_commit::tests::a_failed_read_back_refuses_with_nothing_applied` |
 
 ## Plan
 
 1. **Sprint 1 (this PR):** the local committer, router selection, origin check, tests AC1–AC7, and
    ADR-025. Shippable: Trust Center's CAS works on standalone and on cluster.
-2. **Sprint 2:** return `CommitReads` rows from both committers. This turns
-   `commit_returns_the_rows_the_transaction_read` green. The rows come from a storage read at commit
-   `t` under the lock (local) or after the Accord apply (cluster).
+2. **Sprint 2 (landed in this PR):** both committers return `CommitReads` rows, read as of the
+   transaction's snapshot: under the lock before apply (local), after the Accord apply on a replica
+   coordinator (cluster). `commit_returns_the_rows_the_transaction_read` is green. Follow-ons: a
+   quorum read of the rows so a non-replica coordinator can answer, and encoding the rows into the
+   CQL COMMIT response.
 3. **Sprint 3:** cover non-transactional writers (FMEA CL-90). Either plain writes register marks
    (standalone: engine write hook, cluster: route through Accord), or plain writes to tables read
    in transactions are refused by schema flag.

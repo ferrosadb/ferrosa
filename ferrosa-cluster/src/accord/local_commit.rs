@@ -20,7 +20,10 @@
 //! - every committed write records its `(keyspace, partition key)` high-water
 //!   mark; a commit whose read key has a mark later than its snapshot aborts;
 //! - the write set is applied with the same atomic `apply_writeset` the Accord
-//!   apply path uses, at the commit timestamp, while the lock is held.
+//!   apply path uses, at the commit timestamp, while the lock is held;
+//! - COMMIT returns the rows the transaction read, as of its snapshot, read
+//!   under the lock after validation and before the writes apply (CL-92). A
+//!   read that fails refuses the commit with nothing applied.
 //!
 //! The mark index is BOUNDED ([`MAX_TRACKED_KEYS`]). When it fills, it is
 //! cleared and its newest mark becomes a FLOOR: any snapshot older than the
@@ -40,7 +43,10 @@ use ferrosa_storage::accord::{
 };
 use ferrosa_storage::StorageEngine;
 
-use crate::accord::apply::{ApplyMutation, EngineStorageApplier, StorageApplier};
+use crate::accord::apply::{
+    ApplyMutation, EngineStorageApplier, EngineStorageReader, StorageApplier, StorageReader,
+};
+use crate::accord::transaction_commit::read_rows_at;
 
 /// Most `(keyspace, partition key)` marks held before the index folds into a
 /// floor. Sized for a single-user node's working set of recently written rows.
@@ -123,7 +129,10 @@ impl LocalCommitState {
     /// A fresh history with an explicit mark capacity (tests drive the fold).
     #[must_use]
     pub fn with_capacity(node_id: u64, capacity: usize) -> Self {
-        assert!(capacity > 0, "a zero-capacity mark index could prove nothing");
+        assert!(
+            capacity > 0,
+            "a zero-capacity mark index could prove nothing"
+        );
         Self {
             clock: HybridLogicalClock::new(node_id, LOCAL_CLOCK_MAX_DRIFT_NS),
             index: tokio::sync::Mutex::new(MarkIndex {
@@ -146,19 +155,33 @@ impl Default for LocalCommitState {
 pub struct LocalTransactionCommitter {
     state: Arc<LocalCommitState>,
     applier: Arc<dyn StorageApplier>,
+    reader: Arc<dyn StorageReader>,
 }
 
 impl LocalTransactionCommitter {
     /// A committer over this node's storage engine and its one shared history.
     #[must_use]
     pub fn new(engine: Arc<StorageEngine>, state: Arc<LocalCommitState>) -> Self {
-        Self::with_applier(Arc::new(EngineStorageApplier::new(engine)), state)
+        Self::with_parts(
+            Arc::new(EngineStorageApplier::new(engine.clone())),
+            Arc::new(EngineStorageReader::new(engine)),
+            state,
+        )
     }
 
-    /// A committer over an explicit applier (tests record what is applied).
+    /// A committer over an explicit applier and reader (tests record what is
+    /// applied and serve the rows read).
     #[must_use]
-    pub fn with_applier(applier: Arc<dyn StorageApplier>, state: Arc<LocalCommitState>) -> Self {
-        Self { state, applier }
+    pub fn with_parts(
+        applier: Arc<dyn StorageApplier>,
+        reader: Arc<dyn StorageReader>,
+        state: Arc<LocalCommitState>,
+    ) -> Self {
+        Self {
+            state,
+            applier,
+            reader,
+        }
     }
 
     fn apply(&self, writes: &[TransactionWrite], t: Timestamp) -> Result<(), CommitError> {
@@ -176,7 +199,9 @@ impl LocalTransactionCommitter {
         self.applier
             .apply_writeset(TxnId(t), mutations)
             .map_err(|error| CommitError {
-                reason: format!("standalone transaction apply failed, nothing acknowledged: {error}"),
+                reason: format!(
+                    "standalone transaction apply failed, nothing acknowledged: {error}"
+                ),
             })
     }
 }
@@ -196,6 +221,7 @@ impl TransactionCommitter for LocalTransactionCommitter {
         snapshot_ts: Option<Timestamp>,
     ) -> Result<(CommitOutcome, CommitReads), CommitError> {
         let mut index = self.state.index.lock().await;
+        let mut rows = CommitReads::default();
         if !reads.is_empty() {
             let snapshot = snapshot_ts.ok_or_else(|| CommitError {
                 reason: "a read set reached the standalone committer without a snapshot; \
@@ -205,13 +231,16 @@ impl TransactionCommitter for LocalTransactionCommitter {
             if let Some(reason) = index.stale_reason(&reads, snapshot) {
                 return Ok((CommitOutcome::Aborted { reason }, CommitReads::default()));
             }
+            // Validation proved no commit touched these rows since the snapshot,
+            // so the rows as of the snapshot are the values the transaction
+            // compared against (CL-92). Read before applying: a failed read
+            // refuses with nothing applied.
+            rows = read_rows_at(self.reader.as_ref(), &reads, snapshot)?;
         }
         let t = self.state.clock.now();
         self.apply(&writes, t)?;
         index.record(&writes, t);
-        // As on the Accord path, the rows themselves are the SELECT's to return;
-        // claiming anything about them here would fabricate absence.
-        Ok((CommitOutcome::Committed, CommitReads::default()))
+        Ok((CommitOutcome::Committed, rows))
     }
 
     /// The snapshot a standalone transaction's reads are validated against.
@@ -225,7 +254,7 @@ impl TransactionCommitter for LocalTransactionCommitter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accord::apply::ApplyError;
+    use crate::accord::apply::{ApplyError, RowReadError};
 
     #[derive(Default)]
     struct Recording {
@@ -236,6 +265,43 @@ mod tests {
         fn apply(&self, _txn_id: TxnId, mutation: ApplyMutation) -> Result<(), ApplyError> {
             self.applied.lock().push(mutation.data);
             Ok(())
+        }
+    }
+
+    /// Serves seeded rows and records the timestamp each read was asked at.
+    #[derive(Default)]
+    struct Rows {
+        seeded: HashMap<Vec<u8>, Vec<u8>>,
+        asked_at: parking_lot::Mutex<Vec<Timestamp>>,
+        fail: bool,
+    }
+
+    impl StorageReader for Rows {
+        fn read_row_at(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            key: &[u8],
+            t: Timestamp,
+        ) -> Result<Option<Vec<u8>>, RowReadError> {
+            self.asked_at.lock().push(t);
+            if self.fail {
+                return Err(RowReadError {
+                    reason: "disk read failed".into(),
+                });
+            }
+            Ok(self.seeded.get(key).cloned())
+        }
+
+        fn read_clustering_row_at(
+            &self,
+            keyspace: &str,
+            table: &str,
+            key: &[u8],
+            _clustering: &[u8],
+            t: Timestamp,
+        ) -> Result<Option<Vec<u8>>, RowReadError> {
+            self.read_row_at(keyspace, table, key, t)
         }
     }
 
@@ -256,12 +322,75 @@ mod tests {
     }
 
     fn committer(capacity: usize) -> (LocalTransactionCommitter, Arc<Recording>) {
+        let (c, applied, _) = committer_reading(capacity, Rows::default());
+        (c, applied)
+    }
+
+    fn committer_reading(
+        capacity: usize,
+        rows: Rows,
+    ) -> (LocalTransactionCommitter, Arc<Recording>, Arc<Rows>) {
         let applier = Arc::new(Recording::default());
+        let rows = Arc::new(rows);
         let state = Arc::new(LocalCommitState::with_capacity(1, capacity));
         (
-            LocalTransactionCommitter::with_applier(applier.clone(), state),
+            LocalTransactionCommitter::with_parts(applier.clone(), rows.clone(), state),
             applier,
+            rows,
         )
+    }
+
+    /// CL-92 on a standalone node: COMMIT hands back, positionally, the rows
+    /// the transaction read, as of its snapshot — the revision a Trust Center
+    /// CAS compared against — and `None` for a row that did not exist.
+    #[tokio::test]
+    async fn standalone_commit_returns_the_rows_the_transaction_read() {
+        let rows = Rows {
+            seeded: HashMap::from([(b"a".to_vec(), b"revision-1".to_vec())]),
+            ..Rows::default()
+        };
+        let (c, applied, rows) = committer_reading(16, rows);
+        let snapshot = c.begin_postgres_snapshot("ks").await.unwrap();
+        let (outcome, reads) = c
+            .commit_with_reads(
+                vec![write(b"a", 2)],
+                vec![read(b"a"), read(b"never-written")],
+                Some(snapshot),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, CommitOutcome::Committed);
+        assert_eq!(
+            reads.rows,
+            vec![Some(b"revision-1".to_vec()), None],
+            "one row per staged read, positionally aligned with the read set"
+        );
+        assert_eq!(
+            *rows.asked_at.lock(),
+            vec![snapshot, snapshot],
+            "the rows are read as of the snapshot the transaction compared against"
+        );
+        assert_eq!(*applied.applied.lock(), vec![vec![2]]);
+    }
+
+    /// A read-back that fails refuses the commit with nothing applied: it is
+    /// never reported as an absent row.
+    #[tokio::test]
+    async fn a_failed_read_back_refuses_with_nothing_applied() {
+        let rows = Rows {
+            fail: true,
+            ..Rows::default()
+        };
+        let (c, applied, _) = committer_reading(16, rows);
+        let snapshot = c.begin_postgres_snapshot("ks").await.unwrap();
+        let refused = c
+            .commit_with_reads(vec![write(b"a", 2)], vec![read(b"a")], Some(snapshot))
+            .await;
+        assert!(
+            refused.is_err(),
+            "a failed read is not an absent row: {refused:?}"
+        );
+        assert!(applied.applied.lock().is_empty(), "nothing was applied");
     }
 
     #[tokio::test]
@@ -289,7 +418,11 @@ mod tests {
             matches!(outcome, CommitOutcome::Aborted { .. }),
             "committing here loses the 99: {outcome:?}"
         );
-        assert_eq!(*applied.applied.lock(), vec![vec![99]], "the 5 was never applied");
+        assert_eq!(
+            *applied.applied.lock(),
+            vec![vec![99]],
+            "the 5 was never applied"
+        );
     }
 
     #[tokio::test]
@@ -319,7 +452,9 @@ mod tests {
         let (c, _) = committer(1);
         let snapshot = c.begin_postgres_snapshot("ks").await.unwrap();
         // Two distinct keys overflow a capacity of one and fold the index.
-        c.commit(vec![write(b"x", 1), write(b"y", 2)]).await.unwrap();
+        c.commit(vec![write(b"x", 1), write(b"y", 2)])
+            .await
+            .unwrap();
         let (outcome, _) = c
             .commit_with_reads(vec![write(b"a", 5)], vec![read(b"x")], Some(snapshot))
             .await
@@ -333,6 +468,10 @@ mod tests {
             .commit_with_reads(vec![write(b"a", 5)], vec![read(b"x")], Some(fresh))
             .await
             .unwrap();
-        assert_eq!(outcome, CommitOutcome::Committed, "a retry after the fold commits");
+        assert_eq!(
+            outcome,
+            CommitOutcome::Committed,
+            "a retry after the fold commits"
+        );
     }
 }

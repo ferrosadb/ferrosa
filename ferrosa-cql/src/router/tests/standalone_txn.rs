@@ -49,7 +49,9 @@ impl<'a> Session<'a> {
 
     async fn revision(&mut self, sql_suffix: &str) -> i64 {
         match self
-            .run(&format!("SELECT revision FROM tz.zone WHERE k = 'a'{sql_suffix}"))
+            .run(&format!(
+                "SELECT revision FROM tz.zone WHERE k = 'a'{sql_suffix}"
+            ))
             .await
             .expect("SELECT revision")
         {
@@ -90,7 +92,9 @@ async fn standalone_read_then_write_transaction_commits() {
     .expect("stage the revision bump");
     s.run(&format!("COMMIT TRANSACTION {id}"))
         .await
-        .unwrap_or_else(|e| panic!("an untouched read-then-write must commit on a standalone node: {e}"));
+        .unwrap_or_else(|e| {
+            panic!("an untouched read-then-write must commit on a standalone node: {e}")
+        });
 
     assert_eq!(s.revision("").await, 2, "the committed write is visible");
 }
@@ -110,7 +114,10 @@ async fn standalone_stale_read_is_refused_and_nothing_applied() {
 
     // A second writer runs the same CAS to completion first.
     let other = theirs.begin().await;
-    assert_eq!(theirs.revision(&format!(" IN TRANSACTION {other}")).await, 1);
+    assert_eq!(
+        theirs.revision(&format!(" IN TRANSACTION {other}")).await,
+        1
+    );
     theirs
         .run(&format!(
             "UPDATE tz.zone SET revision = 99 WHERE k = 'a' IN TRANSACTION {other}"
@@ -132,9 +139,26 @@ async fn standalone_stale_read_is_refused_and_nothing_applied() {
     let Err(error) = refused else {
         panic!("committing against a stale revision is the lost update (t_362e2e8b case I)");
     };
-    assert_eq!(error.error_code(), 0x2200, "retryable, not a server error: {error}");
-    assert!(format!("{error}").contains("nothing was applied"), "{error}");
-    assert_eq!(ours.revision("").await, 99, "the other writer's 99 survives");
+    // The retryable conflict specifically, not a generic Invalid that shares its
+    // wire code: TrustStore::commit maps ReadConflict to Conflict { current }.
+    assert!(
+        matches!(error, CqlError::ReadConflict(_)),
+        "a stale read is a ReadConflict, got {error:?}"
+    );
+    assert_eq!(
+        error.error_code(),
+        0x2200,
+        "retryable, not a server error: {error}"
+    );
+    assert!(
+        format!("{error}").contains("nothing was applied"),
+        "{error}"
+    );
+    assert_eq!(
+        ours.revision("").await,
+        99,
+        "the other writer's 99 survives"
+    );
 }
 
 /// A write to a DIFFERENT row does not refuse a transaction (row granular, as

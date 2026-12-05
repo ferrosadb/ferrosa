@@ -80,7 +80,7 @@ Proposed. The product axis is **locked**:
   history: plain cluster writes go through `ClusterCoordinator`, not Accord, and plain standalone
   writes go straight to the engine. Trust tables are written only through `TrustStore::commit`, so
   Trust Center is covered. The general gap is FMEA CL-90 and is tracked on the board.
-- `CommitReads` rows are still not returned by either committer
-  (`commit_returns_the_rows_the_transaction_read` is red). Trust Center can read the revision from
-  the in-transaction SELECT: a COMMIT that succeeds proves the row did not change after the
-  snapshot. Returning rows from COMMIT is still owed (FMEA CL-92).
+- Both committers return `CommitReads` rows, one per staged read, as of the transaction's snapshot:
+  the value it compared against (FMEA CL-92, fixed). A row that cannot be read back refuses the
+  commit; it is never reported absent. The CQL router still acks COMMIT with void, so a CQL client
+  reads the revision from the in-transaction SELECT, which a successful COMMIT proves current.

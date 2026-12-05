@@ -3674,9 +3674,10 @@ async fn commit_transaction(
         Ok((CommitOutcome::Committed, _reads)) => {
             Ok(RouteResult::Result(crate::result::encode_void()))
         }
-        Ok((CommitOutcome::Aborted { reason }, _)) => {
-            Err(CqlError::Invalid(format!("transaction aborted: {reason}")))
-        }
+        // A clean abort applied nothing and a fresh read resolves it, on both
+        // committers: the retryable conflict, never a generic Invalid that a
+        // caller cannot tell from a malformed statement (3524b5903).
+        Ok((CommitOutcome::Aborted { reason }, _)) => Err(CqlError::ReadConflict(reason)),
         Err(e) => Err(e),
     }
 }
@@ -3733,8 +3734,10 @@ fn node_committer(
         return None;
     };
     let history = state.txn_registry.lock().local_commit_state();
-    let committer =
-        ferrosa_cluster::accord::local_commit::LocalTransactionCommitter::new(engine.clone(), history);
+    let committer = ferrosa_cluster::accord::local_commit::LocalTransactionCommitter::new(
+        engine.clone(),
+        history,
+    );
     Some((Arc::new(committer), SnapshotOrigin::Local))
 }
 
@@ -19978,12 +19981,15 @@ mod tests {
         assert!(shim.is_none());
         assert!(state.txn_registry.lock().is_empty());
 
+        // A standalone node commits through its local committer (ADR-025); the
+        // block must still leave no registry entry or shim binding behind.
         let commit = crate::parser::parse("BEGIN TRANSACTION; COMMIT TRANSACTION;").unwrap();
-        assert!(matches!(
-            route_transactional(&state, &ctx, &commit, &mut shim, now).await,
-            Some(Err(CqlError::Invalid(message)))
-                if message.contains("require cluster mode")
-        ));
+        let committed = route_transactional(&state, &ctx, &commit, &mut shim, now).await;
+        assert!(
+            matches!(committed, Some(Ok(_))),
+            "an empty documented block commits on a standalone node: {:?}",
+            committed.as_ref().map(|r| r.as_ref().err())
+        );
         assert!(shim.is_none());
         assert!(state.txn_registry.lock().is_empty());
     }

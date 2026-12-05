@@ -25,7 +25,11 @@
 
 use std::sync::Arc;
 
-use ferrosa_cluster::accord::apply::{ApplyError, ApplyMutation, StorageApplier};
+use std::collections::HashMap;
+
+use ferrosa_cluster::accord::apply::{
+    ApplyError, ApplyMutation, RowReadError, StorageApplier, StorageReader,
+};
 use ferrosa_cluster::accord::handlers::AccordState;
 use ferrosa_cluster::accord::state_machine::AccordStateMachine;
 use ferrosa_cluster::accord::transaction_commit::{AccordTransactionCommitter, ReplicaResolver};
@@ -47,6 +51,38 @@ impl StorageApplier for RecordingApplier {
         _mutation: ApplyMutation,
     ) -> Result<(), ApplyError> {
         Ok(())
+    }
+}
+
+/// Serves seeded rows and records the timestamp each read was asked at, so a
+/// test can say WHICH state COMMIT read back.
+#[derive(Default)]
+struct SeededRows {
+    rows: HashMap<Vec<u8>, Vec<u8>>,
+    asked_at: parking_lot::Mutex<Vec<ferrosa_common::accord::Timestamp>>,
+}
+
+impl StorageReader for SeededRows {
+    fn read_row_at(
+        &self,
+        _keyspace: &str,
+        _table: &str,
+        key: &[u8],
+        t: ferrosa_common::accord::Timestamp,
+    ) -> Result<Option<Vec<u8>>, RowReadError> {
+        self.asked_at.lock().push(t);
+        Ok(self.rows.get(key).cloned())
+    }
+
+    fn read_clustering_row_at(
+        &self,
+        keyspace: &str,
+        table: &str,
+        key: &[u8],
+        _clustering: &[u8],
+        t: ferrosa_common::accord::Timestamp,
+    ) -> Result<Option<Vec<u8>>, RowReadError> {
+        self.read_row_at(keyspace, table, key, t)
     }
 }
 
@@ -73,6 +109,11 @@ fn node_id_of(uuid: Uuid) -> u64 {
 }
 
 fn committer() -> AccordTransactionCommitter {
+    bare_committer(HOST).with_row_reader(Arc::new(SeededRows::default()))
+}
+
+/// The fixture with no row reader, whose keys `replica` owns.
+fn bare_committer(replica: Uuid) -> AccordTransactionCommitter {
     let node_id = node_id_of(HOST);
     let clock = Arc::new(HybridLogicalClock::new(node_id, 0));
     let applier: Arc<dyn StorageApplier> = Arc::new(RecordingApplier);
@@ -81,7 +122,7 @@ fn committer() -> AccordTransactionCommitter {
         Arc::new(MockSyncWriter::new()),
         applier.clone(),
     )));
-    let resolve: ReplicaResolver = Arc::new(move |_ks: &str, _key: &[u8]| Some(vec![HOST]));
+    let resolve: ReplicaResolver = Arc::new(move |_ks: &str, _key: &[u8]| Some(vec![replica]));
     AccordTransactionCommitter::new(node_id, clock, Arc::new(NoPeersTransport), applier, resolve)
         .with_local_accord_state(state)
 }
@@ -144,8 +185,8 @@ async fn an_untouched_read_row_commits_and_returns_its_reads() {
         "an untouched read set must commit, got {outcome:?}"
     );
     // The row bytes are asserted by
-    // `commit_returns_the_rows_the_transaction_read` below, which is RED: the
-    // production committer returns no rows yet.
+    // `commit_returns_the_rows_the_transaction_read` and
+    // `commit_returns_each_read_row_as_of_the_snapshot` below.
     let _ = reads;
 }
 
@@ -258,14 +299,12 @@ async fn an_untouched_read_commits_against_a_real_snapshot() {
 
 /// The read rows must come BACK from the commit.
 ///
-/// RED as written: `AccordTransactionCommitter::commit_with_reads` returns
-/// `CommitReads::default()` — no rows — so the caller cannot read the revision
-/// it compared against and `TrustStore::commit` cannot report
-/// `Conflict { current }`. The trait contract already promises these rows
-/// (`CommitReads`: "rows[i] is the agreed row bytes for the i-th
-/// TransactionRead"), and `MockTransactionCommitter::with_read_rows` already
-/// implements them, so this is the production side failing to honour a contract
-/// the trait and the mock both state.
+/// Was RED at 7d4fe2f53 ("got 0 rows"): `commit_with_reads` returned
+/// `CommitReads::default()`, so the caller could not read the revision it
+/// compared against and `TrustStore::commit` could not report
+/// `Conflict { current }`. The committer now reads each row back at the
+/// transaction's snapshot (CL-92); the content is asserted by
+/// `commit_returns_each_read_row_as_of_the_snapshot`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_returns_the_rows_the_transaction_read() {
     let cluster = committer();
@@ -340,4 +379,94 @@ async fn a_trust_zone_revision_cas_refuses_when_the_revision_moved() {
          committing here applies a ChangeSet against a stale revision. \
          Got {outcome:?}"
     );
+}
+
+/// CL-92, the content half: COMMIT hands back each read row as the
+/// transaction READ it — at its snapshot, the revision `TrustStore::commit`
+/// compared against — and `None` for a row that did not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_returns_each_read_row_as_of_the_snapshot() {
+    let rows = Arc::new(SeededRows {
+        rows: HashMap::from([(b"row-a".to_vec(), b"revision-1".to_vec())]),
+        ..SeededRows::default()
+    });
+    let cluster = bare_committer(HOST).with_row_reader(rows.clone());
+    let snapshot = cluster
+        .begin_postgres_snapshot(ferrosa_storage::accord::CQL_SNAPSHOT_KEYSPACE)
+        .await
+        .expect("BEGIN takes a snapshot");
+
+    let (outcome, reads) = cluster
+        .commit_with_reads(
+            writes().to_resident().expect("resident"),
+            vec![read_of(b"row-a"), read_of(b"never-written")],
+            Some(snapshot),
+        )
+        .await
+        .expect("the commit must reach a decision");
+
+    assert!(matches!(outcome, CommitOutcome::Committed), "{outcome:?}");
+    assert_eq!(
+        reads.rows,
+        vec![Some(b"revision-1".to_vec()), None],
+        "rows[0] is the revision the transaction compared against; rows[1] did not exist"
+    );
+    assert_eq!(
+        *rows.asked_at.lock(),
+        vec![snapshot, snapshot],
+        "the rows are read as of the transaction's snapshot"
+    );
+}
+
+/// A committer that cannot read the rows back refuses a read set rather than
+/// committing and returning no rows (which would claim every row absent).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_set_is_refused_when_its_rows_cannot_be_returned() {
+    let cluster = bare_committer(HOST);
+    let snapshot = cluster
+        .begin_postgres_snapshot(ferrosa_storage::accord::CQL_SNAPSHOT_KEYSPACE)
+        .await
+        .expect("BEGIN takes a snapshot");
+    let refused = cluster
+        .commit_with_reads(
+            writes().to_resident().expect("resident"),
+            vec![read_of(b"row-a")],
+            Some(snapshot),
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "no reader: refuse, do not fabricate absence: {refused:?}"
+    );
+}
+
+/// The rows are read from this node, so a coordinator that is not a replica of
+/// a read key refuses instead of reporting the row absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_replica_coordinator_refuses_rather_than_reporting_absence() {
+    let elsewhere = Uuid::from_u128(0xBEEF_0000_0000_0000_0000_0000_0000_0000);
+    let cluster = bare_committer(elsewhere).with_row_reader(Arc::new(SeededRows::default()));
+    let refused = cluster
+        .commit_with_reads(
+            writes().to_resident().expect("resident"),
+            vec![read_of(b"row-a")],
+            Some(snapshot()),
+        )
+        .await;
+    let error = refused.expect_err("a non-replica cannot return the row");
+    assert!(error.reason.contains("not a replica"), "{error}");
+}
+
+/// A read set with no snapshot is refused: without one the state machine skips
+/// the read check, which commits the lost update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_set_without_a_snapshot_is_refused() {
+    let refused = committer()
+        .commit_with_reads(
+            writes().to_resident().expect("resident"),
+            vec![read_of(b"row-a")],
+            None,
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
 }

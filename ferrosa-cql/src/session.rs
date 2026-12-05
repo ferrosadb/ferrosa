@@ -594,7 +594,10 @@ mod tests {
         let refused = tx.commit(&committer).await;
 
         assert!(refused.is_err(), "an unvalidated read set must not commit");
-        assert!(committer.committed().is_empty(), "nothing reached the committer");
+        assert!(
+            committer.committed().is_empty(),
+            "nothing reached the committer"
+        );
         assert!(!tx.is_open(), "the refused transaction is closed");
     }
 
