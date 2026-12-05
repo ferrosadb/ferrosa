@@ -72,6 +72,28 @@ async fn campaigning_follower(cluster: &TestCluster) -> u64 {
         .into_iter()
         .find(|&id| id != leader)
         .expect("a follower");
+    // `require_leader` returns as soon as the LEADER names itself, which can be
+    // before the initial membership entry reached the other nodes. A node that
+    // has not received it is an uninitialised Learner; isolate the leader then
+    // and it stays a Learner forever, never a candidate. Wait until every
+    // non-leader is a Follower of this leader first.
+    let joined_by = Instant::now() + Duration::from_secs(10);
+    for id in cluster.node_ids().into_iter().filter(|&id| id != leader) {
+        let raft = cluster.raft_for_node_id(id).expect("raft handle");
+        loop {
+            let m = raft.metrics().borrow().clone();
+            if m.state == openraft::ServerState::Follower && m.current_leader == Some(leader) {
+                break;
+            }
+            assert!(
+                Instant::now() < joined_by,
+                "node {id} never joined leader {leader}: {:?} leader {:?}",
+                m.state,
+                m.current_leader
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
     for id in cluster.node_ids() {
         if id != follower {
             // Neither campaigns nor wins: a voter campaigning on its own would
