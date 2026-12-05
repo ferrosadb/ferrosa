@@ -99,6 +99,54 @@ async fn standalone_read_then_write_transaction_commits() {
     assert_eq!(s.revision("").await, 2, "the committed write is visible");
 }
 
+/// CL-92 over the wire: COMMIT of a transaction that read returns, as a ROWS
+/// result, the rows it read as of its snapshot (the revision Trust Center's
+/// CAS compared against). A write-only COMMIT stays void.
+#[tokio::test]
+async fn commit_returns_the_read_revision_over_the_wire() {
+    let (state, _dir) = setup();
+    let auth = dev_auth();
+    trust_zone(&state, &auth).await;
+    let mut s = Session::new(&state, &auth);
+
+    let id = s.begin().await;
+    assert_eq!(s.revision(&format!(" IN TRANSACTION {id}")).await, 1);
+    s.run(&format!(
+        "UPDATE tz.zone SET revision = 2 WHERE k = 'a' IN TRANSACTION {id}"
+    ))
+    .await
+    .expect("stage");
+    let RouteResult::Result(body) = s
+        .run(&format!("COMMIT TRANSACTION {id}"))
+        .await
+        .expect("commit")
+    else {
+        panic!("COMMIT answers with a result");
+    };
+    assert_eq!(&body[..4], &[0, 0, 0, 2], "a ROWS result, not void");
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("[read]") && text.contains("[json]"), "{text}");
+    assert!(
+        text.contains("\"revision\": 1"),
+        "the revision as the transaction read it, not the committed 2: {text}"
+    );
+
+    let id = s.begin().await;
+    s.run(&format!(
+        "UPDATE tz.zone SET revision = 3 WHERE k = 'a' IN TRANSACTION {id}"
+    ))
+    .await
+    .expect("stage");
+    let RouteResult::Result(body) = s
+        .run(&format!("COMMIT TRANSACTION {id}"))
+        .await
+        .expect("write-only commit")
+    else {
+        panic!("COMMIT answers with a result");
+    };
+    assert_eq!(&body[..4], &[0, 0, 0, 1], "a write-only COMMIT stays void");
+}
+
 /// Stale read on a standalone node: another transaction bumps the revision
 /// after this one read it, so this COMMIT must be refused with nothing applied.
 #[tokio::test]
