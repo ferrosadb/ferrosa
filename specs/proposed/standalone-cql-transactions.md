@@ -136,7 +136,11 @@ sequenceDiagram
 3. **Sprint 3 (standalone half landed in this PR):** cover non-transactional writers (FMEA CL-90)
    with option (c), validation against the data, plus the row watermark
    (ADR-025 point 8; proof `Ferrosa.Accord.CommitValidation.commit_validation_strictly_serializable`).
-   The cluster half waits on the stakeholder's answer on t_f3a9ba6a.
+   The cluster half (ADR-025 point 10, decided 2026-12-05) is partly landed: the
+   transactional-table advisory refuses below-quorum plain writes at every coordinator, advisory
+   tables are floored on registration, and the protocol is proved
+   (`Ferrosa.Accord.CommitValidationCluster`). Quorum validation on replicas, the fence and
+   automatic proposal remain (t_f3a9ba6a).
 4. **Sprint 4:** in ferrosa-memory, implement `CqlStorage::commit` on this shape and prove it
    against a standalone node and a 3-node cluster.
 

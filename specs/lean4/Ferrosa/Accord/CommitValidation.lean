@@ -375,8 +375,8 @@ The run (key `0`):
 - a later reader `R` sees both values in timestamp order, `[1, 2]`.
 The same history arises with `W` stamped `35 ∈ (10, 40]` landing at `32`, after
 validation. And on a cluster it arises with no race at all when `W` is acknowledged at
-`ONE` by a replica the validation read did not ask (open question to the stakeholder,
-t_f3a9ba6a). `ReadReg` (first shape) and `ValReg` (second) are the rules that refuse `W`.
+`ONE` by a replica the validation read did not ask: `CommitValidationCluster` proves the
+quorum protocol and gives that history as `oneWrite_not_serializable` (ADR-025 point 10). `ReadReg` (first shape) and `ValReg` (second) are the rules that refuse `W`.
 -/
 
 def hLateWrite : History := ⟨[

@@ -103,8 +103,9 @@ Proposed. The product axis is **locked**:
      check: they cover transactional conflicts without a storage read.
    - **Residual.** Watermarks are in memory. After a restart a backdated `USING TIMESTAMP` write to a
      row read before the restart is not refused, which breaks the real-time premise for that write.
-     Server-stamped writes are unaffected. Tracked on the board.
-   - **Cluster.** Not built: see "Cluster half" below.
+     Server-stamped writes are unaffected. A table carrying the advisory (point 10) is floored at
+     boot, which closes this for it; others keep the residual (t_0ed46dd2).
+   - **Cluster.** Point 10.
 
 9. **COMMIT returns its read rows over the CQL wire (CL-92).** A COMMIT whose transaction staged
    reads answers with one ROWS result (keyspace `system`, table `transaction_reads`) spanning
@@ -115,6 +116,46 @@ Proposed. The product axis is **locked**:
    void, so existing clients that only write see no change; a client that read inside the
    transaction gets ROWS where it got void, which drivers accept for any statement. A read-count
    mismatch or an undecodable row fails loud.
+
+10. **Cluster half of CL-90: QUORUM writes under a "transactional table" advisory.**
+    Stakeholder decision (2026-12-05): option 1 plus a cluster-wide advisory. Proof:
+    **`Ferrosa.Accord.CommitValidationCluster.cluster_commit_validation_strictly_serializable`**
+    (`specs/lean4`). It applies the single-copy rules (ReadReg, ValReg, Check) on every replica
+    a read or a validation asked, adds ReadCheck (a read that returned a write stamped after the
+    snapshot dooms its transaction) and the advisory premise (every write to a read key landed
+    on, and was acknowledged by, a quorum), and quorum intersection gives the visibility law.
+    `oneWrite_not_serializable` is the counterexample: a write acknowledged at `ONE` by a replica
+    neither the read nor the validation asked breaks no per-replica rule, yet the history has no
+    serial order. `Run.toVisRun` shows the standalone protocol is an instance of the same law.
+    - **The advisory** is the table extension `transaction.advisory = 'true'`
+      (`ferrosa_common::schema::TRANSACTION_ADVISORY_EXTENSION`). It lives in the schema, so a
+      cluster replicates it through Raft (`RaftOp::AlterTable` merges extensions and never
+      removes one: it is sticky). Today it is set by DDL
+      (`CREATE/ALTER TABLE … WITH extensions = {'transaction.advisory': 'true'}`).
+    - **Enforcement, landed.** Every coordinator checks it in `route()` and in the prepared-INSERT
+      fast path (`transactional_write_error`, `below_transactional_quorum` in
+      `ferrosa-cql/src/router.rs`). A plain INSERT/UPDATE/DELETE/BATCH member is refused with
+      `Invalid` (0x2200), nothing written, when its level need not intersect a quorum: ONE,
+      LOCAL_ONE, TWO or THREE below the majority of all replicas, and every LOCAL_* level when
+      the keyspace spans data centres. QUORUM, ALL, EACH_QUORUM, DC_QUORUM and SERIAL are
+      admitted. An advisory table whose replication cannot be read refuses (fail closed).
+    - **Watermark floor, landed (restart half pending the stakeholder's confirmation).** When a
+      node registers an advisory table (at boot, before it serves writes) or applies the advisory
+      (`update_table_schema`), the table's row watermarks get a floor at the wall clock
+      (`RowWatermarks::raise_floor`, seam `row_watermarks_for`/`floor_at_clock` in
+      `ferrosa-storage/src/engine.rs`). A write stamped at or below it is refused: a backdated
+      `USING TIMESTAMP`, a hint or an in-flight write issued before the restart or before this
+      node applied the advisory cannot land under an earlier commit. On standalone this closes
+      the point-8 restart residual for advisory tables (t_0ed46dd2) without persistence.
+    - **Not yet built (open on the board, t_f3a9ba6a).** (a) COMMIT validation and the watermark
+      raise on a QUORUM of each read key's replicas (an internode raise-and-report message), and
+      ReadReg/ReadCheck for the transactional read on a cluster; until then a cluster COMMIT
+      validates only against Accord writes, as before. (b) The fence: a transaction on T refuses,
+      retryably, until every member has applied the log index that set T's advisory. Raft exposes
+      only the leader's per-follower *replicated* index, not the applied one
+      (`ddl_path.rs` `wait_for_local_apply` is local only), so the fence needs a per-node
+      applied-advisory report. (c) Proposing the advisory automatically from the first
+      transaction on T.
 
 ## Alternatives rejected
 
@@ -135,11 +176,11 @@ Proposed. The product axis is **locked**:
 
 - On a standalone node, transactions are validated against every writer, plain writes included
   (point 8, FMEA CL-90 standalone half).
-- **Cluster half (open, t_f3a9ba6a).** On a cluster a plain write acknowledged at `ONE` (or any CL
-  whose replica set does not intersect the validation read's) can land on a replica the commit's
-  validation never asked; the proof file names the history. Raising a watermark on a replica
-  that later receives a hinted write with an older stamp would refuse an acknowledged write. The
-  options and the question are on the task.
+- **Cluster half (partly landed, point 10; t_f3a9ba6a).** On a cluster a plain write acknowledged
+  at `ONE` can land on a replica the commit's validation never asked
+  (`oneWrite_not_serializable`). The advisory now refuses such writes at every coordinator, and
+  advisory tables are floored on registration. Quorum validation, the fence and automatic
+  proposal are still open (point 10).
 - Both committers return `CommitReads` rows, one per staged read, as of the transaction's snapshot:
   the value it compared against (FMEA CL-92, fixed). A row that cannot be read back refuses the
   commit; it is never reported absent. The router returns them over the wire (point 9). A
