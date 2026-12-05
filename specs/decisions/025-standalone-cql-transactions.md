@@ -184,5 +184,7 @@ Proposed. The product axis is **locked**:
 - Both committers return `CommitReads` rows, one per staged read, as of the transaction's snapshot:
   the value it compared against (FMEA CL-92, fixed). A row that cannot be read back refuses the
   commit; it is never reported absent. The router returns them over the wire (point 9). A
-  coordinator that is not a replica of a read key still refuses rather than quorum-reading
-  (t_c399429f).
+  coordinator that is not a replica of a read key reads that row at QUORUM from its replicas
+  (`ReplicaRowReader`, production `WritePathReplicaRowReader` over `WritePath::pk_read`, kept as
+  of the snapshot by the shared `encode_partition_at`); an unreadable row is an error, and an
+  unwired replica reader still refuses up front (CL-92(b), t_c399429f).

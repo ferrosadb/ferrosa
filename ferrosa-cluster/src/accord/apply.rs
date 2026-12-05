@@ -651,70 +651,82 @@ impl EngineStorageReader {
                 reason: format!("engine read for {keyspace}.{table} failed: {e}"),
             })?;
 
-        let partition = match partition {
-            None => return Ok(None),
-            Some(p) => p,
-        };
-
-        // Keep only cells written at or before the agreed `t` — the row state
-        // "as of t". The bound is `t` in the cell-timestamp domain (micros, see
-        // `accord_cell_timestamp`): compared raw, the nanosecond `t.time` sat
-        // ~1000x above every cell and bounded nothing (t_277e2bf9).
-        let cell_ts_bound = accord_cell_timestamp(t);
-        let rows: Vec<Arc<ferrosa_sstable::types::Row>> = partition
-            .rows
-            .into_iter()
-            .filter(|row| clustering.is_none_or(|ck| row.clustering == ck))
-            .filter_map(|mut row| {
-                // Copy on write only a shared row that actually loses a cell.
-                if row
-                    .cells
-                    .iter()
-                    .any(|(_, cell)| cell.timestamp > cell_ts_bound)
-                {
-                    Arc::make_mut(&mut row)
-                        .cells
-                        .retain(|(_, cell)| cell.timestamp <= cell_ts_bound);
-                }
-                // Drop a row that has no surviving live cell AND no live PK
-                // liveness (it did not exist at `t`).
-                let has_live_cell = row.cells.iter().any(|(_, c)| c.value.is_some());
-                let has_pk_liveness = row.primary_key_liveness.has_timestamp()
-                    && row.primary_key_liveness.timestamp <= cell_ts_bound;
-                if has_live_cell || has_pk_liveness {
-                    Some(row)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if rows.is_empty() {
-            return Ok(None);
-        }
-
-        // Serialize as a single-partition Mutation so the coordinator can decode
-        // it with the same machinery it uses for the apply mutation.
-        //
-        // DETERMINISM: use the legacy-zero `mutation_id` (NOT a fresh UUID v4
-        // from `Mutation::new`). Read-vote bytes are compared across replicas for
-        // F+1 agreement; a per-instance random id would make identical row state
-        // serialize to different bytes and break the agreement (hence
-        // linearizability). The id is only a write-dedup marker, irrelevant to a
-        // read snapshot.
-        let cell_ts = accord_cell_timestamp(t);
-        let mutation = Mutation {
-            mutation_id: [0u8; 16],
-            keyspace: keyspace.to_string(),
-            table: table.to_string(),
-            key: decorated,
-            rows,
-            timestamp: cell_ts,
-        };
-        let mut buf = vec![0u8; mutation.serialized_size()];
-        mutation.serialize_into(&mut buf);
-        Ok(Some(buf))
+        Ok(partition.and_then(|partition| {
+            encode_partition_at(keyspace, table, decorated, partition, clustering, t)
+        }))
     }
+}
+
+/// The live rows of `partition` as of `t`, optionally only the row at
+/// `clustering`, encoded as a single-partition [`Mutation`]; `None` when no
+/// row was live at `t`. Shared by the local reader and the replica reader a
+/// non-replica coordinator uses (CL-92(b)), so both answer in one encoding.
+pub fn encode_partition_at(
+    keyspace: &str,
+    table: &str,
+    decorated: ferrosa_common::DecoratedKey,
+    partition: ferrosa_sstable::types::Partition,
+    clustering: Option<&[u8]>,
+    t: Timestamp,
+) -> Option<Vec<u8>> {
+    // Keep only cells written at or before the agreed `t` — the row state
+    // "as of t". The bound is `t` in the cell-timestamp domain (micros, see
+    // `accord_cell_timestamp`): compared raw, the nanosecond `t.time` sat
+    // ~1000x above every cell and bounded nothing (t_277e2bf9).
+    let cell_ts_bound = accord_cell_timestamp(t);
+    let rows: Vec<Arc<ferrosa_sstable::types::Row>> = partition
+        .rows
+        .into_iter()
+        .filter(|row| clustering.is_none_or(|ck| row.clustering == ck))
+        .filter_map(|mut row| {
+            // Copy on write only a shared row that actually loses a cell.
+            if row
+                .cells
+                .iter()
+                .any(|(_, cell)| cell.timestamp > cell_ts_bound)
+            {
+                Arc::make_mut(&mut row)
+                    .cells
+                    .retain(|(_, cell)| cell.timestamp <= cell_ts_bound);
+            }
+            // Drop a row that has no surviving live cell AND no live PK
+            // liveness (it did not exist at `t`).
+            let has_live_cell = row.cells.iter().any(|(_, c)| c.value.is_some());
+            let has_pk_liveness = row.primary_key_liveness.has_timestamp()
+                && row.primary_key_liveness.timestamp <= cell_ts_bound;
+            if has_live_cell || has_pk_liveness {
+                Some(row)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if rows.is_empty() {
+        return None;
+    }
+
+    // Serialize as a single-partition Mutation so the coordinator can decode
+    // it with the same machinery it uses for the apply mutation.
+    //
+    // DETERMINISM: use the legacy-zero `mutation_id` (NOT a fresh UUID v4
+    // from `Mutation::new`). Read-vote bytes are compared across replicas for
+    // F+1 agreement; a per-instance random id would make identical row state
+    // serialize to different bytes and break the agreement (hence
+    // linearizability). The id is only a write-dedup marker, irrelevant to a
+    // read snapshot.
+    let cell_ts = accord_cell_timestamp(t);
+    let mutation = Mutation {
+        mutation_id: [0u8; 16],
+        keyspace: keyspace.to_string(),
+        table: table.to_string(),
+        key: decorated,
+        rows,
+        timestamp: cell_ts,
+    };
+    let mut buf = vec![0u8; mutation.serialized_size()];
+    mutation.serialize_into(&mut buf);
+    Some(buf)
 }
 
 // ---------------------------------------------------------------------------
