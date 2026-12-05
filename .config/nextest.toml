@@ -97,10 +97,15 @@ slow-timeout = { period = "900s", terminate-after = 1 }
 # under nextest (one process per test) it excludes nothing -- the same defect
 # as the range-scan mutex above. Merge-group run 47555571043 ran the 256-way
 # burst writer, the probe test and the sequential test at once: p99 100.13 ms
-# and probe p99 316.5 ms, red. The group restores the serialization the
-# attribute was written for; the bounds are unchanged.
+# and probe p99 316.5 ms, red. Their latency is the commit log's device
+# flush, so any fsync-heavy test beside them counts too: on tmpfs (no device
+# flush) probe p99 stays under 1 ms and sequential p99.9 under 4 ms, 16/16,
+# while on a disk shared with other writers probe p99 reached 903 ms. Like
+# the adjacency_deploy_heal fixture below, they reserve every runner slot,
+# which also restores the serialization the attribute was written for. The
+# bounds are unchanged. The binary runs in about 20 s.
 filter = "binary(bulk_write_stability)"
-test-group = "timing-sensitive"
+threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 # Tests asserting absolute wall-clock bounds (accord perf) measure contention.
