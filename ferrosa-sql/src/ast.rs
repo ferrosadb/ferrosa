@@ -1216,8 +1216,12 @@ impl SelectStmt {
         let mut out = Vec::new();
         self.collect_tables(&mut out);
         let ctes: Vec<&str> = self.ctes.iter().map(|c| c.name.as_str()).collect();
+        // A computed FROM item (`VALUES` / `UNNEST`) is not a relation; the tables its
+        // expressions read were collected through it.
         out.retain(|t| {
-            !t.is_no_relation() && (t.schema.is_some() || !ctes.contains(&t.table.as_str()))
+            !t.is_no_relation()
+                && t.rows.is_none()
+                && (t.schema.is_some() || !ctes.contains(&t.table.as_str()))
         });
         out
     }
@@ -1226,12 +1230,12 @@ impl SelectStmt {
         for cte in &self.ctes {
             cte.query.collect_tables(out);
         }
-        out.push(&self.from);
+        self.from.collect_tables(out);
         if let Some(join) = &self.join {
-            out.push(&join.table);
+            join.table.collect_tables(out);
         }
         for join in &self.joins {
-            out.push(&join.table);
+            join.table.collect_tables(out);
             join.on.collect_tables(out);
         }
         if let Projection::Items(items) = &self.projection {
@@ -1258,6 +1262,8 @@ impl SelectStmt {
             || self.limit_param.is_some()
             || self.offset_param.is_some()
             || self.from.is_no_relation()
+            || self.from.rows.is_some()
+            || self.join.as_ref().is_some_and(|j| j.table.rows.is_some())
     }
 }
 
@@ -1454,6 +1460,29 @@ pub struct TableRef {
     pub schema: Option<String>,
     pub table: String,
     pub alias: Option<String>,
+    /// A FROM item that is computed rather than stored: `(VALUES …)` or `UNNEST(…)`.
+    /// Then `table` is the alias and `schema` is `None`. Only a FROM / JOIN /
+    /// `UPDATE … FROM` item can carry one; the parser never builds it elsewhere.
+    pub rows: Option<Box<RowSource>>,
+}
+
+/// A FROM item computed from expressions (`pg-mbx-cache-sql` items 5 and 6). Its
+/// expressions may read an enclosing query's row (a correlated `(VALUES …)` inside
+/// `EXISTS`), never a sibling FROM item (no `LATERAL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowSource {
+    /// `(VALUES (e, …), …) AS alias(cols)`: one row per list, all the same width.
+    Values {
+        rows: Vec<Vec<ScalarExpr>>,
+        columns: Vec<String>,
+    },
+    /// `UNNEST(a, …) [WITH ORDINALITY] AS alias(cols)`: the arrays zipped, the
+    /// shorter ones padded with NULL; `ordinality` appends a 1-based bigint column.
+    Unnest {
+        args: Vec<ScalarExpr>,
+        ordinality: bool,
+        columns: Vec<String>,
+    },
 }
 
 impl TableRef {
@@ -1464,6 +1493,7 @@ impl TableRef {
             schema: None,
             table: String::new(),
             alias: None,
+            rows: None,
         }
     }
 
@@ -1475,6 +1505,18 @@ impl TableRef {
     /// The name a column qualifier must match: the alias if present, else the table.
     pub fn binding_name(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.table)
+    }
+
+    /// This item, then the tables any subquery in its computed rows reads.
+    fn collect_tables<'a>(&'a self, out: &mut Vec<&'a TableRef>) {
+        out.push(self);
+        match self.rows.as_deref() {
+            None => {}
+            Some(RowSource::Values { rows, .. }) => {
+                rows.iter().flatten().for_each(|e| e.collect_tables(out))
+            }
+            Some(RowSource::Unnest { args, .. }) => args.iter().for_each(|e| e.collect_tables(out)),
+        }
     }
 }
 

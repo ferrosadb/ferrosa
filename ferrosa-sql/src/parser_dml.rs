@@ -141,7 +141,7 @@ impl Parser {
     fn parse_dml_from(&mut self) -> Result<Vec<TableRef>, ParseError> {
         let mut from = Vec::new();
         loop {
-            from.push(self.parse_table_ref()?);
+            from.push(self.parse_from_item()?);
             let joins = matches!(self.peek(), Some(Tok::Join | Tok::Inner))
                 || ["LEFT", "RIGHT", "FULL", "CROSS", "NATURAL"]
                     .iter()

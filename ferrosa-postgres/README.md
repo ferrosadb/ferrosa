@@ -136,6 +136,15 @@ latest change have not yet been measured.
   `WHERE` on the target or the update, and tables with triggers (`0A000`). Model
   `specs/lean4/Ferrosa/Sql/Upsert.lean`; tests `tests/pg_on_conflict.rs`. A plain
   INSERT of an existing key still overwrites it (no `23505`).
+- **`(VALUES …)` and `UNNEST(…) [WITH ORDINALITY]` as FROM items (items 5, 6)** — parsed
+  and run by ferrosa-sql's general planner. Over the wire, mbx-cache's own statements work
+  (`tests/pg_from_rows.rs`):
+  - the correlated sweep `DELETE … WHERE EXISTS (SELECT 1 FROM (VALUES (results.result
+    -> 'metadata'), …) AS referenced(digest) … NOT EXISTS (…))`;
+  - the UNNEST-to-table join;
+  - `UPDATE … FROM UNNEST(…)`;
+  - a correlated scalar subquery over UNNEST.
+  Array parameters arrive as `text[]` / `int8[]` binds.
 - **Corrupt stored cells fail the query (t_cf7ca2cc)** — the shared row bridge
   returns `RowDecodeError`; the streaming scan records a failure naming
   `keyspace.table` and the column, so the client gets an error rather than a NULL

@@ -3848,6 +3848,7 @@ fn conflict_outcome(
             schema: Some(cx.ks.to_string()),
             table: cx.table.to_string(),
             alias: None,
+            rows: None,
         },
         assignments: bound,
         where_eq: Vec::new(),

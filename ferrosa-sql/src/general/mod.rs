@@ -32,8 +32,8 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use crate::ast::{
-    AggArg, BinOp, ColumnRef, Expr, JoinKind, Operand, Projection, ScalarExpr, SelectItem,
-    SelectStmt, TableRef, Term, TypeName, UnaryOp,
+    AggArg, BinOp, ColumnRef, Expr, JoinKind, Operand, Projection, RowSource, ScalarExpr,
+    SelectItem, SelectStmt, TableRef, Term, TypeName, UnaryOp,
 };
 use crate::catalog::{Catalog, SharedTable};
 use crate::exec::{AggFunc, AggSpec, CmpOp, SortKey};
@@ -89,6 +89,14 @@ enum SourceTable {
     Cte(Arc<Query>),
     /// A select with no FROM: exactly one row with no columns.
     OneRow,
+    /// `(VALUES …)`: each row's expressions, evaluated against the enclosing
+    /// query's row when the source is scanned.
+    Values(Vec<Vec<CExpr>>),
+    /// `UNNEST(a, …) [WITH ORDINALITY]`: the array expressions, zipped longest.
+    Unnest {
+        args: Vec<CExpr>,
+        ordinality: bool,
+    },
 }
 
 impl std::fmt::Debug for SourceTable {
@@ -97,6 +105,12 @@ impl std::fmt::Debug for SourceTable {
             SourceTable::Table(t) => f.debug_tuple("Table").field(t.schema()).finish(),
             SourceTable::Cte(q) => f.debug_tuple("Cte").field(q).finish(),
             SourceTable::OneRow => f.write_str("OneRow"),
+            SourceTable::Values(rows) => f.debug_tuple("Values").field(&rows.len()).finish(),
+            SourceTable::Unnest { args, ordinality } => f
+                .debug_struct("Unnest")
+                .field("args", &args.len())
+                .field("ordinality", ordinality)
+                .finish(),
         }
     }
 }
@@ -390,7 +404,7 @@ impl Compiler<'_> {
         };
         let mut sources = Vec::with_capacity(1 + stmt.joins.len());
         let mut needs_frame = false;
-        let (table, schema) = self.source(&stmt.from, &ctes)?;
+        let (table, schema) = self.source(&stmt.from, parent, &ctes)?;
         self.bind(&mut scope, &stmt.from, schema)?;
         sources.push(Source {
             kind: JoinKind::Inner,
@@ -399,7 +413,7 @@ impl Compiler<'_> {
             on: None,
         });
         for join in self.joins_of(stmt) {
-            let (table, schema) = self.source(&join.table, &ctes)?;
+            let (table, schema) = self.source(&join.table, parent, &ctes)?;
             let width = schema.width();
             self.bind(&mut scope, &join.table, schema)?;
             let (on, _) = self.expr(&join.on, &scope, &ctes, &mut Ctx::Row { clause: "JOIN" })?;
@@ -478,7 +492,18 @@ impl Compiler<'_> {
         }
     }
 
-    fn source(&self, table: &TableRef, ctes: &Ctes) -> Result<(SourceTable, RelSchema), ExecError> {
+    /// A FROM item's rows and schema. `parent` is the enclosing query's scope: a
+    /// computed item (`VALUES` / `UNNEST`) compiles its expressions there, so it reads
+    /// an outer row but never a sibling FROM item (no `LATERAL`).
+    fn source(
+        &self,
+        table: &TableRef,
+        parent: Option<&Scope<'_>>,
+        ctes: &Ctes,
+    ) -> Result<(SourceTable, RelSchema), ExecError> {
+        if let Some(rows) = table.rows.as_deref() {
+            return self.row_source(table.binding_name(), rows, parent, ctes);
+        }
         if table.is_no_relation() {
             return Ok((SourceTable::OneRow, RelSchema::new(Vec::new())));
         }
@@ -498,6 +523,101 @@ impl Compiler<'_> {
             })?;
         let schema = provider.schema().clone();
         Ok((SourceTable::Table(provider), schema))
+    }
+
+    fn row_source(
+        &self,
+        name: &str,
+        rows: &RowSource,
+        parent: Option<&Scope<'_>>,
+        ctes: &Ctes,
+    ) -> Result<(SourceTable, RelSchema), ExecError> {
+        let scope = Scope {
+            bindings: Vec::new(),
+            parent,
+        };
+        let exprs: Vec<&ScalarExpr> = match rows {
+            RowSource::Values { rows, .. } => rows.iter().flatten().collect(),
+            RowSource::Unnest { args, .. } => args.iter().collect(),
+        };
+        if exprs.iter().any(|e| has_subquery(e)) {
+            return Err(ExecError::Unsupported(format!(
+                "a subquery inside the FROM item \"{name}\""
+            )));
+        }
+        let compile = |e: &ScalarExpr, clause: &'static str| {
+            self.expr(e, &scope, ctes, &mut Ctx::Row { clause })
+        };
+        match rows {
+            RowSource::Values { rows, columns } => {
+                let width = rows.first().map_or(0, Vec::len);
+                if rows.iter().any(|r| r.len() != width) {
+                    return Err(ExecError::eval(
+                        "42601",
+                        "VALUES lists must all be the same length",
+                    ));
+                }
+                let mut types: Vec<Ty> = vec![None; width];
+                let mut compiled = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut out = Vec::with_capacity(width);
+                    for (i, e) in row.iter().enumerate() {
+                        let (c, ty) = compile(e, "VALUES")?;
+                        types[i] = unify_values_type(types[i], ty)?;
+                        out.push(c);
+                    }
+                    compiled.push(out);
+                }
+                let tys: Vec<ColumnType> = types
+                    .into_iter()
+                    .map(|t| t.unwrap_or(ColumnType::Text))
+                    .collect();
+                let schema = item_schema(name, columns, &tys, |i| format!("column{}", i + 1))?;
+                Ok((SourceTable::Values(compiled), schema))
+            }
+            RowSource::Unnest {
+                args,
+                ordinality,
+                columns,
+            } => {
+                let mut compiled = Vec::with_capacity(args.len());
+                let mut tys = Vec::with_capacity(args.len() + 1);
+                for e in args {
+                    let (c, ty) = compile(e, "UNNEST")?;
+                    tys.push(match ty {
+                        Some(ColumnType::Array(elem)) => elem_type(elem),
+                        Some(ColumnType::TextArray) => ColumnType::Text,
+                        other => {
+                            return Err(ExecError::eval(
+                                "42804",
+                                format!("UNNEST needs an array argument, not {other:?}"),
+                            ))
+                        }
+                    });
+                    compiled.push(c);
+                }
+                if *ordinality {
+                    tys.push(ColumnType::BigInt);
+                }
+                let single = args.len() == 1;
+                let schema = item_schema(name, columns, &tys, |i| {
+                    if *ordinality && i == args.len() {
+                        "ordinality".to_string()
+                    } else if single {
+                        name.to_string()
+                    } else {
+                        "unnest".to_string()
+                    }
+                })?;
+                Ok((
+                    SourceTable::Unnest {
+                        args: compiled,
+                        ordinality: *ordinality,
+                    },
+                    schema,
+                ))
+            }
+        }
     }
 
     fn bind(
@@ -1299,6 +1419,46 @@ fn array_elem(ty: ColumnType) -> Result<ArrayElem, ExecError> {
         ColumnType::Jsonb => ArrayElem::Jsonb,
         other => return Err(ExecError::Unsupported(format!("an array of {other:?}"))),
     })
+}
+
+/// The column type of a `VALUES` column across rows: NULL / unknown rows defer to the
+/// others; two known types must agree (`42804`, as PostgreSQL's "VALUES types … cannot
+/// be matched").
+fn unify_values_type(so_far: Ty, next: Ty) -> Result<Ty, ExecError> {
+    match (so_far, next) {
+        (None, t) | (t, None) => Ok(t),
+        (Some(a), Some(b)) if a == b => Ok(Some(a)),
+        (Some(a), Some(b)) => Err(ExecError::eval(
+            "42804",
+            format!("VALUES types {a:?} and {b:?} cannot be matched"),
+        )),
+    }
+}
+
+/// A computed FROM item's schema: the written column aliases first, defaults for the
+/// rest. More aliases than columns is `42P10`, as in PostgreSQL.
+fn item_schema(
+    name: &str,
+    aliases: &[String],
+    tys: &[ColumnType],
+    default: impl Fn(usize) -> String,
+) -> Result<RelSchema, ExecError> {
+    if aliases.len() > tys.len() {
+        return Err(ExecError::eval(
+            "42P10",
+            format!(
+                "table \"{name}\" has {} columns available but {} columns specified",
+                tys.len(),
+                aliases.len()
+            ),
+        ));
+    }
+    let columns = tys
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| Column::new(aliases.get(i).cloned().unwrap_or_else(|| default(i)), *ty))
+        .collect();
+    Ok(RelSchema::new(columns))
 }
 
 /// The scalar type of an array's elements.

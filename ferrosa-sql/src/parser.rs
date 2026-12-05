@@ -5,8 +5,8 @@ use std::fmt;
 use crate::ast::{
     AggArg, ArithOp, BinOp, CastTarget, ColumnRef, ConflictAction, Cte, DeleteStmt, Expr,
     InsertStmt, IsolationLevel, Join, JoinClause, JoinKind, OnConflict, Operand, OrderItem,
-    Projection, Returning, ScalarExpr, ScalarItem, ScalarValue, SelectItem, SelectStmt, SetExpr,
-    Statement, TableRef, Term, UnsupportedClause, UpdateStmt,
+    Projection, Returning, RowSource, ScalarExpr, ScalarItem, ScalarValue, SelectItem, SelectStmt,
+    SetExpr, Statement, TableRef, Term, UnsupportedClause, UpdateStmt,
 };
 use crate::exec::{AggFunc, CmpOp, SortDir};
 use crate::types::Value;
@@ -784,7 +784,7 @@ impl Parser {
         // No FROM: the general planner evaluates the items over one empty row.
         let (from, join, joins) = if matches!(self.peek(), Some(Tok::From)) {
             self.next();
-            let from = self.parse_table_ref()?;
+            let from = self.parse_from_item()?;
             let (join, joins) = self.parse_joins()?;
             (from, join, joins)
         } else {
@@ -1364,6 +1364,7 @@ impl Parser {
             schema,
             table,
             alias: None,
+            rows: None,
         })
     }
 
@@ -1578,7 +1579,97 @@ impl Parser {
             schema,
             table,
             alias,
+            rows: None,
         })
+    }
+
+    /// A FROM / JOIN / `UPDATE … FROM` item: a table, `(VALUES …) AS v(cols)`, or
+    /// `UNNEST(…) [WITH ORDINALITY] AS r(cols)`.
+    pub(crate) fn parse_from_item(&mut self) -> Result<TableRef, ParseError> {
+        let values = matches!(self.peek(), Some(Tok::LParen)) && self.peek_word_at(1, "VALUES");
+        let unnest =
+            self.peek_word("UNNEST") && matches!(self.toks.get(self.pos + 1), Some(Tok::LParen));
+        if !values && !unnest {
+            return self.parse_table_ref();
+        }
+        let source = if values {
+            self.next(); // (
+            self.next(); // VALUES
+            let rows = self.parse_values_rows()?;
+            self.expect(&Tok::RParen, ")")?;
+            RowSource::Values {
+                rows,
+                columns: Vec::new(),
+            }
+        } else {
+            self.next(); // UNNEST
+            self.expect(&Tok::LParen, "(")?;
+            let mut args = vec![self.parse_scalar_expr()?];
+            while matches!(self.peek(), Some(Tok::Comma)) {
+                self.next();
+                args.push(self.parse_scalar_expr()?);
+            }
+            self.expect(&Tok::RParen, ")")?;
+            let ordinality = if self.peek_word("WITH") && self.peek_word_at(1, "ORDINALITY") {
+                self.next();
+                self.next();
+                true
+            } else {
+                false
+            };
+            RowSource::Unnest {
+                args,
+                ordinality,
+                columns: Vec::new(),
+            }
+        };
+        if matches!(self.peek(), Some(Tok::As)) {
+            self.next();
+        }
+        let alias = self.ident()?;
+        let names = if matches!(self.peek(), Some(Tok::LParen)) {
+            self.parse_paren_ident_list()?
+        } else {
+            Vec::new()
+        };
+        let source = match source {
+            RowSource::Values { rows, .. } => RowSource::Values {
+                rows,
+                columns: names,
+            },
+            RowSource::Unnest {
+                args, ordinality, ..
+            } => RowSource::Unnest {
+                args,
+                ordinality,
+                columns: names,
+            },
+        };
+        Ok(TableRef {
+            schema: None,
+            table: alias.clone(),
+            alias: Some(alias),
+            rows: Some(Box::new(source)),
+        })
+    }
+
+    /// `(e, …), (e, …)` after `VALUES`, each a general scalar expression.
+    fn parse_values_rows(&mut self) -> Result<Vec<Vec<ScalarExpr>>, ParseError> {
+        let mut rows = Vec::new();
+        loop {
+            self.expect(&Tok::LParen, "(")?;
+            let mut row = vec![self.parse_scalar_expr()?];
+            while matches!(self.peek(), Some(Tok::Comma)) {
+                self.next();
+                row.push(self.parse_scalar_expr()?);
+            }
+            self.expect(&Tok::RParen, ")")?;
+            rows.push(row);
+            if !matches!(self.peek(), Some(Tok::Comma)) {
+                return Ok(rows);
+            }
+            self.next();
+        }
     }
 
     /// Zero or more `[INNER | LEFT [OUTER]] JOIN table ON condition`. A single inner
@@ -1602,7 +1693,7 @@ impl Parser {
                 break;
             };
             self.expect(&Tok::Join, "JOIN")?;
-            let table = self.parse_table_ref()?;
+            let table = self.parse_from_item()?;
             self.expect(&Tok::On, "ON")?;
             let on = self.parse_top_scalar_expr()?;
             joins.push(JoinClause { kind, table, on });

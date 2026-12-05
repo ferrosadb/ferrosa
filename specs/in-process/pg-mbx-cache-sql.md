@@ -42,9 +42,9 @@ theorem the implementation must satisfy (the `TableLock.lean` pattern).
        result. Lean: day/µs arithmetic round-trips, `t - i < t` for positive `i`.
 4. [x] **Inline `CHECK` in `CREATE TABLE`** (column and table level), enforced on
        INSERT/UPDATE with SQLSTATE 23514, reusing `ALTER TABLE … ADD CHECK`.
-5. [ ] **`(VALUES …) AS v(cols)` in FROM**, including correlated to the outer row
+5. [x] **`(VALUES …) AS v(cols)` in FROM**, including correlated to the outer row
        inside `EXISTS` (mbx-cache sweep).
-6. [ ] **`UNNEST(a, b, …) [WITH ORDINALITY] AS r(cols)` in FROM**, in SELECT, JOIN
+6. [x] **`UNNEST(a, b, …) [WITH ORDINALITY] AS r(cols)` in FROM**, in SELECT, JOIN
        and `UPDATE … FROM`; arrays of unequal length pad with NULL; ordinality is
        1-based in array order. Lean: zip-longest + ordinality model.
 7. [x] **`int8[]` parameter binds** (OID 1016, text and binary).
@@ -112,6 +112,13 @@ arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
      `DO UPDATE` reuses `build_update_mutation` with `excluded.col` bound as literals.
    - Lean `Ferrosa/Sql/Upsert.lean`. Tests `tests/pg_on_conflict.rs` (mutation-checked),
      `parser::tests::insert_on_conflict_*`.
+5–6. `(VALUES …)` and `UNNEST(…) [WITH ORDINALITY]` in FROM.
+   - AST `TableRef::rows: Option<Box<RowSource>>`; parser `parse_from_item` (FROM, JOIN,
+     DML FROM). General planner `SourceTable::Values` / `Unnest`, compiled in the parent
+     scope (correlated, not LATERAL), evaluated in `run::scan` with the outer frame.
+   - Lean `Ferrosa/Sql/Unnest.lean`. Tests `ferrosa-postgres/tests/pg_from_rows.rs`: mbx-cache's
+     sweep DELETE, UNNEST join, UPDATE … FROM UNNEST and scalar-subquery lookup, verbatim.
+     Three mutations caught.
    - Found on the way, needed for item 10 (forge, see below): `timestamptz` table DDL is
      refused (`42704`); a cast in `VALUES` (`$4::timestamp`) does not parse; a string
      literal into a `timestamp` column has no text coercion (`0A000`).

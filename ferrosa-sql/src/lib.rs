@@ -29,9 +29,9 @@ pub use ast::{
     CheckConstraint, ColumnDef, ConflictAction, CopyFormatKind, CopyFromStdinStmt, CreateTableStmt,
     Cte, DeleteStmt, DmlAction, DmlStmt, DropTableStatement, Expr, ForeignKeyConstraint,
     InsertStmt, IsolationLevel, JoinClause, JoinKind, LockStrength, LockWait, OnConflict, Operand,
-    OrderItem, PgType, Projection, Returning, RowLock, ScalarExpr, ScalarItem, ScalarValue,
-    SelectItem, SetExpr, Statement, Term, TruncateStatement, TypeName, UnaryOp, UnsupportedClause,
-    UpdateStmt, VacuumStmt,
+    OrderItem, PgType, Projection, Returning, RowLock, RowSource, ScalarExpr, ScalarItem,
+    ScalarValue, SelectItem, SetExpr, Statement, Term, TruncateStatement, TypeName, UnaryOp,
+    UnsupportedClause, UpdateStmt, VacuumStmt,
 };
 pub use ast::{
     AlterTypeStmt, CommentStmt, CreateIndexStmt, CreateTypeStmt, DropIndexStmt, LockMode, LockStmt,

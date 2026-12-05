@@ -23,6 +23,24 @@ in-memory table in tests and by Ferrosa storage in production.
 
 **Parser** (`parse`, `parse_statement`):
 
+- Computed FROM items (`ast::RowSource` on `TableRef::rows`), in FROM, JOIN and
+  `UPDATE … FROM` / `DELETE … USING`: `(VALUES (e, …), …) AS v(cols)` and
+  `UNNEST(a, …) [WITH ORDINALITY] AS r(cols)`. They run in the general planner
+  (`SourceTable::Values` / `Unnest`). Their expressions compile in the enclosing query's
+  scope, so a `(VALUES (outer.col -> 'k'))` inside a correlated `EXISTS` reads the outer
+  row; a sibling FROM item is not visible (no `LATERAL`). They are evaluated once per
+  scan, against the current outer row. VALUES rows must have equal width (`42601`),
+  and column types unify across rows (NULL defers; otherwise they must match, `42804`).
+  Default names are `columnN`. UNNEST zips its arrays longest-first, padding with NULL;
+  a NULL array is empty; ordinality is 1-based `bigint`. A non-array argument is
+  `42804`, more column aliases than columns is `42P10`, and a subquery inside the
+  item is `0A000`. `SelectStmt::tables()` skips computed items but keeps the tables
+  their expressions read. Model `specs/lean4/Ferrosa/Sql/Unnest.lean`; wire tests
+  `ferrosa-postgres/tests/pg_from_rows.rs`.
+- `INSERT … ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET col = <expr>, …` parses into
+  `InsertStmt::on_conflict` (`OnConflict`, `ConflictAction`). `ON CONSTRAINT` and a
+  `WHERE` on the target or the update are refused by name. The front end gives the
+  semantics.
 - `interval` (`Value::Interval`, `ColumnType::Interval`; value-only, no interval column is
   stored): `'30 days'::interval` and `$1::interval` from text, PostgreSQL's verbose input
   (units from microseconds to millennia, `hh:mm:ss`, fractions, `@`/`ago`) and
