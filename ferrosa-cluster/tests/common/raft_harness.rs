@@ -802,10 +802,54 @@ impl TestCluster {
         // Hold the slot through the election (the oversubscription-sensitive
         // window), then release it. Bounded so a cluster that intentionally does
         // not elect a leader still returns; the test proceeds exactly as before.
-        let _ = cluster.wait_for_leader(Duration::from_secs(10)).await;
+        if cluster
+            .wait_for_leader(Duration::from_secs(10))
+            .await
+            .is_some()
+        {
+            // Only node 1 was initialized: the others report `Learner` (openraft's
+            // state for an uninitialized node) until the leader's membership entry
+            // reaches them. A test that picks "a follower" right after the election
+            // could pick one that does not yet know it votes, and it would never
+            // campaign (t_90757fd0). Every node must see itself as a voter first.
+            cluster
+                .wait_for_every_node_to_vote(Duration::from_secs(10))
+                .await;
+        }
         drop(slot);
 
         cluster
+    }
+
+    /// Wait until every bootstrap node's own metrics show it as a voter in a
+    /// non-Learner state. Panics on timeout: a node that never learns its
+    /// membership is a broken cluster, not a slow one.
+    async fn wait_for_every_node_to_vote(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let pending: Vec<(u64, openraft::ServerState)> = self
+                .nodes
+                .iter()
+                .filter_map(|n| {
+                    let m = n.raft.metrics().borrow().clone();
+                    let votes = m
+                        .membership_config
+                        .membership()
+                        .voter_ids()
+                        .any(|id| id == n.node_id)
+                        && m.state != openraft::ServerState::Learner;
+                    (!votes).then_some((n.node_id, m.state))
+                })
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bootstrap nodes never learned they vote within {timeout:?}: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Spin up a new `TestNode` with the given `node_id`, register its
