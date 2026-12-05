@@ -1900,6 +1900,45 @@ struct TableState {
     row_watermarks: Arc<crate::row_watermark::RowWatermarks>,
 }
 
+/// The row watermarks a newly registered table starts with: absent, or, for
+/// a table carrying the "transactional table" advisory, floored at this
+/// node's clock (ADR-025 point 10).
+///
+/// **Restart floor (pending the stakeholder's confirmation, t_f3a9ba6a).**
+/// Watermarks live in memory, so a restart forgets every one. Registration
+/// runs at boot before any write is served, so flooring here refuses every
+/// write stamped before the boot: a backdated `USING TIMESTAMP`, or a hint
+/// or in-flight write issued before the restart, can then never land under
+/// a commit made before it. This is the one seam that implements it; removing
+/// the call in `build_table_state` and `update_table_schema` turns it off.
+fn row_watermarks_for(
+    table_id: &TableId,
+    schema: &TableSchema,
+) -> Arc<crate::row_watermark::RowWatermarks> {
+    let marks = Arc::new(crate::row_watermark::RowWatermarks::default());
+    if ferrosa_common::schema::has_transaction_advisory(&schema.extensions) {
+        floor_at_clock(table_id, &marks);
+    }
+    marks
+}
+
+/// Raise `marks`' floor to the wall clock in cell-timestamp units
+/// (microseconds), the clock that stamps server-side writes, and log it.
+fn floor_at_clock(table_id: &TableId, marks: &crate::row_watermark::RowWatermarks) {
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |since| {
+            i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
+        });
+    marks.raise_floor(now_us);
+    tracing::info!(
+        table = %table_id,
+        floor_us = now_us,
+        "transactional table advisory: row watermarks floored at the clock; a write \
+         stamped at or below it is refused (ADR-025 point 10)"
+    );
+}
+
 /// Whether an atomic batch is held to the row watermarks (ADR-025, CL-90).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Watermarks {
@@ -5747,6 +5786,7 @@ impl StorageEngine {
         }
 
         let table_id = TableId::new(&schema.keyspace, &schema.table);
+        let row_watermarks = row_watermarks_for(&table_id, &schema);
         let recovery_incomplete = recovery_status::incomplete(&config.data_dir, &table_id)?;
         let table_dir = config.data_dir.join("sstables").join(table_id.to_string());
 
@@ -5852,7 +5892,7 @@ impl StorageEngine {
             write_pressure_percent: Arc::new(AtomicU64::new(0)),
             in_write_soft_zone: AtomicBool::new(false),
             last_foreground_read_unix_ms: AtomicU64::new(0),
-            row_watermarks: Arc::default(),
+            row_watermarks,
         })
     }
 
@@ -6049,6 +6089,12 @@ impl StorageEngine {
         let _recovery = self.recovery_checkpoint_gate.read();
         let time_series_handle = self.build_time_series_consolidator(table_id, &new_schema)?;
         let state = self.require_table(table_id)?;
+        // This node applying the advisory (ALTER … WITH extensions, replicated
+        // through Raft on a cluster) floors the table here, before the new
+        // schema is published (ADR-025 point 10).
+        if ferrosa_common::schema::has_transaction_advisory(&new_schema.extensions) {
+            floor_at_clock(table_id, &state.row_watermarks);
+        }
         // The old-schema flush and the schema swap are ONE memtable rotation
         // in the store (`flush_and_update_schema`): the frozen memtable is
         // serialized under the schema its rows were written with, and the new

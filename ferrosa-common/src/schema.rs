@@ -18,6 +18,26 @@ pub struct ColumnDefinition {
     pub type_name: String,
 }
 
+/// The table extension that marks a table as involved in CQL transactions:
+/// the "transactional table" advisory (ADR-025 point 10, FMEA CL-90).
+///
+/// On a table carrying it, every coordinator refuses a plain write below
+/// QUORUM (LOCAL_QUORUM too when the keyspace spans data centres), and every
+/// node floors the table's row watermarks at its clock when it registers the
+/// table (at boot, or when it applies the advisory). It is carried in the
+/// schema, so a cluster replicates it through Raft. It is sticky: `ALTER
+/// TABLE … WITH extensions` merges keys and never removes one.
+pub const TRANSACTION_ADVISORY_EXTENSION: &str = "transaction.advisory";
+
+/// Whether `extensions` carry the "transactional table" advisory
+/// ([`TRANSACTION_ADVISORY_EXTENSION`] set to `true`, case-insensitively).
+#[must_use]
+pub fn has_transaction_advisory(extensions: &HashMap<String, String>) -> bool {
+    extensions
+        .get(TRANSACTION_ADVISORY_EXTENSION)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
 /// NVMe-pinning configuration derived from table extensions.
 ///
 /// When a table is created with `extensions = {'storage.pin': 'nvme'}`,

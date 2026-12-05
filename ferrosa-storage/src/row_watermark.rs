@@ -27,7 +27,12 @@
 //! registered table and nothing grows with traffic. A collision only makes a
 //! watermark higher than its row needs: a spurious, retryable refusal, never a
 //! missed one. Watermarks are not persisted: after a restart every one is
-//! absent (ADR-025 records this residual, t_0ed46dd2).
+//! absent. A table carrying the "transactional table" advisory (ADR-025
+//! point 10) gets a table-wide FLOOR instead, raised to the clock when the
+//! table is registered (at boot, or when this node applies the advisory): a
+//! write stamped at or below it is refused, so no write stamped before the
+//! restart or before the advisory can land under a commit made before it
+//! ([`RowWatermarks::raise_floor`]).
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
@@ -81,6 +86,8 @@ pub enum Raised {
 pub struct RowWatermarks {
     marks: Box<[Mark]>,
     in_flight: Box<[AtomicU32]>,
+    /// A table-wide watermark under every row's (absent until raised).
+    floor: Mark,
 }
 
 impl Default for RowWatermarks {
@@ -88,6 +95,7 @@ impl Default for RowWatermarks {
         Self {
             marks: (0..BUCKETS).map(|_| Mark::absent()).collect(),
             in_flight: (0..BUCKETS).map(|_| AtomicU32::new(0)).collect(),
+            floor: Mark::absent(),
         }
     }
 }
@@ -134,7 +142,11 @@ impl RowWatermarks {
             table: Arc::clone(self),
             bucket: b,
         };
-        match self.marks[b].get() {
+        let held_to = match (self.marks[b].get(), self.floor.get()) {
+            (Some(mark), Some(floor)) => Some(mark.max(floor)),
+            (mark, floor) => mark.or(floor),
+        };
+        match held_to {
             Some(watermark) if timestamp <= watermark => Err(StaleWrite {
                 timestamp,
                 watermark,
@@ -153,6 +165,21 @@ impl RowWatermarks {
         } else {
             Raised::Ambiguous
         }
+    }
+
+    /// Raise every row's watermark to at least `to` at once: the restart and
+    /// advisory floor (ADR-025 point 10). A write already in flight was
+    /// admitted against the old floor; the floor only protects writes
+    /// admitted after it, which is all a boot-time or apply-time floor needs
+    /// (nothing in flight predates the engine's own registration of the
+    /// table at boot, and an advisory's fence waits out the rest).
+    pub fn raise_floor(&self, to: i64) {
+        self.floor.raise(to);
+    }
+
+    /// The table-wide floor, `None` when none was raised (inspection and tests).
+    pub fn floor(&self) -> Option<i64> {
+        self.floor.get()
     }
 
     /// The watermark `key` is currently held to, `None` when no transaction
@@ -233,6 +260,20 @@ mod tests {
         assert_eq!(w.raise(b"k", i64::MIN), Raised::Proven);
         assert!(w.admit(b"k", i64::MIN).is_err());
         assert!(w.admit(b"k", i64::MIN + 2).is_ok());
+    }
+
+    #[test]
+    fn a_floor_holds_every_row_below_it_and_a_row_mark_still_counts() {
+        let w = Arc::new(RowWatermarks::default());
+        w.raise_floor(100);
+        assert!(w.admit(b"k", 100).is_err(), "at the floor");
+        assert!(w.admit(b"other", 50).is_err(), "below the floor, any row");
+        assert!(w.admit(b"k", 101).is_ok());
+        w.raise(b"k", 200);
+        assert!(w.admit(b"k", 150).is_err(), "the row mark is above the floor");
+        assert!(w.admit(b"other", 150).is_ok(), "another row is held to the floor only");
+        w.raise_floor(10);
+        assert_eq!(w.floor(), Some(100), "a floor never lowers");
     }
 
     #[test]
