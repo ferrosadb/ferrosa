@@ -714,7 +714,7 @@ impl CompactionExecutor {
     }
 
     fn build(reader_pool: Option<CompactionReaderPool>) -> Self {
-        let tuning = *crate::runtime_tuning::storage_runtime_tuning();
+        let tuning = crate::runtime_tuning::storage_runtime_tuning();
         let worker_count = configured_compaction_workers();
         let max_concurrent = configured_max_concurrent_compactions();
         tracing::info!(

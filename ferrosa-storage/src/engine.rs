@@ -1637,7 +1637,7 @@ impl std::error::Error for TableUnregistrationFailure {
 
 pub struct StorageEngine {
     config: StorageEngineConfig,
-    runtime_tuning: crate::runtime_tuning::StorageRuntimeTuning,
+    runtime_tuning: &'static crate::runtime_tuning::StorageRuntimeTuning,
     write_admission: WriteAdmissionSettings,
     /// Shared with the index scheduler's sidecar installer (t_7ac6b0e3).
     tables: SharedTables,
@@ -3869,7 +3869,7 @@ impl StorageEngine {
         );
         let engine = Self {
             config,
-            runtime_tuning: *crate::runtime_tuning::storage_runtime_tuning(),
+            runtime_tuning: crate::runtime_tuning::storage_runtime_tuning(),
             write_admission: WriteAdmissionSettings::from_env(),
             pump_rate_sample_at_ns: AtomicU64::new(reference_instant().elapsed().as_nanos() as u64),
             pump_rate_sample_total_ns: AtomicU64::new(
@@ -4156,7 +4156,7 @@ impl StorageEngine {
         );
         let engine = Self {
             config,
-            runtime_tuning: *crate::runtime_tuning::storage_runtime_tuning(),
+            runtime_tuning: crate::runtime_tuning::storage_runtime_tuning(),
             write_admission: WriteAdmissionSettings::from_env(),
             pump_rate_sample_at_ns: AtomicU64::new(reference_instant().elapsed().as_nanos() as u64),
             pump_rate_sample_total_ns: AtomicU64::new(
@@ -4463,7 +4463,7 @@ impl StorageEngine {
         );
         let engine = Self {
             config,
-            runtime_tuning: *crate::runtime_tuning::storage_runtime_tuning(),
+            runtime_tuning: crate::runtime_tuning::storage_runtime_tuning(),
             write_admission: WriteAdmissionSettings::from_env(),
             pump_rate_sample_at_ns: AtomicU64::new(reference_instant().elapsed().as_nanos() as u64),
             pump_rate_sample_total_ns: AtomicU64::new(
@@ -17323,7 +17323,7 @@ impl StorageEngine {
         );
         let engine = Self {
             config,
-            runtime_tuning: *crate::runtime_tuning::storage_runtime_tuning(),
+            runtime_tuning: crate::runtime_tuning::storage_runtime_tuning(),
             write_admission: WriteAdmissionSettings::from_env(),
             tables,
             pending_index_uploads,

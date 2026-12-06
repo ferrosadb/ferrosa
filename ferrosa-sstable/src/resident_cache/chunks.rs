@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 type Key = (u64, usize);
+
+// Bound cold-path eviction work, without limiting any query's results.
+const CACHE_EVICTION_SAMPLE_SIZE: usize = 64;
 #[derive(Default)]
 struct Counters {
     hits: AtomicU64,
@@ -126,7 +129,7 @@ impl ResidentCache {
         for (key, entry) in policy
             .entries
             .range((Excluded(policy.cursor), Unbounded))
-            .take(64)
+            .take(CACHE_EVICTION_SAMPLE_SIZE)
         {
             visited += 1;
             policy.cursor = *key;
@@ -138,7 +141,7 @@ impl ResidentCache {
         }
         if visited == 0 {
             policy.cursor = (0, 0);
-            for (key, entry) in policy.entries.iter().take(64) {
+            for (key, entry) in policy.entries.iter().take(CACHE_EVICTION_SAMPLE_SIZE) {
                 policy.cursor = *key;
                 let recent = entry.recent.load(Ordering::Relaxed);
                 if victim.is_none() || recent < oldest {

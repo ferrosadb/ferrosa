@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 const BUFFER_BUDGET_ENV: &str = "FERROSA_SSTABLE_INDEX_BUFFER_BUDGET_BYTES";
 #[cfg(any(target_os = "linux", test))]
-const CONTROL_FILE_LIMIT: u64 = 64 * 1024;
+const CONTROL_FILE_BUFFER_BYTES: u64 = 64 * 1024;
 
 /// An OS control file, not a data stream. Bound even malformed control text.
 #[cfg(any(target_os = "linux", test))]
@@ -20,7 +20,7 @@ fn control_text(path: &Path) -> Option<String> {
     let mut text = String::new();
     std::fs::File::open(path)
         .ok()?
-        .take(CONTROL_FILE_LIMIT)
+        .take(CONTROL_FILE_BUFFER_BYTES)
         .read_to_string(&mut text)
         .ok()?;
     Some(text)

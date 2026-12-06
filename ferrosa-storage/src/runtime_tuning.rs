@@ -59,7 +59,7 @@ const MIN_SSTABLE_ZSTD_LEVEL: i32 = -7;
 const MAX_SSTABLE_ZSTD_LEVEL: i32 = 22;
 
 /// Validated knobs that affect flush/compaction throughput and bounded memory.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct StorageRuntimeTuning {
     pub max_automatic_flushes_per_poll: usize,
     pub max_compaction_inputs_per_task: usize,
@@ -84,8 +84,8 @@ pub(crate) struct StorageRuntimeTuning {
 /// SSTable compression defaults applied when a table schema does not select a
 /// codec or a zstd level.
 ///
-/// Grouped into their own `Copy` type so `StorageRuntimeTuning` stays under the
-/// p0-oom-audit `copy-derive-large-type` field-count threshold.
+/// This small value is copied when applying the codec settings to a new writer;
+/// the containing runtime configuration is shared by reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SstableCompressionTuning {
     pub kind: SstableCompressionKind,
@@ -107,9 +107,8 @@ pub(crate) enum SstableCompressionKind {
 
 /// Compaction pipeline queue depths and the planner backpressure threshold.
 ///
-/// Grouped into their own `Copy` type so `StorageRuntimeTuning` stays under the
-/// p0-oom-audit `copy-derive-large-type` field-count threshold, rather than
-/// carrying a waiver for the pipeline knobs it accumulated.
+/// This small value carries the worker-pool settings together; the containing
+/// runtime configuration is shared by reference.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CompactionPipelineTuning {
     pub task_queue_capacity_per_worker: usize,
