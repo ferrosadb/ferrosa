@@ -161,3 +161,15 @@ change is an Accord conditional write. Protocol failure modes and the known gaps
 | Fewer than a quorum of the 3 replicas reachable | No lock can be taken or renewed | Lock calls fail with `58000`; holders fence after 5 s. Exclusion is kept, availability is not |
 | `u64` node ids and incarnations in `bigint` columns | Wrong owner compared | Stored bit-cast; `u64_fields_round_trip_through_bigint`. Conditions on them needed CQL-32 (`ferrosa-cql/specs/fmea.md`) |
 | End to end on real processes | — | `tests/pg_advisory_cluster_process.rs`: three nodes, sessions on different nodes exclude each other, unlock and disconnect release |
+
+## Seeded maintenance dispersion
+
+Server startup attaches a host-ID-derived immutable policy after new/replay/
+restore construction. Soft per-table flush thresholds and routine background
+phases use reproducible offsets, controlled by
+`FERROSA_MAINTENANCE_JITTER_PERCENT` (default 10, zero disables) and optional
+`FERROSA_MAINTENANCE_JITTER_SEED`. Existing engine config literals are unchanged.
+Per-row scheduling uses only a precomputed atomic threshold. Hard memory/WAL
+pressure and explicit durability operations bypass offsets; routine intervals
+skip missed ticks. Offset arithmetic and pressure bypass have focused tests;
+throughput, p99, backlog and memory effects require matched load validation.

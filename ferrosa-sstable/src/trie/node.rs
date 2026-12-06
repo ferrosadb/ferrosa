@@ -325,6 +325,112 @@ pub struct NodeHeader {
     pub payload_position: usize,
 }
 
+/// Validated borrowed node header for point traversal. Only the requested
+/// pointer is decoded; transition and pointer arrays remain in the I/O slice.
+pub(crate) struct NodeView<'a> {
+    data: &'a [u8],
+    kind: NodeType,
+    pub(crate) payload_bits: u8,
+    pub(crate) payload_position: usize,
+}
+
+impl<'a> NodeView<'a> {
+    pub(crate) fn read(data: &'a [u8]) -> Result<Self> {
+        let first = *data
+            .first()
+            .ok_or_else(|| Error::InvalidData("empty node data".into()))?;
+        let kind = NodeType::from_type_byte(first)?;
+        let min = if kind.is_dense() {
+            3
+        } else if kind == NodeType::PayloadOnly {
+            1
+        } else {
+            2
+        };
+        if data.len() < min {
+            return Err(Error::InvalidData("truncated trie node header".into()));
+        }
+        let count = if kind.is_sparse() {
+            data[1] as usize
+        } else {
+            0
+        };
+        let span = if kind.is_dense() {
+            data[2] as usize + 1
+        } else {
+            0
+        };
+        let payload_position = kind.node_size(count, span);
+        if data.len() < payload_position {
+            return Err(Error::InvalidData("truncated trie node pointers".into()));
+        }
+        let payload_bits = match kind {
+            NodeType::SingleNopayload4 | NodeType::SingleNopayload12 => 0,
+            _ => first & 0x0f,
+        };
+        Ok(Self {
+            data,
+            kind,
+            payload_bits,
+            payload_position,
+        })
+    }
+
+    pub(crate) fn transition(&self, target: u8) -> Result<Option<u64>> {
+        let data = self.data;
+        let (index, base) = match self.kind {
+            NodeType::PayloadOnly => return Ok(None),
+            NodeType::SingleNopayload4 => {
+                return Ok((data[1] == target).then_some((data[0] & 15) as u64))
+            }
+            NodeType::SingleNopayload12 => {
+                return Ok(
+                    (data[2] == target).then_some(((data[0] as u64 & 15) << 8) | data[1] as u64)
+                )
+            }
+            NodeType::Single8 | NodeType::Single16 => {
+                if data[1] != target {
+                    return Ok(None);
+                }
+                (0, 2)
+            }
+            kind if kind.is_sparse() => {
+                let count = data[1] as usize;
+                let Some(index) = data[2..2 + count].iter().position(|&b| b == target) else {
+                    return Ok(None);
+                };
+                (index, 2 + count)
+            }
+            _ => {
+                let start = data[1];
+                let end = start.wrapping_add(data[2]);
+                // Match the owned decoder's range semantics, including malformed
+                // wrapped spans. Never index a pointer outside the validated header.
+                if target < start || target > end {
+                    return Ok(None);
+                }
+                ((target - start) as usize, 3)
+            }
+        };
+        let width = match self.kind {
+            NodeType::Single8 | NodeType::Sparse8 => 1,
+            NodeType::Single16 | NodeType::Sparse16 | NodeType::Dense16 => 2,
+            NodeType::Sparse24 | NodeType::Dense24 => 3,
+            NodeType::Dense32 => 4,
+            NodeType::Sparse40 | NodeType::Dense40 => 5,
+            NodeType::LongDense => 8,
+            NodeType::Sparse12 | NodeType::Dense12 => 0,
+            _ => unreachable!("single/payload-only nodes returned above"),
+        };
+        let pointer = if width == 0 {
+            read_12bits(data, base, index)? as u64
+        } else {
+            read_unsigned_be(data, base + index * width, width)?
+        };
+        Ok((!self.kind.is_dense() || pointer != 0).then_some(pointer))
+    }
+}
+
 /// Read and decode a trie node header from raw bytes.
 ///
 /// `data` should start at the node position (offset 0 = type byte).
@@ -589,6 +695,69 @@ fn read_dense12_header(data: &[u8], node_type: NodeType, payload_bits: u8) -> Re
 }
 
 #[cfg(test)]
+mod borrowed_view_tests {
+    use super::*;
+    use proptest::prelude::*;
+    fn expected_transition(header: &NodeHeader, target: u8) -> Option<u64> {
+        if header.node_type.is_dense() {
+            let (&start, &end) = (header.transitions.first()?, header.transitions.last()?);
+            if target < start || target > end {
+                return None;
+            }
+            let ptr = header.pointers[(target - start) as usize];
+            return (ptr != 0).then_some(ptr);
+        }
+        header
+            .transitions
+            .iter()
+            .position(|&b| b == target)
+            .map(|i| header.pointers[i])
+    }
+    #[test]
+    fn every_type_count_and_truncation_matches_owned_header() {
+        for code in 0..16u8 {
+            for count in [0, 1, 2, 3, 15, 127, 254, 255] {
+                let mut bytes = vec![0x5a; 2100];
+                bytes[0] = code << 4 | 3;
+                bytes[1] = count;
+                bytes[2] = count;
+                let owned = read_node_header(&bytes).unwrap();
+                let view = NodeView::read(&bytes).unwrap();
+                assert_eq!(view.payload_position, owned.payload_position);
+                assert_eq!(view.payload_bits, owned.payload_bits);
+                for target in 0..=255 {
+                    assert_eq!(
+                        view.transition(target).unwrap(),
+                        expected_transition(&owned, target),
+                        "code={code},count={count},target={target}"
+                    );
+                }
+                for len in 0..owned.payload_position {
+                    assert!(
+                        NodeView::read(&bytes[..len]).is_err(),
+                        "code={code},len={len}"
+                    );
+                }
+            }
+        }
+    }
+    proptest! {
+        #[test]
+        fn arbitrary_nodes_match_owned_decoder(bytes in prop::collection::vec(any::<u8>(),0..2200), target in any::<u8>()) {
+            match (read_node_header(&bytes),NodeView::read(&bytes)) {
+                (Ok(old),Ok(new)) => {
+                    prop_assert_eq!(new.payload_position,old.payload_position);
+                    prop_assert_eq!(new.payload_bits,old.payload_bits);
+                    prop_assert_eq!(new.transition(target).unwrap(),expected_transition(&old,target));
+                }
+                (Err(_),Err(_)) => (),
+                _ => prop_assert!(false,"borrowed/owned validation diverged"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -680,7 +849,7 @@ mod tests {
 
     #[test]
     fn encode_signed_bytes_cases() {
-        assert_eq!(encode_signed_bytes(0), vec![]);
+        assert!(encode_signed_bytes(0).is_empty());
         assert_eq!(encode_signed_bytes(1), vec![0x01]);
         assert_eq!(encode_signed_bytes(127), vec![0x7F]);
         assert_eq!(encode_signed_bytes(128), vec![0x00, 0x80]);

@@ -53,7 +53,7 @@ async/S3 wrapper (`S3ReadAt`) deliberately lives one layer up in
 | `writer` (`src/writer.rs`) | ~4300 | `SSTableWriter`, `WriteOptions`, `SSTableOutput[Files]`, self-readback verify, source checksums |
 | `checksum` (`src/checksum.rs`) | ~230 | `DigestCrc32`/`ChunkCrc` (write-time), `ChunkCrcTable` (read-time) — Cassandra-compatible `Digest.crc32`/`CRC.db` formats (T-011) |
 | `data` (`src/data.rs`) | ~2700 | Data.db row/cell codec, delta-decode vs header |
-| `io` (`src/io.rs`) | ~1200 | `ReadAt`/`WriteAt`, `FileReadAt`/`FileWriteAt`, `CachedReadAt` block cache. `FileReadAt::open` maps an index component only up to `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES` (default 16 MiB); larger components use the bounded fd-cached `pread` path (a streaming buffer bound, never a cap) |
+| `io` (`src/io.rs`) | ~1200 | Shared immutable small-index buffers, demand-paged larger indexes and bounded positional fallback; defaults/byte reservations are described below. Operation-scoped descriptors retain direct I/O ownership; `read_exact_slice` borrows buffered/mapped bytes. |
 | `trie/{node,builder,walker,mod}` | ~2160 | On-disk trie used by both indexes |
 | `statistics` (`src/statistics.rs`) | ~1006 | Statistics.db, `SerializationHeader` |
 | `partition_index` / `row_index` | ~875 | Trie-backed Partitions.db / Rows.db |
@@ -136,8 +136,8 @@ itself, since that path never touches `ChecksummedDataDbWriter`.
 compression info, and statistics header, and opens the partition trie.
 `get_partition` checks the bloom filter, walks the trie to a Data.db offset, and
 decodes the partition — decompressing only the needed chunks through a bounded
-LRU (`decompressed_chunks`) when compressed, or verifying against a loaded
-`CRC.db` through the parallel `verified_uncompressed_chunks` LRU when
+process-wide native immutable chunk cache (`decompressed_chunks`) when compressed, or verifying against a loaded
+`CRC.db` through the parallel `verified_uncompressed_chunks` cache when
 uncompressed. `partitions_iter` streams in token order with constant
 per-partition memory; `seek_to_token` uses a **bounded, downsampled** token
 summary so a reader's resident seek index is O(max_entries), not
@@ -352,3 +352,98 @@ Reader compatibility: unknown cell-flag bits are refused by value and projection
 ### Synchronization and verification update (2026-12-03)
 
 FD and chunk cache hits use immutable published maps with atomic recency; cold cache changes serialize and retain count/estimated-byte caps. Active readers retain Arcs. Concurrent cold work may still duplicate, and invalidation does not cancel an in-flight open.
+
+### Positional I/O ownership
+
+Index readers use their underlying `ReadAt` directly. The former `CachedReadAt`
+wrapper did not cache file bytes; its unused block-size/capacity settings have
+been removed. The kernel page cache remains responsible for buffered file pages.
+`FdCache` bounds open file handles, not file contents. Point partition reads and
+index lookups borrow one shared descriptor for their synchronous operation;
+inner reads use the standard positional file-read primitive without repeated
+path hashing or descriptor-cache recency updates. The borrow ends on return,
+including errors. Idle readers retain no additional descriptor. An active
+operation may retain an evicted descriptor until it finishes, as shared file
+ownership requires. Missing components preserve ranged reads and rehydration.
+Decompression and checksum verification caches remain separate database work.
+
+`cargo bench -p ferrosa-sstable --bench positional_reads` compares per-read
+lookup, one descriptor session, and `std::fs::File` on a warm local file using
+identical offsets and a reusable eight-byte buffer. This measures adapter
+CPU/syscall overhead, not device performance or cluster p99. No lab speedup
+follows from this microbenchmark alone.
+
+### Borrowed mapped index bytes
+
+Exact trie lookup borrows node bytes directly from an existing index mapping.
+It uses one fixed 2,560-byte scratch buffer per lookup for readers requiring
+positional I/O. `ReadAt::read_exact_slice` keeps the returned bytes tied to the
+reader/scratch lifetime and defaults to the existing checked positional read,
+so checksum and remote adapters retain their behavior. This removes the
+per-hop input-buffer allocation and the mapped-page-to-input-buffer copy;
+transition/pointer decoding and owned result payloads still allocate.
+No data-file mapping or durability policy is changed by this step.
+
+`cargo bench -p ferrosa-sstable --bench mapped_trie` measures identical
+16-hop lookups through mapped and positional readers. Run the same benchmark
+source at the preceding revision for a whole-lookup comparison.
+
+## Index ownership and OS residency (2026-12-04)
+
+Small immutable index components are loaded once into a shared buffer, up to
+`FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES` (default 16 MiB). The bytes move into
+an `Arc` owner and `read_exact_slice` returns borrowed slices. All resident
+index buffers share `FERROSA_SSTABLE_INDEX_BUFFER_BUDGET_BYTES`, defaulting to
+half the effective physical/cgroup memory limit. Reservations stay live until
+the final buffer owner drops; concurrent opens cannot exceed that byte budget.
+
+Larger indexes use normal read-only, demand-paged mappings up to
+`FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES`, also defaulting to half effective
+memory. The kernel can reclaim file-backed pages; the mapping does not lock
+them into physical RAM. An explicit zero disables the corresponding path.
+Exhausted buffer reservations fall back to mapping; files above the mapping
+limit, or mapping failures, use bounded positional I/O. Data.db remains on its
+existing I/O path. Memory discovery is memoized; lookup does not query the OS.
+Linux honors cgroup v1/v2 membership and ancestor limits, bounded by physical
+memory; macOS reads total memory once. If discovery is unavailable, automatic
+memory limits resolve to zero and explicit byte overrides remain available.
+
+## Point-read ownership
+
+Trie traversal uses validated borrowed node views, including packed 12-bit
+pointers, while the on-disk encoding and prefix-payload behavior remain unchanged.
+`lookup_payload` returns decoded scalars without a transient vector. Chunk caches
+preallocate slots and reuse an evicted header only when `Arc::get_mut` proves
+exclusive ownership. Payloads remain shared immutable Arcs; no whole-map clone
+or cache-writer mutex participates in admission. Direct mapping changes collision
+behavior relative to LRU; measure workload hit rates before throughput claims.
+
+## Native data cache (2026-12-05)
+
+The shared data cache uses lazily mapped reusable arenas, bounded sampled-LRU
+entry eviction and immutable reader pins. Its default native capacity is half the
+effective physical/cgroup memory, configurable with `FERROSA_STORAGE_CACHE_BYTES`
+(`0` disables). It stores decompressed or CRC-verified bytes, rather than copies
+of compressed files. Metadata and decoded result materialization are separate.
+Reader identities isolate cache entries; operation-scoped pins support safe slices
+for scalar reads. Bounded scans retain their own buffers. No traditional key cache
+or partition-index summary is introduced for BTI point reads. See README for legacy
+override precedence and metrics. A merged row cache is not implemented here.
+
+### Reader-local radix addressing and aligned native slabs
+
+Warm native chunk hits now resolve directly through each immutable reader's sparse
+six-bit radix directory. Atomic root publication preserves lower address spaces
+during growth; published child nodes remain stable until reader retirement.
+Eviction clears slots and payload leases, with immutable outstanding pins preserved.
+Only cold admission/eviction uses the policy mutex, released before I/O. The cold
+policy index is a BTreeMap; the crate no longer depends on crossbeam-skiplist.
+Radix nodes and conservative per-entry metadata reservations share the native
+payload budget; retained empty address nodes remain charged until reader close.
+Unix mappings trim alignment padding and retain only charged native-page-rounded
+bytes at 2 MiB-aligned starts. Slabs normally use 2 MiB, subdivided by chunk class.
+Linux MADV_HUGEPAGE is a request, not evidence of huge-page backing. No disk-format
+change or forced 2 MiB point-read/decompression is introduced. Metrics expose
+used_bytes and metadata_bytes alongside mapped_bytes. Local Criterion measures
+directory hits; database throughput and Linux huge-page realization require live
+validation of this candidate.

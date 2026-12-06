@@ -175,7 +175,7 @@ since  = "2026-11-04"
 
 [[allow]]
 file   = "ferrosa-sstable/src/io.rs"
-item   = "open"
+item   = "open_index_with_policy"
 kind   = "mmap"
 reason = "memmap2::Mmap::map is unsafe because touching a page of a file that shrank under the mapping faults; SSTable components are immutable after publication and compaction deletes whole files after readers drop, so no truncate or in-place write can occur while mapped."
 owner  = "sstable"
@@ -548,3 +548,83 @@ reason = "&mut *active is reinterpreted as &mut StoreContextMut<'static, ShimDat
 fix    = "the thread_local active-context cell makes this a scoped borrow with a real lifetime"
 owner  = "udf"
 since  = "2026-11-04"
+
+[[allow]]
+file = "ferrosa-sstable/src/resident_cache/aligned.rs"
+item = "new"
+kind = "mmap"
+reason = "Owned anonymous mmap; prefix and suffix are native-page aligned, trimmed only after successful munmap, and the descriptor always owns exactly the remaining range so Drop releases every error path. Huge-page advice changes policy only."
+owner = "sstable"
+since = "2026-12-05"
+
+[[allow]]
+file = "ferrosa-sstable/src/resident_cache/aligned.rs"
+item = "new"
+kind = "mmap"
+reason = "Owned anonymous mmap; prefix and suffix are native-page aligned, trimmed only after successful munmap, and the descriptor always owns exactly the remaining range so Drop releases every error path. Huge-page advice changes policy only."
+owner = "sstable"
+since = "2026-12-05"
+
+[[allow]]
+file = "ferrosa-sstable/src/resident_cache/aligned.rs"
+item = "new"
+kind = "mmap"
+reason = "Owned anonymous mmap; prefix and suffix are native-page aligned, trimmed only after successful munmap, and the descriptor always owns exactly the remaining range so Drop releases every error path. Huge-page advice changes policy only."
+owner = "sstable"
+since = "2026-12-05"
+
+[[allow]]
+file = "ferrosa-sstable/src/resident_cache/aligned.rs"
+item = "new"
+kind = "mmap"
+reason = "Owned anonymous mmap; prefix and suffix are native-page aligned, trimmed only after successful munmap, and the descriptor always owns exactly the remaining range so Drop releases every error path. Huge-page advice changes policy only."
+owner = "sstable"
+since = "2026-12-05"
+
+[[allow]]
+file = "ferrosa-sstable/src/resident_cache/aligned.rs"
+item = "drop"
+kind = "mmap"
+reason = "The descriptor uniquely owns its remaining mapping; every arena read/write lease retains the Arc, so no slice can outlive munmap."
+owner = "sstable"
+since = "2026-12-05"
+
+[[allow]]
+file = "ferrosa-sstable/src/resident_cache/arena.rs"
+item = "native_page_size"
+kind = "syscall"
+reason = "sysconf reads a scalar page-size constant without pointers; checked conversion rejects invalid sizes."
+owner = "sstable"
+since = "2026-12-05"
+
+[[allow]]
+file = "ferrosa-sstable/src/resident_cache/arena.rs"
+item = "as_mut"
+kind = "allocator"
+reason = "A non-Clone write lease uniquely owns a disjoint slot; the Arc pins the initialized anonymous mapping, slot times class stays inside it, and no read pin exists until freeze."
+owner = "sstable"
+since = "2026-12-05"
+
+[[allow]]
+file = "ferrosa-sstable/src/resident_cache/arena.rs"
+item = "as_ref"
+kind = "allocator"
+reason = "An immutable block pin retains the arena and prevents recycling until the last reader drops; the returned slice borrows the lease and cannot outlive its mapping."
+owner = "sstable"
+since = "2026-12-05"
+
+[[allow]]
+file = "ferrosa-sstable/src/resident_cache/arena.rs"
+item = "unsafe impl Send for Arena"
+kind = "allocator"
+reason = "The fixed mapping is owned by Arc; non-Clone free/write leases own disjoint blocks, immutable read pins prevent recycling, and the final pin alone returns a slot."
+owner = "sstable"
+since = "2026-12-05"
+
+[[allow]]
+file = "ferrosa-sstable/src/resident_cache/arena.rs"
+item = "unsafe impl Sync for Arena"
+kind = "allocator"
+reason = "Shared readers only expose immutable slices while atomic pins prevent block reuse; exclusive non-Clone writer ownership and disjoint slot ranges prevent mutable aliases."
+owner = "sstable"
+since = "2026-12-05"

@@ -1,4 +1,7 @@
 //! Cassandra-compatible BTI SSTable reader and writer.
+//! Correctness: Immutable index slices agree with positional reads and retain their backing owner.
+//! Last revised: 2026-12-04
+//! Last changed: Add shared small-index buffers with bounded ownership and half-memory mapping defaults.
 //!
 //! This crate reads and writes [BTI (Big Trie-Indexed)][bti] SSTables,
 //! the default on-disk format in Apache Cassandra 5.x. It provides:
@@ -29,6 +32,7 @@ pub mod compression;
 pub mod data;
 pub mod dio_align;
 pub mod direct;
+mod index_memory;
 pub mod io;
 #[cfg(test)]
 mod legacy_ns_tests;
@@ -36,6 +40,10 @@ pub mod marshal;
 pub mod partition_index;
 pub mod pump;
 pub mod reader;
+mod resident_cache;
+pub use resident_cache::render_data_cache_metrics;
+#[cfg(feature = "test-support")]
+pub use resident_cache::ResidentCacheProbe;
 pub mod row_index;
 pub mod scan;
 pub mod statistics;

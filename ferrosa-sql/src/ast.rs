@@ -10,7 +10,7 @@
 //! Every other select-list expression form is refused by name at parse time.
 
 use crate::exec::{AggFunc, CmpOp, SortDir};
-use crate::types::Value;
+use crate::types::{ColumnType, Value};
 
 /// PostgreSQL transaction isolation level requested by `BEGIN`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,9 +531,11 @@ pub struct OnConflict {
 pub enum ConflictAction {
     /// Skip the proposed row.
     Nothing,
-    /// Update the existing row. A [`SetExpr::Column`] qualified `excluded` reads the
-    /// proposed row; any other column reads the existing row.
-    Update(Vec<(String, SetExpr)>),
+    /// Update the existing row. Each value is a general scalar expression (`CASE`,
+    /// function calls, parameters, arithmetic), compiled by
+    /// [`crate::compile_conflict_update`]: a column qualified `excluded` reads the
+    /// proposed row; an unqualified or table-qualified column reads the existing row.
+    Update(Vec<(String, ScalarExpr)>),
 }
 
 /// `UPDATE [schema.]table SET col = <expr>, ... WHERE col = val [AND ...]
@@ -825,6 +827,18 @@ pub enum ScalarValue {
         value: Box<ScalarValue>,
         ty: CastTarget,
     },
+    /// `value::type` in an `INSERT ... VALUES` scalar, to an engine type
+    /// (`$4::timestamp`, `'2024-01-01 00:00:00+05'::timestamptz`).
+    ///
+    /// The parser resolves the written name to the [`ColumnType`] the cast
+    /// produces ([`crate::cast_target_type`]) and refuses a name the engine does not
+    /// implement, so the front end applies exactly the conversion a general
+    /// expression's cast does ([`crate::cast_value`]) and never drops it. A
+    /// `$N` operand takes the cast's type for parameter inference, as in PostgreSQL.
+    TypeCast {
+        value: Box<ScalarValue>,
+        ty: ColumnType,
+    },
 }
 
 impl ScalarValue {
@@ -841,7 +855,9 @@ impl ScalarValue {
             ScalarValue::Concat { left, right } => {
                 left.references_param() || right.references_param()
             }
-            ScalarValue::Cast { value, .. } => value.references_param(),
+            ScalarValue::Cast { value, .. } | ScalarValue::TypeCast { value, .. } => {
+                value.references_param()
+            }
             ScalarValue::Subquery(stmt) => stmt.references_param(),
             ScalarValue::Literal(_) | ScalarValue::Func(_) => false,
         }
@@ -1325,6 +1341,15 @@ impl ScalarExpr {
             }
         }
         self.for_each_child(|child| child.column_names(out));
+    }
+
+    /// Every `$N` index this expression references (not inside subqueries), in
+    /// order of appearance, repeats included.
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        if let ScalarExpr::Param(n) = self {
+            out.push(*n);
+        }
+        self.for_each_child(|child| child.collect_params(out));
     }
 
     /// Visit each direct child expression (not into subqueries).

@@ -594,13 +594,13 @@ async fn pg_ddl_create_table_key_mapping_and_if_not_exists() {
     // An unknown type is 42704 and names the type.
     let unknown = fx
         .client
-        .batch_execute("CREATE TABLE bad (id int PRIMARY KEY, v timestamptz)")
+        .batch_execute("CREATE TABLE bad (id int PRIMARY KEY, v money)")
         .await;
     let msg = message(unknown);
-    assert!(msg.contains("timestamptz"), "message names the type: {msg}");
+    assert!(msg.contains("money"), "message names the type: {msg}");
     let unknown = fx
         .client
-        .batch_execute("CREATE TABLE bad (id int PRIMARY KEY, v timestamptz)")
+        .batch_execute("CREATE TABLE bad (id int PRIMARY KEY, v money)")
         .await;
     assert_eq!(sqlstate(unknown), "42704");
     assert!(

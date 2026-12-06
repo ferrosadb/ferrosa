@@ -1,14 +1,14 @@
 //! Module: Select and configure SSTable compaction work.
 //! Correctness: Correct when strategy inputs stay bounded and retry settings normalize into safe ranges.
-//! Last revised: 2026-09-27
-//! Last changed: Add bounded environment-configured retry delays and digest pause limits.
+//! Last revised: 2026-12-04
+//! Last changed: Keep disjoint flush shards apart while compacting bounded overlapping token runs.
 //!
 //! Compaction strategy trait and Size-Tiered implementation.
 //!
 //! The [`CompactionStrategy`] trait defines how to select SSTables for
 //! compaction. [`SizeTieredStrategy`] groups SSTables by similar size
 //! (within a configurable ratio of the bucket median) and triggers
-//! compaction when a bucket reaches `min_threshold`.
+//! compaction when an overlapping token run in a bucket reaches `min_threshold`.
 
 use std::path::{Path, PathBuf};
 
@@ -281,11 +281,28 @@ impl CompactionStrategy for SizeTieredStrategy {
         let buckets = self.bucket_sstables(sstables);
         let mut tasks = Vec::new();
 
-        for bucket in buckets {
-            if bucket.len() >= self.config.min_threshold {
+        for mut bucket in buckets {
+            // A sharded flush already wrote disjoint token ranges. Size alone
+            // would immediately merge those shards back together, repeating
+            // encoding/verification and replacing their newly warmed readers.
+            // Sort references in place and only compact connected overlap runs.
+            // No row data or additional per-run collection is materialized.
+            bucket.sort_unstable_by(|left, right| {
+                conservative_token_bounds(left)
+                    .cmp(&conservative_token_bounds(right))
+                    .then_with(|| left.size_bytes.cmp(&right.size_bytes))
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            let mut remaining = bucket.as_slice();
+            while !remaining.is_empty() {
+                let (run, rest) = remaining.split_at(overlapping_run_end(remaining));
+                remaining = rest;
+                if run.len() < self.config.min_threshold {
+                    continue;
+                }
                 let mut input_bytes = 0_u64;
                 let mut inputs = Vec::new();
-                for sstable in bucket {
+                for &sstable in run {
                     let next_bytes = input_bytes.saturating_add(sstable.size_bytes);
                     if !inputs.is_empty() && next_bytes > self.config.max_compaction_bytes {
                         if inputs.len() >= self.config.min_threshold {
@@ -331,6 +348,35 @@ impl CompactionStrategy for SizeTieredStrategy {
 
         tasks
     }
+}
+
+/// Unknown/wrapped bounds must not be mistaken for a disjoint file. The
+/// conservative full-ring interval keeps them eligible for ordinary compaction.
+fn conservative_token_bounds(sstable: &SSTableMetadata) -> (i64, i64) {
+    if sstable.min_token <= sstable.max_token {
+        (sstable.min_token, sstable.max_token)
+    } else {
+        (i64::MIN, i64::MAX)
+    }
+}
+
+/// End of the first connected overlap run in a start-token-sorted slice.
+/// Track the whole run's maximum, rather than only the preceding interval:
+/// an outer range can overlap several mutually disjoint nested ranges. Bounds
+/// are inclusive because distinct partition keys can share a token.
+fn overlapping_run_end(sorted: &[&SSTableMetadata]) -> usize {
+    let Some(first) = sorted.first() else {
+        return 0;
+    };
+    let (_, mut end) = conservative_token_bounds(first);
+    for (index, sstable) in sorted.iter().enumerate().skip(1) {
+        let (next_start, next_end) = conservative_token_bounds(sstable);
+        if next_start > end {
+            return index;
+        }
+        end = end.max(next_end);
+    }
+    sorted.len()
 }
 
 /// Rewrite tasks for legacy-format SSTables, independent of the size-tier
@@ -464,6 +510,130 @@ mod tests {
 
     fn test_table_id() -> crate::TableId {
         crate::TableId::new("test_ks", "test_table")
+    }
+
+    fn metadata_in_range(id: &str, min_token: i64, max_token: i64) -> SSTableMetadata {
+        SSTableMetadata {
+            min_token,
+            max_token,
+            ..make_metadata(id, 1000)
+        }
+    }
+
+    #[test]
+    fn disjoint_flush_shards_are_not_immediately_recompacted() {
+        let shards: Vec<_> = (0..4)
+            .map(|shard| {
+                metadata_in_range(&format!("flush-{shard}"), shard * 100, shard * 100 + 99)
+            })
+            .collect();
+        let strategy = SizeTieredStrategy::new(test_config());
+
+        assert!(
+            strategy
+                .select(&shards, &test_table_schema(), &test_table_id())
+                .is_empty(),
+            "a flush already wrote disjoint token ranges; immediately merging them adds no overlap reduction"
+        );
+    }
+
+    #[test]
+    fn overlapping_versions_across_flushes_still_compact_per_token_run() {
+        let mut sstables = Vec::new();
+        for generation in 0..4 {
+            for shard in 0..4 {
+                sstables.push(metadata_in_range(
+                    &format!("{generation}-{shard}"),
+                    shard * 100,
+                    shard * 100 + 99,
+                ));
+            }
+        }
+        let tasks = SizeTieredStrategy::new(test_config()).select(
+            &sstables,
+            &test_table_schema(),
+            &test_table_id(),
+        );
+
+        assert_eq!(tasks.len(), 4, "each range has four overlapping versions");
+        let mut selected = std::collections::HashSet::new();
+        for task in &tasks {
+            assert_eq!(task.inputs.len(), 4);
+            let token = task.inputs[0].min_token;
+            for input in &task.inputs {
+                assert_eq!(input.min_token, token);
+                assert!(selected.insert(&input.id), "an input belongs to one task");
+            }
+        }
+        assert_eq!(selected.len(), sstables.len());
+    }
+
+    #[test]
+    fn nested_token_bounds_keep_the_whole_overlapping_run() {
+        let sstables = vec![
+            metadata_in_range("outer", 0, 100),
+            metadata_in_range("inner-a", 10, 20),
+            metadata_in_range("inner-b", 30, 40),
+            metadata_in_range("inner-c", 50, 60),
+        ];
+        let tasks = SizeTieredStrategy::new(test_config()).select(
+            &sstables,
+            &test_table_schema(),
+            &test_table_id(),
+        );
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].inputs.len(), 4);
+    }
+
+    #[test]
+    fn equal_boundary_tokens_are_conservatively_overlapping() {
+        let mut config = test_config();
+        config.min_threshold = 2;
+        let sstables = vec![
+            metadata_in_range("left", 0, 100),
+            metadata_in_range("right", 100, 200),
+        ];
+        let tasks = SizeTieredStrategy::new(config).select(
+            &sstables,
+            &test_table_schema(),
+            &test_table_id(),
+        );
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].inputs.len(), 2);
+    }
+
+    #[test]
+    fn overlap_planning_preserves_both_input_count_and_byte_bounds() {
+        let mut config = test_config();
+        config.min_threshold = 2;
+        config.max_threshold = 3;
+        config.max_compaction_bytes = 2000;
+        let mut sstables = Vec::new();
+        for group in 0..2 {
+            for version in 0..4 {
+                sstables.push(metadata_in_range(
+                    &format!("{group}-{version}"),
+                    group * 100,
+                    group * 100 + 99,
+                ));
+            }
+        }
+        let tasks = SizeTieredStrategy::new(config).select(
+            &sstables,
+            &test_table_schema(),
+            &test_table_id(),
+        );
+        let mut selected = std::collections::HashSet::new();
+        for task in &tasks {
+            assert!((2..=3).contains(&task.inputs.len()));
+            assert!(task.inputs.iter().map(|s| s.size_bytes).sum::<u64>() <= 2000);
+            let token = task.inputs[0].min_token;
+            for input in &task.inputs {
+                assert_eq!(input.min_token, token);
+                assert!(selected.insert(&input.id));
+            }
+        }
+        assert_eq!(selected.len(), sstables.len());
     }
 
     fn make_legacy(id: &str, size: u64) -> SSTableMetadata {

@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sql
 doc: roadmap
-last_updated: 2026-10-26
+last_updated: 2026-12-05
 ---
 
 # ferrosa-sql — Roadmap
@@ -12,6 +12,13 @@ the `ferrosa-postgres` consumer needs. The engine is intentionally an M1 slice
 toward the Postgres queries real clients send.
 
 ## Now (highest value)
+
+- **(done) Casts in `INSERT ... VALUES` (t_59df79e5).** `$4::timestamp`,
+  `'...'::timestamptz` and chains (`'x'::date::timestamptz`) parse to
+  `ScalarValue::TypeCast` with the engine type resolved; `cast_value` /
+  `cast_target_type` are public for the front end. `timestamptz` text casts apply a
+  numeric UTC offset. Open: casts in `UPDATE ... SET` constants and DML `WHERE` values
+  (the general SET expressions of t_ceb6af96 cover SET), named time zones.
 
 - **(done) `::` cast (`expr::type_name`), sufficient for pgbench's object-existence
   query.** `SELECT relkind FROM pg_catalog.pg_class WHERE oid=$1::pg_catalog.regclass`
@@ -116,6 +123,13 @@ toward the Postgres queries real clients send.
   `UPDATE t SET c = c + 1` parse; `WHERE` stays equality-only. The value is
   evaluated by the front end, not the parser — see `ferrosa-postgres`'s
   `eval_set_expr`/`apply_arith`. Division and modulo are deliberately absent.
+- **(done) General expressions in `ON CONFLICT DO UPDATE SET`** (t_ceb6af96, FMEA
+  SQL-UPSERT-1). `ConflictAction::Update` holds `ScalarExpr`s parsed by the general
+  `UPDATE`'s SET grammar; `compile_conflict_update` compiles them with the general
+  planner (existing row = inner scope under the table's name, `excluded` = outer scope)
+  and `ConflictUpdate::eval` runs one row. A searched `CASE WHEN $n` now types `$n` as
+  boolean (and a simple `CASE`'s `$n` takes its operand's type) everywhere. Not built:
+  subqueries in `DO UPDATE SET` (`0A000`).
 
 ## Next
 

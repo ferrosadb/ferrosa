@@ -29,6 +29,8 @@ import Ferrosa.Accord.Serializable
 import Ferrosa.Accord.Protocol
 import Ferrosa.Accord.Recovery
 import Ferrosa.Accord.Strict
+import Ferrosa.Accord.CommitValidation
+import Ferrosa.Accord.CommitValidationCluster
 import Ferrosa.Accord.Edn
 import Ferrosa.Topology.ConsistencyLevels
 import Ferrosa.Topology.DcQuorum
@@ -41,6 +43,7 @@ import Ferrosa.Cql.Lwt
 import Ferrosa.Cql.Refine
 import Ferrosa.Cql.Collections
 import Ferrosa.Cql.Index
+import Ferrosa.Index.FullText
 import Ferrosa.Cql.Aggregate
 import Ferrosa.Cql.AggregateObligations
 import Ferrosa.Cql.V5Framing

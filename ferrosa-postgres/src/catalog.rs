@@ -283,7 +283,7 @@ pub fn pg_attribute(schema: &Schema) -> Result<InMemoryTable, PgTypeError> {
         // `column_attnums`, the one place the number is decided (1-based for a table
         // column, negative for a reserved `_sys_` SYSTEM column — see that function).
         for (col, (_, attnum)) in meta.columns.values().zip(column_attnums(meta)) {
-            let mut pg = pg_type_of_column(&col.column_type, &ks, schema)?;
+            let mut pg = crate::pg_types::pg_type_of_table_column(meta, col, schema)?;
             // An enum-typed column is stored as text but is typed by its enum.
             if let Some((type_ks, type_name)) = crate::pg_enum::column_enum(meta, &col.name) {
                 pg.oid = crate::pg_enum::enum_oid(type_ks, type_name);

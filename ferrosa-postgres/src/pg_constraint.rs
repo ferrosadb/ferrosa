@@ -173,7 +173,7 @@ fn one_row_table(
     let mut columns = Vec::with_capacity(meta.columns.len());
     let mut values = Vec::with_capacity(meta.columns.len());
     for col in meta.columns.values() {
-        let pg = crate::pg_types::pg_type_of_column(&col.column_type, &meta.keyspace, schema)
+        let pg = crate::pg_types::pg_type_of_table_column(meta, col, schema)
             .map_err(|e| error_response("42704", &e.to_string()))?;
         columns.push(Column::new(&col.name, pg.column_type));
         // The relation owns its row; the caller keeps the row it will write.

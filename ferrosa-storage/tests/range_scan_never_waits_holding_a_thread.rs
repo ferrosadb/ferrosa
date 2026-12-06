@@ -120,11 +120,18 @@ fn consumers_that_fall_behind_hold_no_producer_thread() {
             stalled.push(stream);
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while ferrosa_sched::scan_releases_total() - releases_before < stalled_count as u64 {
+        // release() records a paused scan before its producer closure returns;
+        // CarrierBusy is dropped on that return. The counter is telemetry, not
+        // a barrier proving the carrier already became idle. Wait for both
+        // observable conditions under the same bounded deadline.
+        while ferrosa_sched::scan_releases_total() - releases_before < stalled_count as u64
+            || ferrosa_sched::scan_carrier_threads_busy() != 0
+        {
             assert!(
                 std::time::Instant::now() < deadline,
-                "only {} of {stalled_count} stalled scans paused",
-                ferrosa_sched::scan_releases_total() - releases_before
+                "{} of {stalled_count} scans paused; {} carrier threads still busy",
+                ferrosa_sched::scan_releases_total() - releases_before,
+                ferrosa_sched::scan_carrier_threads_busy()
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

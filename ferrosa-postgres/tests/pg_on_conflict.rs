@@ -154,6 +154,174 @@ async fn do_update_sees_the_existing_row_and_the_excluded_one() {
     );
 }
 
+/// The `(size, hits)` of blob `('ns', 'd1')`.
+async fn size_hits(c: &Client) -> (i64, i64) {
+    let row = c
+        .query_one(
+            "SELECT size, hits FROM public.namespace_blobs \
+             WHERE namespace = 'ns' AND digest = 'd1'",
+            &[],
+        )
+        .await
+        .expect("read back");
+    (row.get(0), row.get(1))
+}
+
+/// A `DO UPDATE SET` value is a general scalar expression over the existing row
+/// (unqualified or table-qualified) and `excluded`: searched and simple `CASE`,
+/// function calls, parameters and arithmetic.
+#[tokio::test]
+async fn do_update_set_values_are_general_expressions() {
+    let (_s, c) = setup().await;
+    c.execute(
+        "INSERT INTO public.namespace_blobs (namespace, digest, size, hits) \
+         VALUES ('ns', 'd1', 10, 1)",
+        &[],
+    )
+    .await
+    .expect("seed");
+    let cases: [(&str, (i64, i64)); 5] = [
+        // Searched CASE over the existing row (unqualified) and excluded.
+        (
+            "INSERT INTO public.namespace_blobs (namespace, digest, size, hits) \
+             VALUES ('ns', 'd1', 30, 5) ON CONFLICT (namespace, digest) DO UPDATE SET \
+             size = CASE WHEN excluded.size > size THEN excluded.size ELSE size END, \
+             hits = hits + excluded.hits",
+            (30, 6),
+        ),
+        // Simple CASE, table-qualified, and a function call.
+        (
+            "INSERT INTO public.namespace_blobs (namespace, digest, size, hits) \
+             VALUES ('ns', 'd1', 7, 0) ON CONFLICT (namespace, digest) DO UPDATE SET \
+             size = CASE namespace_blobs.hits WHEN 6 THEN greatest(excluded.size, 8) \
+               ELSE 0 END, \
+             hits = coalesce(NULL, namespace_blobs.hits * 2)",
+            (8, 12),
+        ),
+        // A CASE with no ELSE that matches nothing is NULL; coalesce recovers it.
+        (
+            "INSERT INTO public.namespace_blobs (namespace, digest, size, hits) \
+             VALUES ('ns', 'd1', 1, 1) ON CONFLICT (namespace, digest) DO UPDATE SET \
+             size = coalesce(CASE WHEN false THEN 1 END, abs(-9)), hits = hits - 2",
+            (9, 10),
+        ),
+        // Parenthesised arithmetic over both rows (the historical grammar).
+        (
+            "INSERT INTO public.namespace_blobs (namespace, digest, size, hits) \
+             VALUES ('ns', 'd1', 2, 3) ON CONFLICT (namespace, digest) DO UPDATE SET \
+             size = (size + EXCLUDED.size) * 2, hits = 1",
+            (22, 1),
+        ),
+        // A plain constant.
+        (
+            "INSERT INTO public.namespace_blobs (namespace, digest, size, hits) \
+             VALUES ('ns', 'd1', 2, 3) ON CONFLICT (namespace, digest) DO UPDATE SET \
+             size = 5, hits = EXCLUDED.hits",
+            (5, 3),
+        ),
+    ];
+    for (sql, want) in cases {
+        assert_eq!(c.execute(sql, &[]).await.expect(sql), 1, "{sql}");
+        assert_eq!(size_hits(&c).await, want, "{sql}");
+    }
+}
+
+/// Parameters in `DO UPDATE SET` are counted and typed for the driver, including one
+/// that appears only there (a boolean `CASE` condition, an integer operand).
+#[tokio::test]
+async fn do_update_set_binds_parameters_used_only_in_the_update() {
+    let (_s, c) = setup().await;
+    let upsert = "INSERT INTO public.namespace_blobs (namespace, digest, size, hits) \
+                  VALUES ($1, 'd1', $2, 1) ON CONFLICT (namespace, digest) DO UPDATE SET \
+                  size = CASE WHEN $3 THEN excluded.size ELSE namespace_blobs.size END, \
+                  hits = hits + $4";
+    let rows = |size: i64, take: bool, add: i64| (size, take, add);
+    for (size, take, add) in [rows(10, false, 0), rows(20, false, 5), rows(30, true, 1)] {
+        c.execute(upsert, &[&"ns", &size, &take, &add])
+            .await
+            .expect("upsert with update-only parameters");
+    }
+    assert_eq!(size_hits(&c).await, (30, 7));
+}
+
+/// An expression the `DO UPDATE SET` evaluator cannot run is refused with a SQLSTATE,
+/// and the statement writes nothing.
+#[tokio::test]
+async fn do_update_set_refuses_what_it_cannot_evaluate() {
+    let (_s, c) = setup().await;
+    c.execute("INSERT INTO public.kv (id, v) VALUES (1, 'a')", &[])
+        .await
+        .expect("seed");
+    let cases = [
+        (
+            "INSERT INTO public.kv (id, v) VALUES (1, 'b') \
+             ON CONFLICT (id) DO UPDATE SET v = (SELECT 'x')",
+            "0A000",
+        ),
+        (
+            "INSERT INTO public.kv (id, v) VALUES (1, 'b') \
+             ON CONFLICT (id) DO UPDATE SET v = no_such_function(excluded.v)",
+            "42883",
+        ),
+        (
+            "INSERT INTO public.kv (id, v) VALUES (1, 'b') \
+             ON CONFLICT (id) DO UPDATE SET v = other.v",
+            "42P01",
+        ),
+        (
+            "INSERT INTO public.kv (id, v) VALUES (1, 'b') \
+             ON CONFLICT (id) DO UPDATE SET v = excluded.nope",
+            "42703",
+        ),
+        (
+            "INSERT INTO public.kv (id, v) VALUES (1, 'b') \
+             ON CONFLICT (id) DO UPDATE SET v = count(*)",
+            "42803",
+        ),
+    ];
+    for (sql, want) in cases {
+        let err = c.execute(sql, &[]).await.expect_err(sql);
+        assert_eq!(code(err), want, "{sql}");
+    }
+    assert_eq!(kv(&c).await, vec![(1, "a".to_string())]);
+}
+
+/// A plain `UPDATE`'s SET takes the same general expressions (it runs on the general
+/// DML path): `CASE` on a bound boolean, `now()`, and qualified and unqualified columns.
+#[tokio::test]
+async fn plain_update_set_takes_case_functions_and_parameters() {
+    let (_s, c) = setup().await;
+    c.execute(
+        "INSERT INTO public.namespace_blobs (namespace, digest, size, hits) \
+         VALUES ('ns', 'd1', 10, 1)",
+        &[],
+    )
+    .await
+    .expect("seed");
+    let update = "UPDATE public.namespace_blobs SET \
+                  size = CASE WHEN $1 THEN namespace_blobs.size * 2 ELSE size END, \
+                  hits = CASE hits WHEN 1 THEN 100 ELSE hits + 1 END, \
+                  created_at = now() \
+                  WHERE namespace = 'ns' AND digest = 'd1'";
+    assert_eq!(c.execute(update, &[&true]).await.expect("update"), 1);
+    assert_eq!(size_hits(&c).await, (20, 100));
+    assert_eq!(c.execute(update, &[&false]).await.expect("update"), 1);
+    assert_eq!(size_hits(&c).await, (20, 101));
+    let row = c
+        .query_one(
+            "SELECT created_at FROM public.namespace_blobs \
+             WHERE namespace = 'ns' AND digest = 'd1'",
+            &[],
+        )
+        .await
+        .expect("read created_at");
+    let created: std::time::SystemTime = row.get(0);
+    let age = std::time::SystemTime::now()
+        .duration_since(created)
+        .expect("created_at is not in the future");
+    assert!(age.as_secs() < 60, "created_at = now(), got {age:?} ago");
+}
+
 #[tokio::test]
 async fn do_update_refusals() {
     let (_s, c) = setup().await;

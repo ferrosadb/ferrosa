@@ -152,3 +152,34 @@ The change does not resolve the full Lean `Storage.Streaming` S3
 obligation because `decompress` still allocates and returns a new
 `Vec<u8>`. It also does not introduce a process-wide allocation
 budget.
+
+## Index memory ownership (2026-12-04)
+
+Implemented: half-effective-memory index defaults, explicit byte overrides, bounded immutable small-index buffers, and borrowed index slices. Next: benchmark cold/warm lookups, faults and memory under concurrent flush/compaction; no end-to-end speedup is implied by the implementation alone.
+
+## Point-read optimization validation
+
+Borrowed trie traversal and reusable immutable cache headers are implemented.
+Next: validate direct-mapped collision/miss behavior and admission bypass under
+the matched mixed read/write lab workload, with p99 and background compaction
+profiles. Criterion timing and allocation tests are component evidence only.
+
+## Native data cache validation (2026-12-05)
+
+Implemented: shared immutable native chunk arena, half-effective-memory default,
+explicit byte override, pinned byte accounting, size-class pressure eviction,
+reader-close invalidation, borrowed scalar chunk slices and cache metrics.
+Next: validate the actual warmed data-cache hit rate, process storage reads, p99,
+CPU/RSS and flush/compaction interaction in the matched lab workload. Resolve
+same-path descriptor replacement identity before claiming repair/reopen isolation.
+Merged-partition row caching and counter semantics remain separate work.
+
+### Trie-addressed native cache candidate
+
+Implemented locally: reader-local sparse radix hit directory, budgeted nodes and
+entry metadata, cold BTreeMap eviction index, 2 MiB-aligned Unix mappings and Linux
+huge-page advice. Warm-hit allocation and pointer-identity tests, concurrent radix
+growth, budget pressure and retirement tests accompany the change. Next: matched
+Linux end-to-end run with backing-page verification, retained OS/network/profiling
+metrics and final cache counters. No new database speedup is claimed from the
+local microbenchmark. Disk-cache extent/layout changes remain separate work.

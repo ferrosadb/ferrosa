@@ -1501,3 +1501,13 @@ log readers share the controller's recovery admission.
 
 
 Recovery sessions retain a durable pre-effect guard beside each Raft group directory. The guard is armed before an apply group's physical effects and settles once they all complete, so a restart after completed applies replays the un-snapshotted log tail as normal. Only a group interrupted mid-effect, or one whose apply failed or panicked, is an unsafe restart. After an unsafe restart, native startup keeps admission closed, drains that group’s actual state-machine owner, and records the retirement scope plus committed and purged bounds for repair preparation. Repeated peer discovery retains that session rather than reopening its files. Preparation does not authorize data installation, Core replacement, or healthy admission; verified physical-data installation and the corresponding release path remain unfinished.
+
+## Scored full-text search (2026-12-06)
+
+Cluster full-text search has a scored path gated by `CAP_FULLTEXT_SCORED`
+(handshake bit 12). `FulltextSearchScoredRequest`/`Response` (wire types
+`0x6C`/`0x6D`) carry `(doc_key, score)` pairs; the coordinator merges replicas
+by maximum score per doc key, sorts score descending with a doc-key tie-break,
+and applies the global LIMIT. Peers that do not advertise the capability fail
+cleanly instead of receiving an unknown message type. The legacy key-only
+`fulltext_search` API and streaming path remain available.

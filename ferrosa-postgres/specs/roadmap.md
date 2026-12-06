@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-postgres
 doc: roadmap
-last_updated: 2026-10-26
+last_updated: 2026-12-05
 ---
 
 # ferrosa-postgres — Roadmap
@@ -12,6 +12,13 @@ Sourced from in-code fail-loud `0A000`/preview gaps, the FMEA
 `feature_not_supported` paths and documented lossy fallbacks instead.
 
 ## Done (recent)
+
+- **`timestamptz` columns, casts in `INSERT ... VALUES`, timestamp text input
+  (t_59df79e5).** OID 1184 columns stored as marked CQL `timestamp` cells;
+  `$n::timestamp`-style casts applied with the general cast; text into
+  `timestamp`/`timestamptz` columns. Open: `timestamptz[]` columns, `date`/`time` text
+  input into columns (still `0A000`), casts in `UPDATE ... SET` (t_ceb6af96), non-UTC
+  session time zones.
 
 - **Cluster-wide session advisory locks (t_b2d244ba).** `advisory_cluster.rs`: one CAS per
   change on a linearizable store, liveness renewal with fencing before takeover
@@ -248,8 +255,11 @@ Sourced from in-code fail-loud `0A000`/preview gaps, the FMEA
 - **`UPDATE`/`DELETE … RETURNING`** (FMEA PG-3) — today fail loud `0A000`; only
   `INSERT … RETURNING` is wired.
 - **`ON CONFLICT` follow-ups** — `ON CONSTRAINT`, `WHERE` on the target / the update,
-  tables with triggers; and `23505` for a plain INSERT of an existing key (today it
-  overwrites, Cassandra-style).
+  tables with triggers, `INSERT INTO t AS alias`, a subquery in `DO UPDATE SET`, and
+  column `DEFAULT`s in the `excluded` row (an omitted column reads NULL there); and
+  `23505` for a plain INSERT of an existing key (today it overwrites, Cassandra-style).
+  **DONE:** general expressions in `DO UPDATE SET` (`CASE`, function calls, `$n`),
+  evaluated by ferrosa-sql's general evaluator (t_ceb6af96).
 - **`= ANY($N)` / IN-list parameter expansion** — Ecto `where: x in ^ids`.
 - **Multi-row `INSERT ... VALUES`** — **DONE.** `INSERT` of one or more rows executes
   every row; `execute_insert` builds and validates the whole statement first and applies

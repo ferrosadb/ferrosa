@@ -1233,6 +1233,28 @@ async fn count_rows_from_partitions(
     Ok(count)
 }
 
+fn fts_score_projection(s: &SelectStatement) -> Vec<(usize, String)> {
+    s.columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| match column {
+            SelectColumn::FunctionCall { name, alias, .. }
+                if name.eq_ignore_ascii_case("fts_score") =>
+            {
+                let display = alias.clone().unwrap_or_else(|| "fts_score".to_string());
+                Some((index, display))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn select_requests_fts_score(columns: &[SelectColumn]) -> bool {
+    columns.iter().any(|column| {
+        matches!(column, SelectColumn::FunctionCall { name, .. } if name.eq_ignore_ascii_case("fts_score"))
+    })
+}
+
 fn filter_rows_by_select_predicates(
     rows: &mut Vec<Vec<Option<CqlValue>>>,
     statement: &SelectStatement,
@@ -1257,6 +1279,38 @@ fn filter_rows_by_select_predicates(
         }
     }
     *rows = kept;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_rows_and_doc_keys_by_select_predicates(
+    rows: &mut Vec<Vec<Option<CqlValue>>>,
+    doc_keys: &mut Vec<Vec<u8>>,
+    statement: &SelectStatement,
+    all_col_names: &[String],
+    all_col_types: &[CqlType],
+    table_meta: &TableMetadata,
+    ks: &str,
+    state: &SharedState,
+) -> Result<(), CqlError> {
+    let mut kept_rows = Vec::with_capacity(rows.len());
+    let mut kept_keys = Vec::with_capacity(doc_keys.len());
+    for (row, key) in rows.drain(..).zip(doc_keys.drain(..)) {
+        if row_matches_select_predicates(
+            &row,
+            statement,
+            all_col_names,
+            all_col_types,
+            table_meta,
+            ks,
+            state,
+        )? {
+            kept_rows.push(row);
+            kept_keys.push(key);
+        }
+    }
+    *rows = kept_rows;
+    *doc_keys = kept_keys;
     Ok(())
 }
 
@@ -2053,6 +2107,7 @@ fn resolve_select_functions(
                     | "sum"
                     | "writetime"
                     | "ttl"
+                    | "fts_score"
                     | "uuid"
                     | "now"
                     | "totimestamp"
@@ -3667,19 +3722,195 @@ async fn commit_transaction(
                 .into(),
         ));
     }
+    // Which table each staged read names, in staging order: bounded by the
+    // transaction's own statement cap.
+    let read_tables: Vec<(String, String)> = txn
+        .staged_reads()
+        .iter()
+        .map(|read| (read.keyspace.clone(), read.table.clone()))
+        .collect();
+    // The fence is re-checked at COMMIT: the SELECT checked it on whichever
+    // node served it, and COMMIT validates here.
+    if origin == crate::session::SnapshotOrigin::Accord {
+        for (ks, table) in &read_tables {
+            await_open_transaction_fence(
+                state,
+                ks,
+                table,
+                ferrosa_cluster::txn_fence::TRANSACTION_FENCE_WAIT,
+            )
+            .await?;
+        }
+    }
     match txn.commit(committer.as_ref()).await {
-        // A write-only transaction acks with void. Read-in-transaction (returning
-        // the buffered SELECT's rows from COMMIT) is wired in the
-        // SELECT-in-transaction slice; a write-only COMMIT never carries reads.
-        Ok((CommitOutcome::Committed, _reads)) => {
+        // A write-only transaction acks with void, as it always has. One that
+        // read returns the rows it read, as of its snapshot (CL-92, ADR-025).
+        Ok((CommitOutcome::Committed, _)) if read_tables.is_empty() => {
             Ok(RouteResult::Result(crate::result::encode_void()))
         }
+        Ok((CommitOutcome::Committed, reads)) => Ok(RouteResult::Result(encode_commit_reads(
+            &state.schema,
+            &read_tables,
+            &reads,
+        )?)),
         // A clean abort applied nothing and a fresh read resolves it, on both
         // committers: the retryable conflict, never a generic Invalid that a
         // caller cannot tell from a malformed statement (3524b5903).
         Ok((CommitOutcome::Aborted { reason }, _)) => Err(CqlError::ReadConflict(reason)),
         Err(e) => Err(e),
     }
+}
+
+/// COMMIT's read rows over the CQL wire (CL-92, ADR-025 point 9). One ROWS
+/// result spans every table the transaction read: columns `[read] int` (the
+/// read's position in the read set), `keyspace text`, `table text` and
+/// `[json] text`, the row decoded with its table's schema into a JSON object
+/// (the `SELECT JSON` shape). A read whose row was absent at the snapshot
+/// yields one row with a null `[json]`; a partition read yields one row per
+/// stored clustering row. A count that does not match the read set, or a row
+/// that does not decode, fails loud: a read is never reported absent.
+fn encode_commit_reads(
+    schema: &Schema,
+    read_tables: &[(String, String)],
+    reads: &ferrosa_storage::accord::CommitReads,
+) -> Result<BytesMut, CqlError> {
+    if reads.rows.len() != read_tables.len() {
+        return Err(CqlError::ServerError(format!(
+            "the transaction committed, but its committer returned {} read rows for {} reads; \
+             refusing to report a read as absent",
+            reads.rows.len(),
+            read_tables.len()
+        )));
+    }
+    let mut rows: Vec<Vec<Option<CqlValue>>> = Vec::with_capacity(read_tables.len());
+    for (index, ((ks, table), row)) in read_tables.iter().zip(&reads.rows).enumerate() {
+        let position = CqlValue::Int(i32::try_from(index).map_err(|_| {
+            CqlError::ServerError("transaction read set position overflows int".into())
+        })?);
+        let decoded = match row {
+            None => Vec::new(),
+            Some(bytes) => decode_commit_read_json(schema, ks, table, bytes)?,
+        };
+        let jsons: Vec<Option<String>> = if decoded.is_empty() {
+            vec![None]
+        } else {
+            decoded.into_iter().map(Some).collect()
+        };
+        rows.extend(jsons.into_iter().map(|json| {
+            vec![
+                Some(position.clone()),
+                Some(CqlValue::Text(ks.clone().into())),
+                Some(CqlValue::Text(table.clone().into())),
+                json.map(|j| CqlValue::Text(j.into())),
+            ]
+        }));
+    }
+    let names = ["[read]", "keyspace", "table", "[json]"].map(String::from);
+    let types = vec![
+        CqlType::Int,
+        CqlType::Varchar,
+        CqlType::Varchar,
+        CqlType::Varchar,
+    ];
+    Ok(result::encode_rows(
+        &names,
+        &types,
+        "system",
+        "transaction_reads",
+        &rows,
+    ))
+}
+
+/// The column layout `partition_to_rows_with_storage_mapping` needs for a
+/// whole-row decode of a table.
+type RowLayout = (
+    Vec<String>,
+    Vec<CqlType>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<usize>,
+);
+
+fn table_row_layout(
+    schema: &Schema,
+    table_meta: &TableMetadata,
+    ks: &str,
+) -> Result<RowLayout, CqlError> {
+    let all_col_names: Vec<String> = table_meta.columns.keys().cloned().collect();
+    let all_col_types: Vec<CqlType> = table_meta
+        .columns
+        .values()
+        .map(|c| resolve_col_type(&c.column_type, ks, schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pk_indices: Vec<usize> = table_meta
+        .partition_key
+        .iter()
+        .filter_map(|name| table_meta.columns.get_index_of(name))
+        .collect();
+    let ck_indices: Vec<usize> = table_meta
+        .clustering_key
+        .iter()
+        .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
+        .collect();
+    Ok((
+        all_col_names,
+        all_col_types,
+        pk_indices,
+        ck_indices,
+        storage_to_table_indices(table_meta),
+    ))
+}
+
+/// Decode one committed read (a serialized single-partition mutation) into
+/// one JSON object per stored row, with its table's schema.
+fn decode_commit_read_json(
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    bytes: &[u8],
+) -> Result<Vec<String>, CqlError> {
+    let mutation = ferrosa_storage::Mutation::deserialize_from(bytes).map_err(|e| {
+        CqlError::ServerError(format!(
+            "failed to decode a committed read row of {ks}.{table}: {e}"
+        ))
+    })?;
+    let snap = schema.snapshot();
+    let table_meta = snap
+        .tables
+        .get(&(ks.to_string(), table.to_string()))
+        .ok_or_else(|| CqlError::Invalid(format!("table {ks}.{table} not found")))?;
+    let (names, types, pk, ck, storage_to_table) = table_row_layout(schema, table_meta, ks)?;
+    let partition = ferrosa_sstable::types::Partition {
+        key: mutation.key.clone(),
+        deletion: ferrosa_sstable::types::DeletionTime::LIVE,
+        static_row: None,
+        rows: mutation.rows,
+    };
+    let rows = bridge::partition_to_rows_with_storage_mapping(
+        &partition,
+        &names,
+        &types,
+        &pk,
+        &ck,
+        &storage_to_table,
+    )?;
+    Ok(rows
+        .iter()
+        .map(|values| {
+            let fields: Vec<String> = names
+                .iter()
+                .zip(values)
+                .map(|(name, value)| {
+                    let json = value
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), bridge::cql_value_to_json);
+                    let key = bridge::cql_value_to_json(&CqlValue::Text(name.clone().into()));
+                    format!("{key}: {json}")
+                })
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        })
+        .collect())
 }
 
 /// The partition one in-transaction SELECT reads, keyed with the storage
@@ -3715,6 +3946,122 @@ fn transaction_read_of(
         table: select.table.clone(),
         key: key.key.as_bytes().to_vec(),
     })
+}
+
+/// Refuse a client's CREATE or ALTER that sets an extension only the server
+/// sets: the open transaction fence, or a node's record that it applied the
+/// advisory. Either would let a transaction validate without the repair the
+/// fence stands for.
+fn refuse_server_only_extensions(extensions: &HashMap<String, String>) -> Result<(), CqlError> {
+    let mut reserved: Vec<&str> = extensions
+        .keys()
+        .map(String::as_str)
+        .filter(|key| ferrosa_common::schema::is_server_only_transaction_extension(key))
+        .collect();
+    if reserved.is_empty() {
+        return Ok(());
+    }
+    reserved.sort_unstable();
+    Err(CqlError::Invalid(format!(
+        "extension(s) {reserved:?} are set only by the server: the transaction fence opens \
+         after every node applied the table's advisory and a repair reached every replica; \
+         nothing was changed"
+    )))
+}
+
+/// Where `ks.table`'s transaction fence stands in this node's applied schema.
+/// `None` for a system table: it carries no user writes below QUORUM and is
+/// not fenced.
+fn transaction_fence_state(
+    state: &SharedState,
+    ks: &str,
+    table: &str,
+) -> Result<Option<ferrosa_cluster::txn_fence::FenceState>, String> {
+    let snap = state.schema.snapshot();
+    let Some(meta) = snap.tables.get(&(ks.to_string(), table.to_string())) else {
+        return Err("the table is not in this node's schema".into());
+    };
+    if meta.is_system {
+        return Ok(None);
+    }
+    let members = state
+        .mode_controller
+        .token_ring()
+        .map(|ring| ferrosa_cluster::txn_fence::member_host_ids(&ring))
+        .unwrap_or_default();
+    Ok(Some(ferrosa_cluster::txn_fence::fence_state(
+        &meta.extensions,
+        &members,
+    )))
+}
+
+/// A closed fence's state, as the reason a waiting transaction gives up.
+fn fence_wait_reason(fence: &ferrosa_cluster::txn_fence::FenceState) -> String {
+    use ferrosa_cluster::txn_fence::FenceState;
+    match fence {
+        FenceState::Open => "the fence is open".into(),
+        FenceState::NoAdvisory => {
+            "the transaction advisory was proposed but has not been applied on this node".into()
+        }
+        FenceState::AwaitingMembers(hosts) => format!(
+            "{} node(s) have not applied the transaction advisory yet: {hosts:?}",
+            hosts.len()
+        ),
+        FenceState::AwaitingRepair => "every node applied the advisory; the repair that places \
+             every earlier write on a quorum has not completed"
+            .into(),
+    }
+}
+
+/// Hold a cluster transaction's read of `ks.table` until the table's
+/// transaction fence is open in this node's applied schema (ADR-025 point 10;
+/// `Ferrosa.Accord.CommitValidationCluster.repair_then_fence_strictly_serializable`).
+///
+/// A table without the advisory gets it: this proposes
+/// `transaction.advisory = 'true'` through the DDL path (Raft on a cluster),
+/// then waits, as for any closed fence, for every member to apply it and the
+/// repair to complete (stakeholder decision 2026-12-05, t_6e20e476). Fails
+/// loud with `TransactionFenceClosed` if the proposal fails or the fence is
+/// still closed after `wait`; the fence keeps opening in the background.
+async fn await_open_transaction_fence(
+    state: &SharedState,
+    ks: &str,
+    table: &str,
+    wait: std::time::Duration,
+) -> Result<(), CqlError> {
+    use ferrosa_cluster::txn_fence::{FenceState, TRANSACTION_FENCE_POLL};
+    let closed = |reason: String| CqlError::TransactionFenceClosed {
+        keyspace: ks.to_string(),
+        table: table.to_string(),
+        reason,
+    };
+    let polls = wait.as_millis() / TRANSACTION_FENCE_POLL.as_millis().max(1);
+    let mut proposed = false;
+    let mut last = FenceState::NoAdvisory;
+    // Bounded: one check per poll interval, then give up (Rule 2).
+    for attempt in 0..=polls {
+        match transaction_fence_state(state, ks, table).map_err(closed)? {
+            None | Some(FenceState::Open) => return Ok(()),
+            Some(FenceState::NoAdvisory) if !proposed => {
+                let op = ferrosa_cluster::txn_fence::advisory_op(&TableId::new(ks, table));
+                state.ddl_path.load_full().execute(op).await.map_err(|e| {
+                    closed(format!("proposing the transaction advisory failed: {e}"))
+                })?;
+                tracing::info!(keyspace = ks, table, "first cluster transaction on the table set its transaction advisory; waiting for the fence");
+                proposed = true;
+                continue;
+            }
+            Some(fence) => last = fence,
+        }
+        if attempt < polls {
+            tokio::time::sleep(TRANSACTION_FENCE_POLL).await;
+        }
+    }
+    Err(closed(format!(
+        "{} after waiting {} ms",
+        fence_wait_reason(&last),
+        wait.as_millis()
+    )))
 }
 
 /// The committer this node offers CQL transactions through, and the history its
@@ -3779,13 +4126,38 @@ async fn route_in_transaction(
             let Statement::Select(select) = inner else {
                 unreachable!("matched Statement::Select above");
             };
+            // A cluster transaction reads a table only through an open fence:
+            // before it, a write acknowledged at ONE may sit on one replica, and
+            // a read that misses it passes COMMIT's checks
+            // (`repairAfterRead_not_serializable`). Held before the read.
+            let accord_txn = matches!(
+                state.txn_registry.lock().snapshot_of(id, owner),
+                Some((_, crate::session::SnapshotOrigin::Accord))
+            );
+            if accord_txn {
+                let ks = resolve_keyspace(&select.keyspace, ctx.current_keyspace)?;
+                await_open_transaction_fence(
+                    state,
+                    ks,
+                    &select.table,
+                    ferrosa_cluster::txn_fence::TRANSACTION_FENCE_WAIT,
+                )
+                .await?;
+            }
             // The read is keyed EXACTLY as a staged write to the same row is
             // (`build_transaction_write`: the storage partition-key bytes).
             // A key of any other encoding never meets the write's, so the
             // commit would validate nothing: the lost update with a green
             // test (ADR-025).
             match transaction_read_of(state, ctx, select) {
-                Some(read) => state.txn_registry.lock().stage_read(id, owner, now, read)?,
+                Some(read) => {
+                    let proven = hold_read_row_to_snapshot(state, owner, id, &read)?;
+                    let mut registry = state.txn_registry.lock();
+                    registry.stage_read(id, owner, now, read)?;
+                    if !proven {
+                        registry.mark_unvalidated_read(id, owner);
+                    }
+                }
                 None => state.txn_registry.lock().mark_unvalidated_read(id, owner),
             }
             route(state, ctx, inner.clone()).await
@@ -3794,6 +4166,44 @@ async fn route_in_transaction(
             "only INSERT/UPDATE/DELETE/SELECT may be scoped with IN TRANSACTION".to_string(),
         )),
     }
+}
+
+/// `ReadReg` (ADR-025, CL-90; `Ferrosa.Accord.CommitValidation`): before a
+/// standalone transaction reads a row, raise the row's watermark to the
+/// transaction's snapshot, so a plain write stamped at or below the snapshot
+/// that lands after this read is refused instead of hiding behind the
+/// snapshot from COMMIT's data check. Returns `false` when a plain write was
+/// in flight on the row and may have been admitted against the old watermark:
+/// the read is then recorded as unvalidated, and COMMIT refuses beside a write.
+fn hold_read_row_to_snapshot(
+    state: &SharedState,
+    owner: &str,
+    id: crate::txn_registry::CqlTxnId,
+    read: &ferrosa_storage::accord::TransactionRead,
+) -> Result<bool, CqlError> {
+    use crate::session::SnapshotOrigin;
+    let Some((snapshot, SnapshotOrigin::Local)) = state.txn_registry.lock().snapshot_of(id, owner)
+    else {
+        // Accord: the cluster half of CL-90 is not built (t_f3a9ba6a). No
+        // snapshot: COMMIT refuses a read set without one.
+        return Ok(true);
+    };
+    let WritePath::Direct(engine) = &**state.write_path.load() else {
+        // The node left standalone mode: COMMIT refuses the origin mismatch.
+        return Ok(true);
+    };
+    let raised = engine
+        .raise_row_watermark(
+            &TableId::new(&read.keyspace, &read.table),
+            &read.key,
+            ferrosa_cluster::accord::local_commit::cell_timestamp(snapshot),
+        )
+        .map_err(|error| {
+            CqlError::ServerError(format!(
+                "could not hold the row this transaction reads to its snapshot: {error}"
+            ))
+        })?;
+    Ok(raised == ferrosa_storage::row_watermark::Raised::Proven)
 }
 
 /// Build a [`TransactionWrite`] from a DML statement and stage it under `id`. A
@@ -3857,23 +4267,8 @@ fn decode_agreed_row_to_map(
         .get(&(ks.to_string(), table.to_string()))
         .ok_or_else(|| CqlError::Invalid(format!("table {ks}.{table} not found")))?;
 
-    let all_col_names: Vec<String> = table_meta.columns.keys().cloned().collect();
-    let all_col_types: Vec<CqlType> = table_meta
-        .columns
-        .values()
-        .map(|c| resolve_col_type(&c.column_type, ks, schema))
-        .collect::<Result<Vec<_>, _>>()?;
-    let pk_indices: Vec<usize> = table_meta
-        .partition_key
-        .iter()
-        .filter_map(|name| table_meta.columns.get_index_of(name))
-        .collect();
-    let ck_indices: Vec<usize> = table_meta
-        .clustering_key
-        .iter()
-        .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
-        .collect();
-    let storage_to_table = storage_to_table_indices(table_meta);
+    let (all_col_names, all_col_types, pk_indices, ck_indices, storage_to_table) =
+        table_row_layout(schema, table_meta, ks)?;
 
     let rows: Vec<_> = mutation
         .rows
@@ -4373,6 +4768,159 @@ fn replica_write_error(state: &SharedState) -> Option<CqlError> {
     }
 }
 
+/// The "transactional table" advisory (ADR-025 point 10, FMEA CL-90): a
+/// plain write to a table carrying [`TRANSACTION_ADVISORY_EXTENSION`] must be
+/// acknowledged by replicas that intersect every quorum a transaction's read
+/// and COMMIT validation ask, or a write acknowledged by a replica those never
+/// asked escapes validation
+/// (`Ferrosa.Accord.CommitValidationCluster.oneWrite_not_serializable`).
+/// Returns the refusal for the first such write in `stmt`, `None` otherwise.
+///
+/// This is checked by EVERY coordinator, because the advisory is part of the
+/// schema each node holds (Raft-replicated on a cluster). It runs after the
+/// Accord (SERIAL) branch: a conditional write commits through Accord.
+///
+/// [`TRANSACTION_ADVISORY_EXTENSION`]: ferrosa_common::schema::TRANSACTION_ADVISORY_EXTENSION
+fn transactional_write_error(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    stmt: &Statement,
+) -> Option<CqlError> {
+    let (keyspace, table) = match stmt {
+        Statement::Insert(s) => (&s.keyspace, &s.table),
+        Statement::Update(s) => (&s.keyspace, &s.table),
+        Statement::Delete(s) => (&s.keyspace, &s.table),
+        Statement::Batch(batch) => {
+            return batch
+                .statements
+                .iter()
+                .find_map(|member| transactional_write_error(state, ctx, member));
+        }
+        _ => return None,
+    };
+    // An unresolvable keyspace is reported by the statement's own route.
+    let keyspace = resolve_keyspace(keyspace, ctx.current_keyspace).ok()?;
+    transactional_table_write_error(state, keyspace, table, ctx.consistency)
+}
+
+/// [`transactional_write_error`] for one target table.
+fn transactional_table_write_error(
+    state: &SharedState,
+    keyspace: &str,
+    table: &str,
+    consistency: ConsistencyLevel,
+) -> Option<CqlError> {
+    let snap = state.schema.snapshot();
+    let table_meta = snap
+        .tables
+        .get(&(keyspace.to_string(), table.to_string()))?;
+    if !ferrosa_common::schema::has_transaction_advisory(&table_meta.extensions) {
+        return None;
+    }
+    // Fail closed: an advisory table whose replication cannot be read has no
+    // quorum to check against, so the write is refused rather than admitted.
+    let strategy =
+        match snap.keyspaces.get(keyspace).map(|km| {
+            ferrosa_cluster::ring::strategy::ReplicationStrategy::try_from(&km.replication)
+        }) {
+            Some(Ok(strategy)) => strategy,
+            Some(Err(error)) => {
+                return Some(CqlError::Invalid(format!(
+                    "{keyspace}.{table} is a transactional table, but the replication of keyspace \
+                 {keyspace} cannot be read ({error}), so no write consistency can be shown to \
+                 meet QUORUM; refusing"
+                )))
+            }
+            None => {
+                return Some(CqlError::Invalid(format!(
+                "{keyspace}.{table} is a transactional table, but keyspace {keyspace} is not in \
+                 this node's schema; refusing"
+            )))
+            }
+        };
+    let reason = below_transactional_quorum(consistency, &strategy)?;
+    Some(CqlError::Invalid(format!(
+        "{keyspace}.{table} is a transactional table (a CQL transaction reads it), so a plain \
+         write to it must use QUORUM or stronger{}: {reason}. Retry at QUORUM",
+        if strategy
+            .dc_replication_factors()
+            .values()
+            .filter(|rf| **rf > 0)
+            .count()
+            > 1
+        {
+            " (QUORUM or EACH_QUORUM across data centres)"
+        } else {
+            ""
+        }
+    )))
+}
+
+/// Why `consistency` does not intersect every quorum of `strategy`, or `None`
+/// when it does (`Quorums.inter` in `Ferrosa.Accord.CommitValidationCluster`).
+///
+/// A level is strong enough when the replicas it waits for are a majority of
+/// all replicas: QUORUM, ALL, SERIAL, EACH_QUORUM (a majority in every data
+/// centre is a majority overall) and DC_QUORUM (it includes a node quorum),
+/// and ONE/TWO/THREE/LOCAL_* only when their count reaches that majority on a
+/// single data centre. Across data centres every LOCAL_* level is refused:
+/// two LOCAL_QUORUMs in different data centres share no replica.
+pub(crate) fn below_transactional_quorum(
+    consistency: ConsistencyLevel,
+    strategy: &ferrosa_cluster::ring::strategy::ReplicationStrategy,
+) -> Option<String> {
+    let total = strategy.replication_factor();
+    let quorum = total / 2 + 1;
+    let data_centres = strategy
+        .dc_replication_factors()
+        .values()
+        .filter(|rf| **rf > 0)
+        .count();
+    match consistency {
+        ConsistencyLevel::Quorum
+        | ConsistencyLevel::All
+        | ConsistencyLevel::Serial
+        | ConsistencyLevel::EachQuorum
+        | ConsistencyLevel::DcQuorum => None,
+        ConsistencyLevel::LocalQuorum
+        | ConsistencyLevel::LocalSerial
+        | ConsistencyLevel::LocalOne
+            if data_centres > 1 =>
+        {
+            Some(format!(
+                "{} waits for one data centre only, and the keyspace spans {data_centres}",
+                consistency_name(consistency)
+            ))
+        }
+        other => {
+            let waits_for = other.block_for(total);
+            (waits_for < quorum).then(|| {
+                format!(
+                    "{} waits for {waits_for} of {total} replicas, below the quorum of {quorum}",
+                    consistency_name(other)
+                )
+            })
+        }
+    }
+}
+
+/// The CQL spelling of a consistency level, for error messages.
+fn consistency_name(consistency: ConsistencyLevel) -> &'static str {
+    match consistency {
+        ConsistencyLevel::One => "ONE",
+        ConsistencyLevel::Two => "TWO",
+        ConsistencyLevel::Three => "THREE",
+        ConsistencyLevel::Quorum => "QUORUM",
+        ConsistencyLevel::All => "ALL",
+        ConsistencyLevel::LocalOne => "LOCAL_ONE",
+        ConsistencyLevel::LocalQuorum => "LOCAL_QUORUM",
+        ConsistencyLevel::EachQuorum => "EACH_QUORUM",
+        ConsistencyLevel::Serial => "SERIAL",
+        ConsistencyLevel::LocalSerial => "LOCAL_SERIAL",
+        ConsistencyLevel::DcQuorum => "DC_QUORUM",
+    }
+}
+
 fn replica_read_statement(statement: &Statement) -> bool {
     match statement {
         Statement::Select(_)
@@ -4515,6 +5063,10 @@ pub async fn route(
                 }
             }
         }
+    }
+
+    if let Some(error) = transactional_write_error(state, ctx, &stmt) {
+        return Err(error);
     }
 
     let result = match stmt {
@@ -5906,7 +6458,17 @@ pub async fn route_prepared_select_fast(
     s: &SelectStatement,
     bound_terms: &[Term],
 ) -> Option<Result<RouteResult, CqlError>> {
-    let outcome = route_prepared_select_fast_inner(state, ctx, s, bound_terms).await?;
+    route_prepared_select_fast_with_id(state, ctx, s, bound_terms, None).await
+}
+
+async fn route_prepared_select_fast_with_id(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    s: &SelectStatement,
+    bound_terms: &[Term],
+    id: Option<&[u8; 16]>,
+) -> Option<Result<RouteResult, CqlError>> {
+    let outcome = route_prepared_select_fast_inner(state, ctx, s, bound_terms, id).await?;
     // A corrupt stored cell names its table (CQL-Tcf7ca2cc).
     Some(outcome.map_err(|e| {
         let ks = s
@@ -5918,11 +6480,23 @@ pub async fn route_prepared_select_fast(
     }))
 }
 
+/// Prepared EXECUTE entry point retaining immutable storage mappings by plan ID.
+pub(crate) async fn route_prepared_select_fast_cached(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    s: &SelectStatement,
+    bound_terms: &[Term],
+    id: &[u8; 16],
+) -> Option<Result<RouteResult, CqlError>> {
+    route_prepared_select_fast_with_id(state, ctx, s, bound_terms, Some(id)).await
+}
+
 async fn route_prepared_select_fast_inner(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
     bound_terms: &[Term],
+    prepared_id: Option<&[u8; 16]>,
 ) -> Option<Result<RouteResult, CqlError>> {
     // `allow_filtering` is deliberately NOT disqualifying.
     //
@@ -6015,6 +6589,20 @@ async fn route_prepared_select_fast_inner(
             BorrowedResource::Table(ks, &s.table),
         )?;
 
+        // Reuse only schema-derived mappings. Visibility, authorization, bound
+        // values, and the partition itself are still evaluated for every request.
+        let layout = prepared_id
+            .and_then(|id| state.prepared_cache.select_layout(id, &snap, ks, &s.table))
+            .unwrap_or_else(|| {
+                let layout = Arc::new(crate::prepared::SelectStorageLayout::new(&snap, table_meta));
+                if let Some(id) = prepared_id {
+                    state
+                        .prepared_cache
+                        .cache_select_layout(*id, Arc::clone(&layout));
+                }
+                layout
+            });
+
         let mut bind_idx = 0usize;
         let mut pk_values_by_position: Vec<(i32, CqlValue)> =
             Vec::with_capacity(table_meta.partition_key.len());
@@ -6082,23 +6670,15 @@ async fn route_prepared_select_fast_inner(
             let body =
                 result::encode_rows_raw_with_writer(&col_names, &col_types, ks, &s.table, |emit| {
                     if let Some(partition) = partition.as_ref() {
-                        let pk_indices: Vec<usize> = table_meta
-                            .partition_key
-                            .iter()
-                            .filter_map(|name| table_meta.columns.get_index_of(name))
-                            .collect();
-                        let ck_indices: Vec<usize> = table_meta
-                            .clustering_key
-                            .iter()
-                            .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
-                            .collect();
-                        let storage_to_table = storage_to_table_indices(table_meta);
+                        let pk_indices = &layout.pk_indices;
+                        let ck_indices = &layout.ck_indices;
+                        let storage_to_table = &layout.storage_to_table;
                         bridge::write_partition_raw_rows_with_storage_mapping(
                             partition,
                             col_names.len(),
-                            &pk_indices,
-                            &ck_indices,
-                            &storage_to_table,
+                            pk_indices,
+                            ck_indices,
+                            storage_to_table,
                             emit,
                         );
                     }
@@ -6114,8 +6694,8 @@ async fn route_prepared_select_fast_inner(
         // (collection/UDT/vector) columns are projection barriers — those queries
         // fall through to the decoding path below rather than mix encodings.
         if let Some(partition) = partition.as_ref() {
-            let full_names: Vec<String> = table_meta.columns.keys().cloned().collect();
-            let projection = bridge::column_projection(&full_names, &col_names);
+            let full_names = &layout.full_names;
+            let projection = bridge::column_projection(full_names, &col_names);
             let mut projected: Vec<usize> = Vec::with_capacity(projection.len());
             let mut all_raw = true;
             for slot in &projection {
@@ -6137,17 +6717,9 @@ async fn route_prepared_select_fast_inner(
 
             if all_raw {
                 let take = limit.unwrap_or(i32::MAX).max(0) as usize;
-                let pk_indices: Vec<usize> = table_meta
-                    .partition_key
-                    .iter()
-                    .filter_map(|name| table_meta.columns.get_index_of(name))
-                    .collect();
-                let ck_indices: Vec<usize> = table_meta
-                    .clustering_key
-                    .iter()
-                    .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
-                    .collect();
-                let storage_to_table = storage_to_table_indices(table_meta);
+                let pk_indices = &layout.pk_indices;
+                let ck_indices = &layout.ck_indices;
+                let storage_to_table = &layout.storage_to_table;
                 let body = result::encode_rows_raw_with_writer(
                     &col_names,
                     &col_types,
@@ -6158,9 +6730,9 @@ async fn route_prepared_select_fast_inner(
                         bridge::write_partition_raw_rows_projected(
                             partition,
                             full_names.len(),
-                            &pk_indices,
-                            &ck_indices,
-                            &storage_to_table,
+                            pk_indices,
+                            ck_indices,
+                            storage_to_table,
                             &projected,
                             |row| {
                                 if emitted < take {
@@ -6178,32 +6750,24 @@ async fn route_prepared_select_fast_inner(
         }
 
         let rows = if let Some(partition) = partition {
-            let all_col_names: Vec<String> = table_meta.columns.keys().cloned().collect();
+            let all_col_names = &layout.full_names;
             let all_col_types: Vec<CqlType> = table_meta
                 .columns
                 .values()
                 .map(|c| resolve_col_type(&c.column_type, ks, &state.schema))
                 .collect::<Result<Vec<_>, _>>()?;
-            let pk_indices: Vec<usize> = table_meta
-                .partition_key
-                .iter()
-                .filter_map(|name| table_meta.columns.get_index_of(name))
-                .collect();
-            let ck_indices: Vec<usize> = table_meta
-                .clustering_key
-                .iter()
-                .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
-                .collect();
-            let storage_to_table = storage_to_table_indices(table_meta);
+            let pk_indices = &layout.pk_indices;
+            let ck_indices = &layout.ck_indices;
+            let storage_to_table = &layout.storage_to_table;
             let rows = bridge::partition_to_rows_with_storage_mapping(
                 &partition,
-                &all_col_names,
+                all_col_names,
                 &all_col_types,
-                &pk_indices,
-                &ck_indices,
-                &storage_to_table,
+                pk_indices,
+                ck_indices,
+                storage_to_table,
             )?;
-            let selected = select_columns(&rows, &all_col_names, &col_names);
+            let selected = select_columns(&rows, all_col_names, &col_names);
             if let Some(limit) = limit {
                 selected.into_iter().take(limit.max(0) as usize).collect()
             } else {
@@ -6822,6 +7386,11 @@ async fn route_select_user_table_inner(
         .get(&(ks.to_string(), s.table.clone()))
         .ok_or_else(|| CqlError::Invalid(format!("table {}.{} not found", ks, s.table)))?;
     validate_tuple_where_clauses(&s.where_clauses, table_meta)?;
+    if select_requests_fts_score(&s.columns) && !where_has_fts_match(&s.where_clauses) {
+        return Err(CqlError::Invalid(
+            "fts_score() is only valid with an fts_match predicate".to_string(),
+        ));
+    }
     let table_strategy = keyspace_strategy(&state.schema, ks);
 
     // ALLOW FILTERING is permitted, never rejected. The warning that used to
@@ -6952,22 +7521,19 @@ async fn route_select_user_table_inner(
         //     a `PagingState` continuation.
         // The result is NEVER truncated server-side: it is bounded only by
         // the query's own LIMIT (or delivered completely across pages).
-        let mut use_complete_stream = fts_limit.is_none();
-        let (fts_rows, fts_paging_state) = loop {
-            // Route the lookup through the write path so it scatter-gathers
-            // across the cluster. `fts_match` carries no partition key, so
-            // its hits span all token ranges; a coordinator-local lookup
-            // returned 0/1 depending on which node served the query
-            // (BUG-F-007 / t_0d08aa43). Standalone/pair resolve locally via
-            // the same calls.
+        let fts_score_columns = fts_score_projection(s);
+        // LIMIT queries use the bounded scored top-k. A no-LIMIT query that
+        // explicitly asks for scores materializes the complete scored match
+        // set; key-only no-LIMIT queries keep the bounded streaming path.
+        let mut use_complete_stream = fts_limit.is_none() && fts_score_columns.is_empty();
+        let (fts_rows, fts_row_doc_keys, fts_paging_state, matched_ranked) = loop {
             #[cfg(test)]
             FTS_MATCH_HIT_SET_FETCHES.with(|c| c.set(c.get() + 1));
-            // `matched` holds full-key document ids (partition + clustering),
-            // one per matching ROW. Read each distinct partition once, keep
-            // ONLY the rows whose full key actually matched — so non-matching
-            // clustering rows in a matched partition don't leak (t_da51e20c)
-            // — then post-filter.
-            let (matched, hit_set_complete): (std::collections::HashSet<Vec<u8>>, bool) =
+            // `matched` holds full-key document ids and their BM25 scores.
+            // LIMIT queries use the scored, globally merged top-k. The
+            // no-LIMIT streaming path remains key-only because scores are not
+            // part of the bounded streaming protocol.
+            let (mut matched, hit_set_complete): (Vec<(Vec<u8>, f64)>, bool) =
                 if use_complete_stream {
                     let mut rx = state
                         .write_path
@@ -6975,40 +7541,46 @@ async fn route_select_user_table_inner(
                         .fulltext_search_stream(&table_id, index_name, fts_query, &table_strategy)
                         .await
                         .map_err(|e| CqlError::Invalid(format!("fts_match search failed: {e}")))?;
-                    let mut matched: std::collections::HashSet<Vec<u8>> = Default::default();
+                    let mut matched: Vec<(Vec<u8>, f64)> = Vec::new();
                     while let Some(item) = rx.recv().await {
                         let batch = item.map_err(|e| {
                             CqlError::Invalid(format!("fts_match search failed: {e}"))
                         })?;
-                        matched.extend(batch);
+                        matched.extend(batch.into_iter().map(|key| (key, 0.0)));
                     }
                     (matched, true)
                 } else {
-                    let k = fts_limit.expect("bounded consult only runs with a LIMIT");
-                    let matching_pks = state
+                    let matches = state
                         .write_path
                         .load()
-                        .fulltext_search(&table_id, index_name, fts_query, Some(k), &table_strategy)
+                        .fulltext_search_scored(
+                            &table_id,
+                            index_name,
+                            fts_query,
+                            fts_limit,
+                            &table_strategy,
+                        )
                         .await
                         .map_err(|e| CqlError::Invalid(format!("fts_match search failed: {e}")))?;
-                    // Complete ⇔ no replica can have truncated its local hit
-                    // set: a replica truncates only when its local matches
-                    // exceed `k`, in which case it returns exactly `k` keys
-                    // and the union has at least that many.
-                    let complete = matching_pks.len() < k;
-                    (matching_pks.into_iter().collect(), complete)
+                    let complete = fts_limit.is_none_or(|k| matches.len() < k);
+                    (matches, complete)
                 };
 
-            // Distinct matched partitions in a DETERMINISTIC order (raw
-            // partition-key bytes). CQL promises no ordering for this arm, but
-            // the HashSet's arbitrary iteration order previously decided WHICH
-            // rows a LIMIT kept; sorting makes the LIMIT early-exit and the
-            // page continuation cursor reproducible. Legacy/malformed ids
-            // (e.g. a sidecar built before row-granular keys, pending rebuild)
-            // are skipped rather than misread.
+            // Deterministic rank order: score descending, doc key ascending.
+            matched.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut seen_doc_keys = std::collections::HashSet::new();
+            matched.retain(|(key, _)| seen_doc_keys.insert(key.clone()));
+            let doc_rank: std::collections::HashMap<Vec<u8>, usize> = matched
+                .iter()
+                .enumerate()
+                .map(|(rank, (key, _))| (key.clone(), rank))
+                .collect();
+
+            // Distinct matched partitions. Partition reads stay sorted for
+            // deterministic I/O; final row order is restored from doc_rank.
             let mut fts_partitions: Vec<Vec<u8>> = matched
                 .iter()
-                .filter_map(|doc_key| {
+                .filter_map(|(doc_key, _)| {
                     ferrosa_index::fulltext::keys::doc_key_partition(doc_key).map(<[u8]>::to_vec)
                 })
                 .collect();
@@ -7024,12 +7596,9 @@ async fn route_select_user_table_inner(
                 })
                 .collect();
 
-            // Each matched partition's matched clustering keys, so a hit in a
-            // wide partition (entity_store keeps a whole session in one) reads
-            // its own rows rather than the partition.
             let mut matched_rows: std::collections::HashMap<&[u8], Vec<&[u8]>> =
                 std::collections::HashMap::new();
-            for doc_key in &matched {
+            for (doc_key, _) in &matched {
                 if let (Some(pk), Some(ck)) = (
                     ferrosa_index::fulltext::keys::doc_key_partition(doc_key),
                     ferrosa_index::fulltext::keys::doc_key_clustering(doc_key),
@@ -7039,6 +7608,7 @@ async fn route_select_user_table_inner(
             }
 
             let mut fts_rows: Vec<Vec<Option<CqlValue>>> = Vec::new();
+            let mut fts_row_doc_keys: Vec<Vec<u8>> = Vec::new();
             let mut fts_paging_state: Option<Vec<u8>> = None;
             for (idx, pk) in pending.iter().enumerate() {
                 #[cfg(test)]
@@ -7062,14 +7632,19 @@ async fn route_select_user_table_inner(
                 if let Some(mut partition) = fetched {
                     #[cfg(test)]
                     FTS_MATCH_ROWS_FETCHED.with(|c| c.set(c.get() + partition.rows.len()));
-                    // Keep only the rows whose full key is in the FTS match set.
                     partition.rows.retain(|row| {
-                        matched.contains(&ferrosa_index::fulltext::keys::encode_doc_key(
-                            pk,
-                            &row.clustering,
-                        ))
+                        let doc_key =
+                            ferrosa_index::fulltext::keys::encode_doc_key(pk, &row.clustering);
+                        doc_rank.contains_key(&doc_key)
                     });
                     clustering_order.order_rows(&mut partition.rows);
+                    let mut row_doc_keys: Vec<Vec<u8>> = partition
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            ferrosa_index::fulltext::keys::encode_doc_key(pk, &row.clustering)
+                        })
+                        .collect();
                     let mut prows = bridge::partition_to_rows_with_storage_mapping(
                         &partition,
                         &all_col_names,
@@ -7078,9 +7653,9 @@ async fn route_select_user_table_inner(
                         &ck_indices,
                         &storage_to_table,
                     )?;
-                    // Post-filter: apply remaining (non-fts_match) WHERE predicates.
-                    filter_rows_by_select_predicates(
+                    filter_rows_and_doc_keys_by_select_predicates(
                         &mut prows,
+                        &mut row_doc_keys,
                         s,
                         &all_col_names,
                         &all_col_types,
@@ -7089,20 +7664,18 @@ async fn route_select_user_table_inner(
                         state,
                     )?;
                     fts_rows.append(&mut prows);
+                    fts_row_doc_keys.append(&mut row_doc_keys);
                 }
                 if let Some(limit) = fts_limit {
-                    // Only rows SURVIVING the post-filter count toward LIMIT; a
-                    // partition whose rows were all dropped keeps the loop reading.
-                    if fts_rows.len() >= limit {
-                        fts_rows.truncate(limit);
+                    // The scored top-k pass must inspect every matched
+                    // partition because the global rank order is restored
+                    // below. The complete-stream fallback, by contrast, walks
+                    // partitions in key order and can stop as soon as the
+                    // LIMIT is satisfied, matching the pre-score behavior.
+                    if use_complete_stream && fts_rows.len() >= limit {
                         break;
                     }
-                } else if fts_rows.len() >= fts_page_size {
-                    // Page complete. Partition-granular continuation: resume after
-                    // the last fully-delivered partition. A page may exceed
-                    // page_size by the tail of one wide partition (page_size is a
-                    // hint per the CQL protocol spec); the coordinator's resident
-                    // set stays ≈ one page + one partition.
+                } else if fts_score_columns.is_empty() && fts_rows.len() >= fts_page_size {
                     if idx + 1 < pending.len() {
                         fts_paging_state = Some(
                             crate::paging::PagingState {
@@ -7121,26 +7694,67 @@ async fn route_select_user_table_inner(
                 Some(limit)
                     if fts_rows.len() < limit && !hit_set_complete && !use_complete_stream =>
                 {
-                    // Post-filtering exhausted the bounded hit set before the
-                    // LIMIT was satisfied and more matches may exist — fall
-                    // back ONCE to the complete streamed match set. Bounded
-                    // everywhere by construction, so no re-consult loop.
-                    tracing::debug!(
-                        keyspace = ks,
-                        table = %s.table,
-                        limit,
-                        rows_surviving = fts_rows.len(),
-                        "fts_match: post-filter exhausted the bounded hit set — \
-                         falling back to the complete streamed match set"
-                    );
+                    if !fts_score_columns.is_empty() {
+                        return Err(CqlError::Invalid(
+                            "fts_score() with a post-filter that drops rows requires a complete \
+                             scored match set; remove the post-filter or use a larger LIMIT"
+                                .to_string(),
+                        ));
+                    }
                     use_complete_stream = true;
                 }
-                _ => break (fts_rows, fts_paging_state),
+                _ => break (fts_rows, fts_row_doc_keys, fts_paging_state, matched),
             }
         };
 
-        // Project to selected columns.
-        let selected_rows = select_columns(&fts_rows, &all_col_names, &col_names);
+        // Restore global BM25 order after partition-at-a-time reads.
+        let rank_by_key: std::collections::HashMap<&[u8], usize> = matched_ranked
+            .iter()
+            .enumerate()
+            .map(|(rank, (key, _))| (key.as_slice(), rank))
+            .collect();
+        let mut paired: Vec<(Vec<Option<CqlValue>>, Vec<u8>)> =
+            fts_rows.into_iter().zip(fts_row_doc_keys).collect();
+        paired.sort_by(|a, b| {
+            let rank_a = rank_by_key
+                .get(a.1.as_slice())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let rank_b = rank_by_key
+                .get(b.1.as_slice())
+                .copied()
+                .unwrap_or(usize::MAX);
+            rank_a.cmp(&rank_b).then_with(|| a.1.cmp(&b.1))
+        });
+        let (mut fts_rows, fts_row_doc_keys): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
+        if let Some(limit) = fts_limit {
+            fts_rows.truncate(limit);
+        }
+        let fts_row_doc_keys = &fts_row_doc_keys[..fts_rows.len()];
+
+        // Project to selected columns. `fts_score()` is a synthetic column
+        // appended to each row before the normal projection.
+        let selected_rows = if fts_score_columns.is_empty() {
+            select_columns(&fts_rows, &all_col_names, &col_names)
+        } else {
+            let mut augmented_names = all_col_names.clone();
+            for (_, display) in &fts_score_columns {
+                augmented_names.push(display.clone());
+            }
+            let score_by_key: std::collections::HashMap<&[u8], f64> = matched_ranked
+                .iter()
+                .map(|(key, score)| (key.as_slice(), *score))
+                .collect();
+            let mut augmented_rows = Vec::with_capacity(fts_rows.len());
+            for (mut row, doc_key) in fts_rows.into_iter().zip(fts_row_doc_keys) {
+                let score = score_by_key.get(doc_key.as_slice()).copied().unwrap_or(0.0);
+                for _ in &fts_score_columns {
+                    row.push(Some(CqlValue::Double(score.to_bits())));
+                }
+                augmented_rows.push(row);
+            }
+            select_columns(&augmented_rows, &augmented_names, &col_names)
+        };
         return Ok(SelectRawResult {
             column_names: col_names.to_vec(),
             column_types: col_types.to_vec(),
@@ -9737,6 +10351,15 @@ pub async fn route_prepared_insert_fast(
     if s.if_not_exists || s.columns.len() != s.values.len() {
         return None;
     }
+    // CL-90: the prepared fast path bypasses `route()`, so it checks the
+    // advisory itself. An unresolvable keyspace falls back to the generic path.
+    if let Ok(keyspace) = resolve_keyspace(&s.keyspace, ctx.current_keyspace) {
+        if let Some(error) =
+            transactional_table_write_error(state, keyspace, &s.table, ctx.consistency)
+        {
+            return Some(Err(error));
+        }
+    }
     if s.values
         .iter()
         .any(|term| !prepared_insert_term_fast_supported(term))
@@ -12237,6 +12860,7 @@ async fn route_create_table(
         is_system: false,
     };
 
+    refuse_server_only_extensions(&table_meta.extensions)?;
     // T-154a: refuse jsonb in key positions before any path (direct, pair or
     // Raft) sees the statement.
     state.schema.check_create_table_jsonb(&table_meta)?;
@@ -12655,7 +13279,11 @@ async fn route_alter_table(
     // must carry the CURRENT params with the patch merged on.
     let option_patch = crate::table_options::TableOptionPatch::parse(&s.table_options)?;
 
-    let extensions = s.extensions.map(|pairs| pairs.into_iter().collect());
+    let extensions: Option<HashMap<String, String>> =
+        s.extensions.map(|pairs| pairs.into_iter().collect());
+    if let Some(extensions) = &extensions {
+        refuse_server_only_extensions(extensions)?;
+    }
 
     let mut updates = TableUpdates {
         params: None,
@@ -14746,26 +15374,28 @@ fn build_column_info(
     ks: &str,
     schema: &Schema,
 ) -> Result<(Vec<String>, Vec<CqlType>), CqlError> {
-    // Check for Star
+    // `*` contributes every table column; additional function/column
+    // projections (e.g. `SELECT *, fts_score(body)`) are appended below.
     let has_star = select_columns
         .iter()
         .any(|c| matches!(c, SelectColumn::Star));
-    if has_star {
-        // Return all columns
-        let names: Vec<String> = table_meta.columns.keys().cloned().collect();
-        let types: Vec<CqlType> = table_meta
+    let mut names: Vec<String> = if has_star {
+        table_meta.columns.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let mut types: Vec<CqlType> = if has_star {
+        table_meta
             .columns
             .values()
             .map(|c| resolve_col_type(&c.column_type, ks, schema))
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok((names, types));
-    }
-
-    let mut names = Vec::new();
-    let mut types = Vec::new();
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     for sc in select_columns {
         match sc {
-            SelectColumn::Star => unreachable!(),
+            SelectColumn::Star => continue,
             // The aggregate node types the same result column the name-matched
             // arms below produced, from `kind` instead of a lowercased name.
             SelectColumn::Aggregate(call) => {
@@ -14808,6 +15438,14 @@ fn build_column_info(
                     }
                     "writetime" => (builtin_display_name, CqlType::Bigint),
                     "ttl" => (builtin_display_name, CqlType::Int),
+                    "fts_score" => {
+                        if args.len() != 1 {
+                            return Err(CqlError::Invalid(
+                                "fts_score() requires exactly one column argument".to_string(),
+                            ));
+                        }
+                        (builtin_display_name, CqlType::Double)
+                    }
                     "now" | "totimestamp" | "todate" | "currenttimestamp" => {
                         (builtin_display_name, CqlType::Timestamp)
                     }
@@ -18319,6 +18957,7 @@ fn term_has_udf_call(term: &Term) -> bool {
                     | "ttl"
                     | "token"
                     | "fts_match"
+                    | "fts_score"
             );
             if !is_builtin && !args.is_empty() {
                 return true;
@@ -18463,6 +19102,8 @@ mod tests {
     /// Rows written with legacy nanosecond Accord stamps (t_cf637b6e).
     mod legacy_ns;
     mod standalone_txn;
+    /// The transaction fence on a cluster (t_2ad8bdb5, t_c57e6b0f).
+    mod txn_fence;
 
     mod clustering_numeric_order;
     /// Declared `CLUSTERING ORDER BY (... DESC)` governs read order.
@@ -19202,6 +19843,210 @@ mod tests {
             _ => panic!("expected void result"),
         }
         assert_eq!(state.query_tracker.total_executed(), executed_before + 1);
+    }
+
+    #[tokio::test]
+    async fn prepared_select_storage_layout_projection_and_keyspace_isolation() {
+        let (state, _dir) = setup();
+        let auth = dev_auth();
+        let no_ks = None;
+        let admin = test_ctx(&auth, &no_ks);
+        for ks in ["layouta", "layoutb"] {
+            for cql in [
+                format!("CREATE KEYSPACE {ks} WITH replication = {{'class': 'SimpleStrategy', 'replication_factor': 1}}"),
+                format!("CREATE TABLE {ks}.t (id int PRIMARY KEY, name text, tags list<text>)"),
+                format!("INSERT INTO {ks}.t (id, name, tags) VALUES (7, '{ks}', ['one', 'two'])"),
+            ] {
+                route(&state, &admin, crate::parser::parse(&cql).unwrap()).await.unwrap();
+            }
+        }
+        for query in [
+            "SELECT name, id, name FROM t WHERE id = ?",
+            "SELECT tags, name FROM t WHERE id = ?",
+        ] {
+            let Statement::Select(select) = crate::parser::parse(query).unwrap() else {
+                panic!("SELECT")
+            };
+            let id = PreparedCache::compute_id(query);
+            let mut previous = None;
+            for ks in ["layouta", "layoutb", "layouta"] {
+                let keyspace = Some(ks.to_owned());
+                let ctx = test_ctx(&auth, &keyspace);
+                let bound = [Term::IntegerLiteral(7)];
+                for _ in 0..2 {
+                    let result =
+                        route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let uncached = route_prepared_select_fast(&state, &ctx, &select, &bound)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    match (result, uncached) {
+                        (RouteResult::Result(body), RouteResult::Result(expected)) => {
+                            assert_eq!(body, expected, "{query} in {ks}");
+                            if let Some((old_ks, old_body)) = previous.as_ref() {
+                                if *old_ks != ks {
+                                    assert_ne!(&body, old_body, "keyspaces have distinct values");
+                                }
+                            }
+                            previous = Some((ks, body));
+                        }
+                        _ => panic!("rows"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_select_storage_layout_does_not_cache_authorization() {
+        let (state, _dir) = lwt_authz_fixture().await;
+        let no_ks = None;
+        let reader = role_auth("rw_user");
+        let ctx = test_ctx(&reader, &no_ks);
+        let query = "SELECT v FROM lwtz.t WHERE k = ?";
+        let Statement::Select(select) = crate::parser::parse(query).unwrap() else {
+            panic!("SELECT")
+        };
+        let id = PreparedCache::compute_id(query);
+        let bound = [Term::IntegerLiteral(1)];
+        route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        // Denial with the SAME snapshot must bypass an already warm layout.
+        let denied_role = role_auth("mod_only");
+        let denied_ctx = test_ctx(&denied_role, &no_ks);
+        assert!(
+            route_prepared_select_fast_cached(&state, &denied_ctx, &select, &bound, &id)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let admin_auth = dev_auth();
+        let admin = test_ctx(&admin_auth, &no_ks);
+        route(
+            &state,
+            &admin,
+            crate::parser::parse("REVOKE SELECT ON lwtz.t FROM rw_user").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_select_storage_layout_reuses_and_invalidates() {
+        let (state, _dir) = setup();
+        let current_keyspace = Some("layoutcache".to_owned());
+        let auth = dev_auth();
+        let ctx = test_ctx(&auth, &current_keyspace);
+        for cql in [
+            "CREATE KEYSPACE layoutcache WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
+            "CREATE TABLE layoutcache.t (id int PRIMARY KEY, name text)",
+            "INSERT INTO layoutcache.t (id, name) VALUES (7, 'seven')",
+        ] {
+            route(&state, &ctx, crate::parser::parse(cql).unwrap()).await.unwrap();
+        }
+        let query = "SELECT * FROM t WHERE id = ?";
+        let Statement::Select(select) = crate::parser::parse(query).unwrap() else {
+            panic!("SELECT")
+        };
+        let id = PreparedCache::compute_id(query);
+        let bound = [Term::IntegerLiteral(7)];
+        let first_result = route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let first_body = match first_result {
+            RouteResult::Result(body) => body,
+            _ => panic!("rows"),
+        };
+        let uncached = route_prepared_select_fast(&state, &ctx, &select, &bound)
+            .await
+            .unwrap()
+            .unwrap();
+        match uncached {
+            RouteResult::Result(body) => assert_eq!(body, first_body),
+            _ => panic!("rows"),
+        }
+        let snapshot = state.schema.snapshot();
+        let first = state
+            .prepared_cache
+            .select_layout(&id, &snapshot, "layoutcache", "t")
+            .expect("cached mapping");
+        route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = state
+            .prepared_cache
+            .select_layout(&id, &snapshot, "layoutcache", "t")
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "execution must borrow the same mappings"
+        );
+        assert!(state
+            .prepared_cache
+            .select_layout(&id, &snapshot, "different", "t")
+            .is_none());
+        assert!(state
+            .prepared_cache
+            .select_layout(&id, &snapshot, "layoutcache", "different")
+            .is_none());
+        route(
+            &state,
+            &ctx,
+            crate::parser::parse("INSERT INTO layoutcache.t (id, name) VALUES (7, 'changed')")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let changed_result = route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        match changed_result {
+            RouteResult::Result(body) => {
+                assert_ne!(body, first_body, "row values must not be cached")
+            }
+            _ => panic!("rows"),
+        }
+        route(
+            &state,
+            &ctx,
+            crate::parser::parse("ALTER TABLE layoutcache.t ADD extra text").unwrap(),
+        )
+        .await
+        .unwrap();
+        let changed = state.schema.snapshot();
+        assert!(state
+            .prepared_cache
+            .select_layout(&id, &changed, "layoutcache", "t")
+            .is_none());
+        route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let third = state
+            .prepared_cache
+            .select_layout(&id, &changed, "layoutcache", "t")
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(third.full_names.iter().any(|name| name == "extra"));
+        assert_eq!(
+            first.full_names.len(),
+            2,
+            "old borrowers retain their immutable mapping"
+        );
     }
 
     #[tokio::test]
@@ -28263,6 +29108,133 @@ mod tests {
         route_select_user_table(state, ctx, ks, &s)
             .await
             .unwrap_or_else(|e| panic!("{cql}: {e:?}"))
+    }
+
+    #[tokio::test]
+    async fn fts_score_projects_bm25_and_preserves_rank_order() {
+        let (state, _dir) = setup();
+        let ctx = RequestContext {
+            auth: &dev_auth(),
+            current_keyspace: &None,
+            consistency: ConsistencyLevel::One,
+            serial_consistency: None,
+            paging: crate::paging::PagingParams::default(),
+            client_address: String::new(),
+            protocol_version: 4,
+        };
+        for cql in [
+            "CREATE KEYSPACE fscore WITH REPLICATION = \
+             {'class': 'SimpleStrategy', 'replication_factor': '1'}",
+            "CREATE TABLE fscore.docs (id int PRIMARY KEY, body text)",
+            "CREATE INDEX docs_fts ON fscore.docs (body) USING 'fulltext'",
+            "INSERT INTO fscore.docs (id, body) VALUES (1, 'rust rust rust')",
+            "INSERT INTO fscore.docs (id, body) VALUES (2, 'rust database')",
+            "INSERT INTO fscore.docs (id, body) VALUES (3, 'rust')",
+        ] {
+            let stmt = crate::parser::parse(cql).unwrap();
+            route(&state, &ctx, stmt)
+                .await
+                .unwrap_or_else(|e| panic!("{cql}: {e:?}"));
+        }
+        state
+            .engine
+            .flush(&ferrosa_storage::TableId::new("fscore", "docs"))
+            .unwrap();
+
+        let raw = fts_select_raw(
+            &state,
+            &ctx,
+            "fscore",
+            "SELECT id, fts_score(body) AS score FROM fscore.docs \
+             WHERE body = fts_match('rust') LIMIT 10",
+        )
+        .await;
+        assert_eq!(raw.column_names, vec!["id", "score"]);
+        assert_eq!(raw.column_types, vec![CqlType::Int, CqlType::Double]);
+        let ids: Vec<i32> = raw
+            .rows
+            .iter()
+            .map(|row| match row.first() {
+                Some(Some(CqlValue::Int(id))) => *id,
+                other => panic!("expected id, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids.first(), Some(&1), "highest term frequency ranks first");
+        let scores: Vec<f64> = raw
+            .rows
+            .iter()
+            .map(|row| match row.get(1) {
+                Some(Some(CqlValue::Double(bits))) => f64::from_bits(*bits),
+                other => panic!("expected score, got {other:?}"),
+            })
+            .collect();
+        assert!(scores.iter().all(|score| score.is_finite()));
+        assert!(
+            scores.windows(2).all(|pair| pair[0] >= pair[1]),
+            "fts_score must be BM25 descending: {scores:?}"
+        );
+
+        // The key-only projection must use the same BM25 order.
+        let key_only = fts_select_raw(
+            &state,
+            &ctx,
+            "fscore",
+            "SELECT id FROM fscore.docs WHERE body = fts_match('rust') LIMIT 10",
+        )
+        .await;
+        assert_eq!(fts_row_ids(&key_only), ids);
+
+        let unbounded = fts_select_raw(
+            &state,
+            &ctx,
+            "fscore",
+            "SELECT id, fts_score(body) AS score FROM fscore.docs \
+             WHERE body = fts_match('rust')",
+        )
+        .await;
+        assert_eq!(
+            unbounded.rows.len(),
+            3,
+            "no-LIMIT scored query returns all rows"
+        );
+        let unbounded_scores: Vec<f64> = unbounded
+            .rows
+            .iter()
+            .map(|row| match row.get(1) {
+                Some(Some(CqlValue::Double(bits))) => f64::from_bits(*bits),
+                other => panic!("expected score, got {other:?}"),
+            })
+            .collect();
+        assert!(
+            unbounded_scores.windows(2).all(|pair| pair[0] >= pair[1]),
+            "no-LIMIT scores must be BM25 descending: {unbounded_scores:?}"
+        );
+
+        // Repeating the query must return identical rows and scores.
+        let again = fts_select_raw(
+            &state,
+            &ctx,
+            "fscore",
+            "SELECT id, fts_score(body) AS score FROM fscore.docs \
+             WHERE body = fts_match('rust') LIMIT 10",
+        )
+        .await;
+        assert_eq!(again.rows, raw.rows);
+
+        let err = match route(
+            &state,
+            &ctx,
+            crate::parser::parse("SELECT fts_score(body) FROM fscore.docs").unwrap(),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("fts_score without fts_match must be rejected"),
+        };
+        assert!(
+            err.to_string().contains("fts_score"),
+            "unexpected error: {err}"
+        );
     }
 
     /// Seed `ks.docs` with `n` single-row partitions whose bodies all match

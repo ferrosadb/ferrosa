@@ -1,5 +1,5 @@
-//! Last revised: 2026-10-23
-//! Last changed: Add worker-owned sequential chunk buffers without cache locks.
+//! Last revised: 2026-12-04
+//! Last changed: Use component readers directly and borrow a descriptor per point read.
 //! Correctness: Cached/scan parity, CRC, truncation and compaction tests.
 //!
 //! SSTableReader -- compose all components into a single read interface.
@@ -16,13 +16,13 @@ use crate::bloom::BloomFilter;
 use crate::checksum::{self, ChunkCrcTable};
 use crate::compression::CompressionInfo;
 use crate::data::DataReader;
-use crate::io::{CachedReadAt, ReadAt};
+use crate::io::ReadAt;
 use crate::partition_index::{PartitionIndex, PartitionLookup};
 use crate::row_index::{lookup_clustering_in_entry, RowIndex};
 use crate::statistics::{read_statistics, ClusteringRowOrder, SerializationHeader};
 use crate::types::Partition;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const DEFAULT_DECOMPRESSED_CHUNK_CACHE_ENTRIES: usize = 128;
 const CHUNK_CACHE_ENTRY_OVERHEAD_BYTES: usize = 64;
@@ -96,101 +96,171 @@ fn resolve_cache_value(value: Option<&str>, default: usize, max: usize) -> (usiz
     }
 }
 
-/// LRU cache with both a count cap and an estimated resident-byte cap. The
-/// 64-byte per-entry charge covers key/value handles and hash/LRU metadata;
-/// allocator overhead and Arcs held by callers are outside this cache budget.
+/// Immutable while published. Each slot's allocation is reused only after
+/// `Arc::get_mut` proves that no reader can still observe it.
 struct ChunkEntry {
-    bytes: Arc<Vec<u8>>,
-    last_used: std::sync::atomic::AtomicU64,
+    key: usize,
+    bytes: Option<Arc<Vec<u8>>>,
 }
 
-type ChunkEntries = std::collections::HashMap<usize, Arc<ChunkEntry>>;
-
-struct ChunkCacheState {
-    entries: ChunkEntries,
-    resident_bytes: usize,
-}
-
+/// Bounded direct-mapped cache. Slots and entry headers are allocated at open;
+/// hits share bytes, and admissions move ownership into an exclusively owned
+/// header. Contended slots bypass admission rather than blocking a database read.
+/// Collision replacement replaces global LRU; the OS cannot cache decompressed
+/// bytes, so retain this bounded cache rather than repeating decompression.
 struct ChunkCache {
-    inner: Mutex<ChunkCacheState>,
-    published: arc_swap::ArcSwap<ChunkEntries>,
-    clock: std::sync::atomic::AtomicU64,
-    max_entries: usize,
+    resident: Option<crate::resident_cache::chunks::CacheHandle>,
+    slots: Box<[arc_swap::ArcSwapOption<ChunkEntry>]>,
+    resident_bytes: std::sync::atomic::AtomicUsize,
+    eviction_hand: std::sync::atomic::AtomicUsize,
     max_bytes: usize,
 }
 
 impl ChunkCache {
+    fn for_reader() -> Result<Self> {
+        // Explicit legacy overrides retain their old per-reader semantics.
+        // The process-wide override wins if both kinds are configured.
+        if std::env::var_os("FERROSA_STORAGE_CACHE_BYTES").is_none()
+            && [
+                "FERROSA_SSTABLE_CHUNK_CACHE_ENTRIES",
+                "FERROSA_SSTABLE_CHUNK_CACHE_BYTES",
+            ]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            return Ok(Self::new(ChunkCacheConfig::from_env()));
+        }
+        let mut cache = Self::new(ChunkCacheConfig {
+            max_entries: 0,
+            max_bytes: 0,
+        });
+        cache.resident = Some(crate::resident_cache::global()?.handle());
+        Ok(cache)
+    }
+
     fn new(config: ChunkCacheConfig) -> Self {
         Self {
-            inner: Mutex::new(ChunkCacheState {
-                entries: ChunkEntries::new(),
-                resident_bytes: 0,
-            }),
-            published: arc_swap::ArcSwap::from_pointee(ChunkEntries::new()),
-            clock: std::sync::atomic::AtomicU64::new(0),
-            max_entries: config.max_entries,
+            resident: None,
+            slots: (0..config
+                .max_entries
+                .min(config.max_bytes / CHUNK_CACHE_ENTRY_OVERHEAD_BYTES))
+                .map(|_| {
+                    arc_swap::ArcSwapOption::from(Some(Arc::new(ChunkEntry {
+                        key: 0,
+                        bytes: None,
+                    })))
+                })
+                .collect(),
+            resident_bytes: std::sync::atomic::AtomicUsize::new(0),
+            eviction_hand: std::sync::atomic::AtomicUsize::new(0),
             max_bytes: config.max_bytes,
         }
     }
 
-    fn touch(&self, entry: &ChunkEntry) -> Arc<Vec<u8>> {
-        entry.last_used.fetch_max(
-            self.clock.fetch_add(1, Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        Arc::clone(&entry.bytes)
+    fn get(&self, key: &usize) -> Option<Arc<Vec<u8>>> {
+        let slot = self.slots.get(key.checked_rem(self.slots.len())?)?;
+        let guard = slot.load();
+        let entry = guard.as_ref()?;
+        (entry.key == *key)
+            .then(|| entry.bytes.as_ref().map(Arc::clone))
+            .flatten()
     }
 
-    fn get(&self, key: &usize) -> Option<Arc<Vec<u8>>> {
-        self.published
-            .load()
-            .get(key)
-            .map(|entry| self.touch(entry))
+    fn release_bytes(&self, entry: &mut ChunkEntry) {
+        if let Some(bytes) = entry.bytes.take() {
+            self.resident_bytes
+                .fetch_sub(chunk_cache_charge(bytes.len()), Ordering::AcqRel);
+        }
+    }
+
+    fn evict(&self, index: usize) {
+        let slot = &self.slots[index];
+        let Some(mut entry) = slot.swap(None) else {
+            return;
+        };
+        if let Some(owned) = Arc::get_mut(&mut entry) {
+            self.release_bytes(owned);
+        }
+        slot.store(Some(entry));
+    }
+
+    fn reserve(&self, charge: usize) -> bool {
+        self.resident_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+                current
+                    .checked_add(charge)
+                    .filter(|&next| next <= self.max_bytes)
+            })
+            .is_ok()
     }
 
     fn insert(&self, key: usize, chunk: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
         let charge = chunk_cache_charge(chunk.len());
-        if charge > self.max_bytes {
+        if charge > self.max_bytes || self.slots.is_empty() {
             return chunk;
         }
-        let mut state = self.inner.lock().expect("sstable chunk cache poisoned");
-        if let Some(existing) = state.entries.get(&key) {
-            return self.touch(existing);
+        if let Some(existing) = self.get(&key) {
+            return existing;
         }
-        while state.entries.len() >= self.max_entries
-            || state
-                .resident_bytes
-                .checked_add(charge)
-                .is_none_or(|resident| resident > self.max_bytes)
-        {
-            let victim = state
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
-                .map(|(key, _)| *key);
-            let Some(victim) = victim else {
-                break;
-            };
-            if let Some(evicted) = state.entries.remove(&victim) {
-                state.resident_bytes = state
-                    .resident_bytes
-                    .saturating_sub(chunk_cache_charge(evicted.bytes.len()));
+        let index = key % self.slots.len();
+        let slot = &self.slots[index];
+        let Some(mut entry) = slot.swap(None) else {
+            return chunk;
+        };
+        // A racing reader may retain the evicted header. Never mutate shared
+        // data or allocate a replacement: restore it and skip this admission.
+        if let Some(owned) = Arc::get_mut(&mut entry) {
+            self.release_bytes(owned);
+            let mut reserved = self.reserve(charge);
+            for _ in 0..self.slots.len() {
+                if reserved {
+                    break;
+                }
+                let victim = self.eviction_hand.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+                self.evict(victim);
+                reserved = self.reserve(charge);
+            }
+            if reserved {
+                owned.key = key;
+                owned.bytes = Some(Arc::clone(&chunk));
             }
         }
-        state.resident_bytes += charge;
-        state.entries.insert(
-            key,
-            Arc::new(ChunkEntry {
-                bytes: Arc::clone(&chunk),
-                last_used: std::sync::atomic::AtomicU64::new(
-                    self.clock.fetch_add(1, Ordering::Relaxed),
-                ),
-            }),
-        );
-        let previous = self.published.swap(Arc::new(state.entries.clone()));
-        drop(state);
-        drop(previous);
+        slot.store(Some(entry));
         chunk
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| {
+                slot.load()
+                    .as_ref()
+                    .is_some_and(|entry| entry.bytes.is_some())
+            })
+            .count()
+    }
+}
+
+/// Development-only access to the actual chunk cache for allocation/criterion probes.
+#[cfg(feature = "test-support")]
+pub struct ChunkCacheProbe(ChunkCache);
+#[cfg(feature = "test-support")]
+impl ChunkCacheProbe {
+    /// Construct the legacy per-reader cache for explicit legacy overrides.
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self(ChunkCache::new(ChunkCacheConfig {
+            max_entries,
+            max_bytes,
+        }))
+    }
+    /// Move shared immutable bytes into the cache; never clone their contents.
+    pub fn insert(&self, key: usize, bytes: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+        self.0.insert(key, bytes)
+    }
+    /// Return shared immutable bytes, if resident.
+    pub fn get(&self, key: usize) -> Option<Arc<Vec<u8>>> {
+        self.0.get(&key)
     }
 }
 
@@ -225,6 +295,26 @@ fn read_compressed_chunk_into<R: ReadAt>(
     compressed: &mut Vec<u8>,
     chunk: &mut Vec<u8>,
 ) -> Result<()> {
+    let (_, size) = compressed_chunk_extent(ci, compressed_file_len, chunk_index)?;
+    compressed.resize(size, 0);
+    chunk.resize(ci.chunk_length, 0);
+    let written = read_compressed_chunk_to(
+        data,
+        ci,
+        compressed_file_len,
+        chunk_index,
+        compressed,
+        chunk,
+    )?;
+    chunk.truncate(written);
+    Ok(())
+}
+
+fn compressed_chunk_extent(
+    ci: &CompressionInfo,
+    compressed_file_len: u64,
+    chunk_index: usize,
+) -> Result<(u64, usize)> {
     let Some(&chunk_offset) = ci.chunk_offsets.get(chunk_index) else {
         return Err(ferrosa_common::Error::InvalidData(format!(
             "compressed chunk index {chunk_index} out of bounds"
@@ -263,9 +353,24 @@ fn read_compressed_chunk_into<R: ReadAt>(
         ));
     }
 
-    compressed.resize(chunk_size, 0);
-    data.read_exact_at(compressed, chunk_offset)?;
+    Ok((chunk_offset, chunk_size))
+}
 
+fn read_compressed_chunk_to<R: ReadAt>(
+    data: &R,
+    ci: &CompressionInfo,
+    compressed_file_len: u64,
+    chunk_index: usize,
+    compressed: &mut [u8],
+    chunk: &mut [u8],
+) -> Result<usize> {
+    let (chunk_offset, chunk_size) = compressed_chunk_extent(ci, compressed_file_len, chunk_index)?;
+    if compressed.len() != chunk_size || chunk.len() != ci.chunk_length {
+        return Err(ferrosa_common::Error::InvalidData(
+            "chunk buffer length mismatch".into(),
+        ));
+    }
+    data.read_exact_at(compressed, chunk_offset)?;
     let payload_len = chunk_size - std::mem::size_of::<u32>();
     let payload = &compressed[..payload_len];
     if matches!(ci.compression, crate::compression::Compression::Lz4) {
@@ -296,9 +401,7 @@ fn read_compressed_chunk_into<R: ReadAt>(
         )));
     }
 
-    chunk.resize(ci.chunk_length, 0);
     let written = ci.compression.decompress_into(payload, chunk)?;
-    chunk.truncate(written);
     let chunk_start = u64::try_from(chunk_index)
         .ok()
         .and_then(|index| index.checked_mul(ci.chunk_length as u64))
@@ -308,13 +411,13 @@ fn read_compressed_chunk_into<R: ReadAt>(
             ))
         })?;
     let max_len = ci.data_length.saturating_sub(chunk_start);
-    if chunk.len() as u64 > max_len.min(ci.chunk_length as u64) {
+    if written as u64 > max_len.min(ci.chunk_length as u64) {
         return Err(ferrosa_common::Error::InvalidData(format!(
             "decompressed chunk {chunk_index} length {} exceeds expected bound",
-            chunk.len()
+            written
         )));
     }
-    Ok(())
+    Ok(written)
 }
 
 /// Test seam for the offset-fuzz target. This is absent from normal builds and
@@ -330,11 +433,45 @@ pub fn fuzz_read_compressed_chunk<R: ReadAt>(
     read_compressed_chunk(data, ci, compressed_file_len, chunk_index)
 }
 
+#[derive(Clone)]
+enum ChunkBytes {
+    Native(crate::resident_cache::arena::ReadBuffer),
+    Legacy(Arc<Vec<u8>>),
+}
+impl std::ops::Deref for ChunkBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Native(bytes) => bytes.as_ref(),
+            Self::Legacy(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+// Operation-scoped ownership makes returned slices valid without extending a
+// temporary cache lease's lifetime or copying into the scalar decoder scratch.
+fn pinned_chunk_view(
+    first: &std::sync::OnceLock<(usize, ChunkBytes)>,
+    index: usize,
+    start: usize,
+    len: usize,
+    load: impl FnOnce() -> Result<ChunkBytes>,
+) -> Result<Option<&[u8]>> {
+    if first.get().is_none() {
+        let _ = first.set((index, load()?));
+    }
+    Ok(first
+        .get()
+        .filter(|(key, _)| *key == index)
+        .and_then(|(_, bytes)| start.checked_add(len).and_then(|end| bytes.get(start..end))))
+}
+
 struct ChunkedCompressedData<'a, R: ReadAt> {
     data: &'a R,
     ci: &'a CompressionInfo,
     compressed_file_len: u64,
     cache: &'a ChunkCache,
+    first: std::sync::OnceLock<(usize, ChunkBytes)>,
 }
 
 impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
@@ -349,12 +486,45 @@ impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
             ci,
             compressed_file_len: data.len()?,
             cache,
+            first: std::sync::OnceLock::new(),
         })
     }
 
-    fn chunk(&self, chunk_index: usize) -> Result<Arc<Vec<u8>>> {
+    fn chunk(&self, chunk_index: usize) -> Result<ChunkBytes> {
+        if let Some((_, bytes)) = self.first.get().filter(|(key, _)| *key == chunk_index) {
+            return Ok(bytes.clone());
+        }
+        if let Some(cache) = &self.cache.resident {
+            if let Some(bytes) = cache.load(chunk_index, self.ci.chunk_length, |output| {
+                let (_, size) =
+                    compressed_chunk_extent(self.ci, self.compressed_file_len, chunk_index)?;
+                if let Ok(Some(mut input)) = cache.scratch(size) {
+                    read_compressed_chunk_to(
+                        self.data,
+                        self.ci,
+                        self.compressed_file_len,
+                        chunk_index,
+                        input.as_mut(),
+                        output,
+                    )
+                } else {
+                    // A pinned/full pool still permits a bounded uncached read.
+                    let mut input = vec![0; size];
+                    read_compressed_chunk_to(
+                        self.data,
+                        self.ci,
+                        self.compressed_file_len,
+                        chunk_index,
+                        &mut input,
+                        output,
+                    )
+                }
+            })? {
+                return Ok(ChunkBytes::Native(bytes));
+            }
+        }
         if let Some(chunk) = self.cache.get(&chunk_index) {
-            return Ok(chunk);
+            return Ok(ChunkBytes::Legacy(chunk));
         }
 
         let chunk = Arc::new(read_compressed_chunk(
@@ -364,11 +534,27 @@ impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
             chunk_index,
         )?);
 
-        Ok(self.cache.insert(chunk_index, chunk))
+        Ok(ChunkBytes::Legacy(self.cache.insert(chunk_index, chunk)))
     }
 }
 
 impl<R: ReadAt> ReadAt for ChunkedCompressedData<'_, R> {
+    fn read_exact_slice<'a>(&'a self, scratch: &'a mut [u8], offset: u64) -> Result<&'a [u8]> {
+        if scratch.is_empty() {
+            return Ok(scratch);
+        }
+        let size = self.ci.chunk_length;
+        let index = (offset / size as u64) as usize;
+        let start = (offset % size as u64) as usize;
+        if let Some(view) = pinned_chunk_view(&self.first, index, start, scratch.len(), || {
+            self.chunk(index)
+        })? {
+            return Ok(view);
+        }
+        self.read_exact_at(scratch, offset)?;
+        Ok(scratch)
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         if buf.is_empty() || offset >= self.ci.data_length {
             return Ok(0);
@@ -407,6 +593,7 @@ struct ChunkedUncompressedData<'a, R: ReadAt> {
     table: &'a ChunkCrcTable,
     data_len: u64,
     cache: &'a ChunkCache,
+    first: std::sync::OnceLock<(usize, ChunkBytes)>,
 }
 
 impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
@@ -426,12 +613,16 @@ impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
             table,
             data_len,
             cache,
+            first: std::sync::OnceLock::new(),
         })
     }
 
-    fn chunk(&self, chunk_index: usize) -> Result<Arc<Vec<u8>>> {
+    fn chunk(&self, chunk_index: usize) -> Result<ChunkBytes> {
+        if let Some((_, bytes)) = self.first.get().filter(|(key, _)| *key == chunk_index) {
+            return Ok(bytes.clone());
+        }
         if let Some(chunk) = self.cache.get(&chunk_index) {
-            return Ok(chunk);
+            return Ok(ChunkBytes::Legacy(chunk));
         }
 
         let Some(&expected_crc) = self.table.crcs.get(chunk_index) else {
@@ -442,6 +633,18 @@ impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
         let chunk_size = self.table.chunk_size as u64;
         let chunk_offset = chunk_index as u64 * chunk_size;
         let this_chunk_len = (self.data_len - chunk_offset).min(chunk_size) as usize;
+        if let Some(cache) = &self.cache.resident {
+            if let Some(bytes)=cache.load(chunk_index,this_chunk_len,|output| {
+                self.data.read_exact_at(output,chunk_offset)?;
+                let actual_crc=crc32fast::hash(output);
+                if actual_crc!=expected_crc {
+                    return Err(ferrosa_common::Error::InvalidData(format!(
+                        "CRC.db mismatch at Data.db chunk offset {chunk_offset}: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+                    )));
+                }
+                Ok(output.len())
+            })? { return Ok(ChunkBytes::Native(bytes)); }
+        }
         let mut bytes = vec![0u8; this_chunk_len];
         self.data.read_exact_at(&mut bytes, chunk_offset)?;
         let actual_crc = crc32fast::hash(&bytes);
@@ -452,11 +655,27 @@ impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
         }
 
         let chunk = Arc::new(bytes);
-        Ok(self.cache.insert(chunk_index, chunk))
+        Ok(ChunkBytes::Legacy(self.cache.insert(chunk_index, chunk)))
     }
 }
 
 impl<R: ReadAt> ReadAt for ChunkedUncompressedData<'_, R> {
+    fn read_exact_slice<'a>(&'a self, scratch: &'a mut [u8], offset: u64) -> Result<&'a [u8]> {
+        if scratch.is_empty() {
+            return Ok(scratch);
+        }
+        let size = self.table.chunk_size as usize;
+        let index = (offset / size as u64) as usize;
+        let start = (offset % size as u64) as usize;
+        if let Some(view) = pinned_chunk_view(&self.first, index, start, scratch.len(), || {
+            self.chunk(index)
+        })? {
+            return Ok(view);
+        }
+        self.read_exact_at(scratch, offset)?;
+        Ok(scratch)
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         if buf.is_empty() || offset >= self.data_len {
             return Ok(0);
@@ -611,6 +830,15 @@ enum ReadSource<'a, R: ReadAt> {
 }
 
 impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
+    fn read_exact_slice<'a>(&'a self, scratch: &'a mut [u8], offset: u64) -> Result<&'a [u8]> {
+        match self {
+            Self::Scan(d) => d.read_exact_slice(scratch, offset),
+            Self::Compressed(d) => d.read_exact_slice(scratch, offset),
+            Self::Verified(d) => d.read_exact_slice(scratch, offset),
+            Self::Raw(d) => d.read_exact_slice(scratch, offset),
+        }
+    }
+
     fn validate_range(&self, offset: u64, len: usize) -> Result<()> {
         match self {
             Self::Scan(d) => d.validate_range(offset, len),
@@ -663,7 +891,7 @@ const PARTITION_TOKEN_SUMMARY_MAX_ENTRIES: usize = 65_536;
 
 /// Composes all SSTable component readers into a single read interface.
 pub struct SSTableReader<R: ReadAt> {
-    partition_index: PartitionIndex<CachedReadAt<R>>,
+    partition_index: PartitionIndex<R>,
     index_bounds_are_byte_comparable: bool,
     bloom_filter: BloomFilter,
     compression_info: Option<CompressionInfo>,
@@ -694,7 +922,7 @@ pub struct SSTableReader<R: ReadAt> {
     /// generation rather than once per call to `verify_digest`.
     digest_missing_warned: AtomicBool,
     #[allow(dead_code)]
-    rows: CachedReadAt<R>,
+    rows: R,
     /// Lazily-populated sorted list of partition start offsets in
     /// `data`. Built by walking the data file once via
     /// `DataReader::read_partition_count` (no cell decode, only row
@@ -754,13 +982,14 @@ impl<R: ReadAt> SSTableReader<R> {
             header.max_timestamp,
         );
 
-        let partition_index = PartitionIndex::open(CachedReadAt::new(components.partitions)?)?;
+        let partition_index = PartitionIndex::open(components.partitions)?;
         let index_bounds_are_byte_comparable =
             crate::byte_comparable::decode(partition_index.smallest_key()).is_ok()
                 && crate::byte_comparable::decode(partition_index.largest_key()).is_ok();
-        let rows = CachedReadAt::new(components.rows)?;
+        // Validate the immutable component at open, without a pass-through cache wrapper.
+        components.rows.len()?;
+        let rows = components.rows;
 
-        let cache_config = ChunkCacheConfig::from_env();
         Ok(SSTableReader {
             partition_index,
             index_bounds_are_byte_comparable,
@@ -769,9 +998,9 @@ impl<R: ReadAt> SSTableReader<R> {
             stored: header,
             header: normalised_header,
             data: components.data,
-            decompressed_chunks: ChunkCache::new(cache_config),
+            decompressed_chunks: ChunkCache::for_reader()?,
             crc_table: None,
-            verified_uncompressed_chunks: ChunkCache::new(cache_config),
+            verified_uncompressed_chunks: ChunkCache::for_reader()?,
             digest: None,
             crc_missing_warned: AtomicBool::new(false),
             digest_missing_warned: AtomicBool::new(false),
@@ -893,15 +1122,20 @@ impl<R: ReadAt> SSTableReader<R> {
     /// SSTable predating T-011, or one opened without
     /// [`Self::load_crc_table`], must keep working.
     fn data_source(&self) -> Result<ReadSource<'_, R>> {
+        self.data_source_with(&self.data)
+    }
+
+    /// Preserve decompression and checksum caches while borrowing a session reader.
+    fn data_source_with<'a, T: ReadAt>(&'a self, data: &'a T) -> Result<ReadSource<'a, T>> {
         if let Some(ref ci) = self.compression_info {
             Ok(ReadSource::Compressed(ChunkedCompressedData::new(
-                &self.data,
+                data,
                 ci,
                 &self.decompressed_chunks,
             )?))
         } else if let Some(ref table) = self.crc_table {
             Ok(ReadSource::Verified(ChunkedUncompressedData::new(
-                &self.data,
+                data,
                 table,
                 &self.verified_uncompressed_chunks,
             )?))
@@ -912,7 +1146,7 @@ impl<R: ReadAt> SSTableReader<R> {
                      checksum-verified (old SSTable predating T-011, or CRC.db not loaded)"
                 );
             }
-            Ok(ReadSource::Raw(&self.data))
+            Ok(ReadSource::Raw(data))
         }
     }
 
@@ -1062,7 +1296,9 @@ impl<R: ReadAt> SSTableReader<R> {
 
         let data_position = match lookup {
             PartitionLookup::RowIndex { position } => {
-                let entry = RowIndex::read_entry(&self.rows, position)?;
+                let entry = self
+                    .rows
+                    .with_read_session(|reader| RowIndex::read_entry(reader, position))?;
                 entry.data_position
             }
             PartitionLookup::DataDirect { position } => position,
@@ -1073,16 +1309,18 @@ impl<R: ReadAt> SSTableReader<R> {
         // an uncompressed-offset view that decompresses only addressed
         // chunks; for uncompressed tables with a loaded CRC.db, verify each
         // chunk as it is read.
-        let source = self.data_source()?;
-        if self.rows_need_resort() {
-            return self.read_resorted_partition(&source, data_position, None, row_limit);
-        }
-        let mut data_reader = DataReader::new(&source, &self.stored, data_position);
-        if row_limit > 0 {
-            data_reader.read_partition_prefix_rows(row_limit)
-        } else {
-            data_reader.read_partition_limited_rows(0)
-        }
+        self.data.with_read_session(|data| {
+            let source = self.data_source_with(data)?;
+            if self.rows_need_resort() {
+                return self.read_resorted_partition(&source, data_position, None, row_limit);
+            }
+            let mut data_reader = DataReader::new(&source, &self.stored, data_position);
+            if row_limit > 0 {
+                data_reader.read_partition_prefix_rows(row_limit)
+            } else {
+                data_reader.read_partition_limited_rows(0)
+            }
+        })
     }
 
     /// Read a whole partition of a clustering-order version 1 file whose rows
@@ -2257,7 +2495,7 @@ mod tests {
         let mut initial = [0u8; 14];
         source.read_exact_at(&mut initial, 0).unwrap();
         assert_eq!(initial, *b"verified bytes");
-        let writer = cache.inner.lock().unwrap();
+        let writer = cache.slots[1].swap(None);
         let (tx, rx) = crossbeam_channel::bounded(1);
         let job = {
             let cache = cache.clone();
@@ -2269,7 +2507,7 @@ mod tests {
             })
         };
         let actual = rx.recv_timeout(std::time::Duration::from_secs(1));
-        drop(writer);
+        cache.slots[1].store(writer);
         job.join().unwrap();
         assert_eq!(
             actual.expect("verified chunk hit waited for cache writer"),
@@ -2286,9 +2524,9 @@ mod tests {
         for key in 0..DEFAULT_DECOMPRESSED_CHUNK_CACHE_ENTRIES {
             cache.insert(key, Arc::new(vec![0; 64 * 1024]));
         }
-        assert_eq!(cache.inner.lock().unwrap().entries.len(), 128);
+        assert_eq!(cache.entry_count(), 128);
         assert_eq!(
-            cache.inner.lock().unwrap().resident_bytes,
+            cache.resident_bytes.load(Ordering::Acquire),
             DEFAULT_CHUNK_CACHE_BUDGET_BYTES
         );
     }
@@ -2301,10 +2539,10 @@ mod tests {
         });
         cache.insert(1, Arc::new(vec![1; 80]));
         cache.insert(2, Arc::new(vec![2; 80]));
-        assert_eq!(cache.inner.lock().unwrap().entries.len(), 1);
+        assert_eq!(cache.entry_count(), 1);
         assert!(cache.get(&1).is_none());
         assert!(cache.get(&2).is_some());
-        assert!(cache.inner.lock().unwrap().resident_bytes <= cache.max_bytes);
+        assert!(cache.resident_bytes.load(Ordering::Acquire) <= cache.max_bytes);
 
         let cache = ChunkCache::new(ChunkCacheConfig {
             max_entries: 2,
@@ -2313,7 +2551,7 @@ mod tests {
         cache.insert(1, Arc::new(vec![1; 1]));
         cache.insert(2, Arc::new(vec![2; 1]));
         cache.insert(3, Arc::new(vec![3; 1]));
-        assert_eq!(cache.inner.lock().unwrap().entries.len(), 2);
+        assert_eq!(cache.entry_count(), 2);
         assert!(cache.get(&1).is_none());
         assert!(cache.get(&2).is_some());
         assert!(cache.get(&3).is_some());
@@ -2327,8 +2565,96 @@ mod tests {
         });
         let chunk = Arc::new(vec![0; 100]);
         assert!(Arc::ptr_eq(&cache.insert(1, Arc::clone(&chunk)), &chunk));
-        assert_eq!(cache.inner.lock().unwrap().entries.len(), 0);
-        assert_eq!(cache.inner.lock().unwrap().resident_bytes, 0);
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(cache.resident_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn chunk_cache_preallocation_is_bounded_by_the_byte_budget() {
+        let cache = ChunkCache::new(ChunkCacheConfig {
+            max_entries: usize::MAX,
+            max_bytes: 200,
+        });
+        assert_eq!(cache.slots.len(), 200 / CHUNK_CACHE_ENTRY_OVERHEAD_BYTES);
+        let disabled = ChunkCache::new(ChunkCacheConfig {
+            max_entries: 0,
+            max_bytes: 1024,
+        });
+        assert!(disabled.get(&0).is_none());
+        let bytes = Arc::new(vec![1]);
+        assert!(Arc::ptr_eq(&disabled.insert(0, Arc::clone(&bytes)), &bytes));
+    }
+
+    #[test]
+    fn chunk_cache_moves_shared_bytes_and_preserves_evicted_readers() {
+        let cache = ChunkCache::new(ChunkCacheConfig {
+            max_entries: 1,
+            max_bytes: 1024,
+        });
+        let first = Arc::new(vec![1; 80]);
+        cache.insert(1, Arc::clone(&first));
+        let held = cache.get(&1).unwrap();
+        let replacement = Arc::new(vec![2; 80]);
+        cache.insert(2, Arc::clone(&replacement));
+        assert!(Arc::ptr_eq(&held, &first));
+        assert_eq!(held.as_slice(), &[1; 80]);
+        assert!(cache.get(&1).is_none());
+        assert!(Arc::ptr_eq(&cache.get(&2).unwrap(), &replacement));
+    }
+
+    #[test]
+    fn chunk_cache_never_mutates_a_header_borrowed_by_a_reader() {
+        let cache = ChunkCache::new(ChunkCacheConfig {
+            max_entries: 1,
+            max_bytes: 1024,
+        });
+        cache.insert(1, Arc::new(vec![1; 80]));
+        let held = cache.slots[0].load_full().unwrap();
+        cache.insert(2, Arc::new(vec![2; 80]));
+        assert_eq!(held.key, 1);
+        assert_eq!(held.bytes.as_ref().unwrap().as_slice(), &[1; 80]);
+        assert!(
+            cache.get(&2).is_none(),
+            "contended admission must bypass, not allocate"
+        );
+        drop(held);
+        cache.insert(2, Arc::new(vec![2; 80]));
+        assert!(cache.get(&2).is_some());
+    }
+
+    #[test]
+    fn chunk_cache_concurrent_admission_keeps_keys_bytes_and_budget_consistent() {
+        let cache = Arc::new(ChunkCache::new(ChunkCacheConfig {
+            max_entries: 16,
+            max_bytes: 1024,
+        }));
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let cache = Arc::clone(&cache);
+                scope.spawn(move || {
+                    for step in 0..2000 {
+                        let key = (worker * 17 + step) % 64;
+                        cache.insert(key, Arc::new(vec![key as u8; 64]));
+                        if let Some(bytes) = cache.get(&key) {
+                            assert_eq!(bytes.as_slice(), &[key as u8; 64]);
+                        }
+                        assert!(cache.resident_bytes.load(Ordering::Acquire) <= 1024);
+                    }
+                });
+            }
+        });
+        let sum: usize = cache
+            .slots
+            .iter()
+            .map(|slot| {
+                slot.load()
+                    .as_ref()
+                    .and_then(|entry| entry.bytes.as_ref())
+                    .map_or(0, |bytes| chunk_cache_charge(bytes.len()))
+            })
+            .sum();
+        assert_eq!(sum, cache.resident_bytes.load(Ordering::Acquire));
+        assert!(cache.entry_count() <= 16);
     }
 
     // -----------------------------------------------------------------------
@@ -2744,6 +3070,7 @@ mod tests {
         data: Vec<u8>,
         max_read_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
         bytes_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        sessions: std::sync::Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl CountingReadAt {
@@ -2752,6 +3079,7 @@ mod tests {
                 data,
                 max_read_end: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 bytes_read: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                sessions: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             }
         }
 
@@ -2765,6 +3093,12 @@ mod tests {
     }
 
     impl crate::io::ReadAt for CountingReadAt {
+        fn with_read_session<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+            self.sessions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            read(self)
+        }
+
         fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
             let n = self.data.read_at(buf, offset)?;
             self.bytes_read
@@ -2832,6 +3166,7 @@ mod tests {
         let data = CountingReadAt::new(data_bytes);
         let data_probe = data.clone();
         let partitions = CountingReadAt::new(build_partition_index(&[(&dk, 0)]));
+        let index_probe = partitions.clone();
         let rows = CountingReadAt::new(Vec::new());
         let filter = build_bloom_filter(&[&dk]);
         let stats = build_statistics(header);
@@ -2852,6 +3187,18 @@ mod tests {
             .expect("wide partition should exist");
 
         assert_eq!(partition.rows.len(), 1);
+        assert_eq!(
+            data_probe
+                .sessions
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            index_probe
+                .sessions
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
         assert!(
             data_probe.max_read_end() < data_len / 4,
             "point lookup LIMIT 1 must not walk the unreturned wide-partition tail; read_end={} data_len={}",
@@ -2862,6 +3209,49 @@ mod tests {
 
     #[test]
     fn compressed_get_partition_limited_rows_reads_only_needed_chunks() {
+        compressed_point_read_cache_case(false);
+    }
+
+    #[test]
+    fn resident_verified_chunk_borrows_slices_without_copying_into_scratch() {
+        let data = CountingReadAt::new(vec![0x52; 8192]);
+        let table = ChunkCrcTable {
+            chunk_size: 4096,
+            crcs: vec![crc32fast::hash(&vec![0x52; 4096]); 2],
+        };
+        let native = crate::resident_cache::ResidentCache::new(256 * 1024).unwrap();
+        let mut cache = ChunkCache::new(ChunkCacheConfig {
+            max_entries: 0,
+            max_bytes: 0,
+        });
+        cache.resident = Some(native.handle());
+        let source = ChunkedUncompressedData::new(&data, &table, &cache).unwrap();
+        let mut scratch = [0xcc; 8];
+        let view = source.read_exact_slice(&mut scratch, 16).unwrap();
+        let held = source.chunk(0).unwrap();
+        assert_eq!(
+            view.as_ptr(),
+            held[16..].as_ptr(),
+            "return a slice of the pinned immutable chunk"
+        );
+        assert_eq!(view, &[0x52; 8]);
+        assert_eq!(
+            scratch, [0xcc; 8],
+            "native slice must leave caller scratch untouched"
+        );
+        let before = data.bytes_read();
+        source.read_exact_slice(&mut scratch, 32).unwrap();
+        assert_eq!(data.bytes_read(), before);
+        source.read_exact_at(&mut scratch, 4092).unwrap();
+        assert_eq!(scratch, [0x52; 8], "cross-chunk fallback remains correct");
+    }
+
+    #[test]
+    fn resident_compressed_point_read_uses_native_cache_and_avoids_backing_reads() {
+        compressed_point_read_cache_case(true);
+    }
+
+    fn compressed_point_read_cache_case(native: bool) {
         use crate::compression::Compression;
         use crate::types::{DeletionTime, LivenessInfo, Row};
         use crate::writer::{SSTableWriter, WriteOptions};
@@ -2930,7 +3320,11 @@ mod tests {
                 statistics: output.statistics,
             };
 
-            let reader = SSTableReader::open(components).unwrap();
+            let native_cache = crate::resident_cache::ResidentCache::new(256 * 1024).unwrap();
+            let mut reader = SSTableReader::open(components).unwrap();
+            if native {
+                reader.decompressed_chunks.resident = Some(native_cache.handle());
+            }
             let partition = reader
                 .get_partition_limited_rows(&dk, 1)
                 .unwrap()
@@ -2955,6 +3349,15 @@ mod tests {
                 bytes_after_first_read,
                 "{name} second read should hit the decompressed chunk cache"
             );
+            if native {
+                let stats = native_cache.stats();
+                assert!(
+                    stats.loads > 0,
+                    "production decoder must load row bytes into native cache"
+                );
+                assert!(stats.hits > 0, "second read must use native cache");
+                assert!(stats.mapped_bytes <= stats.capacity_bytes);
+            }
         }
     }
 
@@ -4291,6 +4694,33 @@ mod tests {
             err.to_string().contains("Digest.crc32 mismatch"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn resident_uncompressed_point_read_avoids_backing_reads_after_verification() {
+        let (dk, output) = build_wide_uncompressed_output(512);
+        let crc = output.crc.clone().unwrap();
+        let data = CountingReadAt::new(output.data);
+        let probe = data.clone();
+        let mut reader = SSTableReader::open(SSTableComponents {
+            data,
+            partitions: CountingReadAt::new(output.partitions),
+            rows: CountingReadAt::new(output.rows),
+            filter: output.filter,
+            compression_info: output.compression_info,
+            statistics: output.statistics,
+        })
+        .unwrap();
+        reader.load_crc_table(&crc).unwrap();
+        let native = crate::resident_cache::ResidentCache::new(256 * 1024).unwrap();
+        reader.verified_uncompressed_chunks.resident = Some(native.handle());
+        let first = reader.get_partition_limited_rows(&dk, 1).unwrap().unwrap();
+        let before = probe.bytes_read();
+        let next = reader.get_partition_limited_rows(&dk, 1).unwrap().unwrap();
+        assert_eq!(first.rows[0].clustering, next.rows[0].clustering);
+        assert_eq!(probe.bytes_read(), before);
+        assert!(native.stats().loads > 0);
+        assert!(native.stats().hits > 0);
     }
 
     #[test]

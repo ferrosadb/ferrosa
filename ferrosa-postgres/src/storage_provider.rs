@@ -264,6 +264,22 @@ fn rel_schema_for(col_names: &[String], col_types: &[CqlType]) -> RelSchema {
     RelSchema::new(columns)
 }
 
+/// Apply the table's column-type markers ([`crate::pg_types::table_column_type`]) to a
+/// schema built from CQL types: a `timestamptz` column is typed `TimestampTz` (OID 1184)
+/// though its cells are CQL `timestamp`. A marker that cannot apply is a load error.
+fn with_column_type_markers(
+    meta: &TableMetadata,
+    mut schema: RelSchema,
+) -> Result<RelSchema, LoadError> {
+    for i in 0..schema.columns.len() {
+        let base = crate::pg_types::for_column_type(schema.columns[i].ty);
+        let pg = crate::pg_types::table_column_type(meta, &schema.columns[i].name, base)
+            .map_err(|e| LoadError::Storage(e.to_string()))?;
+        schema.columns[i].ty = pg.column_type;
+    }
+    Ok(schema)
+}
+
 /// Column indices (into the declared-order column list) that form the partition
 /// key, in partition-key order. Mirrors `router::decode_agreed_row_to_map`.
 fn pk_indices(meta: &TableMetadata) -> Vec<usize> {
@@ -1023,7 +1039,7 @@ pub(crate) async fn load_table_with_overlay(
         .map(|c| ferrosa_row_bridge::parse_cql_type_in_keyspace(&c.column_type, keyspace, schema))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| LoadError::Storage(format!("failed to resolve column type: {e}")))?;
-    let rel_schema = rel_schema_for(&col_names, &col_types);
+    let rel_schema = with_column_type_markers(meta, rel_schema_for(&col_names, &col_types))?;
     let pk_idx = pk_indices(meta);
     let ck_idx = ck_indices(meta);
     let storage_to_table = storage_to_table_indices(meta);

@@ -5,6 +5,7 @@
 //! thread pools, or compaction fan-in. Invalid and non-Unicode values are logged
 //! at ERROR and fall back to the documented default.
 
+//! Last revised: 2026-12-05. Last changed: Retain verified pages and prefer buffered compaction through a tunable shared OS cache.
 use std::env;
 use std::sync::OnceLock;
 
@@ -58,7 +59,7 @@ const MIN_SSTABLE_ZSTD_LEVEL: i32 = -7;
 const MAX_SSTABLE_ZSTD_LEVEL: i32 = 22;
 
 /// Validated knobs that affect flush/compaction throughput and bounded memory.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct StorageRuntimeTuning {
     pub max_automatic_flushes_per_poll: usize,
     pub max_compaction_inputs_per_task: usize,
@@ -69,6 +70,8 @@ pub(crate) struct StorageRuntimeTuning {
     pub max_auto_compaction_parallelism: usize,
     pub max_flush_parallelism: usize,
     pub digest_read_chunk_bytes: usize,
+    /// Keep verified SSTable pages available to buffered readers.
+    pub page_cache_enabled: bool,
     /// Compaction pipeline depth and the planner backpressure threshold.
     pub compaction_pipeline: CompactionPipelineTuning,
     /// SSTable compression codec/level applied when a table schema does not
@@ -81,8 +84,8 @@ pub(crate) struct StorageRuntimeTuning {
 /// SSTable compression defaults applied when a table schema does not select a
 /// codec or a zstd level.
 ///
-/// Grouped into their own `Copy` type so `StorageRuntimeTuning` stays under the
-/// p0-oom-audit `copy-derive-large-type` field-count threshold.
+/// This small value is copied when applying the codec settings to a new writer;
+/// the containing runtime configuration is shared by reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SstableCompressionTuning {
     pub kind: SstableCompressionKind,
@@ -104,9 +107,8 @@ pub(crate) enum SstableCompressionKind {
 
 /// Compaction pipeline queue depths and the planner backpressure threshold.
 ///
-/// Grouped into their own `Copy` type so `StorageRuntimeTuning` stays under the
-/// p0-oom-audit `copy-derive-large-type` field-count threshold, rather than
-/// carrying a waiver for the pipeline knobs it accumulated.
+/// This small value carries the worker-pool settings together; the containing
+/// runtime configuration is shared by reference.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CompactionPipelineTuning {
     pub task_queue_capacity_per_worker: usize,
@@ -117,10 +119,27 @@ pub(crate) struct CompactionPipelineTuning {
 
 static TUNING: OnceLock<StorageRuntimeTuning> = OnceLock::new();
 
+fn parse_page_cache_value(value: Option<&str>) -> Result<bool, &'static str> {
+    match value {
+        None | Some("1" | "true" | "on" | "yes") => Ok(true),
+        Some("0" | "false" | "off" | "no") => Ok(false),
+        Some(_) => Err("expected 1/true/on/yes or 0/false/off/no"),
+    }
+}
+
 impl StorageRuntimeTuning {
     fn from_env() -> Self {
         let defaults = Self::default();
         Self {
+            page_cache_enabled: match env::var("FERROSA_STORAGE_PAGE_CACHE") {
+                Ok(value) => parse_page_cache_value(Some(&value)),
+                Err(env::VarError::NotPresent) => parse_page_cache_value(None),
+                Err(env::VarError::NotUnicode(_)) => Err("value is not Unicode"),
+            }
+            .unwrap_or_else(|error| {
+                tracing::error!(error, "invalid FERROSA_STORAGE_PAGE_CACHE; using default");
+                defaults.page_cache_enabled
+            }),
             max_automatic_flushes_per_poll: read_usize(
                 "FERROSA_MAX_AUTOMATIC_FLUSHES_PER_POLL",
                 defaults.max_automatic_flushes_per_poll,
@@ -218,6 +237,7 @@ impl StorageRuntimeTuning {
 impl Default for StorageRuntimeTuning {
     fn default() -> Self {
         Self {
+            page_cache_enabled: true,
             max_automatic_flushes_per_poll: DEFAULT_MAX_AUTOMATIC_FLUSHES_PER_POLL,
             max_compaction_inputs_per_task: DEFAULT_MAX_COMPACTION_INPUTS_PER_TASK,
             max_scheduled_tables_per_poll: DEFAULT_MAX_SCHEDULED_TABLES_PER_POLL,
@@ -392,6 +412,22 @@ fn parse_sstable_compression_env(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_cache_defaults_retain_verified_pages() {
+        assert!(super::StorageRuntimeTuning::default().page_cache_enabled);
+    }
+
+    #[test]
+    fn page_cache_configuration_supports_explicit_opt_out_and_rejects_typos() {
+        for value in [None, Some("1"), Some("true"), Some("on"), Some("yes")] {
+            assert_eq!(super::parse_page_cache_value(value), Ok(true));
+        }
+        for value in ["0", "false", "off", "no"] {
+            assert_eq!(super::parse_page_cache_value(Some(value)), Ok(false));
+        }
+        assert!(super::parse_page_cache_value(Some("tru")).is_err());
+        assert!(super::parse_page_cache_value(Some("")).is_err());
+    }
     use super::*;
     use std::ffi::OsString;
 

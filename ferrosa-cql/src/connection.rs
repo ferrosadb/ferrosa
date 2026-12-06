@@ -1,8 +1,8 @@
 //! Module: Per-connection CQL native-protocol handler.
 //! Correctness: Correct when protocol state transitions, prepared metadata, and bound-value
-//! substitution preserve the CQL wire contract for every accepted opcode.
-//! Last revised: 2026-09-16
-//! Last changed: Begin v5 framing after AUTHENTICATE on auth-enabled connections.
+//! substitution preserve the CQL wire contract, and bounded admission can pause input while responses drain.
+//! Last revised: 2026-12-04
+//! Last changed: Default to connection backpressure with STARTUP overload rejection as an opt-in.
 //!
 //! Per-connection CQL protocol handler.
 //!
@@ -318,6 +318,15 @@ enum ConnectionPhase {
     Ready,
 }
 
+/// Per-connection settings committed by a successful STARTUP. Compression is
+/// installed on the codec after READY; overload policy remains fixed for the
+/// connection. Pausing reads is the default; clients can opt into rejection.
+#[derive(Debug, Default)]
+struct NegotiatedOptions {
+    pending_compression: Option<Compression>,
+    throw_on_overload: bool,
+}
+
 /// RAII guard that deregisters a connection from the tracker on drop.
 ///
 /// This ensures the connection is always removed from the tracker, even if
@@ -353,8 +362,9 @@ impl Drop for ResultCursorOwnerGuard {
 /// disconnects, an error occurs, or the idle timeout fires.
 ///
 /// In-flight request limiting: a semaphore bounds the number of concurrent
-/// requests being processed. When the limit is reached, new requests receive
-/// ERROR(Overloaded) without consuming a permit.
+/// requests being processed. At capacity, the default is to stop polling socket
+/// input while still draining responses. STARTUP THROW_ON_OVERLOAD=1 (or true)
+/// opts into ERROR(Overloaded) without consuming a permit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_connection<S>(
     stream: S,
@@ -403,7 +413,7 @@ pub(crate) async fn handle_connection<S>(
     // Per-connection BEGIN/COMMIT transaction buffer (shared across this
     // connection's concurrent in-flight requests; transactions are serialized).
     let conn_txn = std::sync::Arc::new(ConnTxnShim::from_env());
-    let mut pending_compression: Option<Compression> = None;
+    let mut negotiated = NegotiatedOptions::default();
     let mut client_protocol_version: u8 = 4; // default; updated from STARTUP frame
     let mut response_version: u8 = VERSION_RESPONSE; // default v4 until negotiated
 
@@ -434,10 +444,29 @@ pub(crate) async fn handle_connection<S>(
         // response channel can remain continuously ready; always preferring it
         // starves reads of new client frames, including PREPARE cache misses
         // that drivers issue during workload ramp-up.
+        // Only this loop acquires request permits. Disabling input before
+        // polling the codec prevents an extra request or waiting handler from
+        // being materialized at capacity. Response/event handling stays live:
+        // responses own the permits that release this pause.
+        let can_read_input = !matches!(phase, ConnectionPhase::Ready)
+            || negotiated.throw_on_overload
+            || in_flight.available_permits() > 0;
         let frame_or_push = tokio::select! {
             Some(resp) = resp_rx.recv() => FrameOrPush::Response(resp),
+            // A cancelled/panicked handler can return its permit without
+            // sending a response. This stack-owned waiter makes that release
+            // wake the reader too; it never reserves a waiting request.
+            capacity = in_flight.acquire(), if !can_read_input => {
+                match capacity {
+                    Ok(permit) => {
+                        drop(permit);
+                        FrameOrPush::CapacityAvailable
+                    }
+                    Err(_) => break,
+                }
+            }
             // M11: idle timeout — drop connection if no frame arrives within IDLE_TIMEOUT.
-            result = timeout(IDLE_TIMEOUT, framed.next()) => {
+            result = timeout(IDLE_TIMEOUT, framed.next()), if can_read_input => {
                 match result {
                     Ok(Some(Ok(frame))) => FrameOrPush::ClientFrame(frame),
                     Ok(Some(Err(CqlError::ProtocolVersionMismatch { requested, supported }))) => {
@@ -485,6 +514,7 @@ pub(crate) async fn handle_connection<S>(
         };
 
         match frame_or_push {
+            FrameOrPush::CapacityAvailable => continue,
             FrameOrPush::Response(resp) => {
                 // Apply any keyspace mutation that the spawned handler
                 // observed (e.g. a `USE` statement). Mutations land here in
@@ -717,7 +747,7 @@ pub(crate) async fn handle_connection<S>(
 
                 // Inline path: handshake phases and rare Ready opcodes
                 // (Prepare, Register, Options). Keeps mutable connection
-                // state (`phase`, `auth_context`, `pending_compression`)
+                // state (`phase`, `auth_context`, `negotiated`)
                 // owned by the main loop.
                 let _permit = acquired_permit;
 
@@ -740,7 +770,7 @@ pub(crate) async fn handle_connection<S>(
                         &state,
                         auth_disabled,
                         &maybe_frame,
-                        &mut pending_compression,
+                        &mut negotiated,
                         peer,
                         task_pool.clone(),
                         &conn_txn,
@@ -815,7 +845,7 @@ pub(crate) async fn handle_connection<S>(
                             opcode,
                             Opcode::Ready | Opcode::Authenticate | Opcode::AuthSuccess
                         ) {
-                            if let Some(compression) = pending_compression.take() {
+                            if let Some(compression) = negotiated.pending_compression.take() {
                                 debug!(
                                     "enabling {} compression for {peer}",
                                     compression.protocol_name()
@@ -1192,6 +1222,7 @@ where
 /// Internal enum for the select! loop — either a client frame, a subscription
 /// push, or a response from a spawned request handler.
 enum FrameOrPush {
+    CapacityAvailable,
     ClientFrame(CqlFrame),
     SubscriptionPush(crate::subscribe::SubscriptionPush),
     Event(CqlFrame),
@@ -1265,16 +1296,14 @@ async fn handle_frame(
     state: &SharedState,
     auth_disabled: bool,
     frame: &CqlFrame,
-    pending_compression: &mut Option<Compression>,
+    negotiated: &mut NegotiatedOptions,
     peer: SocketAddr,
     task_pool: TaskPool,
     conn_txn: &ConnTxnShim,
 ) -> HandleResult {
     match phase {
         ConnectionPhase::AwaitingStartup => match frame.header.opcode {
-            Opcode::Startup => {
-                handle_startup(phase, auth_disabled, &frame.body, pending_compression)
-            }
+            Opcode::Startup => handle_startup(phase, auth_disabled, &frame.body, negotiated),
             Opcode::Options => handle_options(),
             _ => {
                 let err = CqlError::Protocol(format!(
@@ -1364,7 +1393,7 @@ fn handle_startup(
     phase: &mut ConnectionPhase,
     auth_disabled: bool,
     body: &Bytes,
-    pending_compression: &mut Option<Compression>,
+    negotiated: &mut NegotiatedOptions,
 ) -> HandleResult {
     // Parse the string map from the STARTUP body.
     if body.len() < 2 {
@@ -1377,6 +1406,7 @@ fn handle_startup(
 
     let mut cql_version: Option<String> = None;
     let mut compression_name: Option<String> = None;
+    let mut throw_on_overload = false;
     for _ in 0..n_pairs {
         if cursor.remaining() < 2 {
             let err = CqlError::Protocol("STARTUP body truncated".into());
@@ -1405,6 +1435,11 @@ fn handle_startup(
         match key {
             "CQL_VERSION" => cql_version = Some(val.to_string()),
             "COMPRESSION" => compression_name = Some(val.to_string()),
+            key if key.eq_ignore_ascii_case("THROW_ON_OVERLOAD") => {
+                // Cassandra's canonical wire spelling is "1". Also accept
+                // the explicit boolean spelling without allocating.
+                throw_on_overload = val == "1" || val.eq_ignore_ascii_case("true");
+            }
             _ => {} // Ignore unknown keys per CQL spec.
         }
     }
@@ -1422,7 +1457,7 @@ fn handle_startup(
     // Validate and store the requested compression algorithm.
     if let Some(name) = compression_name {
         match Compression::from_protocol_name(&name) {
-            Some(algo) => *pending_compression = Some(algo),
+            Some(algo) => negotiated.pending_compression = Some(algo),
             None => {
                 let err = CqlError::Protocol(format!("unsupported compression algorithm: {name}"));
                 return HandleResult::Reply(Opcode::Error, err.encode_body());
@@ -1430,6 +1465,8 @@ fn handle_startup(
         }
     }
 
+    // Malformed/unsupported STARTUP attempts never commit the overload policy.
+    negotiated.throw_on_overload = throw_on_overload;
     if auth_disabled {
         *phase = ConnectionPhase::Ready;
         // Return READY (empty body).
@@ -2141,7 +2178,14 @@ async fn handle_execute(
     if let Some(bound_terms) = bound_terms.as_ref() {
         let fast_result = match &plan.statement {
             Statement::Select(select) => {
-                crate::router::route_prepared_select_fast(state, &ctx, select, bound_terms).await
+                crate::router::route_prepared_select_fast_cached(
+                    state,
+                    &ctx,
+                    select,
+                    bound_terms,
+                    &id,
+                )
+                .await
             }
             Statement::Insert(insert) => {
                 crate::router::route_prepared_insert_fast(state, &ctx, insert, bound_terms).await
@@ -4258,10 +4302,10 @@ mod tests {
         body.put_slice(val);
 
         let mut phase = ConnectionPhase::AwaitingStartup;
-        let mut pending = None;
+        let mut pending = NegotiatedOptions::default();
         let result = handle_startup(&mut phase, true, &body.freeze(), &mut pending);
         assert!(matches!(result, HandleResult::Reply(Opcode::Ready, _)));
-        assert_eq!(pending, Some(Compression::Lz4));
+        assert_eq!(pending.pending_compression, Some(Compression::Lz4));
     }
 
     #[test]
@@ -4284,10 +4328,10 @@ mod tests {
         body.put_slice(val);
 
         let mut phase = ConnectionPhase::AwaitingStartup;
-        let mut pending = None;
+        let mut pending = NegotiatedOptions::default();
         let result = handle_startup(&mut phase, true, &body.freeze(), &mut pending);
         assert!(matches!(result, HandleResult::Reply(Opcode::Error, _)));
-        assert!(pending.is_none());
+        assert!(pending.pending_compression.is_none());
     }
 
     // -----------------------------------------------------------------------

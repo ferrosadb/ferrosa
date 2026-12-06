@@ -159,3 +159,77 @@ async fn ddl_proposal_on_a_leader_that_cannot_commit_fails_bounded_and_names_the
         ),
     }
 }
+
+/// When the commit lands. Late enough that a fresh 5 s barrier after it
+/// overruns the budget, early enough that the commit itself is inside it.
+const COMMIT_AFTER: Duration = Duration::from_millis(2500);
+
+/// The DDL budget (`DDL_AGREEMENT_TIMEOUT`, 5 s) plus scheduling margin.
+/// Measured on the unfixed code: 7.5 s (commit at ~2.5 s, then a fresh
+/// 5 s replication barrier). The margin stays well under the 10 s Data lane
+/// deadline that a forwarding node waits on.
+const ONE_BUDGET: Duration = Duration::from_secs(6);
+
+/// t_2561f3bb: the leader's commit and its wait for followers to replicate
+/// share ONE `DDL_AGREEMENT_TIMEOUT`, counted from the proposal.
+///
+/// Each used to get its own 5 s, so a slow commit followed by a lagging voter
+/// kept a forwarded DDL's leader busy for up to 10 s: exactly the Data lane
+/// deadline the forwarding node waits on. A DDL that COMMITTED then reached
+/// its client as `net: timeout: Data lane timeout`.
+///
+/// Fixture: every follower isolated with elections pinned off, the proposal
+/// started, one follower let back in at `COMMIT_AFTER` (the commit), the other
+/// left out (the lagging voter the barrier waits on).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_commit_and_a_lagging_voter_share_one_ddl_budget() {
+    let cluster = TestCluster::with_voters(3).await;
+    let leader_id = cluster.pin_leadership(Duration::from_secs(10)).await;
+    let raft = cluster
+        .raft_for_node_id(leader_id)
+        .expect("leader raft handle present");
+    let followers: Vec<u64> = cluster
+        .node_ids()
+        .into_iter()
+        .filter(|id| *id != leader_id)
+        .collect();
+    let [slow, lagging] = followers[..] else {
+        panic!("a 3-voter cluster has two followers, got {followers:?}");
+    };
+    cluster.isolate_by_node_id(slow);
+    cluster.isolate_by_node_id(lagging);
+
+    let started = Instant::now();
+    let proposal = {
+        let raft = std::sync::Arc::clone(&raft);
+        tokio::spawn(async move {
+            execute_via_raft(&raft, &DdlOperation::CreateKeyspace(keyspace())).await
+        })
+    };
+    tokio::time::sleep(COMMIT_AFTER).await;
+    cluster.rejoin_by_node_id(slow);
+
+    let joined = tokio::time::timeout(TEST_WINDOW, proposal)
+        .await
+        .unwrap_or_else(|_| panic!("execute_via_raft did not return within {TEST_WINDOW:?}"));
+    let elapsed = started.elapsed();
+    let index = joined
+        .expect("the proposal task must not panic")
+        .expect("a quorum (leader + the rejoined follower) committed the DDL: it must be Ok");
+
+    assert!(
+        index > 0,
+        "the committed DDL has a real log index, got {index}"
+    );
+    assert!(
+        elapsed >= COMMIT_AFTER,
+        "precondition: the commit must have been slow (no quorum before {COMMIT_AFTER:?}), \
+         elapsed={elapsed:?}"
+    );
+    assert!(
+        elapsed <= ONE_BUDGET,
+        "a slow commit followed by a lagging voter must still finish inside the one 5 s DDL \
+         budget, not 5 s for the commit plus a fresh 5 s for replication (which reaches the \
+         forwarder's 10 s Data lane deadline); elapsed={elapsed:?}"
+    );
+}

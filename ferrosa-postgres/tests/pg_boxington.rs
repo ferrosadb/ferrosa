@@ -229,3 +229,71 @@ async fn mbx_cache_result_unwrap_migration_rewrites_only_wrapped_objects() {
         ]
     );
 }
+
+// ---- item 10: register_blob's ON CONFLICT DO UPDATE SET with CASE and now() --------
+
+/// The blob row's `(created_at, last_accessed_at)`.
+async fn blob_times(
+    client: &tokio_postgres::Client,
+) -> (std::time::SystemTime, std::time::SystemTime) {
+    let row = client
+        .query_one(
+            "SELECT created_at, last_accessed_at FROM namespace_blobs \
+             WHERE namespace = 'ns' AND algorithm = 'blake3' AND hash = 'h1' AND size = 42",
+            &[],
+        )
+        .await
+        .expect("read blob times");
+    (row.get(0), row.get(1))
+}
+
+#[tokio::test]
+async fn mbx_cache_register_blob_keeps_or_resets_created_at_by_a_bound_boolean() {
+    let server = start_server_with_ddl().await;
+    let client = connect(server.port).await;
+    // created_at/last_accessed_at are `timestamp`: switch to `timestamptz` as in
+    // mbx-cache's migration once timestamptz DDL lands (t_59df79e5).
+    client
+        .batch_execute(
+            "CREATE TABLE namespace_blobs (namespace TEXT NOT NULL, algorithm TEXT NOT NULL, \
+             hash TEXT NOT NULL, size BIGINT NOT NULL, \
+             created_at TIMESTAMP NOT NULL DEFAULT now(), \
+             last_accessed_at TIMESTAMP NOT NULL DEFAULT now(), \
+             PRIMARY KEY (namespace, algorithm, hash, size))",
+        )
+        .await
+        .expect("create");
+    // Verbatim from mbx-cache's `register_blob`.
+    let register = "INSERT INTO namespace_blobs (namespace, algorithm, hash, size) \
+                    VALUES ($1, $2, $3, $4) \
+                    ON CONFLICT (namespace, algorithm, hash, size) DO UPDATE SET \
+                    created_at = CASE WHEN $5 THEN now() ELSE namespace_blobs.created_at END, \
+                    last_accessed_at = now()";
+    let run = |reset: bool| {
+        let client = &client;
+        async move {
+            client
+                .execute(register, &[&"ns", &"blake3", &"h1", &42i64, &reset])
+                .await
+                .expect("register_blob")
+        }
+    };
+    assert_eq!(run(false).await, 1, "first registration inserts");
+    let (created_0, accessed_0) = blob_times(&client).await;
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(run(false).await, 1, "a repeat registration updates");
+    let (created_1, accessed_1) = blob_times(&client).await;
+    assert_eq!(created_1, created_0, "$5 = false keeps created_at");
+    assert!(accessed_1 > accessed_0, "last_accessed_at advances");
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(run(true).await, 1, "a resetting registration updates");
+    let (created_2, accessed_2) = blob_times(&client).await;
+    assert!(
+        created_2 > created_1,
+        "$5 = true resets created_at to now()"
+    );
+    assert!(accessed_2 > accessed_1, "last_accessed_at advances again");
+    assert_eq!(created_2, accessed_2, "both are the statement's now()");
+}

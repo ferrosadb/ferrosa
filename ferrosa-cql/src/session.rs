@@ -379,6 +379,12 @@ impl CqlTransaction {
         self.unvalidated_read = true;
     }
 
+    /// The `SELECT` reads buffered so far, in staging order: the order COMMIT
+    /// returns their rows in.
+    pub fn staged_reads(&self) -> &[TransactionRead] {
+        &self.reads
+    }
+
     /// Number of `SELECT` reads buffered so far.
     pub fn staged_reads_len(&self) -> usize {
         self.reads.len()

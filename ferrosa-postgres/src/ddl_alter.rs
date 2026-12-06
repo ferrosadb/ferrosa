@@ -265,6 +265,9 @@ fn add_column(
     {
         set_extension(plan, k, v);
     }
+    if let Some((k, v)) = crate::ddl::column_type_extension(&def) {
+        set_extension(plan, k, v);
+    }
     if let Some(sql) = &def.default {
         check_enum_default(env, &plan.meta, &def.name, sql)?;
         let (k, v) = crate::pg_default::default_extension(&def.name, sql);
@@ -301,6 +304,12 @@ fn drop_column(plan: &mut Plan, name: String) -> Result<(), BackendMessage> {
             &format!("cannot drop column \"{name}\" because the primary key depends on it"),
         ));
     }
+    // A dropped column's type marker goes with it: a column re-added under the name
+    // is typed by its own definition, never by a stale `timestamptz` marker.
+    let type_key = crate::pg_types::column_type_key(&name);
+    if plan.meta.extensions.contains_key(&type_key) {
+        set_extension(plan, type_key, String::new());
+    }
     plan.meta.columns.shift_remove(&name);
     plan.drop_columns.push(name);
     Ok(())
@@ -333,6 +342,8 @@ fn alter_type(
             };
             crate::pg_enum::column_enum(&plan.meta, column).is_none()
                 && crate::ddl::cql_type_string(&def).is_ok_and(|t| t == current.column_type)
+                && crate::pg_types::is_timestamptz_column(&plan.meta, column)
+                    == (ty == ferrosa_sql::PgType::TimestampTz)
         }
     };
     if same {

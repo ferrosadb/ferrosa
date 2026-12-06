@@ -77,9 +77,9 @@
     },
     "ferrosa-graph": {
       "classes": {
-        "lean.synthInstanceFailed": 30,
+        "lean.synthInstanceFailed": 31,
         "lean.unknownIdentifier": 49,
-        "sorry.declaration": 613
+        "sorry.declaration": 615
       },
       "concluded": true,
       "instances": {

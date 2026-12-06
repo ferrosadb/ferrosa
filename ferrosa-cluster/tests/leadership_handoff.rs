@@ -165,10 +165,18 @@ async fn hand_off_waits_for_another_leader_after_the_old_one_steps_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hand_off_retries_when_the_old_leader_still_leads() {
     let (cluster, host, node_id) = cluster_led_by_a_new_voter(9997).await;
+    assert_eq!(
+        cluster.pin_leadership(Duration::from_secs(10)).await,
+        node_id,
+        "the added voter must lead the settled retry scenario"
+    );
+    // Configure the original fault scenario while every voter is settled and
+    // tick elections are pinned, then restore ordinary elections for the run.
     for seed in &SEEDS[1..] {
         cluster.block_votes_until_transferred_to(*seed);
         cluster.block_votes_from(*seed, false);
     }
+    cluster.unpin_leadership();
     let changer = MembershipChanger::new(
         cluster.raft_for_node_id(node_id).expect("raft handle"),
         cluster.membership_network(),
@@ -188,6 +196,19 @@ async fn hand_off_retries_when_the_old_leader_still_leads() {
     // later attempt can fail before dispatch (catch-up) and move on to the
     // next voter, so which seed wins is not pinned.
     assert_eq!(cluster.timeout_now_delivered(SEEDS[0]), 1);
+    cluster.shutdown().await;
+}
+
+/// Pinning must recognize a leader added after the bootstrap voters. Otherwise
+/// it can never settle this valid four-voter cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pin_leadership_settles_on_an_added_voter() {
+    let (cluster, _host, node_id) = cluster_led_by_a_new_voter(9993).await;
+    assert_eq!(
+        cluster.pin_leadership(Duration::from_secs(10)).await,
+        node_id,
+        "pinning must recognize the added voter that leads"
+    );
     cluster.shutdown().await;
 }
 

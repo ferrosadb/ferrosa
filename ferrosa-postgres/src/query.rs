@@ -43,8 +43,8 @@ use ferrosa_common::{CqlType, CqlValue};
 use ferrosa_schema::{ColumnKind, Schema};
 use ferrosa_sql::{
     ArithOp, CastTarget, Column, ColumnType, ConflictAction, DeleteStmt, ExecError, Expr,
-    InsertStmt, MapCatalog, OnConflict, QueryResult, Returning, Row, ScalarItem, ScalarValue,
-    SelectStmt, SetExpr, Statement, Term, UpdateStmt, Value as SqlValue,
+    InsertStmt, MapCatalog, OnConflict, QueryResult, Returning, Row, ScalarExpr, ScalarItem,
+    ScalarValue, SelectStmt, SetExpr, Statement, Term, UpdateStmt, Value as SqlValue,
 };
 use ferrosa_storage::{Mutation, StorageEngine};
 
@@ -93,6 +93,20 @@ pub(crate) fn column_type_oid(ty: ColumnType) -> i32 {
 /// host interface and what `pg_notify` receives.
 pub(crate) fn value_text(value: &SqlValue) -> Result<Option<String>, EncodeError> {
     render_value(value)?
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| EncodeError::from("value has no UTF-8 text form".to_string()))
+        })
+        .transpose()
+}
+
+/// [`value_text`] for a value of a column of type `col_type`: the column's text format
+/// ([`encode_value`]), so a `timestamptz` column's value carries its `+00`.
+pub(crate) fn column_value_text(
+    col_type: ColumnType,
+    value: &SqlValue,
+) -> Result<Option<String>, EncodeError> {
+    encode_value(0, col_type, value)?
         .map(|bytes| {
             String::from_utf8(bytes)
                 .map_err(|_| EncodeError::from("value has no UTF-8 text form".to_string()))
@@ -692,9 +706,14 @@ fn decode_param_text(type_oid: i32, raw: &[u8]) -> Result<SqlValue, ParamError> 
 /// micros, UTC). Returns `None` on a malformed value (lenient, no panic).
 fn parse_timestamp_text(s: &str) -> Option<SqlValue> {
     let s = s.trim();
-    let naive = parse::first_naive_datetime(s, parse::SQL_TIMESTAMP)?;
-    let micros = naive.timestamp_micros();
-    Some(SqlValue::Timestamp(micros))
+    match parse::first_naive_datetime(s, parse::SQL_TIMESTAMP) {
+        Some(naive) => Some(SqlValue::Timestamp(naive.timestamp_micros())),
+        // A bare date is its midnight, as PostgreSQL reads `'2024-01-01'::timestamp`.
+        None => match parse_date_text(s)? {
+            SqlValue::Date(days) => Some(SqlValue::Timestamp(i64::from(days) * 86_400_000_000)),
+            _ => None,
+        },
+    }
 }
 
 /// Decode an explicit offset to UTC. Offset-free input uses the supported UTC
@@ -3076,9 +3095,15 @@ fn substitute_param(
             let right = substitute_param(right, params, timestamp_micros)?;
             concat_text(&left, &right)
         }
-        // The DML/`VALUES` grammar never builds a cast (`parse_scalar_value` has no
-        // `::`), so this arm is unreachable today; it refuses loudly rather than
-        // guessing if a future grammar reaches it.
+        // `$4::timestamp`, `'...'::timestamptz` in VALUES: the operand is resolved,
+        // then converted exactly as a general expression's cast converts it. The
+        // cast is applied, never dropped: its result is what the column sees.
+        ScalarValue::TypeCast { value, ty } => {
+            let inner = substitute_param(value, params, timestamp_micros)?;
+            ferrosa_sql::cast_value(inner, *ty).map_err(|e| exec_error_response(&e))
+        }
+        // `::regclass` needs the schema to resolve a relation name, which this
+        // value-resolving path does not carry; refused by name.
         ScalarValue::Cast { ty, .. } => Err(error_response(
             "0A000",
             &format!("a `::{}` cast is not supported in a DML value", ty.name()),
@@ -3171,11 +3196,26 @@ pub(crate) fn text_to_sql_value(ty: &CqlType, text: &str) -> Result<SqlValue, Ba
             }
             Ok(SqlValue::Bytea(bytes.into()))
         }
+        // `timestamp` text (`YYYY-MM-DD HH:MM:SS[.ffffff]`, ISO `T` too) is UTC, the only
+        // session time zone. A `timestamptz` column's text (zone offset applied) is coerced
+        // by `column_value_to_cql` before this arm, which therefore sees `timestamp`
+        // columns only: PostgreSQL discards an offset written to one, and ferrosa refuses
+        // it by name rather than store an instant the writer may not have meant.
+        CqlType::Timestamp => match parse_timestamp_text(trimmed) {
+            Some(value) => Ok(value),
+            None if parse_timestamptz_text(trimmed).is_some() => Err(error_response(
+                "0A000",
+                &format!(
+                    "a time zone offset in a value for a timestamp without time zone column \
+                     is not supported (PostgreSQL discards it): \"{text}\""
+                ),
+            )),
+            None => Err(invalid_timestamp_text("timestamp without time zone", text)),
+        },
         // Types whose text form is NOT implemented here. Refused by name rather than guessed,
         // and deliberately not routed through the `42804` catch-all so the message says which
         // thing is missing instead of blaming the client's value.
-        CqlType::Timestamp
-        | CqlType::Date
+        CqlType::Date
         | CqlType::Time
         | CqlType::Duration
         | CqlType::Varint
@@ -3193,6 +3233,36 @@ pub(crate) fn text_to_sql_value(ty: &CqlType, text: &str) -> Result<SqlValue, Ba
             &format!("no text form is implemented for column type {ty:?}"),
         )),
     }
+}
+
+/// `22007` (invalid_datetime_format) for timestamp text that does not parse.
+fn invalid_timestamp_text(type_name: &str, text: &str) -> BackendMessage {
+    error_response(
+        "22007",
+        &format!("invalid input syntax for type {type_name}: \"{text}\""),
+    )
+}
+
+/// [`value_to_cql`] for a value written to `column` of `meta`. A column whose stored CQL
+/// type does not say everything about its text input is coerced here: text written to
+/// a `timestamptz` column is read with its zone offset applied (offset-free text is
+/// UTC), then stored as the CQL `timestamp` instant. Every other value goes straight to
+/// [`value_to_cql`].
+pub(crate) fn column_value_to_cql(
+    meta: &ferrosa_schema::TableMetadata,
+    column: &str,
+    value: &SqlValue,
+    ty: &CqlType,
+    jsonb_limits: &ferrosa_jsonb::Limits,
+) -> Result<CqlValue, BackendMessage> {
+    if let SqlValue::Text(text) = value {
+        if crate::pg_types::is_timestamptz_column(meta, column) {
+            let instant = parse_timestamptz_text(text.as_str())
+                .ok_or_else(|| invalid_timestamp_text("timestamp with time zone", text.as_str()))?;
+            return value_to_cql(&instant, ty, jsonb_limits);
+        }
+    }
+    value_to_cql(value, ty, jsonb_limits)
 }
 
 /// Convert a SQL [`SqlValue`] literal to the [`CqlValue`] the engine stores,
@@ -3448,6 +3518,16 @@ pub(crate) async fn execute_insert(
         Ok(action) => action,
         Err(error) => return vec![error],
     };
+    // `DO UPDATE SET` compiles once per statement, before any row is touched.
+    let conflict_update = match conflict {
+        Some(ConflictAction::Update(sets)) => {
+            match compile_conflict_update(meta, schema, ks, &ins.table.table, sets) {
+                Ok(update) => Some(update),
+                Err(error) => return vec![error],
+            }
+        }
+        _ => None,
+    };
     let mut claimed: std::collections::HashSet<Vec<SqlValue>> = std::collections::HashSet::new();
     let mut affected: usize = 0;
     // The statement's own tag: one INSERT of N rows, not N INSERTs of one.
@@ -3601,6 +3681,7 @@ pub(crate) async fn execute_insert(
                 params,
                 jsonb_limits,
                 column_names: &column_names,
+                update: conflict_update.as_ref(),
             };
             let rows = ConflictKey {
                 pk: &pk_values,
@@ -3805,6 +3886,8 @@ struct ConflictRow<'a> {
     params: &'a [SqlValue],
     jsonb_limits: &'a ferrosa_jsonb::Limits,
     column_names: &'a crate::procedural::triggers::ColumnNames,
+    /// The compiled `DO UPDATE SET` list (`None` for `DO NOTHING`).
+    update: Option<&'a ferrosa_sql::ConflictUpdate>,
 }
 
 /// One proposed row: its key and its values (the `excluded` row).
@@ -3851,12 +3934,29 @@ fn conflict_outcome(
         ConflictAction::Nothing => return Ok(ConflictOutcome::Skip),
         ConflictAction::Update(assignments) => assignments,
     };
+    let update = cx.update.ok_or_else(|| {
+        error_response(
+            "XX000",
+            &format!(
+                "ON CONFLICT DO UPDATE of {} assignments reached a row uncompiled",
+                assignments.len()
+            ),
+        )
+    })?;
+    // Both rows in declared column order, the order the SET list was compiled over.
+    let mut proposed = Vec::with_capacity(cx.meta.columns.len());
+    for name in cx.meta.columns.keys() {
+        proposed.push(row.proposed.get(name).cloned().unwrap_or(SqlValue::Null));
+    }
+    let values = update
+        .eval(existing.0.clone(), proposed, cx.params, cx.timestamp_micros)
+        .map_err(|e| exec_error_response(&e))?;
     let current: std::collections::HashMap<String, SqlValue> =
         cx.meta.columns.keys().cloned().zip(existing.0).collect();
-    let bound = assignments
-        .iter()
-        .map(|(column, expr)| Ok((column.clone(), bind_excluded(cx, expr, row.proposed)?)))
-        .collect::<Result<Vec<_>, BackendMessage>>()?;
+    let mut bound = Vec::with_capacity(values.len());
+    for (column, value) in values {
+        bound.push((column, SetExpr::Value(ScalarValue::Literal(value))));
+    }
     let upd = UpdateStmt {
         table: ferrosa_sql::ast::TableRef {
             schema: Some(cx.ks.to_string()),
@@ -3893,47 +3993,26 @@ fn conflict_outcome(
     ))
 }
 
-/// Resolve a `DO UPDATE SET` expression's column references: `excluded.col` becomes
-/// the proposed value (NULL for a column the INSERT did not supply), and an unqualified
-/// or table-qualified column stays a read of the existing row. Any other qualifier is
-/// `42P01`; an unknown column is `42703`.
-fn bind_excluded(
-    cx: &ConflictRow<'_>,
-    expr: &SetExpr,
-    proposed: &std::collections::HashMap<String, SqlValue>,
-) -> Result<SetExpr, BackendMessage> {
-    match expr {
-        SetExpr::Value(_) => Ok(expr.clone()),
-        SetExpr::Binary { op, left, right } => Ok(SetExpr::Binary {
-            op: *op,
-            left: Box::new(bind_excluded(cx, left, proposed)?),
-            right: Box::new(bind_excluded(cx, right, proposed)?),
-        }),
-        SetExpr::Column(column) => {
-            if !cx.meta.columns.contains_key(&column.name) {
-                return Err(error_response(
-                    "42703",
-                    &format!("column \"{}\" does not exist", column.name),
-                ));
-            }
-            match column.qualifier.as_deref() {
-                Some(q) if q.eq_ignore_ascii_case("excluded") => {
-                    Ok(SetExpr::Value(ScalarValue::Literal(
-                        proposed
-                            .get(&column.name)
-                            .cloned()
-                            .unwrap_or(SqlValue::Null),
-                    )))
-                }
-                None => Ok(expr.clone()),
-                Some(q) if q.eq_ignore_ascii_case(cx.table) => Ok(expr.clone()),
-                Some(q) => Err(error_response(
-                    "42P01",
-                    &format!("missing FROM-clause entry for table \"{q}\""),
-                )),
-            }
-        }
+/// Compile an `ON CONFLICT DO UPDATE SET` list over `meta`'s columns (declared order)
+/// with the general expression compiler ([`ferrosa_sql::compile_conflict_update`]):
+/// the existing row is bound under `table` (and is what an unqualified column reads),
+/// the proposed row under `excluded`. A form it cannot evaluate is refused here, with
+/// its SQLSTATE, before any row is written.
+fn compile_conflict_update(
+    meta: &ferrosa_schema::TableMetadata,
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    sets: &[(String, ScalarExpr)],
+) -> Result<ferrosa_sql::ConflictUpdate, BackendMessage> {
+    let mut columns = Vec::with_capacity(meta.columns.len());
+    for col in meta.columns.values() {
+        let pg = crate::pg_types::pg_type_of_column(&col.column_type, ks, schema)
+            .map_err(|e| error_response("42704", &e.to_string()))?;
+        columns.push(Column::new(&col.name, pg.column_type));
     }
+    ferrosa_sql::compile_conflict_update(sets, table, &ferrosa_sql::RelSchema::new(columns))
+        .map_err(|e| exec_error_response(&e))
 }
 
 /// Resolve a `RETURNING` clause for an `INSERT` into the output column set + the
@@ -3966,10 +4045,10 @@ fn build_insert_returning(
         let cql_type =
             ferrosa_row_bridge::parse_cql_type_in_keyspace(&col_meta.column_type, ks, schema)
                 .map_err(|e| error_response("42704", &e.to_string()))?;
-        columns.push(Column::new(
-            name.clone(),
-            crate::pg_types::pg_type_of(&cql_type).column_type,
-        ));
+        let pg =
+            crate::pg_types::table_column_type(meta, name, crate::pg_types::pg_type_of(&cql_type))
+                .map_err(|e| error_response("42704", &e.to_string()))?;
+        columns.push(Column::new(name.clone(), pg.column_type));
         row.push(sql_values.get(name).cloned().unwrap_or(SqlValue::Null));
     }
     Ok(QueryResult {
@@ -4014,13 +4093,32 @@ pub(crate) fn dml_param_oids(
         .collect())
 }
 
-/// Collect the `$N` placeholder indices referenced by an `INSERT`'s VALUES.
+/// Collect the `$N` placeholder indices referenced by an `INSERT`'s VALUES and its
+/// `ON CONFLICT DO UPDATE SET` values.
 pub(crate) fn insert_placeholders(ins: &InsertStmt) -> Vec<usize> {
-    ins.rows
+    let mut out: Vec<usize> = ins
+        .rows
         .iter()
         .flatten()
         .filter_map(scalar_param_index)
-        .collect()
+        .collect();
+    if let Some(sets) = conflict_sets(ins) {
+        for (_, expr) in sets {
+            expr.collect_params(&mut out);
+        }
+    }
+    out
+}
+
+/// An `INSERT`'s `ON CONFLICT DO UPDATE SET` list, if it has one.
+fn conflict_sets(ins: &InsertStmt) -> Option<&[(String, ScalarExpr)]> {
+    match &ins.on_conflict {
+        Some(OnConflict {
+            action: ConflictAction::Update(sets),
+            ..
+        }) => Some(sets),
+        _ => None,
+    }
 }
 
 /// Collect the `$N` placeholder indices referenced by an `UPDATE` (SET + WHERE).
@@ -4045,10 +4143,38 @@ pub(crate) fn delete_placeholders(del: &DeleteStmt) -> Vec<usize> {
         .collect()
 }
 
-/// The 1-based `$N` index of a scalar, if it is a parameter placeholder.
+/// The 1-based `$N` index of a scalar, if it is a parameter placeholder or a cast of
+/// one (`$4::timestamp`).
 fn scalar_param_index(sv: &ScalarValue) -> Option<usize> {
     match sv {
         ScalarValue::Param(n) => Some(*n),
+        ScalarValue::TypeCast { value, .. } => scalar_param_index(value),
+        _ => None,
+    }
+}
+
+/// `(placeholder index, cast type OID)` for each `$N` an `INSERT`'s VALUES casts
+/// directly (`$4::timestamp`): PostgreSQL types such a parameter by its cast, not by
+/// the column the cast result is assigned to.
+fn insert_param_casts(ins: &InsertStmt) -> Vec<(usize, i32)> {
+    let mut out = Vec::new();
+    for row in &ins.rows {
+        for sv in row {
+            if let ScalarValue::TypeCast { value, ty } = sv {
+                if let Some(n) = innermost_cast_param(value, *ty) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `$N` a cast chain ends in, with the OID of the cast applied to it directly.
+fn innermost_cast_param(value: &ScalarValue, ty: ColumnType) -> Option<(usize, i32)> {
+    match value {
+        ScalarValue::Param(n) => Some((*n, column_type_oid(ty))),
+        ScalarValue::TypeCast { value, ty } => innermost_cast_param(value, *ty),
         _ => None,
     }
 }
@@ -4106,13 +4232,22 @@ fn infer_dml_param_oids(
     targets: &[(usize, &str)],
     meta: &ferrosa_schema::TableMetadata,
     schema: &Schema,
-    ks: &str,
     declared: &[i32],
 ) -> Result<Vec<i32>, BackendMessage> {
     let placeholders: Vec<usize> = targets.iter().map(|(n, _)| *n).collect();
     // Validate density + length and seed with declared/0 first.
     let mut oids = dml_param_oids(&placeholders, declared)?;
-    // Then refine each `0` (unspecified) slot from its target column's type.
+    refine_param_oids(&mut oids, targets, meta, schema)?;
+    Ok(oids)
+}
+
+/// Refine each `0` (unspecified) slot of `oids` from its target column's type.
+fn refine_param_oids(
+    oids: &mut [i32],
+    targets: &[(usize, &str)],
+    meta: &ferrosa_schema::TableMetadata,
+    schema: &Schema,
+) -> Result<(), BackendMessage> {
     for (n, col_name) in targets {
         let idx = n - 1;
         if oids.get(idx).copied() != Some(0) {
@@ -4121,17 +4256,18 @@ fn infer_dml_param_oids(
         if let Some(col_meta) = meta.columns.get(*col_name) {
             // An unresolvable column type is refused, not left as an
             // unspecified (0) parameter OID.
-            let pg = crate::pg_types::pg_type_of_column(&col_meta.column_type, ks, schema)
+            let pg = crate::pg_types::pg_type_of_table_column(meta, col_meta, schema)
                 .map_err(|e| error_response("42704", &e.to_string()))?;
             oids[idx] = column_type_oid(pg.column_type);
         }
     }
-    Ok(oids)
+    Ok(())
 }
 
 /// Resolve a DML statement's table metadata for parameter inference, or a
 /// fail-loud `42P01` if the table does not exist. Returns the OIDs inferred from
-/// each `$N`'s target column.
+/// each `$N`'s target column; a `$N` the VALUES leave untyped takes the type its
+/// `ON CONFLICT DO UPDATE SET` use decides (a `CASE WHEN $5` condition is boolean).
 pub(crate) fn infer_insert_param_oids(
     schema: &Schema,
     ins: &InsertStmt,
@@ -4145,7 +4281,25 @@ pub(crate) fn infer_insert_param_oids(
         // back to declared/0 OIDs so the count is still correct.
         return dml_param_oids(&insert_placeholders(ins), declared);
     };
-    infer_dml_param_oids(&insert_param_targets(ins), meta, schema, ks, declared)
+    let mut oids = dml_param_oids(&insert_placeholders(ins), declared)?;
+    refine_param_oids(&mut oids, &insert_param_targets(ins), meta, schema)?;
+    if let Some(sets) = conflict_sets(ins) {
+        let update = compile_conflict_update(meta, schema, ks, &ins.table.table, sets)?;
+        let types = update.param_types();
+        for idx in 0..types.len() {
+            if let (Some(ty), Some(0)) = (types[idx], oids.get(idx).copied()) {
+                oids[idx] = column_type_oid(ty);
+            }
+        }
+    }
+    // A cast parameter takes its cast's type unless the client declared one.
+    for (n, oid) in insert_param_casts(ins) {
+        let idx = n.wrapping_sub(1);
+        if idx < oids.len() && declared.get(idx).copied().unwrap_or(0) == 0 {
+            oids[idx] = oid;
+        }
+    }
+    Ok(oids)
 }
 
 /// As [`infer_insert_param_oids`] for an `UPDATE`.
@@ -4160,7 +4314,7 @@ pub(crate) fn infer_update_param_oids(
     let Some(meta) = snap.tables.get(&(ks.to_string(), upd.table.table.clone())) else {
         return dml_param_oids(&update_placeholders(upd), declared);
     };
-    infer_dml_param_oids(&update_param_targets(upd), meta, schema, ks, declared)
+    infer_dml_param_oids(&update_param_targets(upd), meta, schema, declared)
 }
 
 /// As [`infer_insert_param_oids`] for a `DELETE`.
@@ -4175,7 +4329,7 @@ pub(crate) fn infer_delete_param_oids(
     let Some(meta) = snap.tables.get(&(ks.to_string(), del.table.table.clone())) else {
         return dml_param_oids(&delete_placeholders(del), declared);
     };
-    infer_dml_param_oids(&delete_param_targets(del), meta, schema, ks, declared)
+    infer_dml_param_oids(&delete_param_targets(del), meta, schema, declared)
 }
 
 /// Resolve the output columns of an `INSERT ... RETURNING` for the extended
@@ -4221,10 +4375,10 @@ pub(crate) fn describe_insert_returning(
         let cql_type =
             ferrosa_row_bridge::parse_cql_type_in_keyspace(&col_meta.column_type, ks, schema)
                 .map_err(|e| error_response("42704", &e.to_string()))?;
-        columns.push(Column::new(
-            name.clone(),
-            crate::pg_types::pg_type_of(&cql_type).column_type,
-        ));
+        let pg =
+            crate::pg_types::table_column_type(meta, name, crate::pg_types::pg_type_of(&cql_type))
+                .map_err(|e| error_response("42704", &e.to_string()))?;
+        columns.push(Column::new(name.clone(), pg.column_type));
     }
     Ok(Some(columns))
 }
@@ -4305,7 +4459,7 @@ fn resolve_dml_value<'a>(
     if crate::pg_enum::column_enum(meta, col_name).is_some() {
         crate::pg_enum::check_value(&schema.snapshot(), meta, col_name, &sql_value)?;
     }
-    let value = value_to_cql(&sql_value, &cql_type, bound.jsonb_limits)?;
+    let value = column_value_to_cql(meta, col_name, &sql_value, &cql_type, bound.jsonb_limits)?;
     Ok((col_meta, sql_value, value))
 }
 
@@ -4656,7 +4810,7 @@ fn build_update_mutation(
         if crate::pg_enum::column_enum(meta, col_name).is_some() {
             crate::pg_enum::check_value(&ctx.schema.snapshot(), meta, col_name, &sql_value)?;
         }
-        let value = value_to_cql(&sql_value, &cql_type, ctx.jsonb_limits)?;
+        let value = column_value_to_cql(meta, col_name, &sql_value, &cql_type, ctx.jsonb_limits)?;
         assigned_sql.push((col_name.clone(), sql_value)); // the column name is borrowed from the statement
         if !matches!(col_meta.kind, ColumnKind::Regular | ColumnKind::Static) {
             return Err(error_response(
@@ -5015,7 +5169,10 @@ fn row_values(
                 schema,
             )
             .map_err(|e| error_response("42704", &e.to_string()))?;
-            Ok((name.clone(), value_to_cql(&value, &ty, limits)?))
+            Ok((
+                name.clone(),
+                column_value_to_cql(meta, name, &value, &ty, limits)?,
+            ))
         })
         .collect()
 }
@@ -6046,6 +6203,13 @@ async fn eval_scalar_value(
             // end's, and an unresolvable `regclass` name is an error, not NULL.
             let out = apply_cast(&inner, *ty, env.schema, env.default_schema)?;
             Ok((out, ColumnType::Int))
+        }
+        // The select-list scalar grammar does not build this (only `VALUES` does);
+        // evaluated with the same conversion so the arm is meaningful, not a stub.
+        ScalarValue::TypeCast { value, ty } => {
+            let (inner, _) = Box::pin(eval_scalar_value(value, ctx)).await?;
+            let out = ferrosa_sql::cast_value(inner, *ty).map_err(|e| exec_error_response(&e))?;
+            Ok((out, *ty))
         }
         ScalarValue::Subquery(stmt) => eval_scalar_subquery(stmt, ctx).await,
     }
@@ -7540,26 +7704,105 @@ mod tests {
     }
 
     /// A type with no text form is refused by NAME rather than blamed on the client's value, so
-    /// the message says what is missing. Timestamp/Date/Time are not implemented for text input
-    /// yet; that is a documented gap, not a silent misread.
+    /// the message says what is missing. Date/Time are not implemented for text input yet;
+    /// that is a documented gap, not a silent misread.
     #[test]
     fn a_column_type_without_a_text_form_is_refused_by_name() {
         let limits = crate::jsonb_wire::test_limits();
         let err = value_to_cql(
             &SqlValue::Text("2024-01-01".to_string().into()),
-            &CqlType::Timestamp,
+            &CqlType::Date,
             &limits,
         )
-        .expect_err("text into timestamp is not implemented");
+        .expect_err("text into date is not implemented");
         let dbg = format!("{err:?}");
         assert!(
             dbg.contains("0A000"),
             "unimplemented, not a value mismatch: {dbg}"
         );
         assert!(
-            dbg.contains("Timestamp"),
+            dbg.contains("Date"),
             "the message must name the type: {dbg}"
         );
+    }
+
+    /// Text into a `timestamp` column is UTC (t_59df79e5). An offset is refused by name
+    /// (PostgreSQL would discard it); malformed text is `22007`, never a default.
+    #[test]
+    fn text_into_a_timestamp_column_is_utc_and_refuses_an_offset() {
+        use ferrosa_common::CqlValue as C;
+        let limits = crate::jsonb_wire::test_limits();
+        let c = |text: &str| {
+            value_to_cql(
+                &SqlValue::Text(text.to_string().into()),
+                &CqlType::Timestamp,
+                &limits,
+            )
+        };
+        // 2024-01-01 00:00:00 UTC, in the cell's milliseconds.
+        let new_year = C::Timestamp(1_704_067_200_000);
+        for text in [
+            "2024-01-01 00:00:00",
+            "2024-01-01T00:00:00",
+            " 2024-01-01 ",
+            "2024-01-01",
+        ] {
+            assert_eq!(c(text).unwrap(), new_year, "{text:?}");
+        }
+        let code = |text: &str| format!("{:?}", c(text).expect_err(text));
+        assert!(code("2024-01-01 00:00:00+05").contains("0A000"));
+        assert!(code("2024-01-01 00:00:00+05").contains("time zone"));
+        for bad in ["yesterday", "2024-13-01 00:00:00", "2024-01-01 25:00:00"] {
+            assert!(code(bad).contains("22007"), "{bad}");
+        }
+    }
+
+    /// Text into a `timestamptz` column applies its zone offset; the column is found by
+    /// its marker, not by its CQL type (which is `timestamp` for both).
+    #[test]
+    fn text_into_a_timestamptz_column_applies_its_offset() {
+        use ferrosa_common::CqlValue as C;
+        let ferrosa_sql::Statement::CreateTable(stmt) = ferrosa_sql::parse_statement(
+            "CREATE TABLE t (id bigint PRIMARY KEY, at timestamptz, plain timestamp)",
+        )
+        .unwrap() else {
+            panic!("expected CREATE TABLE")
+        };
+        let meta = crate::ddl::plan_create_table(&stmt, "ks").expect("plan");
+        let limits = crate::jsonb_wire::test_limits();
+        let write = |column: &str, text: &str| {
+            column_value_to_cql(
+                &meta,
+                column,
+                &SqlValue::Text(text.to_string().into()),
+                &CqlType::Timestamp,
+                &limits,
+            )
+        };
+        let new_year = C::Timestamp(1_704_067_200_000);
+        for text in [
+            "2024-01-01 00:00:00",
+            "2024-01-01 05:30:00+05:30",
+            "2023-12-31 19:00:00-05",
+            "2024-01-01T00:00:00Z",
+        ] {
+            assert_eq!(write("at", text).unwrap(), new_year, "{text}");
+        }
+        assert!(format!(
+            "{:?}",
+            write("plain", "2024-01-01 05:00:00+05").unwrap_err()
+        )
+        .contains("0A000"));
+        assert!(format!("{:?}", write("at", "nope").unwrap_err()).contains("22007"));
+        // A typed value is not re-read.
+        let typed = column_value_to_cql(
+            &meta,
+            "at",
+            &SqlValue::Timestamp(1_704_067_200_000_000),
+            &CqlType::Timestamp,
+            &limits,
+        );
+        assert_eq!(typed.unwrap(), new_year);
     }
 
     #[test]

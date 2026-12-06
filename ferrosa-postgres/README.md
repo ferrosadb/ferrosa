@@ -51,6 +51,25 @@ latest change have not yet been measured.
   changes carry it as `PgMvccValue.intervalValue` (`ferrosa-net` envelope).
   `tests/pg_interval_wire.rs`.
 
+- **`timestamptz` columns (OID 1184), casts in `INSERT ... VALUES`, timestamp text
+  input (t_59df79e5).** `CREATE TABLE t (at timestamptz)` (also `timestamp with time
+  zone`, and `ALTER TABLE ... ADD COLUMN`) stores a CQL `timestamp` cell and records the
+  table extension `pg.column_type.<col> = timestamptz` (`pg_types::COLUMN_TYPE_PREFIX`).
+  Every place that types a table column applies it through
+  `pg_types::table_column_type` (scan schema, RowDescription, RETURNING, parameter
+  inference, `pg_attribute`, CHECK relations, trigger records), so the column is OID
+  1184 in text (`2024-01-01 00:00:00+00`) and binary; a `timestamp` column stays 1114.
+  `DROP COLUMN` clears the marker; `ALTER COLUMN TYPE` between the two is refused (a
+  type change), and `timestamptz[]` is refused `0A000` (no array mapping). A VALUES item
+  takes postfix casts (`$4::timestamp`, `'...'::date::timestamptz`) to any type the
+  engine's general cast implements; the front end applies them with
+  `ferrosa_sql::cast_value`, the same conversion as a cast in a query, and a cast `$n`
+  is typed by its cast (PostgreSQL's rule). A cast to an unknown type is `0A000` at
+  parse. Text written to a `timestamp` column parses as UTC; text written to a
+  `timestamptz` column applies its zone offset (`query::column_value_to_cql`). An
+  offset written to a `timestamp` column is refused `0A000` (PostgreSQL discards it);
+  malformed text is `22007`. Cells keep whole milliseconds. `tests/pg_timestamptz.rs`.
+
 - **Wire protocol (v3)** — startup, the sans-IO [`Connection`] phase machine
   (`AwaitingStartup → [AwaitingTls →] Authenticating → Ready → Closed`), and
   message framing (`codec` / `messages`).
@@ -129,9 +148,13 @@ latest change have not yet been measured.
   key (`42P10`); `DO UPDATE` needs one (`42601`). Each proposed row takes its writer
   stripe, then reads the existing row with `read_current_row_for_update`, so the read
   joins the serializable read set. `DO NOTHING` skips a row whose key exists or was
-  claimed earlier in the statement; `DO UPDATE` runs the UPDATE path with
-  `excluded.col` bound to the proposed value and other columns reading the existing
-  row, and a second proposed row for one key is `21000`. The tag counts inserted plus
+  claimed earlier in the statement; `DO UPDATE` evaluates its SET list with ferrosa-sql's
+  general expression evaluator (`compile_conflict_update`, compiled once per statement:
+  `CASE`, function calls such as `now()`, `$n`, arithmetic), with `excluded.col` reading
+  the proposed row and unqualified or table-qualified columns the existing row, then
+  writes the values through the UPDATE path; a second proposed row for one key is
+  `21000`. A `$n` used only in `DO UPDATE SET` is counted in `ParameterDescription` and
+  typed by its use (mbx-cache's `CASE WHEN $5` is `bool`). The tag counts inserted plus
   updated rows; `RETURNING` reports those rows only. Refused: `ON CONSTRAINT`, a
   `WHERE` on the target or the update, and tables with triggers (`0A000`). Model
   `specs/lean4/Ferrosa/Sql/Upsert.lean`; tests `tests/pg_on_conflict.rs`. A plain
@@ -1067,9 +1090,10 @@ Clock SELECT results advertise `timestamptz` (OID 1184), with UTC text (`+00`) a
 PostgreSQL-epoch binary microseconds. Assignment to a `timestamp` column uses UTC
 and RETURNING retains OID 1114. The SQL column type distinguishes the two temporal
 types; both use the existing microsecond value representation. Persisted CQL
-`timestamp` cells still have millisecond precision. `timestamptz` table DDL,
-non-UTC session timezone conversion, precision arguments, and other clock
-functions remain unsupported. Unknown functions fail loudly.
+`timestamp` cells still have millisecond precision. `timestamptz` table columns are
+supported (t_59df79e5, see "What's implemented"). Non-UTC session timezone
+conversion, precision arguments, and other clock functions remain unsupported.
+Unknown functions fail loudly.
 
 
 ### PostgreSQL table incarnation isolation (2026-10-26)

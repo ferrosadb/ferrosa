@@ -6,7 +6,7 @@ use crate::ast::{
     AggArg, ArithOp, BinOp, CastTarget, ColumnRef, ConflictAction, Cte, DeleteStmt, Expr,
     InsertStmt, IsolationLevel, Join, JoinClause, JoinKind, OnConflict, Operand, OrderItem,
     Projection, Returning, RowSource, ScalarExpr, ScalarItem, ScalarValue, SelectItem, SelectStmt,
-    SetExpr, Statement, TableRef, Term, UnsupportedClause, UpdateStmt,
+    SetExpr, Statement, TableRef, Term, TypeName, UnsupportedClause, UpdateStmt,
 };
 use crate::exec::{AggFunc, CmpOp, SortDir};
 use crate::types::Value;
@@ -1210,10 +1210,10 @@ impl Parser {
     /// exactly one value per named column; a short or long row fails loud.
     fn parse_values_row(&mut self, columns: &[String]) -> Result<Vec<ScalarValue>, ParseError> {
         self.expect(&Tok::LParen, "(")?;
-        let mut values = vec![self.parse_scalar_value()?];
+        let mut values = vec![self.parse_values_item()?];
         while matches!(self.peek(), Some(Tok::Comma)) {
             self.next();
-            values.push(self.parse_scalar_value()?);
+            values.push(self.parse_values_item()?);
         }
         self.expect(&Tok::RParen, ")")?;
         if values.len() != columns.len() {
@@ -1223,6 +1223,23 @@ impl Parser {
             });
         }
         Ok(values)
+    }
+
+    /// One value of an INSERT `VALUES` tuple: a [`Self::parse_scalar_value`] followed by
+    /// any number of postfix `::type` casts (`$4::timestamp`, `'x'::date::timestamptz`).
+    ///
+    /// `::regclass` keeps its front-end meaning ([`ScalarValue::Cast`]); any other name
+    /// must be a cast the engine implements ([`crate::cast_target_type`]) and becomes a
+    /// [`ScalarValue::TypeCast`]. An unknown name is refused by name here, never parsed
+    /// and then ignored.
+    fn parse_values_item(&mut self) -> Result<ScalarValue, ParseError> {
+        let mut value = self.parse_scalar_value()?;
+        while matches!(self.peek(), Some(Tok::Cast)) {
+            self.next();
+            let ty = self.parse_type_name()?;
+            value = values_cast(value, ty)?;
+        }
+        Ok(value)
     }
 
     /// `UPDATE [schema.]table SET col = <expr>, ... WHERE col = val [AND ...]`.
@@ -1336,10 +1353,11 @@ impl Parser {
         } else {
             self.expect_ident_kw("UPDATE")?;
             self.expect_ident_kw("SET")?;
-            let mut assignments = vec![self.parse_set_assignment()?];
+            // The general `UPDATE`'s SET grammar: each value is a scalar expression.
+            let mut assignments = vec![self.parse_dml_assignment()?];
             while matches!(self.peek(), Some(Tok::Comma)) {
                 self.next();
-                assignments.push(self.parse_set_assignment()?);
+                assignments.push(self.parse_dml_assignment()?);
             }
             if matches!(self.peek(), Some(Tok::Where)) {
                 return Err(ParseError::UnsupportedAlter(
@@ -1968,6 +1986,29 @@ impl Parser {
 /// **without** parentheses (`CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`).
 /// pg_dump and pgbench emit these bare. `now()` is spelled with parentheses and
 /// is handled separately; both map to the same function name here.
+/// Wrap `value` in the cast `ty` names (see `Parser::parse_values_item`).
+fn values_cast(value: ScalarValue, ty: TypeName) -> Result<ScalarValue, ParseError> {
+    let regclass = !ty.array
+        && ty.name == "regclass"
+        && ty
+            .schema
+            .as_deref()
+            .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog"));
+    if regclass {
+        return Ok(ScalarValue::Cast {
+            value: Box::new(value),
+            ty: CastTarget::Regclass,
+        });
+    }
+    match crate::cast_target_type(&ty) {
+        Some(column_type) => Ok(ScalarValue::TypeCast {
+            value: Box::new(value),
+            ty: column_type,
+        }),
+        None => Err(ParseError::UnsupportedCast(ty.name)),
+    }
+}
+
 fn bare_value_function(upper: &str) -> bool {
     matches!(upper, "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME")
 }
@@ -3049,6 +3090,52 @@ mod tests {
     }
 
     #[test]
+    fn values_casts_resolve_to_engine_types_in_order() {
+        use crate::types::ColumnType;
+        let Statement::Insert(ins) = parse_statement(
+            "INSERT INTO t (a, b, c, d) VALUES ($1, $4::timestamp, \
+             '2024-01-01'::date::timestamp with time zone, 'x'::regclass)",
+        )
+        .unwrap() else {
+            panic!("not an insert")
+        };
+        let row = &ins.rows[0];
+        assert_eq!(row[0], ScalarValue::Param(1));
+        assert_eq!(
+            row[1],
+            ScalarValue::TypeCast {
+                value: Box::new(ScalarValue::Param(4)),
+                ty: ColumnType::Timestamp,
+            }
+        );
+        // Postfix casts apply left to right: the date cast first, then timestamptz.
+        assert_eq!(
+            row[2],
+            ScalarValue::TypeCast {
+                value: Box::new(ScalarValue::TypeCast {
+                    value: Box::new(ScalarValue::Literal(Value::Text("2024-01-01".into()))),
+                    ty: ColumnType::Date,
+                }),
+                ty: ColumnType::TimestampTz,
+            }
+        );
+        assert_eq!(
+            row[3],
+            ScalarValue::Cast {
+                value: Box::new(ScalarValue::Literal(Value::Text("x".into()))),
+                ty: CastTarget::Regclass,
+            }
+        );
+        assert!(row[1].references_param());
+    }
+
+    #[test]
+    fn a_values_cast_to_an_unimplemented_type_is_refused_by_name() {
+        let err = parse_statement("INSERT INTO t (a) VALUES ('1'::money)").unwrap_err();
+        assert_eq!(err, ParseError::UnsupportedCast("money".to_string()));
+    }
+
+    #[test]
     fn insert_on_conflict_parses_both_actions() {
         let Statement::Insert(ins) =
             parse_statement("INSERT INTO t (id) VALUES (1) ON CONFLICT DO NOTHING").unwrap()
@@ -3077,6 +3164,38 @@ mod tests {
         assert_eq!(sets.len(), 1);
         assert_eq!(sets[0].0, "n");
         assert!(ins.returning.is_some());
+    }
+
+    /// `DO UPDATE SET` values use the general scalar grammar: mbx-cache's
+    /// `register_blob` (a `CASE` on a bound boolean, `now()`) parses.
+    #[test]
+    fn on_conflict_do_update_set_takes_general_expressions() {
+        let Statement::Insert(ins) = parse_statement(
+            "INSERT INTO namespace_blobs (namespace, algorithm, hash, size) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (namespace, algorithm, hash, size) DO UPDATE SET \
+             created_at = CASE WHEN $5 THEN now() ELSE namespace_blobs.created_at END, \
+             last_accessed_at = now()",
+        )
+        .unwrap() else {
+            panic!("not an insert")
+        };
+        let action = ins.on_conflict.expect("ON CONFLICT recorded").action;
+        let ConflictAction::Update(sets) = action else {
+            panic!("DO UPDATE")
+        };
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].0, "created_at");
+        assert!(
+            matches!(sets[0].1, ScalarExpr::Case { operand: None, .. }),
+            "{:?}",
+            sets[0].1
+        );
+        assert!(
+            matches!(&sets[1].1, ScalarExpr::Func { name, .. } if name.eq_ignore_ascii_case("now")),
+            "{:?}",
+            sets[1].1
+        );
     }
 
     #[test]

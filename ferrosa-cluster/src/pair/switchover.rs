@@ -226,14 +226,69 @@ pub async fn initiate_switchover(
             "peer lacks versioned pair authority capability; upgrade both peers".into(),
         ));
     }
-    let response = peer_manager
-        .send_with_timeout(
-            peer_host_id,
-            wire(&AuthorityRpc::Prepare),
-            Lane::Raft,
-            SWITCHOVER_TIMEOUT,
-        )
-        .await?;
+    initiate_switchover_with(
+        local_host_id,
+        peer_host_id,
+        role,
+        root,
+        SWITCHOVER_TIMEOUT,
+        |message| {
+            peer_manager.send_with_timeout(peer_host_id, message, Lane::Raft, SWITCHOVER_TIMEOUT)
+        },
+    )
+    .await
+}
+
+/// Send one authority message, waiting out a lane that is still in its redial
+/// ladder. `Reconnecting` is refused before the request leaves this process, so
+/// repeating it cannot duplicate a state change; any other error is an answer
+/// from the transport and is returned at once.
+async fn send_waiting_out_reconnect<'a, F, Fut>(
+    message: Message,
+    budget: Duration,
+    send: &mut F,
+) -> Result<Message>
+where
+    F: FnMut(Message) -> Fut,
+    Fut: std::future::Future<Output = ferrosa_net::error::Result<Message>> + 'a,
+{
+    let deadline = Instant::now() + budget;
+    loop {
+        match send(message.clone()).await {
+            Ok(response) => return Ok(response),
+            Err(NetError::Reconnecting) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(ClusterError::Net(NetError::Reconnecting));
+                };
+                tokio::time::sleep(SCHEMA_PUSH_RETRY_INTERVAL.min(remaining)).await;
+            }
+            Err(e) => return Err(ClusterError::Net(e)),
+        }
+    }
+}
+
+/// The exchange half of [`initiate_switchover`], with the transport injected.
+///
+/// A peer that has just rejoined redials its lanes on a 1-30 s ladder. Its
+/// schema can agree while `Raft` is still a few milliseconds from ready, so the
+/// first `Prepare` is refused with `Reconnecting` -- before the request left
+/// this process. That is not an answer from the peer: wait the lane out inside
+/// a fixed budget, exactly as the schema push already does, instead of failing
+/// a handoff both nodes are ready for. A lane that never comes up still fails.
+pub(crate) async fn initiate_switchover_with<'a, F, Fut>(
+    local_host_id: Uuid,
+    peer_host_id: Uuid,
+    role: &arc_swap::ArcSwap<PairRole>,
+    root: &std::path::Path,
+    budget: Duration,
+    mut send: F,
+) -> Result<()>
+where
+    F: FnMut(Message) -> Fut,
+    Fut: std::future::Future<Output = ferrosa_net::error::Result<Message>> + 'a,
+{
+    let response =
+        send_waiting_out_reconnect(wire(&AuthorityRpc::Prepare), budget, &mut send).await?;
     let (challenge, peer_generation) = match decode(response) {
         Some(AuthorityRpc::Ready {
             challenge,
@@ -260,17 +315,15 @@ pub async fn initiate_switchover(
         peer_host_id,
         generation,
     )?;
-    let response = peer_manager
-        .send_with_timeout(
-            peer_host_id,
-            wire(&AuthorityRpc::Grant {
-                challenge,
-                generation,
-            }),
-            Lane::Raft,
-            SWITCHOVER_TIMEOUT,
-        )
-        .await?;
+    let response = send_waiting_out_reconnect(
+        wire(&AuthorityRpc::Grant {
+            challenge,
+            generation,
+        }),
+        budget,
+        &mut send,
+    )
+    .await?;
     match decode(response) {
         Some(AuthorityRpc::Accepted {
             generation: accepted,
@@ -532,6 +585,90 @@ mod tests {
         assert!(
             format!("{err}").contains("without reporting convergence"),
             "{err}"
+        );
+    }
+
+    /// Nightly Docker Smoke, 2026-12-06 (run 47601412109): Phase 5 fires as
+    /// soon as the rejoined peer's schema agrees. The schema push rides `Bulk`
+    /// and succeeded, but the peer's `Raft` lane was still ~60 ms into its
+    /// redial ladder, so `initiate_switchover`'s first `Prepare` was refused
+    /// with `Reconnecting` and the nightly failed the handoff with
+    /// `peer communication failed: lane is reconnecting; retry later`.
+    #[tokio::test]
+    async fn a_reconnecting_raft_lane_is_waited_out_rather_than_failing_the_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let role = Arc::new(arc_swap::ArcSwap::from_pointee(PairRole::Primary));
+        let attempts = AtomicUsize::new(0);
+        let challenge = Uuid::from_u128(7);
+        let result = initiate_switchover_with(
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            &role,
+            dir.path(),
+            Duration::from_millis(500),
+            |message| {
+                let attempt = attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                async move {
+                    match (attempt, decode(message)) {
+                        (0 | 1, _) => Err(NetError::Reconnecting),
+                        (_, Some(AuthorityRpc::Prepare)) => {
+                            Ok::<Message, NetError>(wire(&AuthorityRpc::Ready {
+                                challenge,
+                                generation: 0,
+                            }))
+                        }
+                        (_, Some(AuthorityRpc::Grant { generation, .. })) => {
+                            Ok(wire(&AuthorityRpc::Accepted { generation }))
+                        }
+                        _ => panic!("unexpected authority message"),
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "expected the retry to reach the peer: {result:?}"
+        );
+        assert_eq!(
+            **role.load(),
+            PairRole::Secondary,
+            "a completed handoff withdraws local authority"
+        );
+        assert_eq!(
+            attempts.load(AtomicOrdering::SeqCst),
+            4,
+            "two refusals, then Prepare and Grant"
+        );
+    }
+
+    /// The wait is bounded: a lane that never comes up never reaches the peer,
+    /// so the handoff fails and the local role does not move.
+    #[tokio::test]
+    async fn a_raft_lane_that_never_comes_up_still_fails_the_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let role = Arc::new(arc_swap::ArcSwap::from_pointee(PairRole::Primary));
+        let started = Instant::now();
+        let result = initiate_switchover_with(
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            &role,
+            dir.path(),
+            Duration::from_millis(120),
+            |_message| async { Err::<Message, _>(NetError::Reconnecting) },
+        )
+        .await;
+        let err = result.expect_err("a lane that never comes up never reaches the peer");
+        assert!(format!("{err}").contains("lane is reconnecting"), "{err}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(120),
+            "gave up after {:?}, before the budget was spent",
+            started.elapsed()
+        );
+        assert_eq!(
+            **role.load(),
+            PairRole::Primary,
+            "nothing was exchanged, so local authority must not be withdrawn"
         );
     }
 }
