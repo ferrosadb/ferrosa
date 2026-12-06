@@ -693,6 +693,9 @@ pub(crate) fn cast(v: Value, ty: ColumnType) -> R<Value> {
         },
         ColumnType::Timestamp | ColumnType::TimestampTz => match v {
             Value::Timestamp(_) => Ok(v),
+            Value::Text(t) if ty == ColumnType::TimestampTz => {
+                parse_timestamptz(t.as_str()).map(Value::Timestamp)
+            }
             Value::Text(t) => parse_timestamp(t.as_str()).map(Value::Timestamp),
             Value::Date(d) => Ok(Value::Timestamp(i64::from(d) * 86_400_000_000)),
             other => Err(cannot_cast(&other, ty)),
@@ -759,6 +762,60 @@ fn parse_timestamp(input: &str) -> R<i64> {
     days.checked_mul(86_400_000_000)
         .and_then(|d| d.checked_add(micros_of_day))
         .ok_or_else(bad)
+}
+
+/// `timestamptz` text input: [`parse_timestamp`]'s forms, plus a numeric UTC offset
+/// (`±HH`, `±HH:MM`, `±HHMM`, up to 15:59 as in PostgreSQL) that is applied, so
+/// `'2024-01-01 05:00:00+05'` is the instant `2024-01-01 00:00:00+00`. A named zone
+/// is not an offset and stays refused by `parse_timestamp`.
+fn parse_timestamptz(input: &str) -> R<i64> {
+    let s = input.trim();
+    let (local, offset_secs) = split_utc_offset(s).ok_or_else(|| {
+        ExecError::eval(
+            "22007",
+            format!("invalid input syntax for type timestamp with time zone: \"{input}\""),
+        )
+    })?;
+    let micros = parse_timestamp(local)?;
+    micros
+        .checked_sub(offset_secs * 1_000_000)
+        .ok_or_else(|| out_of_range("timestamp with time zone"))
+}
+
+/// Split a trailing numeric UTC offset off timestamp text: `(text before it, offset in
+/// seconds east of UTC)`, or `(s, 0)` when there is none. A sign is an offset only after
+/// the date (`YYYY-MM-DD` and its separator, 11 bytes). `None` when the offset is
+/// malformed or beyond ±15:59.
+fn split_utc_offset(s: &str) -> Option<(&str, i64)> {
+    let bytes = s.as_bytes();
+    let mut sign_at = 0;
+    let mut i = 11;
+    while i < bytes.len() {
+        if bytes[i] == b'+' || bytes[i] == b'-' {
+            sign_at = i;
+        }
+        i += 1;
+    }
+    if sign_at == 0 {
+        return Some((s, 0));
+    }
+    let (local, zone) = s.split_at(sign_at);
+    let (sign, digits) = zone.split_at(1);
+    let (hours, minutes): (i64, i64) = match digits.split_once(':') {
+        Some((h, m)) if h.len() == 2 && m.len() == 2 => (h.parse().ok()?, m.parse().ok()?),
+        Some(_) => return None,
+        None if digits.len() == 4 => {
+            let n: i64 = digits.parse().ok()?;
+            (n / 100, n % 100)
+        }
+        None if digits.len() == 2 || digits.len() == 1 => (digits.parse().ok()?, 0),
+        None => return None,
+    };
+    if hours > 15 || minutes > 59 || !digits.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return None;
+    }
+    let east = hours * 3600 + minutes * 60;
+    Some((local, if sign == "-" { -east } else { east }))
 }
 
 fn parse_date_days(d: &str) -> Option<i64> {
@@ -1161,6 +1218,44 @@ mod tests {
         assert!(parse_timestamp("2021-02-29").is_err(), "not a leap year");
         assert!(matches!(
             parse_timestamp("2020-01-02 00:00:00+05"),
+            Err(ExecError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn timestamptz_casts_apply_a_numeric_offset() {
+        let new_year = Value::Timestamp(1_704_067_200_000_000); // 2024-01-01 00:00:00 UTC
+        let tz = |s: &str| cast(Value::Text(s.into()), ColumnType::TimestampTz);
+        for text in [
+            "2024-01-01 00:00:00",
+            "2024-01-01 00:00:00+00",
+            "2024-01-01T00:00:00Z",
+            "2024-01-01 05:00:00+05",
+            "2024-01-01 05:30:00+05:30",
+            "2024-01-01 05:30:00+0530",
+            "2023-12-31 19:00:00-05",
+            "2023-12-31 18:30:00.000-05:30",
+        ] {
+            assert_eq!(tz(text), Ok(new_year.clone()), "{text}");
+        }
+        for bad in [
+            "2024-01-01 00:00:00+16",
+            "2024-01-01 00:00:00+05:60",
+            "2024-01-01 00:00:00+5:3",
+            "2024-01-01 00:00:00+abc",
+        ] {
+            let err = tz(bad).expect_err(bad);
+            assert!(
+                matches!(&err, ExecError::Eval { sqlstate, .. } if *sqlstate == "22007"),
+                "{bad}: {err:?}"
+            );
+        }
+        // `timestamp` (without time zone) still refuses a non-UTC offset loudly.
+        assert!(matches!(
+            cast(
+                Value::Text("2024-01-01 05:00:00+05".into()),
+                ColumnType::Timestamp
+            ),
             Err(ExecError::Unsupported(_))
         ));
     }

@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sql
 status: implemented
-last_updated: 2026-10-26
+last_updated: 2026-12-05
 executive_summary: >
   The bespoke relational query engine (lexer + recursive-descent parser, binder/
   planner, Volcano-style physical operators) behind Ferrosa's Postgres front-end.
@@ -108,6 +108,16 @@ clock evaluation. `ColumnType::TimestampTz` distinguishes timestamp-with-time-zo
 results from `ColumnType::Timestamp`; both carry `Value::Timestamp` microseconds,
 with the column type supplying temporal interpretation and wire typing. This
 adds no new dependency. Table projections and precision arguments are unchanged.
+
+### Casts in `INSERT ... VALUES` and `timestamptz` input (t_59df79e5)
+
+A VALUES item takes postfix `::type` casts (`Parser::parse_values_item`). `regclass`
+stays `ScalarValue::Cast` (front-end semantics); any other name must resolve through
+the general planner's cast table (`cast_target_type`) and becomes
+`ScalarValue::TypeCast { ty: ColumnType }`, or the parse fails `UnsupportedCast`.
+`cast_value` exposes the general evaluator's `cast` so the front end applies the same
+conversion. Text cast to `timestamptz` applies a numeric offset (`±HH`, `±HH:MM`,
+`±HHMM`, up to 15:59); `timestamp` still refuses a non-UTC offset (`0A000`).
 
 ### Scalar accumulation and projection ownership
 

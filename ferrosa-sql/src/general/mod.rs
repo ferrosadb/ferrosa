@@ -1354,6 +1354,20 @@ pub fn format_interval(iv: &crate::types::Interval) -> String {
     interval::format(iv)
 }
 
+/// The engine column type a `::name` cast produces, or `None` when the engine does not
+/// implement it (`::regclass` and enum casts belong to the front end).
+pub fn cast_target_type(ty: &TypeName) -> Option<ColumnType> {
+    cast_type(ty).ok()
+}
+
+/// Apply a `::type` cast to a value: the same conversion a cast in a general expression
+/// performs (`expr::timestamptz`), for front ends that hold a value outside a query (an
+/// `INSERT ... VALUES` scalar). NULL casts to NULL; a value that does not convert is an
+/// error with its SQLSTATE (`22007`, `22P02`, `42846`, ...), never a default.
+pub fn cast_value(v: Value, ty: ColumnType) -> Result<Value, ExecError> {
+    eval::cast(v, ty)
+}
+
 /// Whether the engine implements a cast to `ty` (`::regclass` is the front end's).
 pub fn cast_type_supported(ty: &TypeName) -> bool {
     let regclass = !ty.array

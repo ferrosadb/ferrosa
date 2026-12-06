@@ -23,6 +23,14 @@ in-memory table in tests and by Ferrosa storage in production.
 
 **Parser** (`parse`, `parse_statement`):
 
+- `INSERT ... VALUES` items take postfix `::type` casts (`$4::timestamp`,
+  `'2024-01-01'::date::timestamptz`). A name the general planner's cast table knows
+  becomes `ScalarValue::TypeCast` with the resolved `ColumnType`; `regclass` stays
+  `ScalarValue::Cast`; anything else is `ParseError::UnsupportedCast` (`0A000`). Front
+  ends apply the cast with `cast_value` (the general evaluator's conversion) and can ask
+  `cast_target_type` what a name produces. Text cast to `timestamptz` applies a numeric
+  UTC offset (`±HH`, `±HH:MM`, `±HHMM`); `timestamp` refuses a non-UTC offset.
+
 - Computed FROM items (`ast::RowSource` on `TableRef::rows`), in FROM, JOIN and
   `UPDATE … FROM` / `DELETE … USING`: `(VALUES (e, …), …) AS v(cols)` and
   `UNNEST(a, …) [WITH ORDINALITY] AS r(cols)`. They run in the general planner

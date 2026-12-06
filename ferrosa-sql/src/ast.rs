@@ -10,7 +10,7 @@
 //! Every other select-list expression form is refused by name at parse time.
 
 use crate::exec::{AggFunc, CmpOp, SortDir};
-use crate::types::Value;
+use crate::types::{ColumnType, Value};
 
 /// PostgreSQL transaction isolation level requested by `BEGIN`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -825,6 +825,18 @@ pub enum ScalarValue {
         value: Box<ScalarValue>,
         ty: CastTarget,
     },
+    /// `value::type` in an `INSERT ... VALUES` scalar, to an engine type
+    /// (`$4::timestamp`, `'2024-01-01 00:00:00+05'::timestamptz`).
+    ///
+    /// The parser resolves the written name to the [`ColumnType`] the cast
+    /// produces ([`crate::cast_target_type`]) and refuses a name the engine does not
+    /// implement, so the front end applies exactly the conversion a general
+    /// expression's cast does ([`crate::cast_value`]) and never drops it. A
+    /// `$N` operand takes the cast's type for parameter inference, as in PostgreSQL.
+    TypeCast {
+        value: Box<ScalarValue>,
+        ty: ColumnType,
+    },
 }
 
 impl ScalarValue {
@@ -841,7 +853,9 @@ impl ScalarValue {
             ScalarValue::Concat { left, right } => {
                 left.references_param() || right.references_param()
             }
-            ScalarValue::Cast { value, .. } => value.references_param(),
+            ScalarValue::Cast { value, .. } | ScalarValue::TypeCast { value, .. } => {
+                value.references_param()
+            }
             ScalarValue::Subquery(stmt) => stmt.references_param(),
             ScalarValue::Literal(_) | ScalarValue::Func(_) => false,
         }
