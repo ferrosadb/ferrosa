@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Whether a row write is admitted against its row's timestamp watermark
+/// (ADR-025, CL-90).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatermarkAdmission {
+    /// A client write or a hint: refused at or below the watermark.
+    PlainWrite,
+    /// A copy from another replica: lands at its original timestamp.
+    ReplicaCopy,
+}
+
 impl StorageEngine {
     /// Writes a derived mutation (produced by an observer) to the commit log
     /// and the target table's memtable.
@@ -55,12 +65,61 @@ impl StorageEngine {
         }
     }
 
+    /// A plain write of one row: admitted against the row's timestamp
+    /// watermark (ADR-025, CL-90) before it reaches the commit log.
     pub fn write(
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
         row: Arc<Row>,
         timestamp: i64,
+    ) -> ferrosa_common::Result<()> {
+        self.write_row(
+            table_id,
+            key,
+            row,
+            timestamp,
+            WatermarkAdmission::PlainWrite,
+        )
+    }
+
+    /// A row copied from another replica (Merkle repair, bootstrap or
+    /// rebalance streaming, read repair). It keeps the write's original
+    /// timestamp, which can sit below the row's watermark (an advisory table
+    /// is floored at the clock when it is registered or gets the advisory),
+    /// so it is NOT admitted against the watermark: refusing it would leave a
+    /// row acknowledged below quorum before the advisory below quorum forever.
+    ///
+    /// Sound because the watermark rules are needed only on ONE quorum holding
+    /// each write: its own acknowledging quorum after the advisory, or the
+    /// quorum the fence's repair left it on before the fence let any
+    /// transaction read the table. A copy elsewhere is checked by the reads
+    /// and validations that see it
+    /// (`Ferrosa.Accord.CommitValidationCluster.repair_then_fence_strictly_serializable`).
+    /// Never call this for a client write or a hint: those are plain writes.
+    pub fn write_replica_copy(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        row: Arc<Row>,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<()> {
+        self.write_row(
+            table_id,
+            key,
+            row,
+            timestamp,
+            WatermarkAdmission::ReplicaCopy,
+        )
+    }
+
+    fn write_row(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        row: Arc<Row>,
+        timestamp: i64,
+        admission: WatermarkAdmission,
     ) -> ferrosa_common::Result<()> {
         let total_start = Instant::now();
         // Per-write span emitted at DEBUG level so it is free at the
@@ -132,6 +191,15 @@ impl StorageEngine {
             crate::metrics::WritePhase::AdmissionMemtable,
             phase_start.elapsed(),
         );
+
+        // Held until the memtable insert below is done (ADR-025, CL-90). A
+        // replica copy is not admitted: see `write_replica_copy`.
+        let _admitted = match admission {
+            WatermarkAdmission::PlainWrite => {
+                Some(self.admit_plain_write(table_id, key, timestamp)?)
+            }
+            WatermarkAdmission::ReplicaCopy => None,
+        };
 
         // 1. Append to commit log for durability.
         let phase_start = Instant::now();
@@ -252,6 +320,80 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Admit a plain write of `key` stamped `timestamp` against its row's
+    /// timestamp watermark (ADR-025, CL-90). A CQL transaction that read the
+    /// row at snapshot `ts_s`, or committed it at `ts_c`, raised the watermark;
+    /// a write stamped at or below it would be ordered before that transaction
+    /// although the transaction never saw it, so it is refused before it
+    /// reaches the commit log. A server-stamped write is newer than any raised
+    /// watermark except in that race; a backdating `USING TIMESTAMP` is
+    /// refused on every row a transaction has read or written.
+    pub(super) fn admit_plain_write(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<crate::row_watermark::Admitted> {
+        let tables = self.tables.load();
+        let state = tables.get(table_id).ok_or_else(|| {
+            ferrosa_common::Error::InvalidFormat(format!("table not registered: {table_id}"))
+        })?;
+        state
+            .row_watermarks
+            .admit(key.key.as_bytes(), timestamp)
+            .map_err(|stale| {
+                ferrosa_common::Error::InvalidData(format!(
+                    "write to {table_id} refused: its timestamp {} is not newer than {}, the \
+                     timestamp a CQL transaction read or committed this row at; a later \
+                     timestamp would be ordered before a transaction that never saw it. \
+                     Retry without a backdated USING TIMESTAMP",
+                    stale.timestamp, stale.watermark
+                ))
+            })
+    }
+
+    /// Raise `key`'s row watermark in `table_id` to at least `to` (cell
+    /// timestamp units, microseconds) and report whether every later plain
+    /// write to the row is proven to be held to it (ADR-025, CL-90).
+    pub fn raise_row_watermark(
+        &self,
+        table_id: &TableId,
+        key: &[u8],
+        to: i64,
+    ) -> ferrosa_common::Result<crate::row_watermark::Raised> {
+        let tables = self.tables.load();
+        let state = tables.get(table_id).ok_or_else(|| {
+            ferrosa_common::Error::InvalidFormat(format!("table not registered: {table_id}"))
+        })?;
+        Ok(state.row_watermarks.raise(key, to))
+    }
+
+    /// The newest write timestamp stored for partition `key` of `table_id`:
+    /// the largest cell, liveness, row-deletion, static-row or
+    /// partition-deletion timestamp the merged read returns. `None` when the
+    /// partition holds nothing. A failed read is an error, never `None`.
+    pub fn newest_write_timestamp(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+    ) -> ferrosa_common::Result<Option<i64>> {
+        let Some(partition) = self.read(table_id, key)? else {
+            return Ok(None);
+        };
+        let mut newest: Option<i64> = None;
+        let mut see = |ts: i64| newest = Some(newest.map_or(ts, |n| n.max(ts)));
+        if partition.deletion != ferrosa_sstable::types::DeletionTime::LIVE {
+            see(partition.deletion.marked_for_delete_at);
+        }
+        if let Some(row) = &partition.static_row {
+            crate::row_watermark::visit_row_timestamps(row, &mut see);
+        }
+        for row in &partition.rows {
+            crate::row_watermark::visit_row_timestamps(row, &mut see);
+        }
+        Ok(newest)
+    }
+
     /// Apply a batch of mixed ops atomically and durably (single fsync group).
     ///
     /// All-or-nothing: every op lowers to a [`Mutation`] and the whole set is
@@ -271,7 +413,7 @@ impl StorageEngine {
             &mutations,
             self.commit_log.max_entry_size(),
         )?;
-        self.write_atomic_batch_inner(mutations, Some(record))
+        self.write_atomic_batch_inner(mutations, Some(record), Watermarks::Enforce)
     }
 }
 

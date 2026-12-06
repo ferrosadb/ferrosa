@@ -58,6 +58,7 @@ pub mod reader_pool;
 mod replay_dedup_tests;
 pub mod replay_set_aside;
 pub mod restore;
+pub mod row_watermark;
 pub mod rrd;
 pub(crate) mod runtime_tuning;
 pub mod schema_snapshot;

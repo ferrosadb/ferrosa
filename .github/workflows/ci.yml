@@ -57,6 +57,12 @@ jobs:
         run: |
           bash scripts/ci-gates/no-raw-clustering-compare.sh
           python3 -m unittest -q tests.ci.test_no_raw_clustering_compare
+      # A timing-sensitive test binary with no nextest group runs wide on the
+      # runner and measures the scheduler, not the code -- leadership_handoff
+      # failed #711 that way while 11,448 other tests passed. The group is the
+      # fix; this is the guard that the next such binary gets one.
+      - name: Every budgeted test binary owns a nextest group
+        run: python3 -m unittest -q tests.ci.test_budgeted_binaries_own_a_nextest_group
       - name: Check Cluster Data Loss workflow contract
         run: python3 -m unittest tests.ci.test_cluster_data_loss_workflow
       - name: Check Install Smoke workflow contract

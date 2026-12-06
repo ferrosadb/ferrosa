@@ -36,6 +36,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The java-tests image seeds its Maven repository from java/m2-seed (restored
+# by the Driver Smoke workflow's cache). The Dockerfile COPYs it, so it must
+# exist even when empty: a local run or a cache miss fetches from Central.
+mkdir -p "$SCRIPT_DIR/java/m2-seed"
+
 # ---------------------------------------------------------------------------
 # 1. Build Ferrosa Docker image (skip if one is already present)
 # ---------------------------------------------------------------------------

@@ -108,9 +108,18 @@ pub(crate) type SharedReaderPool<R> =
 /// partition(s) for the *current* key in flight (`O(open sources)`), so peak
 /// in-flight is bounded regardless of table size. This gauge proves the
 /// difference: it is `O(total)` on the old code and `O(sources)` on the new.
+///
+/// The gauge is per measurement, not process-wide (t_9b872556). Lib tests run
+/// in parallel threads of one binary, so a global counter let one test's
+/// partitions raise another test's peak, and a reset under live guards let a
+/// later release wrap the count. Now [`measure`] installs a fresh counter on
+/// the calling thread; a [`Guard`] built on that thread counts against it and
+/// releases into that same counter wherever it is dropped. No reset exists, so
+/// nothing can zero a counter that guards still hold.
 #[cfg(test)]
 pub(crate) mod inflight {
     use std::cell::RefCell;
+    use std::marker::PhantomData;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -120,44 +129,100 @@ pub(crate) mod inflight {
         peak: AtomicUsize,
     }
 
+    impl Counters {
+        fn add(&self, n: usize) {
+            let before = self.live.fetch_add(n, Ordering::SeqCst);
+            let live = before
+                .checked_add(n)
+                .expect("inflight gauge overflowed usize");
+            self.peak.fetch_max(live, Ordering::SeqCst);
+        }
+
+        /// Release `n`. Each guard releases exactly what it added to the same
+        /// counter, so going below zero means the bookkeeping is broken: panic
+        /// rather than wrap.
+        fn sub(&self, n: usize) {
+            let released = self
+                .live
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
+                    live.checked_sub(n)
+                });
+            if let Err(live) = released {
+                panic!("inflight gauge released {n} with only {live} live");
+            }
+        }
+    }
+
     thread_local! {
-        // Each synchronous measurement owns an epoch. Guards retain that epoch
-        // even when moved to another thread or dropped after a later reset.
-        static CURRENT: RefCell<Arc<Counters>> = RefCell::new(Arc::default());
+        static CURRENT: RefCell<Option<Arc<Counters>>> = const { RefCell::new(None) };
     }
 
-    /// Begin an isolated measured region on this thread.
-    pub(crate) fn reset() {
-        CURRENT.with(|current| *current.borrow_mut() = Arc::default());
-    }
-
-    /// High-water mark of simultaneously-materialised partitions since `reset`.
-    pub(crate) fn peak() -> usize {
-        CURRENT.with(|current| current.borrow().peak.load(Ordering::SeqCst))
-    }
-
-    /// RAII token: `count` partitions are live for as long as it is held.
-    pub(crate) struct Guard {
-        count: usize,
+    /// One measured region on the current thread. Partitions materialised on
+    /// this thread while it is alive count toward its [`peak`](Self::peak).
+    /// Dropping it restores whatever measurement was installed before. It is
+    /// `!Send`, so it is always dropped on the thread that installed it.
+    pub(crate) struct Measurement {
         counters: Arc<Counters>,
+        previous: Option<Arc<Counters>>,
+        _not_send: PhantomData<*const ()>,
     }
+
+    /// Start a measurement on the calling thread.
+    pub(crate) fn measure() -> Measurement {
+        let counters = Arc::new(Counters::default());
+        let previous = CURRENT.with(|c| c.replace(Some(Arc::clone(&counters))));
+        Measurement {
+            counters,
+            previous,
+            _not_send: PhantomData,
+        }
+    }
+
+    impl Measurement {
+        /// High-water mark of simultaneously-materialised partitions.
+        pub(crate) fn peak(&self) -> usize {
+            self.counters.peak.load(Ordering::SeqCst)
+        }
+
+        /// Partitions currently materialised under this measurement.
+        pub(crate) fn live(&self) -> usize {
+            self.counters.live.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Measurement {
+        fn drop(&mut self) {
+            let previous = self.previous.take();
+            CURRENT.with(|c| c.replace(previous));
+        }
+    }
+
+    /// RAII token: `count` partitions are live for as long as it is held. It
+    /// counts against the measurement installed on the thread that built it,
+    /// or nothing when no measurement is running there.
+    pub(crate) struct Guard(Option<(Arc<Counters>, usize)>);
     impl Guard {
         pub(crate) fn new(count: usize) -> Self {
-            let counters = CURRENT.with(|current| Arc::clone(&current.borrow()));
-            let live = counters.live.fetch_add(count, Ordering::SeqCst) + count;
-            counters.peak.fetch_max(live, Ordering::SeqCst);
-            Guard { count, counters }
+            let counters = CURRENT.with(|c| c.borrow().clone());
+            Guard(counters.map(|counters| {
+                counters.add(count);
+                (counters, count)
+            }))
         }
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            self.counters.live.fetch_sub(self.count, Ordering::SeqCst);
+            if let Some((counters, count)) = self.0.take() {
+                counters.sub(count);
+            }
         }
     }
 
+    // Isolation cases from #716, on the `measure()` API.
+
     #[test]
     fn inflight_tracking_isolated_between_threads() {
-        reset();
+        let measured = measure();
         std::thread::scope(|scope| {
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
             let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
@@ -168,7 +233,7 @@ pub(crate) mod inflight {
             });
             ready_rx.recv().unwrap();
             let _local = Guard::new(2);
-            let observed = peak();
+            let observed = measured.peak();
             release_tx.send(()).unwrap();
             assert_eq!(
                 observed, 2,
@@ -178,16 +243,17 @@ pub(crate) mod inflight {
     }
 
     #[test]
-    fn inflight_reset_keeps_old_guards_in_their_measurement() {
-        reset();
+    fn inflight_a_new_measurement_keeps_old_guards_in_their_own() {
+        let outer = measure();
         let old = Guard::new(10_000);
-        reset();
+        let inner = measure();
         let _first = Guard::new(1);
-        assert_eq!(peak(), 1);
+        assert_eq!(inner.peak(), 1);
         drop(old);
+        assert_eq!(outer.live(), 0, "the old guard released its own measurement");
         let _second = Guard::new(1);
         assert_eq!(
-            peak(),
+            inner.peak(),
             2,
             "dropping an old guard corrupted the new measurement"
         );
@@ -195,15 +261,16 @@ pub(crate) mod inflight {
 
     #[test]
     fn inflight_guard_moved_to_another_thread_releases_its_original_counter() {
-        reset();
+        let measured = measure();
         let guard = Guard::new(3);
         std::thread::spawn(move || drop(guard)).join().unwrap();
-        assert_eq!(peak(), 3);
+        assert_eq!(measured.peak(), 3);
+        assert_eq!(measured.live(), 0);
         let _next = Guard::new(4);
         assert_eq!(
-            peak(),
+            measured.peak(),
             4,
-            "cross-thread drop must release the original epoch"
+            "cross-thread drop must release the original counter"
         );
     }
 }
@@ -19631,7 +19698,7 @@ mod tests {
                 file_store_full_overlap(dir.path(), cap, n_sstables, distinct_keys);
             reset_pool(&mut store, cap);
 
-            inflight::reset();
+            let measured = inflight::measure();
             let mut visited = 0usize;
             store
                 .walk_token_range_for_digest(i64::MIN, i64::MAX, |_k, _d, _s, emit| {
@@ -19644,7 +19711,8 @@ mod tests {
                 visited, distinct_keys,
                 "digest must visit every merged key (data loss)"
             );
-            let mat_peak = inflight::peak();
+            let mat_peak = measured.peak();
+            drop(measured);
             proptest::prop_assert!(
                 mat_peak <= distinct_keys,
                 "materialised-partition peak {} scaled with table size under full \
@@ -19859,7 +19927,7 @@ mod tests {
         // streaming digest path materialises NO full SSTable partition (it uses
         // header-only + row streaming), so peak in-flight must be ~0 — and in any
         // case must NOT scale toward the total in-range partition count.
-        inflight::reset();
+        let measured = inflight::measure();
         let mut visited = 0usize;
         store
             .walk_token_range_for_digest(i64::MIN, i64::MAX, |_k, _d, _s, emit| {
@@ -19868,7 +19936,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(visited, distinct_keys, "digest must visit every merged key");
-        let digest_peak = inflight::peak();
+        let digest_peak = measured.peak();
+        drop(measured);
         assert!(
             digest_peak <= distinct_keys,
             "digest peak in-flight partitions {digest_peak} scaled with table size \
@@ -19880,7 +19949,7 @@ mod tests {
         // current key only — bounded by the open-source count, never the whole
         // table. Peak must stay well under the total partition copies on disk
         // (n_sstables * distinct_keys = 480).
-        inflight::reset();
+        let measured = inflight::measure();
         let mut walked = 0usize;
         store
             .walk_token_range(i64::MIN, i64::MAX, |_p| {
@@ -19889,7 +19958,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(walked, distinct_keys, "walk must visit every merged key");
-        let walk_peak = inflight::peak();
+        let walk_peak = measured.peak();
         assert!(
             walk_peak <= distinct_keys,
             "walk_token_range peak in-flight partitions {walk_peak} scaled with \
@@ -19980,7 +20049,7 @@ mod tests {
         let store = file_store_full_overlap(dir.path(), 1024, n_sstables, distinct_keys);
 
         // Tight count budget: at most 2 partitions per chunk.
-        inflight::reset();
+        let measured = inflight::measure();
         let mut total = 0usize;
         let mut cursor = i64::MIN;
         let large_byte_budget = 1_000_000usize;
@@ -19995,7 +20064,7 @@ mod tests {
             }
         }
         assert_eq!(total, distinct_keys, "bounded fetch must visit every key");
-        let peak = inflight::peak();
+        let peak = measured.peak();
         // Everything is flushed → memtable sources are empty, so the gauge
         // (which tracks materialised `Vec<Partition>` sources) must be ~0 and in
         // no case scale toward the 300 partition copies on disk.
@@ -20006,6 +20075,119 @@ mod tests {
              O(total partitions {})",
             n_sstables * distinct_keys
         );
+    }
+
+    /// t_9b872556: a measurement must see only the partitions materialised
+    /// under it. Another thread materialising 10 000 partitions while this one
+    /// measures must not raise this measurement's peak.
+    #[test]
+    fn inflight_gauge_ignores_a_concurrent_measurement() {
+        let (to_main, from_other) = std::sync::mpsc::channel::<()>();
+        let (to_other, from_main) = std::sync::mpsc::channel::<()>();
+        let measured = inflight::measure();
+        let other = std::thread::spawn(move || {
+            from_main.recv().unwrap();
+            let theirs = inflight::measure();
+            let held = inflight::Guard::new(10_000);
+            to_main.send(()).unwrap();
+            from_main.recv().unwrap();
+            drop(held);
+            (theirs.peak(), theirs.live())
+        });
+        to_other.send(()).unwrap();
+        from_other.recv().unwrap();
+        drop(inflight::Guard::new(3));
+        let peak = measured.peak();
+        to_other.send(()).unwrap();
+        let (their_peak, their_live) = other.join().unwrap();
+        assert_eq!(
+            peak, 3,
+            "another thread's partitions leaked into this measurement"
+        );
+        assert_eq!(
+            their_peak, 10_000,
+            "the other measurement lost its own partitions"
+        );
+        assert_eq!(their_live, 0, "the other measurement did not drain");
+    }
+
+    /// t_9b872556: starting a measurement while another thread holds live
+    /// partitions must not let that thread's later release wrap the count.
+    #[test]
+    fn inflight_gauge_release_after_a_new_measurement_does_not_wrap() {
+        let (to_main, from_other) = std::sync::mpsc::channel::<()>();
+        let (to_other, from_main) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let theirs = inflight::measure();
+            let held = inflight::Guard::new(10_000);
+            to_main.send(()).unwrap();
+            from_main.recv().unwrap();
+            drop(held);
+            to_main.send(()).unwrap();
+            theirs.live()
+        });
+        from_other.recv().unwrap();
+        let measured = inflight::measure();
+        to_other.send(()).unwrap();
+        from_other.recv().unwrap();
+        let their_live = other.join().unwrap();
+        drop(inflight::Guard::new(3));
+        assert_eq!(
+            measured.peak(),
+            3,
+            "a release after a new measurement wrapped the live count"
+        );
+        assert_eq!(measured.live(), 0);
+        assert_eq!(
+            their_live, 0,
+            "the release did not reach the measurement it was taken under"
+        );
+    }
+
+    /// A guard dropped on another thread releases into the measurement it was
+    /// built under, and a guard built with no measurement running counts
+    /// nowhere.
+    #[test]
+    fn inflight_guard_releases_into_its_own_measurement_on_any_thread() {
+        let unmeasured = inflight::Guard::new(7);
+        let measured = inflight::measure();
+        let held = inflight::Guard::new(5);
+        std::thread::spawn(move || drop(held)).join().unwrap();
+        drop(unmeasured);
+        assert_eq!(measured.peak(), 5);
+        assert_eq!(measured.live(), 0);
+    }
+
+    /// Guards against a vacuous pass: the bound tests above only mean something
+    /// if a walk on the measuring thread is seen by the gauge. Unflushed
+    /// memtable partitions are materialised sources, so the peak must be
+    /// non-zero and drain back to zero.
+    #[test]
+    fn inflight_gauge_sees_a_walk_on_the_measuring_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_backed_test_store(dir.path());
+        for k in 0..4 {
+            store
+                .write(
+                    &make_key(&format!("pk-{k}")),
+                    Arc::new(make_row(b"v", 1000)),
+                )
+                .unwrap();
+        }
+        let measured = inflight::measure();
+        let mut walked = 0usize;
+        store
+            .walk_token_range(i64::MIN, i64::MAX, |_p| {
+                walked += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(walked, 4);
+        assert!(
+            measured.peak() >= 1,
+            "the gauge saw none of the walk's memtable sources"
+        );
+        assert_eq!(measured.live(), 0, "the walk leaked live partitions");
     }
 
     // -------------------------------------------------------------------------

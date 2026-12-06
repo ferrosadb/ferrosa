@@ -90,6 +90,17 @@ jobs:
           done
           echo "Prebuilt image not available; run-all.sh will build from source."
 
+      - name: Restore the java-tests Maven repository
+        # The java-tests image resolves its plugins and dependencies from Maven
+        # Central while it builds. With no cache, one failed fetch turned the
+        # job red (PR #711, t_ad5a827d). The Dockerfile COPYs this directory
+        # into the builder's ~/.m2/repository, so a hit fetches nothing.
+        id: m2-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: tests/drivers/java/m2-seed
+          key: driver-java-m2-${{ hashFiles('tests/drivers/java/pom.xml', 'tests/drivers/java/Dockerfile') }}
+
       - name: Run all language driver smoke tests
         # Fail-loud: C8 (Full CQL Driver Compatibility) is complete — all six
         # language CQL drivers, the multi-protocol python suite (CQL + Cypher +
@@ -101,6 +112,18 @@ jobs:
           bash tests/drivers/run-all.sh 2>&1 | tee /tmp/driver-logs/run-all.log
           exit "${PIPESTATUS[0]}"
         timeout-minutes: 45
+
+      - name: Save the java-tests Maven repository for the cache
+        # On a miss, copy the repository the image resolved into the cached
+        # path; actions/cache saves it when the job ends. A failure here fails
+        # the job: a cache that silently never fills is the bug being fixed.
+        if: success() && steps.m2-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf tests/drivers/java/m2-seed
+          mkdir -p tests/drivers/java/m2-seed
+          docker run --rm --entrypoint tar ferrosa-driver-java-tests:latest \
+            -C /root/.m2/repository -cf - . | tar -xf - -C tests/drivers/java/m2-seed
+          echo "java-tests Maven repository: $(du -sh tests/drivers/java/m2-seed | cut -f1)"
 
       - name: Collect driver test logs on failure
         if: failure()

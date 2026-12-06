@@ -1899,6 +1899,57 @@ struct TableState {
     /// deliberately never stamp it: they touch every table and would make
     /// everything look hot. Lock-free so the read path pays one relaxed store.
     last_foreground_read_unix_ms: AtomicU64,
+    /// Per-row timestamp watermarks raised by CQL transactions; a plain write
+    /// at or below its row's watermark is refused (ADR-025, CL-90).
+    row_watermarks: Arc<crate::row_watermark::RowWatermarks>,
+}
+
+/// The row watermarks a newly registered table starts with: absent, or, for
+/// a table carrying the "transactional table" advisory, floored at this
+/// node's clock (ADR-025 point 10).
+///
+/// **Restart floor (decided by the stakeholder, 2026-12-05).** Watermarks
+/// live in memory, so a restart forgets every one. Registration runs at boot
+/// before any write is served, so flooring here refuses every plain write
+/// stamped before the boot: a backdated `USING TIMESTAMP`, or a hint or
+/// in-flight write issued before the restart, can then never land under a
+/// commit made before it. A replica copy (repair, streaming) bypasses it
+/// through `write_replica_copy`. This is the one seam that implements it.
+fn row_watermarks_for(
+    table_id: &TableId,
+    schema: &TableSchema,
+) -> Arc<crate::row_watermark::RowWatermarks> {
+    let marks = Arc::new(crate::row_watermark::RowWatermarks::default());
+    if ferrosa_common::schema::has_transaction_advisory(&schema.extensions) {
+        floor_at_clock(table_id, &marks);
+    }
+    marks
+}
+
+/// Raise `marks`' floor to the wall clock in cell-timestamp units
+/// (microseconds), the clock that stamps server-side writes, and log it.
+fn floor_at_clock(table_id: &TableId, marks: &crate::row_watermark::RowWatermarks) {
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |since| {
+            i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
+        });
+    marks.raise_floor(now_us);
+    tracing::info!(
+        table = %table_id,
+        floor_us = now_us,
+        "transactional table advisory: row watermarks floored at the clock; a write \
+         stamped at or below it is refused (ADR-025 point 10)"
+    );
+}
+
+/// Whether an atomic batch is held to the row watermarks (ADR-025, CL-90).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watermarks {
+    /// A plain write: refused at or below its row's watermark.
+    Enforce,
+    /// A transaction committer's validated write-set, at its agreed timestamp.
+    AgreedCommit,
 }
 
 #[derive(Clone, Copy)]
@@ -5746,6 +5797,7 @@ impl StorageEngine {
         }
 
         let table_id = TableId::new(&schema.keyspace, &schema.table);
+        let row_watermarks = row_watermarks_for(&table_id, &schema);
         let recovery_incomplete = recovery_status::incomplete(&config.data_dir, &table_id)?;
         let table_dir = config.data_dir.join("sstables").join(table_id.to_string());
 
@@ -5852,6 +5904,7 @@ impl StorageEngine {
             write_pressure_percent: Arc::new(AtomicU64::new(0)),
             in_write_soft_zone: AtomicBool::new(false),
             last_foreground_read_unix_ms: AtomicU64::new(0),
+            row_watermarks,
         })
     }
 
@@ -6049,6 +6102,12 @@ impl StorageEngine {
         let _recovery = self.recovery_checkpoint_gate.read();
         let time_series_handle = self.build_time_series_consolidator(table_id, &new_schema)?;
         let state = self.require_table(table_id)?;
+        // This node applying the advisory (ALTER … WITH extensions, replicated
+        // through Raft on a cluster) floors the table here, before the new
+        // schema is published (ADR-025 point 10).
+        if ferrosa_common::schema::has_transaction_advisory(&new_schema.extensions) {
+            floor_at_clock(table_id, &state.row_watermarks);
+        }
         // The old-schema flush and the schema swap are ONE memtable rotation
         // in the store (`flush_and_update_schema`): the frozen memtable is
         // serialized under the schema its rows were written with, and the new
@@ -10440,6 +10499,7 @@ impl StorageEngine {
                 timestamp,
             );
 
+            let _admitted = self.admit_plain_write(table_id, &mutation.key, timestamp)?;
             // Append to commit log.
             let cl_pos = self.commit_log.append(&mutation)?;
 
@@ -10506,16 +10566,43 @@ impl StorageEngine {
     /// larger than a fresh commit-log segment) fails the whole set before
     /// anything is appended. A staging or decode failure fails loud.
     pub fn write_atomic_batch<S: WriteSetSource>(&self, source: S) -> ferrosa_common::Result<()> {
-        self.write_atomic_batch_inner(source, None)
+        self.write_atomic_batch_inner(source, None, Watermarks::Enforce)
+    }
+
+    /// [`Self::write_atomic_batch`] for a write-set a transaction committer
+    /// already validated and stamped at its agreed commit timestamp. The
+    /// committer raised the rows' watermarks to that very timestamp, so the
+    /// plain-write watermark check would refuse the transaction's own writes;
+    /// it is skipped here and only here (ADR-025, CL-90).
+    pub fn write_committed_transaction<S: WriteSetSource>(
+        &self,
+        source: S,
+    ) -> ferrosa_common::Result<()> {
+        self.write_atomic_batch_inner(source, None, Watermarks::AgreedCommit)
     }
 
     fn write_atomic_batch_inner<S: WriteSetSource>(
         &self,
         source: S,
         record: Option<Mutation>,
+        watermarks: Watermarks,
     ) -> ferrosa_common::Result<()> {
         if source.is_empty_set() {
             return Ok(());
+        }
+        // Admit every plain write against its row watermark before anything is
+        // appended, and hold the admissions until the memtable apply is done:
+        // one guard per mutation of the inbound batch.
+        let mut admitted = Vec::new();
+        if watermarks == Watermarks::Enforce {
+            source.for_each_mutation(&mut |m| {
+                admitted.push(self.admit_plain_write(
+                    &TableId::new(&m.keyspace, &m.table),
+                    &m.key,
+                    m.timestamp,
+                )?);
+                Ok(())
+            })?;
         }
 
         if let Some(record) = &record {

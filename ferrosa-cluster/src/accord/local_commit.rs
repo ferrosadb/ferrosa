@@ -46,11 +46,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ferrosa_common::accord::{HybridLogicalClock, Timestamp, TxnId};
+use ferrosa_common::key::DecoratedKey;
+use ferrosa_common::PartitionKey;
 use ferrosa_storage::accord::{
     CommitError, CommitOutcome, CommitReads, TransactionCommitter, TransactionRead,
     TransactionWrite,
 };
-use ferrosa_storage::StorageEngine;
+use ferrosa_storage::row_watermark::Raised;
+use ferrosa_storage::{StorageEngine, TableId};
 
 use crate::accord::apply::{
     ApplyMutation, EngineStorageApplier, EngineStorageReader, StorageApplier, StorageReader,
@@ -61,6 +64,152 @@ use crate::accord::transaction_commit::read_rows_at;
 /// single node merges no remote timestamps, so this only bounds the clock's
 /// own validation.
 const LOCAL_CLOCK_MAX_DRIFT_NS: u64 = 500_000_000;
+
+/// The skew margin of the standalone data check, in cell-timestamp units
+/// (microseconds). A stored write stamped within this margin of the snapshot
+/// cannot be ordered against it, so it refuses, retryably, and is logged.
+///
+/// Derivation: the HLC max drift bounds how far the clock that stamps
+/// snapshots can lead the clock that stamps cells. On a standalone node both
+/// are this host's wall clock: the HLC merges no remote timestamp, so its only
+/// lead is its logical sequence inside one nanosecond, and both are truncated
+/// to microseconds before they are compared. The bound is therefore one
+/// truncation step. A cluster compares stamps from different hosts and needs
+/// its configured HLC max drift instead (the cluster half of CL-90).
+pub const STANDALONE_SKEW_MARGIN_US: i64 = 1;
+
+/// A commit or snapshot timestamp in cell-timestamp units (microseconds), the
+/// unit an applied transaction's cells are re-stamped in.
+#[must_use]
+pub fn cell_timestamp(t: Timestamp) -> i64 {
+    i64::try_from(t.time / 1_000).unwrap_or(i64::MAX)
+}
+
+/// What the commit-time data check needs from storage (ADR-025, CL-90).
+pub trait RowValidation: Send + Sync {
+    /// Raise a row's watermark to `to` (microseconds); see
+    /// [`ferrosa_storage::row_watermark`].
+    fn raise_watermark(
+        &self,
+        keyspace: &str,
+        table: &str,
+        key: &[u8],
+        to: i64,
+    ) -> Result<Raised, String>;
+
+    /// The newest write timestamp stored for a partition, `None` when it holds
+    /// nothing. A failed read is an error, never `None`.
+    fn newest_write_timestamp(
+        &self,
+        keyspace: &str,
+        table: &str,
+        key: &[u8],
+    ) -> Result<Option<i64>, String>;
+}
+
+/// [`RowValidation`] over this node's storage engine.
+pub struct EngineRowValidation(Arc<StorageEngine>);
+
+impl RowValidation for EngineRowValidation {
+    fn raise_watermark(
+        &self,
+        keyspace: &str,
+        table: &str,
+        key: &[u8],
+        to: i64,
+    ) -> Result<Raised, String> {
+        self.0
+            .raise_row_watermark(&TableId::new(keyspace, table), key, to)
+            .map_err(|error| error.to_string())
+    }
+
+    fn newest_write_timestamp(
+        &self,
+        keyspace: &str,
+        table: &str,
+        key: &[u8],
+    ) -> Result<Option<i64>, String> {
+        let key = DecoratedKey::new(PartitionKey::new(key.to_vec()));
+        self.0
+            .newest_write_timestamp(&TableId::new(keyspace, table), &key)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The commit-time data check (option (c), ADR-025; `ValReg` then `Check` in
+/// `Ferrosa.Accord.CommitValidation`). For each read row: raise its watermark
+/// to the commit timestamp FIRST, so a plain write that lands after this point
+/// is refused unless stamped above the commit; then read its newest stored
+/// write and refuse when it is newer than the snapshot, or within the skew
+/// margin of it. A row it cannot read, or a plain write in flight on it, also
+/// refuses: nothing is ever committed unproven.
+fn data_check(
+    rows: &dyn RowValidation,
+    reads: &[TransactionRead],
+    snapshot: Timestamp,
+    commit: Timestamp,
+) -> Result<Option<String>, CommitError> {
+    let snap_us = cell_timestamp(snapshot);
+    let commit_us = cell_timestamp(commit);
+    for read in reads {
+        let raised = rows
+            .raise_watermark(&read.keyspace, &read.table, &read.key, commit_us)
+            .map_err(|reason| CommitError {
+                reason: format!(
+                    "could not hold a read row of {}.{} to the commit timestamp, nothing \
+                     applied: {reason}",
+                    read.keyspace, read.table
+                ),
+            })?;
+        if raised == Raised::Ambiguous {
+            tracing::warn!(
+                keyspace = %read.keyspace,
+                table = %read.table,
+                "standalone transaction refused: a plain write to a row it read was in flight \
+                 at commit, so the row cannot be proven unchanged; the client retries"
+            );
+            return Ok(Some(
+                "a plain write to a row this transaction read was in flight at commit; nothing \
+                 was applied, retry"
+                    .to_string(),
+            ));
+        }
+        let newest = rows
+            .newest_write_timestamp(&read.keyspace, &read.table, &read.key)
+            .map_err(|reason| CommitError {
+                reason: format!(
+                    "could not read the newest write of a read row of {}.{}, nothing applied: \
+                     {reason}",
+                    read.keyspace, read.table
+                ),
+            })?;
+        let Some(newest) = newest else { continue };
+        if newest > snap_us {
+            return Ok(Some(
+                "a row this transaction read changed before it committed; nothing was applied, \
+                 retry"
+                    .to_string(),
+            ));
+        }
+        if newest > snap_us.saturating_sub(STANDALONE_SKEW_MARGIN_US) {
+            tracing::warn!(
+                keyspace = %read.keyspace,
+                table = %read.table,
+                newest,
+                snapshot_us = snap_us,
+                margin_us = STANDALONE_SKEW_MARGIN_US,
+                "standalone transaction refused: a read row's newest write is inside the skew \
+                 margin of the snapshot and cannot be ordered against it; the client retries"
+            );
+            return Ok(Some(
+                "a row this transaction read was written too close to its snapshot to order; \
+                 nothing was applied, retry"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(None)
+}
 
 /// `(keyspace, partition key)`: the granularity a commit mark records.
 type MarkKey = (String, Vec<u8>);
@@ -196,6 +345,7 @@ pub struct LocalTransactionCommitter {
     state: Arc<LocalCommitState>,
     applier: Arc<dyn StorageApplier>,
     reader: Arc<dyn StorageReader>,
+    rows: Arc<dyn RowValidation>,
 }
 
 impl LocalTransactionCommitter {
@@ -204,23 +354,26 @@ impl LocalTransactionCommitter {
     pub fn new(engine: Arc<StorageEngine>, state: Arc<LocalCommitState>) -> Self {
         Self::with_parts(
             Arc::new(EngineStorageApplier::new(engine.clone())),
-            Arc::new(EngineStorageReader::new(engine)),
+            Arc::new(EngineStorageReader::new(engine.clone())),
+            Arc::new(EngineRowValidation(engine)),
             state,
         )
     }
 
-    /// A committer over an explicit applier and reader (tests record what is
-    /// applied and serve the rows read).
+    /// A committer over an explicit applier, reader and row validation (tests
+    /// record what is applied and serve the rows read and their timestamps).
     #[must_use]
     pub fn with_parts(
         applier: Arc<dyn StorageApplier>,
         reader: Arc<dyn StorageReader>,
+        rows: Arc<dyn RowValidation>,
         state: Arc<LocalCommitState>,
     ) -> Self {
         Self {
             state,
             applier,
             reader,
+            rows,
         }
     }
 
@@ -273,6 +426,11 @@ impl TransactionCommitter for LocalTransactionCommitter {
                     .to_string(),
             })?;
             if let Some(reason) = index.stale_reason(&reads, snapshot, horizon) {
+                return Ok((CommitOutcome::Aborted { reason }, CommitReads::default()));
+            }
+            // The marks above cover other transactions; the data check covers
+            // every writer, plain writes included (CL-90).
+            if let Some(reason) = data_check(self.rows.as_ref(), &reads, snapshot, t)? {
                 return Ok((CommitOutcome::Aborted { reason }, CommitReads::default()));
             }
             // Validation proved no commit touched these rows since the snapshot,
@@ -350,6 +508,46 @@ mod tests {
         }
     }
 
+    /// Serves a newest write timestamp per row key and records the order of
+    /// raise and newest calls.
+    #[derive(Default)]
+    struct Stamps {
+        newest: parking_lot::Mutex<HashMap<Vec<u8>, i64>>,
+        calls: parking_lot::Mutex<Vec<(&'static str, i64)>>,
+        in_flight: bool,
+        unreadable: bool,
+    }
+
+    impl RowValidation for Stamps {
+        fn raise_watermark(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            _key: &[u8],
+            to: i64,
+        ) -> Result<Raised, String> {
+            self.calls.lock().push(("raise", to));
+            Ok(if self.in_flight {
+                Raised::Ambiguous
+            } else {
+                Raised::Proven
+            })
+        }
+
+        fn newest_write_timestamp(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            key: &[u8],
+        ) -> Result<Option<i64>, String> {
+            self.calls.lock().push(("newest", 0));
+            if self.unreadable {
+                return Err("sstable read failed".into());
+            }
+            Ok(self.newest.lock().get(key).copied())
+        }
+    }
+
     fn write(key: &[u8], byte: u8) -> TransactionWrite {
         TransactionWrite {
             keyspace: "trust_zone".into(),
@@ -373,6 +571,126 @@ mod tests {
         (c, applied)
     }
 
+    fn committer_stamped(
+        stamps: Stamps,
+    ) -> (LocalTransactionCommitter, Arc<Recording>, Arc<Stamps>) {
+        let applier = Arc::new(Recording::default());
+        let stamps = Arc::new(stamps);
+        let state = Arc::new(LocalCommitState::new(1, RETAIN));
+        (
+            LocalTransactionCommitter::with_parts(
+                applier.clone(),
+                Arc::new(Rows::default()),
+                stamps.clone(),
+                state,
+            ),
+            applier,
+            stamps,
+        )
+    }
+
+    /// CL-90, option (c): a PLAIN write (no commit mark) stored after the
+    /// snapshot refuses the commit, unapplied; and the watermark is raised to
+    /// the commit timestamp BEFORE the newest write is read (`ValReg`).
+    #[tokio::test]
+    async fn a_plain_write_newer_than_the_snapshot_refuses_unapplied() {
+        let (c, applied, stamps) = committer_stamped(Stamps::default());
+        let snapshot = c.begin_postgres_snapshot("ks").await.unwrap();
+        stamps
+            .newest
+            .lock()
+            .insert(b"a".to_vec(), cell_timestamp(snapshot) + 1);
+        let (outcome, _) = c
+            .commit_with_reads(vec![write(b"a", 5)], vec![read(b"a")], Some(snapshot))
+            .await
+            .unwrap();
+        assert!(
+            aborted_reason(&outcome).contains("changed before it committed"),
+            "{outcome:?}"
+        );
+        assert!(applied.applied.lock().is_empty(), "nothing was applied");
+        let calls = stamps.calls.lock().clone();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(
+            calls[0].0, "raise",
+            "the watermark is raised first: {calls:?}"
+        );
+        assert!(
+            calls[0].1 > cell_timestamp(snapshot),
+            "to the commit timestamp"
+        );
+        assert_eq!(calls[1].0, "newest");
+    }
+
+    /// A stored write inside the skew margin of the snapshot cannot be ordered
+    /// against it: refused, retryably.
+    #[tokio::test]
+    async fn a_write_inside_the_skew_margin_refuses() {
+        let (c, applied, stamps) = committer_stamped(Stamps::default());
+        let snapshot = c.begin_postgres_snapshot("ks").await.unwrap();
+        stamps
+            .newest
+            .lock()
+            .insert(b"a".to_vec(), cell_timestamp(snapshot));
+        let (outcome, _) = c
+            .commit_with_reads(vec![write(b"a", 5)], vec![read(b"a")], Some(snapshot))
+            .await
+            .unwrap();
+        assert!(
+            aborted_reason(&outcome).contains("too close"),
+            "{outcome:?}"
+        );
+        assert!(applied.applied.lock().is_empty());
+    }
+
+    /// A write older than the margin commits.
+    #[tokio::test]
+    async fn a_write_older_than_the_margin_commits() {
+        let (c, applied, stamps) = committer_stamped(Stamps::default());
+        let snapshot = c.begin_postgres_snapshot("ks").await.unwrap();
+        stamps.newest.lock().insert(
+            b"a".to_vec(),
+            cell_timestamp(snapshot) - STANDALONE_SKEW_MARGIN_US,
+        );
+        let (outcome, _) = c
+            .commit_with_reads(vec![write(b"a", 5)], vec![read(b"a")], Some(snapshot))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CommitOutcome::Committed);
+        assert_eq!(*applied.applied.lock(), vec![vec![5]]);
+    }
+
+    /// Fail closed: a plain write in flight on a read row, or a newest write
+    /// that cannot be read, refuses; neither is ever a commit.
+    #[tokio::test]
+    async fn an_in_flight_or_unreadable_row_refuses() {
+        let (c, applied, _) = committer_stamped(Stamps {
+            in_flight: true,
+            ..Stamps::default()
+        });
+        let snapshot = c.begin_postgres_snapshot("ks").await.unwrap();
+        let (outcome, _) = c
+            .commit_with_reads(vec![write(b"a", 5)], vec![read(b"a")], Some(snapshot))
+            .await
+            .unwrap();
+        assert!(
+            aborted_reason(&outcome).contains("in flight"),
+            "{outcome:?}"
+        );
+        assert!(applied.applied.lock().is_empty());
+
+        let (c, applied, _) = committer_stamped(Stamps {
+            unreadable: true,
+            ..Stamps::default()
+        });
+        let snapshot = c.begin_postgres_snapshot("ks").await.unwrap();
+        let refused = c
+            .commit_with_reads(vec![write(b"a", 5)], vec![read(b"a")], Some(snapshot))
+            .await;
+        assert!(refused.is_err(), "unreadable is not absent: {refused:?}");
+        assert!(applied.applied.lock().is_empty());
+    }
+
     fn committer_reading(
         retention: Duration,
         rows: Rows,
@@ -381,7 +699,12 @@ mod tests {
         let rows = Arc::new(rows);
         let state = Arc::new(LocalCommitState::new(1, retention));
         (
-            LocalTransactionCommitter::with_parts(applier.clone(), rows.clone(), state),
+            LocalTransactionCommitter::with_parts(
+                applier.clone(),
+                rows.clone(),
+                Arc::new(Stamps::default()),
+                state,
+            ),
             applier,
             rows,
         )

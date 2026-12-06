@@ -3667,19 +3667,195 @@ async fn commit_transaction(
                 .into(),
         ));
     }
+    // Which table each staged read names, in staging order: bounded by the
+    // transaction's own statement cap.
+    let read_tables: Vec<(String, String)> = txn
+        .staged_reads()
+        .iter()
+        .map(|read| (read.keyspace.clone(), read.table.clone()))
+        .collect();
+    // The fence is re-checked at COMMIT: the SELECT checked it on whichever
+    // node served it, and COMMIT validates here.
+    if origin == crate::session::SnapshotOrigin::Accord {
+        for (ks, table) in &read_tables {
+            await_open_transaction_fence(
+                state,
+                ks,
+                table,
+                ferrosa_cluster::txn_fence::TRANSACTION_FENCE_WAIT,
+            )
+            .await?;
+        }
+    }
     match txn.commit(committer.as_ref()).await {
-        // A write-only transaction acks with void. Read-in-transaction (returning
-        // the buffered SELECT's rows from COMMIT) is wired in the
-        // SELECT-in-transaction slice; a write-only COMMIT never carries reads.
-        Ok((CommitOutcome::Committed, _reads)) => {
+        // A write-only transaction acks with void, as it always has. One that
+        // read returns the rows it read, as of its snapshot (CL-92, ADR-025).
+        Ok((CommitOutcome::Committed, _)) if read_tables.is_empty() => {
             Ok(RouteResult::Result(crate::result::encode_void()))
         }
+        Ok((CommitOutcome::Committed, reads)) => Ok(RouteResult::Result(encode_commit_reads(
+            &state.schema,
+            &read_tables,
+            &reads,
+        )?)),
         // A clean abort applied nothing and a fresh read resolves it, on both
         // committers: the retryable conflict, never a generic Invalid that a
         // caller cannot tell from a malformed statement (3524b5903).
         Ok((CommitOutcome::Aborted { reason }, _)) => Err(CqlError::ReadConflict(reason)),
         Err(e) => Err(e),
     }
+}
+
+/// COMMIT's read rows over the CQL wire (CL-92, ADR-025 point 9). One ROWS
+/// result spans every table the transaction read: columns `[read] int` (the
+/// read's position in the read set), `keyspace text`, `table text` and
+/// `[json] text`, the row decoded with its table's schema into a JSON object
+/// (the `SELECT JSON` shape). A read whose row was absent at the snapshot
+/// yields one row with a null `[json]`; a partition read yields one row per
+/// stored clustering row. A count that does not match the read set, or a row
+/// that does not decode, fails loud: a read is never reported absent.
+fn encode_commit_reads(
+    schema: &Schema,
+    read_tables: &[(String, String)],
+    reads: &ferrosa_storage::accord::CommitReads,
+) -> Result<BytesMut, CqlError> {
+    if reads.rows.len() != read_tables.len() {
+        return Err(CqlError::ServerError(format!(
+            "the transaction committed, but its committer returned {} read rows for {} reads; \
+             refusing to report a read as absent",
+            reads.rows.len(),
+            read_tables.len()
+        )));
+    }
+    let mut rows: Vec<Vec<Option<CqlValue>>> = Vec::with_capacity(read_tables.len());
+    for (index, ((ks, table), row)) in read_tables.iter().zip(&reads.rows).enumerate() {
+        let position = CqlValue::Int(i32::try_from(index).map_err(|_| {
+            CqlError::ServerError("transaction read set position overflows int".into())
+        })?);
+        let decoded = match row {
+            None => Vec::new(),
+            Some(bytes) => decode_commit_read_json(schema, ks, table, bytes)?,
+        };
+        let jsons: Vec<Option<String>> = if decoded.is_empty() {
+            vec![None]
+        } else {
+            decoded.into_iter().map(Some).collect()
+        };
+        rows.extend(jsons.into_iter().map(|json| {
+            vec![
+                Some(position.clone()),
+                Some(CqlValue::Text(ks.clone().into())),
+                Some(CqlValue::Text(table.clone().into())),
+                json.map(|j| CqlValue::Text(j.into())),
+            ]
+        }));
+    }
+    let names = ["[read]", "keyspace", "table", "[json]"].map(String::from);
+    let types = vec![
+        CqlType::Int,
+        CqlType::Varchar,
+        CqlType::Varchar,
+        CqlType::Varchar,
+    ];
+    Ok(result::encode_rows(
+        &names,
+        &types,
+        "system",
+        "transaction_reads",
+        &rows,
+    ))
+}
+
+/// The column layout `partition_to_rows_with_storage_mapping` needs for a
+/// whole-row decode of a table.
+type RowLayout = (
+    Vec<String>,
+    Vec<CqlType>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<usize>,
+);
+
+fn table_row_layout(
+    schema: &Schema,
+    table_meta: &TableMetadata,
+    ks: &str,
+) -> Result<RowLayout, CqlError> {
+    let all_col_names: Vec<String> = table_meta.columns.keys().cloned().collect();
+    let all_col_types: Vec<CqlType> = table_meta
+        .columns
+        .values()
+        .map(|c| resolve_col_type(&c.column_type, ks, schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pk_indices: Vec<usize> = table_meta
+        .partition_key
+        .iter()
+        .filter_map(|name| table_meta.columns.get_index_of(name))
+        .collect();
+    let ck_indices: Vec<usize> = table_meta
+        .clustering_key
+        .iter()
+        .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
+        .collect();
+    Ok((
+        all_col_names,
+        all_col_types,
+        pk_indices,
+        ck_indices,
+        storage_to_table_indices(table_meta),
+    ))
+}
+
+/// Decode one committed read (a serialized single-partition mutation) into
+/// one JSON object per stored row, with its table's schema.
+fn decode_commit_read_json(
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    bytes: &[u8],
+) -> Result<Vec<String>, CqlError> {
+    let mutation = ferrosa_storage::Mutation::deserialize_from(bytes).map_err(|e| {
+        CqlError::ServerError(format!(
+            "failed to decode a committed read row of {ks}.{table}: {e}"
+        ))
+    })?;
+    let snap = schema.snapshot();
+    let table_meta = snap
+        .tables
+        .get(&(ks.to_string(), table.to_string()))
+        .ok_or_else(|| CqlError::Invalid(format!("table {ks}.{table} not found")))?;
+    let (names, types, pk, ck, storage_to_table) = table_row_layout(schema, table_meta, ks)?;
+    let partition = ferrosa_sstable::types::Partition {
+        key: mutation.key.clone(),
+        deletion: ferrosa_sstable::types::DeletionTime::LIVE,
+        static_row: None,
+        rows: mutation.rows,
+    };
+    let rows = bridge::partition_to_rows_with_storage_mapping(
+        &partition,
+        &names,
+        &types,
+        &pk,
+        &ck,
+        &storage_to_table,
+    )?;
+    Ok(rows
+        .iter()
+        .map(|values| {
+            let fields: Vec<String> = names
+                .iter()
+                .zip(values)
+                .map(|(name, value)| {
+                    let json = value
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), bridge::cql_value_to_json);
+                    let key = bridge::cql_value_to_json(&CqlValue::Text(name.clone().into()));
+                    format!("{key}: {json}")
+                })
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        })
+        .collect())
 }
 
 /// The partition one in-transaction SELECT reads, keyed with the storage
@@ -3715,6 +3891,122 @@ fn transaction_read_of(
         table: select.table.clone(),
         key: key.key.as_bytes().to_vec(),
     })
+}
+
+/// Refuse a client's CREATE or ALTER that sets an extension only the server
+/// sets: the open transaction fence, or a node's record that it applied the
+/// advisory. Either would let a transaction validate without the repair the
+/// fence stands for.
+fn refuse_server_only_extensions(extensions: &HashMap<String, String>) -> Result<(), CqlError> {
+    let mut reserved: Vec<&str> = extensions
+        .keys()
+        .map(String::as_str)
+        .filter(|key| ferrosa_common::schema::is_server_only_transaction_extension(key))
+        .collect();
+    if reserved.is_empty() {
+        return Ok(());
+    }
+    reserved.sort_unstable();
+    Err(CqlError::Invalid(format!(
+        "extension(s) {reserved:?} are set only by the server: the transaction fence opens \
+         after every node applied the table's advisory and a repair reached every replica; \
+         nothing was changed"
+    )))
+}
+
+/// Where `ks.table`'s transaction fence stands in this node's applied schema.
+/// `None` for a system table: it carries no user writes below QUORUM and is
+/// not fenced.
+fn transaction_fence_state(
+    state: &SharedState,
+    ks: &str,
+    table: &str,
+) -> Result<Option<ferrosa_cluster::txn_fence::FenceState>, String> {
+    let snap = state.schema.snapshot();
+    let Some(meta) = snap.tables.get(&(ks.to_string(), table.to_string())) else {
+        return Err("the table is not in this node's schema".into());
+    };
+    if meta.is_system {
+        return Ok(None);
+    }
+    let members = state
+        .mode_controller
+        .token_ring()
+        .map(|ring| ferrosa_cluster::txn_fence::member_host_ids(&ring))
+        .unwrap_or_default();
+    Ok(Some(ferrosa_cluster::txn_fence::fence_state(
+        &meta.extensions,
+        &members,
+    )))
+}
+
+/// A closed fence's state, as the reason a waiting transaction gives up.
+fn fence_wait_reason(fence: &ferrosa_cluster::txn_fence::FenceState) -> String {
+    use ferrosa_cluster::txn_fence::FenceState;
+    match fence {
+        FenceState::Open => "the fence is open".into(),
+        FenceState::NoAdvisory => {
+            "the transaction advisory was proposed but has not been applied on this node".into()
+        }
+        FenceState::AwaitingMembers(hosts) => format!(
+            "{} node(s) have not applied the transaction advisory yet: {hosts:?}",
+            hosts.len()
+        ),
+        FenceState::AwaitingRepair => "every node applied the advisory; the repair that places \
+             every earlier write on a quorum has not completed"
+            .into(),
+    }
+}
+
+/// Hold a cluster transaction's read of `ks.table` until the table's
+/// transaction fence is open in this node's applied schema (ADR-025 point 10;
+/// `Ferrosa.Accord.CommitValidationCluster.repair_then_fence_strictly_serializable`).
+///
+/// A table without the advisory gets it: this proposes
+/// `transaction.advisory = 'true'` through the DDL path (Raft on a cluster),
+/// then waits, as for any closed fence, for every member to apply it and the
+/// repair to complete (stakeholder decision 2026-12-05, t_6e20e476). Fails
+/// loud with `TransactionFenceClosed` if the proposal fails or the fence is
+/// still closed after `wait`; the fence keeps opening in the background.
+async fn await_open_transaction_fence(
+    state: &SharedState,
+    ks: &str,
+    table: &str,
+    wait: std::time::Duration,
+) -> Result<(), CqlError> {
+    use ferrosa_cluster::txn_fence::{FenceState, TRANSACTION_FENCE_POLL};
+    let closed = |reason: String| CqlError::TransactionFenceClosed {
+        keyspace: ks.to_string(),
+        table: table.to_string(),
+        reason,
+    };
+    let polls = wait.as_millis() / TRANSACTION_FENCE_POLL.as_millis().max(1);
+    let mut proposed = false;
+    let mut last = FenceState::NoAdvisory;
+    // Bounded: one check per poll interval, then give up (Rule 2).
+    for attempt in 0..=polls {
+        match transaction_fence_state(state, ks, table).map_err(closed)? {
+            None | Some(FenceState::Open) => return Ok(()),
+            Some(FenceState::NoAdvisory) if !proposed => {
+                let op = ferrosa_cluster::txn_fence::advisory_op(&TableId::new(ks, table));
+                state.ddl_path.load_full().execute(op).await.map_err(|e| {
+                    closed(format!("proposing the transaction advisory failed: {e}"))
+                })?;
+                tracing::info!(keyspace = ks, table, "first cluster transaction on the table set its transaction advisory; waiting for the fence");
+                proposed = true;
+                continue;
+            }
+            Some(fence) => last = fence,
+        }
+        if attempt < polls {
+            tokio::time::sleep(TRANSACTION_FENCE_POLL).await;
+        }
+    }
+    Err(closed(format!(
+        "{} after waiting {} ms",
+        fence_wait_reason(&last),
+        wait.as_millis()
+    )))
 }
 
 /// The committer this node offers CQL transactions through, and the history its
@@ -3779,13 +4071,38 @@ async fn route_in_transaction(
             let Statement::Select(select) = inner else {
                 unreachable!("matched Statement::Select above");
             };
+            // A cluster transaction reads a table only through an open fence:
+            // before it, a write acknowledged at ONE may sit on one replica, and
+            // a read that misses it passes COMMIT's checks
+            // (`repairAfterRead_not_serializable`). Held before the read.
+            let accord_txn = matches!(
+                state.txn_registry.lock().snapshot_of(id, owner),
+                Some((_, crate::session::SnapshotOrigin::Accord))
+            );
+            if accord_txn {
+                let ks = resolve_keyspace(&select.keyspace, ctx.current_keyspace)?;
+                await_open_transaction_fence(
+                    state,
+                    ks,
+                    &select.table,
+                    ferrosa_cluster::txn_fence::TRANSACTION_FENCE_WAIT,
+                )
+                .await?;
+            }
             // The read is keyed EXACTLY as a staged write to the same row is
             // (`build_transaction_write`: the storage partition-key bytes).
             // A key of any other encoding never meets the write's, so the
             // commit would validate nothing: the lost update with a green
             // test (ADR-025).
             match transaction_read_of(state, ctx, select) {
-                Some(read) => state.txn_registry.lock().stage_read(id, owner, now, read)?,
+                Some(read) => {
+                    let proven = hold_read_row_to_snapshot(state, owner, id, &read)?;
+                    let mut registry = state.txn_registry.lock();
+                    registry.stage_read(id, owner, now, read)?;
+                    if !proven {
+                        registry.mark_unvalidated_read(id, owner);
+                    }
+                }
                 None => state.txn_registry.lock().mark_unvalidated_read(id, owner),
             }
             route(state, ctx, inner.clone()).await
@@ -3794,6 +4111,44 @@ async fn route_in_transaction(
             "only INSERT/UPDATE/DELETE/SELECT may be scoped with IN TRANSACTION".to_string(),
         )),
     }
+}
+
+/// `ReadReg` (ADR-025, CL-90; `Ferrosa.Accord.CommitValidation`): before a
+/// standalone transaction reads a row, raise the row's watermark to the
+/// transaction's snapshot, so a plain write stamped at or below the snapshot
+/// that lands after this read is refused instead of hiding behind the
+/// snapshot from COMMIT's data check. Returns `false` when a plain write was
+/// in flight on the row and may have been admitted against the old watermark:
+/// the read is then recorded as unvalidated, and COMMIT refuses beside a write.
+fn hold_read_row_to_snapshot(
+    state: &SharedState,
+    owner: &str,
+    id: crate::txn_registry::CqlTxnId,
+    read: &ferrosa_storage::accord::TransactionRead,
+) -> Result<bool, CqlError> {
+    use crate::session::SnapshotOrigin;
+    let Some((snapshot, SnapshotOrigin::Local)) = state.txn_registry.lock().snapshot_of(id, owner)
+    else {
+        // Accord: the cluster half of CL-90 is not built (t_f3a9ba6a). No
+        // snapshot: COMMIT refuses a read set without one.
+        return Ok(true);
+    };
+    let WritePath::Direct(engine) = &**state.write_path.load() else {
+        // The node left standalone mode: COMMIT refuses the origin mismatch.
+        return Ok(true);
+    };
+    let raised = engine
+        .raise_row_watermark(
+            &TableId::new(&read.keyspace, &read.table),
+            &read.key,
+            ferrosa_cluster::accord::local_commit::cell_timestamp(snapshot),
+        )
+        .map_err(|error| {
+            CqlError::ServerError(format!(
+                "could not hold the row this transaction reads to its snapshot: {error}"
+            ))
+        })?;
+    Ok(raised == ferrosa_storage::row_watermark::Raised::Proven)
 }
 
 /// Build a [`TransactionWrite`] from a DML statement and stage it under `id`. A
@@ -3857,23 +4212,8 @@ fn decode_agreed_row_to_map(
         .get(&(ks.to_string(), table.to_string()))
         .ok_or_else(|| CqlError::Invalid(format!("table {ks}.{table} not found")))?;
 
-    let all_col_names: Vec<String> = table_meta.columns.keys().cloned().collect();
-    let all_col_types: Vec<CqlType> = table_meta
-        .columns
-        .values()
-        .map(|c| resolve_col_type(&c.column_type, ks, schema))
-        .collect::<Result<Vec<_>, _>>()?;
-    let pk_indices: Vec<usize> = table_meta
-        .partition_key
-        .iter()
-        .filter_map(|name| table_meta.columns.get_index_of(name))
-        .collect();
-    let ck_indices: Vec<usize> = table_meta
-        .clustering_key
-        .iter()
-        .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
-        .collect();
-    let storage_to_table = storage_to_table_indices(table_meta);
+    let (all_col_names, all_col_types, pk_indices, ck_indices, storage_to_table) =
+        table_row_layout(schema, table_meta, ks)?;
 
     let rows: Vec<_> = mutation
         .rows
@@ -4373,6 +4713,159 @@ fn replica_write_error(state: &SharedState) -> Option<CqlError> {
     }
 }
 
+/// The "transactional table" advisory (ADR-025 point 10, FMEA CL-90): a
+/// plain write to a table carrying [`TRANSACTION_ADVISORY_EXTENSION`] must be
+/// acknowledged by replicas that intersect every quorum a transaction's read
+/// and COMMIT validation ask, or a write acknowledged by a replica those never
+/// asked escapes validation
+/// (`Ferrosa.Accord.CommitValidationCluster.oneWrite_not_serializable`).
+/// Returns the refusal for the first such write in `stmt`, `None` otherwise.
+///
+/// This is checked by EVERY coordinator, because the advisory is part of the
+/// schema each node holds (Raft-replicated on a cluster). It runs after the
+/// Accord (SERIAL) branch: a conditional write commits through Accord.
+///
+/// [`TRANSACTION_ADVISORY_EXTENSION`]: ferrosa_common::schema::TRANSACTION_ADVISORY_EXTENSION
+fn transactional_write_error(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    stmt: &Statement,
+) -> Option<CqlError> {
+    let (keyspace, table) = match stmt {
+        Statement::Insert(s) => (&s.keyspace, &s.table),
+        Statement::Update(s) => (&s.keyspace, &s.table),
+        Statement::Delete(s) => (&s.keyspace, &s.table),
+        Statement::Batch(batch) => {
+            return batch
+                .statements
+                .iter()
+                .find_map(|member| transactional_write_error(state, ctx, member));
+        }
+        _ => return None,
+    };
+    // An unresolvable keyspace is reported by the statement's own route.
+    let keyspace = resolve_keyspace(keyspace, ctx.current_keyspace).ok()?;
+    transactional_table_write_error(state, keyspace, table, ctx.consistency)
+}
+
+/// [`transactional_write_error`] for one target table.
+fn transactional_table_write_error(
+    state: &SharedState,
+    keyspace: &str,
+    table: &str,
+    consistency: ConsistencyLevel,
+) -> Option<CqlError> {
+    let snap = state.schema.snapshot();
+    let table_meta = snap
+        .tables
+        .get(&(keyspace.to_string(), table.to_string()))?;
+    if !ferrosa_common::schema::has_transaction_advisory(&table_meta.extensions) {
+        return None;
+    }
+    // Fail closed: an advisory table whose replication cannot be read has no
+    // quorum to check against, so the write is refused rather than admitted.
+    let strategy =
+        match snap.keyspaces.get(keyspace).map(|km| {
+            ferrosa_cluster::ring::strategy::ReplicationStrategy::try_from(&km.replication)
+        }) {
+            Some(Ok(strategy)) => strategy,
+            Some(Err(error)) => {
+                return Some(CqlError::Invalid(format!(
+                    "{keyspace}.{table} is a transactional table, but the replication of keyspace \
+                 {keyspace} cannot be read ({error}), so no write consistency can be shown to \
+                 meet QUORUM; refusing"
+                )))
+            }
+            None => {
+                return Some(CqlError::Invalid(format!(
+                "{keyspace}.{table} is a transactional table, but keyspace {keyspace} is not in \
+                 this node's schema; refusing"
+            )))
+            }
+        };
+    let reason = below_transactional_quorum(consistency, &strategy)?;
+    Some(CqlError::Invalid(format!(
+        "{keyspace}.{table} is a transactional table (a CQL transaction reads it), so a plain \
+         write to it must use QUORUM or stronger{}: {reason}. Retry at QUORUM",
+        if strategy
+            .dc_replication_factors()
+            .values()
+            .filter(|rf| **rf > 0)
+            .count()
+            > 1
+        {
+            " (QUORUM or EACH_QUORUM across data centres)"
+        } else {
+            ""
+        }
+    )))
+}
+
+/// Why `consistency` does not intersect every quorum of `strategy`, or `None`
+/// when it does (`Quorums.inter` in `Ferrosa.Accord.CommitValidationCluster`).
+///
+/// A level is strong enough when the replicas it waits for are a majority of
+/// all replicas: QUORUM, ALL, SERIAL, EACH_QUORUM (a majority in every data
+/// centre is a majority overall) and DC_QUORUM (it includes a node quorum),
+/// and ONE/TWO/THREE/LOCAL_* only when their count reaches that majority on a
+/// single data centre. Across data centres every LOCAL_* level is refused:
+/// two LOCAL_QUORUMs in different data centres share no replica.
+pub(crate) fn below_transactional_quorum(
+    consistency: ConsistencyLevel,
+    strategy: &ferrosa_cluster::ring::strategy::ReplicationStrategy,
+) -> Option<String> {
+    let total = strategy.replication_factor();
+    let quorum = total / 2 + 1;
+    let data_centres = strategy
+        .dc_replication_factors()
+        .values()
+        .filter(|rf| **rf > 0)
+        .count();
+    match consistency {
+        ConsistencyLevel::Quorum
+        | ConsistencyLevel::All
+        | ConsistencyLevel::Serial
+        | ConsistencyLevel::EachQuorum
+        | ConsistencyLevel::DcQuorum => None,
+        ConsistencyLevel::LocalQuorum
+        | ConsistencyLevel::LocalSerial
+        | ConsistencyLevel::LocalOne
+            if data_centres > 1 =>
+        {
+            Some(format!(
+                "{} waits for one data centre only, and the keyspace spans {data_centres}",
+                consistency_name(consistency)
+            ))
+        }
+        other => {
+            let waits_for = other.block_for(total);
+            (waits_for < quorum).then(|| {
+                format!(
+                    "{} waits for {waits_for} of {total} replicas, below the quorum of {quorum}",
+                    consistency_name(other)
+                )
+            })
+        }
+    }
+}
+
+/// The CQL spelling of a consistency level, for error messages.
+fn consistency_name(consistency: ConsistencyLevel) -> &'static str {
+    match consistency {
+        ConsistencyLevel::One => "ONE",
+        ConsistencyLevel::Two => "TWO",
+        ConsistencyLevel::Three => "THREE",
+        ConsistencyLevel::Quorum => "QUORUM",
+        ConsistencyLevel::All => "ALL",
+        ConsistencyLevel::LocalOne => "LOCAL_ONE",
+        ConsistencyLevel::LocalQuorum => "LOCAL_QUORUM",
+        ConsistencyLevel::EachQuorum => "EACH_QUORUM",
+        ConsistencyLevel::Serial => "SERIAL",
+        ConsistencyLevel::LocalSerial => "LOCAL_SERIAL",
+        ConsistencyLevel::DcQuorum => "DC_QUORUM",
+    }
+}
+
 fn replica_read_statement(statement: &Statement) -> bool {
     match statement {
         Statement::Select(_)
@@ -4515,6 +5008,10 @@ pub async fn route(
                 }
             }
         }
+    }
+
+    if let Some(error) = transactional_write_error(state, ctx, &stmt) {
+        return Err(error);
     }
 
     let result = match stmt {
@@ -9749,6 +10246,15 @@ pub async fn route_prepared_insert_fast(
     if s.if_not_exists || s.columns.len() != s.values.len() {
         return None;
     }
+    // CL-90: the prepared fast path bypasses `route()`, so it checks the
+    // advisory itself. An unresolvable keyspace falls back to the generic path.
+    if let Ok(keyspace) = resolve_keyspace(&s.keyspace, ctx.current_keyspace) {
+        if let Some(error) =
+            transactional_table_write_error(state, keyspace, &s.table, ctx.consistency)
+        {
+            return Some(Err(error));
+        }
+    }
     if s.values
         .iter()
         .any(|term| !prepared_insert_term_fast_supported(term))
@@ -12250,6 +12756,7 @@ async fn route_create_table(
         is_system: false,
     };
 
+    refuse_server_only_extensions(&table_meta.extensions)?;
     // T-154a: refuse jsonb in key positions before any path (direct, pair or
     // Raft) sees the statement.
     state.schema.check_create_table_jsonb(&table_meta)?;
@@ -12668,7 +13175,11 @@ async fn route_alter_table(
     // must carry the CURRENT params with the patch merged on.
     let option_patch = crate::table_options::TableOptionPatch::parse(&s.table_options)?;
 
-    let extensions = s.extensions.map(|pairs| pairs.into_iter().collect());
+    let extensions: Option<HashMap<String, String>> =
+        s.extensions.map(|pairs| pairs.into_iter().collect());
+    if let Some(extensions) = &extensions {
+        refuse_server_only_extensions(extensions)?;
+    }
 
     let mut updates = TableUpdates {
         params: None,
@@ -18476,6 +18987,8 @@ mod tests {
     /// Rows written with legacy nanosecond Accord stamps (t_cf637b6e).
     mod legacy_ns;
     mod standalone_txn;
+    /// The transaction fence on a cluster (t_2ad8bdb5, t_c57e6b0f).
+    mod txn_fence;
 
     mod clustering_numeric_order;
     /// Declared `CLUSTERING ORDER BY (... DESC)` governs read order.

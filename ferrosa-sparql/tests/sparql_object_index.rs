@@ -632,6 +632,29 @@ fn wait_for_object_index_current(storage: &StorageEngine) -> bool {
 
 /// [`wait_for_object_index_current`] for the opposite outcome: the object
 /// index's build failed and the failure is recorded.
+/// The log text once it contains `marker`, or `None` within the bound.
+///
+/// A test that waits on one observable and asserts on another needs to wait for
+/// the one it asserts on. `record_build_failure` sets the index STATUS and then
+/// emits its `tracing::error!`; a reader that polls the status and then samples
+/// the log can catch the gap between them. This waits on the log itself.
+///
+/// Bounded, not a sleep: the emit is a few statements after the status write, so
+/// the loop normally exits on its first or second sample. The 30s ceiling matches
+/// `wait_for_object_index_failure` -- it exists so a genuine failure reports
+/// rather than hangs, not because the emit is expected to take that long.
+fn wait_for_log(logs: &CapturedLogs, marker: &str) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let captured = logs.contents();
+        if captured.contains(marker) {
+            return Some(captured);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
+}
+
 fn wait_for_object_index_failure(storage: &StorageEngine) -> bool {
     let failed = || {
         storage
@@ -1016,11 +1039,35 @@ async fn a_failing_object_index_build_is_reported_by_name_and_the_read_keeps_sca
     );
 
     // LOG: the line names both the index and the generation that failed.
-    let captured = logs.contents();
+    //
+    // Wait for the LINE, not for the status. `record_build_failure` calls
+    // `mark_failed_as` FIRST -- which sets `IndexStatus::Failed`, the thing
+    // `wait_for_object_index_failure` above polls for -- and emits
+    // `tracing::error!` AFTERWARDS. Waiting on the status and then reading the
+    // log once waits for an observable EARLIER than the one being asserted, so
+    // the read can land in the gap between the two writes.
+    //
+    // This was the sole red on PR #711 (11454/11455) with a completely EMPTY
+    // capture, and it is a test defect, not a product one: the error is written,
+    // just after the thing the test was waiting for. Reproduced deterministically
+    // by widening the gap between the two writes to 750ms -- status seen, capture
+    // empty, same as CI -- which is also why it only ever appeared on a runner
+    // under load.
+    let captured = wait_for_log(&logs, "index backfill FAILED").unwrap_or_else(|| {
+        let captured = logs.contents();
+        panic!(
+            "no failure was logged within the bound\n\
+             captured {} byte(s): {captured:?}\n\
+             status last_error: {error:?}\n\
+             stale rows: {:?}",
+            captured.len(),
+            f.storage.stale_secondary_indexes()
+        )
+    });
     let failure_line = captured
         .lines()
         .find(|line| line.contains("index backfill FAILED"))
-        .unwrap_or_else(|| panic!("no failure was logged; captured: {captured}"));
+        .expect("wait_for_log returned a line containing the marker");
     assert!(
         failure_line.contains(OBJECT_INDEX) && failure_line.contains(&generation),
         "the failure must name the index and the sstable: {failure_line}"
