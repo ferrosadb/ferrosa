@@ -531,9 +531,11 @@ pub struct OnConflict {
 pub enum ConflictAction {
     /// Skip the proposed row.
     Nothing,
-    /// Update the existing row. A [`SetExpr::Column`] qualified `excluded` reads the
-    /// proposed row; any other column reads the existing row.
-    Update(Vec<(String, SetExpr)>),
+    /// Update the existing row. Each value is a general scalar expression (`CASE`,
+    /// function calls, parameters, arithmetic), compiled by
+    /// [`crate::compile_conflict_update`]: a column qualified `excluded` reads the
+    /// proposed row; an unqualified or table-qualified column reads the existing row.
+    Update(Vec<(String, ScalarExpr)>),
 }
 
 /// `UPDATE [schema.]table SET col = <expr>, ... WHERE col = val [AND ...]
@@ -1325,6 +1327,15 @@ impl ScalarExpr {
             }
         }
         self.for_each_child(|child| child.column_names(out));
+    }
+
+    /// Every `$N` index this expression references (not inside subqueries), in
+    /// order of appearance, repeats included.
+    pub fn collect_params(&self, out: &mut Vec<usize>) {
+        if let ScalarExpr::Param(n) = self {
+            out.push(*n);
+        }
+        self.for_each_child(|child| child.collect_params(out));
     }
 
     /// Visit each direct child expression (not into subqueries).

@@ -37,6 +37,8 @@ actual code (`src/query.rs`, `src/server.rs`, `src/storage_provider.rs`,
 
 - `UPDATE`/`DELETE … RETURNING` → `0A000` (only `INSERT … RETURNING` is wired).
 - `ON CONFLICT` → supported on the primary key; `ON CONSTRAINT`, `WHERE`, triggers → `0A000`.
+  `DO UPDATE SET` takes general expressions; a subquery there is `0A000`, and every
+  form the general compiler cannot run fails at compile with its SQLSTATE.
 - `= ANY($N)` / IN-list parameter expansion.
 - `UPDATE`/`DELETE` with a non-key or range `WHERE` (only full-PK equality).
 - **Full PostgreSQL strict-serializability scope is not yet verified** — the

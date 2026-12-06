@@ -357,7 +357,7 @@ fn stage_b_scope<'p>(
 /// PostgreSQL's assignment conversion: a value of another type is cast to the
 /// column's (an untyped NULL or parameter already takes the column's type). The
 /// cast range-checks and fails loudly on input it cannot convert.
-fn assign(c: CExpr, ty_of: Ty, column: ColumnType) -> CExpr {
+pub(super) fn assign(c: CExpr, ty_of: Ty, column: ColumnType) -> CExpr {
     match ty_of {
         Some(t) if t != column => CExpr::Cast(Box::new(c), column),
         _ => c,

@@ -25,7 +25,9 @@ executive_summary: >
   replica pause. That schedule checks the history and final-state convergence
   on the active quorum; it does not assert catch-up of the resumed replica or
   mixed CQL/PostgreSQL serializability. `INSERT … ON CONFLICT DO NOTHING / DO UPDATE` is
-  supported on the primary key.
+  supported on the primary key; `DO UPDATE SET` values are general scalar expressions
+  evaluated by ferrosa-sql's general evaluator (`compile_conflict_update`) over the
+  existing row and `excluded`, the same evaluator a general `UPDATE … SET` uses.
 ---
 
 # ferrosa-postgres — Architecture Overview

@@ -248,8 +248,11 @@ Sourced from in-code fail-loud `0A000`/preview gaps, the FMEA
 - **`UPDATE`/`DELETE … RETURNING`** (FMEA PG-3) — today fail loud `0A000`; only
   `INSERT … RETURNING` is wired.
 - **`ON CONFLICT` follow-ups** — `ON CONSTRAINT`, `WHERE` on the target / the update,
-  tables with triggers; and `23505` for a plain INSERT of an existing key (today it
-  overwrites, Cassandra-style).
+  tables with triggers, `INSERT INTO t AS alias`, a subquery in `DO UPDATE SET`, and
+  column `DEFAULT`s in the `excluded` row (an omitted column reads NULL there); and
+  `23505` for a plain INSERT of an existing key (today it overwrites, Cassandra-style).
+  **DONE:** general expressions in `DO UPDATE SET` (`CASE`, function calls, `$n`),
+  evaluated by ferrosa-sql's general evaluator (t_ceb6af96).
 - **`= ANY($N)` / IN-list parameter expansion** — Ecto `where: x in ^ids`.
 - **Multi-row `INSERT ... VALUES`** — **DONE.** `INSERT` of one or more rows executes
   every row; `execute_insert` builds and validates the whole statement first and applies

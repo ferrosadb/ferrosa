@@ -124,8 +124,8 @@ impl Parser {
         self.parse_table_ref()
     }
 
-    /// `col = <expr>`.
-    fn parse_dml_assignment(&mut self) -> Result<(String, ScalarExpr), ParseError> {
+    /// `col = <expr>`: a general `UPDATE`'s, and `ON CONFLICT DO UPDATE`'s, SET item.
+    pub(crate) fn parse_dml_assignment(&mut self) -> Result<(String, ScalarExpr), ParseError> {
         if matches!(self.peek(), Some(Tok::LParen)) {
             return Err(ParseError::UnsupportedDml("SET (column list)"));
         }
