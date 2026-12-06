@@ -282,8 +282,11 @@ mod tests {
                     name: "v".into(),
                     type_name: "org.apache.cassandra.db.marshal.BytesType".into(),
                 }],
-                extensions: [(TRANSACTION_ADVISORY_EXTENSION.to_string(), "true".to_string())]
-                    .into(),
+                extensions: [(
+                    TRANSACTION_ADVISORY_EXTENSION.to_string(),
+                    "true".to_string(),
+                )]
+                .into(),
             })
             .expect("register advisory table");
         (engine, TableId::new("ks", "adv"))

@@ -74,7 +74,13 @@ impl StorageEngine {
         row: Arc<Row>,
         timestamp: i64,
     ) -> ferrosa_common::Result<()> {
-        self.write_row(table_id, key, row, timestamp, WatermarkAdmission::PlainWrite)
+        self.write_row(
+            table_id,
+            key,
+            row,
+            timestamp,
+            WatermarkAdmission::PlainWrite,
+        )
     }
 
     /// A row copied from another replica (Merkle repair, bootstrap or
