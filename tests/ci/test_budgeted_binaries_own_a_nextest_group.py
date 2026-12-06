@@ -37,6 +37,11 @@ NEXTEST = ROOT / ".config" / "nextest.toml"
 BUDGETED_BINARIES = [
     # 8.4s hand-off budget; measured 6s unpolled under a QoS clamp (2026-12-05).
     "leadership_handoff",
+    # 10s election deadlines (`Instant::now() + Duration::from_secs(10)`) waiting
+    # for a follower to reach Candidate. Named in t_214006d9 as one of the four
+    # leader-election tests that fail ~1 per full-suite run, a different one each
+    # time -- the same stall class, and it had no group either.
+    "ddl_leader_wait",
     "sidecar_memory_bound",
     "bulk_write_stability",
     "adjacency_deploy_heal",
