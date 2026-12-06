@@ -724,8 +724,8 @@ pub(crate) fn read_rows_at(
                 .read_row_at(&read.keyspace, &read.table, &read.key, at)
                 .map_err(|error| CommitError {
                     reason: format!(
-                        "the transaction committed but the row it read in {}.{} could not be \
-                         read back: {}",
+                        "the row the transaction read in {}.{} could not be read back, so \
+                         COMMIT was refused before anything was applied: {}",
                         read.keyspace, read.table, error.reason
                     ),
                 })

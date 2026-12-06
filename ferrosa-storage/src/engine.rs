@@ -1904,13 +1904,13 @@ struct TableState {
 /// a table carrying the "transactional table" advisory, floored at this
 /// node's clock (ADR-025 point 10).
 ///
-/// **Restart floor (pending the stakeholder's confirmation, t_f3a9ba6a).**
-/// Watermarks live in memory, so a restart forgets every one. Registration
-/// runs at boot before any write is served, so flooring here refuses every
-/// write stamped before the boot: a backdated `USING TIMESTAMP`, or a hint
-/// or in-flight write issued before the restart, can then never land under
-/// a commit made before it. This is the one seam that implements it; removing
-/// the call in `build_table_state` and `update_table_schema` turns it off.
+/// **Restart floor (decided by the stakeholder, 2026-12-05).** Watermarks
+/// live in memory, so a restart forgets every one. Registration runs at boot
+/// before any write is served, so flooring here refuses every plain write
+/// stamped before the boot: a backdated `USING TIMESTAMP`, or a hint or
+/// in-flight write issued before the restart, can then never land under a
+/// commit made before it. A replica copy (repair, streaming) bypasses it
+/// through `write_replica_copy`. This is the one seam that implements it.
 fn row_watermarks_for(
     table_id: &TableId,
     schema: &TableSchema,

@@ -89,7 +89,8 @@ Proposed. The product axis is **locked**:
    rules every history is strictly serializable in commit-timestamp order, plain writes at their
    stored timestamps: **`Ferrosa.Accord.CommitValidation.commit_validation_strictly_serializable`**
    (`specs/lean4`), under the named premises that timestamps respect real time and are distinct.
-   - **Skew margin.** `STANDALONE_SKEW_MARGIN_US = 1`. The HLC max drift bounds how far the
+   - **Skew margin (decided 2026-12-05).** `STANDALONE_SKEW_MARGIN_US = 1`, confirmed by the
+     stakeholder. The HLC max drift bounds how far the
      snapshot clock can lead the cell-timestamp clock. On a standalone node both are the host's
      wall clock (the HLC merges no remote timestamp), and both are truncated to microseconds, so
      the bound is one truncation step. A stored write within it refuses retryably and logs at
@@ -139,23 +140,50 @@ Proposed. The product axis is **locked**:
       LOCAL_ONE, TWO or THREE below the majority of all replicas, and every LOCAL_* level when
       the keyspace spans data centres. QUORUM, ALL, EACH_QUORUM, DC_QUORUM and SERIAL are
       admitted. An advisory table whose replication cannot be read refuses (fail closed).
-    - **Watermark floor, landed (restart half pending the stakeholder's confirmation).** When a
+    - **Watermark floor, landed; restart floor decided (2026-12-05).** When a
       node registers an advisory table (at boot, before it serves writes) or applies the advisory
       (`update_table_schema`), the table's row watermarks get a floor at the wall clock
       (`RowWatermarks::raise_floor`, seam `row_watermarks_for`/`floor_at_clock` in
       `ferrosa-storage/src/engine.rs`). A write stamped at or below it is refused: a backdated
       `USING TIMESTAMP`, a hint or an in-flight write issued before the restart or before this
       node applied the advisory cannot land under an earlier commit. On standalone this closes
-      the point-8 restart residual for advisory tables (t_0ed46dd2) without persistence.
-    - **Not yet built (open on the board, t_f3a9ba6a).** (a) COMMIT validation and the watermark
-      raise on a QUORUM of each read key's replicas (an internode raise-and-report message), and
-      ReadReg/ReadCheck for the transactional read on a cluster; until then a cluster COMMIT
-      validates only against Accord writes, as before. (b) The fence: a transaction on T refuses,
-      retryably, until every member has applied the log index that set T's advisory. Raft exposes
-      only the leader's per-follower *replicated* index, not the applied one
-      (`ddl_path.rs` `wait_for_local_apply` is local only), so the fence needs a per-node
-      applied-advisory report. (c) Proposing the advisory automatically from the first
-      transaction on T.
+      the point-8 restart residual for advisory tables (t_0ed46dd2) without persistence. The
+      stakeholder confirmed the restart floor: advisory tables set their watermarks to the wall
+      clock at boot, behind the `row_watermarks_for` seam.
+    - **Replica copies bypass the floor.** Repair, bootstrap and streaming, and local read repair
+      apply rows through `StorageEngine::write_replica_copy`, which skips the watermark check
+      (`apply_partition_rows`). Without it, a row written at ONE before the advisory could never
+      be copied to the replicas missing it, which makes the repair below impossible. It is sound
+      because the proof needs the watermark rules only on one quorum holding each write
+      (`RepairPlacement.heldQ`); a copy lands outside that quorum (`byCopy`).
+    - **Rows written before the advisory are repaired to QUORUM, inside a fence** (stakeholder
+      decision, 2026-12-05; t_2ad8bdb5, t_c57e6b0f). Proof:
+      **`Ferrosa.Accord.CommitValidationCluster.repair_then_fence_strictly_serializable`**.
+      `fenceWithoutRepair_not_serializable` is a history where every member applied the advisory
+      but a pre-advisory write held by one replica is missed: the repair must be inside the
+      fence. `repairAfterRead_not_serializable` is a history where the repair copies the write
+      after a transaction read around it: the fence must hold the transactional READ, not only
+      COMMIT. Built (`ferrosa-cluster/src/txn_fence.rs`):
+      1. each node records, through Raft, that it applied a table's advisory
+         (`transaction.advisory.applied.<host id> = 'true'`), reading its own applied schema, so
+         the record never runs ahead of the apply. Raft exposes only the replicated index, which
+         is why the record is needed;
+      2. the ring member with the lowest host id drives the fence: once every member recorded the
+         advisory and every member is a settled replica, it repairs every range of the table
+         between every pair (first replica with each other, two rounds, both directions), and if
+         the ring did not change during the repair it proposes `transaction.fence = 'open'`;
+      3. until the coordinator has applied that, a cluster transaction's SELECT of the table and
+         its COMMIT refuse with `TransactionFenceClosed` (0x2200, retryable), naming the condition
+         not met. Standalone transactions are not fenced. A client CREATE/ALTER that sets either
+         server-only key is refused.
+      All fence state is in the Raft-replicated schema, so it survives a coordinator restart; a
+      member that joins before the fence opens must record its own acknowledgement first, and a
+      ring change during the repair discards it.
+    - **Not yet built (open on the board).** (a) COMMIT validation and the watermark raise on a
+      QUORUM of each read key's replicas, and ReadReg/ReadCheck for the transactional read on a
+      cluster (t_70633d63); until then a cluster COMMIT validates only against Accord writes. (b)
+      Proposing the advisory automatically from the first transaction on T: today the fence
+      refuses with the ALTER that sets it.
 
 ## Alternatives rejected
 
