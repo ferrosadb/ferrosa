@@ -38,6 +38,59 @@ pub fn has_transaction_advisory(extensions: &HashMap<String, String>) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
+/// The table extension a node sets, through Raft, once it has APPLIED the
+/// table's advisory: `transaction.advisory.applied.<host id>` = `true`
+/// (t_2ad8bdb5). The transaction fence reads one per ring member, so it knows
+/// no coordinator still admits a write below QUORUM. Carried in the schema,
+/// it survives restarts and reaches a member that joins later.
+pub const TRANSACTION_ADVISORY_APPLIED_PREFIX: &str = "transaction.advisory.applied.";
+
+/// The table extension that opens the transaction fence on a cluster:
+/// `transaction.fence` = [`TRANSACTION_FENCE_OPEN`] (t_2ad8bdb5, t_c57e6b0f).
+///
+/// Proposed only after every ring member applied the advisory AND a repair
+/// left every write on a quorum
+/// (`Ferrosa.Accord.CommitValidationCluster.repair_then_fence_strictly_serializable`).
+/// Until a coordinator has applied it, a cluster transaction that reads the
+/// table refuses. Sticky like the advisory.
+pub const TRANSACTION_FENCE_EXTENSION: &str = "transaction.fence";
+
+/// The value of [`TRANSACTION_FENCE_EXTENSION`] once the fence is open.
+pub const TRANSACTION_FENCE_OPEN: &str = "open";
+
+/// The extension key recording that the node `host_id` applied the advisory.
+#[must_use]
+pub fn advisory_applied_key(host_id: &uuid::Uuid) -> String {
+    format!("{TRANSACTION_ADVISORY_APPLIED_PREFIX}{host_id}")
+}
+
+/// Whether `extensions` record that node `host_id` applied the advisory.
+#[must_use]
+pub fn advisory_applied_by(extensions: &HashMap<String, String>, host_id: &uuid::Uuid) -> bool {
+    extensions
+        .get(&advisory_applied_key(host_id))
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// Whether the transaction fence is open on a table with these `extensions`.
+#[must_use]
+pub fn has_open_transaction_fence(extensions: &HashMap<String, String>) -> bool {
+    extensions
+        .get(TRANSACTION_FENCE_EXTENSION)
+        .is_some_and(|value| value.eq_ignore_ascii_case(TRANSACTION_FENCE_OPEN))
+}
+
+/// Whether `key` is an extension only the server may set: the fence marker
+/// and the per-node advisory acknowledgements. A client that set one would
+/// open the fence without the repair it stands for.
+#[must_use]
+pub fn is_server_only_transaction_extension(key: &str) -> bool {
+    key.eq_ignore_ascii_case(TRANSACTION_FENCE_EXTENSION)
+        || key
+            .to_ascii_lowercase()
+            .starts_with(TRANSACTION_ADVISORY_APPLIED_PREFIX)
+}
+
 /// NVMe-pinning configuration derived from table extensions.
 ///
 /// When a table is created with `extensions = {'storage.pin': 'nvme'}`,
