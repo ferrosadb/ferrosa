@@ -30,14 +30,23 @@
      that neither the read nor the validation asked breaks no per-replica rule
      (`oneWrite_obeys_replica_rules`), and yet the history has no serial order.
 
+  4. `RepairFenceRun` covers writes acknowledged at ONE before the table carried the advisory
+     (t_c57e6b0f). The fence waits for every member to apply the advisory, then for a repair
+     that leaves every write on a quorum, and only then lets a transaction read and validate.
+     A copy between replicas is exempt from the watermark rules, and the fence puts every copy
+     on the quorum holding a write before every transactional read:
+     **`repair_then_fence_strictly_serializable`**. The fence without the
+     repair (`fenceWithoutRepair_not_serializable`) and a repair still copying after a
+     transaction read (`repairAfterRead_not_serializable`) are both counterexamples.
+
   The fence is what makes `advisory` a property of the run rather than of a lucky schedule: a
   coordinator that has not applied a table's advisory can still acknowledge a write at ONE. The
   advisory is carried in the Raft-replicated schema, and a transaction on the table refuses,
   retryably, until every member has applied the log index that set it; after that no
   coordinator admits a sub-quorum write to the table. A sub-quorum write admitted BEFORE the
   fence and still in flight is refused on every replica that applied the advisory by that
-  replica's watermark floor (set to its HLC when it applied the advisory); this file keeps that
-  as the `advisory` premise of the run, exactly as `Strict.lean` keeps `DeadlineSound` apart.
+  replica's watermark floor (set to its HLC when it applied the advisory). One that already
+  landed is what the repair of part 4 spreads to a quorum.
 -/
 import Ferrosa.Accord.CommitValidation
 
@@ -420,5 +429,222 @@ theorem oneWrite_not_serializable :
     rule this run breaks. -/
 theorem oneWrite_breaks_only_the_advisory : (oneWritePlacement.ackQ 1 0).length = 1 := by
   native_decide
+
+/-! ## Repair, then fence (t_c57e6b0f)
+
+The advisory makes every write admitted after it quorum-acknowledged. It says nothing about a
+write acknowledged at `ONE` BEFORE the table carried the advisory: such a write may sit on fewer
+than a quorum of replicas, and a hint that would spread it is refused by the watermark floor.
+The stakeholder decision (2026-12-05): such rows are repaired to quorum, and the fence holds
+until that repair completes. The fence, in order:
+
+1. every member applies the table's advisory, so no coordinator admits a new sub-quorum write
+   and every replica's watermark floor refuses one still in flight;
+2. a repair of the table compares every replica of every range and copies each write to the
+   replicas missing it, so every write that landed anywhere is held by a quorum;
+3. only then may a transaction on the table validate.
+
+A copy made by one replica for another (repair, bootstrap streaming, read repair) carries the
+write's original timestamp, which can be below the watermark floor, so it cannot pass the
+plain-write rule; it is written past the watermark. The proof needs the watermark rules only on
+the replicas of ONE quorum holding each write (`heldQ`): the write's own acknowledging quorum
+after the advisory, or the quorum the fence's repair left it on before. A copy outside that
+quorum is constrained only by what a read or a validation does with it (ReadCheck, Check). A
+copy inside it, made by the fence's repair, is safe because the fence keeps every transactional
+read of the table waiting until the repair is done: it landed before every such read.
+
+`RepairFenceRun` states this: every write is held by a quorum once the repair is done
+(`repaired`); on that quorum, a copy (`byCopy`) precedes every transactional read of its key
+(`fence`) and every other landing obeys ReadReg and ValReg. It is strictly serializable
+(**`repair_then_fence_strictly_serializable`**). Two counterexamples show each half is needed:
+`fenceWithoutRepair_not_serializable` (the fence alone, with no repair) and
+`repairAfterRead_not_serializable` (a repair whose copy lands after a transaction read). -/
+
+/-- A placement in which some landings are copies made by another replica. -/
+structure RepairPlacement extends Placement where
+  /-- `y`'s write of `k` reached `ρ` as a copy from another replica (repair, streaming, read
+      repair), not through `y`'s own write path, so the watermark did not admit it. -/
+  byCopy : TxnId → Key → Replica → Bool
+  /-- A quorum of replicas holding `y`'s write of `k` once the fence's repair completed. -/
+  heldQ : TxnId → Key → List Replica
+
+/-- The replicated protocol with repair-then-fence in place of the advisory premise. -/
+structure RepairFenceRun (q : Quorums) (p : RepairPlacement) (its : List Item) : Prop where
+  sorted : its.Pairwise (fun a b => a.ts < b.ts)
+  nodup : (its.map Item.id).Nodup
+  snapBefore : ∀ x ∈ its, ∀ r ∈ x.reads, x.snap < x.ts ∧ r.2 < x.validatedAt
+  readQuorum : ∀ x ∈ its, ∀ r ∈ x.reads, q.isQ r.1 (p.readQ x.id r)
+  valQuorum : ∀ x ∈ its, ∀ r ∈ x.reads, q.isQ r.1 (p.valQ x.id r.1)
+  /-- **Repaired**: once the repair is done, every write to a key is held by a quorum: a
+      write admitted after the advisory by its acknowledgement, an earlier one by the repair. -/
+  repaired : ∀ y ∈ its, ∀ k, Writes y k →
+    q.isQ k (p.heldQ y.id k) ∧ ∀ ρ ∈ p.heldQ y.id k, (p.landed y.id k ρ).isSome = true
+  /-- **Fence**: on the quorum holding a write, every copy landed before every transactional
+      read of its key. -/
+  fence : ∀ x ∈ its, ∀ r ∈ x.reads, ∀ y ρ a, ρ ∈ p.heldQ y r.1 →
+    p.byCopy y r.1 ρ = true → p.landed y r.1 ρ = some a → a < r.2
+  ownAfter : ∀ x ∈ its, ∀ r ∈ x.reads, ∀ ρ ∈ p.readQ x.id r,
+    landedBefore p.toPlacement x.id r.1 ρ r.2 = false
+  readCheck : ∀ x ∈ its, ∀ r ∈ x.reads, ∀ y ∈ its, y.ts ≠ x.ts → Writes y r.1 →
+    ∀ ρ ∈ p.readQ x.id r, landedBefore p.toPlacement y.id r.1 ρ r.2 = true → y.ts ≤ x.snap
+  /-- **ReadReg**, on the quorum holding the write, for every landing that is not a copy. -/
+  readReg : ∀ x ∈ its, ∀ r ∈ x.reads, ∀ y ∈ its, y.ts ≠ x.ts → Writes y r.1 →
+    ∀ ρ ∈ p.readQ x.id r, ρ ∈ p.heldQ y.id r.1 → p.byCopy y.id r.1 ρ = false →
+      ∀ a, p.landed y.id r.1 ρ = some a → ¬ a < r.2 → x.snap < y.ts
+  /-- **Check**, on every landing: the data check reads whatever the replica stores. -/
+  check : ∀ x ∈ its, ∀ r ∈ x.reads, ∀ y ∈ its, y.ts ≠ x.ts → Writes y r.1 →
+    ∀ ρ ∈ p.valQ x.id r.1, ∀ a, p.landed y.id r.1 ρ = some a → a < x.validatedAt →
+      y.ts ≤ x.snap
+  /-- **ValReg**, on the quorum holding the write, for every landing that is not a copy. -/
+  valReg : ∀ x ∈ its, ∀ r ∈ x.reads, ∀ y ∈ its, y.ts ≠ x.ts → Writes y r.1 →
+    ∀ ρ ∈ p.valQ x.id r.1, ρ ∈ p.heldQ y.id r.1 → p.byCopy y.id r.1 ρ = false →
+      ∀ a, p.landed y.id r.1 ρ = some a → ¬ a < x.validatedAt → x.ts < y.ts
+  realTime : ∀ a ∈ its, ∀ b ∈ its, a.completeUs ≤ b.invokeUs → a.ts < b.ts
+
+/-- **Repair-then-fence gives the visibility law.** The quorum holding the write meets the
+    read's quorum and the validation's quorum; a copy on either landed before the read, so it
+    was seen or the data check refused it, and any other landing obeys the watermark rules. -/
+theorem RepairFenceRun.visIff {q : Quorums} {p : RepairPlacement} {its : List Item}
+    (run : RepairFenceRun q p its) {x y : Item} (hx : x ∈ its) (hy : y ∈ its) {r : Key × Nat}
+    (hr : r ∈ x.reads) (hne : y.ts ≠ x.ts) (hw : Writes y r.1) :
+    p.vis x r y = true ↔ y.ts < x.ts := by
+  obtain ⟨hsnap, hval⟩ := run.snapBefore x hx r hr
+  constructor
+  · intro hv
+    obtain ⟨ρ, hρ, hl⟩ := List.any_eq_true.mp hv
+    have := run.readCheck x hx r hr y hy hne hw ρ hρ hl
+    omega
+  · intro hlt
+    apply Classical.byContradiction
+    intro hv
+    have hvf : p.vis x r y = false := by simpa using hv
+    obtain ⟨hheld, hlands⟩ := run.repaired y hy r.1 hw
+    -- The quorum holding the write meets the read's quorum.
+    obtain ⟨ρ0, hρ0h, hρ0r⟩ := q.inter r.1 _ _ hheld (run.readQuorum x hx r hr)
+    obtain ⟨a0, ha0⟩ := Option.isSome_iff_exists.mp (hlands ρ0 hρ0h)
+    have hnot0 : landedBefore p.toPlacement y.id r.1 ρ0 r.2 = false := by
+      have := List.any_eq_false.mp hvf ρ0 hρ0r
+      simpa using this
+    have hlate0 := landedBefore_false ha0 hnot0
+    have hsnap_lt : x.snap < y.ts := by
+      cases hrep0 : p.byCopy y.id r.1 ρ0 with
+      | true =>
+          -- A copy on the holding quorum landed before the read, so the read saw it.
+          have := run.fence x hx r hr y.id ρ0 a0 hρ0h hrep0 ha0
+          omega
+      | false => exact run.readReg x hx r hr y hy hne hw ρ0 hρ0r hρ0h hrep0 a0 ha0 hlate0
+    -- The quorum holding the write meets the validation's quorum.
+    obtain ⟨ρ1, hρ1h, hρ1v⟩ := q.inter r.1 _ _ hheld (run.valQuorum x hx r hr)
+    obtain ⟨a1, ha1⟩ := Option.isSome_iff_exists.mp (hlands ρ1 hρ1h)
+    by_cases hbefore : a1 < x.validatedAt
+    · have := run.check x hx r hr y hy hne hw ρ1 hρ1v a1 ha1 hbefore
+      omega
+    · cases hrep1 : p.byCopy y.id r.1 ρ1 with
+      | true =>
+          have := run.fence x hx r hr y.id ρ1 a1 hρ1h hrep1 ha1
+          omega
+      | false =>
+          have := run.valReg x hx r hr y hy hne hw ρ1 hρ1v hρ1h hrep1 a1 ha1 hbefore
+          omega
+
+/-- A repair-then-fence run is a `VisRun` under its placement's visibility. -/
+theorem RepairFenceRun.toVisRun {q : Quorums} {p : RepairPlacement} {its : List Item}
+    (run : RepairFenceRun q p its) : VisRun p.vis its where
+  sorted := run.sorted
+  nodup := run.nodup
+  ownHidden := by
+    intro x hx r hr
+    unfold Placement.vis
+    rw [List.any_eq_false]
+    intro ρ hρ
+    simp [run.ownAfter x hx r hr ρ hρ]
+  visIff := fun x hx r hr y hy hne hw => run.visIff hx hy hr hne hw
+  realTime := run.realTime
+
+/-- **t_c57e6b0f: rows written below quorum before the advisory, repaired to quorum while the
+    fence holds, keep the cluster protocol strictly serializable** in timestamp order. -/
+theorem repair_then_fence_strictly_serializable {q : Quorums} {p : RepairPlacement}
+    {its : List Item} (run : RepairFenceRun q p its) :
+    strictlySerializableBy (recsBy p.vis its) (tsOrder its) = true :=
+  visRun_strictly_serializable run.toVisRun
+
+/-- The same statement in the `History` form the checker uses. -/
+theorem repair_then_fence_history {q : Quorums} {p : RepairPlacement} {its : List Item}
+    (run : RepairFenceRun q p its) (h : History) (hc : h.committed = recsBy p.vis its) :
+    StrictlySerializable h :=
+  ⟨tsOrder its, hc ▸ repair_then_fence_strictly_serializable run⟩
+
+/-! ### Counterexample: the fence without the repair
+
+The history of `oneWrite_not_serializable`, read as a write `W` acknowledged at `ONE` before the
+table carried the advisory. Every member has since applied the advisory and the fence has
+opened, but no repair ran: `W` is still held by replica `2` alone. The fence premise holds (the
+repair made no copy at all), every per-replica rule holds on every replica `X` asked, and only
+`repaired` fails. -/
+
+def fenceNoRepair : RepairPlacement :=
+  { oneWritePlacement with
+    byCopy := fun _ _ _ => false
+    heldQ := fun id _ => if id = 1 then [2] else [0, 1, 2] }
+
+/-- The fence premise holds: there is no repair copy to land late. -/
+theorem fenceWithoutRepair_fence_holds :
+    ∀ y k ρ, fenceNoRepair.byCopy y k ρ = false := fun _ _ _ => rfl
+
+/-- Without the repair, `W` is held by one replica of three, not a quorum. -/
+theorem fenceWithoutRepair_breaks_only_repaired : (fenceNoRepair.heldQ 1 0).length = 1 := by
+  decide
+
+/-- **Counterexample: the fence without the repair has no serial order.** -/
+theorem fenceWithoutRepair_not_serializable :
+    (perms ((recsBy fenceNoRepair.vis oneWriteRun).map TxnRec.id)).any
+      (fun order => serializableBy (recsBy fenceNoRepair.vis oneWriteRun) order) = false := by
+  decide
+
+/-! ### Counterexample: a repair copy that lands after a transaction read
+
+The same `W` (stamped `5`, on replica `2` from instant `3`). The fence opens too early, while the
+repair is still running: `X` takes snapshot `10` and reads key `0` from `{0, 1}` at instant `20`,
+seeing `[]`. The repair then copies `W` to replica `1` at instant `25`, past the watermark `X`'s
+read raised. `X` validates on `{0, 1}` at `30`: replica `1` now holds `W`, but `W`'s stamp `5` is
+not after the snapshot, so the data check passes, and `X` commits at `40`. `W` is held by the
+quorum `{1, 2}`, so `repaired` holds; the repair copy landed after `X`'s read, so `fence` fails.
+The history is the one above and has no serial order. -/
+
+def repairAfterRead : RepairPlacement :=
+  { landed := fun id _ ρ =>
+      if id = 1 then (if ρ = 2 then some 3 else if ρ = 1 then some 25 else none)
+      else if id = 2 then some 35 else none
+    readQ := fun id _ => if id = 2 then [0, 1] else [1, 2]
+    valQ := fun id _ => if id = 2 then [0, 1] else [1, 2]
+    ackQ := fun id _ => if id = 1 then [2] else [0, 1, 2]
+    byCopy := fun id _ ρ => id = 1 && ρ = 1
+    heldQ := fun id _ => if id = 1 then [1, 2] else [0, 1, 2] }
+
+/-- What the run commits: `X` read `[]`, `R` read `[1, 2]`, as in `oneWrite_records`. -/
+theorem repairAfterRead_records :
+    (recsBy repairAfterRead.vis oneWriteRun).map TxnRec.reads = [[], [[]], [[1, 2]]] := by
+  decide
+
+/-- The repair left `W` on a quorum (two of three replicas), and the data check on the replica
+    `X` validated against passes, because `W`'s stamp is not after `X`'s snapshot. -/
+theorem repairAfterRead_repaired_and_checked :
+    (repairAfterRead.heldQ 1 0).length = 2 ∧
+      (repairAfterRead.heldQ 1 0).all (fun ρ => (repairAfterRead.landed 1 0 ρ).isSome) = true ∧
+      decide (itW.ts ≤ itX.snap) = true := by
+  decide
+
+/-- The one rule broken: the repair's copy on replica `1` landed at `25`, after `X`'s read at `20`. -/
+theorem repairAfterRead_breaks_only_the_fence :
+    repairAfterRead.byCopy 1 0 1 = true ∧ 1 ∈ repairAfterRead.heldQ 1 0 ∧
+      repairAfterRead.landed 1 0 1 = some 25 ∧
+      ¬ (25 < 20) := by
+  decide
+
+/-- **Counterexample: a repair that finishes after the fence opens has no serial order.** -/
+theorem repairAfterRead_not_serializable :
+    (perms ((recsBy repairAfterRead.vis oneWriteRun).map TxnRec.id)).any
+      (fun order => serializableBy (recsBy repairAfterRead.vis oneWriteRun) order) = false := by
+  decide
 
 end Ferrosa.Accord.CommitValidationCluster
