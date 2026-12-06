@@ -366,6 +366,17 @@ about what a readiness failure must say:
   fix: 3.07 s idle, 27.84/31.74/31.74 s at 72 spinners, 70.60/70.60/72.05 s at 200, all
   three nodes ready every time and no node log carrying a log-store give-up.
 
+### Cluster-wide PostgreSQL advisory locks (real-process)
+
+On a cluster node, `pg_advisory_lock` and friends exclude sessions on every node
+(t_b2d244ba). `src/advisory_store.rs` keeps the lock and liveness rows in the
+`ferrosa_pg_advisory` keyspace (RF 3, created on first use) and changes them only with
+CQL lightweight transactions through this node's router, i.e. Accord conditional writes.
+`main.rs` installs it with `Procedural::with_cluster_advisory` and
+`ClusterTiming::production()` (renew 1 s, fence 5 s, takeover 20 s). The protocol and
+its Lean model are described in `ferrosa-postgres/README.md`.
+`tests/pg_advisory_cluster_process.rs` checks it on three real node processes.
+
 ### PostgreSQL default-keyspace replication (real-process)
 
 `tests/pg_public_keyspace_rf_process.rs` is the process-level red for the

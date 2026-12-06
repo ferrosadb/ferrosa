@@ -95,9 +95,11 @@ pub(crate) fn open_top(
 }
 
 fn now_micros() -> i64 {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    // A clock before 1970 reads as the epoch.
+    let since = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d,
+        Err(_) => std::time::Duration::ZERO,
+    };
     i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
 }
 
@@ -127,7 +129,7 @@ fn open(
     rt: &Arc<Rt>,
     outer: Option<Arc<Frame>>,
 ) -> Result<TryRowStream<'static>, ExecError> {
-    let mut rows = scan(&q.sources[0], rt)?;
+    let mut rows = scan(&q.sources[0], rt, outer.as_ref())?;
     for j in 1..q.sources.len() {
         rows = nested_loop(rows, q, j, rt, outer.clone())?;
     }
@@ -227,12 +229,81 @@ fn bound_param(
     }
 }
 
-fn scan(source: &Source, rt: &Arc<Rt>) -> Result<TryRowStream<'static>, ExecError> {
+/// A source's rows. `outer` is the enclosing query's current row: a computed source
+/// (`VALUES` / `UNNEST`) evaluates its expressions against it, all at once, here.
+fn scan(
+    source: &Source,
+    rt: &Arc<Rt>,
+    outer: Option<&Arc<Frame>>,
+) -> Result<TryRowStream<'static>, ExecError> {
+    let computed = |rows: Vec<Row>| -> TryRowStream<'static> { Box::new(rows.into_iter().map(Ok)) };
+    let empty = Row(Vec::new());
+    let env = Env {
+        row: &empty,
+        frame: None,
+        outer,
+        rt,
+    };
     match &source.table {
         SourceTable::Table(t) => Ok(fallible(seq_scan(&**t))),
         SourceTable::Cte(q) => open(q, rt, None),
         SourceTable::OneRow => Ok(Box::new(std::iter::once(Ok(Row(Vec::new()))))),
+        SourceTable::Values(rows) => {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(Row(row
+                    .iter()
+                    .map(|e| eval(e, &env))
+                    .collect::<Result<_, _>>()?));
+            }
+            Ok(computed(out))
+        }
+        SourceTable::Unnest { args, ordinality } => {
+            let arrays = args
+                .iter()
+                .map(|e| unnest_items(eval(e, &env)?))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Box::new(zip_longest(arrays, *ordinality).map(Ok)))
+        }
     }
+}
+
+/// An `UNNEST` argument's elements; a NULL array has none (PostgreSQL).
+fn unnest_items(v: Value) -> Result<Vec<Value>, ExecError> {
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(a) => Ok(a.items.to_vec()),
+        Value::TextArray(items) => Ok(items
+            .into_iter()
+            .map(|o| o.map_or(Value::Null, |s| Value::Text(s.into())))
+            .collect()),
+        other => Err(ExecError::eval(
+            "42804",
+            format!("UNNEST needs an array, got {other:?}"),
+        )),
+    }
+}
+
+/// Row `i` holds element `i` of every array, NULL past an array's end, then the
+/// 1-based ordinal when asked (`Unnest.lean`). Rows are produced lazily: only the
+/// argument arrays (already evaluated values) are held, never the zipped rows.
+fn zip_longest(arrays: Vec<Vec<Value>>, ordinality: bool) -> impl Iterator<Item = Row> + Send {
+    let mut n = 0;
+    for a in &arrays {
+        if a.len() > n {
+            n = a.len();
+        }
+    }
+    (0..n).map(move |i| {
+        let mut row: Vec<Value> = arrays
+            .iter()
+            .map(|a| a.get(i).cloned().unwrap_or(Value::Null))
+            .collect();
+        if ordinality {
+            row.push(Value::Int(i as i64 + 1));
+        }
+        Row(row)
+    })
 }
 
 /// Evaluate `f` over `row`, lending the row to subqueries when the query needs
@@ -364,7 +435,7 @@ fn nested_loop(
     const LABEL: &str = "nested_loop_join";
     let reservation = rt.ctx.reserve(LABEL).map_err(ExecError::Spill)?;
     let mut right = ReplayBuffer::new(reservation.path(), &rt.ctx, LABEL);
-    for (seq, row) in (0u64..).zip(scan(&q.sources[j], rt)?) {
+    for (seq, row) in (0u64..).zip(scan(&q.sources[j], rt, outer.as_ref())?) {
         let row = row.map_err(|e| rt.fence.lift(e))?;
         right
             .push(SeqRow::new(seq, row))

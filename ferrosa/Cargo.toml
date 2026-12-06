@@ -19,6 +19,7 @@ path = "src/bin/pgo-workload.rs"
 required-features = ["pgo-bench"]
 
 [dependencies]
+async-trait = "0.1"
 arc-swap = "1.7"
 axum = { version = "0.8", features = ["ws"] }
 # HTTPS for the web console (t_d5d122ba). TLS configs come from

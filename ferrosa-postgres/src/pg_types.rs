@@ -113,7 +113,7 @@ const fn entry(
 
 /// Every engine-backed Postgres type ferrosa advertises, one row per
 /// `ColumnType`. Kept in step with [`for_column_type`] by a unit test.
-pub const ALL_PG_TYPES: [PgType; 18] = [
+pub const ALL_PG_TYPES: [PgType; 19] = [
     entry(23, "int4", 4, ColumnType::Int, true),
     entry(20, "int8", 8, ColumnType::BigInt, true),
     entry(25, "text", -1, ColumnType::Text, true),
@@ -138,6 +138,8 @@ pub const ALL_PG_TYPES: [PgType; 18] = [
     entry(1184, "timestamptz", 8, ColumnType::TimestampTz, true),
     // Unsigned 4-byte object identifier: catalog OID columns (Sql/Oid.lean).
     entry(26, "oid", 4, ColumnType::Oid, true),
+    // Value-only (no interval column is stored); binary is interval_send's 16 bytes.
+    entry(1186, "interval", 16, ColumnType::Interval, true),
 ];
 
 /// The array types the engine carries ([`ColumnType::Array`]), one per element
@@ -229,6 +231,7 @@ pub fn for_column_type(ty: ColumnType) -> PgType {
         ColumnType::TextArray => 15,
         ColumnType::TimestampTz => 16,
         ColumnType::Oid => 17,
+        ColumnType::Interval => 18,
     };
     ALL_PG_TYPES[idx]
 }

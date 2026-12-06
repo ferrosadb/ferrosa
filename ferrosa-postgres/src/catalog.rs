@@ -715,6 +715,7 @@ fn description_lookup(
             schema: Some("pg_catalog".into()),
             table: "pg_description".into(),
             alias: Some("d".into()),
+            rows: None,
         },
         join: None,
         joins: Vec::new(),

@@ -83,6 +83,8 @@ pub(crate) fn statement_permissions(
         Statement::Update(upd) => dml(&upd.table, upd.returning.is_some(), default_schema),
         Statement::Delete(del) => dml(&del.table, del.returning.is_some(), default_schema),
         Statement::Dml(d) => general_dml(d, default_schema),
+        // Advisory locks touch no table: PostgreSQL lets every role use them.
+        Statement::AdvisoryLock(_) => Vec::new(),
         // DDL (T-132a, t_d3930503): CREATE on the target keyspace, as the CQL
         // router requires for CREATE TABLE. Checked at dispatch, before the
         // executor looks at the schema, so a denial reveals nothing about
@@ -202,6 +204,7 @@ pub(crate) fn prepared_permissions(
         // The procedural lane authorizes each statement a DO block or function runs as it runs
         // it, and its DDL against the object it creates (`procedural`).
         PreparedKind::Procedural(_) => Vec::new(),
+        PreparedKind::Advisory(_) => Vec::new(),
     }
 }
 

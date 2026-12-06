@@ -168,11 +168,20 @@ impl Parser {
     fn scalar_concat(&mut self) -> Result<ScalarExpr, ParseError> {
         let mut left = self.scalar_additive()?;
         let base = self.depth;
-        while matches!(self.peek(), Some(Tok::Concat)) {
+        // PostgreSQL's "any other operator" level: `||`, `->`, `->>`, `?`, all
+        // left-associative, between additive and comparison.
+        loop {
+            let op = match self.peek() {
+                Some(Tok::Concat) => BinOp::Concat,
+                Some(Tok::Arrow) => BinOp::JsonGet,
+                Some(Tok::ArrowText) => BinOp::JsonGetText,
+                Some(Tok::Question) => BinOp::JsonHasKey,
+                _ => break,
+            };
             self.deepen()?;
             self.next();
             let right = self.scalar_additive()?;
-            left = binary(BinOp::Concat, left, right);
+            left = binary(op, left, right);
         }
         self.depth = base;
         Ok(left)

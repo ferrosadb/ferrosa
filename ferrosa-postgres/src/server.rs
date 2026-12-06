@@ -358,6 +358,9 @@ where
     let mut output = BytesMut::with_capacity(RESPONSE_BUFFER_BYTES);
     let idle_timeout = ctx.portals.limits().idle_timeout;
     loop {
+        if session.is_advisory_fenced() {
+            return terminate_fenced(stream, &mut output).await;
+        }
         match codec::read_frontend(frames) {
             Ok(Some(msg)) => {
                 // `COPY ... FROM STDIN` is the one statement that cannot be answered in a single
@@ -411,8 +414,12 @@ where
                 if deliver && deliver_notifications(&mut session, &mut output) {
                     flush_output(stream, &mut output).await?;
                 }
+                let fence = session.advisory_fence();
                 let n = tokio::select! {
                     biased;
+                    () = wait_fenced(fence) => {
+                        return terminate_fenced(stream, &mut output).await;
+                    }
                     note = async {
                         match session.listener_mut() {
                             Some(listener) if deliver => listener.next().await,
@@ -464,6 +471,31 @@ where
             }
         }
     }
+}
+
+/// Resolves when `fence` turns `true`; never without one. A closed channel means the
+/// node is gone, which is not a fence.
+async fn wait_fenced(fence: Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(mut fence) = fence {
+        if fence.wait_for(|f| *f).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// The session's cluster advisory node fenced: its locks may now be taken by another
+/// node, so the connection is closed (`57P01`) rather than left running unaware.
+async fn terminate_fenced<St>(stream: &mut St, output: &mut BytesMut) -> std::io::Result<()>
+where
+    St: AsyncRead + AsyncWrite + Unpin,
+{
+    flush_output(stream, output).await?;
+    let error = crate::advisory::AdvisoryError::Fenced;
+    if let Err(write_error) = write_fatal(stream, error.sqlstate(), &error.message()).await {
+        tracing::debug!(%write_error, "could not send the advisory fence termination");
+    }
+    Ok(())
 }
 
 /// The most notifications encoded per wake-up before the output is flushed.
@@ -971,6 +1003,17 @@ async fn execute_simple_inner<O: ReplySink>(
             Ok(vec![BackendMessage::CommandComplete {
                 tag: "ROLLBACK".to_string(),
             }])
+        }
+        // Advisory locks belong to the session, not the transaction.
+        ferrosa_sql::Statement::AdvisoryLock(call) => {
+            let msgs = crate::advisory::execute(ctx, session, &call, &[], &[], true).await;
+            if msgs
+                .iter()
+                .any(|m| matches!(m, BackendMessage::ErrorResponse { .. }))
+            {
+                session.mark_txn_failed();
+            }
+            Ok(msgs)
         }
         // LOCK needs the session: it takes ownership held by the transaction.
         ferrosa_sql::Statement::Lock(lock) => {
@@ -1941,6 +1984,14 @@ pub(crate) async fn describe(
                         BackendMessage::NoData,
                     ]
                 }
+                PreparedKind::Advisory(call) => {
+                    let param_oids = crate::advisory::param_oids(&call, &declared);
+                    session.set_param_oids(name, param_oids.clone());
+                    vec![
+                        extended::parameter_description(&param_oids),
+                        crate::advisory::describe(&call, &[]),
+                    ]
+                }
                 PreparedKind::Procedural(statement) => {
                     let param_oids = crate::procedural::param_oids(&statement, &declared);
                     // Stored on the statement and also described to the client.
@@ -2031,6 +2082,9 @@ pub(crate) async fn describe(
                 }
                 PreparedKind::Procedural(statement) => {
                     vec![crate::procedural::describe(&statement)]
+                }
+                PreparedKind::Advisory(call) => {
+                    vec![crate::advisory::describe(&call, &result_formats)]
                 }
             }
         }
@@ -2332,7 +2386,8 @@ fn portal_select(
         | PreparedKind::Delete(_)
         | PreparedKind::Dml(_)
         | PreparedKind::Utility(_)
-        | PreparedKind::Procedural(_) => None,
+        | PreparedKind::Procedural(_)
+        | PreparedKind::Advisory(_) => None,
     }
 }
 
@@ -2732,6 +2787,19 @@ async fn execute_portal_inner(
             let msgs =
                 execute_dml_firing(ctx, session, &statement, &params, returning_opts, 0).await;
             execute_dml(session, msgs)
+        }
+        PreparedKind::Advisory(call) => {
+            let msgs =
+                crate::advisory::execute(ctx, session, &call, &params, &result_formats, false)
+                    .await;
+            if msgs
+                .iter()
+                .any(|m| matches!(m, BackendMessage::ErrorResponse { .. }))
+            {
+                session.mark_txn_failed();
+                session.mark_error();
+            }
+            msgs
         }
         PreparedKind::Procedural(statement) => {
             let msgs = crate::procedural::execute(

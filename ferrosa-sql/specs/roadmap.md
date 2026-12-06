@@ -140,6 +140,9 @@ toward the Postgres queries real clients send.
   and `hash_aggregate` input to satisfy Power-of-10 rule 3; lean on
   predicate/projection pushdown into the storage-backed provider.
 
+- **Computed FROM follow-ups** — `LATERAL`, subqueries inside `VALUES`/`UNNEST`
+  (refused `0A000`), `INSERT … SELECT FROM (VALUES …)`, multi-dimensional arrays.
+
 ## Later
 
 - **Subqueries, CTEs (`WITH`), `UNION`/`INTERSECT`/`EXCEPT`, window functions**

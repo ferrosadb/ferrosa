@@ -97,12 +97,12 @@ impl Compiler<'_> {
         target: &TableRef,
         ctes: &Ctes,
     ) -> Result<(SourceTable, RelSchema), ExecError> {
-        match self.source(target, ctes)? {
-            (SourceTable::Cte(_), _) => Err(ExecError::Unsupported(format!(
-                "UPDATE/DELETE of the CTE \"{}\"",
+        match self.source(target, None, ctes)? {
+            (SourceTable::Table(t), schema) => Ok((SourceTable::Table(t), schema)),
+            _ => Err(ExecError::Unsupported(format!(
+                "UPDATE/DELETE of \"{}\", which is not a table",
                 target.table
             ))),
-            table => Ok(table),
         }
     }
 
@@ -116,7 +116,7 @@ impl Compiler<'_> {
         sources.push(cross_source(table, &schema));
         self.bind(&mut scope, &d.target, schema)?;
         for item in &d.from {
-            let (table, schema) = self.source(item, ctes)?;
+            let (table, schema) = self.source(item, None, ctes)?;
             sources.push(cross_source(table, &schema));
             self.bind(&mut scope, item, schema)?;
         }
