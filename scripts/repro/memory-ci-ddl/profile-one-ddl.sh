@@ -88,7 +88,28 @@ if [ -n "${DISK_LOAD_MB:-}" ]; then
   sleep 3
 fi
 
-for stmt in "${untraced[@]}"; do ddl "$stmt" >> "$out/untraced.jsonl"; sleep 1; done
+if [ "${STACKS:-0}" = 1 ]; then
+  # STACKS=1: a stack dump of every node while each untraced DDL is in flight,
+  # STACKS_AFTER seconds after it starts. Shows which thread the DDL waits on.
+  # gdb pauses each process while it dumps.
+  i=0
+  for stmt in "${untraced[@]}"; do
+    i=$((i + 1))
+    ddl "$stmt" >> "$out/untraced.jsonl" &
+    pids=($!)
+    sleep "${STACKS_AFTER:-0.3}"
+    for n in "${nodes[@]}"; do
+      docker exec "$("${compose[@]}" ps -q "$n")" sh -c \
+        'gdb -p "$(pgrep -x ferrosa)" -batch -ex "set pagination off" -ex "thread apply all bt 30"' \
+        > "$out/stacks-$i-$n.txt" 2>&1 &
+      pids+=($!)
+    done
+    for p in "${pids[@]}"; do wait "$p" || echo "stack/DDL job $p failed (see $out)" >&2; done
+    sleep 1
+  done
+else
+  for stmt in "${untraced[@]}"; do ddl "$stmt" >> "$out/untraced.jsonl"; sleep 1; done
+fi
 
 for n in "${nodes[@]}"; do
   docker exec -d "$("${compose[@]}" ps -q "$n")" sh -c \
