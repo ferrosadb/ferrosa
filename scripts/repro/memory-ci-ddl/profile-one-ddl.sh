@@ -30,10 +30,10 @@ exec 9>"$HOME/repro/.memory-ci-ddl.lock"
 flock -n 9 || { echo "another memory-ci-ddl repro holds the lock" >&2; exit 1; }
 
 base_image="$FERROSA_IMAGE"
-FERROSA_IMAGE="ferrosa-test-node-strace:$(printf '%s' "$base_image" | sha1sum | cut -c1-12)"
+FERROSA_IMAGE="ferrosa-test-node-strace-gdb:$(printf '%s' "$base_image" | sha1sum | cut -c1-12)"
 docker build -q -t "$FERROSA_IMAGE" - >/dev/null <<EOF
 FROM $base_image
-RUN apt-get update && apt-get install -y --no-install-recommends strace && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends strace gdb && rm -rf /var/lib/apt/lists/*
 EOF
 export FERROSA_IMAGE
 
