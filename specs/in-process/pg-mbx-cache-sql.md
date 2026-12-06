@@ -2,7 +2,7 @@
 title: PostgreSQL surface for mbx-cache (jdx/mr-boxington-cache) metadata
 status: in-process
 created: 2026-12-04
-updated: 2026-12-04
+updated: 2026-12-05
 forge: t_0c2d1c50
 branch: feat/pg-mbx-cache-sql
 ---
@@ -57,6 +57,8 @@ theorem the implementation must satisfy (the `TableLock.lean` pattern).
        migrator, run through `tokio-postgres` against an in-process server
        (`ferrosa-postgres/tests/pg_boxington.rs`), with the row counts mbx-cache checks.
        Then a live run of the mbx-cache container against a local Ferrosa.
+       Prerequisite done (t_59df79e5): `timestamptz` columns (OID 1184), `::type` casts
+       in `INSERT ... VALUES`, and text into `timestamp`/`timestamptz` columns.
 
 Out of scope here: `@>` and the other jsonb operators; interval months/years
 arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
@@ -121,6 +123,25 @@ arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
    - Lean `Ferrosa/Sql/Unnest.lean`. Tests `ferrosa-postgres/tests/pg_from_rows.rs`: mbx-cache's
      sweep DELETE, UNNEST join, UPDATE … FROM UNNEST and scalar-subquery lookup, verbatim.
      Three mutations caught.
-   - Found on the way, needed for item 10 (forge, see below): `timestamptz` table DDL is
-     refused (`42704`); a cast in `VALUES` (`$4::timestamp`) does not parse; a string
-     literal into a `timestamp` column has no text coercion (`0A000`).
+   - Found on the way, needed for item 10 (forge t_59df79e5): `timestamptz` table DDL was
+     refused (`42704`); a cast in `VALUES` (`$4::timestamp`) did not parse; a string
+     literal into a `timestamp` column had no text coercion (`0A000`). All three done,
+     see item 10's notes.
+10. End to end, prerequisite t_59df79e5 (done).
+   - `timestamptz` columns: a CQL `timestamp` cell plus the table extension
+     `pg.column_type.<col> = timestamptz`, applied by `pg_types::table_column_type` on
+     every typing path (scan schema, RETURNING, DML parameter inference, `pg_attribute`,
+     CHECK relations, trigger records). ADD COLUMN records it, DROP COLUMN clears it,
+     ALTER COLUMN TYPE between timestamp and timestamptz is refused; `timestamptz[]` is
+     refused `0A000`.
+   - VALUES casts: `ScalarValue::TypeCast { ty: ColumnType }`, resolved at parse
+     (unknown name `0A000`), applied by `ferrosa_sql::cast_value` (the general cast); a
+     cast `$n` is typed by its cast. `timestamptz` text casts apply a numeric offset.
+   - Text into columns: `timestamp` text is UTC; an offset into a `timestamp` column is
+     refused `0A000` (PostgreSQL discards it); `timestamptz` text applies its offset
+     (`query::column_value_to_cql`); malformed text `22007`.
+   - Tests: `ferrosa-postgres/tests/pg_timestamptz.rs`, `pg_from_rows.rs` now over
+     mbx-cache's `timestamptz` columns, `ddl::tests::a_timestamptz_column_is_a_marked_timestamp_cell`,
+     `parser::tests::values_casts_*`, `general::eval::tests::timestamptz_casts_apply_a_numeric_offset`.
+   - Not built: `timestamptz[]`, `date`/`time` text into columns, casts in `UPDATE ... SET`
+     constants (t_ceb6af96 covers general SET expressions), named/session time zones.

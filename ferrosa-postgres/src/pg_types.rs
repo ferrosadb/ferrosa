@@ -38,7 +38,7 @@
 use std::fmt;
 
 use ferrosa_common::cql_type::CqlType;
-use ferrosa_schema::Schema;
+use ferrosa_schema::{ColumnMetadata, Schema, TableMetadata};
 use ferrosa_sql::{ArrayElem, ColumnType};
 
 /// Postgres OID of `json` (D11: stored as jsonb).
@@ -308,6 +308,71 @@ pub fn pg_type_of_column(
             column_type: column_type.to_string(),
             reason: e.to_string(),
         })
+}
+
+/// Table extension prefix recording a column's PostgreSQL type where the stored CQL type
+/// alone does not determine it: `pg.column_type.<column>` = `timestamptz` (t_59df79e5).
+///
+/// CQL has one `timestamp` cell type, so a `timestamptz` column is stored as CQL
+/// `timestamp` (UTC instants, the same cells) and this extension carries the OID 1184
+/// contract. Every place that types a table column reads it through
+/// [`table_column_type`], so RowDescription, parameter inference and `pg_attribute`
+/// agree. An empty value is a cleared marker (`DROP COLUMN`).
+pub const COLUMN_TYPE_PREFIX: &str = "pg.column_type.";
+
+/// The value [`COLUMN_TYPE_PREFIX`] carries for a `timestamptz` column.
+pub const TIMESTAMPTZ_MARKER: &str = "timestamptz";
+
+/// The extension key recording `column`'s PostgreSQL type.
+pub fn column_type_key(column: &str) -> String {
+    format!("{COLUMN_TYPE_PREFIX}{column}")
+}
+
+/// Whether `column` of `meta` is a `timestamptz` column.
+pub fn is_timestamptz_column(meta: &TableMetadata, column: &str) -> bool {
+    meta.extensions
+        .get(&column_type_key(column))
+        .map(String::as_str)
+        == Some(TIMESTAMPTZ_MARKER)
+}
+
+/// The PostgreSQL type of `column` in `meta`, given the type its stored CQL type maps to:
+/// `base` unless the column carries a [`COLUMN_TYPE_PREFIX`] marker. A marker on a
+/// column whose cells are not CQL `timestamp`, or with a value this build does not know,
+/// is a [`PgTypeError`], never ignored.
+pub fn table_column_type(
+    meta: &TableMetadata,
+    column: &str,
+    base: PgType,
+) -> Result<PgType, PgTypeError> {
+    let marker = match meta.extensions.get(&column_type_key(column)) {
+        None => return Ok(base),
+        Some(value) => value.as_str(),
+    };
+    match marker {
+        "" => Ok(base),
+        TIMESTAMPTZ_MARKER if base.column_type == ColumnType::Timestamp => {
+            Ok(for_column_type(ColumnType::TimestampTz))
+        }
+        other => Err(PgTypeError::UnresolvedCqlType {
+            column_type: base.typname.to_string(),
+            reason: format!(
+                "column \"{column}\" of \"{}\" is marked {other:?}, which a {} column cannot carry",
+                meta.name, base.typname
+            ),
+        }),
+    }
+}
+
+/// [`pg_type_of_column`] for a column of a table: the stored CQL type's mapping with the
+/// table's [`COLUMN_TYPE_PREFIX`] marker applied.
+pub fn pg_type_of_table_column(
+    meta: &TableMetadata,
+    column: &ColumnMetadata,
+    schema: &Schema,
+) -> Result<PgType, PgTypeError> {
+    let base = pg_type_of_column(&column.column_type, &meta.keyspace, schema)?;
+    table_column_type(meta, &column.name, base)
 }
 
 /// The Postgres type advertised for a `PgType` OID, if ferrosa mints it.

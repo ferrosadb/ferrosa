@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-postgres
 status: developer-preview
-last_updated: 2026-10-26
+last_updated: 2026-12-05
 executive_summary: >
   The PostgreSQL v3 wire-protocol front-end for ferrosa. Implements the
   frontend/backend protocol (startup, SCRAM-SHA-256, simple + extended query),
@@ -199,7 +199,7 @@ composites are rejected explicitly: the server does not send text bytes under a
 binary numeric OID or turn stored collection/duration values into SQL NULL.
 Bound parameters decode through `decode_param_checked` and fail loud: `22P02`
 (text value does not parse), `22P03` (malformed binary), `42704` (non-zero OID
-with no mapping, e.g. jsonpath/timestamptz; jsonb 3802 and json 114 are mapped since T-161a), `0A000` (binary numeric). Only
+with no mapping, e.g. jsonpath; timestamptz 1184 decodes like timestamp; jsonb 3802 and json 114 are mapped since T-161a), `0A000` (binary numeric). Only
 OID 0 (unspecified) is taken as UTF-8 text; nothing becomes NULL on error.
 The storage value bridge (`cql_to_value`) maps supported CQL scalars onto this
 model and reports a scan error for values without a representation.
@@ -402,9 +402,22 @@ Clock SELECT results advertise `timestamptz` (OID 1184), with UTC text (`+00`) a
 PostgreSQL-epoch binary microseconds. Assignment to a `timestamp` column uses UTC
 and RETURNING retains OID 1114. The SQL column type distinguishes the two temporal
 types; both use the existing microsecond value representation. Persisted CQL
-`timestamp` cells still have millisecond precision. `timestamptz` table DDL,
-non-UTC session timezone conversion, precision arguments, and other clock
-functions remain unsupported. Unknown functions fail loudly.
+`timestamp` cells still have millisecond precision. Non-UTC session timezone
+conversion, precision arguments, and other clock functions remain unsupported.
+Unknown functions fail loudly.
+
+### `timestamptz` columns (t_59df79e5)
+
+A `timestamptz` column is a CQL `timestamp` cell plus the table extension
+`pg.column_type.<col> = timestamptz`. `pg_types::table_column_type` is the one place
+that applies the marker; the scan schema (`storage_provider::with_column_type_markers`),
+RETURNING, DML parameter inference, `pg_attribute`, CHECK relations and trigger records
+all call it, so the column is `TimestampTz` (OID 1184, `+00` text) wherever it is
+typed. A marker on a non-timestamp column is an error, never ignored. Text written to
+the column goes through `query::column_value_to_cql`, which applies the zone offset;
+text written to a `timestamp` column is UTC, and an offset there is refused `0A000`.
+`INSERT ... VALUES` items take `::type` casts (`ScalarValue::TypeCast`), applied by
+`ferrosa_sql::cast_value`; a cast `$n` is typed by its cast.
 
 
 ### PostgreSQL table incarnation isolation (2026-10-26)

@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-postgres
 doc: roadmap
-last_updated: 2026-10-26
+last_updated: 2026-12-05
 ---
 
 # ferrosa-postgres — Roadmap
@@ -12,6 +12,13 @@ Sourced from in-code fail-loud `0A000`/preview gaps, the FMEA
 `feature_not_supported` paths and documented lossy fallbacks instead.
 
 ## Done (recent)
+
+- **`timestamptz` columns, casts in `INSERT ... VALUES`, timestamp text input
+  (t_59df79e5).** OID 1184 columns stored as marked CQL `timestamp` cells;
+  `$n::timestamp`-style casts applied with the general cast; text into
+  `timestamp`/`timestamptz` columns. Open: `timestamptz[]` columns, `date`/`time` text
+  input into columns (still `0A000`), casts in `UPDATE ... SET` (t_ceb6af96), non-UTC
+  session time zones.
 
 - **Cluster-wide session advisory locks (t_b2d244ba).** `advisory_cluster.rs`: one CAS per
   change on a linearizable store, liveness renewal with fencing before takeover

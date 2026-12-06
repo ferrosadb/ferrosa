@@ -43,7 +43,7 @@ use ferrosa_storage::Mutation;
 use crate::messages::BackendMessage;
 use crate::mvcc::{MvccCommitError, PgWrite};
 use crate::query::{
-    error_response, exec_error_response, row_description_fields, value_to_cql,
+    column_value_to_cql, error_response, exec_error_response, row_description_fields,
     write_error_response, ReadEnv, ReplySink, ReturningOpts,
 };
 use crate::result_stream::{open_cursor_stream, ResultStream, RESULT_BATCH_ROWS};
@@ -141,7 +141,13 @@ impl<'a> Target<'a> {
         column: &str,
         value: &SqlValue,
     ) -> Result<CqlValue, BackendMessage> {
-        value_to_cql(value, &self.cql_type(env, column)?, env.jsonb_limits)
+        column_value_to_cql(
+            self.meta,
+            column,
+            value,
+            &self.cql_type(env, column)?,
+            env.jsonb_limits,
+        )
     }
 }
 

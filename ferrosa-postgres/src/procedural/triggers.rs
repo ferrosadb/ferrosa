@@ -513,14 +513,10 @@ fn fields(
                     &format!("record \"{record}\" has no field \"{name}\""),
                 ));
             };
-            let pg = crate::pg_types::pg_type_of_column(
-                &column.column_type,
-                &meta.keyspace,
-                &ctx.schema,
-            )
-            .map_err(|e| error_response("42704", &e.to_string()))?;
+            let pg = crate::pg_types::pg_type_of_table_column(meta, column, &ctx.schema)
+                .map_err(|e| error_response("42704", &e.to_string()))?;
             let text = match row.get(*name) {
-                Some(value) => crate::query::value_text(value)
+                Some(value) => crate::query::column_value_text(pg.column_type, value)
                     .map_err(|e| crate::query::encode_error_response(&e))?,
                 None => None,
             };
