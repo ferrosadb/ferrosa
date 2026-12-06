@@ -12,6 +12,11 @@
 #    CREATE TABLEs: traced.jsonl, strace-nodeN.txt (fsync family, pwrite, mkdir,
 #    rename, with -tt -T and fd paths).
 # 4. Leaves node{1,2,3}.log and tears the cluster down (volumes included).
+#
+# DISK_LOAD_MB=N: while the DDLs run, a capped background `dd` writes N MB of
+# buffered data to <out-dir>/disk-load.bin on the same disk (removed after),
+# standing in for a sibling CI runner's build. memory's CI notes a coverage
+# build on a sibling runner stretched DDL fsyncs to seconds.
 set -euo pipefail
 
 out="${1:?usage: profile-one-ddl.sh <out-dir> [tables]}"
@@ -75,6 +80,14 @@ table_stmt() { echo "CREATE TABLE IF NOT EXISTS prof.$1 (id uuid PRIMARY KEY, v 
 untraced=(); traced=()
 for i in $(seq 1 "$tables"); do untraced+=("$(table_stmt "u$i")"); traced+=("$(table_stmt "t$i")"); done
 
+load_pid=""
+if [ -n "${DISK_LOAD_MB:-}" ]; then
+  systemd-run --user --scope --quiet -p CPUQuota=100% -p MemoryMax=4G \
+    dd if=/dev/zero of="$out/disk-load.bin" bs=1M count="$DISK_LOAD_MB" status=none &
+  load_pid=$!
+  sleep 3
+fi
+
 for stmt in "${untraced[@]}"; do ddl "$stmt" >> "$out/untraced.jsonl"; sleep 1; done
 
 for n in "${nodes[@]}"; do
@@ -85,6 +98,18 @@ sleep 3
 
 for stmt in "${traced[@]}"; do ddl "$stmt" >> "$out/traced.jsonl"; sleep 1; done
 sleep 2
+
+if [ -n "$load_pid" ]; then
+  if kill -0 "$load_pid" 2>/dev/null; then
+    kill "$load_pid"
+  else
+    echo "disk load finished before the DDLs did; raise DISK_LOAD_MB" >&2
+  fi
+  status=0; wait "$load_pid" || status=$?
+  # 143 = our SIGTERM; 0 = it finished on its own. Anything else is a failed writer.
+  [ "$status" -eq 0 ] || [ "$status" -eq 143 ] || echo "disk load writer exited $status" >&2
+  rm -f "$out/disk-load.bin"
+fi
 
 for n in "${nodes[@]}"; do
   id="$("${compose[@]}" ps -q "$n")"
