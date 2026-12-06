@@ -33,6 +33,7 @@ mod jepsen_bank;
 pub mod jepsen_nemesis;
 pub mod leaseholder;
 pub mod linearizable_read;
+pub mod local_commit;
 pub mod metrics;
 // Wall-clock benchmarks: opt-in via `perf-tests` (see the feature's note in Cargo.toml).
 #[cfg(feature = "perf-tests")]

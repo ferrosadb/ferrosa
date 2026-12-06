@@ -50,5 +50,6 @@ pub use sync_writer::{FileSyncWriter, MockSyncWriter, SyncWriteResult, SyncWrite
 pub use transaction_committer::{
     CommitError, CommitOutcome, CommitReads, MockTransactionCommitter, StagedAccordWriteSet,
     StagedAccordWriteSetBuilder, TransactionCommitter, TransactionRead, TransactionWrite,
+    CQL_SNAPSHOT_KEYSPACE,
 };
 pub use write_gate::{check_write_gate, check_write_gate_range, WriteGateDecision};
