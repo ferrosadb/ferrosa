@@ -90,6 +90,24 @@ test-group = "timing-sensitive"
 slow-timeout = { period = "900s", terminate-after = 1 }
 
 [[profile.default.overrides]]
+# `bulk_write_stability` asserts absolute write-latency bounds (sequential p99
+# under 100 ms, probe p99 under 300 ms) and every test in it is `#[serial]`,
+# because they hammer one pair's commit log and a burst writer next to a
+# latency probe measures the burst. `#[serial]` is a process-local lock, so
+# under nextest (one process per test) it excludes nothing -- the same defect
+# as the range-scan mutex above. Merge-group run 47555571043 ran the 256-way
+# burst writer, the probe test and the sequential test at once: p99 100.13 ms
+# and probe p99 316.5 ms, red. Their latency is the commit log's device
+# flush, so any fsync-heavy test beside them counts too: on tmpfs (no device
+# flush) probe p99 stays under 1 ms and sequential p99.9 under 4 ms, 16/16,
+# while on a disk shared with other writers probe p99 reached 903 ms. Like
+# the adjacency_deploy_heal fixture below, they reserve every runner slot,
+# which also restores the serialization the attribute was written for. The
+# bounds are unchanged. The binary runs in about 20 s.
+filter = "binary(bulk_write_stability)"
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
 # Tests asserting absolute wall-clock bounds (accord perf) measure contention.
 # Keep them off the wide parallel run; they are already skipped on PR CI.
 filter = "test(/accord::perf/)"
@@ -131,6 +149,38 @@ slow-timeout = { period = "600s", terminate-after = 1 }
 [[profile.default.overrides]]
 filter = "binary(adjacency_deploy_heal) and test(slow::deploy_heal_at_memory_cluster_scale)"
 threads-required = "num-test-threads"
+
+# `leadership_handoff` asserts an 8.4s hand-off budget and drives a real raft
+# cluster through multi-second leader transfers. Measured (2026-12-05, PR #711):
+# under a QoS-clamped runtime the whole tokio poller went unpolled for ~6s (an
+# 800ms timer fired at +5.9s) and 2 of 28 runs could not reach a second voter.
+# No loop inside an 8.4s budget survives a 6s stall -- the test's own doc comment
+# records this at `hand_off_that_no_voter_can_win_fails_by_name`.
+#
+# The tell that this was scheduling and not a raft regression: #711 changed no
+# raft file, 11,448 of 11,449 tests passed, and the binary is green in isolation,
+# under 24 CPU burners, and in the full 2,141-test cluster run in parallel. It
+# fails only on the runner that clamps QoS.
+#
+# Every comparable binary already carries a group (sidecar_memory_bound,
+# accord::perf, bulk_write_stability, adjacency_deploy_heal); this one was added
+# without one. `timing-sensitive` is the group that exists for exactly this.
+[[profile.default.overrides]]
+filter = "binary(leadership_handoff)"
+test-group = "timing-sensitive"
+
+# `ddl_leader_wait` asserts 10s election deadlines (`Instant::now() +
+# Duration::from_secs(10)`) waiting for a follower to reach ServerState::Candidate,
+# and builds a multi-node raft cluster to do it. t_214006d9 records it failing ~1
+# per full-suite run, a DIFFERENT leader-election test each time, while passing in
+# 7-8s in isolation -- the same stall class as leadership_handoff above, and it
+# also had no group. Serializing is the lower-risk half of what that ticket asks
+# for; the honest half, a wait bounded on election PROGRESS rather than a wall
+# clock, stays open on the ticket because it needs a progress signal the raft
+# harness does not currently expose.
+[[profile.default.overrides]]
+filter = "binary(ddl_leader_wait)"
+test-group = "timing-sensitive"
 
 [profile.default]
 # A test that hangs must not hang CI. This is a backstop, not a budget: normal

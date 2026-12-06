@@ -1724,6 +1724,72 @@ impl WritePathAllServingMarkerWriter {
     }
 }
 
+/// Resolves a keyspace's replication strategy, `None` for a keyspace this
+/// node does not know.
+pub type StrategyResolver = Arc<dyn Fn(&str) -> Option<ReplicationStrategy> + Send + Sync>;
+
+/// The production [`ReplicaRowReader`](crate::accord::ReplicaRowReader): reads
+/// a transaction's read row at QUORUM through the node's live write path (the
+/// coordinator's digest read, `WritePath::pk_read`), then keeps the row state
+/// as of the transaction's snapshot with the encoder the local reader uses
+/// (CL-92(b)). A keyspace whose replication cannot be resolved refuses.
+pub struct WritePathReplicaRowReader {
+    write_path: Arc<arc_swap::ArcSwap<WritePath>>,
+    strategy_of: StrategyResolver,
+}
+
+impl WritePathReplicaRowReader {
+    /// Read through `write_path`, resolving each keyspace's replication with
+    /// `strategy_of` (`None` for a keyspace this node does not know).
+    pub fn new(
+        write_path: Arc<arc_swap::ArcSwap<WritePath>>,
+        strategy_of: StrategyResolver,
+    ) -> Self {
+        Self {
+            write_path,
+            strategy_of,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::accord::ReplicaRowReader for WritePathReplicaRowReader {
+    async fn read_row_at_quorum(
+        &self,
+        read: &ferrosa_storage::accord::TransactionRead,
+        at: ferrosa_common::accord::Timestamp,
+    ) -> Result<Option<Vec<u8>>, crate::accord::apply::RowReadError> {
+        let strategy = (self.strategy_of)(&read.keyspace).ok_or_else(|| {
+            crate::accord::apply::RowReadError {
+                reason: format!(
+                    "keyspace {} has no replication this node can resolve",
+                    read.keyspace
+                ),
+            }
+        })?;
+        let table_id = TableId::new(&read.keyspace, &read.table);
+        let key = DecoratedKey::new(ferrosa_common::PartitionKey::new(read.key.clone()));
+        let partition = self
+            .write_path
+            .load()
+            .pk_read(&table_id, &key, ConsistencyLevel::Quorum, &strategy)
+            .await
+            .map_err(|error| crate::accord::apply::RowReadError {
+                reason: format!("QUORUM read of {table_id} failed: {error}"),
+            })?;
+        Ok(partition.and_then(|partition| {
+            crate::accord::apply::encode_partition_at(
+                &read.keyspace,
+                &read.table,
+                key,
+                partition,
+                None,
+                at,
+            )
+        }))
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::accord::AllServingMarkerWriter for WritePathAllServingMarkerWriter {
     async fn write_marker_to_all_serving_nodes(&self, mutation_bytes: &[u8]) -> Result<(), String> {

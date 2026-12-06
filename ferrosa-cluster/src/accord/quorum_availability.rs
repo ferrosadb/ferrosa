@@ -329,6 +329,15 @@ impl Cluster {
     }
 
     fn three_nodes_placed(placement: Placement) -> Self {
+        Self::three_nodes_placed_with(placement, |_, committer| committer)
+    }
+
+    /// `three_nodes_placed`, letting the test finish building node `i`'s
+    /// committer (e.g. wire its row readers).
+    fn three_nodes_placed_with(
+        placement: Placement,
+        decorate: impl Fn(usize, AccordTransactionCommitter) -> AccordTransactionCommitter,
+    ) -> Self {
         let hosts = [host(0x1111), host(0x2222), host(0x3333)];
         let mut handlers = HashMap::new();
         let mut states: Vec<AccordState> = Vec::new();
@@ -366,7 +375,8 @@ impl Cluster {
             .zip(states)
             .zip(node_transports.iter())
             .zip(appliers.iter())
-            .map(|(((h, state), node_transport), recording)| {
+            .enumerate()
+            .map(|(index, (((h, state), node_transport), recording))| {
                 let node_id = node_id_of(*h);
                 let replicas = replicas.clone();
                 let hosts_for_resolve = hosts;
@@ -382,7 +392,8 @@ impl Cluster {
                 // the write-skew tests assert the VALUES a node persisted, so
                 // each committer keeps its own node's recording applier.
                 let applier: Arc<dyn StorageApplier> = recording.clone();
-                Arc::new(
+                Arc::new(decorate(
+                    index,
                     AccordTransactionCommitter::new(
                         node_id,
                         Arc::new(HybridLogicalClock::new(node_id, 0)),
@@ -391,7 +402,7 @@ impl Cluster {
                         resolve,
                     )
                     .with_local_accord_state(state),
-                )
+                ))
             })
             .collect();
         Self {
@@ -1118,4 +1129,116 @@ async fn two_serializable_range_readers_of_one_table_both_commit() {
          not conflict: the second must commit, not be refused on a shared table read key; \
          got {second:?}"
     );
+}
+
+/// Rows seeded on the replica that owns them, served to a NON-replica
+/// coordinator through [`ReplicaRowReader`]. `down` makes the quorum
+/// unreachable, so the read fails.
+///
+/// [`ReplicaRowReader`]: crate::accord::ReplicaRowReader
+#[derive(Default)]
+struct OwnerRows {
+    rows: HashMap<Vec<u8>, Vec<u8>>,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl crate::accord::ReplicaRowReader for OwnerRows {
+    async fn read_row_at_quorum(
+        &self,
+        read: &ferrosa_storage::accord::TransactionRead,
+        _at: ferrosa_common::accord::Timestamp,
+    ) -> Result<Option<Vec<u8>>, crate::accord::apply::RowReadError> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::accord::apply::RowReadError {
+                reason: "no quorum of the row's replicas answered".to_string(),
+            });
+        }
+        Ok(self.rows.get(&read.key).cloned())
+    }
+}
+
+/// This node holds nothing: a local read here would report every row absent.
+struct EmptyLocalRows;
+
+impl crate::accord::apply::StorageReader for EmptyLocalRows {
+    fn read_row_at(
+        &self,
+        _keyspace: &str,
+        _table: &str,
+        _key: &[u8],
+        _t: ferrosa_common::accord::Timestamp,
+    ) -> Result<Option<Vec<u8>>, crate::accord::apply::RowReadError> {
+        Ok(None)
+    }
+}
+
+/// CL-92(b), t_c399429f: on a three-node Accord cluster with RF 1 per key
+/// (RF < N), node 1 coordinates a transaction that READ a row owned only by
+/// node 2. COMMIT must return that row, read from the row's replicas, not
+/// refuse (the old behaviour, still pinned when no replica reader is wired by
+/// `cql_commit_with_reads::a_non_replica_coordinator_refuses_rather_than_reporting_absence`)
+/// and not report it absent; when the replicas cannot answer, COMMIT reports
+/// an error rather than absence.
+///
+/// RED before the change: node 1 is not a replica of `row-owner-2`, so
+/// `commit_with_reads` refused ("not a replica"). Sabotage control: reading a
+/// `Replicas` row from the local reader returns `None` and fails the row
+/// assertion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_replica_coordinator_returns_the_read_row_from_its_replicas() {
+    let owner_rows = Arc::new(OwnerRows {
+        rows: HashMap::from([(b"row-owner-2".to_vec(), b"revision-7".to_vec())]),
+        ..OwnerRows::default()
+    });
+    let reader = Arc::clone(&owner_rows);
+    let cluster = Cluster::three_nodes_placed_with(Placement::PerKeyOwner, move |index, c| {
+        if index == 0 {
+            c.with_row_reader(Arc::new(EmptyLocalRows))
+                .with_replica_row_reader(reader.clone())
+        } else {
+            c
+        }
+    });
+    let read = ferrosa_storage::accord::TransactionRead {
+        keyspace: "ks".to_string(),
+        table: "zone".to_string(),
+        key: b"row-owner-2".to_vec(),
+    };
+    let write = || {
+        vec![TransactionWrite {
+            keyspace: "ks".to_string(),
+            key: b"k-owner-1".to_vec(),
+            mutation: b"write-1".to_vec(),
+        }]
+    };
+    let coordinator = Arc::clone(&cluster.committers[0]);
+
+    let snapshot = coordinator
+        .begin_postgres_snapshot("ks")
+        .await
+        .expect("an idle cluster grants a snapshot");
+    let (outcome, rows) = coordinator
+        .commit_with_reads(write(), vec![read.clone()], Some(snapshot))
+        .await
+        .expect("a non-replica coordinator commits and returns the row it read");
+    assert!(matches!(outcome, CommitOutcome::Committed), "{outcome:?}");
+    assert_eq!(
+        rows.rows,
+        vec![Some(b"revision-7".to_vec())],
+        "the row comes from its replica (node 2), never reported absent"
+    );
+
+    owner_rows
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let snapshot = coordinator
+        .begin_postgres_snapshot("ks")
+        .await
+        .expect("snapshot");
+    let failed = coordinator
+        .commit_with_reads(write(), vec![read], Some(snapshot))
+        .await;
+    let error = failed.expect_err("an unreadable row is an error, never absent");
+    assert!(error.reason.contains("quorum"), "{error}");
 }
