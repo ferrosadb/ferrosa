@@ -61,7 +61,12 @@ exclude = ["ferrosa-jsonb-conformance"]
 # rejected every peer's PreVote on it, so a 3-node cluster that lost one node
 # could not elect a replacement and failed writes with "required: 2, alive: 1"
 # until the dead node was restarted manually.
-openraft = { git = "https://github.com/ferrosadb/openraft.git", rev = "6ff62ce5" }
+#
+# `cb4a01f6` (branch `feat/elect-switch-getter`) is `6ff62ce5` plus a public
+# read-only getter, `RuntimeConfigHandle::elect_enabled()`, for the runtime
+# election switch. `trigger().elect()` ignores that switch, so the leadership
+# hand-off reads it before it reclaims leadership with an explicit campaign.
+openraft = { git = "https://github.com/ferrosadb/openraft.git", rev = "cb4a01f6" }
 
 # chrono and humantime are unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0542)
 # and every object_store release requires both. The ferrosadb/arrow-rs fork's
