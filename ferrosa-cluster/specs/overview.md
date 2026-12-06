@@ -191,7 +191,10 @@ barriers rely on their committed slow quorum and the serving replica's local
 dependency/apply check, without remote read-vote fanout. That check decides on
 evidence of progress - the dependency set, each dependency's phase, and the
 engine's completion watermark - with its bound a no-progress backstop rather
-than a total wait budget (CL-63). See
+than a total wait budget (CL-63). The coordinator protocol runs on its own
+task, detached from the caller's future, so a caller that times out or
+disconnects after the local commit cannot strand the transaction half-committed
+(CL-93); a coordinator crash still can, because recovery is not wired. See
 [data-flow.md](data-flow.md).
 
 ## Key invariants
