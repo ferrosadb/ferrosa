@@ -57,6 +57,12 @@ theorem the implementation must satisfy (the `TableLock.lean` pattern).
        migrator, run through `tokio-postgres` against an in-process server
        (`ferrosa-postgres/tests/pg_boxington.rs`), with the row counts mbx-cache checks.
        Then a live run of the mbx-cache container against a local Ferrosa.
+       Prerequisite **done** (t_ceb6af96): `register_blob`'s
+       `ON CONFLICT … DO UPDATE SET created_at = CASE WHEN $5 THEN now() ELSE
+       namespace_blobs.created_at END, last_accessed_at = now()` runs verbatim
+       (`pg_boxington.rs` `mbx_cache_register_blob_keeps_or_resets_created_at_by_a_bound_boolean`).
+       Its table uses `timestamp` columns until timestamptz DDL lands (t_59df79e5); the
+       test then switches to `timestamptz`.
 
 Out of scope here: `@>` and the other jsonb operators; interval months/years
 arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
@@ -111,7 +117,11 @@ arithmetic beyond what parses (recorded, not built, unless a cycle needs it).
    - `query::conflict_action` validates the target (primary key only, `42P10`;
      `DO UPDATE` needs one, `42601`); `conflict_outcome` takes the row's writer stripe,
      reads the existing row (`read_current_row_for_update`), skips / inserts / updates.
-     `DO UPDATE` reuses `build_update_mutation` with `excluded.col` bound as literals.
+     `DO UPDATE` evaluates its SET list with ferrosa-sql's general evaluator
+     (`compile_conflict_update` in `general/upsert.rs`, compiled once per statement:
+     existing row = inner scope under the table name, `excluded` = outer scope), then
+     writes the values through `build_update_mutation`. A `$n` only in `DO UPDATE SET` is
+     counted and typed for `ParameterDescription` (t_ceb6af96).
    - Lean `Ferrosa/Sql/Upsert.lean`. Tests `tests/pg_on_conflict.rs` (mutation-checked),
      `parser::tests::insert_on_conflict_*`.
 5–6. `(VALUES …)` and `UNNEST(…) [WITH ORDINALITY]` in FROM.

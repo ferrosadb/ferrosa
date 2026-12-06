@@ -129,9 +129,13 @@ latest change have not yet been measured.
   key (`42P10`); `DO UPDATE` needs one (`42601`). Each proposed row takes its writer
   stripe, then reads the existing row with `read_current_row_for_update`, so the read
   joins the serializable read set. `DO NOTHING` skips a row whose key exists or was
-  claimed earlier in the statement; `DO UPDATE` runs the UPDATE path with
-  `excluded.col` bound to the proposed value and other columns reading the existing
-  row, and a second proposed row for one key is `21000`. The tag counts inserted plus
+  claimed earlier in the statement; `DO UPDATE` evaluates its SET list with ferrosa-sql's
+  general expression evaluator (`compile_conflict_update`, compiled once per statement:
+  `CASE`, function calls such as `now()`, `$n`, arithmetic), with `excluded.col` reading
+  the proposed row and unqualified or table-qualified columns the existing row, then
+  writes the values through the UPDATE path; a second proposed row for one key is
+  `21000`. A `$n` used only in `DO UPDATE SET` is counted in `ParameterDescription` and
+  typed by its use (mbx-cache's `CASE WHEN $5` is `bool`). The tag counts inserted plus
   updated rows; `RETURNING` reports those rows only. Refused: `ON CONSTRAINT`, a
   `WHERE` on the target or the update, and tables with triggers (`0A000`). Model
   `specs/lean4/Ferrosa/Sql/Upsert.lean`; tests `tests/pg_on_conflict.rs`. A plain

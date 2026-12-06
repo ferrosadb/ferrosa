@@ -43,8 +43,8 @@ use ferrosa_common::{CqlType, CqlValue};
 use ferrosa_schema::{ColumnKind, Schema};
 use ferrosa_sql::{
     ArithOp, CastTarget, Column, ColumnType, ConflictAction, DeleteStmt, ExecError, Expr,
-    InsertStmt, MapCatalog, OnConflict, QueryResult, Returning, Row, ScalarItem, ScalarValue,
-    SelectStmt, SetExpr, Statement, Term, UpdateStmt, Value as SqlValue,
+    InsertStmt, MapCatalog, OnConflict, QueryResult, Returning, Row, ScalarExpr, ScalarItem,
+    ScalarValue, SelectStmt, SetExpr, Statement, Term, UpdateStmt, Value as SqlValue,
 };
 use ferrosa_storage::{Mutation, StorageEngine};
 
@@ -3448,6 +3448,16 @@ pub(crate) async fn execute_insert(
         Ok(action) => action,
         Err(error) => return vec![error],
     };
+    // `DO UPDATE SET` compiles once per statement, before any row is touched.
+    let conflict_update = match conflict {
+        Some(ConflictAction::Update(sets)) => {
+            match compile_conflict_update(meta, schema, ks, &ins.table.table, sets) {
+                Ok(update) => Some(update),
+                Err(error) => return vec![error],
+            }
+        }
+        _ => None,
+    };
     let mut claimed: std::collections::HashSet<Vec<SqlValue>> = std::collections::HashSet::new();
     let mut affected: usize = 0;
     // The statement's own tag: one INSERT of N rows, not N INSERTs of one.
@@ -3601,6 +3611,7 @@ pub(crate) async fn execute_insert(
                 params,
                 jsonb_limits,
                 column_names: &column_names,
+                update: conflict_update.as_ref(),
             };
             let rows = ConflictKey {
                 pk: &pk_values,
@@ -3805,6 +3816,8 @@ struct ConflictRow<'a> {
     params: &'a [SqlValue],
     jsonb_limits: &'a ferrosa_jsonb::Limits,
     column_names: &'a crate::procedural::triggers::ColumnNames,
+    /// The compiled `DO UPDATE SET` list (`None` for `DO NOTHING`).
+    update: Option<&'a ferrosa_sql::ConflictUpdate>,
 }
 
 /// One proposed row: its key and its values (the `excluded` row).
@@ -3851,12 +3864,29 @@ fn conflict_outcome(
         ConflictAction::Nothing => return Ok(ConflictOutcome::Skip),
         ConflictAction::Update(assignments) => assignments,
     };
+    let update = cx.update.ok_or_else(|| {
+        error_response(
+            "XX000",
+            &format!(
+                "ON CONFLICT DO UPDATE of {} assignments reached a row uncompiled",
+                assignments.len()
+            ),
+        )
+    })?;
+    // Both rows in declared column order, the order the SET list was compiled over.
+    let mut proposed = Vec::with_capacity(cx.meta.columns.len());
+    for name in cx.meta.columns.keys() {
+        proposed.push(row.proposed.get(name).cloned().unwrap_or(SqlValue::Null));
+    }
+    let values = update
+        .eval(existing.0.clone(), proposed, cx.params, cx.timestamp_micros)
+        .map_err(|e| exec_error_response(&e))?;
     let current: std::collections::HashMap<String, SqlValue> =
         cx.meta.columns.keys().cloned().zip(existing.0).collect();
-    let bound = assignments
-        .iter()
-        .map(|(column, expr)| Ok((column.clone(), bind_excluded(cx, expr, row.proposed)?)))
-        .collect::<Result<Vec<_>, BackendMessage>>()?;
+    let mut bound = Vec::with_capacity(values.len());
+    for (column, value) in values {
+        bound.push((column, SetExpr::Value(ScalarValue::Literal(value))));
+    }
     let upd = UpdateStmt {
         table: ferrosa_sql::ast::TableRef {
             schema: Some(cx.ks.to_string()),
@@ -3893,47 +3923,26 @@ fn conflict_outcome(
     ))
 }
 
-/// Resolve a `DO UPDATE SET` expression's column references: `excluded.col` becomes
-/// the proposed value (NULL for a column the INSERT did not supply), and an unqualified
-/// or table-qualified column stays a read of the existing row. Any other qualifier is
-/// `42P01`; an unknown column is `42703`.
-fn bind_excluded(
-    cx: &ConflictRow<'_>,
-    expr: &SetExpr,
-    proposed: &std::collections::HashMap<String, SqlValue>,
-) -> Result<SetExpr, BackendMessage> {
-    match expr {
-        SetExpr::Value(_) => Ok(expr.clone()),
-        SetExpr::Binary { op, left, right } => Ok(SetExpr::Binary {
-            op: *op,
-            left: Box::new(bind_excluded(cx, left, proposed)?),
-            right: Box::new(bind_excluded(cx, right, proposed)?),
-        }),
-        SetExpr::Column(column) => {
-            if !cx.meta.columns.contains_key(&column.name) {
-                return Err(error_response(
-                    "42703",
-                    &format!("column \"{}\" does not exist", column.name),
-                ));
-            }
-            match column.qualifier.as_deref() {
-                Some(q) if q.eq_ignore_ascii_case("excluded") => {
-                    Ok(SetExpr::Value(ScalarValue::Literal(
-                        proposed
-                            .get(&column.name)
-                            .cloned()
-                            .unwrap_or(SqlValue::Null),
-                    )))
-                }
-                None => Ok(expr.clone()),
-                Some(q) if q.eq_ignore_ascii_case(cx.table) => Ok(expr.clone()),
-                Some(q) => Err(error_response(
-                    "42P01",
-                    &format!("missing FROM-clause entry for table \"{q}\""),
-                )),
-            }
-        }
+/// Compile an `ON CONFLICT DO UPDATE SET` list over `meta`'s columns (declared order)
+/// with the general expression compiler ([`ferrosa_sql::compile_conflict_update`]):
+/// the existing row is bound under `table` (and is what an unqualified column reads),
+/// the proposed row under `excluded`. A form it cannot evaluate is refused here, with
+/// its SQLSTATE, before any row is written.
+fn compile_conflict_update(
+    meta: &ferrosa_schema::TableMetadata,
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    sets: &[(String, ScalarExpr)],
+) -> Result<ferrosa_sql::ConflictUpdate, BackendMessage> {
+    let mut columns = Vec::with_capacity(meta.columns.len());
+    for col in meta.columns.values() {
+        let pg = crate::pg_types::pg_type_of_column(&col.column_type, ks, schema)
+            .map_err(|e| error_response("42704", &e.to_string()))?;
+        columns.push(Column::new(&col.name, pg.column_type));
     }
+    ferrosa_sql::compile_conflict_update(sets, table, &ferrosa_sql::RelSchema::new(columns))
+        .map_err(|e| exec_error_response(&e))
 }
 
 /// Resolve a `RETURNING` clause for an `INSERT` into the output column set + the
@@ -4014,13 +4023,32 @@ pub(crate) fn dml_param_oids(
         .collect())
 }
 
-/// Collect the `$N` placeholder indices referenced by an `INSERT`'s VALUES.
+/// Collect the `$N` placeholder indices referenced by an `INSERT`'s VALUES and its
+/// `ON CONFLICT DO UPDATE SET` values.
 pub(crate) fn insert_placeholders(ins: &InsertStmt) -> Vec<usize> {
-    ins.rows
+    let mut out: Vec<usize> = ins
+        .rows
         .iter()
         .flatten()
         .filter_map(scalar_param_index)
-        .collect()
+        .collect();
+    if let Some(sets) = conflict_sets(ins) {
+        for (_, expr) in sets {
+            expr.collect_params(&mut out);
+        }
+    }
+    out
+}
+
+/// An `INSERT`'s `ON CONFLICT DO UPDATE SET` list, if it has one.
+fn conflict_sets(ins: &InsertStmt) -> Option<&[(String, ScalarExpr)]> {
+    match &ins.on_conflict {
+        Some(OnConflict {
+            action: ConflictAction::Update(sets),
+            ..
+        }) => Some(sets),
+        _ => None,
+    }
 }
 
 /// Collect the `$N` placeholder indices referenced by an `UPDATE` (SET + WHERE).
@@ -4112,7 +4140,18 @@ fn infer_dml_param_oids(
     let placeholders: Vec<usize> = targets.iter().map(|(n, _)| *n).collect();
     // Validate density + length and seed with declared/0 first.
     let mut oids = dml_param_oids(&placeholders, declared)?;
-    // Then refine each `0` (unspecified) slot from its target column's type.
+    refine_param_oids(&mut oids, targets, meta, schema, ks)?;
+    Ok(oids)
+}
+
+/// Refine each `0` (unspecified) slot of `oids` from its target column's type.
+fn refine_param_oids(
+    oids: &mut [i32],
+    targets: &[(usize, &str)],
+    meta: &ferrosa_schema::TableMetadata,
+    schema: &Schema,
+    ks: &str,
+) -> Result<(), BackendMessage> {
     for (n, col_name) in targets {
         let idx = n - 1;
         if oids.get(idx).copied() != Some(0) {
@@ -4126,12 +4165,13 @@ fn infer_dml_param_oids(
             oids[idx] = column_type_oid(pg.column_type);
         }
     }
-    Ok(oids)
+    Ok(())
 }
 
 /// Resolve a DML statement's table metadata for parameter inference, or a
 /// fail-loud `42P01` if the table does not exist. Returns the OIDs inferred from
-/// each `$N`'s target column.
+/// each `$N`'s target column; a `$N` the VALUES leave untyped takes the type its
+/// `ON CONFLICT DO UPDATE SET` use decides (a `CASE WHEN $5` condition is boolean).
 pub(crate) fn infer_insert_param_oids(
     schema: &Schema,
     ins: &InsertStmt,
@@ -4145,7 +4185,18 @@ pub(crate) fn infer_insert_param_oids(
         // back to declared/0 OIDs so the count is still correct.
         return dml_param_oids(&insert_placeholders(ins), declared);
     };
-    infer_dml_param_oids(&insert_param_targets(ins), meta, schema, ks, declared)
+    let mut oids = dml_param_oids(&insert_placeholders(ins), declared)?;
+    refine_param_oids(&mut oids, &insert_param_targets(ins), meta, schema, ks)?;
+    if let Some(sets) = conflict_sets(ins) {
+        let update = compile_conflict_update(meta, schema, ks, &ins.table.table, sets)?;
+        let types = update.param_types();
+        for idx in 0..types.len() {
+            if let (Some(ty), Some(0)) = (types[idx], oids.get(idx).copied()) {
+                oids[idx] = column_type_oid(ty);
+            }
+        }
+    }
+    Ok(oids)
 }
 
 /// As [`infer_insert_param_oids`] for an `UPDATE`.

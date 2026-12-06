@@ -1336,10 +1336,11 @@ impl Parser {
         } else {
             self.expect_ident_kw("UPDATE")?;
             self.expect_ident_kw("SET")?;
-            let mut assignments = vec![self.parse_set_assignment()?];
+            // The general `UPDATE`'s SET grammar: each value is a scalar expression.
+            let mut assignments = vec![self.parse_dml_assignment()?];
             while matches!(self.peek(), Some(Tok::Comma)) {
                 self.next();
-                assignments.push(self.parse_set_assignment()?);
+                assignments.push(self.parse_dml_assignment()?);
             }
             if matches!(self.peek(), Some(Tok::Where)) {
                 return Err(ParseError::UnsupportedAlter(
@@ -3077,6 +3078,38 @@ mod tests {
         assert_eq!(sets.len(), 1);
         assert_eq!(sets[0].0, "n");
         assert!(ins.returning.is_some());
+    }
+
+    /// `DO UPDATE SET` values use the general scalar grammar: mbx-cache's
+    /// `register_blob` (a `CASE` on a bound boolean, `now()`) parses.
+    #[test]
+    fn on_conflict_do_update_set_takes_general_expressions() {
+        let Statement::Insert(ins) = parse_statement(
+            "INSERT INTO namespace_blobs (namespace, algorithm, hash, size) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (namespace, algorithm, hash, size) DO UPDATE SET \
+             created_at = CASE WHEN $5 THEN now() ELSE namespace_blobs.created_at END, \
+             last_accessed_at = now()",
+        )
+        .unwrap() else {
+            panic!("not an insert")
+        };
+        let action = ins.on_conflict.expect("ON CONFLICT recorded").action;
+        let ConflictAction::Update(sets) = action else {
+            panic!("DO UPDATE")
+        };
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].0, "created_at");
+        assert!(
+            matches!(sets[0].1, ScalarExpr::Case { operand: None, .. }),
+            "{:?}",
+            sets[0].1
+        );
+        assert!(
+            matches!(&sets[1].1, ScalarExpr::Func { name, .. } if name.eq_ignore_ascii_case("now")),
+            "{:?}",
+            sets[1].1
+        );
     }
 
     #[test]

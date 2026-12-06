@@ -116,6 +116,13 @@ toward the Postgres queries real clients send.
   `UPDATE t SET c = c + 1` parse; `WHERE` stays equality-only. The value is
   evaluated by the front end, not the parser — see `ferrosa-postgres`'s
   `eval_set_expr`/`apply_arith`. Division and modulo are deliberately absent.
+- **(done) General expressions in `ON CONFLICT DO UPDATE SET`** (t_ceb6af96, FMEA
+  SQL-UPSERT-1). `ConflictAction::Update` holds `ScalarExpr`s parsed by the general
+  `UPDATE`'s SET grammar; `compile_conflict_update` compiles them with the general
+  planner (existing row = inner scope under the table's name, `excluded` = outer scope)
+  and `ConflictUpdate::eval` runs one row. A searched `CASE WHEN $n` now types `$n` as
+  boolean (and a simple `CASE`'s `$n` takes its operand's type) everywhere. Not built:
+  subqueries in `DO UPDATE SET` (`0A000`).
 
 ## Next
 

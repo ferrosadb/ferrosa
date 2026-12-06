@@ -40,7 +40,17 @@ in-memory table in tests and by Ferrosa storage in production.
 - `INSERT … ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET col = <expr>, …` parses into
   `InsertStmt::on_conflict` (`OnConflict`, `ConflictAction`). `ON CONSTRAINT` and a
   `WHERE` on the target or the update are refused by name. The front end gives the
-  semantics.
+  semantics. Each `DO UPDATE SET` value is a general scalar expression (the general
+  `UPDATE`'s SET grammar: `CASE`, function calls, `$n`, arithmetic), and
+  `compile_conflict_update` (`src/general/upsert.rs`) compiles the list with the general
+  planner's compiler: the existing row is bound under the table's name as the inner
+  scope (so an unqualified column reads it), the proposed row as `excluded` (any ASCII
+  case) one scope out. Each value is assignment-cast to its column; `ConflictUpdate::eval`
+  evaluates one conflicting row, and `param_types` reports the `$n` types the
+  expressions decide (a searched `CASE WHEN $n` is boolean). A subquery is `0A000`, a
+  qualifier naming neither row `42P01`, every other unsupported form the compiler's own
+  SQLSTATE. A plain `UPDATE … SET` with such an expression takes the general DML path
+  (`DmlStmt`), so both upsert and UPDATE share one evaluator.
 - `interval` (`Value::Interval`, `ColumnType::Interval`; value-only, no interval column is
   stored): `'30 days'::interval` and `$1::interval` from text, PostgreSQL's verbose input
   (units from microseconds to millennia, `hh:mm:ss`, fractions, `@`/`ago`) and

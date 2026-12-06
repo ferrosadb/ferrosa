@@ -24,9 +24,11 @@ mod dml;
 mod eval;
 mod interval;
 pub(crate) mod run;
+mod upsert;
 
 pub use constant::{compile_default, DefaultExpr};
 pub(crate) use dml::{compile_dml, infer_dml_params};
+pub use upsert::{compile_conflict_update, ConflictUpdate};
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -1031,14 +1033,26 @@ impl Compiler<'_> {
                 whens,
                 otherwise,
             } => {
-                let operand = match operand {
-                    Some(o) => Some(Box::new(sub(o, ctx)?.0)),
-                    None => None,
+                let (operand, operand_ty) = match operand {
+                    Some(o) => {
+                        let (o, ot) = sub(o, ctx)?;
+                        (Some(Box::new(o)), ot)
+                    }
+                    None => (None, None),
                 };
                 let mut ty: Ty = None;
                 let mut arms = Vec::with_capacity(whens.len());
                 for (w, t) in whens {
-                    let (w, _) = sub(w, ctx)?;
+                    let (w, wt) = sub(w, ctx)?;
+                    // A `$n` condition is a boolean; a simple CASE's `$n` takes the
+                    // type of what it is compared with (either side).
+                    match &operand {
+                        Some(o) => {
+                            self.record(&w, operand_ty);
+                            self.record(o, wt);
+                        }
+                        None => self.record(&w, Some(ColumnType::Bool)),
+                    }
                     let (t, tt) = sub(t, ctx)?;
                     ty = ty.or(tt);
                     arms.push((w, t));
