@@ -761,3 +761,10 @@ existing I/O path. Memory discovery is memoized; lookup does not query the OS.
 Linux honors cgroup v1/v2 membership and ancestor limits, bounded by physical
 memory; macOS reads total memory once. If discovery is unavailable, automatic
 memory limits resolve to zero and explicit byte overrides remain available.
+
+Recovery and integrity-validation opens bypass whole-index heap buffering,
+including for small components: they use read-only mappings within the configured
+mapping limit, or bounded positional reads. A reader retained in the recovery
+pool keeps that policy when reused by queries. Ordinary query opens retain the
+small-index buffer policy above. Bloom/compression/checksum metadata retain their
+existing representations; this does not claim constant memory for all metadata.

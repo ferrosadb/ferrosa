@@ -605,6 +605,13 @@ impl FileReadAt {
         Self::open_index_with_max_bytes(&path, index_mmap_max_bytes())
     }
 
+    /// Open an immutable index for recovery or integrity validation without
+    /// copying the entire component into a heap buffer. Mapping still honors
+    /// the configured limit and falls back to bounded positional reads.
+    pub fn open_index_for_validation(path: &Path) -> Result<Self> {
+        Self::open_index_with_policy(path, index_mmap_max_bytes(), 0)
+    }
+
     fn open_index_with_max_bytes(path: &Path, max_bytes: u64) -> Result<Self> {
         let buffer_max_bytes = std::env::var(INDEX_BUFFER_MAX_BYTES_ENV)
             .ok()

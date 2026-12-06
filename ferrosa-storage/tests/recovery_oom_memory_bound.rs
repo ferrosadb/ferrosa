@@ -279,6 +279,11 @@ fn measure_recovery_peaks(n: usize) -> Peaks {
 fn recovery_smoke_test_memory_is_independent_of_sstable_size() {
     let small = measure_recovery_peaks(SMALL_PARTITIONS);
     let large = measure_recovery_peaks(LARGE_PARTITIONS);
+    eprintln!(
+        "recovery heap bytes: {SMALL_PARTITIONS} partitions smoke={} materialize={}; \
+         {LARGE_PARTITIONS} partitions smoke={} materialize={}",
+        small.smoke, small.materialize, large.smoke, large.materialize,
+    );
 
     // Sanity: the materialization baseline must actually scale with the 16x
     // larger partition count, otherwise the comparison proves nothing.
@@ -305,9 +310,10 @@ fn recovery_smoke_test_memory_is_independent_of_sstable_size() {
 
     // Shape guard: recovery cost stays ~flat as the SSTable grows 16x, while
     // materialization grew with it. A materializing recovery would scale like
-    // the baseline (well past 3x), not stay bounded by the chunk cache.
+    // the baseline, not stay bounded by the scan buffers. A 2x allowance
+    // also catches retaining cache metadata for every validated chunk.
     assert!(
-        large.smoke < small.smoke * 3,
+        large.smoke < small.smoke * 2,
         "recovery smoke-test peak scaled with SSTable size ({} B for {SMALL_PARTITIONS} parts -> \
          {} B for {LARGE_PARTITIONS} parts) while materialization went {} B -> {} B — REGRESSION: \
          recovery memory now tracks SSTable size instead of staying bounded",

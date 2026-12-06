@@ -8416,7 +8416,7 @@ impl StorageEngine {
         // Keep this pass streaming. Self-heal runs the same smoke test on
         // every unverified generation; materializing a whole SSTable here can
         // turn corruption detection itself into an OOM vector.
-        let mut iter = reader.partitions_iter()?;
+        let mut iter = reader.scan_iter()?;
         let mut previous_key: Option<DecoratedKey> = None;
         let mut saw_real_cell_timestamp = false;
         while let Some((key, _deletion, static_row)) = iter.next_partition_header_only()? {
@@ -8944,7 +8944,7 @@ impl StorageEngine {
             let gen_num = crate::store::SstableDescriptor::gen_num_for(&gen_str);
             let pool_key = (pool_table_key.to_string(), gen_num);
             let open_result = reader_pool.get_or_open(pool_key, || {
-                Self::open_sstable_from_dir(&table_dir_owned, &gen_str)
+                Self::open_sstable_for_validation(&table_dir_owned, &gen_str)
             });
             match open_result {
                 Ok(reader) => {
@@ -10257,7 +10257,7 @@ impl StorageEngine {
                 }
             }
         }
-        let reader = Self::open_sstable_from_dir(table_dir, &gen_str)?;
+        let reader = Self::open_sstable_for_validation(table_dir, &gen_str)?;
         Self::validate_sstable_for_startup_repair(&reader)
     }
 
@@ -13839,6 +13839,31 @@ impl StorageEngine {
     ) -> ferrosa_common::Result<
         ferrosa_sstable::reader::SSTableReader<ferrosa_sstable::io::FileReadAt>,
     > {
+        Self::open_sstable_with_index_opener(dir, gen, |path| {
+            ferrosa_sstable::io::FileReadAt::open(path)
+        })
+    }
+
+    fn open_sstable_for_validation(
+        dir: &std::path::Path,
+        gen: &str,
+    ) -> ferrosa_common::Result<
+        ferrosa_sstable::reader::SSTableReader<ferrosa_sstable::io::FileReadAt>,
+    > {
+        Self::open_sstable_with_index_opener(
+            dir,
+            gen,
+            ferrosa_sstable::io::FileReadAt::open_index_for_validation,
+        )
+    }
+
+    fn open_sstable_with_index_opener(
+        dir: &std::path::Path,
+        gen: &str,
+        open_index: impl Fn(&std::path::Path) -> ferrosa_common::Result<ferrosa_sstable::io::FileReadAt>,
+    ) -> ferrosa_common::Result<
+        ferrosa_sstable::reader::SSTableReader<ferrosa_sstable::io::FileReadAt>,
+    > {
         use ferrosa_sstable::io::FileReadAt;
         use ferrosa_sstable::reader::SSTableComponents;
 
@@ -13863,7 +13888,7 @@ impl StorageEngine {
                     dir.display()
                 ))
             })?;
-        let partitions = FileReadAt::open(partitions)?;
+        let partitions = open_index(&partitions)?;
 
         let rows = Self::generation_component_path(dir, gen, "Rows.db").ok_or_else(|| {
             ferrosa_common::Error::InvalidFormat(format!(
@@ -13871,7 +13896,7 @@ impl StorageEngine {
                 dir.display()
             ))
         })?;
-        let rows = FileReadAt::open(rows)?;
+        let rows = open_index(&rows)?;
 
         let filter = Self::generation_component_path(dir, gen, "Filter.db")
             .and_then(|p| std::fs::read(p).ok())

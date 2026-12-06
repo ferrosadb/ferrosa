@@ -735,3 +735,12 @@ validation, tombstone/purge rules and output verification remain enforced. The
 public-executor guard `compaction_streams_partitions_and_large_values_with_bounded_heap`
 covers compressed scalar rows, complex collection/purge output and large values.
 This removes one allocation per emitted row, not all compaction allocations.
+
+Recovery and self-heal validation open partition/clustering indexes through the
+same component loader but bypass whole-index heap buffers. They retain mapped
+or bounded positional access, including for components below the foreground
+buffer threshold. Validation uses the existing task-owned scan cursor, bypassing
+shared point-read chunk caches instead of retaining an entry for every scanned
+chunk. Recovered pooled readers retain the index policy. Integrity,
+checksum and truncation validation are unchanged; the recovery heap-scaling
+regression guard exercises the production smoke-test entry point.
