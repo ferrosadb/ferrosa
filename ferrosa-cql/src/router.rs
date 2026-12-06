@@ -9996,8 +9996,7 @@ fn collection_insert_cells(
     if let Some(ttl_secs) = ttl {
         for cell in &mut elements {
             cell.ttl = ttl_secs;
-            cell.local_deletion_time =
-                i32::try_from(now_secs.saturating_add(ttl_secs as u64)).unwrap_or(i32::MAX);
+            cell.local_deletion_time = ferrosa_row_bridge::ttl_local_deletion_time(ttl_secs);
         }
     }
     cells.append(&mut elements);
