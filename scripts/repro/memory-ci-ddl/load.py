@@ -9,7 +9,7 @@ writes. A DDL issued on a node that is not the Raft leader is forwarded.
 Every DDL is timed and its outcome recorded, server errors verbatim. Nothing
 is retried: a failed statement is a finding, and the summary counts it.
 
-Usage: load.py --hosts IP1,IP2,IP3 --workers N --rounds R --out FILE
+Usage: load.py --hosts IP1,IP2,IP3 --workers N --rounds R [--inserts I] --out FILE
 """
 
 import argparse
@@ -53,7 +53,7 @@ def timed(session, stmt, kind, worker, results, lock):
     return error is None
 
 
-def worker(idx, host, rounds, results, lock):
+def worker(idx, host, rounds, inserts, results, lock):
     cluster, session = session_for(host)
     try:
         ks = f"repro_w{idx}"
@@ -87,7 +87,7 @@ def worker(idx, host, rounds, results, lock):
                 results,
                 lock,
             ):
-                for _ in range(20):
+                for _ in range(inserts):
                     timed(
                         session,
                         f"INSERT INTO {table} (id, v, n) VALUES ({uuid.uuid4()}, 'x', 1)",
@@ -105,6 +105,7 @@ def main():
     ap.add_argument("--hosts", required=True)
     ap.add_argument("--workers", type=int, default=24)
     ap.add_argument("--rounds", type=int, default=6)
+    ap.add_argument("--inserts", type=int, default=20)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     hosts = args.hosts.split(",")
@@ -121,7 +122,7 @@ def main():
     results, lock = [], threading.Lock()
     threads = [
         threading.Thread(
-            target=worker, args=(i, hosts[i % 3], args.rounds, results, lock)
+            target=worker, args=(i, hosts[i % 3], args.rounds, args.inserts, results, lock)
         )
         for i in range(args.workers)
     ]

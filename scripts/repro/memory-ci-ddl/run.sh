@@ -63,7 +63,7 @@ echo "nodes: $hosts"
 
 systemd-run --user --scope --quiet -p CPUQuota=200% -p MemoryMax=2G \
   python3 "$here/load.py" --hosts "$hosts" --workers "$workers" --rounds "$rounds" \
-    --out "$out/load.json" &
+    --inserts "${INSERTS:-20}" --out "$out/load.json" &
 load_pid=$!
 
 if [ "${SAMPLE:-0}" = 1 ]; then
