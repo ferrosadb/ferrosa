@@ -1,6 +1,7 @@
 //! The transaction fence on a cluster (ADR-025 point 10; t_2ad8bdb5,
 //! t_c57e6b0f). A cluster transaction reads a table only once its fence is
-//! open, and a client cannot open the fence itself.
+//! open, the first one on a table sets its advisory, and a client cannot open
+//! the fence itself.
 //!
 //! A cluster snapshot is an Accord barrier, which this single-process state
 //! cannot take, so the transaction is opened in the registry with an Accord
@@ -95,10 +96,12 @@ fn shown(outcome: &Result<RouteResult, CqlError>) -> String {
     }
 }
 
-/// Before the fence opens, a cluster transaction's SELECT of an advisory table
-/// is refused with the named error, retryably (0x2200), and nothing is staged.
-/// Once the fence is open the same SELECT is served.
-#[tokio::test]
+/// A cluster transaction's SELECT of an advisory table waits for the fence:
+/// it is served the moment the fence opens while it waits, and when the fence
+/// stays closed past the wait it fails loud with the named, retryable error
+/// (0x2200) naming the condition not met. Time is paused, so the waits are
+/// virtual.
+#[tokio::test(start_paused = true)]
 async fn a_cluster_transaction_read_waits_for_the_open_fence() {
     let (state, _dir) = setup();
     let auth = dev_auth();
@@ -106,14 +109,22 @@ async fn a_cluster_transaction_read_waits_for_the_open_fence() {
     let id = accord_transaction(&state, &auth);
     let select = format!("SELECT revision FROM ks.adv WHERE k = 'a' IN TRANSACTION {id}");
 
+    // This test state's ring is empty, so no member is missing an
+    // acknowledgement: the fence waits for the repair, which never runs here.
     let refused = run(&state, &auth, &select).await;
     match &refused {
         Err(
             error @ CqlError::TransactionFenceClosed {
-                keyspace, table, ..
+                keyspace,
+                table,
+                reason,
             },
         ) => {
             assert_eq!((keyspace.as_str(), table.as_str()), ("ks", "adv"));
+            assert!(
+                reason.contains("repair") && reason.contains("after waiting"),
+                "{reason}"
+            );
             assert_eq!(
                 error.error_code(),
                 0x2200,
@@ -124,33 +135,28 @@ async fn a_cluster_transaction_read_waits_for_the_open_fence() {
                 .contains("transaction fence closed on ks.adv"));
         }
         other => panic!(
-            "a read before the fence opens must be refused: {}",
+            "a read whose fence stays closed must fail loud: {}",
             shown(other)
         ),
     }
 
-    // Every member applied the advisory (this test state's ring has none, so
-    // the members list is empty) but the repair has not run: still closed.
-    let closed = run(&state, &auth, &select).await;
-    assert!(
-        matches!(&closed, Err(CqlError::TransactionFenceClosed { reason, .. }) if reason.contains("repair")),
-        "the fence waits for the repair: {}",
-        shown(&closed)
-    );
-
-    set_server_extensions(&state, &[(TRANSACTION_FENCE_EXTENSION.to_string(), "open")]);
-    let served = run(&state, &auth, &select).await;
+    // The fence opens while the read waits: the read is served.
+    let (served, ()) = tokio::join!(run(&state, &auth, &select), async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        set_server_extensions(&state, &[(TRANSACTION_FENCE_EXTENSION.to_string(), "open")]);
+    });
     assert!(
         served.is_ok(),
-        "an open fence serves the read: {}",
+        "the read waits behind the fence and is served once it opens: {}",
         shown(&served)
     );
 }
 
-/// A table without the advisory never opens a fence: a cluster transaction
-/// that reads it is told how to set the advisory.
-#[tokio::test]
-async fn a_cluster_transaction_read_of_a_table_without_the_advisory_is_refused() {
+/// The first cluster transaction on a table without the advisory sets it
+/// through the DDL path (stakeholder decision, t_6e20e476), then waits behind
+/// the fence like any other.
+#[tokio::test(start_paused = true)]
+async fn the_first_cluster_transaction_on_a_table_sets_its_advisory() {
     let (state, _dir) = setup();
     let auth = dev_auth();
     for cql in [
@@ -160,6 +166,46 @@ async fn a_cluster_transaction_read_of_a_table_without_the_advisory_is_refused()
         run(&state, &auth, cql).await.expect(cql);
     }
     let id = accord_transaction(&state, &auth);
+    let waited = run(
+        &state,
+        &auth,
+        &format!("SELECT revision FROM ks.plain WHERE k = 'a' IN TRANSACTION {id}"),
+    )
+    .await;
+    assert!(
+        matches!(&waited, Err(CqlError::TransactionFenceClosed { reason, .. })
+            if reason.contains("repair")),
+        "after setting the advisory the read waits for the repair: {}",
+        shown(&waited)
+    );
+    let snap = state.schema.snapshot();
+    let plain = &snap.tables[&("ks".to_string(), "plain".to_string())];
+    assert_eq!(
+        plain
+            .extensions
+            .get(TRANSACTION_ADVISORY_EXTENSION)
+            .map(String::as_str),
+        Some("true"),
+        "the transaction proposed the advisory"
+    );
+}
+
+/// When the advisory cannot be proposed, the transaction fails loud with the
+/// named error and the proposal's failure, and the table is unchanged.
+#[tokio::test(start_paused = true)]
+async fn a_failed_advisory_proposal_fails_loud() {
+    let (state, _dir) = setup();
+    let auth = dev_auth();
+    for cql in [
+        "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
+        "CREATE TABLE ks.plain (k text PRIMARY KEY, revision bigint)",
+    ] {
+        run(&state, &auth, cql).await.expect(cql);
+    }
+    state
+        .ddl_path
+        .store(Arc::new(ferrosa_cluster::DdlPath::Unavailable));
+    let id = accord_transaction(&state, &auth);
     let refused = run(
         &state,
         &auth,
@@ -168,10 +214,14 @@ async fn a_cluster_transaction_read_of_a_table_without_the_advisory_is_refused()
     .await;
     assert!(
         matches!(&refused, Err(CqlError::TransactionFenceClosed { reason, .. })
-            if reason.contains(TRANSACTION_ADVISORY_EXTENSION)),
+            if reason.contains("proposing the transaction advisory failed")),
         "{}",
         shown(&refused)
     );
+    let snap = state.schema.snapshot();
+    assert!(!snap.tables[&("ks".to_string(), "plain".to_string())]
+        .extensions
+        .contains_key(TRANSACTION_ADVISORY_EXTENSION));
 }
 
 /// The fence gates only cluster transactions: a standalone transaction on the
@@ -200,18 +250,19 @@ async fn a_standalone_transaction_is_not_fenced() {
 
 /// An acknowledgement from a host that is not a member opens nothing: the
 /// fence still waits for the repair.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_acknowledgement_from_a_non_member_does_not_open_the_fence() {
     let (state, _dir) = setup();
     let auth = dev_auth();
     advisory_table(&state, &auth).await;
-    // With no ring, no member is missing, so the state is AwaitingRepair; an
-    // acknowledgement key of a stranger changes nothing.
     set_server_extensions(
         &state,
         &[(advisory_applied_key(&uuid::Uuid::from_u128(9)), "true")],
     );
-    let err = require_open_transaction_fence(&state, "ks", "adv").unwrap_err();
+    let err =
+        await_open_transaction_fence(&state, "ks", "adv", std::time::Duration::from_millis(500))
+            .await
+            .unwrap_err();
     assert!(
         matches!(&err, CqlError::TransactionFenceClosed { reason, .. } if reason.contains("repair")),
         "{err:?}"

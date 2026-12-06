@@ -172,18 +172,20 @@ Proposed. The product axis is **locked**:
          advisory and every member is a settled replica, it repairs every range of the table
          between every pair (first replica with each other, two rounds, both directions), and if
          the ring did not change during the repair it proposes `transaction.fence = 'open'`;
-      3. until the coordinator has applied that, a cluster transaction's SELECT of the table and
-         its COMMIT refuse with `TransactionFenceClosed` (0x2200, retryable), naming the condition
-         not met. Standalone transactions are not fenced. A client CREATE/ALTER that sets either
-         server-only key is refused.
+      3. a cluster transaction's SELECT of the table and its COMMIT wait (up to
+         `TRANSACTION_FENCE_WAIT`, 10 s, under a driver's default request timeout) until the
+         coordinator has applied that. If the table has no advisory, the first such transaction
+         proposes `transaction.advisory = 'true'` through Raft and then waits behind the fence
+         (stakeholder decision 2026-12-05, t_6e20e476). A failed proposal, or a fence still closed
+         after the wait, fails loud with `TransactionFenceClosed` (0x2200, retryable), naming the
+         condition not met; the fence keeps opening in the background. Standalone transactions
+         are not fenced. A client CREATE/ALTER that sets either server-only key is refused.
       All fence state is in the Raft-replicated schema, so it survives a coordinator restart; a
       member that joins before the fence opens must record its own acknowledgement first, and a
       ring change during the repair discards it.
     - **Not yet built (open on the board).** (a) COMMIT validation and the watermark raise on a
       QUORUM of each read key's replicas, and ReadReg/ReadCheck for the transactional read on a
-      cluster (t_70633d63); until then a cluster COMMIT validates only against Accord writes. (b)
-      Proposing the advisory automatically from the first transaction on T: today the fence
-      refuses with the ALTER that sets it.
+      cluster (t_70633d63); until then a cluster COMMIT validates only against Accord writes.
 
 ## Alternatives rejected
 

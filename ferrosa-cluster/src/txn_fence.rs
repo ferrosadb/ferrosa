@@ -217,6 +217,18 @@ pub fn fence_open_op(table: &TableId) -> DdlOperation {
     )
 }
 
+/// The Raft operation that sets `table`'s advisory. Proposed by the first
+/// cluster transaction that reads a table without it (stakeholder decision
+/// 2026-12-05, t_6e20e476).
+#[must_use]
+pub fn advisory_op(table: &TableId) -> DdlOperation {
+    extension_op(
+        table,
+        ferrosa_common::schema::TRANSACTION_ADVISORY_EXTENSION.to_string(),
+        "true".to_string(),
+    )
+}
+
 /// The Raft operation recording that node `host_id` applied `table`'s advisory.
 #[must_use]
 pub fn advisory_applied_op(table: &TableId, host_id: &Uuid) -> DdlOperation {
@@ -513,7 +525,21 @@ impl FencePorts for ClusterFencePorts {
 
 /// How often the fence loop looks for an advisory to record or a fence to
 /// open.
-pub const FENCE_LOOP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+///
+/// Short, because a transaction that set the advisory waits on the fence
+/// ([`TRANSACTION_FENCE_WAIT`]). A pass on a node that is not the driver,
+/// or on a table whose fence is open, reads the schema and does nothing else.
+pub const FENCE_LOOP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a cluster transaction waits for a closed fence to open before it
+/// fails loud with `TransactionFenceClosed`. Under a driver's default 12 s
+/// request timeout, so the client sees the named error, not a client-side
+/// timeout. A fence whose repair takes longer keeps opening in the background
+/// and the retry succeeds.
+pub const TRANSACTION_FENCE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often a waiting transaction re-reads the fence from its applied schema.
+pub const TRANSACTION_FENCE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The node that drives a fence: the ring member with the lowest host id, so
 /// one node repairs instead of every node at once. Every node still records
