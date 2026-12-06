@@ -765,6 +765,12 @@ pub struct AccordCoordinatorDriver {
     /// carries its (empty) payload in `write_set[i].mutation`. `None` means "every entry is
     /// staged" — the shape [`Self::with_spilled_write_set`] alone produces.
     staged_prefix: Option<usize>,
+    /// `true` for the placeholder [`Self::run_transaction`] leaves behind while the
+    /// protocol runs detached from its caller. A placeholder has no protocol state
+    /// worth running (its transaction is owned by the detached task), so running it
+    /// is refused loudly instead of starting a second protocol run for the same
+    /// `TxnId`.
+    detached_placeholder: bool,
 }
 
 /// Return the row bytes that at least `quorum` of `reads` agree on, if any.
@@ -1043,6 +1049,7 @@ impl AccordCoordinatorDriver {
             write_set_participants: None,
             write_blobs: None,
             staged_prefix: None,
+            detached_placeholder: false,
         }
     }
 
@@ -1565,7 +1572,98 @@ impl AccordCoordinatorDriver {
     /// index for good: every later read-vote on its keys would dep-wait on it,
     /// time out and abstain. Nothing has been written yet (the mutation travels
     /// only in the Apply phase), so a no-write finalize is the true outcome.
+    ///
+    /// # Cancellation safety (t_7f4b2649)
+    ///
+    /// The protocol runs on its own task, NOT inside the caller's future. A caller
+    /// may stop waiting at any time -- a `tokio::time::timeout`, a dropped client
+    /// connection, the PostgreSQL advisory-lock renewal giving up at its fence
+    /// deadline -- and once this coordinator has committed locally, nobody else can
+    /// finish the transaction: the mutation exists only here, and no recovery path
+    /// drives a dependency whose coordinator went silent. If dropping the caller's
+    /// future also dropped the protocol, the in-flight Commit/Apply sends were
+    /// cancelled with it and the transaction was stranded `Committed` on this node
+    /// and `Accepted` on its peers; every later read on its keys then dep-waited on
+    /// it and abstained, forever. Detached, the protocol always reaches its outcome
+    /// (Apply, or the no-write finalize of a failure) on every replica it can reach;
+    /// a caller that stops waiting only loses the reply.
+    ///
+    /// When the run completes, the driver (with its [`Self::last_read_row`]) is
+    /// restored into `self`. If the caller stopped waiting, `self` holds an inert
+    /// placeholder that refuses to run.
     pub async fn run_transaction(
+        &mut self,
+    ) -> Result<(Timestamp, HashSet<TxnId>), AccordDriverError> {
+        use tracing::Instrument;
+        if self.detached_placeholder {
+            return Err(AccordDriverError::Network(format!(
+                "accord: transaction {:?} is already running detached from an earlier caller \
+                 that stopped waiting; this placeholder cannot run it again",
+                self.coordinator.txn_id
+            )));
+        }
+        let placeholder = self.placeholder_for_detached_run();
+        let mut driver = std::mem::replace(self, placeholder);
+        let protocol = tokio::spawn(
+            async move {
+                let outcome = driver.run_transaction_to_outcome().await;
+                (driver, outcome)
+            }
+            .instrument(tracing::Span::current()),
+        );
+        match protocol.await {
+            Ok((driver, outcome)) => {
+                *self = driver;
+                outcome
+            }
+            Err(join_error) if join_error.is_panic() => {
+                std::panic::resume_unwind(join_error.into_panic())
+            }
+            Err(join_error) => Err(AccordDriverError::Network(format!(
+                "accord: transaction {:?} coordinator task was cancelled (runtime shutting \
+                 down?): {join_error}",
+                self.coordinator.txn_id
+            ))),
+        }
+    }
+
+    /// The inert stand-in [`Self::run_transaction`] leaves in the caller's driver
+    /// while the real one runs detached. It names the same transaction (so
+    /// [`Self::txn_id`] still answers) and shares only reference-counted handles.
+    fn placeholder_for_detached_run(&self) -> Self {
+        let inner = &self.coordinator;
+        Self {
+            coordinator: AccordCoordinator::new(
+                inner.txn_id,
+                inner.t0,
+                inner.key.clone(),
+                inner.node_id,
+                inner.rf,
+                false,
+            ),
+            preaccept_fast_path_timeout: self.preaccept_fast_path_timeout,
+            peers: Arc::clone(&self.peers),
+            replica_ids: self.replica_ids.clone(),
+            snapshot_ts: self.snapshot_ts,
+            self_id: self.self_id,
+            mutation: Vec::new(),
+            write_set: Arc::clone(&self.write_set),
+            read_predicate: self.read_predicate.clone(),
+            last_read_row: None,
+            local_reader: None,
+            local_applier: None,
+            local_accord_state: None,
+            condition_gate: None,
+            per_key_replicas: None,
+            write_set_participants: None,
+            write_blobs: None,
+            staged_prefix: None,
+            detached_placeholder: true,
+        }
+    }
+
+    /// The body of [`Self::run_transaction`], run on the detached task.
+    async fn run_transaction_to_outcome(
         &mut self,
     ) -> Result<(Timestamp, HashSet<TxnId>), AccordDriverError> {
         let profile = std::env::var_os("FERROSA_PG_COMMIT_PROFILE").is_some();
@@ -8332,6 +8430,174 @@ mod tests {
             0,
             "control: the OWNED read-back must hand over COPIES, never the staged mapping — \
              this is what makes the identity assertion above non-vacuous"
+        );
+    }
+
+    /// A transport whose replicas ack every phase, but whose `Commit` deliveries
+    /// are held at a gate the test opens: the window in which the coordinator has
+    /// committed LOCALLY and its peers have not heard the Commit yet.
+    struct GatedCommitTransport {
+        /// Fires once per `Commit` send that reached the gate.
+        commit_reached: tokio::sync::mpsc::UnboundedSender<()>,
+        /// Commit deliveries wait until this becomes `true`.
+        commit_gate: tokio::sync::watch::Receiver<bool>,
+        /// Every remote that acknowledged an Apply (the txn's final outcome).
+        applied_on: std::sync::Mutex<Vec<uuid::Uuid>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AccordTransport for GatedCommitTransport {
+        async fn send(
+            &self,
+            host_id: uuid::Uuid,
+            msg: Message,
+            _lane: ferrosa_net::codec::Lane,
+        ) -> ferrosa_net::error::Result<Message> {
+            use crate::accord::wire::{PreAcceptOkPayload, PreAcceptPayload};
+            match msg {
+                Message::AccordPreAccept(bytes) => {
+                    let request: PreAcceptPayload = bincode::deserialize(&bytes).unwrap();
+                    let response = PreAcceptOkPayload {
+                        from: node_id_of(host_id),
+                        t: request.t0,
+                        deps: Vec::new(),
+                        snapshot_stale: false,
+                    };
+                    Ok(Message::AccordPreAcceptOK(Bytes::from(
+                        bincode::serialize(&response).unwrap(),
+                    )))
+                }
+                commit @ Message::AccordCommit(_) => {
+                    let _ = self.commit_reached.send(());
+                    let mut gate = self.commit_gate.clone();
+                    gate.wait_for(|open| *open)
+                        .await
+                        .expect("the test keeps the commit gate's sender alive");
+                    Ok(structured_commit_ack(commit, node_id_of(host_id)))
+                }
+                apply @ (Message::AccordApply(_) | Message::AccordApplyV2(_)) => {
+                    self.applied_on.lock().unwrap().push(host_id);
+                    Ok(structured_apply_ack(apply, node_id_of(host_id)))
+                }
+                other => panic!("unexpected Accord test message: {other:?}"),
+            }
+        }
+    }
+
+    /// t_7f4b2649: the caller of `run_transaction` gives up (drops the future, as
+    /// the PostgreSQL advisory-lock renewal does with `timeout_at` at its fence
+    /// deadline) AFTER the coordinator committed locally but BEFORE its peers
+    /// heard the Commit. The transaction must still be driven to its outcome on
+    /// every replica.
+    ///
+    /// Before the fix the protocol ran inside the caller's future, so dropping it
+    /// cancelled the in-flight Commit sends: the coordinator's own replica stayed
+    /// `Committed` and the peers `Accepted`/`PreAccepted` forever, nothing ever
+    /// finished it, and every later read on the key dep-waited, stalled and
+    /// abstained ("ReadVote dep-wait stalled ... abstaining (fail-loud)") — the
+    /// live cluster's pinned `ferrosa_pg_advisory.liveness` row.
+    #[tokio::test]
+    async fn a_caller_that_drops_run_transaction_after_the_local_commit_does_not_strand_the_txn() {
+        let self_id = uuid::Uuid::from_u128(1u128 << 64);
+        let remotes = [
+            uuid::Uuid::from_u128(2u128 << 64),
+            uuid::Uuid::from_u128(3u128 << 64),
+        ];
+        let (commit_reached, mut commit_reached_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (open_commit_gate, commit_gate) = tokio::sync::watch::channel(false);
+        let transport = Arc::new(GatedCommitTransport {
+            commit_reached,
+            commit_gate,
+            applied_on: std::sync::Mutex::new(Vec::new()),
+        });
+        let clock = HybridLogicalClock::new(1, 0);
+        let local_state: crate::accord::handlers::AccordState = Arc::new(parking_lot::Mutex::new(
+            crate::accord::state_machine::AccordStateMachine::new(
+                1,
+                Arc::new(ferrosa_storage::accord::sync_writer::MockSyncWriter::new()),
+            ),
+        ));
+        let mut driver = AccordCoordinatorDriver::new_multi_with_transport(
+            1,
+            vec![self_id, remotes[0], remotes[1]],
+            transport.clone(),
+            false,
+            &clock,
+            vec![(b"liveness-key".to_vec(), b"mutation".to_vec())],
+        )
+        .with_local_accord_state(local_state.clone())
+        .with_read_predicate(crate::accord::wire::ReadPredicate::Always);
+        let txn_id = driver.txn_id();
+
+        // Drive the protocol until a Commit is in flight, then drop the caller's
+        // future -- exactly what `tokio::time::timeout_at` does to a renewal that
+        // misses its fence deadline.
+        {
+            let run = driver.run_transaction();
+            tokio::pin!(run);
+            tokio::select! {
+                outcome = &mut run => panic!(
+                    "the transaction cannot finish while every Commit is held: {outcome:?}"
+                ),
+                reached = commit_reached_rx.recv() => {
+                    assert_eq!(reached, Some(()), "a Commit must reach the gate");
+                }
+            }
+        }
+        let phase_at_cancel = crate::accord::handlers::on_state_machine(&local_state, move |sm| {
+            sm.get_state(&txn_id).map(|state| state.phase)
+        })
+        .await
+        .expect("state machine reachable");
+        assert_eq!(
+            phase_at_cancel,
+            Some(TxnPhase::Committed),
+            "precondition: the coordinator committed locally before its peers heard the Commit"
+        );
+
+        // The network recovers: held Commits may now be delivered.
+        open_commit_gate.send(true).expect("gate receivers alive");
+
+        // The transaction must reach its outcome on the coordinator's replica...
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let final_phase = loop {
+            let phase = crate::accord::handlers::on_state_machine(&local_state, move |sm| {
+                sm.get_state(&txn_id).map(|state| state.phase)
+            })
+            .await
+            .expect("state machine reachable");
+            if phase == Some(TxnPhase::Applied) || tokio::time::Instant::now() >= deadline {
+                break phase;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            final_phase,
+            Some(TxnPhase::Applied),
+            "a transaction whose caller gave up after the local commit was stranded in \
+             {final_phase:?}: nothing drives it to its outcome, so it pins its key forever"
+        );
+        // ...and on the peers, which were left at Accepted/PreAccepted.
+        let mut applied_on = transport.applied_on.lock().unwrap().clone();
+        applied_on.sort();
+        assert_eq!(
+            applied_on,
+            remotes.to_vec(),
+            "every remote replica must receive the transaction's Apply"
+        );
+
+        // A later transaction on the same key reads at a later `t`: its dep-wait
+        // must now resolve instead of stalling and abstaining.
+        let later_t = clock.now();
+        assert!(
+            crate::accord::handlers::await_conflicting_deps_applied_within(
+                &local_state,
+                b"liveness-key",
+                later_t,
+                std::time::Duration::from_millis(200),
+            )
+            .await,
+            "a later read on the key must not dep-wait on the cancelled transaction"
         );
     }
 }
