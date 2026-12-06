@@ -999,9 +999,15 @@ impl TestCluster {
             .iter()
             .map(|n| n.raft.metrics().borrow().current_term)
             .collect();
-        let leader_node = self.nodes.iter().find(|n| n.node_id == leader)?;
-        let is_leader = leader_node.raft.metrics().borrow().state == openraft::ServerState::Leader;
-        (terms.len() == 1 && is_leader).then_some(leader)
+        // Bootstrap voters may agree on a leader added after bootstrap. Resolve
+        // that node through the same full-node lookup used by membership tests.
+        let leader_raft = self.raft_for_node_id(leader)?;
+        let rx = leader_raft.metrics();
+        let leader_metrics = rx.borrow();
+        (terms.len() == 1
+            && terms.contains(&leader_metrics.current_term)
+            && leader_metrics.state == openraft::ServerState::Leader)
+            .then_some(leader)
     }
 
     /// Undo [`Self::pin_leadership`]: tick-driven elections run again on every node.
