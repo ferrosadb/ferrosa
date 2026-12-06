@@ -23,6 +23,12 @@ flock -n 9 || { echo "another memory-ci-ddl repro holds the lock" >&2; exit 1; }
 
 export FERROSA_IMAGE
 compose=(docker compose -p "$project" -f "$here/compose.yml")
+# SAMPLE=1: once SAMPLE_AFTER seconds of load have built up the schema, take
+# SAMPLE_COUNT gdb stack dumps of node1 into <out-dir>/stacks-N.txt. Every node
+# applies every DDL, so node1's apply worker shows where a DDL's time goes.
+if [ "${SAMPLE:-0}" = 1 ]; then
+  compose+=(-f "$here/compose.profile.yml")
+fi
 
 teardown() {
   for n in node1 node2 node3; do
@@ -57,4 +63,19 @@ echo "nodes: $hosts"
 
 systemd-run --user --scope --quiet -p CPUQuota=200% -p MemoryMax=2G \
   python3 "$here/load.py" --hosts "$hosts" --workers "$workers" --rounds "$rounds" \
-    --out "$out/load.json"
+    --out "$out/load.json" &
+load_pid=$!
+
+if [ "${SAMPLE:-0}" = 1 ]; then
+  sleep "${SAMPLE_AFTER:-60}"
+  node1="$("${compose[@]}" ps -q node1)"
+  for i in $(seq 1 "${SAMPLE_COUNT:-12}"); do
+    docker exec "$node1" sh -c \
+      'gdb -p "$(pgrep -x ferrosa)" -batch -ex "set pagination off" -ex "thread apply all bt 40"' \
+      > "$out/stacks-$i.txt" 2>&1 \
+      || echo "stack sample $i failed; see $out/stacks-$i.txt" >&2
+    sleep 1
+  done
+fi
+
+wait "$load_pid"
