@@ -339,8 +339,17 @@ impl GroupFlusher {
     fn run(rx: &std::sync::mpsc::Receiver<FlushRequest>) {
         let mut failing = false;
         while let Ok(first) = rx.recv() {
+            // Take what is queued now, at most one queue's worth so a steady
+            // stream of submitters cannot hold the flush off forever. A closed
+            // channel ends the drain here and the outer `recv` next.
             let mut group = vec![first];
-            group.extend(rx.try_iter().take(Self::QUEUE));
+            while group.len() <= Self::QUEUE {
+                match rx.try_recv() {
+                    Ok(request) => group.push(request),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
             let flushed = group[0].db.flush();
             // Report edges, not every failed group.
             match (&flushed, failing) {
@@ -939,7 +948,14 @@ impl SledLogStore {
             let backup = Self::unique_reset_backup_path(path);
             fs::rename(path, &backup).map_err(sled::Error::Io)?;
             if let Err(err) = fs::create_dir_all(path) {
-                let _ = fs::rename(&backup, path);
+                if let Err(restore_err) = fs::rename(&backup, path) {
+                    tracing::error!(
+                        path = %path.display(),
+                        backup = %backup.display(),
+                        error = %restore_err,
+                        "raft log reset could not move the old log back; it is at the backup path"
+                    );
+                }
                 return Err(sled::Error::Io(err));
             }
             Some(backup)
@@ -1531,10 +1547,13 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
         let start = Self::index_key(log_id.index);
         ferrosa_net::task_pool::TaskPool::current("raft-log-store")
             .spawn_blocking(move || -> Result<(), Box<StorageIOError<u64>>> {
+                // A key that fails to read must fail the truncate: skipping it
+                // would leave a conflicting entry in the log.
                 let keys_to_remove: Vec<sled::IVec> = log
                     .range(start..)
-                    .filter_map(|r| r.ok().map(|(k, _v)| k))
-                    .collect();
+                    .map(|r| r.map(|(k, _v)| k))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| Box::new(StorageIOError::read_logs(to_any_error(e))))?;
                 let mut batch = sled::Batch::default();
                 for key in keys_to_remove {
                     batch.remove(key);
@@ -1633,10 +1652,13 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
                         // The authority update belongs to the same admitted job as
                         // deletion, not the caller that may only have queued it.
                         Self::save_meta(&meta, META_LAST_PURGED, &log_id).map_err(Box::new)?;
+                        // A key that fails to read must fail the purge rather
+                        // than survive below the published last_purged.
                         let keys_to_remove: Vec<sled::IVec> = log
                             .range(..=end_inclusive)
-                            .filter_map(|r| r.ok().map(|(k, _v)| k))
-                            .collect();
+                            .map(|r| r.map(|(k, _v)| k))
+                            .collect::<Result<_, _>>()
+                            .map_err(|e| Box::new(StorageIOError::read_logs(to_any_error(e))))?;
 
                         let mut batch = sled::Batch::default();
                         for key in keys_to_remove {
