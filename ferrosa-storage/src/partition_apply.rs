@@ -176,6 +176,10 @@ impl StorageEngine {
     /// Write rows already in partition-state form (from
     /// [`into_partition_rows`] or a read-repair `Mutation`), each at its own
     /// newest timestamp. Returns how many were written.
+    ///
+    /// Every caller moves a partition from another replica, so each row is a
+    /// replica copy and is not admitted against the row watermark
+    /// ([`StorageEngine::write_replica_copy`]).
     pub fn apply_partition_rows(
         &self,
         table_id: &TableId,
@@ -185,7 +189,7 @@ impl StorageEngine {
         let mut written = 0usize;
         for row in rows {
             let ts = row_write_timestamp(&row);
-            self.write(table_id, key, row, ts)?;
+            self.write_replica_copy(table_id, key, row, ts)?;
             written += 1;
         }
         Ok(written)
@@ -257,5 +261,88 @@ mod tests {
             panic!("a static row with clustering bytes has no marker form and must be refused");
         };
         assert!(err.to_string().contains("static row"), "{err}");
+    }
+
+    /// A table carrying the transaction advisory, registered now, so its row
+    /// watermarks are floored at the wall clock.
+    fn advisory_engine(dir: &std::path::Path) -> (StorageEngine, TableId) {
+        use ferrosa_common::schema::{
+            ColumnDefinition, TableSchema, TRANSACTION_ADVISORY_EXTENSION,
+        };
+        let engine =
+            StorageEngine::new(crate::StorageEngineConfig::test_config(dir), None).expect("engine");
+        engine
+            .register_table(TableSchema {
+                keyspace: "ks".into(),
+                table: "adv".into(),
+                key_type: "org.apache.cassandra.db.marshal.BytesType".into(),
+                clustering_columns: vec![],
+                static_columns: vec![],
+                regular_columns: vec![ColumnDefinition {
+                    name: "v".into(),
+                    type_name: "org.apache.cassandra.db.marshal.BytesType".into(),
+                }],
+                extensions: [(TRANSACTION_ADVISORY_EXTENSION.to_string(), "true".to_string())]
+                    .into(),
+            })
+            .expect("register advisory table");
+        (engine, TableId::new("ks", "adv"))
+    }
+
+    /// A row that one replica holds and another is missing, stamped long
+    /// before the advisory floor: a write acknowledged at ONE before the table
+    /// got the advisory (t_c57e6b0f).
+    fn pre_advisory_partition() -> Partition {
+        Partition {
+            key: DecoratedKey::new(PartitionKey::new(b"k".to_vec())),
+            deletion: DeletionTime::LIVE,
+            static_row: None,
+            rows: vec![Arc::new(Row {
+                clustering: vec![],
+                cells: vec![(0, CellValue::live(b"pre".to_vec(), 1_000))],
+                deletion: DeletionTime::LIVE,
+                primary_key_liveness: LivenessInfo::with_timestamp(1_000),
+            })],
+        }
+    }
+
+    /// A partition copied from another replica (repair, streaming, read
+    /// repair) carries its original timestamps, which sit below an advisory
+    /// table's watermark floor. The copy is not a plain write: it must land,
+    /// or the fence's repair can never put a pre-advisory row on a quorum
+    /// (`Ferrosa.Accord.CommitValidationCluster.repair_then_fence_strictly_serializable`).
+    #[test]
+    fn a_replica_copy_below_the_advisory_floor_lands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, table) = advisory_engine(dir.path());
+        let partition = pre_advisory_partition();
+        let key = partition.key.clone();
+
+        engine.apply_partition(&table, partition).expect(
+            "a replica copy stamped below the advisory floor must land; refusing it leaves a \
+             pre-advisory row below quorum forever",
+        );
+
+        let stored = engine
+            .read(&table, &key)
+            .expect("read")
+            .expect("the copied row is stored");
+        assert_eq!(
+            stored.rows[0].cells[0].1.value.as_deref(),
+            Some(&b"pre"[..])
+        );
+    }
+
+    /// The other half: a PLAIN write at the same timestamp is still refused by
+    /// the floor. Copies bypass the watermark; client writes never do.
+    #[test]
+    fn a_plain_write_below_the_advisory_floor_is_still_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, table) = advisory_engine(dir.path());
+        let partition = pre_advisory_partition();
+        let error = engine
+            .write(&table, &partition.key, partition.rows[0].clone(), 1_000)
+            .expect_err("a plain write below the floor must be refused");
+        assert!(error.to_string().contains("refused"), "{error}");
     }
 }
