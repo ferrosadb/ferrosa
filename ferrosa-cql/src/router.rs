@@ -3674,6 +3674,19 @@ async fn commit_transaction(
         .iter()
         .map(|read| (read.keyspace.clone(), read.table.clone()))
         .collect();
+    // The fence is re-checked at COMMIT: the SELECT checked it on whichever
+    // node served it, and COMMIT validates here.
+    if origin == crate::session::SnapshotOrigin::Accord {
+        for (ks, table) in &read_tables {
+            await_open_transaction_fence(
+                state,
+                ks,
+                table,
+                ferrosa_cluster::txn_fence::TRANSACTION_FENCE_WAIT,
+            )
+            .await?;
+        }
+    }
     match txn.commit(committer.as_ref()).await {
         // A write-only transaction acks with void, as it always has. One that
         // read returns the rows it read, as of its snapshot (CL-92, ADR-025).
@@ -3880,6 +3893,122 @@ fn transaction_read_of(
     })
 }
 
+/// Refuse a client's CREATE or ALTER that sets an extension only the server
+/// sets: the open transaction fence, or a node's record that it applied the
+/// advisory. Either would let a transaction validate without the repair the
+/// fence stands for.
+fn refuse_server_only_extensions(extensions: &HashMap<String, String>) -> Result<(), CqlError> {
+    let mut reserved: Vec<&str> = extensions
+        .keys()
+        .map(String::as_str)
+        .filter(|key| ferrosa_common::schema::is_server_only_transaction_extension(key))
+        .collect();
+    if reserved.is_empty() {
+        return Ok(());
+    }
+    reserved.sort_unstable();
+    Err(CqlError::Invalid(format!(
+        "extension(s) {reserved:?} are set only by the server: the transaction fence opens \
+         after every node applied the table's advisory and a repair reached every replica; \
+         nothing was changed"
+    )))
+}
+
+/// Where `ks.table`'s transaction fence stands in this node's applied schema.
+/// `None` for a system table: it carries no user writes below QUORUM and is
+/// not fenced.
+fn transaction_fence_state(
+    state: &SharedState,
+    ks: &str,
+    table: &str,
+) -> Result<Option<ferrosa_cluster::txn_fence::FenceState>, String> {
+    let snap = state.schema.snapshot();
+    let Some(meta) = snap.tables.get(&(ks.to_string(), table.to_string())) else {
+        return Err("the table is not in this node's schema".into());
+    };
+    if meta.is_system {
+        return Ok(None);
+    }
+    let members = state
+        .mode_controller
+        .token_ring()
+        .map(|ring| ferrosa_cluster::txn_fence::member_host_ids(&ring))
+        .unwrap_or_default();
+    Ok(Some(ferrosa_cluster::txn_fence::fence_state(
+        &meta.extensions,
+        &members,
+    )))
+}
+
+/// A closed fence's state, as the reason a waiting transaction gives up.
+fn fence_wait_reason(fence: &ferrosa_cluster::txn_fence::FenceState) -> String {
+    use ferrosa_cluster::txn_fence::FenceState;
+    match fence {
+        FenceState::Open => "the fence is open".into(),
+        FenceState::NoAdvisory => {
+            "the transaction advisory was proposed but has not been applied on this node".into()
+        }
+        FenceState::AwaitingMembers(hosts) => format!(
+            "{} node(s) have not applied the transaction advisory yet: {hosts:?}",
+            hosts.len()
+        ),
+        FenceState::AwaitingRepair => "every node applied the advisory; the repair that places \
+             every earlier write on a quorum has not completed"
+            .into(),
+    }
+}
+
+/// Hold a cluster transaction's read of `ks.table` until the table's
+/// transaction fence is open in this node's applied schema (ADR-025 point 10;
+/// `Ferrosa.Accord.CommitValidationCluster.repair_then_fence_strictly_serializable`).
+///
+/// A table without the advisory gets it: this proposes
+/// `transaction.advisory = 'true'` through the DDL path (Raft on a cluster),
+/// then waits, as for any closed fence, for every member to apply it and the
+/// repair to complete (stakeholder decision 2026-12-05, t_6e20e476). Fails
+/// loud with `TransactionFenceClosed` if the proposal fails or the fence is
+/// still closed after `wait`; the fence keeps opening in the background.
+async fn await_open_transaction_fence(
+    state: &SharedState,
+    ks: &str,
+    table: &str,
+    wait: std::time::Duration,
+) -> Result<(), CqlError> {
+    use ferrosa_cluster::txn_fence::{FenceState, TRANSACTION_FENCE_POLL};
+    let closed = |reason: String| CqlError::TransactionFenceClosed {
+        keyspace: ks.to_string(),
+        table: table.to_string(),
+        reason,
+    };
+    let polls = wait.as_millis() / TRANSACTION_FENCE_POLL.as_millis().max(1);
+    let mut proposed = false;
+    let mut last = FenceState::NoAdvisory;
+    // Bounded: one check per poll interval, then give up (Rule 2).
+    for attempt in 0..=polls {
+        match transaction_fence_state(state, ks, table).map_err(closed)? {
+            None | Some(FenceState::Open) => return Ok(()),
+            Some(FenceState::NoAdvisory) if !proposed => {
+                let op = ferrosa_cluster::txn_fence::advisory_op(&TableId::new(ks, table));
+                state.ddl_path.load_full().execute(op).await.map_err(|e| {
+                    closed(format!("proposing the transaction advisory failed: {e}"))
+                })?;
+                tracing::info!(keyspace = ks, table, "first cluster transaction on the table set its transaction advisory; waiting for the fence");
+                proposed = true;
+                continue;
+            }
+            Some(fence) => last = fence,
+        }
+        if attempt < polls {
+            tokio::time::sleep(TRANSACTION_FENCE_POLL).await;
+        }
+    }
+    Err(closed(format!(
+        "{} after waiting {} ms",
+        fence_wait_reason(&last),
+        wait.as_millis()
+    )))
+}
+
 /// The committer this node offers CQL transactions through, and the history its
 /// snapshots belong to (ADR-025): Accord on a cluster, the node's one local
 /// commit history on a standalone node, and `None` in any other mode.
@@ -3942,6 +4071,24 @@ async fn route_in_transaction(
             let Statement::Select(select) = inner else {
                 unreachable!("matched Statement::Select above");
             };
+            // A cluster transaction reads a table only through an open fence:
+            // before it, a write acknowledged at ONE may sit on one replica, and
+            // a read that misses it passes COMMIT's checks
+            // (`repairAfterRead_not_serializable`). Held before the read.
+            let accord_txn = matches!(
+                state.txn_registry.lock().snapshot_of(id, owner),
+                Some((_, crate::session::SnapshotOrigin::Accord))
+            );
+            if accord_txn {
+                let ks = resolve_keyspace(&select.keyspace, ctx.current_keyspace)?;
+                await_open_transaction_fence(
+                    state,
+                    ks,
+                    &select.table,
+                    ferrosa_cluster::txn_fence::TRANSACTION_FENCE_WAIT,
+                )
+                .await?;
+            }
             // The read is keyed EXACTLY as a staged write to the same row is
             // (`build_transaction_write`: the storage partition-key bytes).
             // A key of any other encoding never meets the write's, so the
@@ -12597,6 +12744,7 @@ async fn route_create_table(
         is_system: false,
     };
 
+    refuse_server_only_extensions(&table_meta.extensions)?;
     // T-154a: refuse jsonb in key positions before any path (direct, pair or
     // Raft) sees the statement.
     state.schema.check_create_table_jsonb(&table_meta)?;
@@ -13015,7 +13163,11 @@ async fn route_alter_table(
     // must carry the CURRENT params with the patch merged on.
     let option_patch = crate::table_options::TableOptionPatch::parse(&s.table_options)?;
 
-    let extensions = s.extensions.map(|pairs| pairs.into_iter().collect());
+    let extensions: Option<HashMap<String, String>> =
+        s.extensions.map(|pairs| pairs.into_iter().collect());
+    if let Some(extensions) = &extensions {
+        refuse_server_only_extensions(extensions)?;
+    }
 
     let mut updates = TableUpdates {
         params: None,
@@ -18823,6 +18975,8 @@ mod tests {
     /// Rows written with legacy nanosecond Accord stamps (t_cf637b6e).
     mod legacy_ns;
     mod standalone_txn;
+    /// The transaction fence on a cluster (t_2ad8bdb5, t_c57e6b0f).
+    mod txn_fence;
 
     mod clustering_numeric_order;
     /// Declared `CLUSTERING ORDER BY (... DESC)` governs read order.

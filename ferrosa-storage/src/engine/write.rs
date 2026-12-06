@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Whether a row write is admitted against its row's timestamp watermark
+/// (ADR-025, CL-90).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatermarkAdmission {
+    /// A client write or a hint: refused at or below the watermark.
+    PlainWrite,
+    /// A copy from another replica: lands at its original timestamp.
+    ReplicaCopy,
+}
+
 impl StorageEngine {
     /// Writes a derived mutation (produced by an observer) to the commit log
     /// and the target table's memtable.
@@ -55,12 +65,61 @@ impl StorageEngine {
         }
     }
 
+    /// A plain write of one row: admitted against the row's timestamp
+    /// watermark (ADR-025, CL-90) before it reaches the commit log.
     pub fn write(
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
         row: Arc<Row>,
         timestamp: i64,
+    ) -> ferrosa_common::Result<()> {
+        self.write_row(
+            table_id,
+            key,
+            row,
+            timestamp,
+            WatermarkAdmission::PlainWrite,
+        )
+    }
+
+    /// A row copied from another replica (Merkle repair, bootstrap or
+    /// rebalance streaming, read repair). It keeps the write's original
+    /// timestamp, which can sit below the row's watermark (an advisory table
+    /// is floored at the clock when it is registered or gets the advisory),
+    /// so it is NOT admitted against the watermark: refusing it would leave a
+    /// row acknowledged below quorum before the advisory below quorum forever.
+    ///
+    /// Sound because the watermark rules are needed only on ONE quorum holding
+    /// each write: its own acknowledging quorum after the advisory, or the
+    /// quorum the fence's repair left it on before the fence let any
+    /// transaction read the table. A copy elsewhere is checked by the reads
+    /// and validations that see it
+    /// (`Ferrosa.Accord.CommitValidationCluster.repair_then_fence_strictly_serializable`).
+    /// Never call this for a client write or a hint: those are plain writes.
+    pub fn write_replica_copy(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        row: Arc<Row>,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<()> {
+        self.write_row(
+            table_id,
+            key,
+            row,
+            timestamp,
+            WatermarkAdmission::ReplicaCopy,
+        )
+    }
+
+    fn write_row(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        row: Arc<Row>,
+        timestamp: i64,
+        admission: WatermarkAdmission,
     ) -> ferrosa_common::Result<()> {
         let total_start = Instant::now();
         // Per-write span emitted at DEBUG level so it is free at the
@@ -133,8 +192,14 @@ impl StorageEngine {
             phase_start.elapsed(),
         );
 
-        // Held until the memtable insert below is done (ADR-025, CL-90).
-        let _admitted = self.admit_plain_write(table_id, key, timestamp)?;
+        // Held until the memtable insert below is done (ADR-025, CL-90). A
+        // replica copy is not admitted: see `write_replica_copy`.
+        let _admitted = match admission {
+            WatermarkAdmission::PlainWrite => {
+                Some(self.admit_plain_write(table_id, key, timestamp)?)
+            }
+            WatermarkAdmission::ReplicaCopy => None,
+        };
 
         // 1. Append to commit log for durability.
         let phase_start = Instant::now();

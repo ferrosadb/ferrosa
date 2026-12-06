@@ -568,7 +568,7 @@ async fn local_quorum_to_a_multi_dc_advisory_table_is_refused() {
     assert_eq!(revision_of(&mut s, "adv").await, 6);
 }
 
-/// Restart (ADR-025 point 10, pending the stakeholder's confirmation): on boot
+/// Restart (ADR-025 point 10, decided 2026-12-05): on boot
 /// every advisory table's row watermarks get a floor at the boot clock, so a
 /// write stamped before the restart cannot land under a commit made before it,
 /// even though the in-memory watermarks were lost. A server-stamped write after

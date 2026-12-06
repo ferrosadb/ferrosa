@@ -92,6 +92,17 @@ pub enum CqlError {
     /// written: a condition is never dropped and the write never applied
     /// unconditionally.
     ConditionalUnsupported { scope: &'static str },
+    /// 0x2200 — a cluster transaction read a table whose transaction fence is
+    /// not open on this node yet (ADR-025 point 10; t_2ad8bdb5, t_c57e6b0f).
+    /// The fence opens once every ring member applied the table's advisory and
+    /// a repair left every pre-advisory write on a quorum; before that a read
+    /// could miss a write acknowledged at ONE. Nothing was applied, and a retry
+    /// succeeds once the fence opens. `reason` names the condition not met.
+    TransactionFenceClosed {
+        keyspace: String,
+        table: String,
+        reason: String,
+    },
     /// 0x0000 — a stored cell could not be decoded. The read fails; the value
     /// is never returned as NULL (FM CQL-Tcf7ca2cc). Carries table, column and
     /// partition-key context.
@@ -111,9 +122,10 @@ impl CqlError {
             Self::ReadTimeout { .. } => 0x1200,
             Self::SyntaxError(_) => 0x2000,
             Self::Unauthorized(_) => 0x2100,
-            Self::Invalid(_) | Self::ConditionalUnsupported { .. } | Self::ReadConflict(_) => {
-                0x2200
-            }
+            Self::Invalid(_)
+            | Self::ConditionalUnsupported { .. }
+            | Self::ReadConflict(_)
+            | Self::TransactionFenceClosed { .. } => 0x2200,
             Self::ConfigError(_) => 0x2300,
             Self::AlreadyExists { .. } => 0x2400,
             Self::Unprepared(_) => 0x2500,
@@ -309,6 +321,17 @@ impl std::fmt::Display for CqlError {
                 "IF conditions are not supported in {scope}: the statement was \
                  rejected and nothing was written (issue the conditional \
                  statement on its own instead)"
+            ),
+            Self::TransactionFenceClosed {
+                keyspace,
+                table,
+                reason,
+            } => write!(
+                f,
+                "transaction fence closed on {keyspace}.{table}: {reason}. A cluster \
+                 transaction may read the table once every node applied its \
+                 transaction advisory and a repair placed every earlier write on a \
+                 quorum; nothing was applied, retry"
             ),
         }
     }

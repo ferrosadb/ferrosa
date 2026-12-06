@@ -418,6 +418,140 @@ async fn commit_returns_each_read_row_as_of_the_snapshot() {
     );
 }
 
+/// t_d712b9cd: a transaction that READS row R and then WRITES R must get R's
+/// pre-transaction value back from COMMIT.
+///
+/// Real storage on both sides: the state machine applies through an
+/// `EngineStorageApplier` and COMMIT reads through an `EngineStorageReader`
+/// over the same engine. Storage is last-write-wins, so once the
+/// transaction's own write applies, the old cell is gone; a read "at the
+/// snapshot" taken AFTER the apply filters the new cell out and finds nothing
+/// in its place. The rows COMMIT returns must therefore be read before the
+/// transaction's writes apply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_returns_the_pre_transaction_value_of_a_row_it_overwrote() {
+    use ferrosa_cluster::accord::apply::{EngineStorageApplier, EngineStorageReader};
+    use ferrosa_common::schema::{ColumnDefinition, TableSchema};
+    use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
+    use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+    use ferrosa_storage::{Mutation, StorageEngine, StorageEngineConfig, TableId};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(
+        StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).expect("engine"),
+    );
+    engine
+        .register_table(TableSchema {
+            keyspace: "ks".to_string(),
+            table: "auth".to_string(),
+            key_type: "org.apache.cassandra.db.marshal.Int32Type".to_string(),
+            clustering_columns: vec![],
+            static_columns: vec![],
+            regular_columns: vec![ColumnDefinition {
+                name: "revision".to_string(),
+                type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            }],
+            extensions: Default::default(),
+        })
+        .expect("register table");
+
+    let key_bytes = vec![0u8, 0, 0, 7];
+    let key = DecoratedKey::new(PartitionKey::new(key_bytes.clone()));
+    let revision_row = |value: &[u8], ts: i64| Row {
+        clustering: vec![],
+        cells: vec![(0, CellValue::live(value.to_vec(), ts))],
+        deletion: DeletionTime::LIVE,
+        primary_key_liveness: LivenessInfo::with_timestamp(ts),
+    };
+
+    // Before the transaction: revision-1, stamped long before any snapshot.
+    engine
+        .write(
+            &TableId::new("ks", "auth"),
+            &key,
+            Arc::new(revision_row(b"revision-1", 1_000)),
+            1_000,
+        )
+        .expect("seed revision-1");
+
+    let node_id = node_id_of(HOST);
+    let applier: Arc<dyn StorageApplier> = Arc::new(EngineStorageApplier::new(engine.clone()));
+    let state: AccordState = Arc::new(parking_lot::Mutex::new(AccordStateMachine::with_applier(
+        node_id,
+        Arc::new(MockSyncWriter::new()),
+        applier.clone(),
+    )));
+    let resolve: ReplicaResolver = Arc::new(move |_ks: &str, _key: &[u8]| Some(vec![HOST]));
+    let cluster = AccordTransactionCommitter::new(
+        node_id,
+        Arc::new(HybridLogicalClock::new(node_id, 0)),
+        Arc::new(NoPeersTransport),
+        applier,
+        resolve,
+    )
+    .with_local_accord_state(state)
+    .with_row_reader(Arc::new(EngineStorageReader::new(engine.clone())));
+
+    let snapshot = cluster
+        .begin_postgres_snapshot(ferrosa_storage::accord::CQL_SNAPSHOT_KEYSPACE)
+        .await
+        .expect("BEGIN takes a snapshot");
+
+    // The transaction read R (revision-1) and now writes R = revision-2.
+    let overwrite = Mutation::new(
+        "ks".into(),
+        "auth".into(),
+        key.clone(),
+        vec![Arc::new(revision_row(b"revision-2", 2_000))],
+        2_000,
+    );
+    let mut bytes = vec![0u8; overwrite.serialized_size()];
+    overwrite.serialize_into(&mut bytes);
+
+    let (outcome, reads) = cluster
+        .commit_with_reads(
+            vec![TransactionWrite {
+                keyspace: "ks".to_string(),
+                key: key_bytes.clone(),
+                mutation: bytes,
+            }],
+            vec![read_of(&key_bytes)],
+            Some(snapshot),
+        )
+        .await
+        .expect("the commit must reach a decision");
+    assert!(matches!(outcome, CommitOutcome::Committed), "{outcome:?}");
+
+    // The write applied: storage now holds revision-2.
+    let stored = engine
+        .read(&TableId::new("ks", "auth"), &key)
+        .expect("read storage")
+        .expect("the row exists");
+    assert_eq!(
+        stored.rows[0].cells[0].1.value.as_deref(),
+        Some(&b"revision-2"[..]),
+        "the transaction's own write must have applied"
+    );
+
+    // COMMIT returned the value the transaction READ: revision-1.
+    assert_eq!(reads.rows.len(), 1);
+    let returned = reads.rows[0].as_ref().expect(
+        "COMMIT returned no row for R: the read-back ran after the transaction's own write \
+         replaced R's cell, and the at-snapshot filter then dropped it (t_d712b9cd)",
+    );
+    let decoded = Mutation::deserialize_from(returned).expect("decode the returned row");
+    let value = decoded.rows[0]
+        .cells
+        .iter()
+        .find(|(idx, _)| *idx == 0)
+        .and_then(|(_, cell)| cell.value.clone());
+    assert_eq!(
+        value.as_deref(),
+        Some(&b"revision-1"[..]),
+        "COMMIT must return the revision the transaction read, not lose it to its own write"
+    );
+}
+
 /// A committer that cannot read the rows back refuses a read set rather than
 /// committing and returning no rows (which would claim every row absent).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

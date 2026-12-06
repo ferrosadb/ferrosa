@@ -221,8 +221,8 @@ impl AccordTransactionCommitter {
             }
             .map_err(|error| CommitError {
                 reason: format!(
-                    "the transaction committed but the row it read in {}.{} could not be read \
-                     back{}: {}",
+                    "the row the transaction read in {}.{} could not be read back{}, so COMMIT \
+                     was refused before anything was applied: {}",
                     read.keyspace,
                     read.table,
                     if *source == RowSource::Replicas {
@@ -398,6 +398,15 @@ impl TransactionCommitter for AccordTransactionCommitter {
 
         // Refuse BEFORE driving when the rows cannot be returned (CL-92).
         let sources = self.sources_for(&reads)?;
+        // The rows the transaction read, as it read them: at its snapshot, and
+        // read BEFORE its own writes apply (t_d712b9cd). Storage keeps only the
+        // newest cell per column, so once this transaction overwrites a row it
+        // read, the cell it read is gone: a read "as of the snapshot" taken
+        // after the apply filters out the new cell and finds nothing in its
+        // place. These rows are returned only if the commit below succeeds,
+        // which proves no write to them was ordered between the snapshot and
+        // the commit, so they are also the values the writes applied over.
+        let rows = self.read_committed_rows(&reads, &sources, snapshot).await?;
         match drive_accord(self, driven, ReadPredicate::Always, Some(snapshot)).await {
             Ok(_) => {}
             // A row this transaction read moved after its snapshot. Nothing was
@@ -420,11 +429,6 @@ impl TransactionCommitter for AccordTransactionCommitter {
             }
         }
 
-        // The rows the transaction read, as it read them: at its snapshot. The
-        // commit just proved no write to those rows was ordered between the
-        // snapshot and the commit, so this is also the value they held when the
-        // transaction's own writes applied (CL-92).
-        let rows = self.read_committed_rows(&reads, &sources, snapshot).await?;
         Ok((CommitOutcome::Committed, rows))
     }
 
@@ -720,8 +724,8 @@ pub(crate) fn read_rows_at(
                 .read_row_at(&read.keyspace, &read.table, &read.key, at)
                 .map_err(|error| CommitError {
                     reason: format!(
-                        "the transaction committed but the row it read in {}.{} could not be \
-                         read back: {}",
+                        "the row the transaction read in {}.{} could not be read back, so \
+                         COMMIT was refused before anything was applied: {}",
                         read.keyspace, read.table, error.reason
                     ),
                 })

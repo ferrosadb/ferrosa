@@ -3612,6 +3612,21 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
             auto_cfg,
         );
         ferrosa_cluster::AutoRepairScheduler::spawn(scheduler, shutdown_rx.clone());
+
+        // The transaction fence (ADR-025 point 10): record this node's applied
+        // advisories through Raft and, on the driving node, open a table's
+        // fence once every member applied its advisory and a repair reached
+        // every replica. Cluster transactions that read the table refuse
+        // until then.
+        ferrosa_cluster::txn_fence::spawn_fence_loop(
+            std::sync::Arc::new(ferrosa_cluster::txn_fence::ClusterFencePorts {
+                schema: schema.clone(),
+                ddl_path: cluster_ddl_path.clone(),
+                mode_controller: mode_controller.clone(),
+                engine: storage.clone(),
+            }),
+            shutdown_rx.clone(),
+        );
     }
 
     // `[graph] bind` is authoritative over FERROSA_GRAPH_BIND, then the
@@ -6952,6 +6967,10 @@ mod tests {
 
     #[cfg(feature = "flight")]
     #[test]
+    // `resolve_flight_bind` reads FERROSA_FLIGHT_BIND, which
+    // `core_listener_binds_resolve_toml_over_env` sets; without the shared
+    // `env` group the two race under `cargo test` and this one reads 18815.
+    #[serial_test::serial(env)]
     fn flight_advertised_port_follows_the_bind_port_unless_overridden() {
         let bind: std::net::SocketAddr = "0.0.0.0:28815".parse().unwrap();
         assert_eq!(resolve_flight_advertised_port(None, bind), Ok(28815));
