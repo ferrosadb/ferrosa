@@ -77,5 +77,102 @@ class DriverSmokeWorkflowTest(unittest.TestCase):
         self.assertIn("path: /tmp/driver-logs/", workflow)
 
 
+JAVA_DIR = REPO_ROOT / "tests" / "drivers" / "java"
+MVN_RETRY = JAVA_DIR / "mvn-retry.sh"
+
+
+class JavaTestsMavenFetchTest(unittest.TestCase):
+    """t_ad5a827d: one failed Maven Central fetch turned PR #711's Driver Smoke red."""
+
+    def test_the_maven_repository_is_cached_between_runs(self):
+        workflow = read_workflow()
+        restore = workflow.split("- name: Restore the java-tests Maven repository", 1)[1]
+        restore = restore.split("\n\n", 1)[0]
+        self.assertIn("uses: actions/cache@", restore)
+        self.assertIn("path: tests/drivers/java/m2-seed", restore)
+        self.assertIn("hashFiles('tests/drivers/java/pom.xml'", restore)
+
+        save = workflow.split("- name: Save the java-tests Maven repository for the cache", 1)[1]
+        save = save.split("\n\n", 1)[0]
+        self.assertIn("steps.m2-cache.outputs.cache-hit != 'true'", save)
+        self.assertIn("ferrosa-driver-java-tests:latest", save)
+        self.assertNotIn("|| true", save)
+
+        compose = (REPO_ROOT / "tests" / "drivers" / "docker-compose.drivers.yml").read_text()
+        self.assertIn("image: ferrosa-driver-java-tests:latest", compose)
+        dockerfile = (JAVA_DIR / "Dockerfile").read_text()
+        self.assertIn("COPY m2-seed/ /root/.m2/repository/", dockerfile)
+
+    def test_the_image_build_never_looks_a_plugin_up_by_prefix(self):
+        dockerfile = (JAVA_DIR / "Dockerfile").read_text()
+        runs = [line for line in dockerfile.splitlines() if line.startswith("RUN ")]
+        self.assertEqual(
+            runs,
+            [
+                "RUN bash mvn-retry.sh -q "
+                "org.apache.maven.plugins:maven-dependency-plugin:3.6.1:go-offline",
+                "RUN bash mvn-retry.sh -q compile",
+            ],
+            "every Maven step goes through mvn-retry.sh, with no prefix lookup",
+        )
+        pom = (JAVA_DIR / "pom.xml").read_text()
+        managed = pom.split("<pluginManagement>", 1)[1].split("</pluginManagement>", 1)[0]
+        for plugin in ("maven-resources-plugin", "maven-compiler-plugin", "maven-dependency-plugin"):
+            self.assertIn(f"<artifactId>{plugin}</artifactId>", managed)
+        self.assertEqual(managed.count("<artifactId>"), managed.count("<version>"))
+
+    def _run_with_fake_mvn(self, script: str, attempts: int = 3):
+        import os
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as bindir:
+            fake = Path(bindir) / "mvn"
+            fake.write_text("#!/usr/bin/env bash\n" + script)
+            fake.chmod(0o755)
+            env = dict(os.environ)
+            env.update(
+                PATH=f"{bindir}:{env['PATH']}",
+                MVN_ATTEMPTS=str(attempts),
+                MVN_RETRY_DELAY="0",
+                FAKE_STATE=str(Path(bindir) / "calls"),
+            )
+            return subprocess.run(
+                ["bash", str(MVN_RETRY), "-q", "compile"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+
+    def test_a_fetch_failure_on_every_attempt_names_itself(self):
+        r = self._run_with_fake_mvn(
+            'echo "[ERROR] No plugin found for prefix \'dependency\' in the current project"\n'
+            "exit 1\n"
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FETCH FAILURE: Maven Central fetch failed on all 3 attempts", r.stderr)
+        self.assertIn("No plugin found for prefix", r.stderr)
+
+    def test_a_fetch_failure_that_clears_is_retried_and_logged(self):
+        r = self._run_with_fake_mvn(
+            'n=$(cat "$FAKE_STATE" 2>/dev/null || echo 0); echo $((n+1)) > "$FAKE_STATE"\n'
+            'if [ "$n" -eq 0 ]; then echo "Could not transfer metadata"; exit 1; fi\n'
+            "echo BUILD SUCCESS\n"
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("fetch failed on attempt 1 of 3", r.stderr)
+        self.assertIn("succeeded on attempt 2 of 3", r.stdout)
+
+    def test_a_build_error_is_not_retried(self):
+        r = self._run_with_fake_mvn(
+            'n=$(cat "$FAKE_STATE" 2>/dev/null || echo 0); echo $((n+1)) > "$FAKE_STATE"\n'
+            'echo "[ERROR] COMPILATION ERROR: cannot find symbol"; exit 1\n'
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not a fetch failure; not retrying", r.stderr)
+        self.assertNotIn("FETCH FAILURE", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
