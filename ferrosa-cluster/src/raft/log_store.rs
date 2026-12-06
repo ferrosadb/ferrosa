@@ -392,34 +392,33 @@ pub(crate) struct CommittedLogReader {
 }
 
 impl CommittedLogReader {
-    /// Stream the committed entries `first..=committed`, decoding ONE entry
-    /// per step straight off sled's range cursor.
+    /// Stream the durable log from `first` to its end, decoding ONE entry per
+    /// step straight off sled's range cursor, together with the committed
+    /// marker (a hint, for the caller's messages).
     ///
-    /// The upper bound is the persisted committed marker read once, here, so
-    /// an entry this node holds but the cluster never committed is never
-    /// yielded. Nothing is collected: the caller folds the entries as they
-    /// arrive, so memory is one entry regardless of how far the log runs past
-    /// a snapshot. Contiguity is NOT checked here; the caller owns that,
-    /// because only it knows which index it expects next. Every decode error
-    /// is yielded, never skipped.
+    /// Recovery is WAL replay, so the bound is the durable log, NOT the
+    /// marker: `save_committed` writes the marker without an fsync of its
+    /// own, so after a crash it can lag the log or be missing (forge
+    /// t_deafd7c4). Entries past the true commit point may be yielded; the
+    /// caller must only act on an entry whose effect it can prove was
+    /// applied (and therefore committed), as incarnation recovery does.
+    /// Nothing is collected: memory is one entry regardless of how far the
+    /// log runs past a snapshot. Contiguity is NOT checked here; the caller
+    /// owns that. Every decode error is yielded, never skipped.
     pub(crate) fn committed_entries_from(
         &self,
         first: u64,
     ) -> Result<CommittedEntries<impl Iterator<Item = CommittedEntry>>, Box<StorageIOError<u64>>>
     {
         let committed = self.read()?;
-        let last = committed.map_or(0, |id| id.index);
-        // An empty range when nothing past `first` is committed: `first..=last`
-        // with `first > last` would make sled's range panic on reversed bounds.
-        let range = (first <= last).then(|| {
-            self.log
-                .range(SledLogStore::index_key(first)..=SledLogStore::index_key(last))
-        });
-        let entries = range.into_iter().flatten().map(|item| {
-            let (key, value) =
-                item.map_err(|e| Box::new(StorageIOError::read_logs(to_any_error(e))))?;
-            SledLogStore::deserialize_entry_at(&key, &value).map_err(Box::new)
-        });
+        let entries = self
+            .log
+            .range(SledLogStore::index_key(first)..)
+            .map(|item| {
+                let (key, value) =
+                    item.map_err(|e| Box::new(StorageIOError::read_logs(to_any_error(e))))?;
+                SledLogStore::deserialize_entry_at(&key, &value).map_err(Box::new)
+            });
         Ok((committed, entries))
     }
 
@@ -1495,23 +1494,18 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
         &mut self,
         committed: Option<LogId<u64>>,
     ) -> Result<(), StorageError<u64>> {
-        // W1.19b: persist + fsync so an OS crash between save_committed and
-        // the next vote does not lose the committed marker. sled flushes
-        // its WAL on drop, but in a hard-crash scenario the in-memory
-        // index would be lost; an explicit flush turns this insert into a
-        // durability barrier.
+        // A hint, written without an fsync of its own (W1.19b had one).
+        // openraft awaits this call in its core loop before every apply, so
+        // a flush here put a full sled flush in front of every commit advance
+        // (forge t_deafd7c4). Durability lives in the log append: an entry is
+        // reported flushed only once it is on disk. The marker reaches disk
+        // with the next append's flush. After a crash it may lag the log or
+        // be missing, which is safe: openraft raises the commit index to
+        // last_applied and the leader re-commits the rest, and incarnation
+        // recovery reads the durable log, not the marker
+        // (`CommittedLogReader::committed_entries_from`; test
+        // a_stale_or_missing_committed_marker_does_not_block_wal_recovery).
         Self::save_meta(&self.meta, META_COMMITTED, &committed)?;
-        let meta = self.meta.clone();
-        ferrosa_net::task_pool::TaskPool::current("raft-log-store")
-            .spawn_blocking(move || -> Result<(), Box<StorageIOError<u64>>> {
-                meta.flush()
-                    .map_err(|e| Box::new(StorageIOError::write(to_any_error(e))))?;
-                Ok(())
-            })
-            .await
-            .await
-            .map_err(|e| StorageIOError::write(to_any_error(e)))?
-            .map_err(|e| *e)?;
         Ok(())
     }
 
@@ -2626,14 +2620,13 @@ mod tests {
         assert!(counts.backup_path.as_ref().is_some_and(|p| p.exists()));
     }
 
-    /// W1.19b: save_committed must flush the meta tree so the committed
-    /// marker survives an OS crash between save and the next vote. We
-    /// simulate the durability barrier by saving the marker, then dropping
-    /// and reopening the store, and asserting the marker round-trips. (A
-    /// stronger crash-injection test would require process kill; this is
-    /// the strongest test feasible without that infra.)
+    /// The committed marker round-trips across a clean close and reopen.
+    /// It is a hint with no fsync of its own (forge t_deafd7c4): crash
+    /// safety comes from the durable log, which
+    /// `a_stale_or_missing_committed_marker_does_not_block_wal_recovery`
+    /// (state_machine.rs) pins.
     #[tokio::test]
-    async fn save_committed_flushes() {
+    async fn save_committed_round_trips_across_a_clean_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let committed = Some(LogId::new(CommittedLeaderId::new(11, 0), 42));
 
@@ -2644,8 +2637,7 @@ mod tests {
             )
             .await
             .unwrap();
-            // Drop without an extra db.flush() — save_committed must have
-            // flushed the meta tree itself.
+            // A clean drop: sled flushes everything on close.
         }
 
         // Reopen and read back.
@@ -2656,10 +2648,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            read_back, committed,
-            "save_committed must persist + flush before returning"
-        );
+        assert_eq!(read_back, committed, "the marker survives a clean reopen");
     }
 
     /// W1.20: `purge` must offload sled writes to a blocking thread so the

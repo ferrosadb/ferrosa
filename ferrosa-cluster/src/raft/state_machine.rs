@@ -10492,12 +10492,69 @@ mod tests {
         drop(fixture.dir);
     }
 
-    /// Negative control: if the committed log stops BEFORE the CREATE that
+    /// ferrosa-memory-private #287/#288 (forge t_deafd7c4): the committed
+    /// marker is written without an fsync of its own, so after a crash it can
+    /// lag the durable log, or be missing. Recovery is WAL replay: entry 4
+    /// is in the durable log and the engine holds the incarnation it minted,
+    /// which proves entry 4 was applied and so committed. A lagging or
+    /// missing marker must not turn that proof into a refusal.
+    ///
+    /// RED on the marker-bounded reader: both cases refused with "the
+    /// committed log through ... never creates agent_memory.intentions".
+    #[tokio::test]
+    async fn a_stale_or_missing_committed_marker_does_not_block_wal_recovery() {
+        for marker in [Some(3), Some(1), None] {
+            let fixture = replaced_after_snapshot(marker.unwrap_or(0)).await;
+            let mut restarted = restart(&fixture);
+            let recovered = restarted.recover_from_persisted_snapshot();
+            assert!(
+                matches!(recovered, Ok(true)),
+                "marker {marker:?}: the durable log proves entry 4 applied; got {recovered:?}"
+            );
+            assert_eq!(
+                restarted.last_applied.map(|id| id.index),
+                Some(4),
+                "marker {marker:?}: metadata rolls forward to the CREATE that minted the \
+                 on-disk incarnation, folding 2..=4 once, with no physical effects replayed"
+            );
+            // Entry 5 is applied exactly once, by the ordinary replay.
+            restarted
+                .apply(vec![make_entry(
+                    1,
+                    5,
+                    RaftOp::CreateTable(Box::new(simple_table(
+                        "agent_memory",
+                        "after_replacement",
+                    ))),
+                )])
+                .await
+                .unwrap();
+            assert_eq!(restarted.last_applied.map(|id| id.index), Some(5));
+            assert!(restarted.apply_failure.is_none());
+            assert!(
+                fixture
+                    .engine
+                    .read(&fixture.table, &fixture.key)
+                    .unwrap()
+                    .is_some(),
+                "marker {marker:?}: the row acknowledged into the new incarnation survives"
+            );
+        }
+    }
+
+    /// Negative control: if the durable log stops BEFORE the CREATE that
     /// minted the on-disk incarnation, nothing proves the order, so startup
-    /// must keep refusing and must not touch the physical data.
+    /// must keep refusing and must not touch the physical data. (The log
+    /// itself must end there: the marker is only a hint, see the test above.)
     #[tokio::test]
     async fn committed_log_that_never_creates_the_local_incarnation_still_refuses() {
         let fixture = replaced_after_snapshot(3).await;
+        for index in [4, 5] {
+            fixture
+                .log
+                .remove_entry_for_test(index)
+                .expect("the log ends at entry 3");
+        }
         let mut restarted = restart(&fixture);
 
         let error = restarted
