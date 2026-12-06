@@ -147,6 +147,11 @@ impl SessionCore {
                 node_id, clock, peers, applier, resolve,
             )
             .with_local_accord_state_slot(&self.accord_state)
+            // COMMIT returns the rows a transaction read (CL-92), read from
+            // this node's storage at the transaction's snapshot.
+            .with_row_reader(Arc::new(ferrosa_cluster::accord::EngineStorageReader::new(
+                self.engine.clone(),
+            )))
             // Table-level tombstones (TRUNCATE) are replicated to EVERY serving
             // node at ConsistencyLevel::All — not routed by the reserved key's
             // token to its RF subset — so the marker reaches nodes that key's
