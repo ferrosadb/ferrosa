@@ -368,8 +368,7 @@ impl GroupFlusher {
     /// Queue `durable` behind the next flush. Blocks while the queue is full,
     /// so call it from a blocking-pool thread.
     fn submit(&self, db: sled::Db, durable: Box<dyn FnOnce(std::io::Result<()>) + Send>) {
-        if let Err(std::sync::mpsc::SendError(request)) =
-            self.tx.send(FlushRequest { db, durable })
+        if let Err(std::sync::mpsc::SendError(request)) = self.tx.send(FlushRequest { db, durable })
         {
             (request.durable)(Err(std::io::Error::other(
                 "raft log flusher thread is gone; the append is not durable",
@@ -848,7 +847,9 @@ impl SledLogStore {
         let batch = match Self::batch_of(entries) {
             Ok(batch) => batch,
             Err(e) => {
-                durable(Err(std::io::Error::other(format!("log append failed: {e}"))));
+                durable(Err(std::io::Error::other(format!(
+                    "log append failed: {e}"
+                ))));
                 return Err(e);
             }
         };
@@ -862,7 +863,9 @@ impl SledLogStore {
         ferrosa_net::task_pool::TaskPool::current("raft-log-store")
             .spawn_blocking(move || -> Result<(), Box<StorageIOError<u64>>> {
                 if let Err(e) = log.apply_batch(batch) {
-                    durable(Err(std::io::Error::other(format!("log append failed: {e}"))));
+                    durable(Err(std::io::Error::other(format!(
+                        "log append failed: {e}"
+                    ))));
                     return Err(Box::new(StorageIOError::write_logs(to_any_error(e))));
                 }
                 flusher.submit(db, durable);
@@ -1815,7 +1818,10 @@ mod tests {
         // among them) get a chance to write anything more.
         child.kill().expect("kill the crash child");
         let status = child.wait().expect("reap the crash child");
-        assert!(reported, "the child exited without reporting durability: {status}");
+        assert!(
+            reported,
+            "the child exited without reporting durability: {status}"
+        );
 
         let store = SledLogStore::new(dir.path()).expect("reopen after the crash");
         let present: Vec<u64> = (1..=CRASH_ENTRIES)
