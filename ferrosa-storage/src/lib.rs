@@ -41,6 +41,7 @@ mod legacy_ns_compat_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod legacy_ns_fixtures;
 pub(crate) mod lockfree;
+pub mod maintenance_jitter;
 pub mod manifest;
 pub mod memtable;
 pub mod merge;

@@ -110,43 +110,101 @@ pub(crate) type SharedReaderPool<R> =
 /// difference: it is `O(total)` on the old code and `O(sources)` on the new.
 #[cfg(test)]
 pub(crate) mod inflight {
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
-    static PEAK: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Default)]
+    struct Counters {
+        live: AtomicUsize,
+        peak: AtomicUsize,
+    }
 
-    /// Reset both counters; call at the start of a measured region.
+    thread_local! {
+        // Each synchronous measurement owns an epoch. Guards retain that epoch
+        // even when moved to another thread or dropped after a later reset.
+        static CURRENT: RefCell<Arc<Counters>> = RefCell::new(Arc::default());
+    }
+
+    /// Begin an isolated measured region on this thread.
     pub(crate) fn reset() {
-        LIVE.store(0, Ordering::SeqCst);
-        PEAK.store(0, Ordering::SeqCst);
+        CURRENT.with(|current| *current.borrow_mut() = Arc::default());
     }
 
     /// High-water mark of simultaneously-materialised partitions since `reset`.
     pub(crate) fn peak() -> usize {
-        PEAK.load(Ordering::SeqCst)
-    }
-
-    fn add(n: usize) {
-        let live = LIVE.fetch_add(n, Ordering::SeqCst) + n;
-        PEAK.fetch_max(live, Ordering::SeqCst);
-    }
-
-    fn sub(n: usize) {
-        LIVE.fetch_sub(n, Ordering::SeqCst);
+        CURRENT.with(|current| current.borrow().peak.load(Ordering::SeqCst))
     }
 
     /// RAII token: `count` partitions are live for as long as it is held.
-    pub(crate) struct Guard(usize);
+    pub(crate) struct Guard {
+        count: usize,
+        counters: Arc<Counters>,
+    }
     impl Guard {
         pub(crate) fn new(count: usize) -> Self {
-            add(count);
-            Guard(count)
+            let counters = CURRENT.with(|current| Arc::clone(&current.borrow()));
+            let live = counters.live.fetch_add(count, Ordering::SeqCst) + count;
+            counters.peak.fetch_max(live, Ordering::SeqCst);
+            Guard { count, counters }
         }
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            sub(self.0);
+            self.counters.live.fetch_sub(self.count, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn inflight_tracking_isolated_between_threads() {
+        reset();
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                let _foreign = Guard::new(10_000);
+                ready_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            ready_rx.recv().unwrap();
+            let _local = Guard::new(2);
+            let observed = peak();
+            release_tx.send(()).unwrap();
+            assert_eq!(
+                observed, 2,
+                "another test's partitions polluted this measurement"
+            );
+        });
+    }
+
+    #[test]
+    fn inflight_reset_keeps_old_guards_in_their_measurement() {
+        reset();
+        let old = Guard::new(10_000);
+        reset();
+        let _first = Guard::new(1);
+        assert_eq!(peak(), 1);
+        drop(old);
+        let _second = Guard::new(1);
+        assert_eq!(
+            peak(),
+            2,
+            "dropping an old guard corrupted the new measurement"
+        );
+    }
+
+    #[test]
+    fn inflight_guard_moved_to_another_thread_releases_its_original_counter() {
+        reset();
+        let guard = Guard::new(3);
+        std::thread::spawn(move || drop(guard)).join().unwrap();
+        assert_eq!(peak(), 3);
+        let _next = Guard::new(4);
+        assert_eq!(
+            peak(),
+            4,
+            "cross-thread drop must release the original epoch"
+        );
     }
 }
 
@@ -294,6 +352,10 @@ pub(crate) struct SstableDescriptor {
     /// does not reset it. Planning runs over every SSTable on every pass, so
     /// it reports a change of state, never the state itself (t_c14245f9).
     planning_report: Arc<std::sync::atomic::AtomicU8>,
+    /// Successful immutable-generation tombstone probe, including known absence.
+    /// Shared by view clones; a new descriptor starts unresolved. Failures are
+    /// never memoized, and callers must check quarantine before consulting it.
+    cached_table_deletion: Arc<std::sync::OnceLock<DeletionTime>>,
 }
 
 /// Compaction planning's view of one generation's local components, as stored
@@ -375,6 +437,30 @@ static LEGACY_NS_WRITE_SEEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 impl SstableDescriptor {
+    /// Resolve an immutable generation's table deletion, including known absence.
+    fn table_deletion_with(
+        &self,
+        enabled: &std::sync::atomic::AtomicBool,
+        read: impl FnOnce() -> Result<DeletionTime>,
+    ) -> Result<DeletionTime> {
+        use std::sync::atomic::Ordering;
+        let may_cache = enabled.load(Ordering::Acquire);
+        if !may_cache {
+            return read();
+        }
+        let deletion = match self.cached_table_deletion.get() {
+            Some(&deletion) => deletion,
+            None => read()?,
+        };
+        if !enabled.load(Ordering::Acquire) {
+            return Err(ferrosa_common::Error::InvalidData(
+                "table-deletion memo invalidated during probe; retry view".into(),
+            ));
+        }
+        let _ = self.cached_table_deletion.set(deletion);
+        Ok(deletion)
+    }
+
     /// Build a descriptor from a live reader, capturing key/token bounds from
     /// the index footer. The bounds use the same decode precedent as compaction
     /// metadata: byte-comparable decode of the smallest/largest key bytes, with
@@ -437,6 +523,7 @@ impl SstableDescriptor {
             max_timestamp: header.max_timestamp,
             partition_count: reader.key_count(),
             legacy_format,
+            cached_table_deletion: Arc::new(std::sync::OnceLock::new()),
             planning_report: Arc::new(std::sync::atomic::AtomicU8::new(
                 PlanningComponents::Local as u8,
             )),
@@ -790,6 +877,10 @@ pub struct TableStore<F: FlushTarget> {
     last_flush_indexes: ArcSwap<Vec<String>>,
     /// Counter of SSTable read errors during get_partition.
     pub sstable_read_errors: std::sync::atomic::AtomicU64,
+    /// Same-generation recovery can replace contents held by old StoreViews.
+    /// Disable all immutable deletion memos permanently before quarantine or
+    /// recovery; old and current views then use the original uncached probe.
+    table_deletion_memo_enabled: std::sync::atomic::AtomicBool,
     /// Partitions a flush found changed in its frozen memtable after the
     /// snapshot. The sealed write gate makes this impossible; non-zero means
     /// admission is broken (see `TableStore::write`).
@@ -3709,6 +3800,7 @@ impl<F: FlushTarget> TableStore<F> {
                 "vector sidecar builds in flight",
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
+            table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool: Arc::new(crate::reader_pool::ReaderPool::new(
@@ -3926,6 +4018,7 @@ impl<F: FlushTarget> TableStore<F> {
                 "vector sidecar builds in flight",
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
+            table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool,
@@ -4022,6 +4115,7 @@ impl<F: FlushTarget> TableStore<F> {
                 "vector sidecar builds in flight",
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
+            table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool,
@@ -4377,6 +4471,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// generation leaves the view (FMEA ST-56). What it buys is that those
     /// reads fail fast instead of re-opening the file on each attempt.
     fn quarantine_sstable(&self, corrupt: &CorruptSstableId) -> bool {
+        self.table_deletion_memo_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
         let inserted = match self.quarantined_sstables.insert(&corrupt.gen) {
             Ok(inserted) => inserted,
             Err(e) => {
@@ -4447,6 +4543,8 @@ impl<F: FlushTarget> TableStore<F> {
         reader: Arc<SSTableReader<F::Reader>>,
         sidecars: HashMap<String, SidecarReader>,
     ) -> bool {
+        self.table_deletion_memo_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
         let desc = SstableDescriptor::from_reader(gen.to_string(), generation_dir.clone(), &reader);
         self.seed_reader(&desc, reader);
         let sidecars = Arc::new(sidecars);
@@ -4501,6 +4599,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// leaves the quarantine set and the negative open cache, so the next read
     /// probes it for real. Returns whether it was quarantined.
     pub fn resolve_sstable_quarantine(&self, gen: &str) -> bool {
+        self.table_deletion_memo_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
         self.missing_sstables.forget(gen);
         match self.quarantined_sstables.remove(gen) {
             Ok(removed) => removed,
@@ -4568,14 +4668,14 @@ impl<F: FlushTarget> TableStore<F> {
         &self,
         guard: &StoreView,
     ) -> Result<(DeletionTime, Option<CorruptSstableId>)> {
-        let key = crate::table_tombstone::table_tombstone_key();
+        let key = crate::table_tombstone::table_tombstone_key_ref();
         let mut best = DeletionTime::LIVE;
         let mut corrupt: Option<CorruptSstableId> = None;
-        if let Some(p) = guard.active.get(&key)? {
+        if let Some(p) = guard.active.get(key)? {
             best = crate::table_tombstone::newest_deletion(best, p.deletion);
         }
         for sealed in guard.flushing.iter() {
-            if let Some(p) = sealed.memtable.get(&key)? {
+            if let Some(p) = sealed.memtable.get(key)? {
                 best = crate::table_tombstone::newest_deletion(best, p.deletion);
             }
         }
@@ -4591,26 +4691,28 @@ impl<F: FlushTarget> TableStore<F> {
                 corrupt.get_or_insert_with(|| CorruptSstableId::from_descriptor(desc));
                 continue;
             }
-            let reader = match self.open_reader(desc) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.unreadable_sstable("table_tombstone", "open", desc, &e);
-                    corrupt.get_or_insert_with(|| CorruptSstableId::from_descriptor(desc));
-                    continue;
+            let deletion = desc.table_deletion_with(&self.table_deletion_memo_enabled, || {
+                let reader = self.open_reader(desc).inspect_err(|e| {
+                    self.unreadable_sstable("table_tombstone", "open", desc, e);
+                })?;
+                if !reader.may_contain_key(key) {
+                    return Ok(DeletionTime::LIVE);
                 }
-            };
-            if !reader.may_contain_key(&key) {
-                continue;
-            }
-            match reader.get_partition(&key) {
-                Ok(Some(p)) => best = crate::table_tombstone::newest_deletion(best, p.deletion),
-                Ok(None) => {}
-                Err(e) => {
-                    self.unreadable_sstable("table_tombstone", "read", desc, &e);
+                reader
+                    .get_partition(key)
+                    .map(|partition| partition.map_or(DeletionTime::LIVE, |p| p.deletion))
+                    .inspect_err(|e| {
+                        self.unreadable_sstable("table_tombstone", "read", desc, e);
+                    })
+            });
+            match deletion {
+                Ok(deletion) => best = crate::table_tombstone::newest_deletion(best, deletion),
+                Err(_) => {
                     corrupt.get_or_insert_with(|| CorruptSstableId::from_descriptor(desc));
                 }
             }
         }
+
         Ok((best, corrupt))
     }
 
@@ -12350,6 +12452,168 @@ mod tests {
             .expect("read")
             .map(|partition| partition.rows)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn immutable_table_deletion_probe_is_reused_and_failures_are_not_cached() {
+        let store = test_store();
+        write_table_tombstone(&store, 200);
+        store.flush().unwrap();
+        let view = store.view.load_full();
+        let desc = &view.sstables[0];
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        assert!(desc
+            .table_deletion_with(&enabled, || Err(ferrosa_common::Error::InvalidData(
+                "transient read failure".into()
+            )))
+            .is_err());
+        let calls = std::cell::Cell::new(0);
+        let marker = DeletionTime::new(200, 1_700_000_000);
+        let read = || {
+            calls.set(calls.get() + 1);
+            Ok(marker)
+        };
+        assert_eq!(desc.table_deletion_with(&enabled, read).unwrap(), marker);
+        assert_eq!(
+            desc.clone().table_deletion_with(&enabled, read).unwrap(),
+            marker
+        );
+        assert_eq!(
+            calls.get(),
+            1,
+            "immutable generation must probe only once across cloned views"
+        );
+    }
+
+    #[test]
+    fn table_deletion_memo_does_not_hide_new_memtable_markers_or_quarantine() {
+        let store = test_store();
+        write_table_tombstone(&store, 200);
+        store.flush().unwrap();
+        let view = store.view.load_full();
+        assert_eq!(
+            store.table_deletion(&view).unwrap().0.marked_for_delete_at,
+            200
+        );
+        let desc = &view.sstables[0];
+        assert_eq!(
+            desc.cached_table_deletion
+                .get()
+                .unwrap()
+                .marked_for_delete_at,
+            200
+        );
+        write_table_tombstone(&store, 300);
+        assert_eq!(
+            store.table_deletion(&view).unwrap().0.marked_for_delete_at,
+            300,
+            "live memtable must be consulted even with a primed immutable cache"
+        );
+        assert!(store.quarantine_sstable(&CorruptSstableId::from_descriptor(desc)));
+        assert!(
+            store.table_deletion(&view).unwrap().1.is_some(),
+            "memo must never bypass quarantine"
+        );
+    }
+
+    #[test]
+    fn new_generation_gets_a_fresh_table_deletion_memo() {
+        let store = test_store();
+        write_table_tombstone(&store, 200);
+        store.flush().unwrap();
+        let old = store.view.load_full();
+        store.table_deletion(&old).unwrap();
+        write_table_tombstone(&store, 300);
+        store.flush().unwrap();
+        let current = store.view.load_full();
+        assert_eq!(
+            store
+                .table_deletion(&current)
+                .unwrap()
+                .0
+                .marked_for_delete_at,
+            300
+        );
+        assert_eq!(
+            old.sstables[0]
+                .cached_table_deletion
+                .get()
+                .unwrap()
+                .marked_for_delete_at,
+            200
+        );
+        assert!(current.sstables.iter().any(|desc| desc
+            .cached_table_deletion
+            .get()
+            .is_some_and(|d| d.marked_for_delete_at == 300)));
+    }
+
+    #[test]
+    fn invalidation_during_a_cold_probe_never_publishes_a_result() {
+        let store = test_store();
+        write_table_tombstone(&store, 200);
+        store.flush().unwrap();
+        let view = store.view.load_full();
+        let desc = &view.sstables[0];
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        let result = desc.table_deletion_with(&enabled, || {
+            enabled.store(false, std::sync::atomic::Ordering::Release);
+            Ok(DeletionTime::new(200, 1))
+        });
+        assert!(result.is_err());
+        assert!(desc.cached_table_deletion.get().is_none());
+        assert_eq!(
+            desc.table_deletion_with(&enabled, || Ok(DeletionTime::new(300, 1)))
+                .unwrap()
+                .marked_for_delete_at,
+            300
+        );
+        assert!(desc.cached_table_deletion.get().is_none());
+    }
+
+    #[test]
+    fn same_generation_recovery_bypasses_memo_in_held_and_current_views() {
+        let store = test_store();
+        write_table_tombstone(&store, 200);
+        store.flush().unwrap();
+        let held = store.view.load_full();
+        assert_eq!(
+            store.table_deletion(&held).unwrap().0.marked_for_delete_at,
+            200
+        );
+        let desc = &held.sstables[0];
+        let replacement = Partition {
+            key: crate::table_tombstone::table_tombstone_key(),
+            deletion: DeletionTime::new(300, 1_700_000_000),
+            static_row: None,
+            rows: vec![],
+        };
+        let reader = Arc::new(sstable_reader_from_partitions(
+            &test_schema(),
+            &[replacement],
+            None,
+        ));
+        assert!(store.install_recovered_generation(
+            &desc.gen,
+            desc.dir.clone(),
+            reader,
+            HashMap::new()
+        ));
+        assert!(!store
+            .table_deletion_memo_enabled
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            store.table_deletion(&held).unwrap().0.marked_for_delete_at,
+            300
+        );
+        assert_eq!(
+            store
+                .table_deletion(&store.view.load())
+                .unwrap()
+                .0
+                .marked_for_delete_at,
+            300
+        );
     }
 
     /// I. IMMEDIATE LOGICAL EFFECT: a row written before the truncate is invisible

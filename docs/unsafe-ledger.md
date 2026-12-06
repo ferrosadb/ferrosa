@@ -33,7 +33,7 @@ The rule itself, and the definition of evidence, is `docs/unsafe-policy.md`.
 
 | Scope | Sites |
 | --- | --- |
-| Production code (`src/`, outside `#[cfg(test)]`) | **61** |
+| Production code (`src/`, outside `#[cfg(test)]`) | **71** |
 | `#[cfg(test)]` modules inside `src/` | 65 |
 | `tests/` and `examples/` | 299 |
 | WASM example bindings (`examples/**/src/`) | 58 |
@@ -55,6 +55,8 @@ Production sites by crate:
 | `ferrosa-sstable/src/dio_align.rs` | 1 | `SYS_statx` for `STATX_DIOALIGN` | the fd is open across the call and the out-param is only read when the syscall returns 0 (the zero buffer is now a safe literal, not `mem::zeroed`) | queued |
 | `ferrosa-storage/src/write_set_spill.rs` | 2 | `memmap2::Mmap` | the file is never truncated or written while mapped | audited |
 | `ferrosa-storage/src/flush.rs` | 2 | `memmap2::Mmap`, `posix_fadvise` | same, plus the fd is valid for the call | mapping audited, `fadvise` queued |
+| `ferrosa-sstable/src/resident_cache/aligned.rs` | 5 | Anonymous mmap, aligned range ownership, munmap/madvise | prefix/suffix trimming advances the owned descriptor only after success; Drop owns every remaining range; native-page validation and arena Arc leases preserve lifetime | mechanism reviewed; native alignment/overflow tests; Miri exercises substitute backing, not syscalls |
+| `ferrosa-sstable/src/resident_cache/arena.rs` | 5 | Native arena allocator, disjoint write leases and immutable read pins | non-Clone write/free tokens own disjoint slots; freeze publishes a read pin; only the final reader recycles, and every lease retains the mapping Arc | mechanism reviewed; disjointness/reuse/retirement tests and Miri |
 | `ferrosa-sstable/src/io.rs` | 1 | `memmap2::Mmap` | the file is never truncated or written while mapped | audited |
 | `ferrosa-storage/src/index/sidecar.rs` | 1 | `memmap2::Mmap` | same | audited |
 | `ferrosa-storage/src/write_set_stage.rs` | 1 | `memmap2::Mmap` | same | audited |

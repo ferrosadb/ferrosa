@@ -155,7 +155,10 @@ fn overlapping_metadata() -> Vec<crate::compaction::metadata::SSTableMetadata> {
     let mut metadata = Vec::new();
     for (i, size) in sizes.iter().enumerate() {
         for span in [1i64, 1_000_000, i64::MAX / 4, i64::MAX - 1] {
-            let base = (i as i64 * 7).saturating_add(span);
+            // Every size tier needs actual overlap for the ordinary-planner
+            // positive control. Varying the start by `span` made the four
+            // files within each tier disjoint despite this fixture's name.
+            let base = (i as i64 * 7).saturating_add(1);
             metadata.push(crate::compaction::metadata::SSTableMetadata {
                 id: format!("gen-{i}-{span}"),
                 path: std::path::PathBuf::from(format!("/tmp/gen-{i}-{span}")),

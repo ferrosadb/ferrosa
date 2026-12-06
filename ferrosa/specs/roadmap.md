@@ -85,3 +85,15 @@ The CQL wiring acceptance test writes compressed and plain tables through a real
 CQL routing and `system_views.table_access` share one `Arc<TableAccessTracker>`
 created by the binary. The counters describe routed CQL reads/writes, including
 prepared statements; they do not represent every protocol or physical disk I/O.
+
+## Seeded maintenance dispersion
+
+Server startup attaches a host-ID-derived immutable policy after new/replay/
+restore construction. Soft per-table flush thresholds and routine background
+phases use reproducible offsets, controlled by
+`FERROSA_MAINTENANCE_JITTER_PERCENT` (default 10, zero disables) and optional
+`FERROSA_MAINTENANCE_JITTER_SEED`. Existing engine config literals are unchanged.
+Per-row scheduling uses only a precomputed atomic threshold. Hard memory/WAL
+pressure and explicit durability operations bypass offsets; routine intervals
+skip missed ticks. Offset arithmetic and pressure bypass have focused tests;
+throughput, p99, backlog and memory effects require matched load validation.

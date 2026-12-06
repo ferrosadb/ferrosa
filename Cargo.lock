@@ -2852,6 +2852,7 @@ version = "0.39.0"
 dependencies = [
  "arc-swap",
  "crc32fast",
+ "criterion",
  "crossbeam-channel",
  "ferrosa-common",
  "libc",
@@ -2875,6 +2876,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "crc32fast",
+ "criterion",
  "crossbeam-channel",
  "crossbeam-skiplist",
  "dashmap",

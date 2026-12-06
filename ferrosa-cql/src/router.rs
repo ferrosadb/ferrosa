@@ -5906,7 +5906,17 @@ pub async fn route_prepared_select_fast(
     s: &SelectStatement,
     bound_terms: &[Term],
 ) -> Option<Result<RouteResult, CqlError>> {
-    let outcome = route_prepared_select_fast_inner(state, ctx, s, bound_terms).await?;
+    route_prepared_select_fast_with_id(state, ctx, s, bound_terms, None).await
+}
+
+async fn route_prepared_select_fast_with_id(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    s: &SelectStatement,
+    bound_terms: &[Term],
+    id: Option<&[u8; 16]>,
+) -> Option<Result<RouteResult, CqlError>> {
+    let outcome = route_prepared_select_fast_inner(state, ctx, s, bound_terms, id).await?;
     // A corrupt stored cell names its table (CQL-Tcf7ca2cc).
     Some(outcome.map_err(|e| {
         let ks = s
@@ -5918,11 +5928,23 @@ pub async fn route_prepared_select_fast(
     }))
 }
 
+/// Prepared EXECUTE entry point retaining immutable storage mappings by plan ID.
+pub(crate) async fn route_prepared_select_fast_cached(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    s: &SelectStatement,
+    bound_terms: &[Term],
+    id: &[u8; 16],
+) -> Option<Result<RouteResult, CqlError>> {
+    route_prepared_select_fast_with_id(state, ctx, s, bound_terms, Some(id)).await
+}
+
 async fn route_prepared_select_fast_inner(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
     bound_terms: &[Term],
+    prepared_id: Option<&[u8; 16]>,
 ) -> Option<Result<RouteResult, CqlError>> {
     // `allow_filtering` is deliberately NOT disqualifying.
     //
@@ -6015,6 +6037,20 @@ async fn route_prepared_select_fast_inner(
             BorrowedResource::Table(ks, &s.table),
         )?;
 
+        // Reuse only schema-derived mappings. Visibility, authorization, bound
+        // values, and the partition itself are still evaluated for every request.
+        let layout = prepared_id
+            .and_then(|id| state.prepared_cache.select_layout(id, &snap, ks, &s.table))
+            .unwrap_or_else(|| {
+                let layout = Arc::new(crate::prepared::SelectStorageLayout::new(&snap, table_meta));
+                if let Some(id) = prepared_id {
+                    state
+                        .prepared_cache
+                        .cache_select_layout(*id, Arc::clone(&layout));
+                }
+                layout
+            });
+
         let mut bind_idx = 0usize;
         let mut pk_values_by_position: Vec<(i32, CqlValue)> =
             Vec::with_capacity(table_meta.partition_key.len());
@@ -6082,23 +6118,15 @@ async fn route_prepared_select_fast_inner(
             let body =
                 result::encode_rows_raw_with_writer(&col_names, &col_types, ks, &s.table, |emit| {
                     if let Some(partition) = partition.as_ref() {
-                        let pk_indices: Vec<usize> = table_meta
-                            .partition_key
-                            .iter()
-                            .filter_map(|name| table_meta.columns.get_index_of(name))
-                            .collect();
-                        let ck_indices: Vec<usize> = table_meta
-                            .clustering_key
-                            .iter()
-                            .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
-                            .collect();
-                        let storage_to_table = storage_to_table_indices(table_meta);
+                        let pk_indices = &layout.pk_indices;
+                        let ck_indices = &layout.ck_indices;
+                        let storage_to_table = &layout.storage_to_table;
                         bridge::write_partition_raw_rows_with_storage_mapping(
                             partition,
                             col_names.len(),
-                            &pk_indices,
-                            &ck_indices,
-                            &storage_to_table,
+                            pk_indices,
+                            ck_indices,
+                            storage_to_table,
                             emit,
                         );
                     }
@@ -6114,8 +6142,8 @@ async fn route_prepared_select_fast_inner(
         // (collection/UDT/vector) columns are projection barriers — those queries
         // fall through to the decoding path below rather than mix encodings.
         if let Some(partition) = partition.as_ref() {
-            let full_names: Vec<String> = table_meta.columns.keys().cloned().collect();
-            let projection = bridge::column_projection(&full_names, &col_names);
+            let full_names = &layout.full_names;
+            let projection = bridge::column_projection(full_names, &col_names);
             let mut projected: Vec<usize> = Vec::with_capacity(projection.len());
             let mut all_raw = true;
             for slot in &projection {
@@ -6137,17 +6165,9 @@ async fn route_prepared_select_fast_inner(
 
             if all_raw {
                 let take = limit.unwrap_or(i32::MAX).max(0) as usize;
-                let pk_indices: Vec<usize> = table_meta
-                    .partition_key
-                    .iter()
-                    .filter_map(|name| table_meta.columns.get_index_of(name))
-                    .collect();
-                let ck_indices: Vec<usize> = table_meta
-                    .clustering_key
-                    .iter()
-                    .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
-                    .collect();
-                let storage_to_table = storage_to_table_indices(table_meta);
+                let pk_indices = &layout.pk_indices;
+                let ck_indices = &layout.ck_indices;
+                let storage_to_table = &layout.storage_to_table;
                 let body = result::encode_rows_raw_with_writer(
                     &col_names,
                     &col_types,
@@ -6158,9 +6178,9 @@ async fn route_prepared_select_fast_inner(
                         bridge::write_partition_raw_rows_projected(
                             partition,
                             full_names.len(),
-                            &pk_indices,
-                            &ck_indices,
-                            &storage_to_table,
+                            pk_indices,
+                            ck_indices,
+                            storage_to_table,
                             &projected,
                             |row| {
                                 if emitted < take {
@@ -6178,32 +6198,24 @@ async fn route_prepared_select_fast_inner(
         }
 
         let rows = if let Some(partition) = partition {
-            let all_col_names: Vec<String> = table_meta.columns.keys().cloned().collect();
+            let all_col_names = &layout.full_names;
             let all_col_types: Vec<CqlType> = table_meta
                 .columns
                 .values()
                 .map(|c| resolve_col_type(&c.column_type, ks, &state.schema))
                 .collect::<Result<Vec<_>, _>>()?;
-            let pk_indices: Vec<usize> = table_meta
-                .partition_key
-                .iter()
-                .filter_map(|name| table_meta.columns.get_index_of(name))
-                .collect();
-            let ck_indices: Vec<usize> = table_meta
-                .clustering_key
-                .iter()
-                .filter_map(|(name, _)| table_meta.columns.get_index_of(name))
-                .collect();
-            let storage_to_table = storage_to_table_indices(table_meta);
+            let pk_indices = &layout.pk_indices;
+            let ck_indices = &layout.ck_indices;
+            let storage_to_table = &layout.storage_to_table;
             let rows = bridge::partition_to_rows_with_storage_mapping(
                 &partition,
-                &all_col_names,
+                all_col_names,
                 &all_col_types,
-                &pk_indices,
-                &ck_indices,
-                &storage_to_table,
+                pk_indices,
+                ck_indices,
+                storage_to_table,
             )?;
-            let selected = select_columns(&rows, &all_col_names, &col_names);
+            let selected = select_columns(&rows, all_col_names, &col_names);
             if let Some(limit) = limit {
                 selected.into_iter().take(limit.max(0) as usize).collect()
             } else {
@@ -19203,6 +19215,210 @@ mod tests {
             _ => panic!("expected void result"),
         }
         assert_eq!(state.query_tracker.total_executed(), executed_before + 1);
+    }
+
+    #[tokio::test]
+    async fn prepared_select_storage_layout_projection_and_keyspace_isolation() {
+        let (state, _dir) = setup();
+        let auth = dev_auth();
+        let no_ks = None;
+        let admin = test_ctx(&auth, &no_ks);
+        for ks in ["layouta", "layoutb"] {
+            for cql in [
+                format!("CREATE KEYSPACE {ks} WITH replication = {{'class': 'SimpleStrategy', 'replication_factor': 1}}"),
+                format!("CREATE TABLE {ks}.t (id int PRIMARY KEY, name text, tags list<text>)"),
+                format!("INSERT INTO {ks}.t (id, name, tags) VALUES (7, '{ks}', ['one', 'two'])"),
+            ] {
+                route(&state, &admin, crate::parser::parse(&cql).unwrap()).await.unwrap();
+            }
+        }
+        for query in [
+            "SELECT name, id, name FROM t WHERE id = ?",
+            "SELECT tags, name FROM t WHERE id = ?",
+        ] {
+            let Statement::Select(select) = crate::parser::parse(query).unwrap() else {
+                panic!("SELECT")
+            };
+            let id = PreparedCache::compute_id(query);
+            let mut previous = None;
+            for ks in ["layouta", "layoutb", "layouta"] {
+                let keyspace = Some(ks.to_owned());
+                let ctx = test_ctx(&auth, &keyspace);
+                let bound = [Term::IntegerLiteral(7)];
+                for _ in 0..2 {
+                    let result =
+                        route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let uncached = route_prepared_select_fast(&state, &ctx, &select, &bound)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    match (result, uncached) {
+                        (RouteResult::Result(body), RouteResult::Result(expected)) => {
+                            assert_eq!(body, expected, "{query} in {ks}");
+                            if let Some((old_ks, old_body)) = previous.as_ref() {
+                                if *old_ks != ks {
+                                    assert_ne!(&body, old_body, "keyspaces have distinct values");
+                                }
+                            }
+                            previous = Some((ks, body));
+                        }
+                        _ => panic!("rows"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_select_storage_layout_does_not_cache_authorization() {
+        let (state, _dir) = lwt_authz_fixture().await;
+        let no_ks = None;
+        let reader = role_auth("rw_user");
+        let ctx = test_ctx(&reader, &no_ks);
+        let query = "SELECT v FROM lwtz.t WHERE k = ?";
+        let Statement::Select(select) = crate::parser::parse(query).unwrap() else {
+            panic!("SELECT")
+        };
+        let id = PreparedCache::compute_id(query);
+        let bound = [Term::IntegerLiteral(1)];
+        route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        // Denial with the SAME snapshot must bypass an already warm layout.
+        let denied_role = role_auth("mod_only");
+        let denied_ctx = test_ctx(&denied_role, &no_ks);
+        assert!(
+            route_prepared_select_fast_cached(&state, &denied_ctx, &select, &bound, &id)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let admin_auth = dev_auth();
+        let admin = test_ctx(&admin_auth, &no_ks);
+        route(
+            &state,
+            &admin,
+            crate::parser::parse("REVOKE SELECT ON lwtz.t FROM rw_user").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_select_storage_layout_reuses_and_invalidates() {
+        let (state, _dir) = setup();
+        let current_keyspace = Some("layoutcache".to_owned());
+        let auth = dev_auth();
+        let ctx = test_ctx(&auth, &current_keyspace);
+        for cql in [
+            "CREATE KEYSPACE layoutcache WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
+            "CREATE TABLE layoutcache.t (id int PRIMARY KEY, name text)",
+            "INSERT INTO layoutcache.t (id, name) VALUES (7, 'seven')",
+        ] {
+            route(&state, &ctx, crate::parser::parse(cql).unwrap()).await.unwrap();
+        }
+        let query = "SELECT * FROM t WHERE id = ?";
+        let Statement::Select(select) = crate::parser::parse(query).unwrap() else {
+            panic!("SELECT")
+        };
+        let id = PreparedCache::compute_id(query);
+        let bound = [Term::IntegerLiteral(7)];
+        let first_result = route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let first_body = match first_result {
+            RouteResult::Result(body) => body,
+            _ => panic!("rows"),
+        };
+        let uncached = route_prepared_select_fast(&state, &ctx, &select, &bound)
+            .await
+            .unwrap()
+            .unwrap();
+        match uncached {
+            RouteResult::Result(body) => assert_eq!(body, first_body),
+            _ => panic!("rows"),
+        }
+        let snapshot = state.schema.snapshot();
+        let first = state
+            .prepared_cache
+            .select_layout(&id, &snapshot, "layoutcache", "t")
+            .expect("cached mapping");
+        route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = state
+            .prepared_cache
+            .select_layout(&id, &snapshot, "layoutcache", "t")
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "execution must borrow the same mappings"
+        );
+        assert!(state
+            .prepared_cache
+            .select_layout(&id, &snapshot, "different", "t")
+            .is_none());
+        assert!(state
+            .prepared_cache
+            .select_layout(&id, &snapshot, "layoutcache", "different")
+            .is_none());
+        route(
+            &state,
+            &ctx,
+            crate::parser::parse("INSERT INTO layoutcache.t (id, name) VALUES (7, 'changed')")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let changed_result = route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        match changed_result {
+            RouteResult::Result(body) => {
+                assert_ne!(body, first_body, "row values must not be cached")
+            }
+            _ => panic!("rows"),
+        }
+        route(
+            &state,
+            &ctx,
+            crate::parser::parse("ALTER TABLE layoutcache.t ADD extra text").unwrap(),
+        )
+        .await
+        .unwrap();
+        let changed = state.schema.snapshot();
+        assert!(state
+            .prepared_cache
+            .select_layout(&id, &changed, "layoutcache", "t")
+            .is_none());
+        route_prepared_select_fast_cached(&state, &ctx, &select, &bound, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let third = state
+            .prepared_cache
+            .select_layout(&id, &changed, "layoutcache", "t")
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(third.full_names.iter().any(|name| name == "extra"));
+        assert_eq!(
+            first.full_names.len(),
+            2,
+            "old borrowers retain their immutable mapping"
+        );
     }
 
     #[tokio::test]

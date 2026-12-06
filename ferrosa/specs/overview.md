@@ -165,3 +165,15 @@ The shutdown-log regression queues all 20,000 lines behind one initial writer
 pause. It retains the 30-second production drain deadline and exact line/ordering
 assertions, avoiding accumulated scheduler rounding from per-line test sleeps.
 The hidden delay environment variable applies once before the first log write.
+
+## Seeded maintenance dispersion
+
+Server startup attaches a host-ID-derived immutable policy after new/replay/
+restore construction. Soft per-table flush thresholds and routine background
+phases use reproducible offsets, controlled by
+`FERROSA_MAINTENANCE_JITTER_PERCENT` (default 10, zero disables) and optional
+`FERROSA_MAINTENANCE_JITTER_SEED`. Existing engine config literals are unchanged.
+Per-row scheduling uses only a precomputed atomic threshold. Hard memory/WAL
+pressure and explicit durability operations bypass offsets; routine intervals
+skip missed ticks. Offset arithmetic and pressure bypass have focused tests;
+throughput, p99, backlog and memory effects require matched load validation.

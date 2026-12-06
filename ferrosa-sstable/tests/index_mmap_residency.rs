@@ -1,6 +1,9 @@
 //! Residency measurement for the SSTable index components (`Partitions.db`,
 //! `Rows.db`) — the file-backed memory class that dominates the coordinator's
 //! COMMIT peak.
+//! Correctness: Explicit buffered, mapped and positional modes return identical bytes; VM controls observe touched mapped pages.
+//! Last revised: 2026-12-04
+//! Last changed: Select mmap explicitly now that small indexes default to shared immutable buffers.
 //!
 //! # Why this test measures the VM map, not the heap
 //!
@@ -39,12 +42,36 @@ use ferrosa_sstable::writer::{SSTableWriter, WriteOptions};
 
 // ── the tunable under test ───────────────────────────────────────────────────
 //
-// The index component is mapped whole when it is small enough to be a "small,
-// hot index" and served through the bounded, fd-cached `pread` path otherwise.
+// Small indexes default to shared immutable buffers; larger indexes map up to
+// the configured ceiling. Residency controls explicitly disable buffering to
+// measure mappings rather than accidentally measuring anonymous buffers.
 // The switch is a byte ceiling read from the environment at open time; it is a
 // streaming BUFFER bound, not a cap: a component larger than it is read in
 // full, never refused and never truncated.
 const INDEX_MMAP_MAX_ENV: &str = "FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES";
+const INDEX_BUFFER_MAX_ENV: &str = "FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES";
+
+struct EnvOverride {
+    name: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvOverride {
+    fn set(name: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(name);
+        std::env::set_var(name, value);
+        Self { name, previous }
+    }
+}
+
+impl Drop for EnvOverride {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.name, value),
+            None => std::env::remove_var(self.name),
+        }
+    }
+}
 
 // `std::env::set_var` races across threads under the libtest harness, so every
 // test that steers the ceiling holds this lock for the whole set-measure span.
@@ -359,28 +386,30 @@ fn read_back_first_key(path: &std::path::Path) -> u64 {
 /// unbounded path": a bound that dropped or refused a component would show up
 /// here as a length or content mismatch.
 #[test]
-fn bounded_and_mapped_readers_return_identical_bytes() {
+fn buffered_positional_and_mapped_readers_return_identical_bytes() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (_dir, partitions, len) = write_sstable(20_000);
     let on_disk = std::fs::read(&partitions).expect("read file");
 
-    let read_all = |env: &str| -> Vec<u8> {
-        std::env::set_var(INDEX_MMAP_MAX_ENV, env);
+    let read_all = |env: &str, buffer_max: &str| -> Vec<u8> {
+        let _limit = EnvOverride::set(INDEX_MMAP_MAX_ENV, env);
+        let _buffer_limit = EnvOverride::set(INDEX_BUFFER_MAX_ENV, buffer_max);
         let reader = FileReadAt::open(&partitions).expect("open");
         let n = reader.len().expect("len");
         assert_eq!(n, len, "the reader must report the whole file length");
         let mut out = vec![0u8; n as usize];
         reader.read_exact_at(&mut out, 0).expect("read all");
-        std::env::remove_var(INDEX_MMAP_MAX_ENV);
         out
     };
 
-    let mapped = read_all(&u64::MAX.to_string()); // ceiling lifted: mmap path
-    let bounded = read_all(&(1024u64).to_string()); // tiny ceiling: pread path
+    let mapped = read_all(&u64::MAX.to_string(), "0");
+    let buffered = read_all(&u64::MAX.to_string(), &u64::MAX.to_string());
+    let bounded = read_all("1024", "0");
 
     assert_eq!(mapped.len(), on_disk.len(), "mapped read length");
     assert_eq!(bounded.len(), on_disk.len(), "bounded read length");
     assert_eq!(mapped, on_disk, "mapped reader must be byte-exact");
+    assert_eq!(buffered, on_disk, "buffered reader must be byte-exact");
     assert_eq!(
         bounded, on_disk,
         "bounded reader must be byte-identical to the unbounded mapping — never truncated"
@@ -402,7 +431,8 @@ fn index_component_residency_is_bounded_by_the_tunable_buffer() {
         "fixture too small to be a bound test: Partitions.db is {len} B, budget {BUDGET_BYTES} B"
     );
 
-    std::env::set_var(INDEX_MMAP_MAX_ENV, BUDGET_BYTES.to_string());
+    let _limit = EnvOverride::set(INDEX_MMAP_MAX_ENV, &BUDGET_BYTES.to_string());
+    let _buffer_limit = EnvOverride::set(INDEX_BUFFER_MAX_ENV, "0");
     read_back_first_key(&partitions); // sanity: bytes are readable in this mode
 
     let reader = FileReadAt::open(&partitions).expect("open for residency");
@@ -412,7 +442,6 @@ fn index_component_residency_is_bounded_by_the_tunable_buffer() {
         "INDEX_RESIDENCY n={N} partitions_db_bytes={len} budget={BUDGET_BYTES} \
          resident={resident} dirtied={dirtied}"
     );
-    std::env::remove_var(INDEX_MMAP_MAX_ENV);
 
     assert!(
         resident <= BUDGET_BYTES,
@@ -460,7 +489,8 @@ fn control_lifting_the_ceiling_maps_the_whole_index_resident() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (_dir, partitions, len) = write_sstable(N);
 
-    std::env::set_var(INDEX_MMAP_MAX_ENV, (u64::MAX).to_string());
+    let _limit = EnvOverride::set(INDEX_MMAP_MAX_ENV, &u64::MAX.to_string());
+    let _buffer_limit = EnvOverride::set(INDEX_BUFFER_MAX_ENV, "0");
     let reader = FileReadAt::open(&partitions).expect("open");
     touch_all(&reader);
     let (resident, dirtied, detail) = vm::residency_detail(&partitions);

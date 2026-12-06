@@ -11,6 +11,7 @@
 //! minimum timestamp, local deletion time, and TTL across all cells, then
 //! builds a [`SerializationHeader`] compatible with the SSTable writer.
 
+//! Last revised: 2026-12-05. Last changed: Retain verified pages and prefer buffered compaction through a tunable shared OS cache.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1748,12 +1749,11 @@ impl FileFlushTarget {
     /// the fault matrix a length comparison and a decode walk both miss.
     ///
     /// Reads in bounded chunks through one reused buffer -- never a
-    /// whole-file `Vec` -- and on Linux advises the kernel to drop the pages
-    /// this verification read just forced into cache, so checking the digest
-    /// does not itself refill the cache the write pump bypasses. An advise
-    /// failure is logged, never silent, and never fails the check: the
-    /// digest comparison is the correctness gate, the fadvise call is only a
-    /// cache hint.
+    /// whole-file `Vec`. By default the verified pages remain available in the
+    /// shared OS page cache for foreground reads and future compaction. The
+    /// `FERROSA_STORAGE_PAGE_CACHE=0` opt-out restores the Linux DONTNEED hint.
+    /// Neither policy changes the digest comparison or publication gate. The
+    /// kernel remains free to reclaim these pages under memory pressure.
     fn verify_staged_data_digest(
         gen: u64,
         paths: &FileComponentPaths,
@@ -1802,7 +1802,9 @@ impl FileFlushTarget {
             }
             hasher.update(&buf[..n]);
         }
-        Self::fadvise_dontneed_after_verification(&file, &data_path);
+        if !crate::runtime_tuning::storage_runtime_tuning().page_cache_enabled {
+            Self::fadvise_dontneed_after_verification(&file, &data_path);
+        }
 
         let actual = hasher.finalize();
         if actual != expected {
@@ -2447,7 +2449,9 @@ impl FileFlushTarget {
 
         #[cfg(test)]
         fsync_probe::note_readback_verified(&tmp_paths.data);
-        if drop_cache_after_verify {
+        if drop_cache_after_verify
+            && !crate::runtime_tuning::storage_runtime_tuning().page_cache_enabled
+        {
             Self::fadvise_deferred_components(
                 &tmp_paths,
                 has_compression_info,
@@ -4495,7 +4499,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_files_fsyncs_every_component_and_directory() {
+    fn page_cache_deferred_publication_preserves_durability_and_cache_policy() {
         // The staged-promotion path (used by compaction) must apply the same
         // durability barrier as flush() -- but verify-before-promote
         // (`publication-safety.md` M2) fsyncs the STAGED `.tmp` bytes before
@@ -4562,8 +4566,7 @@ mod tests {
             .expect("readback completion event");
         let first_fadvise = events
             .iter()
-            .position(|event| matches!(event, fsync_probe::Event::Fadvise(_)))
-            .expect("deferred output cache advice");
+            .position(|event| matches!(event, fsync_probe::Event::Fadvise(_)));
         let first_promotion = events
             .iter()
             .position(|event| matches!(event, fsync_probe::Event::Rename(_)))
@@ -4573,8 +4576,17 @@ mod tests {
             .position(|event| matches!(event, fsync_probe::Event::DirFsync(_)))
             .expect("final directory fsync event");
         assert!(last_component_fsync < readback_verified);
-        assert!(readback_verified < first_fadvise);
-        assert!(first_fadvise < first_promotion);
+        assert!(readback_verified < first_promotion);
+        if crate::runtime_tuning::storage_runtime_tuning().page_cache_enabled {
+            assert!(
+                first_fadvise.is_none(),
+                "cache-enabled deferred publication must retain verified pages: {events:?}"
+            );
+        } else {
+            let first_fadvise = first_fadvise.expect("opt-out must preserve deferred cache advice");
+            assert!(readback_verified < first_fadvise);
+            assert!(first_fadvise < first_promotion);
+        }
         assert!(first_promotion < directory_fsync);
         assert!(
             events.iter().enumerate().all(|(index, event)| {

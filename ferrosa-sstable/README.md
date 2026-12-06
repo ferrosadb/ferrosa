@@ -190,25 +190,58 @@ working-set budget.
 
 ### Reader chunk cache
 
-| Setting | Default | Accepted range |
-|---|---:|---|
-| `FERROSA_SSTABLE_CHUNK_CACHE_ENTRIES` | 128 | Any positive integer; no eager reservation |
-| `FERROSA_SSTABLE_CHUNK_CACHE_BYTES` | 8,396,800 bytes (about 8 MiB) | 1 byte to 1 GiB; no eager reservation |
+Point reads share a process-wide cache of immutable decompressed or CRC-verified
+Data.db chunks, backed by reusable native anonymous-memory arenas. The default
+`FERROSA_STORAGE_CACHE_BYTES` budget is 50% of physical RAM or the lower effective
+cgroup limit; an explicit byte count overrides it and `0` disables admissions.
+Invalid or above-memory values fail reader initialization. Allocation is lazy.
+The shared budget includes active readers, cached chunks, reusable native capacity,
+radix nodes and conservative per-entry policy metadata reservations. Fixed reader/
+cache objects, arena/free-list bookkeeping, allocator overhead beyond reservations
+and decoded results remain
+outside that byte budget.
+Index buffering has its own separately configured budget.
 
-The byte default is `128 * (64 KiB + 64 bytes)`, preserving approximately 128
-entries for common 64 KiB chunks and charging an estimated 64 bytes for each
-key, handle, and LRU/hash entry. The per-reader budget cannot exceed 1 GiB;
-larger or invalid values log ERROR and use the 8 MiB default. The non-preallocating LRU evicts least
-recently used entries until both limits are met. A chunk larger than the entire
-byte budget is returned but not cached. Both limits apply to decompressed and
-CRC-verified uncompressed chunks. Allocator overhead and `Arc`s retained by
-callers are outside resident cache accounting.
+Each immutable reader holds a sparse, six-bit radix directory. Warm hits borrow
+published slots without policy locks, heap allocations or row-byte copies; the
+path uses one level per six chunk-number bits (at most 11 on 64-bit hosts).
+No global reader-identity lookup or skip-list search occurs on hits.
+Atomic recency stamps and bounded
+rotating samples approximate LRU during admission; policy mutations use a cold-path
+mutex. This is not Cassandra's Caffeine eviction policy. Under native pool
+pressure a bounded eviction pass can reclaim other size classes; pinned chunks
+remain charged and unchanged. If no buffer is available, reads use bounded
+uncached decoding. Compressed bytes are read into reusable scratch when available
+and decompressed directly into native output; CRC validation precedes publication.
+Each reader incarnation has a separate cache identity. Closing it invalidates
+its resident entries and releases directory nodes; held read leases remain valid.
+Eviction clears payload and entry metadata immediately. Sparse address nodes stay
+charged until reader close; exhausting their shared budget refuses new admission.
 
-These maximum settings externalize performance ceilings, not format limits.
-On-disk validation limits and the DIO alignment ceiling remain correctness or
-platform safety checks. Queue storage and aligned allocation representability
-are the remaining pump maxima; the kernel vector limit is handled by splitting
-batches across syscalls.
+On Unix, arena starts are 2 MiB aligned, normally using 2 MiB slabs with
+smaller suballocated chunks; small budgets may use smaller slabs, and oversized
+chunks use dedicated larger mappings. Linux requests transparent huge pages for
+large slabs, but backing depends on kernel policy and availability. Address
+alignment does not prove huge-page backing. Small misses retain native compression/
+checksum granularity; on-disk BTI layout and disk-cache extents are unchanged.
+
+Scalar decoders can borrow slices from one operation-pinned chunk. Cross-chunk
+reads and decoded result cells may still copy/materialize; this is not a claim
+of zero allocations for complete queries. Scans retain their separate bounded
+streaming buffers. This chunk cache does not implement a merged-partition row
+cache or a counter cache, and does not add a BTI key cache or index summary.
+
+`ferrosa_sstable_data_cache_*` metrics report capacity, total reserved bytes, metadata reservations,
+native mapped bytes, resident payload capacity, hits/misses, loads/bytes loaded, evictions and
+admission refusals. These differ from the local S3 disk-cache metrics.
+
+Explicit legacy `FERROSA_SSTABLE_CHUNK_CACHE_ENTRIES` or
+`FERROSA_SSTABLE_CHUNK_CACHE_BYTES` retain the per-reader direct-mapped policy
+unless `FERROSA_STORAGE_CACHE_BYTES` is also set. Legacy defaults are 128 entries
+and 8,396,800 bytes, with the prior 1 GiB per-reader safety limit.
+Native-cache benchmarks and allocation checks are separate from legacy probes;
+local evidence does not establish an end-to-end throughput improvement.
+
 
 ## What is NOT implemented (honest scope)
 
@@ -240,7 +273,7 @@ batches across syscalls.
 | Module | Responsibility |
 |--------|----------------|
 | `checksum` | `DigestCrc32` / `ChunkCrc` (writer-side streaming checksums), `ChunkCrcTable` (reader-side CRC.db parse + verify state) — `Digest.crc32` and `CRC.db` formats |
-| `io` | `ReadAt`/`WriteAt` positional traits, `FileReadAt`/`FileWriteAt`, bounded block cache (`CachedReadAt`). `FileReadAt::open` memory-maps an index component (`-Partitions.db`/`-Rows.db`) only when it is at most `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES` (default 16 MiB); a larger component streams through the bounded, fd-cached `pread` path so a single large index cannot pin its file pages resident. A streaming BUFFER bound, never a cap: a component above the ceiling is still read in full (see `tests/index_mmap_residency.rs`) |
+| `io` | Shared immutable small-index buffers, demand-paged larger indexes and bounded positional fallback; defaults/byte reservations are described below. Operation-scoped descriptors retain direct I/O ownership; `read_exact_slice` borrows buffered/mapped bytes. |
 | `direct` | `DirectWriter` — page-cache-bypassing sequential writer (O_DIRECT/`F_NOCACHE`) for immutable Data.db output. On by default; `FERROSA_SSTABLE_DIRECT_IO=0` (or the master `FERROSA_DIRECT_IO=0`, which the specific switch overrides) selects the buffered writer, read at run time. A file system that rejects O_DIRECT falls back to buffered, WARN-logged and counted; byte-identical to the buffered path (see `data_db_writer_direct_matches_buffered_bytes_and_offsets`). **T-032: `DirectWriter` is now a thin wrapper over `pump::AlignedPump` at `depth = 0`.** Its public API (`create`/`mode`/`position`/`write_all`/`finish`) and on-disk behavior are unchanged — same tests pass unchanged — but the block it aligns to now comes from the real T-031 `dio_align` probe instead of a hardcoded `MIN_BLOCK` (4096), so Linux hosts whose true device alignment exceeds 4096 now write to it correctly instead of silently over-aligning |
 | `direct` (read side) | `DirectReadFile` — cache-bypassing positional reader (O_DIRECT / `F_NOCACHE`, aligned bounce buffer, any offset/length). Fallback to buffered reads + `POSIX_FADV_DONTNEED` is WARN-logged and counted in `direct_read_fallbacks_total` |
 | `dio_align` | `resolve_block`/`probe`/`block_for` — probes the true O_DIRECT alignment for a file via a raw `SYS_statx` syscall with `STATX_DIOALIGN` (D4), floor `MIN_BLOCK` (4096), ceiling `MAX_BLOCK` (64 KiB). Works on **gnu and musl** (the shipped `make build-musl` binary included): rather than call `libc::statx` — which `libc` 0.2.186 only compiles for `target_env = "gnu"` (the `stx_dio_*` fields, the FFI decl, and `STATX_DIOALIGN` are gated on a build-script-detected `musl_v1_2_3` cfg the crate doesn't control) — `probe` defines its own `#[repr(C)]` `KernelStatx` mirroring the stable kernel UAPI struct (compile-time size/offset asserts) and calls it through `libc::syscall(libc::SYS_statx, …)`, using only `libc::syscall`/`SYS_statx`/`AT_EMPTY_PATH`, which compile unconditionally on every Linux target. An `Unsupported` probe (old kernel, `ENOSYS`, or a filesystem reporting nothing usable) counts in `dio_align_probe_fallbacks_total` (rendered by `direct::render_prometheus`) and falls back to `MIN_BLOCK`; a probed value above `MAX_BLOCK` is `block_for`'s `Err(TooLarge)`, meaning the caller must not open that file with O_DIRECT at all. Logged once per device (`st_dev`) at INFO, bounded to 64 devices. **T-032 consumes this**: `pump::FileSink::create` calls `block_for` and, on `TooLarge`, falls back to buffered I/O (loud + counted in `direct_write_fallbacks_total`, the same counter `direct::open_bypassing`'s own O_DIRECT-rejection fallback uses) |
@@ -266,7 +299,7 @@ and (by default) self-verifies.
 
 **Read path**: `get_partition` checks the bloom filter, walks the partition trie
 to a Data.db offset, then decodes the partition (decompressing chunks through a
-bounded LRU when compressed). Streaming reads walk Data.db directly with
+bounded immutable chunk cache when compressed). Streaming reads walk Data.db directly with
 constant per-partition memory.
 
 ## Legacy nanosecond timestamps (t_cf637b6e)
@@ -311,7 +344,7 @@ counts them. Each `DataReader` adds what it normalised to the
 External: `crc32fast`, `crossbeam-channel` (the `depth >= 1` write pump's
 `full`/`free`/error channels and stall-watchdog `select!`, T-033 — D7), `libc`
 (O_DIRECT/`F_NOCACHE`/`posix_fadvise`/`pwritev` for `direct::DirectWriter` and
-`pump::FileSink`), `lru`, `lz4_flex`, `memmap2`, `rayon`, `tracing` (loud
+`pump::FileSink`), `arc-swap` (published immutable cache slots), `lru`, `lz4_flex`, `memmap2`, `rayon`, `tracing` (loud
 fallback logging), `zstd` (>= 0.14.3, resets reused stream contexts so an
 abandoned compression cannot leak into the next chunk). **No async runtime** — positional I/O is
 synchronous; S3 wrappers live in `ferrosa-storage`.
@@ -673,3 +706,58 @@ their existing semantics. Old published entries are released outside writer
 guards. Snapshots and caller-held Arcs can retain evicted resources; cache
 budgets describe cache ownership, not process RSS. Cold duplicate opens/decodes
 and an open racing invalidation are not canceled by these snapshots.
+
+### Positional I/O ownership
+
+Index readers use their underlying `ReadAt` directly. The former `CachedReadAt`
+wrapper did not cache file bytes; its unused block-size/capacity settings have
+been removed. The kernel page cache remains responsible for buffered file pages.
+`FdCache` bounds open file handles, not file contents. Point partition reads and
+index lookups borrow one shared descriptor for their synchronous operation;
+inner reads use the standard positional file-read primitive without repeated
+path hashing or descriptor-cache recency updates. The borrow ends on return,
+including errors. Idle readers retain no additional descriptor. An active
+operation may retain an evicted descriptor until it finishes, as shared file
+ownership requires. Missing components preserve ranged reads and rehydration.
+Decompression and checksum verification caches remain separate database work.
+
+`cargo bench -p ferrosa-sstable --bench positional_reads` compares per-read
+lookup, one descriptor session, and `std::fs::File` on a warm local file using
+identical offsets and a reusable eight-byte buffer. This measures adapter
+CPU/syscall overhead, not device performance or cluster p99. No lab speedup
+follows from this microbenchmark alone.
+
+### Borrowed mapped index bytes
+
+Exact trie lookup borrows node bytes directly from an existing index mapping.
+It uses one fixed 2,560-byte scratch buffer per lookup for readers requiring
+positional I/O. `ReadAt::read_exact_slice` keeps the returned bytes tied to the
+reader/scratch lifetime and defaults to the existing checked positional read,
+so checksum and remote adapters retain their behavior. This removes the
+per-hop input-buffer allocation and the mapped-page-to-input-buffer copy;
+transition/pointer decoding and owned result payloads still allocate.
+No data-file mapping or durability policy is changed by this step.
+
+`cargo bench -p ferrosa-sstable --bench mapped_trie` measures identical
+16-hop lookups through mapped and positional readers. Run the same benchmark
+source at the preceding revision for a whole-lookup comparison.
+
+## Index memory policy (2026-12-04)
+
+Small immutable index components are loaded once into a shared buffer, up to
+`FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES` (default 16 MiB). The bytes move into
+an `Arc` owner and `read_exact_slice` returns borrowed slices. All resident
+index buffers share `FERROSA_SSTABLE_INDEX_BUFFER_BUDGET_BYTES`, defaulting to
+half the effective physical/cgroup memory limit. Reservations stay live until
+the final buffer owner drops; concurrent opens cannot exceed that byte budget.
+
+Larger indexes use normal read-only, demand-paged mappings up to
+`FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES`, also defaulting to half effective
+memory. The kernel can reclaim file-backed pages; the mapping does not lock
+them into physical RAM. An explicit zero disables the corresponding path.
+Exhausted buffer reservations fall back to mapping; files above the mapping
+limit, or mapping failures, use bounded positional I/O. Data.db remains on its
+existing I/O path. Memory discovery is memoized; lookup does not query the OS.
+Linux honors cgroup v1/v2 membership and ancestor limits, bounded by physical
+memory; macOS reads total memory once. If discovery is unavailable, automatic
+memory limits resolve to zero and explicit byte overrides remain available.

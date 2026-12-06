@@ -66,7 +66,13 @@ Hot paths are lock-free: schema reads via `ArcSwap::load()`, prepared-statement
 lookups via `moka` (W-TinyLFU), storage via `Arc<StorageEngine>`. `SharedState`
 holds the shared engine state (`Arc<SessionCore>` via `Deref`) plus the trackers,
 metrics, event broadcast channel, and prepared cache. A per-connection in-flight
-semaphore (default 128) returns `Overloaded` rather than unbounded queueing.
+semaphore (default 128, positive values required) pauses socket decoding at
+capacity. The connection keeps draining responses and events, and resumes input
+when a response releases its permit. Cancellation can also return capacity;
+a borrowed semaphore waiter wakes the connection in that case. There is no
+additional decoded-request queue. STARTUP `THROW_ON_OVERLOAD=1` (or `true`)
+opts into the previous immediate `Overloaded` response. The limit bounds
+concurrent dispatched requests, not total process memory or inline queries.
 
 ## Data flow
 
@@ -333,3 +339,19 @@ in prerequisite PR #699. Non-ascending partitions currently materialize the
 whole partition to reorder rows, and resumed pages re-read their partition.
 Reverse storage reads and index-path ordering remain follow-ups; this candidate
 does not claim zero-allocation or bounded-memory DESC scans.
+
+
+### Prepared SELECT storage-layout reuse
+
+Prepared EXECUTE shares immutable partition/clustering column indices, storage-to-table
+mappings and full column-name arrays through `Arc`. Entries require the same schema
+snapshot identity and resolved keyspace/table; a schema publication makes old entries
+ineligible. Old borrowers can finish using their immutable arrays. Authorization,
+bind values and partition reads still run for every execution. No row results are
+memoized. Result type resolution and projection-vector construction still occur per
+request; this is not an allocation-free query path.
+
+The configured prepared-cache approximate byte weight is divided 75% for AST plans
+and 25% for storage layouts. Layout weights include vector/string capacity. These
+Moka eviction limits are cache weights, not a hard process RSS limit; active Arc
+borrowers can outlive eviction. A controlled mixed-CQL A/B test found no adaptive throughput improvement; this cache is not a validated throughput optimization.

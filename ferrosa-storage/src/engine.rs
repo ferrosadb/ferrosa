@@ -1752,6 +1752,7 @@ pub struct StorageEngine {
     /// Set when the write path observes a memtable at/near the flush threshold.
     /// The process maintenance loop consumes this flag to run an urgent flush
     /// outside request handling.
+    maintenance_jitter: crate::maintenance_jitter::MaintenanceJitter,
     flush_requested: AtomicBool,
     /// Cached rate of write-pump resource blocking, sampled at a bounded
     /// cadence so requests do not contend on a process-wide lock.
@@ -1860,6 +1861,9 @@ impl PinState {
 /// Shared as `Arc<TableState>` and never mutated through `&mut`: every field
 /// that changes after registration is atomic or `ArcSwap`-published.
 struct TableState {
+    /// Soft scheduling threshold derived once from node seed and table identity.
+    /// Stored as a scalar so request tasks never hash, allocate, sleep or wait.
+    automatic_flush_threshold_bytes: AtomicU64,
     store: TableStore<FileFlushTarget>,
     /// The table's NVMe pin, if any; see [`PinState`].
     pin: ArcSwap<PinState>,
@@ -3775,7 +3779,11 @@ impl StorageEngine {
     fn request_flush_if_needed(&self, state: &TableState) {
         let memtable_size = state.store.memtable_size() as u64;
         crate::metrics::observe_memtable_size(memtable_size);
-        if memtable_size >= self.config.flush_threshold_bytes {
+        if memtable_size
+            >= state
+                .automatic_flush_threshold_bytes
+                .load(Ordering::Relaxed)
+        {
             self.request_flush();
         }
     }
@@ -3916,6 +3924,7 @@ impl StorageEngine {
             s3_sync_requested: AtomicBool::new(false),
             cached_disk_free_bytes: AtomicU64::new(0),
             disk_free_checked_at_ms: AtomicU64::new(u64::MAX),
+            maintenance_jitter: crate::maintenance_jitter::MaintenanceJitter::disabled(),
             flush_requested: AtomicBool::new(false),
             s3_manifest_stats: RwLock::new(HashMap::new()),
             reader_pool,
@@ -4202,6 +4211,7 @@ impl StorageEngine {
             s3_sync_requested: AtomicBool::new(false),
             cached_disk_free_bytes: AtomicU64::new(0),
             disk_free_checked_at_ms: AtomicU64::new(u64::MAX),
+            maintenance_jitter: crate::maintenance_jitter::MaintenanceJitter::disabled(),
             flush_requested: AtomicBool::new(false),
             s3_manifest_stats: RwLock::new(HashMap::new()),
             reader_pool,
@@ -4513,6 +4523,7 @@ impl StorageEngine {
             s3_sync_requested: AtomicBool::new(false),
             cached_disk_free_bytes: AtomicU64::new(0),
             disk_free_checked_at_ms: AtomicU64::new(u64::MAX),
+            maintenance_jitter: crate::maintenance_jitter::MaintenanceJitter::disabled(),
             flush_requested: AtomicBool::new(false),
             s3_manifest_stats: RwLock::new(HashMap::new()),
             reader_pool,
@@ -5831,6 +5842,7 @@ impl StorageEngine {
         }
 
         Ok(TableState {
+            automatic_flush_threshold_bytes: AtomicU64::new(config.flush_threshold_bytes),
             store,
             pin: ArcSwap::from_pointee(PinState::default()),
             first_unflushed_write_at_nanos: std::sync::atomic::AtomicI64::new(0),
@@ -5902,6 +5914,7 @@ impl StorageEngine {
             indexed_columns,
             Arc::clone(&self.reader_pool),
         )?;
+        self.configure_table_maintenance(&table_id, &state);
 
         // The initial read-side absence check above keeps the common path
         // cheap, but it cannot make registration atomic: another schema replay
@@ -12632,7 +12645,12 @@ impl StorageEngine {
             .iter()
             .filter(|(table_id, state)| {
                 let memtable_size = state.store.memtable_size();
-                let size_exceeded = memtable_size as u64 >= self.config.flush_threshold_bytes;
+                let size_exceeded = memtable_size as u64
+                    >= state
+                        .automatic_flush_threshold_bytes
+                        .load(Ordering::Relaxed);
+                let urgent_memory_pressure = self.config.memtable_backpressure_bytes > 0
+                    && memtable_size as u64 >= self.config.memtable_backpressure_bytes;
                 let first = state
                     .first_unflushed_write_at_nanos
                     .load(std::sync::atomic::Ordering::Relaxed);
@@ -12640,7 +12658,11 @@ impl StorageEngine {
                     && first > 0
                     && now_nanos.saturating_sub(first) >= max_age_nanos;
                 let pins_retained_wal = self.commit_log.table_pins_retained_wal_pressure(table_id);
-                memtable_size > 0 && (size_exceeded || age_and_volume_exceeded || pins_retained_wal)
+                memtable_size > 0
+                    && (urgent_memory_pressure
+                        || size_exceeded
+                        || age_and_volume_exceeded
+                        || pins_retained_wal)
             })
             .take(self.runtime_tuning.max_automatic_flushes_per_poll)
             .map(|(id, _)| id.clone())
@@ -14847,6 +14869,40 @@ impl StorageEngine {
 
     pub fn take_s3_sync_request(&self) -> bool {
         self.s3_sync_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Attach seeded background dispersion before sharing the engine. Existing
+    /// loaded tables and subsequently registered tables receive the same policy.
+    pub fn with_maintenance_jitter(
+        mut self,
+        policy: crate::maintenance_jitter::MaintenanceJitter,
+    ) -> Self {
+        self.maintenance_jitter = policy;
+        for (table_id, state) in self.tables.load().iter() {
+            self.configure_table_maintenance(table_id, state);
+        }
+        self
+    }
+
+    fn configure_table_maintenance(&self, table_id: &TableId, state: &TableState) {
+        let threshold = self.maintenance_jitter.flush_threshold(
+            self.config.flush_threshold_bytes,
+            self.config.memtable_backpressure_bytes,
+            table_id,
+        );
+        state
+            .automatic_flush_threshold_bytes
+            .store(threshold, Ordering::Relaxed);
+        tracing::info!(table=%table_id,seed=self.maintenance_jitter.seed(),jitter_percent=self.maintenance_jitter.percent(),base_flush_bytes=self.config.flush_threshold_bytes,automatic_flush_threshold_bytes=threshold,"background maintenance schedule");
+    }
+
+    /// Reproducible background timer phase. This is never a foreground wait.
+    pub fn maintenance_phase_offset(
+        &self,
+        period: std::time::Duration,
+        domain: &str,
+    ) -> std::time::Duration {
+        self.maintenance_jitter.phase_offset(period, domain)
     }
 
     pub fn request_flush(&self) {
@@ -17315,6 +17371,7 @@ impl StorageEngine {
             s3_sync_requested: AtomicBool::new(false),
             cached_disk_free_bytes: AtomicU64::new(0),
             disk_free_checked_at_ms: AtomicU64::new(u64::MAX),
+            maintenance_jitter: crate::maintenance_jitter::MaintenanceJitter::disabled(),
             flush_requested: AtomicBool::new(false),
             pump_rate_sample_at_ns: AtomicU64::new(pump_sample_at_ns),
             pump_rate_sample_total_ns: AtomicU64::new(pump_sample_total_ns),
@@ -22991,6 +23048,115 @@ mod tests {
             engine.sstable_count(&tid),
             1,
             "one SSTable should exist after flush_all"
+        );
+    }
+
+    #[test]
+    fn seeded_policy_updates_preloaded_tables_and_applies_to_future_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageEngineConfig::test_config(dir.path());
+        let base = config.flush_threshold_bytes;
+        let hard = config.memtable_backpressure_bytes;
+        let engine = StorageEngine::new(config, None).unwrap();
+        let tid = table_id();
+        engine.register_table(test_schema()).unwrap();
+        let held = engine.require_table(&tid).unwrap();
+        assert_eq!(
+            held.automatic_flush_threshold_bytes.load(Ordering::Relaxed),
+            base
+        );
+        let policy = crate::maintenance_jitter::MaintenanceJitter::new(42, 10).unwrap();
+        let engine = engine.with_maintenance_jitter(policy);
+        assert_eq!(
+            held.automatic_flush_threshold_bytes.load(Ordering::Relaxed),
+            policy.flush_threshold(base, hard, &tid)
+        );
+        let mut schema = test_schema();
+        schema.table = "future_jitter_table".into();
+        let later = TableId::new(&schema.keyspace, &schema.table);
+        engine.register_table(schema).unwrap();
+        assert_eq!(
+            engine
+                .require_table(&later)
+                .unwrap()
+                .automatic_flush_threshold_bytes
+                .load(Ordering::Relaxed),
+            policy.flush_threshold(base, hard, &later)
+        );
+    }
+
+    #[test]
+    fn seeded_flush_threshold_is_background_only_and_explicit_flush_still_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageEngineConfig {
+            flush_threshold_bytes: 4096,
+            memtable_backpressure_bytes: 64 * 1024,
+            flush_max_age_secs: 3600,
+            ..StorageEngineConfig::test_config(dir.path())
+        };
+        let jitter = crate::maintenance_jitter::MaintenanceJitter::new(42, 100).unwrap();
+        let expected = jitter.flush_threshold(4096, 64 * 1024, &table_id());
+        let engine = StorageEngine::new(config, None)
+            .unwrap()
+            .with_maintenance_jitter(jitter);
+        let tid = table_id();
+        engine.register_table(test_schema()).unwrap();
+        assert_eq!(
+            engine
+                .require_table(&tid)
+                .unwrap()
+                .automatic_flush_threshold_bytes
+                .load(Ordering::Relaxed),
+            expected
+        );
+        let mut n = 0;
+        while engine.memtable_size(&tid) < 4096 {
+            assert!(n < 1000);
+            n += 1;
+            engine
+                .write(
+                    &tid,
+                    &make_key(&format!("jitter-{n}")),
+                    Arc::new(make_row(b"x", n)),
+                    n,
+                )
+                .unwrap();
+        }
+        assert!(
+            (engine.memtable_size(&tid) as u64) < expected,
+            "fixture must land within the jittered soft zone"
+        );
+        engine.flush_if_needed().unwrap();
+        assert_eq!(engine.sstable_count(&tid), 0);
+        engine.flush(&tid).unwrap();
+        assert!(engine.sstable_count(&tid) > 0);
+        assert_eq!(engine.memtable_size(&tid), 0);
+    }
+
+    #[test]
+    fn automatic_flush_bypasses_soft_threshold_under_hard_memory_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageEngineConfig {
+            flush_threshold_bytes: 1024 * 1024,
+            memtable_backpressure_bytes: 1024,
+            ..StorageEngineConfig::test_config(dir.path())
+        };
+        let engine = StorageEngine::new(config, None).unwrap();
+        let tid = table_id();
+        engine.register_table(test_schema()).unwrap();
+        engine
+            .write(
+                &tid,
+                &make_key("urgent"),
+                Arc::new(make_row(&vec![7; 2048], 100)),
+                100,
+            )
+            .unwrap();
+        assert!(engine.memtable_size(&tid) >= 1024);
+        engine.flush_if_needed().unwrap();
+        assert!(
+            engine.sstable_count(&tid) > 0,
+            "hard memory pressure must bypass deferred soft scheduling"
         );
     }
 

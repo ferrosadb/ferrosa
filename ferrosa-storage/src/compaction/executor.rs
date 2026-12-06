@@ -31,6 +31,7 @@
 //! workers, so shutdown waits out one checkpoint interval rather than a
 //! whole merge.
 
+//! Last revised: 2026-12-05. Last changed: Retain verified pages and prefer buffered compaction through a tunable shared OS cache.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -309,12 +310,25 @@ fn input_read_mode(enabled: bool, window_env: Option<&str>) -> InputReadMode {
 
 fn configured_input_read_mode() -> InputReadMode {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    input_read_mode(
-        ferrosa_sstable::direct::direct_wanted("FERROSA_COMPACTION_DIRECT_READ", &WARNED),
+    let explicit_direct = std::env::var_os("FERROSA_COMPACTION_DIRECT_READ").is_some()
+        || std::env::var_os("FERROSA_DIRECT_IO").is_some();
+    resolve_input_read_mode(
+        explicit_direct.then(|| {
+            ferrosa_sstable::direct::direct_wanted("FERROSA_COMPACTION_DIRECT_READ", &WARNED)
+        }),
         std::env::var("FERROSA_COMPACTION_READAHEAD_BYTES")
             .ok()
             .as_deref(),
     )
+}
+
+/// Compaction bypasses the page cache independently of foreground caching.
+/// Explicit buffered overrides remain available for controlled comparisons.
+fn resolve_input_read_mode(
+    direct_override: Option<bool>,
+    window_env: Option<&str>,
+) -> InputReadMode {
+    input_read_mode(direct_override.unwrap_or(true), window_env)
 }
 
 /// Open an input `Data.db` for the merge in the requested mode.
@@ -1881,6 +1895,45 @@ pub(super) fn validate_row_writable(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_cache_compaction_reader_defaults_to_direct_scan_and_is_byte_exact() {
+        use ferrosa_sstable::io::ReadAt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Data.db");
+        let bytes = (0..131_079).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        std::fs::write(&path, &bytes).unwrap();
+        let reader =
+            super::open_input_data(&path, super::resolve_input_read_mode(None, None)).unwrap();
+        assert!(
+            reader.is_scan(),
+            "foreground cache must not make compaction pollute the page cache"
+        );
+        for offset in [0, 4093, 65_535, 130_900] {
+            let mut buf = [0; 97];
+            reader.read_exact_at(&mut buf, offset).unwrap();
+            assert_eq!(&buf, &bytes[offset as usize..offset as usize + 97]);
+        }
+    }
+
+    #[test]
+    fn page_cache_compaction_explicit_io_overrides_win() {
+        assert_eq!(
+            super::resolve_input_read_mode(Some(false), None),
+            super::InputReadMode::Cached
+        );
+        assert!(matches!(
+            super::resolve_input_read_mode(Some(true), None),
+            super::InputReadMode::DirectScan { .. }
+        ));
+        assert!(matches!(
+            super::resolve_input_read_mode(None, None),
+            super::InputReadMode::DirectScan { .. }
+        ));
+        assert_eq!(
+            super::resolve_input_read_mode(None, Some("8192")),
+            super::InputReadMode::DirectScan { window: 8192 }
+        );
+    }
     use super::*;
     use std::path::PathBuf;
 

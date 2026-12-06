@@ -333,3 +333,45 @@ blocks admission for every table and survives restart. Normal empty padding and
 torn creation headers do not create false rejection evidence. Persistence failure
 returns an error and keeps the source bytes. Replay/checkpoint locking prevents
 flush from crossing an unhandled replay frame.
+
+## Disjoint flush shards (2026-12-04)
+
+Implemented: ordinary size-tier planning avoids immediate disjoint-shard merges while retaining overlapping compaction, input bounds and legacy repair. Next: validate foreground p99, CPU/I/O burst shape, read fanout and backlog under sustained writes before changing background concurrency defaults.
+
+## Immutable table-deletion probes
+
+Descriptors share only successful immutable-generation deletion results, including
+known absence. Active/flushing memtables remain live probes, and quarantine is
+checked before memo use. The process-wide reserved key is borrowed on reads.
+Recovery/quarantine irreversibly disables memos for the table-store instance;
+old StoreViews consult the same flag, and an enabled probe racing invalidation
+signals the existing fresh-view retry. No failure is memoized. Reconstruction
+restores eligibility. S3 read-through retains the existing immutable-generation
+content assumption. Tests cover cloned descriptors, live markers, quarantine,
+same-generation recovery through held views and mid-probe invalidation.
+Matched end-to-end performance verification remains outstanding; Criterion
+component results are not a Cassandra throughput/latency comparison.
+
+## Seeded maintenance dispersion
+
+Server startup attaches a host-ID-derived immutable policy after new/replay/
+restore construction. Soft per-table flush thresholds and routine background
+phases use reproducible offsets, controlled by
+`FERROSA_MAINTENANCE_JITTER_PERCENT` (default 10, zero disables) and optional
+`FERROSA_MAINTENANCE_JITTER_SEED`. Existing engine config literals are unchanged.
+Per-row scheduling uses only a precomputed atomic threshold. Hard memory/WAL
+pressure and explicit durability operations bypass offsets; routine intervals
+skip missed ticks. Offset arithmetic and pressure bypass have focused tests;
+throughput, p99, backlog and memory effects require matched load validation.
+
+### Shared OS read cache
+
+`FERROSA_STORAGE_PAGE_CACHE` defaults to `1`: checksum-verified SSTable pages remain eligible for reuse in the OS page cache, and compaction inputs default to buffered reads. `0` restores the previous post-verification DONTNEED hint and direct-scan preference. Explicit `FERROSA_COMPACTION_DIRECT_READ` or `FERROSA_DIRECT_IO` settings override compaction input selection; the specific setting takes precedence. Checksum verification, corruption refusal, WAL sync and atomic publication are unchanged.
+
+The cache is demand-filled and reclaimable by the kernel under host/cgroup memory pressure. It adds no private full-file cache, eager host-sized allocation, or foreground lock. This switch does not reserve headroom or enforce an exact cache byte capacity. `MemAvailable` includes reclaimable cache; it is not a target allocation. Streaming/bulk workloads can opt out when measured cache pollution outweighs reuse.
+
+
+Compaction allocation follow-up: the temporary per-output-row Arc allocation is
+removed and guarded. Attribute the remaining executor/setup/decode allocations
+and background merge interference before claiming an allocation-free pipeline
+or changing the compaction concurrency/throughput policy.

@@ -33,6 +33,12 @@ jobs:
             base=$(git rev-parse HEAD^)
           fi
           scripts/run-criterion-ab.sh "$base"
+      - name: Enforce zero-allocation trie decoding and native chunk-cache hits
+        run: cargo test -p ferrosa-sstable --features test-support --test trie_lookup_alloc
+      - name: Record native and legacy chunk-cache Criterion timings
+        env:
+          CRITERION_HOME: ${{ github.workspace }}/criterion-results/sstable-cache
+        run: cargo bench -p ferrosa-sstable --bench chunk_cache --features test-support
       - name: Enforce instrumented zero-allocation and zero-registry-lock budgets
         run: |
           FERROSA_BENCH_ALLOCATIONS="$PWD/criterion-results/instrumented-allocations.json" \

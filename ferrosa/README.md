@@ -458,3 +458,23 @@ The shutdown-log regression queues all 20,000 lines behind one initial writer
 pause. It retains the 30-second production drain deadline and exact line/ordering
 assertions, avoiding accumulated scheduler rounding from per-line test sleeps.
 The hidden delay environment variable applies once before the first log write.
+
+## Seeded automatic maintenance
+
+The server attaches a scheduling policy using its validated persisted host ID,
+including new, WAL-replay and restore startup paths. Set
+`FERROSA_MAINTENANCE_JITTER_PERCENT` (0–100, default 10) to bound positive soft
+flush-threshold offsets and routine timer phases. Optional
+`FERROSA_MAINTENANCE_JITTER_SEED` is a run seed mixed with each node identity;
+resolved seeds, timer offsets and per-table byte thresholds are logged. Zero
+percent disables dispersion for controlled comparisons. Programmatic engine
+users opt in through `with_maintenance_jitter`; existing config literals remain
+compatible.
+
+Thresholds are computed per table before writes and add no per-row hashing,
+RNG, allocation or sleep. Jitter adds only available headroom below the hard
+memory limit; hard memory/WAL pressure and explicit flush/durability APIs bypass
+soft scheduling. Routine flush, compaction polling and schema-sync timers skip
+missed ticks to avoid catch-up bursts; urgent polling keeps its cadence.
+Compactions submitted immediately after a flush inherit its spread. This reduces
+synchronized triggers, but does not guarantee nonoverlapping background work.

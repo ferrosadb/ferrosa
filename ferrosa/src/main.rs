@@ -2426,6 +2426,11 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
             ferrosa_storage::StorageEngine::new(storage_config, Some(&storage_upload_handle))?;
         (engine, Vec::new())
     };
+    let storage = storage.with_maintenance_jitter(
+        ferrosa_storage::maintenance_jitter::MaintenanceJitter::from_env_for_identity(
+            &host_id.to_string(),
+        )?,
+    );
     // Object-store access validation and the CAS probe used to be awaited here,
     // before the internode listener bound. A slow or black-holed object store
     // then held a restarting node off the internode lane for up to

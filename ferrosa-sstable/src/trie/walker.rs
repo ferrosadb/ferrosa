@@ -1,4 +1,7 @@
 //! Trie traversal: lookup, floor, ceiling, and iteration.
+//! Correctness: Borrowed and positional reads preserve payloads, bounds and EOF errors.
+//! Last revised: 2026-12-04
+//! Last changed: Borrow mapped node bytes and reuse one bounded fallback buffer per lookup.
 //!
 //! The walker navigates an on-disk trie by following transitions from the
 //! root to leaves. It supports:
@@ -20,7 +23,7 @@
 use ferrosa_common::{Error, Result};
 
 use crate::io::ReadAt;
-use crate::trie::node::{decode_payload, payload_size, read_node_header, NodeHeader};
+use crate::trie::node::{decode_payload, payload_size, NodeView};
 
 /// Result of looking up a key in the trie.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,34 +51,36 @@ const MAX_NODE_READ_BYTES: usize = 2560;
 /// Returns [`LookupResult::Found`] if the full key is consumed at a node with
 /// a payload, otherwise [`LookupResult::NotFound`].
 pub fn lookup(reader: &impl ReadAt, root_pos: u64, key: &[u8]) -> Result<LookupResult> {
+    Ok(lookup_with(reader, root_pos, key, |payload_pb, bytes| {
+        Ok(LookupResult::Found {
+            payload_pb,
+            payload_bytes: bytes.to_vec(),
+        })
+    })?
+    .unwrap_or(LookupResult::NotFound))
+}
+
+fn lookup_with<T>(
+    reader: &impl ReadAt,
+    root_pos: u64,
+    key: &[u8],
+    found: impl FnOnce(u8, &[u8]) -> Result<T>,
+) -> Result<Option<T>> {
     let data_len = reader.len()?;
     let mut pos = root_pos;
     let mut key_idx = 0;
-
+    let mut scratch = [0u8; MAX_NODE_READ_BYTES];
     loop {
         if pos >= data_len {
             return Err(Error::InvalidData(format!(
                 "trie node position {pos} out of bounds (len={data_len})"
             )));
         }
-
-        // Read enough bytes to decode any node type.
         let read_len = MAX_NODE_READ_BYTES.min((data_len - pos) as usize);
-        let mut buf = vec![0u8; read_len];
-        reader.read_exact_at(&mut buf[..read_len], pos)?;
-
-        let header = read_node_header(&buf)?;
-
-        if key_idx >= key.len() {
-            // Key fully consumed — check for payload at this node.
-            return extract_payload(&buf, &header);
-        }
-
-        // Find a transition matching the current key byte.
-        let target = key[key_idx];
-        match find_transition(&header, target) {
-            Some(distance) => {
-                // Children are below parents (written bottom-up).
+        let buf = reader.read_exact_slice(&mut scratch[..read_len], pos)?;
+        let header = NodeView::read(buf)?;
+        if let Some(&target) = key.get(key_idx) {
+            if let Some(distance) = header.transition(target)? {
                 if distance > pos {
                     return Err(Error::InvalidData(format!(
                         "child distance {distance} exceeds current position {pos}"
@@ -83,101 +88,29 @@ pub fn lookup(reader: &impl ReadAt, root_pos: u64, key: &[u8]) -> Result<LookupR
                 }
                 pos -= distance;
                 key_idx += 1;
-            }
-            None => {
-                // No matching transition. In Cassandra's BTI prefix trie, a node
-                // may carry a payload even though the full key hasn't been consumed.
-                // The trie only stores enough bytes to distinguish keys; the hash
-                // byte in the payload verifies the match.
-                return extract_payload(&buf, &header);
+                continue;
             }
         }
+        // A missing transition may still be a valid prefix-trie payload.
+        if header.payload_bits == 0 {
+            return Ok(None);
+        }
+        let end = header.payload_position + payload_size(header.payload_bits);
+        let bytes = buf
+            .get(header.payload_position..end)
+            .ok_or_else(|| Error::InvalidData("payload extends beyond buffer".into()))?;
+        return found(header.payload_bits, bytes).map(Some);
     }
 }
 
-/// Find the pointer distance for a given transition byte in a node.
-///
-/// For single nodes, checks the single transition.
-/// For sparse nodes, searches the transitions list.
-/// For dense nodes, checks if the target is in the [min..=max] range
-/// and returns the pointer (0 means no child at that slot).
-/// For payload-only nodes, there are no transitions.
-fn find_transition(header: &NodeHeader, target: u8) -> Option<u64> {
-    if header.transitions.is_empty() {
-        return None;
-    }
-
-    if header.node_type.is_single() {
-        if header.transitions[0] == target {
-            return Some(header.pointers[0]);
-        }
-        return None;
-    }
-
-    if header.node_type.is_sparse() {
-        for (i, &t) in header.transitions.iter().enumerate() {
-            if t == target {
-                return Some(header.pointers[i]);
-            }
-        }
-        return None;
-    }
-
-    if header.node_type.is_dense() {
-        let start = header.transitions[0];
-        let end = *header.transitions.last().unwrap();
-        if target < start || target > end {
-            return None;
-        }
-        let idx = (target.wrapping_sub(start)) as usize;
-        let ptr = header.pointers[idx];
-        if ptr == 0 {
-            // 0 means no child at this slot in dense encoding
-            return None;
-        }
-        return Some(ptr);
-    }
-
-    // PayloadOnly has no transitions
-    None
-}
-
-/// Extract the payload from a node, returning Found or NotFound.
-fn extract_payload(buf: &[u8], header: &NodeHeader) -> Result<LookupResult> {
-    if header.payload_bits == 0 {
-        return Ok(LookupResult::NotFound);
-    }
-    let psize = payload_size(header.payload_bits);
-    let ppos = header.payload_position;
-    if ppos + psize > buf.len() {
-        return Err(Error::InvalidData(format!(
-            "payload extends beyond buffer: ppos={ppos}, psize={psize}, buflen={}",
-            buf.len()
-        )));
-    }
-    let payload_bytes = buf[ppos..ppos + psize].to_vec();
-    Ok(LookupResult::Found {
-        payload_pb: header.payload_bits,
-        payload_bytes,
-    })
-}
-
-/// Convenience: look up a key and decode its payload into (hash, idxpos).
+/// Look up and decode the payload directly from the borrowed node bytes.
+/// Unlike [`lookup`], this scalar result does not allocate an owned payload.
 pub fn lookup_payload(
     reader: &impl ReadAt,
     root_pos: u64,
     key: &[u8],
 ) -> Result<Option<(Option<u8>, i64)>> {
-    match lookup(reader, root_pos, key)? {
-        LookupResult::Found {
-            payload_pb,
-            payload_bytes,
-        } => {
-            let (hash, idxpos) = decode_payload(payload_pb, &payload_bytes)?;
-            Ok(Some((hash, idxpos)))
-        }
-        LookupResult::NotFound => Ok(None),
-    }
+    lookup_with(reader, root_pos, key, decode_payload)
 }
 
 #[cfg(test)]

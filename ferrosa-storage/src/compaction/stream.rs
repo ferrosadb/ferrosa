@@ -484,25 +484,19 @@ fn write_row(
     writer: &mut SSTableWriter,
     header: &SerializationHeader,
     table: &str,
-    p: &mut Partition,
-    scratch: &mut Vec<Arc<Row>>,
-    row: Row,
+    p: &Partition,
+    mut row: Row,
 ) -> std::result::Result<Row, String> {
-    // Legacy whole-value collections can expand into several cells in this ONE row.
-    p.rows = std::mem::take(scratch);
-    p.rows.push(Arc::new(row));
-    crate::memtable::expand_collection_blobs_in_place(p, header, table)
+    crate::memtable::expand_owned_regular_row_collection_blobs_in_place(&mut row, p, header, table)
         .map_err(|e| e.to_string())?;
-    let row = &p.rows[0];
-    validate_row_writable(row, false, p, header)?;
-    writer.write_partition_row(row).map_err(|e| e.to_string())?;
-    // The row was moved in above and nothing else took a reference, so it
-    // comes back by move for the next merge to reuse its buffers.
-    let row = Arc::try_unwrap(p.rows.pop().expect("one output row"))
-        .map_err(|_| "compaction output row is unexpectedly shared".to_string())?;
-    *scratch = std::mem::take(&mut p.rows);
+    validate_row_writable(&row, false, p, header)?;
+    writer
+        .write_partition_row(&row)
+        .map_err(|e| e.to_string())?;
+    // Return ownership directly so the next merge reuses the row/cell buffers.
     Ok(row)
 }
+
 fn begin(
     writer: &mut SSTableWriter,
     header: &SerializationHeader,
@@ -591,6 +585,12 @@ pub(super) fn compact<F: FnMut(usize)>(
     } = inputs;
     let table = task.table_id.to_string();
     let order = ferrosa_common::ClusteringComparator::for_schema(&task.schema);
+    // Task-owned paths are invariant across partitions, including modern inputs
+    // that never need a legacy spill. Do not format/allocate them in the loop.
+    let sort_dirs: Vec<_> = (0..readers.len())
+        .map(|i| staging.join(format!("sort-{i}")))
+        .collect();
+    let fallback_path = staging.join("purge-fallback.json");
     let mut sources = Vec::with_capacity(readers.len());
     for (i, reader) in readers.iter().enumerate() {
         let mut source = Source {
@@ -617,7 +617,7 @@ pub(super) fn compact<F: FnMut(usize)>(
             order: order.clone(),
         };
         source
-            .next_partition(&staging.join(format!("sort-{i}")), cancel)
+            .next_partition(&sort_dirs[i], cancel)
             .map_err(|e| e.to_string())?;
         sources.push(source);
     }
@@ -629,7 +629,6 @@ pub(super) fn compact<F: FnMut(usize)>(
     let mut merged_row = empty_row();
     let mut scratch = MergeScratch::default();
     let mut held: Option<Fallback> = None;
-    let mut shell_rows = Vec::with_capacity(1);
     #[cfg(any(test, feature = "test-support"))]
     let mut iteration = 0;
     loop {
@@ -686,7 +685,6 @@ pub(super) fn compact<F: FnMut(usize)>(
             .purge
             .filter(|_| !crate::table_tombstone::is_table_tombstone_key(&p.key));
         let capture = policy.is_some() && tally.partitions == 0 && held.is_none();
-        let fallback_path = staging.join("purge-fallback.json");
         let mut fallback = if capture {
             Some(BufWriter::new(
                 std::fs::File::create(&fallback_path).map_err(|e| e.to_string())?,
@@ -749,7 +747,7 @@ pub(super) fn compact<F: FnMut(usize)>(
                 fallback = None;
             }
             let owned = std::mem::replace(&mut merged_row, empty_row());
-            merged_row = write_row(writer, header, &table, &mut p, &mut shell_rows, owned)?;
+            merged_row = write_row(writer, header, &table, &p, owned)?;
             tally.rows += 1;
         }
         if !begun && part_purged == 0 {
@@ -768,7 +766,7 @@ pub(super) fn compact<F: FnMut(usize)>(
             w.flush().map_err(|e| e.to_string())?;
             held = Some(Fallback {
                 header: original.expect("captured header"),
-                path: fallback_path,
+                path: fallback_path.clone(),
             });
         }
         if !begun {
@@ -777,7 +775,7 @@ pub(super) fn compact<F: FnMut(usize)>(
         purged += part_purged;
         for &i in &group {
             sources[i]
-                .next_partition(&staging.join(format!("sort-{i}")), cancel)
+                .next_partition(&sort_dirs[i], cancel)
                 .map_err(|e| e.to_string())?;
         }
     }
@@ -795,8 +793,7 @@ pub(super) fn compact<F: FnMut(usize)>(
                 writer,
                 header,
                 &table,
-                &mut held.header,
-                &mut shell_rows,
+                &held.header,
                 row.map_err(|e| e.to_string())?.0,
             )?;
             tally.rows += 1;

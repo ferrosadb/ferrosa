@@ -1,9 +1,6 @@
-//! Last revised: 2026-12-03
-//! Last changed: Immutable descriptor snapshots remove the cache writer mutex from hits.
+//! Last revised: 2026-12-04
+//! Last changed: Buffer small immutable indexes once and map larger indexes up to a configurable half-memory default.
 //! Correctness: Positional reads share file ownership; eviction preserves active handles.
-//! Last revised: 2026-10-23
-//! Last changed: Add checked skipped-range validation to positional readers.
-//! Correctness: Cursor parity, corruption and ordinal-remap tests.
 //!
 //! Positional I/O traits and file-system implementations.
 //!
@@ -53,6 +50,43 @@ pub trait ReadAt {
     /// Read bytes into `buf` starting at `offset`.
     /// Returns the number of bytes read (may be less than `buf.len()` at EOF).
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize>;
+
+    /// Borrow immutable bytes when the reader already owns them; otherwise
+    /// read into the caller's reusable scratch buffer. The returned view is
+    /// valid only while both the reader and scratch remain borrowed.
+    ///
+    /// ```compile_fail
+    /// use ferrosa_sstable::io::{FileReadAt, ReadAt};
+    /// fn cannot_outlive_mapping(reader: FileReadAt) {
+    ///     let mut scratch = [0; 1];
+    ///     let view = reader.read_exact_slice(&mut scratch, 0).unwrap();
+    ///     drop(reader);
+    ///     let _ = view[0];
+    /// }
+    /// ```
+    fn read_exact_slice<'a>(&'a self, scratch: &'a mut [u8], offset: u64) -> Result<&'a [u8]> {
+        self.read_exact_at(scratch, offset)?;
+        Ok(scratch)
+    }
+
+    /// Run one bounded synchronous operation using a stable reader.
+    ///
+    /// Ordinary readers need no setup. File readers may borrow one shared
+    /// descriptor for the operation, avoiding a path/cache lookup per small read.
+    /// The callback cannot retain the temporary reader after it returns.
+    ///
+    /// ```compile_fail
+    /// use ferrosa_sstable::io::{FileReadAt, ReadAt};
+    /// fn cannot_escape(reader: &FileReadAt) {
+    ///     let escaped = reader.with_read_session(|session| Ok(session));
+    /// }
+    /// ```
+    fn with_read_session<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T>
+    where
+        Self: Sized,
+    {
+        read(self)
+    }
 
     /// Read a sparse range without disturbing sequential read-ahead state.
     /// The byte/error contract matches `read_at`; adapters may ignore the hint.
@@ -107,6 +141,10 @@ impl<T: ReadAt + ?Sized> ReadAt for &T {
         (**self).read_at(buf, offset)
     }
 
+    fn read_exact_slice<'a>(&'a self, scratch: &'a mut [u8], offset: u64) -> Result<&'a [u8]> {
+        (**self).read_exact_slice(scratch, offset)
+    }
+
     fn read_at_sparse(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         (**self).read_at_sparse(buf, offset)
     }
@@ -138,79 +176,6 @@ pub trait WriteAt {
             )));
         }
         Ok(())
-    }
-}
-
-const DEFAULT_READ_CACHE_BLOCK_SIZE: usize = 4096;
-const DEFAULT_READ_CACHE_BLOCKS: usize = 128;
-
-fn cached_read_block_size() -> usize {
-    std::env::var("FERROSA_SSTABLE_READ_CACHE_BLOCK_SIZE")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_READ_CACHE_BLOCK_SIZE)
-}
-
-fn cached_read_block_capacity() -> std::num::NonZeroUsize {
-    let requested = std::env::var("FERROSA_SSTABLE_READ_CACHE_BLOCKS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_READ_CACHE_BLOCKS);
-    std::num::NonZeroUsize::new(requested).expect("read cache capacity is non-zero")
-}
-
-/// Bounded block cache for immutable positional readers.
-///
-/// This is intended for SSTable index components such as `Partitions.db` and
-/// `Rows.db`, where point reads repeatedly touch the same trie root and upper
-/// nodes. It avoids turning every trie step into a kernel `pread` while keeping
-/// `Data.db` on the more specialized compression-chunk path.
-pub struct CachedReadAt<R: ReadAt> {
-    inner: R,
-    len: u64,
-}
-
-impl<R: ReadAt> CachedReadAt<R> {
-    /// Create a cached reader using environment/default cache sizing.
-    pub fn new(inner: R) -> Result<Self> {
-        Self::with_capacity(
-            inner,
-            cached_read_block_size(),
-            cached_read_block_capacity(),
-        )
-    }
-
-    /// Create a cached reader with explicit sizing, primarily for tests.
-    pub fn with_capacity(
-        inner: R,
-        block_size: usize,
-        capacity: std::num::NonZeroUsize,
-    ) -> Result<Self> {
-        if block_size == 0 {
-            return Err(ferrosa_common::Error::InvalidData(
-                "CachedReadAt block size must be non-zero".into(),
-            ));
-        }
-        let len = inner.len()?;
-        let _ = capacity;
-        Ok(Self { inner, len })
-    }
-}
-
-impl<R: ReadAt> ReadAt for CachedReadAt<R> {
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
-        if buf.is_empty() || offset >= self.len {
-            return Ok(0);
-        }
-
-        let target = buf.len().min((self.len - offset) as usize);
-        self.inner.read_at(&mut buf[..target], offset)
-    }
-
-    fn len(&self) -> Result<u64> {
-        Ok(self.len)
     }
 }
 
@@ -393,6 +358,9 @@ pub struct FileReadAt {
 }
 
 enum FileReadAtInner {
+    /// Operation-scoped descriptor ownership; never stored on an idle reader.
+    Pinned(std::sync::Arc<std::fs::File>),
+    BufferedIndex(std::sync::Arc<crate::index_memory::BufferedIndex>),
     Mmap {
         mmap: std::sync::Arc<memmap2::Mmap>,
         len: u64,
@@ -554,29 +522,34 @@ pub fn evict_global_fd_for_test(path: impl AsRef<Path>) {
 /// Environment variable naming the largest index component (`-Partitions.db`,
 /// `-Rows.db`) served from a whole-file memory map.
 ///
-/// A component larger than this ceiling is streamed through the bounded,
-/// fd-cached `pread` path (`FileReadAtInner::CachedFd`) instead, which keeps its
-/// pages out of the process's resident set. This is a streaming BUFFER bound,
-/// never a cap: a component above the ceiling is read in full, one `pread` at a
-/// time — never refused and never truncated. It also bounds the file-backed
-/// resident (and hence dirty) footprint the mapping can add to the process, so
-/// a single large index cannot pin gigabytes of file pages the way an unbounded
-/// whole-file map does.
+/// Defaults to half of effective physical/cgroup memory. Smaller components
+/// use a shared immutable buffer up to [`INDEX_BUFFER_MAX_BYTES_ENV`], then
+/// demand-paged read-only mappings. The OS can reclaim clean mapped pages;
+/// this ceiling does not pin pages or guarantee a process RSS bound.
+/// Components above the ceiling remain fully readable through bounded,
+/// fd-cached positional reads, without whole-file materialization.
 pub const INDEX_MMAP_MAX_BYTES_ENV: &str = "FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES";
 
-/// Default ceiling for [`INDEX_MMAP_MAX_BYTES_ENV`]. The index components this
-/// crate maps are described as the "small, hot" ones; 16 MiB leaves every
-/// realistic `Partitions.db`/`Rows.db` on the lock-free mapping path while
-/// refusing to map a pathologically large one.
-const DEFAULT_INDEX_MMAP_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Small indexes are read once into a shared immutable buffer. This limit
+/// selects that fast path; it is not the maximum index mapping size.
+const DEFAULT_INDEX_BUFFER_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Largest index loaded once into an immutable shared buffer (default 16 MiB).
+pub const INDEX_BUFFER_MAX_BYTES_ENV: &str = "FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES";
 
 /// The resolved index-mapping ceiling, read at open time so an operator can
 /// retune it without a rebuild.
 fn index_mmap_max_bytes() -> u64 {
-    std::env::var(INDEX_MMAP_MAX_BYTES_ENV)
-        .ok()
+    index_mmap_limit_from_value(
+        std::env::var(INDEX_MMAP_MAX_BYTES_ENV).ok().as_deref(),
+        crate::index_memory::effective_memory_bytes(),
+    )
+}
+
+fn index_mmap_limit_from_value(value: Option<&str>, effective_memory_bytes: u64) -> u64 {
+    value
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_INDEX_MMAP_MAX_BYTES)
+        .unwrap_or(effective_memory_bytes / 2)
 }
 
 /// Whether `path` names an index component this crate maps when it is small
@@ -588,12 +561,40 @@ fn is_index_component(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Load one bounded immutable component, retaining its byte reservation with
+/// the bytes. Capacity pressure chooses mmap instead; actual I/O errors remain
+/// errors rather than publishing incomplete index contents.
+fn read_buffered_index(
+    file: &mut std::fs::File,
+    len: u64,
+) -> Result<Option<crate::index_memory::BufferedIndex>> {
+    let Ok(size) = usize::try_from(len) else {
+        return Ok(None);
+    };
+    let Some(reservation) = crate::index_memory::buffer_budget().reserve(len) else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() {
+        return Ok(None);
+    }
+    use std::io::Read;
+    bytes.resize(size, 0);
+    file.read_exact(&mut bytes)?;
+    Ok(Some(crate::index_memory::BufferedIndex {
+        bytes,
+        _reservation: reservation,
+    }))
+}
+
 impl FileReadAt {
     /// Open a file for positional reading.
     ///
-    /// A small `-Partitions.db`/`-Rows.db` is memory-mapped so index traversal
-    /// is lock-free and syscall-free; a larger one is served through the bounded
-    /// fd-cached `pread` path so it cannot become a whole-file resident mapping.
+    /// Small indexes are read once into an immutable shared buffer. Larger
+    /// indexes use demand-paged mappings up to the configured limit (half of
+    /// effective memory by default). Both return borrowed lookup slices.
+    /// Resident buffers share a byte budget; exhausted buffers fall back to
+    /// mapping, and files over the limit use bounded positional reads.
     /// See [`INDEX_MMAP_MAX_BYTES_ENV`].
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
@@ -601,10 +602,22 @@ impl FileReadAt {
             return Self::open_with_cache(path, global_fd_cache());
         }
 
-        let file = match std::fs::File::open(&path) {
+        Self::open_index_with_max_bytes(&path, index_mmap_max_bytes())
+    }
+
+    fn open_index_with_max_bytes(path: &Path, max_bytes: u64) -> Result<Self> {
+        let buffer_max_bytes = std::env::var(INDEX_BUFFER_MAX_BYTES_ENV)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_INDEX_BUFFER_MAX_BYTES);
+        Self::open_index_with_policy(path, max_bytes, buffer_max_bytes)
+    }
+
+    fn open_index_with_policy(path: &Path, max_bytes: u64, buffer_max_bytes: u64) -> Result<Self> {
+        let mut file = match std::fs::File::open(path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && try_rehydrate_file(&path)? => {
-                std::fs::File::open(&path)?
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && try_rehydrate_file(path)? => {
+                std::fs::File::open(path)?
             }
             Err(e) => return Err(e.into()),
         };
@@ -614,18 +627,30 @@ impl FileReadAt {
                 inner: FileReadAtInner::Empty,
             });
         }
-        if len > index_mmap_max_bytes() {
-            // Too large to keep resident: stream it through the bounded
-            // fd-cached `pread` path (one `File::open`, then positional reads),
-            // which the mapping is never allowed to pin into the process's RSS.
+        if len > max_bytes {
+            // Respect the operator's limit without materializing the file.
             drop(file);
             return Self::open_with_cache(path, global_fd_cache());
+        }
+
+        if len <= buffer_max_bytes {
+            if let Some(buffer) = read_buffered_index(&mut file, len)? {
+                return Ok(Self {
+                    inner: FileReadAtInner::BufferedIndex(std::sync::Arc::new(buffer)),
+                });
+            }
         }
 
         // SAFETY: SSTable component files are immutable after they are opened by
         // the reader. Compaction deletes whole files after readers are dropped;
         // it does not mutate bytes through this mapping.
-        let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
+        let mmap = match unsafe { memmap2::MmapOptions::new().map(&file) } {
+            Ok(mmap) => mmap,
+            Err(error) => {
+                tracing::debug!(%error, path = %path.display(), "index mapping unavailable; using bounded positional reads");
+                return Self::open_with_cache(path, global_fd_cache());
+            }
+        };
         Ok(Self {
             inner: FileReadAtInner::Mmap {
                 mmap: std::sync::Arc::new(mmap),
@@ -713,7 +738,69 @@ impl Drop for FileReadAt {
     }
 }
 
+/// Use the standard positional-read primitive once descriptor ownership is resolved.
+fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        Ok(file.read_at(buf, offset)?)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = file.try_clone()?;
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(file.read(buf)?)
+    }
+}
+
 impl ReadAt for FileReadAt {
+    fn read_exact_slice<'a>(&'a self, scratch: &'a mut [u8], offset: u64) -> Result<&'a [u8]> {
+        let memory = match &self.inner {
+            FileReadAtInner::Mmap { mmap, .. } => Some(mmap.as_ref().as_ref()),
+            FileReadAtInner::BufferedIndex(index) => Some(index.bytes.as_slice()),
+            _ => None,
+        };
+        if let Some(memory) = memory {
+            if scratch.is_empty() {
+                return Ok(&memory[..0]);
+            }
+            let available = usize::try_from(offset)
+                .ok()
+                .and_then(|start| memory.get(start..))
+                .unwrap_or(&[]);
+            if available.len() < scratch.len() {
+                return Err(ferrosa_common::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "read_exact_at: wanted {} bytes, got {}",
+                        scratch.len(),
+                        available.len()
+                    ),
+                )));
+            }
+            return Ok(&available[..scratch.len()]);
+        }
+        self.read_exact_at(scratch, offset)?;
+        Ok(scratch)
+    }
+
+    fn with_read_session<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        if let FileReadAtInner::CachedFd { path, cache } = &self.inner {
+            match cache.get_or_open(path) {
+                Ok(file) => {
+                    return read(&Self {
+                        inner: FileReadAtInner::Pinned(file),
+                    })
+                }
+                // Preserve ranged reads and full rehydration for missing files.
+                Err(e) if is_not_found(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        read(self)
+    }
+
     fn read_at_sparse(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         #[cfg(unix)]
         if let FileReadAtInner::Scan(reader) = &self.inner {
@@ -724,6 +811,16 @@ impl ReadAt for FileReadAt {
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         match &self.inner {
+            FileReadAtInner::Pinned(file) => read_file_at(file, buf, offset),
+            FileReadAtInner::BufferedIndex(index) => {
+                let available = usize::try_from(offset)
+                    .ok()
+                    .and_then(|start| index.bytes.get(start..))
+                    .unwrap_or(&[]);
+                let count = available.len().min(buf.len());
+                buf[..count].copy_from_slice(&available[..count]);
+                Ok(count)
+            }
             FileReadAtInner::Mmap { mmap, len, .. } => {
                 if buf.is_empty() || offset >= *len {
                     return Ok(0);
@@ -752,24 +849,15 @@ impl ReadAt for FileReadAt {
                     }
                     Err(e) => return Err(e),
                 };
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::FileExt;
-                    Ok(file.read_at(buf, offset)?)
-                }
-                #[cfg(not(unix))]
-                {
-                    use std::io::{Read, Seek, SeekFrom};
-                    let mut file = file.try_clone()?;
-                    file.seek(SeekFrom::Start(offset))?;
-                    Ok(file.read(buf)?)
-                }
+                read_file_at(&file, buf, offset)
             }
         }
     }
 
     fn len(&self) -> Result<u64> {
         match &self.inner {
+            FileReadAtInner::Pinned(file) => Ok(file.metadata()?.len()),
+            FileReadAtInner::BufferedIndex(index) => Ok(index.bytes.len() as u64),
             FileReadAtInner::Mmap { len, .. } => Ok(*len),
             FileReadAtInner::Empty => Ok(0),
             #[cfg(unix)]
@@ -929,6 +1017,129 @@ mod tests {
     }
 
     #[test]
+    fn read_session_resolves_descriptor_once_for_many_positional_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session-Data.db");
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let cache = Arc::new(FdCache::with_capacity(
+            std::num::NonZeroUsize::new(1).unwrap(),
+        ));
+        let reader = FileReadAt::open_with_cache(&path, Arc::clone(&cache)).unwrap();
+        let before = cache.clock.load(Ordering::Relaxed);
+        reader
+            .with_read_session(|session| {
+                let after_acquire = cache.clock.load(Ordering::Relaxed);
+                assert_eq!(after_acquire - before, 1);
+                for offset in 0..8 {
+                    let mut byte = [0];
+                    session.read_exact_at(&mut byte, offset).unwrap();
+                    assert_eq!(byte[0], b'a' + offset as u8);
+                }
+                let mut tail = [0; 4];
+                assert_eq!(session.read_at(&mut tail, 6).unwrap(), 2);
+                assert_eq!(&tail[..2], b"gh");
+                assert_eq!(session.read_at(&mut tail, 8).unwrap(), 0);
+                assert!(session.read_exact_at(&mut tail, 6).is_err());
+                assert_eq!(session.len().unwrap(), 8);
+                assert_eq!(cache.clock.load(Ordering::Relaxed), after_acquire);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(cache.opens_observed(), 1);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn read_session_survives_eviction_and_releases_its_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original-Data.db");
+        let other = dir.path().join("other-Data.db");
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let cache = Arc::new(FdCache::with_capacity(
+            std::num::NonZeroUsize::new(1).unwrap(),
+        ));
+        let reader = FileReadAt::open_with_cache(&path, Arc::clone(&cache)).unwrap();
+        let weak = reader
+            .with_read_session(|session| {
+                let FileReadAtInner::Pinned(file) = &session.inner else {
+                    panic!("expected scoped file")
+                };
+                let weak = Arc::downgrade(file);
+                let _other = cache.get_or_open(&other)?;
+                assert!(!cache.contains(&path));
+                assert_eq!(cache.len(), 1);
+                let mut bytes = [0; 8];
+                session.read_exact_at(&mut bytes, 0)?;
+                assert_eq!(&bytes, b"original");
+                Ok(weak)
+            })
+            .unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "operation must release the evicted descriptor"
+        );
+    }
+
+    #[test]
+    fn read_session_preserves_missing_file_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = FileReadAt::open_evicted(dir.path().join("missing-Data.db"));
+        assert!(reader
+            .with_read_session(|session| session.read_at(&mut [0], 0))
+            .is_err());
+    }
+
+    #[test]
+    fn mapped_slice_borrows_pages_without_touching_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("borrow-Partitions.db");
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let reader = FileReadAt::open_index_with_policy(&path, u64::MAX, 0).unwrap();
+        let mut scratch = [0x55; 3];
+        let bytes = reader.read_exact_slice(&mut scratch, 2).unwrap();
+        assert_eq!(bytes, b"cde");
+        let FileReadAtInner::Mmap { mmap, .. } = &reader.inner else {
+            panic!("expected mapped index")
+        };
+        assert_eq!(bytes.as_ptr(), mmap[2..].as_ptr());
+        assert_eq!(scratch, [0x55; 3]);
+        assert!(reader.read_exact_slice(&mut scratch, 7).is_err());
+    }
+
+    #[test]
+    fn mapped_and_positional_slices_agree_at_all_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boundaries-Partitions.db");
+        let data: &[u8] = b"abcdefgh";
+        std::fs::write(&path, data).unwrap();
+        let mapped = FileReadAt::open_index_with_policy(&path, u64::MAX, 0).unwrap();
+        for offset in [0, 1, 7, 8, 9, u64::MAX] {
+            for len in [0, 1, 3, 8, 16] {
+                let mut direct_scratch = [0; 16];
+                let mut fallback_scratch = [0; 16];
+                let direct = mapped.read_exact_slice(&mut direct_scratch[..len], offset);
+                let fallback = data.read_exact_slice(&mut fallback_scratch[..len], offset);
+                match (direct, fallback) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b),
+                    (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                    other => panic!("slice mismatch at offset={offset}, len={len}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn positional_slice_fallback_fills_reusable_scratch() {
+        let reader: &[u8] = b"abcdefgh";
+        let mut scratch = [0x55; 3];
+        let bytes = reader.read_exact_slice(&mut scratch, 2).unwrap();
+        assert_eq!(bytes, b"cde");
+        assert_eq!(bytes.as_ptr(), scratch.as_ptr());
+        assert!(reader.read_exact_slice(&mut scratch, 7).is_err());
+    }
+
+    #[test]
     fn slice_read_at_basic() {
         let data: &[u8] = b"hello world";
         let mut buf = [0u8; 5];
@@ -938,24 +1149,22 @@ mod tests {
     }
 
     #[test]
-    fn cached_read_at_is_lock_free_read_through_and_caches_len() {
-        let (inner, reads, len_calls) = CountingReadAt::new(b"abcdefgh".to_vec());
-        let cached =
-            CachedReadAt::with_capacity(inner, 4, std::num::NonZeroUsize::new(2).unwrap()).unwrap();
+    fn positional_reader_preserves_overlapping_ranges_and_length() {
+        let (reader, reads, len_calls) = CountingReadAt::new(b"abcdefgh".to_vec());
 
         let mut first = [0u8; 2];
-        cached.read_exact_at(&mut first, 0).unwrap();
+        reader.read_exact_at(&mut first, 0).unwrap();
         assert_eq!(&first, b"ab");
 
         let mut second = [0u8; 2];
-        cached.read_exact_at(&mut second, 1).unwrap();
+        reader.read_exact_at(&mut second, 1).unwrap();
         assert_eq!(&second, b"bc");
 
         let mut third = [0u8; 2];
-        cached.read_exact_at(&mut third, 5).unwrap();
+        reader.read_exact_at(&mut third, 5).unwrap();
         assert_eq!(&third, b"fg");
 
-        assert_eq!(cached.len().unwrap(), 8);
+        assert_eq!(reader.len().unwrap(), 8);
         assert_eq!(reads.load(Ordering::Relaxed), 3);
         assert_eq!(len_calls.load(Ordering::Relaxed), 1);
     }
@@ -1064,7 +1273,7 @@ mod tests {
     }
 
     #[test]
-    fn index_components_use_mmap() {
+    fn small_index_components_use_shared_buffers() {
         let dir = tempfile::tempdir().unwrap();
         let partitions = dir.path().join("1-Partitions.db");
         let rows = dir.path().join("1-Rows.db");
@@ -1073,11 +1282,11 @@ mod tests {
 
         assert!(matches!(
             FileReadAt::open(&partitions).unwrap().inner,
-            FileReadAtInner::Mmap { .. }
+            FileReadAtInner::BufferedIndex(_)
         ));
         assert!(matches!(
             FileReadAt::open(&rows).unwrap().inner,
-            FileReadAtInner::Mmap { .. }
+            FileReadAtInner::BufferedIndex(_)
         ));
     }
 
@@ -1091,7 +1300,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("1-Partitions.db");
         std::fs::write(&path, b"first").unwrap();
-        let reader = FileReadAt::open(&path).unwrap();
+        let reader = FileReadAt::open_index_with_policy(&path, u64::MAX, 0).unwrap();
         assert!(matches!(reader.inner, FileReadAtInner::Mmap { .. }));
 
         // Compaction publishes the replacement by rename, never in place.
@@ -1354,7 +1563,9 @@ mod tests {
         }));
 
         let mut buf = vec![0u8; restored.len()];
-        reader.read_exact_at(&mut buf, 0).unwrap();
+        reader
+            .with_read_session(|session| session.read_exact_at(&mut buf, 0))
+            .unwrap();
 
         assert_eq!(buf, restored);
         assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
@@ -1400,7 +1611,9 @@ mod tests {
         }));
 
         let mut buf = [0u8; 4];
-        reader.read_exact_at(&mut buf, 4).unwrap();
+        reader
+            .with_read_session(|session| session.read_exact_at(&mut buf, 4))
+            .unwrap();
 
         assert_eq!(&buf, b"4567");
         assert_eq!(reader.len().unwrap(), remote.len() as u64);
@@ -1622,6 +1835,85 @@ mod tests {
         assert!(
             after_reads <= baseline + 16,
             "same-path readers must share one cache entry, not 256 fds: baseline={baseline}, after_reads={after_reads}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod index_policy_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+
+    fn sparse_index(directory: &Path, length: u64) -> std::path::PathBuf {
+        let path = directory.join("1-Partitions.db");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.set_len(length).unwrap();
+        file.seek(SeekFrom::Start(length - 8)).unwrap();
+        file.write_all(b"index-v1").unwrap();
+        path
+    }
+
+    #[test]
+    fn index_policy_default_is_half_effective_memory_and_override_is_exact() {
+        let memory = 128 * 1024 * 1024;
+        assert_eq!(index_mmap_limit_from_value(None, memory), memory / 2);
+        assert_eq!(
+            index_mmap_limit_from_value(Some("invalid"), memory),
+            memory / 2
+        );
+        assert_eq!(index_mmap_limit_from_value(Some("4096"), memory), 4096);
+        assert_eq!(index_mmap_limit_from_value(Some("0"), memory), 0);
+    }
+
+    #[test]
+    fn index_policy_large_default_index_returns_borrowed_mapped_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let length = 32 * 1024 * 1024;
+        let path = sparse_index(directory.path(), length);
+        let limit = index_mmap_limit_from_value(None, 128 * 1024 * 1024);
+        let reader = FileReadAt::open_index_with_max_bytes(&path, limit).unwrap();
+        let mut first_scratch = [0; 8];
+        let mut second_scratch = [0; 8];
+        let first = reader
+            .read_exact_slice(&mut first_scratch, length - 8)
+            .unwrap();
+        let second = reader
+            .read_exact_slice(&mut second_scratch, length - 8)
+            .unwrap();
+        assert_eq!(first, b"index-v1");
+        assert_eq!(second, first);
+        assert_eq!(
+            first.as_ptr(),
+            second.as_ptr(),
+            "live views must share the mapped index, not copy into separate scratch buffers"
+        );
+        assert!(matches!(reader.inner, FileReadAtInner::Mmap { .. }));
+    }
+
+    #[test]
+    fn index_policy_small_index_is_read_once_into_shared_immutable_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let length = 4096;
+        let path = sparse_index(directory.path(), length);
+        let reader = FileReadAt::open_index_with_max_bytes(&path, u64::MAX).unwrap();
+        assert!(
+            !matches!(reader.inner, FileReadAtInner::Mmap { .. }),
+            "small indexes use one buffered read instead of a mapping"
+        );
+        let mut first_scratch = [0; 8];
+        let mut second_scratch = [0; 8];
+        let first = reader
+            .read_exact_slice(&mut first_scratch, length - 8)
+            .unwrap();
+        let second = reader
+            .read_exact_slice(&mut second_scratch, length - 8)
+            .unwrap();
+        assert_eq!(first, b"index-v1");
+        assert_eq!(second, first);
+        assert_eq!(
+            first.as_ptr(),
+            second.as_ptr(),
+            "both live borrows share the loaded immutable buffer"
         );
     }
 }
