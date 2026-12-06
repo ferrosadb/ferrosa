@@ -293,6 +293,89 @@ pub struct SledLogStore {
     /// unrecoverable. See `crate::raft::local_state::purge_ceiling`.
     durable_applied: std::sync::Arc<std::sync::atomic::AtomicU64>,
     recovery_admission: std::sync::Arc<super::quarantine::RecoveryAdmission>,
+    /// Makes appends durable off the Raft core loop; see [`GroupFlusher`].
+    flusher: GroupFlusher,
+}
+
+/// One append waiting for the fsync that makes it durable. It carries its own
+/// `Db` handle so the flusher thread holds the database (and sled's directory
+/// lock) only while a group is in flight, never while idle.
+struct FlushRequest {
+    db: sled::Db,
+    durable: Box<dyn FnOnce(std::io::Result<()>) + Send>,
+}
+
+/// Group commit for the Raft log.
+///
+/// sled's `apply_batch` only stages entries in its in-process write buffer;
+/// they reach the disk at the next flush (sled's own timer flushes every
+/// 500 ms). Reporting `LogFlushed` before that let an entry Raft already
+/// counted as persisted vanish in a crash (forge t_deafd7c4; regression test
+/// `an_entry_reported_durable_survives_a_kill_right_after_the_report`).
+///
+/// One dedicated thread takes every append waiting for durability, flushes
+/// once for all of them, then reports to each in order. The flush never runs
+/// on the Raft core loop, and one fsync covers every append that queued while
+/// the previous one ran: under load the group grows instead of the queue.
+#[derive(Clone)]
+struct GroupFlusher {
+    tx: std::sync::mpsc::SyncSender<FlushRequest>,
+}
+
+impl GroupFlusher {
+    /// Appends waiting at once. Each is submitted from a blocking-pool
+    /// thread, which waits (never the async runtime) when this is full.
+    const QUEUE: usize = 4096;
+
+    fn spawn() -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(Self::QUEUE);
+        std::thread::Builder::new()
+            .name("raft-log-flush".into())
+            .spawn(move || Self::run(&rx))?;
+        Ok(Self { tx })
+    }
+
+    /// Exits when every store handle (and so every sender) is gone.
+    fn run(rx: &std::sync::mpsc::Receiver<FlushRequest>) {
+        let mut failing = false;
+        while let Ok(first) = rx.recv() {
+            let mut group = vec![first];
+            group.extend(rx.try_iter().take(Self::QUEUE));
+            let flushed = group[0].db.flush();
+            // Report edges, not every failed group.
+            match (&flushed, failing) {
+                (Err(error), false) => {
+                    failing = true;
+                    tracing::error!(%error, appends = group.len(),
+                        "raft log flush failed; these appends are reported NOT durable");
+                }
+                (Ok(_), true) => {
+                    failing = false;
+                    tracing::info!("raft log flush recovered");
+                }
+                _ => {}
+            }
+            let error = flushed.err().map(|e| e.to_string());
+            for request in group {
+                (request.durable)(match &error {
+                    None => Ok(()),
+                    Some(e) => Err(std::io::Error::other(format!("raft log flush failed: {e}"))),
+                });
+            }
+        }
+    }
+
+    /// Queue `durable` behind the next flush. Blocks while the queue is full,
+    /// so call it from a blocking-pool thread.
+    fn submit(&self, db: sled::Db, durable: Box<dyn FnOnce(std::io::Result<()>) + Send>) {
+        if let Err(std::sync::mpsc::SendError(request)) =
+            self.tx.send(FlushRequest { db, durable })
+        {
+            (request.durable)(Err(std::io::Error::other(
+                "raft log flusher thread is gone; the append is not durable",
+            )));
+        }
+    }
 }
 
 /// A read-only view retained for verifying retirement after Core has stopped.
@@ -568,6 +651,7 @@ impl SledLogStore {
             meta,
             durable_applied: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             recovery_admission: std::sync::Arc::new(super::quarantine::RecoveryAdmission::new()),
+            flusher: GroupFlusher::spawn().map_err(sled::Error::Io)?,
         })
     }
 
@@ -743,10 +827,57 @@ impl SledLogStore {
         self.log.remove(Self::index_key(index)).map(|_| ())
     }
 
-    async fn append_inner<I>(&mut self, entries: I) -> Result<(), StorageError<u64>>
+    /// Append `entries` and report their durability to `durable`.
+    ///
+    /// `durable` is openraft's `LogFlushed` in production: once it reports
+    /// `Ok`, Raft counts the entries as persisted on this node (a follower
+    /// acks them, a leader counts itself toward the quorum), so it must
+    /// never fire before they would survive a crash. Every error path still
+    /// fires it (W1.19a), with `Err`, so the Raft loop never waits on a
+    /// callback that is never sent.
+    async fn append_reporting<I>(
+        &mut self,
+        entries: I,
+        durable: impl FnOnce(std::io::Result<()>) + Send + 'static,
+    ) -> Result<(), StorageError<u64>>
     where
         I: IntoIterator<Item = Entry<FerrosRaftConfig>> + Send,
         I::IntoIter: Send,
+    {
+        let durable: Box<dyn FnOnce(std::io::Result<()>) + Send> = Box::new(durable);
+        let batch = match Self::batch_of(entries) {
+            Ok(batch) => batch,
+            Err(e) => {
+                durable(Err(std::io::Error::other(format!("log append failed: {e}"))));
+                return Err(e);
+            }
+        };
+        let log = self.log.clone();
+        let db = self.db.clone();
+        let flusher = self.flusher.clone();
+        // Stage the batch on a blocking thread, then queue it for the group
+        // flush; `durable` fires from the flusher once it is on disk. A
+        // panic here drops `durable`, which openraft sees as a closed
+        // callback (an error), never as success.
+        ferrosa_net::task_pool::TaskPool::current("raft-log-store")
+            .spawn_blocking(move || -> Result<(), Box<StorageIOError<u64>>> {
+                if let Err(e) = log.apply_batch(batch) {
+                    durable(Err(std::io::Error::other(format!("log append failed: {e}"))));
+                    return Err(Box::new(StorageIOError::write_logs(to_any_error(e))));
+                }
+                flusher.submit(db, durable);
+                Ok(())
+            })
+            .await
+            .await
+            .map_err(|e| StorageIOError::write_logs(to_any_error(e)))?
+            .map_err(|e| *e)?;
+        Ok(())
+    }
+
+    fn batch_of<I>(entries: I) -> Result<sled::Batch, StorageError<u64>>
+    where
+        I: IntoIterator<Item = Entry<FerrosRaftConfig>>,
     {
         let mut batch = sled::Batch::default();
         for entry in entries {
@@ -754,6 +885,19 @@ impl SledLogStore {
             let val = Self::serialize_entry(&entry)?;
             batch.insert(&key, val);
         }
+        Ok(batch)
+    }
+
+    /// Test fixture: stage entries with no durability report (fixtures that
+    /// build a log for recovery tests). Production appends go through
+    /// [`Self::append_reporting`].
+    #[cfg(test)]
+    async fn append_inner<I>(&mut self, entries: I) -> Result<(), StorageError<u64>>
+    where
+        I: IntoIterator<Item = Entry<FerrosRaftConfig>> + Send,
+        I::IntoIter: Send,
+    {
+        let batch = Self::batch_of(entries)?;
 
         // Run sled disk IO on a blocking thread so the async Raft runtime
         // stays responsive for heartbeat processing.
@@ -1317,6 +1461,7 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
             // durable watermark the writer does.
             durable_applied: self.durable_applied.clone(),
             recovery_admission: std::sync::Arc::clone(&self.recovery_admission),
+            flusher: self.flusher.clone(),
         }
     }
 
@@ -1380,21 +1525,8 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
         I: IntoIterator<Item = Entry<FerrosRaftConfig>> + Send,
         I::IntoIter: Send,
     {
-        // W1.19a: any error path in `append` must still fire the LogFlushed
-        // callback (with Err) so openraft's Raft loop sees the failure
-        // synchronously instead of waiting on a oneshot that never sends.
-        // Build the batch first; serialization errors are surfaced by the
-        // helper below so they reach the callback too.
-        let result = self.append_inner(entries).await;
-
-        match &result {
-            Ok(()) => callback.log_io_completed(Ok(())),
-            Err(e) => callback.log_io_completed(Err(std::io::Error::other(format!(
-                "log append failed: {e}"
-            )))),
-        }
-
-        result
+        self.append_reporting(entries, move |result| callback.log_io_completed(result))
+            .await
     }
 
     async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
@@ -1608,6 +1740,99 @@ mod tests {
                 schema_version: Uuid::new_v4(),
             }),
         }
+    }
+
+    // -- append durability across a crash ----------------------------------
+
+    /// Set in the child process of
+    /// [`an_entry_reported_durable_survives_a_kill_right_after_the_report`]:
+    /// the raft directory it appends into.
+    const CRASH_CHILD_DIR: &str = "FERROSA_LOG_STORE_CRASH_CHILD_DIR";
+    const CRASH_ENTRIES: u64 = 8;
+
+    /// Child half: append, wait for the durability report, announce it on
+    /// stdout, then park until the parent SIGKILLs this process. Nothing
+    /// after the report runs, so no drop-time flush can rescue the entries.
+    fn crash_child_appends_then_parks(dir: &str) -> ! {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("child runtime");
+        runtime.block_on(async {
+            let mut store = SledLogStore::new(Path::new(dir)).expect("child opens the store");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let entries: Vec<_> = (1..=CRASH_ENTRIES).map(|i| blank_entry(1, i)).collect();
+            store
+                .append_reporting(entries, move |result| {
+                    tx.send(result).expect("the child awaits the report");
+                })
+                .await
+                .expect("child append");
+            rx.await
+                .expect("append_reporting always reports")
+                .expect("the append is reported durable");
+            use std::io::Write as _;
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "REPORTED-DURABLE").expect("child stdout");
+            out.flush().expect("child stdout flush");
+            std::thread::sleep(Duration::from_secs(120));
+            panic!("the parent never killed the crash child");
+        })
+    }
+
+    /// Raft safety: once `append` reports `LogFlushed(Ok)`, a follower acks
+    /// the entries and a leader counts itself toward their quorum. An entry
+    /// reported durable and then lost in a crash can therefore un-commit a
+    /// committed write. Kill the process the instant the report arrives,
+    /// reopen, and require every reported entry.
+    #[test]
+    fn an_entry_reported_durable_survives_a_kill_right_after_the_report() {
+        if let Ok(dir) = std::env::var(CRASH_CHILD_DIR) {
+            crash_child_appends_then_parks(&dir);
+        }
+        use std::io::BufRead as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "raft::log_store::tests::an_entry_reported_durable_survives_a_kill_right_after_the_report",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CRASH_CHILD_DIR, dir.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the crash child");
+        let stdout = child.stdout.take().expect("child stdout is piped");
+        let reported = std::io::BufReader::new(stdout)
+            .lines()
+            .take(10_000)
+            .map(|line| line.expect("read child stdout"))
+            // libtest prints "test <name> ... " without a newline before the test
+            // runs, so the marker may share that line.
+            .any(|line| line.ends_with("REPORTED-DURABLE"));
+        // SIGKILL, before the child's own threads (sled's periodic flusher
+        // among them) get a chance to write anything more.
+        child.kill().expect("kill the crash child");
+        let status = child.wait().expect("reap the crash child");
+        assert!(reported, "the child exited without reporting durability: {status}");
+
+        let store = SledLogStore::new(dir.path()).expect("reopen after the crash");
+        let present: Vec<u64> = (1..=CRASH_ENTRIES)
+            .filter(|i| {
+                store
+                    .log
+                    .get(SledLogStore::index_key(*i))
+                    .expect("read the reopened log")
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(
+            present.len() as u64,
+            CRASH_ENTRIES,
+            "entries reported durable were lost when the process died right after the report; \
+             survived: {present:?} of 1..={CRASH_ENTRIES}"
+        );
     }
 
     // -- append_and_read_back ---------------------------------------------
