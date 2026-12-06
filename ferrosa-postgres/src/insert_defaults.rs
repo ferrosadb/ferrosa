@@ -23,7 +23,7 @@ use ferrosa_schema::{ColumnKind, Schema, TableMetadata};
 use ferrosa_sql::{DefaultExpr, Value as SqlValue};
 
 use crate::messages::BackendMessage;
-use crate::query::{error_response, value_to_cql};
+use crate::query::{column_value_to_cql, error_response};
 
 /// How one omitted column is filled.
 enum Fill {
@@ -106,7 +106,7 @@ impl InsertDefaults {
                 ctx.schema,
             )
             .map_err(|e| error_response("42704", &e.to_string()))?;
-            let cql = value_to_cql(&value, &ty, ctx.jsonb_limits)?;
+            let cql = column_value_to_cql(ctx.meta, column, &value, &ty, ctx.jsonb_limits)?;
             if matches!(meta.kind, ColumnKind::Regular | ColumnKind::Static) {
                 let index = ctx.meta.storage_column_index(column).ok_or_else(|| {
                     error_response(

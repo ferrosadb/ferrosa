@@ -369,7 +369,9 @@ fn bind_scalar(value: &mut ferrosa_sql::ScalarValue, params: &[SqlValue]) -> Res
             bind_scalar(left, params)?;
             bind_scalar(right, params)?;
         }
-        ScalarValue::Cast { value, .. } => bind_scalar(value, params)?,
+        ScalarValue::Cast { value, .. } | ScalarValue::TypeCast { value, .. } => {
+            bind_scalar(value, params)?
+        }
         ScalarValue::Literal(_) | ScalarValue::Func(_) | ScalarValue::Subquery(_) => {}
     }
     Ok(())

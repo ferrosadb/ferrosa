@@ -1131,9 +1131,39 @@ pub(crate) fn plan_create_table(
             .collect(),
         params: TableParams::default(),
         flags: HashSet::new(),
-        extensions: declared_key_extension(&stmt.primary_key),
+        extensions: column_type_extensions(
+            &stmt.columns,
+            declared_key_extension(&stmt.primary_key),
+        ),
         is_system: false,
     })
+}
+
+/// `extensions` plus the [`crate::pg_types::COLUMN_TYPE_PREFIX`] marker of every
+/// `timestamptz` column in `columns`.
+fn column_type_extensions(
+    columns: &[ColumnDef],
+    mut extensions: HashMap<String, String>,
+) -> HashMap<String, String> {
+    for def in columns {
+        if let Some((key, value)) = column_type_extension(def) {
+            extensions.insert(key, value);
+        }
+    }
+    extensions
+}
+
+/// The [`crate::pg_types::COLUMN_TYPE_PREFIX`] marker a column definition needs: a
+/// `timestamptz` column is stored as CQL `timestamp` and typed OID 1184 by this marker.
+pub(crate) fn column_type_extension(def: &ColumnDef) -> Option<(String, String)> {
+    if def.ty == PgType::TimestampTz {
+        Some((
+            crate::pg_types::column_type_key(&def.name),
+            crate::pg_types::TIMESTAMPTZ_MARKER.to_string(),
+        ))
+    } else {
+        None
+    }
 }
 
 /// The primary key PostgreSQL should later report, recorded on the table as
@@ -1212,6 +1242,21 @@ pub(crate) fn cql_type_string(def: &ColumnDef) -> Result<String, BackendMessage>
 }
 
 fn scalar_cql_type_string(def: &ColumnDef) -> Result<&'static str, BackendMessage> {
+    // CQL has one timestamp cell type. A `timestamptz` column stores UTC instants in
+    // it and is typed OID 1184 by its column-type marker (`column_type_extension`);
+    // the D10 name map refuses `timestamptz` so no other path can drop the zone.
+    if def.ty == PgType::TimestampTz {
+        if def.array {
+            return Err(error_response(
+                "0A000",
+                &format!(
+                    "column \"{}\": timestamptz[] is not supported (no timestamptz array type)",
+                    def.name
+                ),
+            ));
+        }
+        return Ok("timestamp");
+    }
     let cql = cql_type_for_pg_name(pg_type_name(def.ty)).map_err(|e| match e {
         PgTypeError::UnknownPgTypeName(name) => error_response(
             "42704",
@@ -1309,6 +1354,33 @@ mod tests {
 
     fn plan_err(sql: &str) -> String {
         format!("{:?}", plan(sql).expect_err("must be refused"))
+    }
+
+    /// A `timestamptz` column is a CQL `timestamp` cell with the column-type marker that
+    /// types it OID 1184; a `timestamp` column has no marker (t_59df79e5).
+    #[test]
+    fn a_timestamptz_column_is_a_marked_timestamp_cell() {
+        let meta = plan(
+            "CREATE TABLE t (id bigint PRIMARY KEY, a timestamptz, \
+             b timestamp with time zone, c timestamp)",
+        )
+        .expect("timestamptz DDL plans");
+        for name in ["a", "b", "c"] {
+            assert_eq!(meta.columns[name].column_type, "timestamp", "{name}");
+        }
+        assert!(crate::pg_types::is_timestamptz_column(&meta, "a"));
+        assert!(crate::pg_types::is_timestamptz_column(&meta, "b"));
+        assert!(!crate::pg_types::is_timestamptz_column(&meta, "c"));
+        let base = crate::pg_types::for_column_type(ferrosa_sql::ColumnType::Timestamp);
+        let typed = |c: &str| crate::pg_types::table_column_type(&meta, c, base).map(|p| p.oid);
+        assert_eq!(typed("a"), Ok(1184));
+        assert_eq!(typed("c"), Ok(1114));
+        // A marker on a column whose cells are not timestamps is refused, not ignored.
+        let int = crate::pg_types::for_column_type(ferrosa_sql::ColumnType::BigInt);
+        assert!(crate::pg_types::table_column_type(&meta, "a", int).is_err());
+        assert!(
+            plan_err("CREATE TABLE t (id bigint PRIMARY KEY, a timestamptz[])").contains("0A000")
+        );
     }
 
     /// PostgreSQL allows a table with no PRIMARY KEY. ferrosa's storage needs a partition

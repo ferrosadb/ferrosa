@@ -43,8 +43,8 @@ pub use exec::{
     SortDir, SortKey, TryRowStream,
 };
 pub use general::{
-    cast_type_supported, compile_conflict_update, compile_default, format_interval, parse_interval,
-    ConflictUpdate, DefaultExpr,
+    cast_target_type, cast_type_supported, cast_value, compile_conflict_update, compile_default,
+    format_interval, parse_interval, ConflictUpdate, DefaultExpr,
 };
 pub use parser::{parse, parse_statement, ParseError, MAX_EXPR_DEPTH};
 pub use plan::{

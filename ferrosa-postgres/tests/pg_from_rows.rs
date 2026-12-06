@@ -1,7 +1,7 @@
 //! `(VALUES …) AS v(cols)` and `UNNEST(a, …) [WITH ORDINALITY] AS r(cols)` as FROM
 //! items (`specs/in-process/pg-mbx-cache-sql.md` items 5 and 6). The statements in the
-//! `mbx_*` tests are mbx-cache's own (`src/metadata/postgres.rs`), verbatim except that
-//! `timestamptz` columns are `timestamp` (timestamptz DDL is forge t_59df79e5).
+//! `mbx_*` tests are mbx-cache's own (`src/metadata/postgres.rs`), verbatim, over its
+//! `timestamptz` columns (forge t_59df79e5).
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
@@ -15,7 +15,7 @@ async fn setup() -> (pg_server::TestServer, Client) {
     client
         .batch_execute(
             "CREATE TABLE namespace_blobs (namespace text, algorithm text, hash text, \
-               size bigint, last_accessed_at timestamp, \
+               size bigint, last_accessed_at timestamptz, \
                PRIMARY KEY (namespace, algorithm, hash, size)); \
              CREATE TABLE action_results (namespace text, algorithm text, hash text, \
                size bigint, result jsonb, PRIMARY KEY (namespace, algorithm, hash, size))",
@@ -163,8 +163,7 @@ async fn unnest_refuses_a_non_array_and_a_wrong_column_count() {
     }
 }
 
-/// Year 2000: long before any `now() - interval`. Bound typed, since a text literal into
-/// a timestamp column has no coercion yet (forge t_59df79e5).
+/// Year 2000: long before any `now() - interval`.
 fn y2000() -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800)
 }
