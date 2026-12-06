@@ -250,7 +250,11 @@ pub(crate) mod inflight {
         let _first = Guard::new(1);
         assert_eq!(inner.peak(), 1);
         drop(old);
-        assert_eq!(outer.live(), 0, "the old guard released its own measurement");
+        assert_eq!(
+            outer.live(),
+            0,
+            "the old guard released its own measurement"
+        );
         let _second = Guard::new(1);
         assert_eq!(
             inner.peak(),
