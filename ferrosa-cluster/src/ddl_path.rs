@@ -949,13 +949,19 @@ const DDL_AGREEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const DDL_AGREEMENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Wait until every voter in the current membership has replicated (appended)
-/// up to `committed_index`. Returns either when everyone catches up or when
-/// `DDL_AGREEMENT_TIMEOUT` expires (caller logs the partial agreement and
-/// proceeds — the eventual-consistency guarantee still holds). Deterministic
-/// same-node read-your-writes is handled separately by [`wait_for_local_apply`]
-/// on a forwarding follower; this barrier only drives cross-node replication.
-async fn wait_for_replication_to_catch_up(raft: &FerrosRaft, committed_index: u64) {
-    let deadline = tokio::time::Instant::now() + DDL_AGREEMENT_TIMEOUT;
+/// up to `committed_index`. Returns either when everyone catches up or at
+/// `deadline` (it logs the partial agreement and proceeds — the
+/// eventual-consistency guarantee still holds). Deterministic same-node
+/// read-your-writes is handled separately by [`wait_for_local_apply`] on a
+/// forwarding follower; this barrier only drives cross-node replication.
+///
+/// `deadline` is the DDL's own budget, shared with the proposal that came
+/// before it (see [`execute_via_raft`]), never a fresh one.
+async fn wait_for_replication_to_catch_up(
+    raft: &FerrosRaft,
+    committed_index: u64,
+    deadline: tokio::time::Instant,
+) {
     loop {
         let metrics = raft.metrics().borrow().clone();
         let local_id = metrics.id;
@@ -1166,8 +1172,16 @@ pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u6
     // this one was the exception. Expiring that bound is the evidence that the
     // proposal path can hang — it is never a reason to widen the bound, and the
     // client's own deadline is not touched by this fix.
+    //
+    // ONE budget covers the proposal AND the replication barrier after it
+    // (t_2561f3bb). Each used to get its own `DDL_AGREEMENT_TIMEOUT`, so a slow
+    // commit followed by a lagging voter held a forwarded DDL's leader for up to
+    // 10 s — the very Data lane deadline the forwarding node waits on — and a
+    // DDL that committed reached its client as a lane timeout. Regression:
+    // `tests/ddl_proposal_bounded.rs::a_slow_commit_and_a_lagging_voter_share_one_ddl_budget`.
     let started = std::time::Instant::now();
-    let write = tokio::time::timeout(DDL_AGREEMENT_TIMEOUT, raft.client_write(cmd)).await;
+    let deadline = tokio::time::Instant::now() + DDL_AGREEMENT_TIMEOUT;
+    let write = tokio::time::timeout_at(deadline, raft.client_write(cmd)).await;
 
     match write {
         // The bound expired: the proposal is unconfirmed. Fail loud and
@@ -1213,7 +1227,7 @@ pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u6
             // entry to apply. Deterministic same-node read-your-writes for a
             // forwarding follower is handled by `wait_for_local_apply` once the
             // forward path returns the committed index (below).
-            wait_for_replication_to_catch_up(raft, resp.log_id.index).await;
+            wait_for_replication_to_catch_up(raft, resp.log_id.index, deadline).await;
             Ok(resp.log_id.index)
         }
         Ok(Err(raft_err)) => {

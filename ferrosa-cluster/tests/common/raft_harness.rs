@@ -194,6 +194,11 @@ impl NodeRegistry {
         g.isolated.insert(node_id);
     }
 
+    fn rejoin(&self, node_id: u64) {
+        let mut g = self.inner.lock().expect("registry lock");
+        g.isolated.remove(&node_id);
+    }
+
     fn heal_all(&self) {
         let mut g = self.inner.lock().expect("registry lock");
         g.partitions.clear();
@@ -1176,6 +1181,16 @@ impl TestCluster {
     /// to partition a 4th node added post-bootstrap.
     pub fn isolate_by_node_id(&self, node_id: u64) {
         self.registry.isolate(node_id);
+    }
+
+    /// End [`Self::isolate_by_node_id`] for ONE node, leaving every other
+    /// isolation in place. This is how a test makes a commit slow: isolate every
+    /// follower, propose, then let one back in at the moment the commit should
+    /// happen. openraft gives up on an append after `replication_lag_timeout`
+    /// (500 ms here), so a delayed network would never deliver the entry at all;
+    /// an isolation that ends does.
+    pub fn rejoin_by_node_id(&self, node_id: u64) {
+        self.registry.rejoin(node_id);
     }
 
     /// Make every (pre)vote request `node_id` sends fail, or let them through
