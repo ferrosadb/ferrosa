@@ -55,3 +55,7 @@ dependency/usage review.
   container format — those belong to `ferrosa-cql`, `ferrosa-sparql`,
   `ferrosa-cluster`, and `ferrosa-storage`. This crate stays the index
   data-structure layer with a single `ferrosa-common` dependency.
+
+## Now
+
+- Validate scored full-text search end-to-end: engine, CQL projection, cluster merge, and memory RRF consumption.

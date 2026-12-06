@@ -333,3 +333,7 @@ blocks admission for every table and survives restart. Normal empty padding and
 torn creation headers do not create false rejection evidence. Persistence failure
 returns an error and keeps the source bytes. Replay/checkpoint locking prevents
 flush from crossing an unhandled replay frame.
+
+## Now
+
+- Validate scored full-text search end-to-end: engine, CQL projection, cluster merge, and memory RRF consumption.

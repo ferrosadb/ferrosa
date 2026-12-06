@@ -189,3 +189,7 @@ real backlog is structural and security-shaped.
 ## jsonb (T-150)
 
 Done: type threading. Remaining: T-170/T-171: CQL jsonb literals, bind values and nested wire form.
+
+## Now
+
+- Validate scored full-text search end-to-end: engine, CQL projection, cluster merge, and memory RRF consumption.

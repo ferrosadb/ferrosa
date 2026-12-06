@@ -333,3 +333,13 @@ in prerequisite PR #699. Non-ascending partitions currently materialize the
 whole partition to reorder rows, and resumed pages re-read their partition.
 Reverse storage reads and index-path ordering remain follow-ups; this candidate
 does not claim zero-allocation or bounded-memory DESC scans.
+
+## Scored full-text search (2026-12-06)
+
+`SELECT id, fts_score(body) FROM t WHERE body = fts_match('query') LIMIT k`
+projects the engine BM25 score as a `double`. LIMIT queries return rows in
+BM25 order (score desc, doc key asc) and apply the LIMIT after post-filtering.
+A no-LIMIT `fts_score()` query materializes the complete scored match set;
+key-only no-LIMIT queries keep the bounded streaming path. `fts_score()` is
+rejected without an `fts_match` predicate. The parser does not accept
+`SELECT *, fts_score(...)`; project columns explicitly.

@@ -261,8 +261,9 @@ use crate::ddl_path::{execute_via_raft, DdlPath};
 use crate::mode::DeploymentMode;
 use crate::pair::ddl::{DdlOperation, PairSchemaSyncHandler};
 use crate::raft::handlers::{
-    FulltextSearchHandler, IndexReadInPartitionHandler, RaftAppendHandler, RaftPreVoteHandler,
-    RaftSnapshotHandler, RaftVoteHandler, RangeReadHandler, ReadRequestHandler,
+    FulltextSearchHandler, FulltextSearchScoredHandler, IndexReadInPartitionHandler,
+    RaftAppendHandler, RaftPreVoteHandler, RaftSnapshotHandler, RaftVoteHandler, RangeReadHandler,
+    ReadRequestHandler,
 };
 use crate::raft::log_store::SledLogStore;
 use crate::raft::network::FerrosRaftNetworkFactory;
@@ -2262,6 +2263,12 @@ impl ModeController {
         let fulltext_search_handler = Arc::new(FulltextSearchHandler::new(self.storage.clone()));
         self.registry
             .register(MsgType::FulltextSearchRequest, fulltext_search_handler);
+        let fulltext_scored_handler =
+            Arc::new(FulltextSearchScoredHandler::new(self.storage.clone()));
+        self.registry.register(
+            MsgType::FulltextSearchScoredRequest,
+            fulltext_scored_handler,
+        );
 
         let read_handler = Arc::new(ReadRequestHandler::new(self.storage.clone()));
         self.registry

@@ -677,3 +677,11 @@ wake mutex. Dirty-offset CAS and identity-checked removal preserve a newer mark
 racing conditional discard. The file-flush, marker and rotation locks retain their
 original durability responsibilities. Observer retirement completion parks on a
 bounded token rather than spinning while callbacks finish.
+
+## Scored full-text search (2026-12-06)
+
+`StorageEngine::fulltext_search_scored(table, index, query, limit)` returns
+`(doc_key, BM25 score)` pairs ordered by score descending with a deterministic
+doc-key tie-break. `fulltext_search` remains as the key-only compatibility
+wrapper. Cross-source hits are deduplicated by doc key with the maximum score
+before ordering/truncation. The key-only wrapper preserves the new order.

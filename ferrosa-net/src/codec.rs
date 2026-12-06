@@ -192,6 +192,10 @@ pub enum MsgType {
     // Full-text index scatter-gather (fts_match across every node's local FTI)
     FulltextSearchRequest = 0x64,
     FulltextSearchResponse = 0x65,
+    // Scored full-text search: request uses the same payload as
+    // FulltextSearchRequest; response carries (doc_key, score) pairs.
+    FulltextSearchScoredRequest = 0x6C,
+    FulltextSearchScoredResponse = 0x6D,
     // Keyed secondary-index consult: postings restricted to one partition,
     // routed to that partition's replicas only (t_430c4188)
     IndexReadInPartitionRequest = 0x66,
@@ -369,6 +373,8 @@ impl TryFrom<u8> for MsgType {
             0x66 => Ok(Self::IndexReadInPartitionRequest),
             0x6A => Ok(Self::IndexReadInPartitionStreamRequest),
             0x67 => Ok(Self::IndexReadInPartitionResponse),
+            0x6C => Ok(Self::FulltextSearchScoredRequest),
+            0x6D => Ok(Self::FulltextSearchScoredResponse),
             0x68 => Ok(Self::ResultCursorPage),
             0x69 => Ok(Self::ResultCursorPageReply),
             0x70 => Ok(Self::AccordPreAccept),

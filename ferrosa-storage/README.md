@@ -1983,3 +1983,11 @@ The append writer fence now covers dirty registration as well as entry bytes.
 Rotation drains that fence before exposing a closed segment to reclamation, so a
 different table's discard cannot erase a writer paused before registration.
 Both mutation-envelope and single-row append paths have replay/value regressions.
+
+## Scored full-text search (2026-12-06)
+
+`StorageEngine::fulltext_search_scored(table, index, query, limit)` returns
+`(doc_key, BM25 score)` pairs ordered by score descending with a deterministic
+doc-key tie-break. `fulltext_search` remains as the key-only compatibility
+wrapper. Cross-source hits are deduplicated by doc key with the maximum score
+before ordering/truncation. The key-only wrapper preserves the new order.
