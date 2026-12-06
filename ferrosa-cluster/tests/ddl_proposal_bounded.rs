@@ -233,3 +233,91 @@ async fn a_slow_commit_and_a_lagging_voter_share_one_ddl_budget() {
          forwarder's 10 s Data lane deadline); elapsed={elapsed:?}"
     );
 }
+
+/// Proposals in the burst below. Committed one log fsync at a time, as openraft
+/// did before it batched queued client writes, 1500 DDL outlast the 5 s budget:
+/// on a Mac all 1500 were refused. With batching the burst takes under a second.
+const BURST: usize = 1500;
+
+/// DDL committed one after another to measure what one commit costs on this
+/// machine, so the burst test can show its burst is long enough to matter.
+const SERIAL_SAMPLE: u32 = 20;
+
+fn keyspace_named(name: &str) -> KeyspaceMetadata {
+    KeyspaceMetadata {
+        name: name.to_string(),
+        ..keyspace()
+    }
+}
+
+/// ferrosa-memory-private #287/#288: a leader with a working quorum that is
+/// committing steadily must never refuse a DDL that is merely queued.
+///
+/// `DDL_AGREEMENT_TIMEOUT` exists to catch a leader that CANNOT commit (no
+/// quorum; see the tests above). Measured as wall clock from the proposal, it
+/// also refused DDL queued behind its siblings on a healthy leader: memory's CI
+/// cluster (repro: scripts/repro/memory-ci-ddl, 96 concurrent DDL clients)
+/// failed 722 of 2400 DDL with "DDL proposal not agreed ... alive=1" while the
+/// leader applied ~13 DDL/s throughout.
+///
+/// The cause was openraft appending each client write on its own and waiting
+/// for that append's fsync before taking the next, so N queued DDL cost N
+/// serial fsyncs. The fork now appends every queued write under one fsync.
+///
+/// RED on openraft `cb4a01f6` (no batching): all 1500 proposals fail with
+/// `DdlProposalNotAgreed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_committing_steadily_never_refuses_a_queued_ddl() {
+    let cluster = TestCluster::with_voters(3).await;
+    let leader_id = cluster.pin_leadership(Duration::from_secs(10)).await;
+    let raft = cluster
+        .raft_for_node_id(leader_id)
+        .expect("leader raft handle present");
+
+    // What one commit costs here when nothing is queued behind it.
+    let serial_started = Instant::now();
+    for i in 0..SERIAL_SAMPLE {
+        let op = DdlOperation::CreateKeyspace(keyspace_named(&format!("serial_{i}")));
+        execute_via_raft(&raft, &op)
+            .await
+            .unwrap_or_else(|e| panic!("serial DDL {i} on an idle leader failed: {e}"));
+    }
+    let per_commit = serial_started.elapsed() / SERIAL_SAMPLE;
+    let serial_burst = per_commit * BURST as u32;
+    assert!(
+        serial_burst > Duration::from_secs(5),
+        "precondition: committed one at a time, the burst must outlast the 5 s budget, or \
+         this test proves nothing about queued proposals; per commit {per_commit:?}, \
+         {BURST} serial commits {serial_burst:?}"
+    );
+
+    let started = Instant::now();
+    let proposals: Vec<_> = (0..BURST)
+        .map(|i| {
+            let raft = raft.clone();
+            tokio::spawn(async move {
+                let op = DdlOperation::CreateKeyspace(keyspace_named(&format!("burst_{i}")));
+                execute_via_raft(&raft, &op).await
+            })
+        })
+        .collect();
+    let mut refused = Vec::new();
+    for (i, proposal) in proposals.into_iter().enumerate() {
+        let outcome = tokio::time::timeout(TEST_WINDOW * 2, proposal)
+            .await
+            .unwrap_or_else(|_| panic!("proposal {i} did not return within {:?}", TEST_WINDOW * 2))
+            .expect("the proposal task must not panic");
+        if let Err(e) = outcome {
+            refused.push(format!("burst_{i}: {e}"));
+        }
+    }
+    let elapsed = started.elapsed();
+
+    assert!(
+        refused.is_empty(),
+        "{} of {BURST} DDL were refused by a leader that committed throughout ({elapsed:?}; \
+         one at a time they would take {serial_burst:?}); first: {:?}",
+        refused.len(),
+        refused.first()
+    );
+}
