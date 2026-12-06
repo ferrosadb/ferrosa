@@ -4820,7 +4820,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "openraft"
 version = "0.9.25+ferrosadb.1"
-source = "git+https://github.com/ferrosadb/openraft.git?rev=5e0fea75#5e0fea7581c35856693a336ddf15f3ba1a87157e"
+source = "git+https://github.com/ferrosadb/openraft.git?rev=f2ede905#f2ede9052e92ced0315e6cfbe452ec2a668cfcba"
 dependencies = [
  "anyerror",
  "byte-unit",
@@ -4842,7 +4842,7 @@ dependencies = [
 [[package]]
 name = "openraft-macros"
 version = "0.9.25+ferrosadb.1"
-source = "git+https://github.com/ferrosadb/openraft.git?rev=5e0fea75#5e0fea7581c35856693a336ddf15f3ba1a87157e"
+source = "git+https://github.com/ferrosadb/openraft.git?rev=f2ede905#f2ede9052e92ced0315e6cfbe452ec2a668cfcba"
 dependencies = [
  "jiff",
  "proc-macro2",
