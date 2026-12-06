@@ -35,6 +35,9 @@ pub enum Statement {
     /// A no-`FROM` expression query (`SELECT 1`, `SELECT version()`,
     /// `SELECT $1`, `SELECT 'a' || 'b'`) — yields exactly one row.
     SelectExprs(Vec<ScalarItem>),
+    /// `SELECT pg_[try_]advisory_lock(k)` / `pg_advisory_unlock(k)`: a session-level
+    /// advisory lock call, evaluated by the front end (it owns the session).
+    AdvisoryLock(AdvisoryCall),
     /// `BEGIN` / `START TRANSACTION`, preserving an explicitly requested
     /// isolation level. `None` means the session default.
     Begin { isolation: Option<IsolationLevel> },
@@ -259,6 +262,18 @@ pub enum CopyFormatKind {
 /// generate the PostgreSQL default name (`<table>_<col>_fkey`). A `name` is
 /// carried for a table-level constraint but is `None` for a column-level
 /// `REFERENCES`, which PostgreSQL also auto-names.
+/// An inline `CHECK (<expr>)` of a `CREATE TABLE`, the expression as canonical SQL.
+/// `columns` are the distinct columns the expression reads, in first-use order. The
+/// front end checks they exist and derives PostgreSQL's default name from them
+/// (`<table>_<column>_check` when exactly one, else `<table>_check`), the rule
+/// PostgreSQL applies to column and table checks alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckConstraint {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub sql: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyConstraint {
     pub name: Option<String>,
@@ -360,6 +375,8 @@ pub struct CreateTableStmt {
     /// faithfully; the executor resolves the parent and either enforces the constraint or
     /// refuses it by name.
     pub foreign_keys: Vec<ForeignKeyConstraint>,
+    /// Inline `CHECK` constraints, column-level and table-level, in the order written.
+    pub checks: Vec<CheckConstraint>,
     /// The `WITH (key = value, ...)` table storage parameters, in the order written
     /// and with each key lowercased. **Recorded, not applied.** ferrosa is an
     /// LSM/SSTable store with no heap pages and no autovacuum, so these hints have no
@@ -496,7 +513,27 @@ pub struct InsertStmt {
     /// column in `columns` (checked at parse time). A single-row INSERT is a
     /// one-element `rows`.
     pub rows: Vec<Vec<ScalarValue>>,
+    /// `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...`, if present.
+    pub on_conflict: Option<OnConflict>,
     pub returning: Option<Returning>,
+}
+
+/// An `INSERT`'s `ON CONFLICT` clause. `target` is the conflict target's columns as
+/// written (empty when omitted); the front end requires it to name the primary key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnConflict {
+    pub target: Vec<String>,
+    pub action: ConflictAction,
+}
+
+/// What a conflicting proposed row does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictAction {
+    /// Skip the proposed row.
+    Nothing,
+    /// Update the existing row. A [`SetExpr::Column`] qualified `excluded` reads the
+    /// proposed row; any other column reads the existing row.
+    Update(Vec<(String, SetExpr)>),
 }
 
 /// `UPDATE [schema.]table SET col = <expr>, ... WHERE col = val [AND ...]
@@ -709,6 +746,34 @@ pub enum Returning {
     Star,
     /// `RETURNING col, col, ...` — the named columns, in the order written.
     Columns(Vec<String>),
+}
+
+/// Which session-level advisory lock function a call names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvisoryOp {
+    /// `pg_advisory_lock(k)`: wait until the key is free (or already ours), take it.
+    Lock,
+    /// `pg_try_advisory_lock(k)`: take the key if free (or already ours), else `false`.
+    TryLock,
+    /// `pg_advisory_unlock(k)`: release one hold; `false` if this session holds none.
+    Unlock,
+}
+
+/// The `bigint` key of an advisory lock call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvisoryKey {
+    Literal(i64),
+    /// A `$N` placeholder (1-based), bound as `int8`.
+    Param(usize),
+}
+
+/// A one-key, session-level advisory lock call (`specs/lean4/Ferrosa/Sql/AdvisoryLock.lean`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvisoryCall {
+    pub op: AdvisoryOp,
+    pub key: AdvisoryKey,
+    /// The result column's `AS` name; PostgreSQL names it after the function otherwise.
+    pub alias: Option<String>,
 }
 
 /// One projected scalar in a no-`FROM` SELECT, with an optional `AS` alias.
@@ -1094,6 +1159,12 @@ pub enum UnaryOp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
+    /// `jsonb -> text|int`: member or element, NULL when absent.
+    JsonGet,
+    /// `jsonb ->> text|int`: member or element as text.
+    JsonGetText,
+    /// `jsonb ? text`: top-level key (or string element) exists.
+    JsonHasKey,
     Add,
     Sub,
     Mul,
@@ -1145,8 +1216,12 @@ impl SelectStmt {
         let mut out = Vec::new();
         self.collect_tables(&mut out);
         let ctes: Vec<&str> = self.ctes.iter().map(|c| c.name.as_str()).collect();
+        // A computed FROM item (`VALUES` / `UNNEST`) is not a relation; the tables its
+        // expressions read were collected through it.
         out.retain(|t| {
-            !t.is_no_relation() && (t.schema.is_some() || !ctes.contains(&t.table.as_str()))
+            !t.is_no_relation()
+                && t.rows.is_none()
+                && (t.schema.is_some() || !ctes.contains(&t.table.as_str()))
         });
         out
     }
@@ -1155,12 +1230,12 @@ impl SelectStmt {
         for cte in &self.ctes {
             cte.query.collect_tables(out);
         }
-        out.push(&self.from);
+        self.from.collect_tables(out);
         if let Some(join) = &self.join {
-            out.push(&join.table);
+            join.table.collect_tables(out);
         }
         for join in &self.joins {
-            out.push(&join.table);
+            join.table.collect_tables(out);
             join.on.collect_tables(out);
         }
         if let Projection::Items(items) = &self.projection {
@@ -1187,6 +1262,8 @@ impl SelectStmt {
             || self.limit_param.is_some()
             || self.offset_param.is_some()
             || self.from.is_no_relation()
+            || self.from.rows.is_some()
+            || self.join.as_ref().is_some_and(|j| j.table.rows.is_some())
     }
 }
 
@@ -1237,6 +1314,17 @@ impl ScalarExpr {
                 found
             }
         }
+    }
+
+    /// The distinct column names this expression reads (not inside subqueries), in
+    /// first-use order.
+    pub fn column_names(&self, out: &mut Vec<String>) {
+        if let ScalarExpr::Column(c) = self {
+            if !out.contains(&c.name) {
+                out.push(c.name.clone());
+            }
+        }
+        self.for_each_child(|child| child.column_names(out));
     }
 
     /// Visit each direct child expression (not into subqueries).
@@ -1372,6 +1460,29 @@ pub struct TableRef {
     pub schema: Option<String>,
     pub table: String,
     pub alias: Option<String>,
+    /// A FROM item that is computed rather than stored: `(VALUES …)` or `UNNEST(…)`.
+    /// Then `table` is the alias and `schema` is `None`. Only a FROM / JOIN /
+    /// `UPDATE … FROM` item can carry one; the parser never builds it elsewhere.
+    pub rows: Option<Box<RowSource>>,
+}
+
+/// A FROM item computed from expressions (`pg-mbx-cache-sql` items 5 and 6). Its
+/// expressions may read an enclosing query's row (a correlated `(VALUES …)` inside
+/// `EXISTS`), never a sibling FROM item (no `LATERAL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowSource {
+    /// `(VALUES (e, …), …) AS alias(cols)`: one row per list, all the same width.
+    Values {
+        rows: Vec<Vec<ScalarExpr>>,
+        columns: Vec<String>,
+    },
+    /// `UNNEST(a, …) [WITH ORDINALITY] AS alias(cols)`: the arrays zipped, the
+    /// shorter ones padded with NULL; `ordinality` appends a 1-based bigint column.
+    Unnest {
+        args: Vec<ScalarExpr>,
+        ordinality: bool,
+        columns: Vec<String>,
+    },
 }
 
 impl TableRef {
@@ -1382,6 +1493,7 @@ impl TableRef {
             schema: None,
             table: String::new(),
             alias: None,
+            rows: None,
         }
     }
 
@@ -1393,6 +1505,20 @@ impl TableRef {
     /// The name a column qualifier must match: the alias if present, else the table.
     pub fn binding_name(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.table)
+    }
+
+    /// This item, then the tables any subquery in its computed rows reads.
+    fn collect_tables<'a>(&'a self, out: &mut Vec<&'a TableRef>) {
+        out.push(self);
+        match self.rows.as_deref() {
+            None => {}
+            Some(RowSource::Values { rows, .. }) => {
+                for row in rows {
+                    row.iter().for_each(|e| e.collect_tables(out));
+                }
+            }
+            Some(RowSource::Unnest { args, .. }) => args.iter().for_each(|e| e.collect_tables(out)),
+        }
     }
 }
 

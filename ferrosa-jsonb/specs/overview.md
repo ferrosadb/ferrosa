@@ -143,3 +143,12 @@ a roadmap item.
 `Limits::check_*` and `HardCeilings::check_*` are pure comparisons meant to be
 called as bytes, levels and digits arrive, so a hostile document is refused before
 it is buffered. Depth walkers must be iterative.
+
+## Access operators
+
+`access.rs` serves the SQL access operators on whole cells: `member` and `element` copy
+the selected value out with `copy_value`, `text` unquotes a string and maps JSON null to
+`None`, `has_key` scans an array by index, `type_name` names the root kind. Loops record
+a failure in a variable instead of returning from inside the loop (the subset Aeneas
+translates). `array_has_string` and `copy_value` still extract as `sorry`: they loop
+over borrowed reader values, which Aeneas reports as nested borrows.

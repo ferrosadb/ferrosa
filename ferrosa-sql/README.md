@@ -23,6 +23,50 @@ in-memory table in tests and by Ferrosa storage in production.
 
 **Parser** (`parse`, `parse_statement`):
 
+- Computed FROM items (`ast::RowSource` on `TableRef::rows`), in FROM, JOIN and
+  `UPDATE … FROM` / `DELETE … USING`: `(VALUES (e, …), …) AS v(cols)` and
+  `UNNEST(a, …) [WITH ORDINALITY] AS r(cols)`. They run in the general planner
+  (`SourceTable::Values` / `Unnest`). Their expressions compile in the enclosing query's
+  scope, so a `(VALUES (outer.col -> 'k'))` inside a correlated `EXISTS` reads the outer
+  row; a sibling FROM item is not visible (no `LATERAL`). They are evaluated once per
+  scan, against the current outer row. VALUES rows must have equal width (`42601`),
+  and column types unify across rows (NULL defers; otherwise they must match, `42804`).
+  Default names are `columnN`. UNNEST zips its arrays longest-first, padding with NULL;
+  a NULL array is empty; ordinality is 1-based `bigint`. A non-array argument is
+  `42804`, more column aliases than columns is `42P10`, and a subquery inside the
+  item is `0A000`. `SelectStmt::tables()` skips computed items but keeps the tables
+  their expressions read. Model `specs/lean4/Ferrosa/Sql/Unnest.lean`; wire tests
+  `ferrosa-postgres/tests/pg_from_rows.rs`.
+- `INSERT … ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET col = <expr>, …` parses into
+  `InsertStmt::on_conflict` (`OnConflict`, `ConflictAction`). `ON CONSTRAINT` and a
+  `WHERE` on the target or the update are refused by name. The front end gives the
+  semantics.
+- `interval` (`Value::Interval`, `ColumnType::Interval`; value-only, no interval column is
+  stored): `'30 days'::interval` and `$1::interval` from text, PostgreSQL's verbose input
+  (units from microseconds to millennia, `hh:mm:ss`, fractions, `@`/`ago`) and
+  `IntervalStyle = postgres` output. `timestamp[tz] ± interval` applies months (day of
+  month clamped), then days, then microseconds; `interval ± interval` is field-wise.
+  Months, days and microseconds stay separate; equality, hashing and ordering use
+  PostgreSQL's key (30-day months), so `'1 day' = '24 hours'`. ISO 8601 and SQL-standard
+  input are refused (`22007`). `src/general/interval.rs`; `parse_interval` /
+  `format_interval` are public for front ends. Model `specs/lean4/Ferrosa/Sql/Interval.lean`.
+- jsonb field access in general expressions: `->` (object key or array index, negative
+  from the end), `->>` (the same as text: strings unquoted, JSON null as SQL NULL), `?`
+  (top-level key, string array element, or the string itself) and `jsonb_typeof(j)`.
+  They sit at PostgreSQL's "other operator" level with `||`. A missing key or the wrong
+  container gives NULL; a non-jsonb operand is `42883`. Model:
+  `specs/lean4/Ferrosa/Sql/JsonbAccess.lean`; tests `tests/jsonb_ops.rs`. Evaluation
+  goes through `ferrosa_jsonb::access` (whole cells in and out).
+- Lean gap discipline: each std or cross-crate item this crate calls that Aeneas does
+  not model is a counted `sorry` (`specs/lean/gaps/baseline.json`, a ceiling). The
+  interval parser, VALUES/UNNEST and the jsonb operators therefore use byte loops and
+  already-modeled calls (for example `pow10` instead of `i64::pow`, `words` instead of
+  `split_whitespace`), and some older calls were rewritten the same way to pay for the
+  five `ferrosa_jsonb::access` entry points.
+- `SELECT pg_advisory_lock(k)` / `pg_try_advisory_lock(k)` / `pg_advisory_unlock(k)`, with one
+  `bigint` key (literal or `$n`) and an optional alias, parses to
+  `Statement::AdvisoryLock(AdvisoryCall)` for the front end, which owns the session
+  (`src/parser_advisory.rs`, `tests/advisory_parse.rs`). No other shape matches.
 - Boolean expressions nest (parentheses, `NOT`) at most `MAX_EXPR_DEPTH`
   (256) levels; deeper is `ParseError::TooDeep` (PG `54001`). The parser
   recurses per level, so an unbounded depth overflows the worker stack and
@@ -87,8 +131,11 @@ in-memory table in tests and by Ferrosa storage in production.
   into `Statement::CreateTable`. Types: smallint/int/bigint, real/double
   precision, numeric(p,s), boolean, text, varchar(n), bytea, uuid, date, time,
   timestamp[tz], inet, `jsonb`, `json` (`PgType::storage()` maps `json` to
-  `jsonb`, D11). Double-quoted identifiers are supported. Refused by name with
-  `ParseError::UnsupportedClause`: `CHECK`,
+  `jsonb`, D11). Double-quoted identifiers are supported. Inline `CHECK (<expr>)`,
+  column- or table-level and optionally `CONSTRAINT <name>`, is recorded on
+  `CreateTableStmt::checks` with the columns it reads (`ScalarExpr::column_names`);
+  `NO INHERIT`/`NOT VALID` there, and `CHECK` on `ALTER TABLE ... ADD COLUMN`, are
+  refused. Refused by name with `ParseError::UnsupportedClause`:
   `SERIAL` types, `DEFAULT`, a schema other than `public`, `UNIQUE`. An optional
   trailing `WITH (key = value, ...)` storage-parameter clause is parsed and each
   accepted pair is recorded on `CreateTableStmt::storage_parameters` — `fillfactor`
@@ -255,7 +302,7 @@ an owned, `Send` iterator, and `RowStream`/`TryRowStream` are `Send`.
 | Area | Items |
 |------|-------|
 | Parse | `parse`, `parse_statement`, `ParseError` |
-| AST | `Statement`, `SelectStmt`, `InsertStmt`, `UpdateStmt`, `DeleteStmt`, `CreateTableStmt`, `DropTableStatement`, `TruncateStatement`, `VacuumStmt`, `AnalyzeStmt`, `Expr`, `Operand`, `Term`, `CastTarget`, `Projection`, `SelectItem` (with `SelectItem::alias()`), `OrderItem`, `ScalarItem`, `ScalarValue`, `AggArg` |
+| AST | `Statement`, `SelectStmt`, `InsertStmt`, `UpdateStmt`, `DeleteStmt`, `CreateTableStmt`, `DropTableStatement`, `TruncateStatement`, `VacuumStmt`, `AnalyzeStmt`, `Expr`, `Operand`, `Term`, `CastTarget`, `Projection`, `SelectItem` (with `SelectItem::alias()`), `OrderItem`, `ScalarItem`, `ScalarValue`, `AggArg`, `AdvisoryCall`, `AdvisoryOp`, `AdvisoryKey` |
 | Plan | `execute_streaming`, `RowSink`, `open_cursor`, `RowCursor`, `execute`, `execute_with`, `describe`, `infer_param_types`, `QueryResult`, `ExecError` |
 | Operators | `seq_scan`, `filter`, `project`, `hash_join`, `sort`, `hash_aggregate`, `dedup`, `limit_offset`, `fallible`, `try_filter`, `try_project`, `Predicate`, `CmpOp`, `AggFunc`, `SortKey`, `SortDir`, `RowStream`, `TryRowStream` |
 | Spill | `SpillCtx`, `SpillReserver`, `DirReserver`, `SpillStats`, `SpillError`, `default_temp_root`, `sweep_orphaned_temp_dirs` |

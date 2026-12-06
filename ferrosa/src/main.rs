@@ -121,6 +121,7 @@ static GLOBAL: counting_alloc::CountingJemalloc = counting_alloc::CountingJemall
 #[export_name = "malloc_conf"]
 pub static malloc_conf: &[u8] = b"dirty_decay_ms:0,muzzy_decay_ms:0\0";
 
+mod advisory_store;
 mod cql_broadcast;
 mod data_dir_lock;
 #[cfg(not(target_env = "msvc"))]
@@ -3909,10 +3910,35 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
                 "this ferrosa was built without the `plpgsql-compile` feature".into(),
             )
         };
+        // How many distinct advisory keys one session may hold; a malformed setting
+        // stops the node rather than silently serving the default.
+        let advisory_limit = match ferrosa_postgres::advisory::locks_per_session_from(
+            std::env::var(ferrosa_postgres::advisory::LOCKS_PER_SESSION_ENV)
+                .ok()
+                .as_deref(),
+        ) {
+            Ok(limit) => limit,
+            Err(error) => lifecycle::fatal_exit(1, &error),
+        };
         let query_ctx = std::sync::Arc::new(ferrosa_postgres::QueryContext {
-            procedural: Arc::new(ferrosa_postgres::procedural::Procedural::new(
-                procedural_backend,
-            )),
+            // Advisory locks: on a cluster node (an Accord committer resolves), the lock
+            // table is cluster-wide, kept by Accord conditional writes (t_b2d244ba). A
+            // standalone node keeps its per-node table and never touches this store.
+            procedural: Arc::new(
+                ferrosa_postgres::procedural::Procedural::new(procedural_backend)
+                    .with_advisory_limit(advisory_limit)
+                    .with_cluster_advisory(
+                        u64::from_be_bytes(
+                            host_id.as_bytes()[..8]
+                                .try_into()
+                                .expect("uuid has 16 bytes"),
+                        ),
+                        Arc::new(advisory_store::CqlAdvisoryStore::new(Arc::clone(
+                            &shared_state,
+                        ))),
+                        ferrosa_postgres::advisory_cluster::ClusterTiming::production(),
+                    ),
+            ),
             // A `SELECT` must consult the ring, not only this node's local
             // store: at a replication factor below the node count the local scan
             // returns a fraction of the committed rows, and an unreachable owner

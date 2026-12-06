@@ -24,7 +24,8 @@ executive_summary: >
   register, predicate/phantom, and write-skew histories, including a single
   replica pause. That schedule checks the history and final-state convergence
   on the active quorum; it does not assert catch-up of the resumed replica or
-  mixed CQL/PostgreSQL serializability. `ON CONFLICT` remains unsupported.
+  mixed CQL/PostgreSQL serializability. `INSERT … ON CONFLICT DO NOTHING / DO UPDATE` is
+  supported on the primary key.
 ---
 
 # ferrosa-postgres — Architecture Overview

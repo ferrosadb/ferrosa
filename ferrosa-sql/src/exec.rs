@@ -77,7 +77,11 @@ pub(crate) fn order_cmp(a: &Value, b: &Value, dir: SortDir) -> Ordering {
             let base = a.sql_cmp(b).unwrap_or(Ordering::Equal);
             match dir {
                 SortDir::Asc => base,
-                SortDir::Desc => base.reverse(),
+                SortDir::Desc => match base {
+                    Ordering::Less => Ordering::Greater,
+                    Ordering::Equal => Ordering::Equal,
+                    Ordering::Greater => Ordering::Less,
+                },
             }
         }
     }
