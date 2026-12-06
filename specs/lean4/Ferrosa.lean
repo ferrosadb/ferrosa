@@ -43,6 +43,7 @@ import Ferrosa.Cql.Lwt
 import Ferrosa.Cql.Refine
 import Ferrosa.Cql.Collections
 import Ferrosa.Cql.Index
+import Ferrosa.Index.FullText
 import Ferrosa.Cql.Aggregate
 import Ferrosa.Cql.AggregateObligations
 import Ferrosa.Cql.V5Framing

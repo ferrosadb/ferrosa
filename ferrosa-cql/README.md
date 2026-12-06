@@ -578,3 +578,13 @@ The configured prepared-cache approximate byte weight is divided 75% for AST pla
 and 25% for storage layouts. Layout weights include vector/string capacity. These
 Moka eviction limits are cache weights, not a hard process RSS limit; active Arc
 borrowers can outlive eviction. A controlled mixed-CQL A/B test found no adaptive throughput improvement; this cache is not a validated throughput optimization.
+
+## Scored full-text search (2026-12-06)
+
+`SELECT id, fts_score(body) FROM t WHERE body = fts_match('query') LIMIT k`
+projects the engine BM25 score as a `double`. LIMIT queries return rows in
+BM25 order (score desc, doc key asc) and apply the LIMIT after post-filtering.
+A no-LIMIT `fts_score()` query materializes the complete scored match set;
+key-only no-LIMIT queries keep the bounded streaming path. `fts_score()` is
+rejected without an `fts_match` predicate. The parser does not accept
+`SELECT *, fts_score(...)`; project columns explicitly.

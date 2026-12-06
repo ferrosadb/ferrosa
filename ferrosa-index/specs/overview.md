@@ -126,3 +126,10 @@ Near-leaf: depends only on `ferrosa-common`. Depended on by `ferrosa-cluster`,
 `ferrosa-cql`, `ferrosa-index-builder`, `ferrosa-schema`, `ferrosa-sparql`,
 `ferrosa-storage`, and `ferrosa-worker`. See the
 [root crate index](../../specs/crates.md) for the full graph.
+
+## Scored full-text ranking (2026-12-06)
+
+`FullTextIndexReader::search` returns BM25 hits in a deterministic total order:
+score descending, then doc key ascending. Equal-score hits are therefore stable
+across processes and index layouts. `search_top_k` and the streaming top-k path
+already use the same ordering.

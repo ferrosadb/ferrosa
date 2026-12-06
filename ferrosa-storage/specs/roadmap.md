@@ -375,3 +375,7 @@ Compaction allocation follow-up: the temporary per-output-row Arc allocation is
 removed and guarded. Attribute the remaining executor/setup/decode allocations
 and background merge interference before claiming an allocation-free pipeline
 or changing the compaction concurrency/throughput policy.
+
+## Now
+
+- Validate scored full-text search end-to-end: engine, CQL projection, cluster merge, and memory RRF consumption.

@@ -744,3 +744,11 @@ shared point-read chunk caches instead of retaining an entry for every scanned
 chunk. Recovered pooled readers retain the index policy. Integrity,
 checksum and truncation validation are unchanged; the recovery heap-scaling
 regression guard exercises the production smoke-test entry point.
+
+## Scored full-text search (2026-12-06)
+
+`StorageEngine::fulltext_search_scored(table, index, query, limit)` returns
+`(doc_key, BM25 score)` pairs ordered by score descending with a deterministic
+doc-key tie-break. `fulltext_search` remains as the key-only compatibility
+wrapper. Cross-source hits are deduplicated by doc key with the maximum score
+before ordering/truncation. The key-only wrapper preserves the new order.

@@ -11274,6 +11274,24 @@ impl StorageEngine {
         query: &str,
         limit: Option<usize>,
     ) -> ferrosa_common::Result<Vec<Vec<u8>>> {
+        Ok(self
+            .fulltext_search_scored(table_id, index_name, query, limit)?
+            .into_iter()
+            .map(|(key, _score)| key)
+            .collect())
+    }
+
+    /// Scored form of [`Self::fulltext_search`]. Returns `(doc_key, BM25 score)`
+    /// pairs ordered by score descending with a deterministic doc-key
+    /// tie-break. Callers that need relevance (e.g. CQL/memory BM25) should use
+    /// this rather than the key-only wrapper.
+    pub fn fulltext_search_scored(
+        &self,
+        table_id: &TableId,
+        index_name: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> ferrosa_common::Result<Vec<(Vec<u8>, f64)>> {
         use ferrosa_index::fulltext::analyzer::default_analyzer;
         use ferrosa_index::fulltext::query::{analyze_query, parse_fts_query};
         use ferrosa_index::fulltext::reader::FullTextIndexReader;
@@ -11444,11 +11462,11 @@ impl StorageEngine {
         }
 
         let mut results: Vec<(Vec<u8>, f64)> = score_map.into_iter().collect();
-        results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         if let Some(k) = limit {
             results.truncate(k);
         }
-        Ok(results.into_iter().map(|(pk, _)| pk).collect())
+        Ok(results)
     }
 
     /// Give up to `budget` of `table_id`'s legacy FTI sidecars a term index
@@ -40617,6 +40635,91 @@ mod tests {
             !hits.contains(&b"orphan-doc".to_vec()),
             "orphan sidecar content must not appear in idx_a results"
         );
+    }
+
+    #[test]
+    fn fts_equal_scores_return_doc_keys_in_deterministic_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageEngineConfig::test_config(dir.path());
+        let engine = StorageEngine::new(config, None).unwrap();
+        engine.register_table(test_schema()).unwrap();
+        let tid = table_id();
+        engine.add_fulltext_index(&tid, "idx_body", 0).unwrap();
+        for key in ["r3", "r1", "r2"] {
+            engine
+                .write(
+                    &tid,
+                    &make_key(key),
+                    std::sync::Arc::new(make_row(b"rust", 1000)),
+                    1000,
+                )
+                .unwrap();
+        }
+        engine.flush(&tid).unwrap();
+
+        let mut expected = vec![
+            ferrosa_index::fulltext::keys::encode_doc_key(b"r1", &[0, 0, 0, 1]),
+            ferrosa_index::fulltext::keys::encode_doc_key(b"r2", &[0, 0, 0, 1]),
+            ferrosa_index::fulltext::keys::encode_doc_key(b"r3", &[0, 0, 0, 1]),
+        ];
+        expected.sort();
+        for attempt in 0..20 {
+            let hits = engine
+                .fulltext_search(&tid, "idx_body", "rust", Some(10))
+                .unwrap();
+            assert_eq!(
+                hits, expected,
+                "equal-score FTS hits must be ordered by doc key (attempt {attempt})"
+            );
+        }
+    }
+
+    #[test]
+    fn fts_scored_search_exposes_bm25_and_matches_key_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageEngineConfig::test_config(dir.path());
+        let engine = StorageEngine::new(config, None).unwrap();
+        engine.register_table(test_schema()).unwrap();
+        let tid = table_id();
+        engine.add_fulltext_index(&tid, "idx_body", 0).unwrap();
+        for (key, text) in [
+            ("r1", "rust rust rust"),
+            ("r2", "rust database"),
+            ("r3", "rust"),
+        ] {
+            engine
+                .write(
+                    &tid,
+                    &make_key(key),
+                    std::sync::Arc::new(make_row(text.as_bytes(), 1000)),
+                    1000,
+                )
+                .unwrap();
+        }
+        engine.flush(&tid).unwrap();
+
+        let scored = engine
+            .fulltext_search_scored(&tid, "idx_body", "rust", Some(10))
+            .unwrap();
+        assert_eq!(scored.len(), 3, "all three rows match");
+        assert!(
+            scored.windows(2).all(|pair| pair[0].1 >= pair[1].1),
+            "scored hits must be sorted by BM25 descending: {scored:?}"
+        );
+        assert!(
+            scored.iter().all(|(_, score)| score.is_finite()),
+            "BM25 scores must be finite"
+        );
+        let keys: Vec<Vec<u8>> = scored.iter().map(|(key, _)| key.clone()).collect();
+        assert_eq!(
+            engine
+                .fulltext_search(&tid, "idx_body", "rust", Some(10))
+                .unwrap(),
+            keys,
+            "key-only wrapper must preserve the scored order"
+        );
+        let best = ferrosa_index::fulltext::keys::encode_doc_key(b"r1", &[0, 0, 0, 1]);
+        assert_eq!(scored[0].0, best, "highest term frequency ranks first");
     }
 
     // ── FT-018: FTI sidecar created on flush ─────────────────────────────────

@@ -2044,3 +2044,11 @@ validation, tombstone/purge rules and output verification remain enforced. The
 public-executor guard `compaction_streams_partitions_and_large_values_with_bounded_heap`
 covers compressed scalar rows, complex collection/purge output and large values.
 This removes one allocation per emitted row, not all compaction allocations.
+
+## Scored full-text search (2026-12-06)
+
+`StorageEngine::fulltext_search_scored(table, index, query, limit)` returns
+`(doc_key, BM25 score)` pairs ordered by score descending with a deterministic
+doc-key tie-break. `fulltext_search` remains as the key-only compatibility
+wrapper. Cross-source hits are deduplicated by doc key with the maximum score
+before ordering/truncation. The key-only wrapper preserves the new order.

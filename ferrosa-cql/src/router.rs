@@ -1233,6 +1233,28 @@ async fn count_rows_from_partitions(
     Ok(count)
 }
 
+fn fts_score_projection(s: &SelectStatement) -> Vec<(usize, String)> {
+    s.columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| match column {
+            SelectColumn::FunctionCall { name, alias, .. }
+                if name.eq_ignore_ascii_case("fts_score") =>
+            {
+                let display = alias.clone().unwrap_or_else(|| "fts_score".to_string());
+                Some((index, display))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn select_requests_fts_score(columns: &[SelectColumn]) -> bool {
+    columns.iter().any(|column| {
+        matches!(column, SelectColumn::FunctionCall { name, .. } if name.eq_ignore_ascii_case("fts_score"))
+    })
+}
+
 fn filter_rows_by_select_predicates(
     rows: &mut Vec<Vec<Option<CqlValue>>>,
     statement: &SelectStatement,
@@ -1257,6 +1279,38 @@ fn filter_rows_by_select_predicates(
         }
     }
     *rows = kept;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_rows_and_doc_keys_by_select_predicates(
+    rows: &mut Vec<Vec<Option<CqlValue>>>,
+    doc_keys: &mut Vec<Vec<u8>>,
+    statement: &SelectStatement,
+    all_col_names: &[String],
+    all_col_types: &[CqlType],
+    table_meta: &TableMetadata,
+    ks: &str,
+    state: &SharedState,
+) -> Result<(), CqlError> {
+    let mut kept_rows = Vec::with_capacity(rows.len());
+    let mut kept_keys = Vec::with_capacity(doc_keys.len());
+    for (row, key) in rows.drain(..).zip(doc_keys.drain(..)) {
+        if row_matches_select_predicates(
+            &row,
+            statement,
+            all_col_names,
+            all_col_types,
+            table_meta,
+            ks,
+            state,
+        )? {
+            kept_rows.push(row);
+            kept_keys.push(key);
+        }
+    }
+    *rows = kept_rows;
+    *doc_keys = kept_keys;
     Ok(())
 }
 
@@ -2053,6 +2107,7 @@ fn resolve_select_functions(
                     | "sum"
                     | "writetime"
                     | "ttl"
+                    | "fts_score"
                     | "uuid"
                     | "now"
                     | "totimestamp"
@@ -7331,6 +7386,11 @@ async fn route_select_user_table_inner(
         .get(&(ks.to_string(), s.table.clone()))
         .ok_or_else(|| CqlError::Invalid(format!("table {}.{} not found", ks, s.table)))?;
     validate_tuple_where_clauses(&s.where_clauses, table_meta)?;
+    if select_requests_fts_score(&s.columns) && !where_has_fts_match(&s.where_clauses) {
+        return Err(CqlError::Invalid(
+            "fts_score() is only valid with an fts_match predicate".to_string(),
+        ));
+    }
     let table_strategy = keyspace_strategy(&state.schema, ks);
 
     // ALLOW FILTERING is permitted, never rejected. The warning that used to
@@ -7461,22 +7521,19 @@ async fn route_select_user_table_inner(
         //     a `PagingState` continuation.
         // The result is NEVER truncated server-side: it is bounded only by
         // the query's own LIMIT (or delivered completely across pages).
-        let mut use_complete_stream = fts_limit.is_none();
-        let (fts_rows, fts_paging_state) = loop {
-            // Route the lookup through the write path so it scatter-gathers
-            // across the cluster. `fts_match` carries no partition key, so
-            // its hits span all token ranges; a coordinator-local lookup
-            // returned 0/1 depending on which node served the query
-            // (BUG-F-007 / t_0d08aa43). Standalone/pair resolve locally via
-            // the same calls.
+        let fts_score_columns = fts_score_projection(s);
+        // LIMIT queries use the bounded scored top-k. A no-LIMIT query that
+        // explicitly asks for scores materializes the complete scored match
+        // set; key-only no-LIMIT queries keep the bounded streaming path.
+        let mut use_complete_stream = fts_limit.is_none() && fts_score_columns.is_empty();
+        let (fts_rows, fts_row_doc_keys, fts_paging_state, matched_ranked) = loop {
             #[cfg(test)]
             FTS_MATCH_HIT_SET_FETCHES.with(|c| c.set(c.get() + 1));
-            // `matched` holds full-key document ids (partition + clustering),
-            // one per matching ROW. Read each distinct partition once, keep
-            // ONLY the rows whose full key actually matched — so non-matching
-            // clustering rows in a matched partition don't leak (t_da51e20c)
-            // — then post-filter.
-            let (matched, hit_set_complete): (std::collections::HashSet<Vec<u8>>, bool) =
+            // `matched` holds full-key document ids and their BM25 scores.
+            // LIMIT queries use the scored, globally merged top-k. The
+            // no-LIMIT streaming path remains key-only because scores are not
+            // part of the bounded streaming protocol.
+            let (mut matched, hit_set_complete): (Vec<(Vec<u8>, f64)>, bool) =
                 if use_complete_stream {
                     let mut rx = state
                         .write_path
@@ -7484,40 +7541,46 @@ async fn route_select_user_table_inner(
                         .fulltext_search_stream(&table_id, index_name, fts_query, &table_strategy)
                         .await
                         .map_err(|e| CqlError::Invalid(format!("fts_match search failed: {e}")))?;
-                    let mut matched: std::collections::HashSet<Vec<u8>> = Default::default();
+                    let mut matched: Vec<(Vec<u8>, f64)> = Vec::new();
                     while let Some(item) = rx.recv().await {
                         let batch = item.map_err(|e| {
                             CqlError::Invalid(format!("fts_match search failed: {e}"))
                         })?;
-                        matched.extend(batch);
+                        matched.extend(batch.into_iter().map(|key| (key, 0.0)));
                     }
                     (matched, true)
                 } else {
-                    let k = fts_limit.expect("bounded consult only runs with a LIMIT");
-                    let matching_pks = state
+                    let matches = state
                         .write_path
                         .load()
-                        .fulltext_search(&table_id, index_name, fts_query, Some(k), &table_strategy)
+                        .fulltext_search_scored(
+                            &table_id,
+                            index_name,
+                            fts_query,
+                            fts_limit,
+                            &table_strategy,
+                        )
                         .await
                         .map_err(|e| CqlError::Invalid(format!("fts_match search failed: {e}")))?;
-                    // Complete ⇔ no replica can have truncated its local hit
-                    // set: a replica truncates only when its local matches
-                    // exceed `k`, in which case it returns exactly `k` keys
-                    // and the union has at least that many.
-                    let complete = matching_pks.len() < k;
-                    (matching_pks.into_iter().collect(), complete)
+                    let complete = fts_limit.is_none_or(|k| matches.len() < k);
+                    (matches, complete)
                 };
 
-            // Distinct matched partitions in a DETERMINISTIC order (raw
-            // partition-key bytes). CQL promises no ordering for this arm, but
-            // the HashSet's arbitrary iteration order previously decided WHICH
-            // rows a LIMIT kept; sorting makes the LIMIT early-exit and the
-            // page continuation cursor reproducible. Legacy/malformed ids
-            // (e.g. a sidecar built before row-granular keys, pending rebuild)
-            // are skipped rather than misread.
+            // Deterministic rank order: score descending, doc key ascending.
+            matched.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut seen_doc_keys = std::collections::HashSet::new();
+            matched.retain(|(key, _)| seen_doc_keys.insert(key.clone()));
+            let doc_rank: std::collections::HashMap<Vec<u8>, usize> = matched
+                .iter()
+                .enumerate()
+                .map(|(rank, (key, _))| (key.clone(), rank))
+                .collect();
+
+            // Distinct matched partitions. Partition reads stay sorted for
+            // deterministic I/O; final row order is restored from doc_rank.
             let mut fts_partitions: Vec<Vec<u8>> = matched
                 .iter()
-                .filter_map(|doc_key| {
+                .filter_map(|(doc_key, _)| {
                     ferrosa_index::fulltext::keys::doc_key_partition(doc_key).map(<[u8]>::to_vec)
                 })
                 .collect();
@@ -7533,12 +7596,9 @@ async fn route_select_user_table_inner(
                 })
                 .collect();
 
-            // Each matched partition's matched clustering keys, so a hit in a
-            // wide partition (entity_store keeps a whole session in one) reads
-            // its own rows rather than the partition.
             let mut matched_rows: std::collections::HashMap<&[u8], Vec<&[u8]>> =
                 std::collections::HashMap::new();
-            for doc_key in &matched {
+            for (doc_key, _) in &matched {
                 if let (Some(pk), Some(ck)) = (
                     ferrosa_index::fulltext::keys::doc_key_partition(doc_key),
                     ferrosa_index::fulltext::keys::doc_key_clustering(doc_key),
@@ -7548,6 +7608,7 @@ async fn route_select_user_table_inner(
             }
 
             let mut fts_rows: Vec<Vec<Option<CqlValue>>> = Vec::new();
+            let mut fts_row_doc_keys: Vec<Vec<u8>> = Vec::new();
             let mut fts_paging_state: Option<Vec<u8>> = None;
             for (idx, pk) in pending.iter().enumerate() {
                 #[cfg(test)]
@@ -7571,14 +7632,19 @@ async fn route_select_user_table_inner(
                 if let Some(mut partition) = fetched {
                     #[cfg(test)]
                     FTS_MATCH_ROWS_FETCHED.with(|c| c.set(c.get() + partition.rows.len()));
-                    // Keep only the rows whose full key is in the FTS match set.
                     partition.rows.retain(|row| {
-                        matched.contains(&ferrosa_index::fulltext::keys::encode_doc_key(
-                            pk,
-                            &row.clustering,
-                        ))
+                        let doc_key =
+                            ferrosa_index::fulltext::keys::encode_doc_key(pk, &row.clustering);
+                        doc_rank.contains_key(&doc_key)
                     });
                     clustering_order.order_rows(&mut partition.rows);
+                    let mut row_doc_keys: Vec<Vec<u8>> = partition
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            ferrosa_index::fulltext::keys::encode_doc_key(pk, &row.clustering)
+                        })
+                        .collect();
                     let mut prows = bridge::partition_to_rows_with_storage_mapping(
                         &partition,
                         &all_col_names,
@@ -7587,9 +7653,9 @@ async fn route_select_user_table_inner(
                         &ck_indices,
                         &storage_to_table,
                     )?;
-                    // Post-filter: apply remaining (non-fts_match) WHERE predicates.
-                    filter_rows_by_select_predicates(
+                    filter_rows_and_doc_keys_by_select_predicates(
                         &mut prows,
+                        &mut row_doc_keys,
                         s,
                         &all_col_names,
                         &all_col_types,
@@ -7598,20 +7664,18 @@ async fn route_select_user_table_inner(
                         state,
                     )?;
                     fts_rows.append(&mut prows);
+                    fts_row_doc_keys.append(&mut row_doc_keys);
                 }
                 if let Some(limit) = fts_limit {
-                    // Only rows SURVIVING the post-filter count toward LIMIT; a
-                    // partition whose rows were all dropped keeps the loop reading.
-                    if fts_rows.len() >= limit {
-                        fts_rows.truncate(limit);
+                    // The scored top-k pass must inspect every matched
+                    // partition because the global rank order is restored
+                    // below. The complete-stream fallback, by contrast, walks
+                    // partitions in key order and can stop as soon as the
+                    // LIMIT is satisfied, matching the pre-score behavior.
+                    if use_complete_stream && fts_rows.len() >= limit {
                         break;
                     }
-                } else if fts_rows.len() >= fts_page_size {
-                    // Page complete. Partition-granular continuation: resume after
-                    // the last fully-delivered partition. A page may exceed
-                    // page_size by the tail of one wide partition (page_size is a
-                    // hint per the CQL protocol spec); the coordinator's resident
-                    // set stays ≈ one page + one partition.
+                } else if fts_score_columns.is_empty() && fts_rows.len() >= fts_page_size {
                     if idx + 1 < pending.len() {
                         fts_paging_state = Some(
                             crate::paging::PagingState {
@@ -7630,26 +7694,67 @@ async fn route_select_user_table_inner(
                 Some(limit)
                     if fts_rows.len() < limit && !hit_set_complete && !use_complete_stream =>
                 {
-                    // Post-filtering exhausted the bounded hit set before the
-                    // LIMIT was satisfied and more matches may exist — fall
-                    // back ONCE to the complete streamed match set. Bounded
-                    // everywhere by construction, so no re-consult loop.
-                    tracing::debug!(
-                        keyspace = ks,
-                        table = %s.table,
-                        limit,
-                        rows_surviving = fts_rows.len(),
-                        "fts_match: post-filter exhausted the bounded hit set — \
-                         falling back to the complete streamed match set"
-                    );
+                    if !fts_score_columns.is_empty() {
+                        return Err(CqlError::Invalid(
+                            "fts_score() with a post-filter that drops rows requires a complete \
+                             scored match set; remove the post-filter or use a larger LIMIT"
+                                .to_string(),
+                        ));
+                    }
                     use_complete_stream = true;
                 }
-                _ => break (fts_rows, fts_paging_state),
+                _ => break (fts_rows, fts_row_doc_keys, fts_paging_state, matched),
             }
         };
 
-        // Project to selected columns.
-        let selected_rows = select_columns(&fts_rows, &all_col_names, &col_names);
+        // Restore global BM25 order after partition-at-a-time reads.
+        let rank_by_key: std::collections::HashMap<&[u8], usize> = matched_ranked
+            .iter()
+            .enumerate()
+            .map(|(rank, (key, _))| (key.as_slice(), rank))
+            .collect();
+        let mut paired: Vec<(Vec<Option<CqlValue>>, Vec<u8>)> =
+            fts_rows.into_iter().zip(fts_row_doc_keys).collect();
+        paired.sort_by(|a, b| {
+            let rank_a = rank_by_key
+                .get(a.1.as_slice())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let rank_b = rank_by_key
+                .get(b.1.as_slice())
+                .copied()
+                .unwrap_or(usize::MAX);
+            rank_a.cmp(&rank_b).then_with(|| a.1.cmp(&b.1))
+        });
+        let (mut fts_rows, fts_row_doc_keys): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
+        if let Some(limit) = fts_limit {
+            fts_rows.truncate(limit);
+        }
+        let fts_row_doc_keys = &fts_row_doc_keys[..fts_rows.len()];
+
+        // Project to selected columns. `fts_score()` is a synthetic column
+        // appended to each row before the normal projection.
+        let selected_rows = if fts_score_columns.is_empty() {
+            select_columns(&fts_rows, &all_col_names, &col_names)
+        } else {
+            let mut augmented_names = all_col_names.clone();
+            for (_, display) in &fts_score_columns {
+                augmented_names.push(display.clone());
+            }
+            let score_by_key: std::collections::HashMap<&[u8], f64> = matched_ranked
+                .iter()
+                .map(|(key, score)| (key.as_slice(), *score))
+                .collect();
+            let mut augmented_rows = Vec::with_capacity(fts_rows.len());
+            for (mut row, doc_key) in fts_rows.into_iter().zip(fts_row_doc_keys) {
+                let score = score_by_key.get(doc_key.as_slice()).copied().unwrap_or(0.0);
+                for _ in &fts_score_columns {
+                    row.push(Some(CqlValue::Double(score.to_bits())));
+                }
+                augmented_rows.push(row);
+            }
+            select_columns(&augmented_rows, &augmented_names, &col_names)
+        };
         return Ok(SelectRawResult {
             column_names: col_names.to_vec(),
             column_types: col_types.to_vec(),
@@ -15270,26 +15375,28 @@ fn build_column_info(
     ks: &str,
     schema: &Schema,
 ) -> Result<(Vec<String>, Vec<CqlType>), CqlError> {
-    // Check for Star
+    // `*` contributes every table column; additional function/column
+    // projections (e.g. `SELECT *, fts_score(body)`) are appended below.
     let has_star = select_columns
         .iter()
         .any(|c| matches!(c, SelectColumn::Star));
-    if has_star {
-        // Return all columns
-        let names: Vec<String> = table_meta.columns.keys().cloned().collect();
-        let types: Vec<CqlType> = table_meta
+    let mut names: Vec<String> = if has_star {
+        table_meta.columns.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let mut types: Vec<CqlType> = if has_star {
+        table_meta
             .columns
             .values()
             .map(|c| resolve_col_type(&c.column_type, ks, schema))
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok((names, types));
-    }
-
-    let mut names = Vec::new();
-    let mut types = Vec::new();
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     for sc in select_columns {
         match sc {
-            SelectColumn::Star => unreachable!(),
+            SelectColumn::Star => continue,
             // The aggregate node types the same result column the name-matched
             // arms below produced, from `kind` instead of a lowercased name.
             SelectColumn::Aggregate(call) => {
@@ -15332,6 +15439,14 @@ fn build_column_info(
                     }
                     "writetime" => (builtin_display_name, CqlType::Bigint),
                     "ttl" => (builtin_display_name, CqlType::Int),
+                    "fts_score" => {
+                        if args.len() != 1 {
+                            return Err(CqlError::Invalid(
+                                "fts_score() requires exactly one column argument".to_string(),
+                            ));
+                        }
+                        (builtin_display_name, CqlType::Double)
+                    }
                     "now" | "totimestamp" | "todate" | "currenttimestamp" => {
                         (builtin_display_name, CqlType::Timestamp)
                     }
@@ -18843,6 +18958,7 @@ fn term_has_udf_call(term: &Term) -> bool {
                     | "ttl"
                     | "token"
                     | "fts_match"
+                    | "fts_score"
             );
             if !is_builtin && !args.is_empty() {
                 return true;
@@ -28993,6 +29109,133 @@ mod tests {
         route_select_user_table(state, ctx, ks, &s)
             .await
             .unwrap_or_else(|e| panic!("{cql}: {e:?}"))
+    }
+
+    #[tokio::test]
+    async fn fts_score_projects_bm25_and_preserves_rank_order() {
+        let (state, _dir) = setup();
+        let ctx = RequestContext {
+            auth: &dev_auth(),
+            current_keyspace: &None,
+            consistency: ConsistencyLevel::One,
+            serial_consistency: None,
+            paging: crate::paging::PagingParams::default(),
+            client_address: String::new(),
+            protocol_version: 4,
+        };
+        for cql in [
+            "CREATE KEYSPACE fscore WITH REPLICATION = \
+             {'class': 'SimpleStrategy', 'replication_factor': '1'}",
+            "CREATE TABLE fscore.docs (id int PRIMARY KEY, body text)",
+            "CREATE INDEX docs_fts ON fscore.docs (body) USING 'fulltext'",
+            "INSERT INTO fscore.docs (id, body) VALUES (1, 'rust rust rust')",
+            "INSERT INTO fscore.docs (id, body) VALUES (2, 'rust database')",
+            "INSERT INTO fscore.docs (id, body) VALUES (3, 'rust')",
+        ] {
+            let stmt = crate::parser::parse(cql).unwrap();
+            route(&state, &ctx, stmt)
+                .await
+                .unwrap_or_else(|e| panic!("{cql}: {e:?}"));
+        }
+        state
+            .engine
+            .flush(&ferrosa_storage::TableId::new("fscore", "docs"))
+            .unwrap();
+
+        let raw = fts_select_raw(
+            &state,
+            &ctx,
+            "fscore",
+            "SELECT id, fts_score(body) AS score FROM fscore.docs \
+             WHERE body = fts_match('rust') LIMIT 10",
+        )
+        .await;
+        assert_eq!(raw.column_names, vec!["id", "score"]);
+        assert_eq!(raw.column_types, vec![CqlType::Int, CqlType::Double]);
+        let ids: Vec<i32> = raw
+            .rows
+            .iter()
+            .map(|row| match row.first() {
+                Some(Some(CqlValue::Int(id))) => *id,
+                other => panic!("expected id, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids.first(), Some(&1), "highest term frequency ranks first");
+        let scores: Vec<f64> = raw
+            .rows
+            .iter()
+            .map(|row| match row.get(1) {
+                Some(Some(CqlValue::Double(bits))) => f64::from_bits(*bits),
+                other => panic!("expected score, got {other:?}"),
+            })
+            .collect();
+        assert!(scores.iter().all(|score| score.is_finite()));
+        assert!(
+            scores.windows(2).all(|pair| pair[0] >= pair[1]),
+            "fts_score must be BM25 descending: {scores:?}"
+        );
+
+        // The key-only projection must use the same BM25 order.
+        let key_only = fts_select_raw(
+            &state,
+            &ctx,
+            "fscore",
+            "SELECT id FROM fscore.docs WHERE body = fts_match('rust') LIMIT 10",
+        )
+        .await;
+        assert_eq!(fts_row_ids(&key_only), ids);
+
+        let unbounded = fts_select_raw(
+            &state,
+            &ctx,
+            "fscore",
+            "SELECT id, fts_score(body) AS score FROM fscore.docs \
+             WHERE body = fts_match('rust')",
+        )
+        .await;
+        assert_eq!(
+            unbounded.rows.len(),
+            3,
+            "no-LIMIT scored query returns all rows"
+        );
+        let unbounded_scores: Vec<f64> = unbounded
+            .rows
+            .iter()
+            .map(|row| match row.get(1) {
+                Some(Some(CqlValue::Double(bits))) => f64::from_bits(*bits),
+                other => panic!("expected score, got {other:?}"),
+            })
+            .collect();
+        assert!(
+            unbounded_scores.windows(2).all(|pair| pair[0] >= pair[1]),
+            "no-LIMIT scores must be BM25 descending: {unbounded_scores:?}"
+        );
+
+        // Repeating the query must return identical rows and scores.
+        let again = fts_select_raw(
+            &state,
+            &ctx,
+            "fscore",
+            "SELECT id, fts_score(body) AS score FROM fscore.docs \
+             WHERE body = fts_match('rust') LIMIT 10",
+        )
+        .await;
+        assert_eq!(again.rows, raw.rows);
+
+        let err = match route(
+            &state,
+            &ctx,
+            crate::parser::parse("SELECT fts_score(body) FROM fscore.docs").unwrap(),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("fts_score without fts_match must be rejected"),
+        };
+        assert!(
+            err.to_string().contains("fts_score"),
+            "unexpected error: {err}"
+        );
     }
 
     /// Seed `ks.docs` with `n` single-row partitions whose bodies all match

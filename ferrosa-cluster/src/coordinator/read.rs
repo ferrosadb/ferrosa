@@ -55,9 +55,10 @@ use crate::consistency::ConsistencyLevel;
 use crate::error::ClusterError;
 use crate::raft::handlers::{
     partition_from_wire, FulltextSearchRequestPayload, FulltextSearchResponsePayload,
-    IndexReadInPartitionRequestPayload, IndexReadResponsePayload,
-    PartitionSuffixReadRequestPayload, PurgedReadRequestPayload, PurgedReadResponsePayload,
-    RangeReadRequestPayload, RangeReadResponsePayload, ReadRequestPayload, ReadResponsePayload,
+    FulltextSearchScoredResponsePayload, IndexReadInPartitionRequestPayload,
+    IndexReadResponsePayload, PartitionSuffixReadRequestPayload, PurgedReadRequestPayload,
+    PurgedReadResponsePayload, RangeReadRequestPayload, RangeReadResponsePayload,
+    ReadRequestPayload, ReadResponsePayload,
 };
 use crate::raft::IndexNodeStatus;
 
@@ -2886,6 +2887,205 @@ impl ClusterCoordinator {
             }
         }
     }
+
+    pub async fn coordinate_fulltext_search_scored(
+        &self,
+        table_id: &TableId,
+        index_name: &str,
+        query: &str,
+        limit: Option<usize>,
+        strategy: &crate::ring::strategy::ReplicationStrategy,
+    ) -> crate::error::Result<Vec<(Vec<u8>, f64)>> {
+        let ring = self.ring.load();
+        let node_ids = ring.node_ids();
+        // Token ranges and who owns them, so a node that fails can be judged by
+        // what it COVERED rather than by the bare fact that it failed.
+        let range_owners: Vec<(u64, Vec<u64>)> = node_ids
+            .iter()
+            .flat_map(|&id| ring.tokens_for_node(id))
+            .map(|token| (token as u64, ring.replicas_for_strategy(token, strategy)))
+            .collect();
+        let nodes: Vec<(u64, Option<(uuid::Uuid, String)>)> = node_ids
+            .iter()
+            .map(|&id| (id, ring.get_node(id).map(|n| (n.host_id, n.addr.clone()))))
+            .collect();
+        drop(ring);
+
+        let req_payload = FulltextSearchRequestPayload {
+            keyspace: table_id.keyspace.clone(),
+            table: table_id.table.clone(),
+            index_name: index_name.to_string(),
+            query: query.to_string(),
+            limit: limit.map(|k| k as u64),
+        };
+        let req_body = Bytes::from(bincode::serialize(&req_payload).unwrap_or_default());
+
+        let local_id = self.local_node_id;
+        let storage = self.storage.clone();
+        let table_id_clone = table_id.clone();
+        let index_name_owned = index_name.to_string();
+        let query_owned = query.to_string();
+
+        let mut futs: FuturesUnordered<_> = nodes
+            .into_iter()
+            .map(|(node_id, remote)| {
+                let storage = storage.clone();
+                let table_id = table_id_clone.clone();
+                let index_name = index_name_owned.clone();
+                let query = query_owned.clone();
+                let req_body = req_body.clone();
+                let coordinator = self;
+
+                async move {
+                    let outcome = async {
+                    if node_id == local_id {
+                        // Offload the blocking local FTI scan so it does not
+                        // starve raft heartbeats / CQL keepalives on the
+                        // coordinator's async runtime (t_8fc24ce2).
+                        tokio::task::spawn_blocking(move || {
+                            storage.fulltext_search_scored(&table_id, &index_name, &query, limit)
+                        })
+                        .await
+                        .map_err(|e| {
+                            ClusterError::Internal(format!("fulltext_search task join: {e}"))
+                        })?
+                        .map_err(ClusterError::Storage)
+                    } else {
+                        let (hid, addr) = remote.ok_or_else(|| {
+                            ClusterError::Internal(format!(
+                                "fulltext search: node {node_id} has no host_id"
+                            ))
+                        })?;
+
+                        coordinator
+                            .peer_manager
+                            .ensure_peer(hid, &addr)
+                            .await?;
+                        let caps = coordinator
+                            .peer_manager
+                            .peer_capabilities(hid)
+                            .await
+                            .unwrap_or(0);
+                        if caps & ferrosa_net::handshake::CAP_FULLTEXT_SCORED == 0 {
+                            return Err(ClusterError::Internal(format!(
+                                "scored fulltext search: node {node_id} ({hid}) does not advertise CAP_FULLTEXT_SCORED"
+                            )));
+                        }
+                        let resp = coordinator
+                            .send_remote_with_reconnect_timeout(
+                                hid,
+                                &addr,
+                                Message::FulltextSearchScoredRequest(req_body),
+                                Lane::Bulk,
+                                Self::BULK_READ_TIMEOUT,
+                            )
+                            .await
+                            .map_err(|e| {
+                                ClusterError::Internal(format!(
+                                    "fulltext search from node {node_id} ({hid}) via {addr}: {e}"
+                                ))
+                            })?;
+
+                        match resp {
+                            Message::FulltextSearchScoredResponse(b) => {
+                                let payload =
+                                    bincode::deserialize::<FulltextSearchScoredResponsePayload>(&b)
+                                        .map_err(|e| {
+                                            ClusterError::Internal(format!(
+                                                "scored fulltext search: failed to decode response \
+                                                 from node {node_id} ({hid}): {e}"
+                                            ))
+                                        })?;
+                                Ok(payload.matches)
+                            }
+                            other => Err(ClusterError::Internal(format!(
+                                "fulltext search: unexpected response {:?} from node {node_id} ({hid})",
+                                other.msg_type()
+                            ))),
+                        }
+                    }
+                    }
+                    .await;
+                    (node_id, outcome)
+                }
+            })
+            .collect();
+
+        let mut best_scores: std::collections::HashMap<Vec<u8>, f64> =
+            std::collections::HashMap::new();
+        let mut first_error: Option<ClusterError> = None;
+        let mut failed_nodes = 0usize;
+
+        let mut responded: std::collections::HashSet<u64> = std::collections::HashSet::new();
+
+        while let Some((node_id, result)) = futs.next().await {
+            match result {
+                Ok(matches) => {
+                    responded.insert(node_id);
+                    for (key, score) in matches {
+                        best_scores
+                            .entry(key)
+                            .and_modify(|existing| {
+                                if score > *existing {
+                                    *existing = score;
+                                }
+                            })
+                            .or_insert(score);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("coordinate_fulltext_search: {e}");
+                    failed_nodes += 1;
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+
+        // A failed node does not imply a short result. Replicas of a range hold
+        // the same rows, so one answer for a range is the whole range; ask what
+        // the responders COVERED. Counting failures instead failed searches that
+        // were already complete -- and a failed search trips `fulltext_guard`,
+        // which disables EVERY lexical leg for a 30-60s backoff, turning one
+        // replica hiccup into a sustained search outage.
+        use crate::coordinator::fulltext_coverage::{classify_fulltext_coverage, FulltextCoverage};
+        match classify_fulltext_coverage(&range_owners, &responded) {
+            FulltextCoverage::Complete => {
+                if failed_nodes > 0 {
+                    tracing::info!(
+                        failed_nodes,
+                        responded = responded.len(),
+                        keys = best_scores.len(),
+                        "coordinate_fulltext_search_scored: a replica failed but every token range \
+                         was covered by another; serving the complete union"
+                    );
+                }
+                let mut scored: Vec<(Vec<u8>, f64)> = best_scores.into_iter().collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                if let Some(k) = limit {
+                    scored.truncate(k);
+                }
+                Ok(scored)
+            }
+            FulltextCoverage::Incomplete { uncovered } => {
+                let err = first_error.unwrap_or_else(|| {
+                    ClusterError::Internal(
+                        "fulltext search: no replica answered for some token ranges".into(),
+                    )
+                });
+                tracing::error!(
+                    failed_nodes,
+                    uncovered_ranges = uncovered.len(),
+                    keys_received = best_scores.len(),
+                    %err,
+                    "coordinate_fulltext_search: no replica answered for some token ranges, \
+                     so the match set would be short"
+                );
+                Err(err)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3842,6 +4042,155 @@ mod tests {
         );
 
         server.shutdown(std::time::Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test]
+    async fn scored_fulltext_rpc_roundtrip() {
+        let (server, addr, _server_id) = start_rpc_server(
+            MsgType::FulltextSearchScoredRequest,
+            Arc::new(StaticScoredFulltextSearchHandler {
+                matches: vec![(vec![1, 2, 3], 2.5)],
+            }),
+        )
+        .await;
+        let client = ferrosa_net::rpc::client::RpcClient::connect(
+            Arc::new(NetConfig::default()),
+            Uuid::new_v4(),
+            addr,
+        )
+        .await
+        .unwrap();
+        let response = client
+            .send(
+                Message::FulltextSearchScoredRequest(Bytes::from_static(b"request")),
+                Lane::Bulk,
+            )
+            .await
+            .unwrap();
+        let Message::FulltextSearchScoredResponse(body) = response else {
+            panic!("expected scored response, got {response:?}");
+        };
+        let payload: FulltextSearchScoredResponsePayload = bincode::deserialize(&body).unwrap();
+        assert_eq!(payload.matches, vec![(vec![1, 2, 3], 2.5)]);
+        server.shutdown(std::time::Duration::from_millis(50)).await;
+    }
+
+    struct StaticScoredFulltextSearchHandler {
+        matches: Vec<(Vec<u8>, f64)>,
+    }
+
+    #[async_trait::async_trait]
+    impl RpcHandler for StaticScoredFulltextSearchHandler {
+        async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+            let Message::FulltextSearchScoredRequest(_) = msg else {
+                return None;
+            };
+            let payload = crate::raft::handlers::FulltextSearchScoredResponsePayload {
+                matches: self.matches.clone(),
+            };
+            Some(Message::FulltextSearchScoredResponse(Bytes::from(
+                bincode::serialize(&payload).unwrap(),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinate_scored_fulltext_merges_by_score_then_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(dir.path());
+        register_test_table(&storage);
+        let table_id = TableId::new("test_ks", "test_tbl");
+        storage.add_fulltext_index(&table_id, "val_fti", 0).unwrap();
+
+        // Two remote responders with overlapping keys and different scores.
+        // The merge must pick the max score per key, then sort score desc and
+        // doc key asc, independent of response arrival order.
+        let (server_a, addr_a, host_a) = start_rpc_server(
+            MsgType::FulltextSearchScoredRequest,
+            Arc::new(StaticScoredFulltextSearchHandler {
+                matches: vec![
+                    (vec![1, 1, 1], 1.0),
+                    (vec![2, 2, 2], 4.0),
+                    (vec![3, 3, 3], 3.0),
+                ],
+            }),
+        )
+        .await;
+        let (server_b, addr_b, host_b) = start_rpc_server(
+            MsgType::FulltextSearchScoredRequest,
+            Arc::new(StaticScoredFulltextSearchHandler {
+                matches: vec![
+                    (vec![2, 2, 2], 2.0),
+                    (vec![4, 4, 4], 4.0),
+                    (vec![5, 5, 5], 0.5),
+                ],
+            }),
+        )
+        .await;
+
+        let pm = Arc::new(PeerManager::new(
+            Arc::new(NetConfig::default()),
+            Uuid::new_v4(),
+            Arc::new(NoopListener),
+        ));
+        pm.record_inbound_capabilities(host_a, ferrosa_net::handshake::CAP_FULLTEXT_SCORED)
+            .await;
+        pm.record_inbound_capabilities(host_b, ferrosa_net::handshake::CAP_FULLTEXT_SCORED)
+            .await;
+
+        let local_node_id = 1u64;
+        let mut local = make_node("127.0.0.1:7000");
+        local.host_id = Uuid::new_v4();
+        let mut remote_a = make_node(&addr_a.to_string());
+        remote_a.host_id = host_a;
+        let mut remote_b = make_node(&addr_b.to_string());
+        remote_b.host_id = host_b;
+        let mut ring = TokenRing::new();
+        ring.add_node(local_node_id, local);
+        ring.add_node(2u64, remote_a);
+        ring.add_node(3u64, remote_b);
+        ring.assign_tokens(local_node_id, &[42]);
+        ring.assign_tokens(2u64, &[142]);
+        ring.assign_tokens(3u64, &[242]);
+
+        let coordinator = make_coordinator(
+            ring,
+            pm,
+            local_node_id,
+            storage,
+            3,
+            ConsistencyLevel::DcQuorum,
+        );
+        let strategy = crate::ring::strategy::ReplicationStrategy::Simple {
+            replication_factor: 1,
+        };
+
+        let expected = vec![
+            (vec![2, 2, 2], 4.0),
+            (vec![4, 4, 4], 4.0),
+            (vec![3, 3, 3], 3.0),
+            (vec![1, 1, 1], 1.0),
+        ];
+        for _ in 0..10 {
+            let got = coordinator
+                .coordinate_fulltext_search_scored(
+                    &table_id,
+                    "val_fti",
+                    "hello",
+                    Some(4),
+                    &strategy,
+                )
+                .await
+                .unwrap();
+            assert_eq!(got, expected, "scored merge must be deterministic");
+        }
+
+        server_a
+            .shutdown(std::time::Duration::from_millis(50))
+            .await;
+        server_b
+            .shutdown(std::time::Duration::from_millis(50))
+            .await;
     }
 
     /// A remote FTI failure must not be hidden by a legitimate empty local
