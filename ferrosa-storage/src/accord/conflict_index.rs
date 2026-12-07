@@ -182,21 +182,22 @@ pub fn postgres_read_lookup_key(key: &[u8]) -> &[u8] {
 /// partition sees the row keys that cover it.
 pub const POSTGRES_ROW_KEY_PREFIX: &[u8] = b"\0ferrosa:postgres:row:v1:";
 
-/// The ROW conflict key of `clustering` in `partition` ([`POSTGRES_ROW_KEY_PREFIX`]).
+/// The ROW conflict key of `clustering` in `partition_key` ([`POSTGRES_ROW_KEY_PREFIX`]).
 /// An empty `clustering` is the partition's WIDE key.
 ///
 /// # Panics
 ///
-/// When `partition` is longer than `u32::MAX` bytes (a partition key is bounded
+/// When `partition_key` is longer than `u32::MAX` bytes (a partition key is bounded
 /// far below that by the storage format).
 #[must_use]
-pub fn postgres_row_key(partition: &[u8], clustering: &[u8]) -> Vec<u8> {
-    let len = u32::try_from(partition.len()).expect("partition key length fits u32");
-    let mut key =
-        Vec::with_capacity(POSTGRES_ROW_KEY_PREFIX.len() + 4 + partition.len() + clustering.len());
+pub fn postgres_row_key(partition_key: &[u8], clustering: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(partition_key.len()).expect("partition key length fits u32");
+    let mut key = Vec::with_capacity(
+        POSTGRES_ROW_KEY_PREFIX.len() + 4 + partition_key.len() + clustering.len(),
+    );
     key.extend_from_slice(POSTGRES_ROW_KEY_PREFIX);
     key.extend_from_slice(&len.to_be_bytes());
-    key.extend_from_slice(partition);
+    key.extend_from_slice(partition_key);
     key.extend_from_slice(clustering);
     key
 }
