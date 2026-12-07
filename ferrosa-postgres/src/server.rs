@@ -1445,6 +1445,7 @@ pub(crate) fn dml_context<'a>(
         txn,
         jsonb_limits: &ctx.jsonb_limits,
         row_events: None,
+        cluster_read: ctx.cluster_read.reader(),
     }
 }
 

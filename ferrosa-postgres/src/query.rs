@@ -2038,8 +2038,10 @@ async fn execute_statement(
         mvcc,
         ddl,
         jsonb_limits,
+        cluster_read,
         ..
     } = env;
+    let cluster_read = cluster_read.reader();
     match stmt {
         // Routed to `execute_query_streaming` before this point.
         Statement::Select(_) => vec![error_response(
@@ -2212,6 +2214,7 @@ async fn execute_statement(
                     txn,
                     jsonb_limits,
                     row_events: None,
+                    cluster_read: cluster_read.clone(),
                 },
                 &ins,
                 &[],
@@ -2229,6 +2232,7 @@ async fn execute_statement(
                 txn,
                 jsonb_limits,
                 row_events: None,
+                cluster_read: cluster_read.clone(),
             };
             execute_update(context, &upd, &[]).await
         }
@@ -2242,6 +2246,7 @@ async fn execute_statement(
                 txn,
                 jsonb_limits,
                 row_events: None,
+                cluster_read,
             };
             execute_delete(context, &del, &[]).await
         }
@@ -3468,6 +3473,12 @@ pub(crate) struct DmlContext<'a> {
     /// Where a write to a table with triggers records its row event (D13); `None` when the
     /// caller fires no triggers.
     pub(crate) row_events: crate::procedural::triggers::EventSink<'a>,
+    /// The cluster read path, when this deployment has one. A keyed `UPDATE`/`DELETE`
+    /// reads the row it addresses through it (at the front end's read consistency),
+    /// because this node's local storage may not hold the row or may not have applied
+    /// its latest committed write. `None` (standalone, unit tests) reads local storage,
+    /// which IS the complete answer there.
+    pub(crate) cluster_read: Option<Arc<dyn crate::RangeRead>>,
 }
 
 impl ReturningOpts<'_> {
@@ -3523,6 +3534,7 @@ pub(crate) async fn execute_insert(
         mut txn,
         jsonb_limits,
         row_events,
+        cluster_read: _,
     } = context;
 
     let ReturningOpts {
@@ -3956,8 +3968,9 @@ fn conflict_outcome(
             )),
         };
     }
-    let existing =
-        read_current_row_for_update(cx.engine, cx.schema, cx.ks, cx.table, row.pk, row.ck, txn)?;
+    let existing = read_current_row_for_update(
+        cx.engine, cx.schema, cx.ks, cx.table, row.pk, row.ck, txn, None,
+    )?;
     let Some(existing) = existing else {
         return Ok(ConflictOutcome::Insert);
     };
@@ -5228,6 +5241,7 @@ async fn apply_update_row(
             &row.pk_values,
             &row.ck_values,
             txn.as_deref_mut(),
+            None,
         )
         .map_err(|e| vec![e])?;
         let Some(image) = image else { return Ok(false) };
@@ -5393,6 +5407,7 @@ async fn apply_delete_row(
             &row.pk_values,
             &row.ck_values,
             txn.as_deref_mut(),
+            None,
         )
         .map_err(|e| vec![e])?;
         let Some(image) = image else { return Ok(false) };
@@ -5563,6 +5578,7 @@ pub(crate) async fn execute_update(
         mut txn,
         jsonb_limits,
         row_events,
+        cluster_read,
     } = context;
 
     // UPDATE ... RETURNING is out of scope for this PR (only INSERT RETURNING is
@@ -5686,6 +5702,19 @@ pub(crate) async fn execute_update(
     // COMMIT against the transaction's snapshot (MVCC first-committer-wins locally,
     // Accord's per-key staleness check in a cluster), so a concurrent writer of this row
     // aborts the statement (40001) instead of being overwritten.
+    let fetched = match fetch_keyed_row(
+        cluster_read.as_ref(),
+        schema,
+        ks,
+        table,
+        &pk_values,
+        &ck_values,
+    )
+    .await
+    {
+        Ok(fetched) => fetched,
+        Err(error) => return vec![error],
+    };
     let current = match matching_keyed_row(
         &KeyedRow {
             engine,
@@ -5694,6 +5723,7 @@ pub(crate) async fn execute_update(
             ks,
             table,
             jsonb_limits,
+            fetched: fetched.as_ref().map(Option::as_ref),
         },
         &pk_values,
         &ck_values,
@@ -5754,6 +5784,86 @@ struct KeyedRow<'a> {
     ks: &'a str,
     table: &'a str,
     jsonb_limits: &'a ferrosa_jsonb::Limits,
+    /// The committed row as the cluster read returned it ([`fetch_keyed_row`]);
+    /// `None` reads this node's storage (standalone).
+    fetched: Option<Option<&'a ferrosa_sstable::types::Partition>>,
+}
+
+/// The committed row a keyed `UPDATE`/`DELETE` addresses, read through the cluster.
+///
+/// `Ok(None)` when this deployment has no cluster read path: the caller reads local
+/// storage, which is complete on a standalone node. Otherwise `Ok(Some(row))`, where
+/// `row` is the partition narrowed to the one clustering row (`None` when absent).
+///
+/// Local storage is NOT the answer in a cluster: with a replication factor below the
+/// node count this node may not own the row at all, and even a replica may not have
+/// applied the latest committed write yet. Reading it there made an `UPDATE` of a row
+/// committed a moment earlier report `UPDATE 0` and write nothing. The read uses the
+/// same path and consistency level as a point `SELECT` (`FERROSA_PG_READ_CONSISTENCY`,
+/// `QUORUM` by default), and a read the level cannot complete is an error, never a
+/// local fallback.
+async fn fetch_keyed_row(
+    cluster_read: Option<&Arc<dyn crate::RangeRead>>,
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    pk_values: &[CqlValue],
+    ck_values: &[CqlValue],
+) -> Result<Option<Option<ferrosa_sstable::types::Partition>>, BackendMessage> {
+    use futures::StreamExt;
+
+    let Some(reader) = cluster_read else {
+        return Ok(None);
+    };
+    let refused = |error: String| {
+        error_response(
+            "58000",
+            &format!("cluster read of {ks}.{table} for UPDATE/DELETE failed: {error}"),
+        )
+    };
+    let cl = crate::cluster_read::read_consistency().map_err(refused)?;
+    let strategy = {
+        let snapshot = schema.snapshot();
+        let keyspace = snapshot
+            .keyspaces
+            .get(ks)
+            .ok_or_else(|| refused(format!("keyspace {ks} has no metadata")))?;
+        ferrosa_cluster::ring::strategy::ReplicationStrategy::try_from(&keyspace.replication)
+            .map_err(|error| refused(format!("invalid replication strategy: {error}")))?
+    };
+    let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
+        .map_err(|e| error_response("22000", &e.to_string()))?;
+    let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
+    let table_id = ferrosa_storage::TableId::new(ks, table);
+    let mut stream = reader
+        .stream_key(&table_id, &decorated, cl, &strategy)
+        .await
+        .map_err(refused)?;
+    let mut found: Option<ferrosa_sstable::types::Partition> = None;
+    while let Some(item) = stream.next().await {
+        let fragment = item.map_err(refused)?;
+        if fragment.key != decorated {
+            continue;
+        }
+        let rows: Vec<_> = fragment
+            .rows
+            .iter()
+            .filter(|row| row.clustering == clustering)
+            .cloned()
+            .collect();
+        let narrowed = ferrosa_sstable::types::Partition {
+            key: fragment.key,
+            deletion: fragment.deletion,
+            static_row: fragment.static_row,
+            rows,
+        };
+        // A partition streamed in fragments carries the row in at most one of them;
+        // the fragment that holds it wins over the ones that do not.
+        if found.as_ref().is_none_or(|kept| kept.rows.is_empty()) {
+            found = Some(narrowed);
+        }
+    }
+    Ok(Some(found))
 }
 
 /// The row a `WHERE` naming the full storage key addresses, as `name -> value`, if it
@@ -5780,6 +5890,7 @@ fn matching_keyed_row(
         pk_values,
         ck_values,
         txn,
+        target.fetched,
     )?;
     let Some(image) = image else {
         return Ok(None);
@@ -5820,6 +5931,9 @@ struct MatchedRow {
 /// The read is a normal point read of the row's storage, so the engine records it in
 /// the read set a serializable COMMIT validates — a concurrent writer of the same row
 /// fails that commit rather than silently losing this update.
+// Table identity, the row key, the open write-set and the cluster-read result are each
+// independent inputs every caller already holds; a wrapper struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_current_row_for_update(
     engine: &StorageEngine,
     schema: &Schema,
@@ -5828,6 +5942,7 @@ pub(crate) fn read_current_row_for_update(
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
     txn: Option<&mut TxnWriteSet>,
+    fetched: Option<Option<&ferrosa_sstable::types::Partition>>,
 ) -> Result<Option<Row>, BackendMessage> {
     use std::collections::HashMap;
 
@@ -5868,14 +5983,21 @@ pub(crate) fn read_current_row_for_update(
     let row: Option<Row> = if let Some(found) = overlay.get(&key) {
         found.clone()
     } else {
-        // Not written by this transaction: read the committed row from storage.
-        let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
-            .map_err(|e| error_response("22000", &e.to_string()))?;
-        let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
-        let table_id = ferrosa_storage::TableId::new(ks, table);
-        let partition = engine
-            .read_clustering_row(&table_id, &decorated, &clustering)
-            .map_err(|e| error_response("58000", &e.to_string()))?;
+        // Not written by this transaction: the committed row. A cluster deployment has
+        // already read it through the ring (`fetched`); otherwise this node's storage
+        // is the complete answer.
+        let partition = match fetched {
+            Some(found) => found.cloned(),
+            None => {
+                let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
+                    .map_err(|e| error_response("22000", &e.to_string()))?;
+                let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
+                let table_id = ferrosa_storage::TableId::new(ks, table);
+                engine
+                    .read_clustering_row(&table_id, &decorated, &clustering)
+                    .map_err(|e| error_response("58000", &e.to_string()))?
+            }
+        };
         match partition {
             Some(partition) => {
                 let codec = TableCodec::build(ks, table, schema)
@@ -6062,6 +6184,7 @@ pub(crate) async fn execute_delete(
         mut txn,
         jsonb_limits,
         row_events: _,
+        cluster_read,
     } = context;
 
     // DELETE ... RETURNING is out of scope for this PR. Fail loud.
@@ -6168,6 +6291,19 @@ pub(crate) async fn execute_delete(
     // PostgreSQL semantics: only an EXISTING row matching the WHOLE `WHERE` is deleted,
     // and the tag counts exactly that (t_e945d04e). A missing row, or one the non-key
     // equalities reject, is `DELETE 0` and writes no tombstone.
+    let fetched = match fetch_keyed_row(
+        cluster_read.as_ref(),
+        schema,
+        ks,
+        table,
+        &pk_values,
+        &ck_values,
+    )
+    .await
+    {
+        Ok(fetched) => fetched,
+        Err(error) => return vec![error],
+    };
     let row = match matching_keyed_row(
         &KeyedRow {
             engine,
@@ -6176,6 +6312,7 @@ pub(crate) async fn execute_delete(
             ks,
             table,
             jsonb_limits,
+            fetched: fetched.as_ref().map(Option::as_ref),
         },
         &pk_values,
         &ck_values,

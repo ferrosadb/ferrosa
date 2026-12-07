@@ -425,6 +425,7 @@ impl Writer<'_> {
             pk,
             ck,
             Some(set),
+            None,
         )?;
         match current {
             Some(row) if row.0.as_slice() == old => Ok(()),

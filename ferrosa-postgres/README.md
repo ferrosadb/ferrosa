@@ -250,7 +250,11 @@ latest change have not yet been measured.
   match the WHOLE `WHERE` (key and non-key equalities alike), report exactly that count
   (`UPDATE 0` / `DELETE 0` when nothing matched), and never create a row. A `WHERE`
   naming the full storage key is a point read of that row, then a write only if it
-  matches; any other `WHERE` is resolved through the declared key's index or a
+  matches. On a cluster that point read goes through the ring at the front end's read
+  consistency (`FERROSA_PG_READ_CONSISTENCY`, `QUORUM` by default), exactly like a point
+  `SELECT`: this node may not own the row, or may not have applied its latest commit,
+  and an unreachable quorum is an error, never a local fallback
+  (`ferrosa/tests/pg_txn_value_process.rs`). Any other `WHERE` is resolved through the declared key's index or a
   filtering scan. So `UPDATE t SET etag = $new ... WHERE <key> AND etag = $old` is an
   optimistic compare-and-set: on a standalone node (implicit READ COMMITTED) a racer
   waits for the winner's row ownership, re-reads and reports `UPDATE 0`; on a cluster
