@@ -1868,12 +1868,16 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
             // buffer. `staged` is BORROWED, not consumed — the non-Accord commit path below
             // still needs it.
             let mut staged_writes = ferrosa_storage::accord::StagedAccordWriteSetBuilder::new();
-            let prepare_result = query::prepare_accord_writes_streaming(
+            let mut row_keys =
+                ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys::default();
+            let prepare_result = query::prepare_accord_writes_streaming_with_row_keys(
                 &ctx.engine,
                 &ctx.schema,
                 &staged,
                 &mut |write| staged_writes.accept(write),
+                &mut row_keys,
             );
+            staged_writes.set_row_conflict_keys(row_keys.into_keys());
             let accord_write_count = match prepare_result {
                 Ok(count) => count,
                 Err(error) => {

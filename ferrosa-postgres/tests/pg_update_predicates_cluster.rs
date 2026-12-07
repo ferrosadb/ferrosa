@@ -183,7 +183,63 @@ fn create_schema(table_id: Uuid) -> Schema {
             &superuser(),
         )
         .expect("create table zz");
+    let mut columns = IndexMap::new();
+    columns.insert(
+        "ns".to_string(),
+        column("ns", ColumnKind::PartitionKey, "text"),
+    );
+    for (position, name) in ["h", "sz"].into_iter().enumerate() {
+        let mut meta = column(name, ColumnKind::Clustering, "bigint");
+        meta.position = position as i32;
+        meta.clustering_order = ClusteringOrder::Asc;
+        columns.insert(name.to_string(), meta);
+    }
+    columns.insert("n".to_string(), column("n", ColumnKind::Regular, "bigint"));
     schema
+        .create_table(
+            TableMetadata {
+                keyspace: "public".to_string(),
+                name: "bl".to_string(),
+                id: blob_table_id(table_id),
+                columns,
+                partition_key: vec!["ns".to_string()],
+                clustering_key: vec![
+                    ("h".to_string(), ClusteringOrder::Asc),
+                    ("sz".to_string(), ClusteringOrder::Asc),
+                ],
+                params: TableParams::default(),
+                flags: HashSet::new(),
+                extensions: HashMap::new(),
+                is_system: false,
+            },
+            &superuser(),
+        )
+        .expect("create table bl");
+    schema
+}
+
+/// The incarnation of `bl`, derived from `kv`'s so every replica agrees.
+fn blob_table_id(kv: Uuid) -> Uuid {
+    Uuid::from_u128(kv.as_u128() ^ 2)
+}
+
+/// `bl(ns text, h bigint, sz bigint, n bigint, PRIMARY KEY (ns, h, sz))`: mbx-cache's
+/// `namespace_blobs` shape, where every row of one namespace shares ONE partition.
+fn bl_storage_schema() -> ferrosa_common::schema::TableSchema {
+    use ferrosa_common::schema::{ColumnDefinition, TableSchema};
+    let long = |name: &str| ColumnDefinition {
+        name: name.to_string(),
+        type_name: "org.apache.cassandra.db.marshal.LongType".to_string(),
+    };
+    TableSchema {
+        keyspace: "public".to_string(),
+        table: "bl".to_string(),
+        key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+        clustering_columns: vec![long("h"), long("sz")],
+        static_columns: vec![],
+        regular_columns: vec![long("n")],
+        extensions: Default::default(),
+    }
 }
 
 /// The incarnation of `zz`, derived from `kv`'s so every replica agrees.
@@ -297,6 +353,9 @@ fn build_nodes() -> Vec<Node> {
         engine
             .register_table(zz_storage_schema())
             .expect("register zz");
+        engine
+            .register_table(bl_storage_schema())
+            .expect("register bl");
         let engine = Arc::new(engine);
         let node_id = u64::from_be_bytes(host.as_bytes()[..8].try_into().expect("8 bytes"));
         let applier = Arc::new(EngineStorageApplier::new(engine.clone()));
@@ -765,4 +824,130 @@ async fn returning_reports_only_the_committed_attempt() {
     seen.sort_unstable();
     let expected: Vec<i64> = (1..=(CLIENTS * STATEMENTS) as i64).collect();
     assert_eq!(seen, expected, "each committed value reported exactly once");
+}
+
+// ── Row-granular conflicts and read-only autocommit (mbx-cache's live repro) ──
+
+/// Two explicit transactions that write DIFFERENT rows of ONE partition (one mbx
+/// namespace) do not conflict: PostgreSQL, even at SERIALIZABLE, commits both. The
+/// Accord commit must judge a write by its ROW, not by the partition it routes to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_to_different_rows_of_one_partition_do_not_conflict() {
+    let cluster = cluster().await;
+    let a = connect(cluster.ports[0]).await;
+    let b = connect(cluster.ports[0]).await;
+    a.batch_execute("BEGIN").await.expect("begin");
+    a.execute("INSERT INTO bl (ns, h, sz, n) VALUES ('n', 1, 1, 1)", &[])
+        .await
+        .expect("buffered insert");
+    b.execute("INSERT INTO bl (ns, h, sz, n) VALUES ('n', 2, 2, 1)", &[])
+        .await
+        .expect("another row of the partition commits first");
+    a.batch_execute("COMMIT")
+        .await
+        .expect("a different row of the same partition is not a conflict");
+    let rows = b
+        .query("SELECT h FROM bl WHERE ns = 'n' ORDER BY h", &[])
+        .await
+        .expect("read");
+    let hs: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
+    assert_eq!(hs, vec![1, 2]);
+}
+
+/// ... while two writers of the SAME row still conflict: the explicit block loses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_to_the_same_row_of_a_partition_still_conflict() {
+    let cluster = cluster().await;
+    let a = connect(cluster.ports[0]).await;
+    let b = connect(cluster.ports[0]).await;
+    a.execute("INSERT INTO bl (ns, h, sz, n) VALUES ('n', 5, 5, 0)", &[])
+        .await
+        .expect("seed");
+    a.batch_execute("BEGIN").await.expect("begin");
+    a.execute(
+        "UPDATE bl SET n = n + 1 WHERE ns = 'n' AND h = 5 AND sz = 5",
+        &[],
+    )
+    .await
+    .expect("buffered update");
+    b.execute(
+        "UPDATE bl SET n = n + 10 WHERE ns = 'n' AND h = 5 AND sz = 5",
+        &[],
+    )
+    .await
+    .expect("a concurrent write of the row commits first");
+    let error = a
+        .batch_execute("COMMIT")
+        .await
+        .expect_err("the same row is a conflict");
+    assert_eq!(error.code().map(|c| c.code()), Some("40001"), "{error:?}");
+}
+
+/// The live repro: eight sessions mix distinct-key upserts into one namespace with
+/// mbx-cache's `visible_blobs` read (`SELECT … FROM UNNEST(…) WITH ORDINALITY JOIN …`).
+/// No statement may surface 40001: the upserts touch different rows, and a read-only
+/// autocommit statement reads one snapshot and has nothing to validate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn distinct_key_upserts_and_unnest_joins_never_surface_40001() {
+    let cluster = cluster().await;
+    let setup = connect(cluster.ports[0]).await;
+    for k in 1..=3i64 {
+        setup
+            .execute(
+                "INSERT INTO bl (ns, h, sz, n) VALUES ('n', $1, $1, 0)",
+                &[&k],
+            )
+            .await
+            .expect("seed");
+    }
+    const CLIENTS: usize = 8;
+    const STATEMENTS: usize = 30;
+    let mut tasks = Vec::new();
+    for client_no in 0..CLIENTS {
+        let port = cluster.ports[0];
+        tasks.push(tokio::spawn(async move {
+            let client = connect(port).await;
+            let mut failures = Vec::new();
+            for i in 0..STATEMENTS {
+                let k = 1000 + (client_no * STATEMENTS + i) as i64;
+                let result = if (client_no + i) % 2 == 0 {
+                    client
+                        .execute(
+                            "INSERT INTO bl (ns, h, sz, n) VALUES ('n', $1, $1, 1) \
+                             ON CONFLICT (ns, h, sz) DO UPDATE SET n = bl.n + 1",
+                            &[&k],
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    client
+                        .query(
+                            "SELECT requested.ordinality \
+                             FROM UNNEST(ARRAY[1,2,3]::bigint[], ARRAY[1,2,3]::bigint[]) \
+                                  WITH ORDINALITY AS requested(h, sz, ordinality) \
+                             JOIN bl AS b ON b.h = requested.h AND b.sz = requested.sz \
+                             WHERE b.ns = 'n' ORDER BY requested.ordinality",
+                            &[],
+                        )
+                        .await
+                        .map(|rows| assert_eq!(rows.len(), 3, "the three seeded rows"))
+                };
+                if let Err(error) = result {
+                    failures.push(format!("{error:?}"));
+                }
+            }
+            failures
+        }));
+    }
+    let mut failures = Vec::new();
+    for task in tasks {
+        failures.extend(task.await.expect("client task"));
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} statements failed: {:?}",
+        failures.len(),
+        CLIENTS * STATEMENTS,
+        failures.first()
+    );
 }

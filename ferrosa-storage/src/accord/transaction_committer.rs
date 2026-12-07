@@ -121,6 +121,10 @@ pub struct StagedAccordWriteSet {
     /// Accord (which would reach only the reserved key's RF replica set and resurrect the
     /// rows elsewhere). One entry per TRUNCATE, so this is tiny regardless of row count.
     tombstones: Vec<TransactionWrite>,
+    /// The PostgreSQL ROW conflict keys
+    /// ([`crate::accord::conflict_index::PostgresRowConflictKeys`]) a commit registers
+    /// beside its partition keys, bounded per commit. Empty for any other producer.
+    row_conflict_keys: Vec<Vec<u8>>,
 }
 
 impl std::fmt::Debug for StagedAccordWriteSet {
@@ -201,6 +205,12 @@ impl StagedAccordWriteSet {
         (self.keys, self.payloads)
     }
 
+    /// Move the PostgreSQL ROW conflict keys out (empty when none were recorded).
+    #[must_use]
+    pub fn take_row_conflict_keys(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.row_conflict_keys)
+    }
+
     /// Materialize the whole set into a resident `Vec<TransactionWrite>`. TEST ONLY: this
     /// is the shape the staged type exists to remove; production never calls it.
     #[doc(hidden)]
@@ -230,6 +240,7 @@ pub struct StagedAccordWriteSetBuilder {
     keys: Vec<(String, Vec<u8>)>,
     payloads: WriteSetSpillBuilder,
     tombstones: Vec<TransactionWrite>,
+    row_conflict_keys: Vec<Vec<u8>>,
     /// The reserved table-tombstone partition key bytes, resolved once so each `accept`
     /// compares against it without rebuilding the key.
     tombstone_key: Vec<u8>,
@@ -260,6 +271,7 @@ impl StagedAccordWriteSetBuilder {
             keys: Vec::new(),
             payloads: WriteSetSpillBuilder::new(),
             tombstones: Vec::new(),
+            row_conflict_keys: Vec::new(),
             tombstone_key: crate::table_tombstone::table_tombstone_key()
                 .key
                 .as_bytes()
@@ -274,6 +286,7 @@ impl StagedAccordWriteSetBuilder {
             keys: Vec::new(),
             payloads: WriteSetSpillBuilder::with_threshold(threshold_bytes),
             tombstones: Vec::new(),
+            row_conflict_keys: Vec::new(),
             tombstone_key: crate::table_tombstone::table_tombstone_key()
                 .key
                 .as_bytes()
@@ -311,6 +324,12 @@ impl StagedAccordWriteSetBuilder {
         Ok(())
     }
 
+    /// Attach the commit's PostgreSQL ROW conflict keys
+    /// ([`crate::accord::conflict_index::PostgresRowConflictKeys::into_keys`]).
+    pub fn set_row_conflict_keys(&mut self, keys: Vec<Vec<u8>>) {
+        self.row_conflict_keys = keys;
+    }
+
     /// Finish the staging, memory-mapping any spilled region.
     ///
     /// # Errors
@@ -321,6 +340,7 @@ impl StagedAccordWriteSetBuilder {
             keys: self.keys,
             payloads: Arc::new(self.payloads.finish()?),
             tombstones: self.tombstones,
+            row_conflict_keys: self.row_conflict_keys,
         })
     }
 }

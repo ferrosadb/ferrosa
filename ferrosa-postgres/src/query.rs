@@ -2768,18 +2768,23 @@ impl TableKeyCache {
 /// deep clone of every staged frame (~690 MB at 1.1M rows).
 ///
 /// Returns the number of writes emitted (a bounded count, not the set).
-pub(crate) fn prepare_accord_writes_streaming<S>(
+///
+/// It also records each written partition's ROW conflict keys into `row_keys` (bounded;
+/// see `PostgresRowConflictKeys`), which the cluster committer registers so distinct rows
+/// of one partition do not conflict.
+pub(crate) fn prepare_accord_writes_streaming_with_row_keys<S>(
     engine: &StorageEngine,
     schema: &Schema,
     source: &S,
     sink: &mut dyn FnMut(ferrosa_storage::accord::TransactionWrite) -> ferrosa_common::Result<()>,
+    row_keys: &mut ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys,
 ) -> Result<usize, MvccCommitError>
 where
     S: crate::txn_write_set::PgWriteSource + ?Sized,
 {
     let _lifecycle = schema.lifecycle_read();
     source.validate_incarnations(schema)?;
-    let mut builder = AccordWriteSetBuilder::new(engine, schema);
+    let mut builder = AccordWriteSetBuilder::new(engine, schema, row_keys);
     let mut pending: Vec<Mutation> =
         Vec::with_capacity(AccordWriteSetBuilder::BEFORE_IMAGE_PREFETCH_CHUNK);
     source
@@ -2799,12 +2804,29 @@ where
     Ok(builder.finish())
 }
 
+/// The streaming build without the row conflict keys (tests compare its output).
+#[cfg(test)]
+pub(crate) fn prepare_accord_writes_streaming<S>(
+    engine: &StorageEngine,
+    schema: &Schema,
+    source: &S,
+    sink: &mut dyn FnMut(ferrosa_storage::accord::TransactionWrite) -> ferrosa_common::Result<()>,
+) -> Result<usize, MvccCommitError>
+where
+    S: crate::txn_write_set::PgWriteSource + ?Sized,
+{
+    let mut unused = ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys::default();
+    prepare_accord_writes_streaming_with_row_keys(engine, schema, source, sink, &mut unused)
+}
+
 /// The mutable state of one streaming Accord write-set build, factored out so the
 /// per-chunk work is a method over it rather than a free function with a dozen
-/// parameters. See [`prepare_accord_writes_streaming`].
+/// parameters. See [`prepare_accord_writes_streaming_with_row_keys`].
 struct AccordWriteSetBuilder<'a> {
     engine: &'a StorageEngine,
     schema: &'a Schema,
+    /// Each written partition's ROW conflict keys, recorded as its mutation streams past.
+    row_keys: &'a mut ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys,
     codecs: std::collections::HashMap<TableKey, TableCodec>,
     overlays:
         std::collections::HashMap<TableKey, std::collections::HashMap<Vec<SqlValue>, Option<Row>>>,
@@ -2834,10 +2856,15 @@ impl<'a> AccordWriteSetBuilder<'a> {
     /// O(write-set), so the streaming shape (and its commit peak) is preserved.
     const BEFORE_IMAGE_PREFETCH_CHUNK: usize = 4096;
 
-    fn new(engine: &'a StorageEngine, schema: &'a Schema) -> Self {
+    fn new(
+        engine: &'a StorageEngine,
+        schema: &'a Schema,
+        row_keys: &'a mut ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys,
+    ) -> Self {
         Self {
             engine,
             schema,
+            row_keys,
             codecs: std::collections::HashMap::new(),
             overlays: std::collections::HashMap::new(),
             count: 0,
@@ -2971,6 +2998,10 @@ impl<'a> AccordWriteSetBuilder<'a> {
             //
             // The partition bytes are MOVED out of the consumed mutation instead of
             // copied with `as_bytes().to_vec()`.
+            self.row_keys.record_partition(
+                mutation.key.key.as_bytes(),
+                mutation.rows.iter().map(|row| row.clustering.as_slice()),
+            );
             let partition_key = mutation.key.key.into_bytes();
             let mutation_bytes = if partition_keys.is_empty() {
                 // The shared serialize buffer is reused, so this rare no-row path takes
