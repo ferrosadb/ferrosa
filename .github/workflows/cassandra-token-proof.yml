@@ -1,0 +1,45 @@
+name: Cassandra token assignment
+
+on:
+  pull_request:
+    paths:
+      - scripts/cassandra-lab/**
+      - .github/workflows/cassandra-token-proof.yml
+  push:
+    branches: [main]
+    paths:
+      - scripts/cassandra-lab/**
+      - .github/workflows/cassandra-token-proof.yml
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cassandra-token-proof-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  token-proof:
+    runs-on: ${{ fromJSON(vars.FERROSA_RUNS_ON || '["self-hosted","Linux","X64"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Test assignment and applied-configuration validation
+        run: python3 -m unittest discover -s scripts/cassandra-lab -p 'test_*.py' -v
+      - name: Install isolated Lean tooling
+        shell: bash
+        env:
+          ELAN_HOME: ${{ runner.temp }}/cassandra-token-proof-elan
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/9605b24b08cf68b78dce0014b6fa01be1f8e2cee/elan-init.sh -o "${RUNNER_TEMP}/cassandra-token-elan-init.sh"
+          sh "${RUNNER_TEMP}/cassandra-token-elan-init.sh" -y --no-modify-path --default-toolchain none
+          echo "ELAN_HOME=${ELAN_HOME}" >> "$GITHUB_ENV"
+          echo "${ELAN_HOME}/bin" >> "$GITHUB_PATH"
+      - name: Check generic proof and emitted configurations
+        run: |
+          python3 scripts/cassandra-lab/verify-token-proof.py --nodes 3 --tokens-per-node 16 --output-directory "$RUNNER_TEMP/token-proof/n3-v16"
+          python3 scripts/cassandra-lab/verify-token-proof.py --nodes 5 --tokens-per-node 7 --output-directory "$RUNNER_TEMP/token-proof/n5-v7"
+          python3 scripts/cassandra-lab/verify-token-proof.py --nodes 2 --tokens-per-node 1 --output-directory "$RUNNER_TEMP/token-proof/n2-v1"

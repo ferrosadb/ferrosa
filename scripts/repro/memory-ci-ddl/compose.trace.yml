@@ -1,0 +1,20 @@
+# Overlay for profile-one-ddl.sh: every node may be ptraced from inside its
+# own container (strace, gdb), and logs raft at debug so each step of one DDL
+# (append, flush, replication, commit, apply) carries a timestamp. Nothing else
+# about the cluster changes.
+x-trace: &trace
+  cap_add:
+    - SYS_PTRACE
+services:
+  node1:
+    <<: *trace
+    environment:
+      RUST_LOG: "info,openraft=debug,ferrosa_cluster::raft=debug,ferrosa_cluster::ddl_path=debug"
+  node2:
+    <<: *trace
+    environment:
+      RUST_LOG: "info,openraft=debug,ferrosa_cluster::raft=debug,ferrosa_cluster::ddl_path=debug"
+  node3:
+    <<: *trace
+    environment:
+      RUST_LOG: "info,openraft=debug,ferrosa_cluster::raft=debug,ferrosa_cluster::ddl_path=debug"
