@@ -130,3 +130,68 @@ async fn a_malformed_interval_parameter_is_refused_by_sqlstate() {
     let code = err.as_db_error().map(|d| d.code().code().to_string());
     assert_eq!(code.as_deref(), Some("22007"), "{err:?}");
 }
+
+/// `INTERVAL '…'`, the SQL-standard typed literal, over the wire (t_e945d04e). These are
+/// mbx-cache's test statements; each failed with 42601 before.
+#[tokio::test]
+async fn the_interval_typed_literal_runs_in_select_and_update() {
+    let server = pg_server::start_server_with_ddl().await;
+    let client = pg_server::connect(server.port).await;
+
+    let row = client
+        .query_one(
+            "SELECT now() - interval '3 days' < now() - interval '2 days'",
+            &[],
+        )
+        .await
+        .expect("no-FROM select with an interval typed literal");
+    assert!(row.get::<_, bool>(0));
+    let row = client
+        .query_one("SELECT interval '1 day 02:00:00'", &[])
+        .await
+        .expect("a bare interval typed literal");
+    assert_eq!(
+        row.get::<_, Iv>(0),
+        Iv {
+            months: 0,
+            days: 1,
+            micros: 2 * HOUR
+        }
+    );
+
+    client
+        .batch_execute(
+            "CREATE TABLE blobs (namespace TEXT NOT NULL, hash TEXT NOT NULL, \
+             last_accessed_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
+             PRIMARY KEY (namespace, hash))",
+        )
+        .await
+        .expect("create");
+    client
+        .execute(
+            "INSERT INTO blobs (namespace, hash) VALUES ('ns', 'h1')",
+            &[],
+        )
+        .await
+        .expect("insert");
+    let aged = client
+        .execute(
+            "UPDATE blobs SET last_accessed_at = now() - interval '3 days' WHERE namespace = $1",
+            &[&"ns"],
+        )
+        .await
+        .expect("mbx-cache's ageing UPDATE");
+    assert_eq!(aged, 1);
+    let row = client
+        .query_one(
+            "SELECT last_accessed_at < now() - interval '2 days' FROM blobs \
+             WHERE namespace = 'ns' AND hash = 'h1'",
+            &[],
+        )
+        .await
+        .expect("read back");
+    assert!(
+        row.get::<_, bool>(0),
+        "the access time moved back three days"
+    );
+}

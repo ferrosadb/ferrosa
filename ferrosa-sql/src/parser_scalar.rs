@@ -351,6 +351,26 @@ impl Parser {
             {
                 return Ok(ScalarExpr::Literal(self.parse_value()?));
             }
+            // `INTERVAL '3 days'`: PostgreSQL's typed literal is the cast
+            // `'3 days'::interval`, so it reuses the cast's text input (and its 22007
+            // on a malformed body). Only the general grammar knows it: the legacy
+            // SET grammar has no interval arithmetic, so there it stays a parse
+            // failure and the statement falls through to this grammar.
+            if upper == "INTERVAL" {
+                if let Some(Tok::Str(body)) = self.toks.get(self.pos + 1) {
+                    let body = body.clone();
+                    self.next(); // INTERVAL
+                    self.next(); // the string
+                    return Ok(ScalarExpr::Cast {
+                        expr: Box::new(ScalarExpr::Literal(Value::Text(body.into()))),
+                        ty: TypeName {
+                            schema: None,
+                            name: "interval".to_string(),
+                            array: false,
+                        },
+                    });
+                }
+            }
         }
         let first = self.ident()?;
         let qualified = if matches!(self.peek(), Some(Tok::Dot)) {

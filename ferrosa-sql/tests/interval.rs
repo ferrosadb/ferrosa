@@ -191,3 +191,43 @@ fn intervals_compare_by_postgresql_key() {
         Value::Bool(true)
     );
 }
+
+/// The SQL-standard typed literal `INTERVAL '…'` means `'…'::interval`, in any
+/// expression position (t_e945d04e: mbx-cache writes `now() - interval '3 days'`).
+#[test]
+fn the_interval_typed_literal_is_a_cast_of_its_string() {
+    assert_eq!(
+        one("SELECT ts - interval '3 days' FROM t WHERE id = 1", &[]),
+        Value::Timestamp(JAN31 - 3 * DAY)
+    );
+    assert_eq!(
+        one(
+            "SELECT ts + INTERVAL '1 day 02:00:00' FROM t WHERE id = 1",
+            &[]
+        ),
+        Value::Timestamp(JAN31 + DAY + 2 * 3_600_000_000)
+    );
+    assert_eq!(
+        one("SELECT interval '1 day' = '24 hours'::interval", &[]),
+        Value::Bool(true)
+    );
+    assert_eq!(one("SELECT interval '3 days'", &[]), iv(0, 3, 0));
+}
+
+#[test]
+fn the_interval_typed_literal_filters_rows() {
+    let rows = run(
+        "SELECT id FROM t WHERE ts < $1 - interval '30 days' ORDER BY id",
+        &[Value::Timestamp(JAN31)],
+    )
+    .expect("typed-literal predicate");
+    assert_eq!(rows, vec![vec![Value::Int(2)]]);
+}
+
+#[test]
+fn a_malformed_interval_typed_literal_is_refused_with_22007() {
+    match run("SELECT interval 'three days'", &[]) {
+        Err(ExecError::Eval { sqlstate, .. }) => assert_eq!(sqlstate, "22007"),
+        other => panic!("a malformed interval literal must be refused, got {other:?}"),
+    }
+}
