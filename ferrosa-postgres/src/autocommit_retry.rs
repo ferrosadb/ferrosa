@@ -19,10 +19,10 @@
 //! Scope: only a statement that is its own implicit transaction (a one-statement simple
 //! `Query`, or an extended `Execute` immediately followed by `Sync`), and only for the
 //! two commit failures that mean "nothing applied, a fresh snapshot may succeed":
-//! [`SERIALIZATION_FAILURE`] and [`SNAPSHOT_EXPIRED`]. An explicit `BEGIN` block always
+//! `SERIALIZATION_FAILURE` and `SNAPSHOT_EXPIRED`. An explicit `BEGIN` block always
 //! sees its 40001: only the client can replay a block.
 //!
-//! Bounds: [`MAX_ATTEMPTS`] executions with full-jitter exponential backoff between
+//! Bounds: `MAX_ATTEMPTS` executions with full-jitter exponential backoff between
 //! them. Every re-execution is counted (`ferrosa_pg_autocommit_retries_total`); an
 //! exhausted budget is logged at WARN, counted, and the last 40001 reaches the client.
 //!
