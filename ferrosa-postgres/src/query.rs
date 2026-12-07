@@ -5841,20 +5841,23 @@ async fn fetch_keyed_row(
         .map_err(refused)?;
     let mut found: Option<ferrosa_sstable::types::Partition> = None;
     while let Some(item) = stream.next().await {
-        let fragment = item.map_err(refused)?;
-        if fragment.key != decorated {
+        let ferrosa_sstable::types::Partition {
+            key,
+            deletion,
+            static_row,
+            rows,
+        } = item.map_err(refused)?;
+        if key != decorated {
             continue;
         }
-        let rows: Vec<_> = fragment
-            .rows
-            .iter()
+        let rows: Vec<_> = rows
+            .into_iter()
             .filter(|row| row.clustering == clustering)
-            .cloned()
             .collect();
         let narrowed = ferrosa_sstable::types::Partition {
-            key: fragment.key,
-            deletion: fragment.deletion,
-            static_row: fragment.static_row,
+            key,
+            deletion,
+            static_row,
             rows,
         };
         // A partition streamed in fragments carries the row in at most one of them;
