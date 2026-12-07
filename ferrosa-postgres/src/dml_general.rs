@@ -580,7 +580,7 @@ fn commit_standalone(env: &ReadEnv<'_>, set: TxnWriteSet) -> Result<(), BackendM
         Ok(_) => Ok(()),
         Err(MvccCommitError::SerializationFailure) => Err(error_response(
             "40001",
-            "could not serialize PostgreSQL transaction",
+            crate::autocommit_retry::SERIALIZATION_FAILURE,
         )),
         Err(MvccCommitError::Storage(error)) => Err(write_error_response(&error)),
         Err(error) => Err(error_response("58000", &format!("write failed: {error:?}"))),

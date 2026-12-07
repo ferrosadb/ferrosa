@@ -400,3 +400,173 @@ async fn racing_updates_at_one_expected_etag_have_exactly_one_winner() {
         );
     }
 }
+
+// ── Autocommit statements never surface 40001 (standalone) ───────────────────
+
+/// Eight sessions upsert into ten hot keys, in both protocols. PostgreSQL absorbs every
+/// such race at READ COMMITTED; so must ferrosa: no 40001, and every increment lands once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_hot_key_upserts_never_surface_40001() {
+    let server = start_server_with_ddl().await;
+    let setup = connect(server.port).await;
+    setup
+        .batch_execute("CREATE TABLE zz (k BIGINT PRIMARY KEY, n BIGINT)")
+        .await
+        .expect("create zz");
+    const CLIENTS: usize = 8;
+    const STATEMENTS: usize = 25;
+    let mut tasks = Vec::new();
+    for client_no in 0..CLIENTS {
+        let port = server.port;
+        tasks.push(tokio::spawn(async move {
+            let client = connect(port).await;
+            let mut failures = Vec::new();
+            for i in 0..STATEMENTS {
+                let k = ((client_no * 7 + i * 3) % 10) as i64;
+                let result = if i % 2 == 0 {
+                    client
+                        .execute(
+                            "INSERT INTO zz (k, n) VALUES ($1, 1) \
+                             ON CONFLICT (k) DO UPDATE SET n = zz.n + 1",
+                            &[&k],
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    client
+                        .simple_query(&format!(
+                            "INSERT INTO zz (k, n) VALUES ({k}, 1) \
+                             ON CONFLICT (k) DO UPDATE SET n = zz.n + 1"
+                        ))
+                        .await
+                        .map(|_| ())
+                };
+                if let Err(error) = result {
+                    failures.push(format!("{error:?}"));
+                }
+            }
+            failures
+        }));
+    }
+    let mut failures = Vec::new();
+    for task in tasks {
+        failures.extend(task.await.expect("client task"));
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} autocommit upserts failed: {:?}",
+        failures.len(),
+        CLIENTS * STATEMENTS,
+        failures.first()
+    );
+    let total: i64 = setup
+        .query("SELECT n FROM zz", &[])
+        .await
+        .expect("read zz")
+        .iter()
+        .map(|r| r.get::<_, i64>(0))
+        .sum();
+    assert_eq!(
+        total,
+        (CLIENTS * STATEMENTS) as i64,
+        "every increment landed once"
+    );
+}
+
+/// `UPDATE … FROM UNNEST(…)` racing inserts of other rows into the same table succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_from_unnest_survives_concurrent_inserts_into_its_table() {
+    let server = start_server_with_ddl().await;
+    let setup = connect(server.port).await;
+    setup
+        .batch_execute("CREATE TABLE zz (k BIGINT PRIMARY KEY, n BIGINT)")
+        .await
+        .expect("create zz");
+    for k in 0..4i64 {
+        setup
+            .execute("INSERT INTO zz (k, n) VALUES ($1, 0)", &[&k])
+            .await
+            .expect("seed");
+    }
+    let port = server.port;
+    let inserter = tokio::spawn(async move {
+        let client = connect(port).await;
+        let mut failures = Vec::new();
+        for k in 1000..1040i64 {
+            if let Err(error) = client
+                .execute("INSERT INTO zz (k, n) VALUES ($1, 0)", &[&k])
+                .await
+            {
+                failures.push(format!("insert {k}: {error:?}"));
+            }
+        }
+        failures
+    });
+    let updater = connect(server.port).await;
+    let keys: Vec<i64> = vec![0, 1, 2, 3];
+    const ROUNDS: usize = 20;
+    let mut failures = Vec::new();
+    for _ in 0..ROUNDS {
+        match updater
+            .execute(
+                "UPDATE zz SET n = zz.n + 1 FROM UNNEST($1::bigint[]) AS requested(k) \
+                 WHERE zz.k = requested.k",
+                &[&keys],
+            )
+            .await
+        {
+            Ok(n) => assert_eq!(n, 4, "each round updates the four seeded rows"),
+            Err(error) => failures.push(format!("update: {error:?}")),
+        }
+    }
+    failures.extend(inserter.await.expect("inserter"));
+    assert!(
+        failures.is_empty(),
+        "{} failed: {:?}",
+        failures.len(),
+        failures.first()
+    );
+    let rows = setup
+        .query("SELECT n FROM zz WHERE k = 0", &[])
+        .await
+        .expect("read");
+    assert_eq!(rows[0].get::<_, i64>(0), ROUNDS as i64);
+}
+
+/// An explicit SERIALIZABLE block that loses a race still sees 40001: only the client
+/// can replay a block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_transaction_still_reports_40001() {
+    let server = start_server_with_ddl().await;
+    let a = connect(server.port).await;
+    let b = connect(server.port).await;
+    a.batch_execute("CREATE TABLE zz (k BIGINT PRIMARY KEY, n BIGINT)")
+        .await
+        .expect("create zz");
+    a.batch_execute("INSERT INTO zz (k, n) VALUES (7, 0)")
+        .await
+        .expect("seed");
+    a.batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .await
+        .expect("begin");
+    a.execute("UPDATE zz SET n = n + 1 WHERE k = 7", &[])
+        .await
+        .expect("buffered update");
+    b.execute("UPDATE zz SET n = n + 10 WHERE k = 7", &[])
+        .await
+        .expect("a concurrent autocommit write commits first");
+    let error = a
+        .batch_execute("COMMIT")
+        .await
+        .expect_err("the block's write is stale");
+    assert_eq!(error.code().map(|c| c.code()), Some("40001"), "{error:?}");
+    let rows = b
+        .query("SELECT n FROM zz WHERE k = 7", &[])
+        .await
+        .expect("read");
+    assert_eq!(
+        rows[0].get::<_, i64>(0),
+        10,
+        "only the autocommit write landed"
+    );
+}

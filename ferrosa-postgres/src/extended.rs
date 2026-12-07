@@ -105,6 +105,10 @@ pub struct Session {
     txn_timestamp_micros: Option<i64>,
     /// Extended protocol work commits or rolls back only at Sync.
     extended_implicit: bool,
+    /// The open transaction is ONE autocommit statement that the front end re-executes
+    /// if its commit loses a race (`autocommit_retry`). Its reads are not recorded:
+    /// like PostgreSQL's READ COMMITTED, it is judged only by the rows it writes.
+    autocommit_statement: bool,
     /// Explicit isolation mode for the current transaction. `None` means the
     /// session default.
     txn_isolation: Option<ferrosa_sql::IsolationLevel>,
@@ -192,6 +196,7 @@ impl Session {
             statement_timestamp_micros: crate::query::wall_clock_micros(),
             txn_timestamp_micros: None,
             extended_implicit: false,
+            autocommit_statement: false,
             txn_isolation: None,
             txn_snapshot: None,
             txn_expiry_cleaned: false,
@@ -244,6 +249,25 @@ impl Session {
 
     pub(crate) fn is_extended_implicit(&self) -> bool {
         self.extended_implicit
+    }
+
+    /// Mark the open implicit transaction as one re-executable autocommit statement.
+    pub(crate) fn mark_autocommit_statement(&mut self) {
+        debug_assert!(self.in_txn(), "only an open implicit transaction is marked");
+        self.autocommit_statement = true;
+    }
+
+    /// Whether the open transaction is one re-executable autocommit statement.
+    pub(crate) fn is_autocommit_statement(&self) -> bool {
+        self.autocommit_statement
+    }
+
+    /// Abandon a failed implicit-transaction attempt that the front end is about to
+    /// re-execute (`autocommit_retry`): end its transaction and clear the error-skip
+    /// flag its failure set, as if the attempt never ran.
+    pub(crate) fn discard_failed_attempt(&mut self) {
+        self.end_txn();
+        self.error_pending = false;
     }
 
     /// Handle `Sync`: clear the error-skip flag. The caller then emits
@@ -452,6 +476,7 @@ impl Session {
     /// rolled-back (or committed) transaction never re-applies on the next one.
     pub fn end_txn(&mut self) {
         self.extended_implicit = false;
+        self.autocommit_statement = false;
         // PostgreSQL destroys a transaction's portals when it ends; their
         // queries and node slots go with them.
         self.runs.clear();

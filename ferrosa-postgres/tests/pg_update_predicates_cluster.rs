@@ -160,7 +160,52 @@ fn create_schema(table_id: Uuid) -> Schema {
             &superuser(),
         )
         .expect("create table kv");
+    let mut columns = IndexMap::new();
+    columns.insert(
+        "k".to_string(),
+        column("k", ColumnKind::PartitionKey, "bigint"),
+    );
+    columns.insert("n".to_string(), column("n", ColumnKind::Regular, "bigint"));
     schema
+        .create_table(
+            TableMetadata {
+                keyspace: "public".to_string(),
+                name: "zz".to_string(),
+                id: counter_table_id(table_id),
+                columns,
+                partition_key: vec!["k".to_string()],
+                clustering_key: vec![],
+                params: TableParams::default(),
+                flags: HashSet::new(),
+                extensions: HashMap::new(),
+                is_system: false,
+            },
+            &superuser(),
+        )
+        .expect("create table zz");
+    schema
+}
+
+/// The incarnation of `zz`, derived from `kv`'s so every replica agrees.
+fn counter_table_id(kv: Uuid) -> Uuid {
+    Uuid::from_u128(kv.as_u128() ^ 1)
+}
+
+/// `zz(k bigint PRIMARY KEY, n bigint)`: the hot-key counter mbx-cache's upserts resemble.
+fn zz_storage_schema() -> ferrosa_common::schema::TableSchema {
+    use ferrosa_common::schema::{ColumnDefinition, TableSchema};
+    TableSchema {
+        keyspace: "public".to_string(),
+        table: "zz".to_string(),
+        key_type: "org.apache.cassandra.db.marshal.LongType".to_string(),
+        clustering_columns: vec![],
+        static_columns: vec![],
+        regular_columns: vec![ColumnDefinition {
+            name: "n".to_string(),
+            type_name: "org.apache.cassandra.db.marshal.LongType".to_string(),
+        }],
+        extensions: Default::default(),
+    }
 }
 
 fn kv_storage_schema() -> ferrosa_common::schema::TableSchema {
@@ -249,6 +294,9 @@ fn build_nodes() -> Vec<Node> {
         engine
             .register_table(kv_storage_schema())
             .expect("register kv");
+        engine
+            .register_table(zz_storage_schema())
+            .expect("register zz");
         let engine = Arc::new(engine);
         let node_id = u64::from_be_bytes(host.as_bytes()[..8].try_into().expect("8 bytes"));
         let applier = Arc::new(EngineStorageApplier::new(engine.clone()));
@@ -535,4 +583,186 @@ async fn racing_updates_never_both_win() {
         );
     }
     eprintln!("racing outcomes over {ROUNDS} rounds: {tally:?}");
+}
+
+// ── Autocommit statements re-execute instead of surfacing 40001 ──────────────
+
+/// PostgreSQL never answers a single autocommit statement with 40001: it re-evaluates
+/// it. Eight sessions upsert into ten hot keys (the live pgbench repro, which failed 11%
+/// of its statements with 40001 on 0.40.1). Every statement must succeed and every
+/// increment must land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_hot_key_upserts_never_surface_40001() {
+    let cluster = cluster().await;
+    const CLIENTS: usize = 8;
+    const STATEMENTS: usize = 25;
+    let mut tasks = Vec::new();
+    for client_no in 0..CLIENTS {
+        let port = cluster.ports[0];
+        tasks.push(tokio::spawn(async move {
+            let client = connect(port).await;
+            let mut failures = Vec::new();
+            for i in 0..STATEMENTS {
+                let k = ((client_no * 7 + i * 3) % 10) as i64;
+                let sql = "INSERT INTO zz (k, n) VALUES ($1, 1) \
+                           ON CONFLICT (k) DO UPDATE SET n = zz.n + 1";
+                if let Err(error) = client.execute(sql, &[&k]).await {
+                    failures.push(format!("{error:?}"));
+                }
+            }
+            failures
+        }));
+    }
+    let mut failures = Vec::new();
+    for task in tasks {
+        failures.extend(task.await.expect("client task"));
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} autocommit upserts failed: {:?}",
+        failures.len(),
+        CLIENTS * STATEMENTS,
+        failures.first()
+    );
+    let client = connect(cluster.ports[0]).await;
+    let total: i64 = client
+        .query("SELECT n FROM zz", &[])
+        .await
+        .expect("read zz")
+        .iter()
+        .map(|r| r.get::<_, i64>(0))
+        .sum();
+    assert_eq!(
+        total,
+        (CLIENTS * STATEMENTS) as i64,
+        "every increment landed once"
+    );
+}
+
+/// mbx-cache's `touch_blobs` shape: an `UPDATE … FROM UNNEST(…)` over a table another
+/// session keeps inserting into. A concurrent insert of OTHER rows must not make the
+/// autocommit UPDATE fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_from_unnest_survives_concurrent_inserts_into_its_table() {
+    let cluster = cluster().await;
+    let setup = connect(cluster.ports[0]).await;
+    for k in 0..4i64 {
+        setup
+            .execute("INSERT INTO zz (k, n) VALUES ($1, 0)", &[&k])
+            .await
+            .expect("seed");
+    }
+    let inserter_port = cluster.ports[0];
+    let inserter = tokio::spawn(async move {
+        let client = connect(inserter_port).await;
+        let mut failures = Vec::new();
+        for k in 1000..1040i64 {
+            if let Err(error) = client
+                .execute("INSERT INTO zz (k, n) VALUES ($1, 0)", &[&k])
+                .await
+            {
+                failures.push(format!("insert {k}: {error:?}"));
+            }
+        }
+        failures
+    });
+    let updater = connect(cluster.ports[0]).await;
+    let keys: Vec<i64> = vec![0, 1, 2, 3];
+    let mut failures = Vec::new();
+    const ROUNDS: usize = 20;
+    for _ in 0..ROUNDS {
+        match updater
+            .execute(
+                "UPDATE zz SET n = zz.n + 1 FROM UNNEST($1::bigint[]) AS requested(k) \
+                 WHERE zz.k = requested.k",
+                &[&keys],
+            )
+            .await
+        {
+            Ok(n) => assert_eq!(n, 4, "each round updates the four seeded rows"),
+            Err(error) => failures.push(format!("update: {error:?}")),
+        }
+    }
+    failures.extend(inserter.await.expect("inserter"));
+    assert!(
+        failures.is_empty(),
+        "{} failed: {:?}",
+        failures.len(),
+        failures.first()
+    );
+    let rows = setup
+        .query("SELECT n FROM zz WHERE k = 0", &[])
+        .await
+        .expect("read");
+    assert_eq!(rows[0].get::<_, i64>(0), ROUNDS as i64);
+}
+
+/// An explicit transaction block is the client's to retry: its 40001 is never hidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_transaction_still_reports_40001() {
+    let cluster = cluster().await;
+    let a = connect(cluster.ports[0]).await;
+    let b = connect(cluster.ports[0]).await;
+    a.execute("INSERT INTO zz (k, n) VALUES (7, 0)", &[])
+        .await
+        .expect("seed");
+    a.batch_execute("BEGIN").await.expect("begin");
+    a.execute("UPDATE zz SET n = n + 1 WHERE k = 7", &[])
+        .await
+        .expect("buffered update");
+    b.execute("UPDATE zz SET n = n + 10 WHERE k = 7", &[])
+        .await
+        .expect("a concurrent autocommit write commits first");
+    let error = a
+        .batch_execute("COMMIT")
+        .await
+        .expect_err("the block's write is stale");
+    assert_eq!(error.code().map(|c| c.code()), Some("40001"), "{error:?}");
+    let rows = b
+        .query("SELECT n FROM zz WHERE k = 7", &[])
+        .await
+        .expect("read");
+    assert_eq!(
+        rows[0].get::<_, i64>(0),
+        10,
+        "only the autocommit write landed"
+    );
+}
+
+/// `RETURNING` reports the attempt that committed. Four sessions increment ONE key forty
+/// times with `RETURNING n`; if a discarded attempt's row ever reached a client, two
+/// clients would see the same value. They must see exactly 1..=40, each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn returning_reports_only_the_committed_attempt() {
+    let cluster = cluster().await;
+    const CLIENTS: usize = 4;
+    const STATEMENTS: usize = 10;
+    let mut tasks = Vec::new();
+    for _ in 0..CLIENTS {
+        let port = cluster.ports[0];
+        tasks.push(tokio::spawn(async move {
+            let client = connect(port).await;
+            let mut seen = Vec::new();
+            for _ in 0..STATEMENTS {
+                let rows = client
+                    .query(
+                        "INSERT INTO zz (k, n) VALUES (42, 1) \
+                         ON CONFLICT (k) DO UPDATE SET n = zz.n + 1 RETURNING n",
+                        &[],
+                    )
+                    .await
+                    .expect("an autocommit upsert never surfaces 40001");
+                assert_eq!(rows.len(), 1, "one RETURNING row per statement");
+                seen.push(rows[0].get::<_, i64>(0));
+            }
+            seen
+        }));
+    }
+    let mut seen = Vec::new();
+    for task in tasks {
+        seen.extend(task.await.expect("client task"));
+    }
+    seen.sort_unstable();
+    let expected: Vec<i64> = (1..=(CLIENTS * STATEMENTS) as i64).collect();
+    assert_eq!(seen, expected, "each committed value reported exactly once");
 }

@@ -2385,7 +2385,7 @@ async fn apply_batch_or_buffer_silent(
                         Ok(_) => Ok(()),
                         Err(MvccCommitError::SerializationFailure) => Err(vec![error_response(
                             "40001",
-                            "could not serialize PostgreSQL transaction",
+                            crate::autocommit_retry::SERIALIZATION_FAILURE,
                         )]),
                         Err(MvccCommitError::Storage(error)) => {
                             Err(vec![write_error_response(&error)])
@@ -6586,7 +6586,7 @@ pub(crate) async fn load_catalog_with_mvcc(
         if !mvcc.snapshot_is_active(snapshot) {
             return Err(error_response(
                 "40001",
-                "PostgreSQL transaction snapshot expired",
+                crate::autocommit_retry::SNAPSHOT_EXPIRED,
             ));
         }
     }

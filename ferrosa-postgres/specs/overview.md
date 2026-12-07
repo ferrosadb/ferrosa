@@ -355,6 +355,17 @@ T-301 acceptance: `tests/jsonb_slice.rs` (no infrastructure) and the `differenti
 
 Extended protocol: each implicit pipeline owns one snapshot and staged write-set until `Sync`. `handle_frontend` commits or rolls it back at that boundary; each `Execute` does not independently publish its write. Explicit transactions retain their existing COMMIT/ROLLBACK boundary.
 
+Exception: a pipeline that is ONE row-writing `Execute` with its `Sync` already buffered
+(`sync_is_next`) is committed before its replies are encoded (`execute_portal_autocommit`),
+so it can be re-executed when that commit loses a serialization race. The simple-query
+equivalent is `execute_simple_autocommit`. Both use `autocommit_retry::AutocommitRetry`
+(20 executions, full-jitter backoff, WARN plus the last `40001` on exhaustion) and mark
+the transaction `autocommit_statement`, which skips read-set recording
+(`track_select_reads`): the statement is validated only by the rows it writes, which is
+PostgreSQL's READ COMMITTED contract. Nothing is applied by a refused commit (MVCC
+validates before its storage effect; an Accord `SnapshotStale` abort precedes Apply), so
+re-execution cannot double-apply.
+
 
 Scalar primary-key SELECTs now request exactly one physical partition for
 literal and bound-parameter equality, using the canonical write-side key codec.

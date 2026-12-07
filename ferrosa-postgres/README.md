@@ -254,8 +254,26 @@ latest change have not yet been measured.
   optimistic compare-and-set: on a standalone node (implicit READ COMMITTED) a racer
   waits for the winner's row ownership, re-reads and reports `UPDATE 0`; on a cluster
   (SERIALIZABLE, Accord) a write to a row changed after the statement's snapshot is
-  refused with `40001` and nothing is applied, so two racers never both commit
+  refused and nothing is applied, so two racers never both commit; the refused
+  autocommit statement is then re-executed (below) and reports `UPDATE 0`
   (t_e945d04e; `tests/pg_update_predicates.rs`, `tests/pg_update_predicates_cluster.rs`).
+- **An autocommit statement never answers `40001`** (`autocommit_retry`). A row-writing
+  statement that is its own implicit transaction (a one-statement simple `Query`, or an
+  extended `Execute` whose `Sync` follows it) and whose commit loses a serialization race
+  (`could not serialize PostgreSQL transaction`, or its snapshot expired) applied nothing,
+  so the front end discards that attempt and re-executes the whole statement on a fresh
+  snapshot, as PostgreSQL's READ COMMITTED re-evaluates it. Replies are held until the
+  attempt that commits, so the command tag and `RETURNING` rows are that attempt's.
+  Bounded: 20 executions, full-jitter exponential backoff (2 ms doubling, capped at
+  100 ms); exhaustion logs WARN and returns the last `40001`. Such a statement records no
+  read set: it is judged by the rows it writes, so `UPDATE t ... FROM UNNEST(...)` no
+  longer loses to a concurrent `INSERT` of other rows into `t`. Explicit `BEGIN` blocks,
+  multi-statement `Query` strings and multi-`Execute` pipelines still return `40001` to
+  the client. Metrics: `ferrosa_pg_autocommit_retries_total`,
+  `ferrosa_pg_autocommit_recovered_total`, `ferrosa_pg_autocommit_retry_exhausted_total`.
+  Tests: the hot-key upsert, `FROM UNNEST`, explicit-block and `RETURNING` tests in
+  `tests/pg_update_predicates.rs` and `tests/pg_update_predicates_cluster.rs`;
+  `autocommit_retry::tests` (classification, the cap, backoff).
   A `SET` value may READ a column. `UPDATE t SET c = c + 1` (pgbench's `abalance = abalance + :delta`)
   reads the row's current value first — the committed storage image, with the open
   transaction's own buffered writes overlaid, so an earlier statement in the same
