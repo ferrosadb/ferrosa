@@ -719,33 +719,22 @@ impl MembershipNetwork for HarnessMembershipNetwork {
 impl TestCluster {
     /// Spin up an N-voter cluster and call `initialize` on node 0.
     pub async fn with_voters(n: usize) -> Self {
-        Self::build_voters(n, false, HarnessRaftKnobs::default(), Duration::ZERO).await
+        Self::build_voters(n, false, HarnessRaftKnobs::default()).await
     }
 
     /// Like [`Self::with_voters`], but every node applies committed DDL to its
     /// own real `StorageEngine` and `Schema` (see `TestNode::engine`).
     pub async fn with_voters_and_engines(n: usize) -> Self {
-        Self::build_voters(n, true, HarnessRaftKnobs::default(), Duration::ZERO).await
+        Self::build_voters(n, true, HarnessRaftKnobs::default()).await
     }
 
     /// Like [`Self::with_voters`], with the snapshot policy and the number of
     /// logs kept behind a snapshot set by the test.
     pub async fn with_voters_and_knobs(n: usize, knobs: HarnessRaftKnobs) -> Self {
-        Self::build_voters(n, false, knobs, Duration::ZERO).await
+        Self::build_voters(n, false, knobs).await
     }
 
-    /// Inject latency per append, not per entry. A batch pays it once, making
-    /// queueing tests independent of the host's filesystem speed.
-    pub async fn with_voters_and_append_delay(n: usize, append_delay: Duration) -> Self {
-        Self::build_voters(n, false, HarnessRaftKnobs::default(), append_delay).await
-    }
-
-    async fn build_voters(
-        n: usize,
-        with_engine: bool,
-        knobs: HarnessRaftKnobs,
-        append_delay: Duration,
-    ) -> Self {
+    async fn build_voters(n: usize, with_engine: bool, knobs: HarnessRaftKnobs) -> Self {
         assert!(n >= 1, "TestCluster requires at least 1 node");
 
         // Bound cross-binary oversubscription across the build + election window
@@ -786,7 +775,6 @@ impl TestCluster {
                 raft_lib_config.clone(),
                 registry.clone(),
                 with_engine,
-                append_delay,
             )
             .await;
             nodes.push(node);
@@ -880,7 +868,6 @@ impl TestCluster {
             self.raft_lib_config.clone(),
             self.registry.clone(),
             false,
-            Duration::ZERO,
         )
         .await;
         if self
@@ -1323,84 +1310,11 @@ fn open_node_schema() -> ferrosa_schema::Schema {
     ferrosa_schema::Schema::new(config).expect("schema registry")
 }
 
-/// Test-only I/O latency adapter. Entries and their durability callback move
-/// into the real store; all other operations delegate unchanged.
-struct DelayedAppendStore {
-    inner: SledLogStore,
-    append_delay: Duration,
-}
-
-impl openraft::RaftLogReader<FerrosRaftConfig> for DelayedAppendStore {
-    async fn try_get_log_entries<
-        RB: std::ops::RangeBounds<u64> + Clone + std::fmt::Debug + Send,
-    >(
-        &mut self,
-        range: RB,
-    ) -> Result<Vec<openraft::Entry<FerrosRaftConfig>>, StorageError<u64>> {
-        openraft::RaftLogReader::try_get_log_entries(&mut self.inner, range).await
-    }
-}
-
-impl RaftLogStorage<FerrosRaftConfig> for DelayedAppendStore {
-    type LogReader = SledLogStore;
-
-    async fn get_log_state(
-        &mut self,
-    ) -> Result<openraft::LogState<FerrosRaftConfig>, StorageError<u64>> {
-        self.inner.get_log_state().await
-    }
-
-    async fn get_log_reader(&mut self) -> Self::LogReader {
-        self.inner.get_log_reader().await
-    }
-
-    async fn save_vote(&mut self, vote: &openraft::Vote<u64>) -> Result<(), StorageError<u64>> {
-        self.inner.save_vote(vote).await
-    }
-
-    async fn read_vote(&mut self) -> Result<Option<openraft::Vote<u64>>, StorageError<u64>> {
-        self.inner.read_vote().await
-    }
-
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<u64>>,
-    ) -> Result<(), StorageError<u64>> {
-        self.inner.save_committed(committed).await
-    }
-
-    async fn read_committed(&mut self) -> Result<Option<LogId<u64>>, StorageError<u64>> {
-        self.inner.read_committed().await
-    }
-
-    async fn append<I>(
-        &mut self,
-        entries: I,
-        callback: openraft::storage::LogFlushed<FerrosRaftConfig>,
-    ) -> Result<(), StorageError<u64>>
-    where
-        I: IntoIterator<Item = openraft::Entry<FerrosRaftConfig>> + Send,
-        I::IntoIter: Send,
-    {
-        tokio::time::sleep(self.append_delay).await;
-        self.inner.append(entries, callback).await
-    }
-
-    async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
-        self.inner.truncate(log_id).await
-    }
-
-    async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
-        self.inner.purge(log_id).await
-    }
-}
-
 async fn build_test_node(
     node_id: u64,
     config: Arc<RaftLibConfig>,
     registry: NodeRegistry,
     with_engine: bool,
-    append_delay: Duration,
 ) -> TestNode {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let log_path: PathBuf = tempdir.path().join(format!("raft-{node_id}"));
@@ -1428,22 +1342,9 @@ async fn build_test_node(
 
     let factory = InProcessNetworkFactory::new(node_id, registry.clone());
 
-    let raft = if append_delay.is_zero() {
-        FerrosRaft::new(node_id, config, factory, log_store, state_machine).await
-    } else {
-        FerrosRaft::new(
-            node_id,
-            config,
-            factory,
-            DelayedAppendStore {
-                inner: log_store,
-                append_delay,
-            },
-            state_machine,
-        )
+    let raft = FerrosRaft::new(node_id, config, factory, log_store, state_machine)
         .await
-    }
-    .expect("FerrosRaft::new");
+        .expect("FerrosRaft::new");
     let raft = Arc::new(raft);
 
     // Spawn the dispatcher: forward inbound envelopes into Raft API methods.

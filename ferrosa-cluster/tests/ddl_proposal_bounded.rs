@@ -234,13 +234,34 @@ async fn a_slow_commit_and_a_lagging_voter_share_one_ddl_budget() {
     );
 }
 
-/// Proposals in the burst below. Committed one log fsync at a time, as openraft
-/// did before it batched queued client writes, 1500 DDL outlast the 5 s budget:
-/// on a Mac all 1500 were refused. With batching the burst takes under a second.
-const BURST: usize = 1500;
+/// How far, committed one log fsync at a time (as openraft did before it batched
+/// queued client writes), the burst below must outlast the 5 s DDL budget. The
+/// burst is sized from this machine's measured commit cost, not fixed: a fixed
+/// 1500 outlasted the budget on a Mac (all 1500 refused before batching) but not
+/// on a CI runner whose fsync is faster (2.5 ms per commit, 3.8 s serial).
+const BURST_BUDGET_MULTIPLE: u32 = 2;
+
+/// Fewest proposals in the burst, whatever the machine.
+const BURST_MIN: usize = 1500;
+
+/// Most proposals in the burst. A machine that commits faster than this many
+/// fit in twice the budget fails the precondition loudly instead of spawning
+/// an unbounded burst.
+const BURST_MAX: usize = 20_000;
+
+/// Proposals needed so that, committed one at a time at `per_commit` each,
+/// the burst takes `BURST_BUDGET_MULTIPLE` times the 5 s budget.
+fn burst_size(per_commit: Duration) -> usize {
+    let target = Duration::from_secs(5) * BURST_BUDGET_MULTIPLE;
+    let nanos = per_commit.as_nanos().max(1);
+    let needed = target.as_nanos().div_ceil(nanos);
+    usize::try_from(needed)
+        .unwrap_or(usize::MAX)
+        .clamp(BURST_MIN, BURST_MAX)
+}
 
 /// DDL committed one after another to measure what one commit costs on this
-/// fixture, so the burst test checks that its injected delay is actually applied.
+/// machine, so the burst test can show its burst is long enough to matter.
 const SERIAL_SAMPLE: u32 = 20;
 
 fn keyspace_named(name: &str) -> KeyspaceMetadata {
@@ -264,20 +285,17 @@ fn keyspace_named(name: &str) -> KeyspaceMetadata {
 /// for that append's fsync before taking the next, so N queued DDL cost N
 /// serial fsyncs. The fork now appends every queued write under one fsync.
 ///
-/// RED on openraft `cb4a01f6` (no batching): all 1500 proposals fail with
-/// `DdlProposalNotAgreed`.
+/// RED on openraft `cb4a01f6` (no batching): on a Mac, all 1500 proposals of a burst
+/// that size failed with `DdlProposalNotAgreed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_committing_steadily_never_refuses_a_queued_ddl() {
-    let cluster = TestCluster::with_voters_and_append_delay(3, Duration::from_millis(20)).await;
+    let cluster = TestCluster::with_voters(3).await;
     let leader_id = cluster.pin_leadership(Duration::from_secs(10)).await;
     let raft = cluster
         .raft_for_node_id(leader_id)
         .expect("leader raft handle present");
 
-    // Deliberate test-only I/O latency: even a RAM-backed CI filesystem pays
-    // at least 20 ms per append. An unbatched burst therefore costs at least
-    // 30 s, exceeding the unchanged 5 s budget. A batch pays the delay once.
-    // Keep the measured precondition to detect a disconnected fixture.
+    // What one commit costs here when nothing is queued behind it.
     let serial_started = Instant::now();
     for i in 0..SERIAL_SAMPLE {
         let op = DdlOperation::CreateKeyspace(keyspace_named(&format!("serial_{i}")));
@@ -286,16 +304,17 @@ async fn a_leader_committing_steadily_never_refuses_a_queued_ddl() {
             .unwrap_or_else(|e| panic!("serial DDL {i} on an idle leader failed: {e}"));
     }
     let per_commit = serial_started.elapsed() / SERIAL_SAMPLE;
-    let serial_burst = per_commit * BURST as u32;
+    let burst = burst_size(per_commit);
+    let serial_burst = per_commit * burst as u32;
     assert!(
         serial_burst > Duration::from_secs(5),
         "precondition: committed one at a time, the burst must outlast the 5 s budget, or \
          this test proves nothing about queued proposals; per commit {per_commit:?}, \
-         {BURST} serial commits {serial_burst:?}"
+         {burst} serial commits {serial_burst:?}"
     );
 
     let started = Instant::now();
-    let proposals: Vec<_> = (0..BURST)
+    let proposals: Vec<_> = (0..burst)
         .map(|i| {
             let raft = raft.clone();
             tokio::spawn(async move {
@@ -318,9 +337,22 @@ async fn a_leader_committing_steadily_never_refuses_a_queued_ddl() {
 
     assert!(
         refused.is_empty(),
-        "{} of {BURST} DDL were refused by a leader that committed throughout ({elapsed:?}; \
+        "{} of {burst} DDL were refused by a leader that committed throughout ({elapsed:?}; \
          one at a time they would take {serial_burst:?}); first: {:?}",
         refused.len(),
         refused.first()
     );
+}
+
+#[test]
+fn the_burst_is_sized_to_outlast_the_budget_on_this_machine() {
+    // CI's measured cost: 1500 would have taken only 3.8 s serially.
+    let ci = Duration::from_micros(2_523);
+    let n = burst_size(ci);
+    assert!(ci * n as u32 >= Duration::from_secs(10), "n={n}");
+    // A slow disk keeps the floor.
+    assert_eq!(burst_size(Duration::from_millis(50)), BURST_MIN);
+    // A very fast one is capped rather than unbounded.
+    assert_eq!(burst_size(Duration::from_nanos(1)), BURST_MAX);
+    assert_eq!(burst_size(Duration::ZERO), BURST_MAX);
 }
