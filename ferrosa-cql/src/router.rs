@@ -11900,6 +11900,21 @@ async fn route_batch(
         });
     }
 
+    // A driver BATCH (opcode 0x0D) can carry members that each say
+    // `IN TRANSACTION <id>`. A batch applies its members now, so accepting them
+    // would write outside the transaction they name. The generic non-DML
+    // refusal below already stops it; this one names the cause.
+    if b.statements
+        .iter()
+        .any(|s| matches!(s, Statement::InTransaction { .. }))
+    {
+        return Err(CqlError::Invalid(
+            "a BATCH member cannot be scoped with IN TRANSACTION: send each statement \
+             IN TRANSACTION on its own, then COMMIT"
+                .to_string(),
+        ));
+    }
+
     match b.batch_type {
         BatchType::Logged => route_logged_batch(state, ctx, b).await,
         BatchType::Unlogged | BatchType::Counter => route_unlogged_batch(state, ctx, b).await,

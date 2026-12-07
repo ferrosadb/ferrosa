@@ -1,0 +1,65 @@
+// Parked red for t_caa4846c. Not compiled: the `.pending` extension keeps it out
+// of the gate until the fix lands. To use it, append this function to
+// ferrosa-cql/tests/in_transaction_binds_wire.rs, which has the helpers it calls
+// (server_with_zone, Conn, text, text_set, decode_text_set, HOSTILE).
+//
+// RED on origin/main e23e8bc2d and on fix/cql-in-transaction-binds: the COMMIT
+// succeeds and the row exists, but `tags` reads back NULL. The same write outside
+// a transaction, or in a LOGGED batch, keeps the set. `tags = tags + {..}` inside
+// a transaction also keeps it. Only a whole-value (overwrite) collection write
+// inside a transaction loses it.
+//
+// Suspected cause (not yet controlled): a whole-value collection write is a
+// collection tombstone at ts-1 plus element cells at ts
+// (ferrosa-cql/src/router.rs, the `timestamp.saturating_sub(1)` tombstone).
+// ferrosa-cluster/src/accord/apply.rs `restamp_row` stamps every cell to the
+// agreed ts, so the tombstone ties with its elements and shadows them.
+
+/// A whole-value set and map written inside a transaction must read back after
+/// COMMIT, bound or literal, in every transaction form.
+#[tokio::test]
+async fn a_whole_value_collection_written_in_a_transaction_survives_commit() {
+    let (_addr, _dir, mut conn) = server_with_zone().await;
+    conn.ok("ALTER TABLE tx.acct ADD attrs map<text, text>").await;
+
+    // Bound, IN TRANSACTION.
+    let id = conn.begin().await;
+    let plan = conn
+        .prepared(&format!(
+            "UPDATE tx.acct SET tags = ? WHERE k = ? IN TRANSACTION '{id}'"
+        ))
+        .await;
+    let staged = conn
+        .execute(&plan.id, &[text_set(&["owner", "admin"]), text("a")])
+        .await;
+    assert_eq!(staged.kind(), KIND_VOID);
+    conn.ok(&format!("COMMIT TRANSACTION '{id}'")).await;
+    let row = conn.row("tags", "a").await.expect("row a");
+    assert_eq!(
+        decode_text_set(row[0].as_deref().expect("the bound set survives COMMIT")),
+        vec!["admin".to_string(), "owner".to_string()]
+    );
+
+    // Literal set and map, IN TRANSACTION.
+    let id = conn.begin().await;
+    conn.ok(&format!(
+        "UPDATE tx.acct SET tags = {{'lit'}}, attrs = {{'k1': 'v1'}} WHERE k = 'e' IN TRANSACTION '{id}'"
+    ))
+    .await;
+    conn.ok(&format!("COMMIT TRANSACTION '{id}'")).await;
+    let row = conn.row("tags, attrs", "e").await.expect("row e");
+    assert_eq!(
+        decode_text_set(row[0].as_deref().expect("the literal set survives COMMIT")),
+        vec!["lit".to_string()]
+    );
+    assert!(row[1].is_some(), "the literal map survives COMMIT");
+
+    // Block form.
+    conn.ok("BEGIN TRANSACTION; UPDATE tx.acct SET tags = {'blk'} WHERE k = 'g'; COMMIT TRANSACTION;")
+        .await;
+    let row = conn.row("tags", "g").await.expect("row g");
+    assert_eq!(
+        decode_text_set(row[0].as_deref().expect("the block-form set survives COMMIT")),
+        vec!["blk".to_string()]
+    );
+}
