@@ -143,13 +143,15 @@ and CQL decode) → `Mutation`. An `UPDATE` whose SET right-hand side reads a co
 (`read_current_row_for_update`: committed point read + the transaction's own buffered
 writes overlaid), evaluates each side with `eval_set_expr`/`apply_arith` and writes the
 result (`42883` for an operand without an operator, `22003` on integer overflow, NULL
-propagating); a constant SET keeps the blind-upsert path and reads nothing. An `INSERT`
+propagating). Every keyed UPDATE/DELETE reads its row first (`matching_keyed_row`) and
+writes only when the row exists and matches the whole `WHERE`; otherwise it reports
+`UPDATE 0` / `DELETE 0` and writes nothing (PostgreSQL semantics, never an upsert). An `INSERT`
 of N rows builds and validates EVERY
 row first, then applies the whole set as ONE atomic batch (`apply_batch_or_buffer`):
 **autocommit** → `engine.write_atomic_batch` (or one MVCC commit), **in a
 transaction** → buffer the rows into the write-set for one commit at `COMMIT`.
 The statement announces its count only when every row landed → `CommandComplete
-"INSERT 0 N"` / `"UPDATE 1"` / `"DELETE 1"`.
+"INSERT 0 N"` / `"UPDATE N"` / `"DELETE N"`, N the rows actually written.
 
 See [data-flow.md](data-flow.md) for the sequence diagrams.
 

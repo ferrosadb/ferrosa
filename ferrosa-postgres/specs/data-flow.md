@@ -102,9 +102,12 @@ sequenceDiagram
 Notes:
 
 - `UPDATE` and `DELETE` follow the same shape: a full-primary-key equality
-  `WHERE` identifies the row; `UPDATE` writes regular/static cells (blind
-  upsert), `DELETE` writes a row-level tombstone (`build_delete_row`). Both
-  report `1` because the Cassandra-style write has no match count.
+  `WHERE` identifies the row, which is READ first (`matching_keyed_row`); only an
+  existing row matching every equality of the `WHERE` is written — `UPDATE` writes
+  regular/static cells, `DELETE` a row-level tombstone (`build_delete_row`). The tag
+  counts the rows written (`UPDATE 0` when none matched), as PostgreSQL does. The
+  write is validated at COMMIT against the snapshot (MVCC locally, Accord's per-key
+  staleness check in a cluster), so a stale compare-and-set is refused with 40001.
 - Autocommit commits through PostgreSQL MVCC, which records before/after row
   images around `write_atomic_batch`. Inside a `BEGIN`/`COMMIT` block, the write
   is buffered as a PostgreSQL-owned `PgWrite`; `COMMIT` submits the PG mutation

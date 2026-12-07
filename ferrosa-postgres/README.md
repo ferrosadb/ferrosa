@@ -45,7 +45,8 @@ latest change have not yet been measured.
 
 ## What's implemented
 
-- **`interval` (OID 1186):** text parameters (OID 25 under `$1::interval`, or 1186)
+- **`interval` (OID 1186):** the typed literal `interval '3 days'` (=`'3 days'::interval`),
+  text parameters (OID 25 under `$1::interval`, or 1186)
   and binary 1186 (interval_send's micros/days/months); results in text
   (`IntervalStyle = postgres`) and binary. Value-only: no interval column. Stored row
   changes carry it as `PgMvccValue.intervalValue` (`ferrosa-net` envelope).
@@ -244,22 +245,28 @@ latest change have not yet been measured.
   row is built and validated before any is written, so a failure on a later row writes
   nothing. **Autocommit** uses the PostgreSQL MVCC commit path; **inside a transaction**
   the write is buffered until commit (see above).
-  UPDATE/DELETE are Cassandra-style blind
-  upserts/tombstones keyed by a full-primary-key equality `WHERE` (reported as
-  `UPDATE 1` / `DELETE 1`) — **except that a `SET` value which READS a column is a real
-  read-modify-write.** `UPDATE t SET c = c + 1` (pgbench's `abalance = abalance + :delta`)
+  **UPDATE/DELETE have PostgreSQL semantics:** they affect only EXISTING rows that
+  match the WHOLE `WHERE` (key and non-key equalities alike), report exactly that count
+  (`UPDATE 0` / `DELETE 0` when nothing matched), and never create a row. A `WHERE`
+  naming the full storage key is a point read of that row, then a write only if it
+  matches; any other `WHERE` is resolved through the declared key's index or a
+  filtering scan. So `UPDATE t SET etag = $new ... WHERE <key> AND etag = $old` is an
+  optimistic compare-and-set: on a standalone node (implicit READ COMMITTED) a racer
+  waits for the winner's row ownership, re-reads and reports `UPDATE 0`; on a cluster
+  (SERIALIZABLE, Accord) a write to a row changed after the statement's snapshot is
+  refused with `40001` and nothing is applied, so two racers never both commit
+  (t_e945d04e; `tests/pg_update_predicates.rs`, `tests/pg_update_predicates_cluster.rs`).
+  A `SET` value may READ a column. `UPDATE t SET c = c + 1` (pgbench's `abalance = abalance + :delta`)
   reads the row's current value first — the committed storage image, with the open
   transaction's own buffered writes overlaid, so an earlier statement in the same
-  transaction is visible — evaluates the arithmetic, and writes the result; a constant
-  `SET` (`SET b = 'yy'`) still reads nothing and keeps the blind-upsert path. The
+  transaction is visible — evaluates the arithmetic, and writes the result. The
   arithmetic is PostgreSQL-faithful: `NULL <op> x` is NULL, `integer` is exact and
   overflow is `22003` (never a wrap), `numeric` is exact and a decimal literal resolves
   `numeric <op> float8` to `double precision`, and any other operand type is refused by
   name (`42883`), never coerced. `/` and `%` are absent from the grammar and fail at the
   token. The read is an ordinary point read, so it enters the read set a serializable
   `COMMIT` validates — a concurrent writer of the same row fails that commit instead of
-  silently losing this update. When the `WHERE` matches no live row the engine still
-  upserts (every column reads SQL NULL), the documented Cassandra divergence.
+  silently losing this update. When the `WHERE` matches no live row nothing is written.
 - **Literal → column coercion (`query::value_to_cql`)** — a DML value is coerced
   to its target column's CQL type. A `numeric`/`decimal` column takes an integer
   literal, widened exactly at scale 0 (`1`), and a decimal literal, recovered from
