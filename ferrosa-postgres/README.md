@@ -266,9 +266,15 @@ latest change have not yet been measured.
   snapshot, as PostgreSQL's READ COMMITTED re-evaluates it. Replies are held until the
   attempt that commits, so the command tag and `RETURNING` rows are that attempt's.
   Bounded: 20 executions, full-jitter exponential backoff (2 ms doubling, capped at
-  100 ms); exhaustion logs WARN and returns the last `40001`. Such a statement records no
-  read set: it is judged by the rows it writes, so `UPDATE t ... FROM UNNEST(...)` no
-  longer loses to a concurrent `INSERT` of other rows into `t`. Explicit `BEGIN` blocks,
+  100 ms); exhaustion logs WARN and returns the last `40001`. Any IMPLICIT transaction
+  (no `BEGIN`) records no read set: it is judged by the rows it writes, so
+  `UPDATE t ... FROM UNNEST(...)` no longer loses to a concurrent `INSERT` of other rows
+  into `t`, and a read-only implicit statement (a `SELECT`, including the streamed ones
+  that are never re-executed) validates nothing at its commit and so never answers
+  `40001`. On a cluster its snapshot never expires under it either: a snapshot floor
+  (`MvccManager::reserve_cluster_snapshot_floor`) is held across the snapshot barrier, so
+  a commit applied between the barrier and the snapshot's registration keeps the version
+  the snapshot needs instead of compacting it away ("snapshot expired"). Explicit `BEGIN` blocks,
   multi-statement `Query` strings and multi-`Execute` pipelines still return `40001` to
   the client. Metrics: `ferrosa_pg_autocommit_retries_total`,
   `ferrosa_pg_autocommit_recovered_total`, `ferrosa_pg_autocommit_retry_exhausted_total`.

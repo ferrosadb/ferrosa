@@ -718,7 +718,6 @@ async fn execute_portal_autocommit(
             return Ok(vec![session.fail(error)]);
         }
         session.mark_extended_implicit();
-        session.mark_autocommit_statement();
         let mut held: Vec<BackendMessage> = Vec::new();
         let tail = execute_portal_to(ctx, session, portal, max_rows, &mut held).await?;
         held.extend(tail);
@@ -791,8 +790,12 @@ pub(crate) async fn begin_implicit_transaction(
             ctx.mvcc.snapshot(),
         );
         session.txn_writes_mut().read_committed = true;
+        session.mark_implicit_txn();
         return Ok(());
     };
+    // Held across the barrier: keeps the history its snapshot will need
+    // (`MvccManager::reserve_cluster_snapshot_floor`).
+    let floor = ctx.mvcc.reserve_cluster_snapshot_floor();
     let cluster_ts = committer
         .begin_postgres_snapshot(&ctx.default_schema)
         .await
@@ -806,6 +809,8 @@ pub(crate) async fn begin_implicit_transaction(
         Some(ferrosa_sql::IsolationLevel::Serializable),
         ctx.mvcc.snapshot_with_cluster_ts(cluster_ts),
     );
+    drop(floor);
+    session.mark_implicit_txn();
     Ok(())
 }
 
@@ -1068,7 +1073,6 @@ async fn execute_simple_autocommit<O: ReplySink>(
         if let Err(error) = begin_implicit_transaction(ctx, session).await {
             return Ok(vec![error]);
         }
-        session.mark_autocommit_statement();
         let mut held: Vec<BackendMessage> = Vec::new();
         let messages = execute_simple_inner(ctx, session, sql, &mut held).await?;
         if messages
@@ -1236,6 +1240,8 @@ async fn begin_block(
         )];
     }
     let snapshot = if let Some(committer) = ctx.accord.committer() {
+        // Held across the barrier: keeps the history its snapshot will need.
+        let _floor = ctx.mvcc.reserve_cluster_snapshot_floor();
         match committer.begin_postgres_snapshot(&ctx.default_schema).await {
             Ok(cluster_ts) => ctx.mvcc.snapshot_with_cluster_ts(cluster_ts),
             Err(error) => {
@@ -1276,12 +1282,14 @@ fn track_select_reads(
     {
         return Ok(());
     }
-    // One autocommit row-writing statement keeps PostgreSQL's READ COMMITTED contract:
-    // its commit is judged by the rows it WRITES (a concurrent writer of one of them
-    // refuses it, and it is re-executed on a fresh snapshot). A row merely read, or a
-    // row another session inserts into a table it scanned, does not refuse it, as in
-    // PostgreSQL, where `UPDATE t … FROM UNNEST(…)` never fails on a concurrent INSERT.
-    if session.is_autocommit_statement() {
+    // An IMPLICIT transaction (no `BEGIN`) keeps PostgreSQL's READ COMMITTED contract:
+    // its commit is judged only by the rows it WRITES (a concurrent writer of one of
+    // them refuses it, and an autocommit statement is then re-executed on a fresh
+    // snapshot). A row merely read, or a row another session inserts into a table it
+    // scanned, never refuses it, as in PostgreSQL, where neither `UPDATE t … FROM
+    // UNNEST(…)` nor a `SELECT` fails on a concurrent INSERT. Only an explicit block
+    // records reads for serializable validation.
+    if session.is_implicit_txn() {
         return Ok(());
     }
     if let Some(row) = point_read_row_key(ctx, select) {
@@ -1738,6 +1746,15 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
     // An empty write-set (`BEGIN; COMMIT;` with no DML, or only reads) is a
     // no-op that commits cleanly — there is nothing to apply, so no atomicity to
     // honor. This is NOT a fake success: zero writes means zero state change.
+    if staged.is_empty() && session.is_implicit_txn() {
+        // A read-only IMPLICIT transaction read one consistent snapshot and recorded no
+        // read set: there is nothing to validate, and PostgreSQL never aborts it. No
+        // Accord round trip either.
+        session.end_txn();
+        return vec![BackendMessage::CommandComplete {
+            tag: "COMMIT".to_string(),
+        }];
+    }
     if staged.is_empty() {
         if let Err(error) = ctx.mvcc.validate_commit(&snapshot, &read_tables) {
             session.end_txn();
