@@ -974,6 +974,16 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   after PreAccept and return that effective set in AcceptOK; the coordinator
   unions the accepted quorum's dependencies before Commit. This prevents a
   delayed Accept from dropping a conflict discovered during the first round.
+  **The protocol runs detached from its caller (CL-93, t_7f4b2649).**
+  `run_transaction` spawns the protocol on its own task and only awaits its
+  outcome, so a caller that stops waiting (a timeout, a dropped connection, the
+  PostgreSQL advisory-lock renewal at its fence deadline) loses only the reply.
+  Before, dropping the caller's future cancelled the in-flight Commit/Apply sends
+  after the coordinator had committed locally, stranding the transaction
+  `Committed` here and `Accepted` on its peers with nothing left to finish it.
+  A coordinator *crash* mid-protocol still strands it: peer-driven recovery is
+  not wired (`recovery.rs` is unused in production) because only the coordinator
+  holds the write set before Apply.
   **The conflict index is UNBOUNDED — it grows to hold any write-set.**
   A PreAccept registers the transaction under EVERY key in its write-set and is
   all-or-nothing, so a bound here was a hard floor on the largest decidable
@@ -1125,6 +1135,8 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   to pin the criterion: a live quorum commits while one replica is paused, and a
   lost quorum fails promptly naming the quorum.
 - `recovery.rs` — Paxos-style recovery selecting by highest `accepted_ballot`.
+  Exercised by the deterministic scenarios only; no production path drives it yet
+  (see CL-93's residual in `specs/fmea.md`).
 - `transaction_commit.rs` — `AccordTransactionCommitter`: the cluster-side
   implementation of `ferrosa_storage`'s `TransactionCommitter` seam (ADR-021). CQL/
   Postgres `BEGIN`/`COMMIT` buffer DML and call it; it resolves replicas per key
