@@ -240,7 +240,7 @@ async fn a_slow_commit_and_a_lagging_voter_share_one_ddl_budget() {
 const BURST: usize = 1500;
 
 /// DDL committed one after another to measure what one commit costs on this
-/// machine, so the burst test can show its burst is long enough to matter.
+/// fixture, so the burst test checks that its injected delay is actually applied.
 const SERIAL_SAMPLE: u32 = 20;
 
 fn keyspace_named(name: &str) -> KeyspaceMetadata {
@@ -268,13 +268,16 @@ fn keyspace_named(name: &str) -> KeyspaceMetadata {
 /// `DdlProposalNotAgreed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_committing_steadily_never_refuses_a_queued_ddl() {
-    let cluster = TestCluster::with_voters(3).await;
+    let cluster = TestCluster::with_voters_and_append_delay(3, Duration::from_millis(20)).await;
     let leader_id = cluster.pin_leadership(Duration::from_secs(10)).await;
     let raft = cluster
         .raft_for_node_id(leader_id)
         .expect("leader raft handle present");
 
-    // What one commit costs here when nothing is queued behind it.
+    // Deliberate test-only I/O latency: even a RAM-backed CI filesystem pays
+    // at least 20 ms per append. An unbatched burst therefore costs at least
+    // 30 s, exceeding the unchanged 5 s budget. A batch pays the delay once.
+    // Keep the measured precondition to detect a disconnected fixture.
     let serial_started = Instant::now();
     for i in 0..SERIAL_SAMPLE {
         let op = DdlOperation::CreateKeyspace(keyspace_named(&format!("serial_{i}")));
