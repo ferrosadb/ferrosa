@@ -65,6 +65,13 @@ in-memory table in tests and by Ferrosa storage in production.
   (units from microseconds to millennia, `hh:mm:ss`, fractions, `@`/`ago`) and
   `IntervalStyle = postgres` output. `timestamp[tz] ± interval` applies months (day of
   month clamped), then days, then microseconds; `interval ± interval` is field-wise.
+  `timestamp - timestamp` is an interval of whole days plus a same-sign time part
+  (PostgreSQL's `timestamp_mi`, never months). `EXTRACT(field FROM source)` (numeric) and
+  `date_part('field', source)` (double precision) over `timestamp[tz]` (UTC), `date` and
+  `interval`: `epoch`, `year`, `month`, `day`, `hour`, `minute`, `second`,
+  `milliseconds`, `microseconds`, plus `dow`/`doy` for timestamps and dates; an interval's
+  epoch counts a year as 365.25 days and a month as 30. Other PostgreSQL fields are
+  refused `0A000`, unknown ones `22023` (`src/general/extract.rs`, `tests/extract.rs`).
   Months, days and microseconds stay separate; equality, hashing and ordering use
   PostgreSQL's key (30-day months), so `'1 day' = '24 hours'`. ISO 8601 and SQL-standard
   input are refused (`22007`). `src/general/interval.rs`; `parse_interval` /

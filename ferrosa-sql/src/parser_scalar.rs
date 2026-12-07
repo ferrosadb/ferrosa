@@ -344,6 +344,12 @@ impl Parser {
                 "CAST" if matches!(self.toks.get(self.pos + 1), Some(Tok::LParen)) => {
                     return self.scalar_cast_call()
                 }
+                "EXTRACT"
+                    if matches!(self.toks.get(self.pos + 1), Some(Tok::LParen))
+                        && matches!(self.toks.get(self.pos + 3), Some(Tok::From)) =>
+                {
+                    return self.scalar_extract()
+                }
                 _ => {}
             }
             if crate::parser::typed_literal_kind(word).is_some()
@@ -400,6 +406,31 @@ impl Parser {
                 name: first,
             },
         }))
+    }
+
+    /// `EXTRACT(field FROM source)`: the call `extract('field', source)`, so it shares
+    /// `date_part`'s field table (an unknown field is refused at evaluation, 22023).
+    fn scalar_extract(&mut self) -> Result<ScalarExpr, ParseError> {
+        self.next(); // EXTRACT
+        self.expect(&Tok::LParen, "(")?;
+        let field = match self.next() {
+            Some(Tok::Ident(word) | Tok::Str(word) | Tok::QuotedIdent(word)) => {
+                word.to_ascii_lowercase()
+            }
+            other => {
+                return Err(ParseError::Unexpected {
+                    expected: "an EXTRACT field",
+                    found: format!("{other:?}"),
+                })
+            }
+        };
+        self.expect(&Tok::From, "FROM")?;
+        let source = self.parse_scalar_expr()?;
+        self.expect(&Tok::RParen, ")")?;
+        Ok(ScalarExpr::Func {
+            name: "extract".to_string(),
+            args: vec![ScalarExpr::Literal(Value::Text(field.into())), source],
+        })
     }
 
     /// `name(args)` after the name; aggregates become [`ScalarExpr::Aggregate`].

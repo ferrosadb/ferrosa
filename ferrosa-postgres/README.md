@@ -46,6 +46,7 @@ latest change have not yet been measured.
 ## What's implemented
 
 - **`interval` (OID 1186):** the typed literal `interval '3 days'` (=`'3 days'::interval`),
+  `timestamp - timestamp`, `EXTRACT(EPOCH FROM (now() - ts))` / `date_part` (`ferrosa-sql`),
   text parameters (OID 25 under `$1::interval`, or 1186)
   and binary 1186 (interval_send's micros/days/months); results in text
   (`IntervalStyle = postgres`) and binary. Value-only: no interval column. Stored row

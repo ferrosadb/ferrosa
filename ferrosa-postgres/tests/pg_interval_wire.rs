@@ -194,4 +194,18 @@ async fn the_interval_typed_literal_runs_in_select_and_update() {
         row.get::<_, bool>(0),
         "the access time moved back three days"
     );
+    // mbx-cache's `access_age_seconds`: EXTRACT(EPOCH FROM (now() - ts))::float8.
+    let age = client
+        .query_one(
+            "SELECT EXTRACT(EPOCH FROM (now() - last_accessed_at))::float8 AS age \
+             FROM blobs WHERE namespace = $1",
+            &[&"ns"],
+        )
+        .await
+        .expect("mbx-cache's age query")
+        .get::<_, f64>("age");
+    assert!(
+        (259_200.0..259_300.0).contains(&age),
+        "three days and a moment, in seconds: {age}"
+    );
 }
