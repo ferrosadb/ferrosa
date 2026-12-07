@@ -113,6 +113,12 @@ inductive QReason where
   | projectionBehind (applied synced : Nat)
   /-- `apply_failure` names an index above `last_applied`: a persistent local failure. -/
   | latchedAt (idx : Nat)
+  /-- The persisted snapshot at `snapshot` names one incarnation of a table, the engine holds
+      another, and the committed log through `committed` never creates the local one
+      (`order_against_local_incarnations`, t_264c39f1). Nothing on this node orders the two, so
+      neither the snapshot nor the engine's incarnation may be adopted; only a peer's committed cut
+      through at least `committed` can say which incarnation the cluster names. -/
+  | orderUnproven (snapshot committed : Nat)
   deriving DecidableEq, Repr
 
 /-- Where a repair comes from. -/
@@ -963,6 +969,52 @@ theorem a_restart_forgets_the_repair_position :
     (qrun .quarantine s [.restart]).delivered = 0 := by
   decide
 
+/-! ## 9a. An unordered startup snapshot is a quarantine reason, not a refusal (t_264c39f1)
+
+`recover_from_persisted_snapshot` used to return `Err` when the committed log after a persisted
+snapshot never created the table incarnation the engine holds. The controller then returned without
+starting Raft, so the node was refused for good (`the_refusal_path_is_terminal` below is that shape).
+It now journals `Quarantined` with reason `orderUnproven` and enters the same repair as an interrupted
+apply. Three facts about that transition, each a property of the design machine:
+
+* entering it shuts every surface and adopts nothing, so the stale snapshot never answers;
+* a peer whose committed cut covers the node's need repairs it, exactly as for any other reason;
+* with no such peer the node stays quarantined and up, which is the loud discharge, not a refusal.
+
+The physical reconciliation (which incarnation's rows survive) is below this model's abstraction: the
+install takes the cut as authoritative, keeps the rows of the incarnation the cut names, retires an
+incarnation the cut replaces, and still refuses a cut that would leave rows of a table it does not name
+at all (obligation 4's guard, unchanged). `specs/bug-node3-unordered-snapshot-refusal.md` records why.
+-/
+
+/-- **AN UNORDERED SNAPSHOT IS QUARANTINED, NOT ADOPTED (design, proved).** The persisted snapshot
+    covers 2 (and the log is purged to it), the committed log reaches 3, and detection shuts every surface without moving `applied`
+    or `synced` to the snapshot. -/
+theorem an_unordered_snapshot_is_quarantined_not_adopted :
+    let s : Node := { Node.initial with up := true, disk := 2, purgePoint := 2, peerIndex := 4 }
+    let q := qrun .quarantine s [.detect (.orderUnproven 2 3)]
+    q.phase = .quarantined (.orderUnproven 2 3) ∧ q.closed = true ∧ q.applied = 0 ∧ q.synced = 0 := by
+  decide
+
+/-- **A COVERING PEER REPAIRS AN UNORDERED SNAPSHOT (design, proved).** The same node, then the repair
+    trace against a peer whose committed cut is at 4: it leaves quarantine on the delivered state, and
+    the index it reports is the index it holds. -/
+theorem a_covering_peer_repairs_an_unordered_snapshot :
+    let s : Node := { Node.initial with up := true, disk := 2, purgePoint := 2, peerIndex := 4 }
+    let out := qrun .quarantine s (.detect (.orderUnproven 2 3) :: repairTrace 4)
+    out.phase = .healthy ∧ out.applied = 4 ∧ out.synced = 4 ∧ out.consistent = true := by
+  decide
+
+/-- **WITHOUT A PEER IT STAYS QUARANTINED AND UP (design, proved).** Delay, requests, verifies and a
+    delivery the network cannot make (no peer holds index 4): the node never reports healthy and never goes down. This is
+    `no_peer_keeps_the_node_quarantined_forever` instantiated at the new reason. -/
+theorem an_unordered_snapshot_without_a_peer_stays_quarantined :
+    let s : Node := { Node.initial with up := true, disk := 2, purgePoint := 2 }
+    let out := qrun .quarantine s
+      ([.detect (.orderUnproven 2 3)] ++ stalled 3 ++ [.request, .verify, .request, .deliver 4, .verify])
+    out.phase ≠ .healthy ∧ out.up = true ∧ out.closed = true := by
+  decide
+
 /-! ## 10. The third branch of the old trichotomy is not a discharge
 
 `Startup.lean`'s ledger said a startup failure "serves, refuses naming the cause, or names a resync
@@ -1056,5 +1108,8 @@ when it discharges a `≠` on an inductive. None reports `sorryAx`.
 #print axioms the_code_never_passes_the_poisoned_entry
 #print axioms a_restart_forgets_the_repair_position
 #print axioms the_refusal_path_is_terminal
+#print axioms an_unordered_snapshot_is_quarantined_not_adopted
+#print axioms a_covering_peer_repairs_an_unordered_snapshot
+#print axioms an_unordered_snapshot_without_a_peer_stays_quarantined
 
 end Ferrosa.Raft

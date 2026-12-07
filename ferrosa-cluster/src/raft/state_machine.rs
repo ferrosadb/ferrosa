@@ -491,6 +491,21 @@ fn read_persisted_snapshot(path: &Path) -> std::io::Result<PersistedSnapshot> {
 
 /// Seal a committed-log recovery: the scratch machine's metadata at the
 /// first index where every incarnation agrees becomes the startup snapshot.
+/// Why `order_against_local_incarnations` could not order a persisted
+/// startup snapshot against the engine.
+///
+/// `repairable` is set only when the committed log was read contiguously
+/// through the committed index and never creates the local incarnation:
+/// nothing local can order the two, but a peer's committed cut can say which
+/// incarnation the cluster names (t_264c39f1). Every other cause (no log, a
+/// hole, an unreadable entry or marker) is a local-evidence failure and keeps
+/// the refusal.
+#[derive(Debug)]
+struct OrderingRefusal {
+    reason: String,
+    repairable: bool,
+}
+
 fn finish_committed_log_recovery(
     start: u64,
     names: &str,
@@ -1798,9 +1813,11 @@ impl FerrosStateMachine {
         &self,
         meta: SnapshotMeta<u64, BasicNode>,
         bytes: Vec<u8>,
-    ) -> Result<(SnapshotMeta<u64, BasicNode>, Vec<u8>), String> {
-        let data =
-            decode_snapshot(&bytes).map_err(|e| format!("decode persisted snapshot: {e}"))?;
+    ) -> Result<(SnapshotMeta<u64, BasicNode>, Vec<u8>), OrderingRefusal> {
+        let data = decode_snapshot(&bytes).map_err(|e| OrderingRefusal {
+            reason: format!("decode persisted snapshot: {e}"),
+            repairable: false,
+        })?;
         let conflicts = match self.incarnation_conflicts(&data.state.tables, "Raft snapshot") {
             Ok(conflicts) if conflicts.is_empty() => return Ok((meta, bytes)),
             Ok(conflicts) => conflicts,
@@ -1813,13 +1830,15 @@ impl FerrosStateMachine {
             .map(|(tid, _)| tid.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let refuse = |why: String| {
-            format!(
+        let refuse_with = |why: String, repairable: bool| OrderingRefusal {
+            reason: format!(
                 "Raft snapshot: persisted snapshot at index {start} cannot establish replacement \
                  order for {names}; local physical data preserved; verified committed-log \
                  recovery failed: {why}"
-            )
+            ),
+            repairable,
         };
+        let refuse = |why: String| refuse_with(why, false);
         let Some(log) = &self.committed_log else {
             return Err(refuse(
                 "this group's committed log was not provided to startup recovery".into(),
@@ -1882,7 +1901,7 @@ impl FerrosStateMachine {
                     .map_err(refuse)?,
             );
             if pending.is_empty() {
-                return finish_committed_log_recovery(start, &names, scratch);
+                return finish_committed_log_recovery(start, &names, scratch).map_err(refuse);
             }
         }
         let missing = pending
@@ -1890,8 +1909,52 @@ impl FerrosStateMachine {
             .map(|((keyspace, table), id)| format!("{keyspace}.{table} (local incarnation {id})"))
             .collect::<Vec<_>>()
             .join(", ");
-        Err(refuse(format!(
-            "the committed log through {committed:?} never creates {missing}"
+        Err(refuse_with(
+            format!("the committed log through {committed:?} never creates {missing}"),
+            true,
+        ))
+    }
+
+    /// Route a persisted snapshot that cannot be ordered against the local
+    /// table incarnations (t_264c39f1).
+    ///
+    /// A repairable refusal (the committed log never creates the local
+    /// incarnation) is journalled as a quarantine and closes admission; the
+    /// caller then sees `recovery_requires_repair()` and prepares a peer
+    /// snapshot repair. Nothing from the stale snapshot is adopted and no
+    /// physical data is touched. Every other refusal, or one with no
+    /// recovery journal to quarantine through, stays the loud `Err` it was:
+    /// the node runs no Raft rather than start from the stale snapshot.
+    #[allow(clippy::result_large_err)]
+    fn refuse_or_quarantine_unordered(
+        &mut self,
+        refusal: OrderingRefusal,
+    ) -> Result<bool, StorageIOError<u64>> {
+        let reason = match (&self.recovery_session, refusal.repairable) {
+            (Some(session), true) => match session.quarantine_unordered_startup(&refusal.reason) {
+                Ok(()) => {
+                    tracing::error!(
+                        reason = %refusal.reason,
+                        "persisted Raft snapshot cannot be ordered against this node's table \
+                         incarnations; the group is quarantined for a verified peer-snapshot \
+                         repair (the stale snapshot is not adopted, local physical data is \
+                         preserved, admission stays closed until the repair installs)"
+                    );
+                    self.recovery_required = true;
+                    self.recovery_admission
+                        .quarantine("local-raft", refusal.reason);
+                    return Ok(false);
+                }
+                Err(error) => format!(
+                    "{}; and the quarantine for peer repair could not be journalled: {error}",
+                    refusal.reason
+                ),
+            },
+            _ => refusal.reason,
+        };
+        self.apply_failure = Some(reason.clone());
+        Err(StorageIOError::read_state_machine(to_any_error(
+            std::io::Error::other(reason),
         )))
     }
 
@@ -1927,12 +1990,7 @@ impl FerrosStateMachine {
                 .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?;
             let (meta, bytes) = match self.order_against_local_incarnations(meta, bytes) {
                 Ok(ordered) => ordered,
-                Err(reason) => {
-                    self.apply_failure = Some(reason.clone());
-                    return Err(StorageIOError::read_state_machine(to_any_error(
-                        std::io::Error::other(reason),
-                    )));
-                }
+                Err(refusal) => return self.refuse_or_quarantine_unordered(refusal),
             };
             self.apply_snapshot_data_from(&meta, &bytes, SnapshotSource::Persisted)
                 .map_err(|error| *error)?;
@@ -10542,12 +10600,16 @@ mod tests {
         }
     }
 
-    /// Negative control: if the durable log stops BEFORE the CREATE that
-    /// minted the on-disk incarnation, nothing proves the order, so startup
-    /// must keep refusing and must not touch the physical data. (The log
-    /// itself must end there: the marker is only a hint, see the test above.)
+    /// t_264c39f1: when the committed log stops BEFORE the CREATE that minted
+    /// the on-disk incarnation, nothing local proves the order. Startup used
+    /// to return `Err` here and run no Raft forever ("refusing Raft
+    /// startup"). It must neither start from the stale snapshot nor refuse
+    /// forever: it quarantines the group durably, closes admission, and
+    /// leaves the physical data untouched for the peer repair to reconcile.
+    /// (The log itself must end there: the committed marker is only a hint,
+    /// see the test above.)
     #[tokio::test]
-    async fn committed_log_that_never_creates_the_local_incarnation_still_refuses() {
+    async fn committed_log_that_never_creates_the_local_incarnation_quarantines_for_peer_repair() {
         let fixture = replaced_after_snapshot(3).await;
         for index in [4, 5] {
             fixture
@@ -10556,25 +10618,76 @@ mod tests {
                 .expect("the log ends at entry 3");
         }
         let mut restarted = restart(&fixture);
+        let admission = Arc::new(super::super::quarantine::RecoveryAdmission::new());
+        restarted.set_recovery_admission(Arc::clone(&admission));
+
+        let recovered = restarted.recover_from_persisted_snapshot();
+        assert!(
+            matches!(recovered, Ok(false)),
+            "an unproven order must route to peer repair, not refuse forever: {recovered:?}"
+        );
+        assert!(
+            restarted.recovery_requires_repair(),
+            "the group must enter the quarantine/repair path"
+        );
+        let refusal = admission
+            .admits()
+            .expect_err("a quarantined group admits nothing")
+            .to_string();
+        assert!(refusal.contains("agent_memory.intentions"), "{refusal}");
+        assert!(
+            restarted.last_applied.is_none(),
+            "the stale persisted snapshot must not be adopted"
+        );
+        let record = restarted
+            .recovery_session_handle()
+            .expect("snapshot-path machines carry a recovery session")
+            .record()
+            .unwrap()
+            .expect("the quarantine is journalled");
+        assert_eq!(
+            record.phase,
+            super::super::recovery_journal::RecoveryPhase::Quarantined
+        );
+        assert!(record.reason.contains("never creates"), "{}", record.reason);
+        assert_eq!(
+            physical_incarnation(&fixture.engine, &fixture.table),
+            Some(fixture.new_incarnation),
+            "quarantine leaves the physical incarnation in place"
+        );
+        assert!(fixture
+            .engine
+            .read(&fixture.table, &fixture.key)
+            .unwrap()
+            .is_some());
+
+        // A restart before the repair completes re-enters the same quarantine
+        // from the journal, without re-deriving it.
+        drop(restarted);
+        let mut again = restart(&fixture);
+        assert!(matches!(again.recover_from_persisted_snapshot(), Ok(false)));
+        assert!(again.recovery_requires_repair());
+        assert!(again.last_applied.is_none());
+    }
+
+    /// Without a recovery journal there is nothing to quarantine through, so
+    /// the unproven order keeps the original refusal, loud and data-preserving.
+    #[tokio::test]
+    async fn an_unproven_order_without_a_recovery_journal_still_refuses() {
+        let fixture = replaced_after_snapshot(3).await;
+        let mut restarted = restart(&fixture);
+        restarted.recovery_session = None;
 
         let error = restarted
             .recover_from_persisted_snapshot()
-            .expect_err("an unproven order must be refused")
+            .expect_err("no journal, no repair path: refuse")
             .to_string();
         assert!(
             error.contains("cannot establish replacement order"),
             "{error}"
         );
-        assert!(
-            error.contains("agent_memory.intentions"),
-            "the refusal names the table: {error}"
-        );
+        assert!(error.contains("agent_memory.intentions"), "{error}");
         assert!(restarted.last_applied.is_none());
-        assert_eq!(
-            physical_incarnation(&fixture.engine, &fixture.table),
-            Some(fixture.new_incarnation),
-            "a refused recovery leaves the physical incarnation in place"
-        );
         assert!(fixture
             .engine
             .read(&fixture.table, &fixture.key)

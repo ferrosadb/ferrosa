@@ -499,6 +499,10 @@ build; the codec's own cost is its delta against `none`.
   that would orphan local rows), purges its log, records `SnapshotSynced`, lifts
   the fence, releases admission and restarts the group. Peers refuse while their
   own admission is closed. A partially applied `DROP TABLE` stays refused.
+  A persisted startup snapshot that the committed log cannot order against the
+  engine's table incarnations (the log never creates them) enters the same
+  quarantine and repair instead of refusing Raft forever (t_264c39f1); the
+  committed peer cut decides which incarnation survives.
 - `multi_dc_apply.rs` / `group_id.rs` — per-DC Raft groups (UUID-v5 group ids),
   HLC reorder buffer + applied-txn ledger for cross-DC Accord apply (ADR-015).
 - `raft_forward.rs` — forward client writes / membership updates to the leader.
