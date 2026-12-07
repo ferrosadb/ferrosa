@@ -484,7 +484,7 @@ impl TransactionCommitter for AccordTransactionCommitter {
     async fn commit_postgres(
         &self,
         keyspace: &str,
-        writes: StagedAccordWriteSet,
+        mut writes: StagedAccordWriteSet,
         reads: ferrosa_storage::accord::PgReadSet,
         written_tables: Vec<String>,
         snapshot: ferrosa_common::accord::Timestamp,
@@ -552,6 +552,10 @@ impl TransactionCommitter for AccordTransactionCommitter {
         // resident collection), and the appended keys below are handed over as a visitor
         // ([`AppendedKeys`]) that streams the read-set row keys straight out of their
         // staging. The staged region stays an exact PREFIX of the driven write-set.
+        // ROW conflict keys narrow each partition the commit wrote to its rows (bounded
+        // per commit; see `PostgresRowConflictKeys`), so distinct rows of one partition
+        // commit concurrently. They route by their partition (`resolve_driven_key`).
+        let row_conflict_keys = writes.take_row_conflict_keys();
         let (staged_keys, payloads) = writes.into_keys_and_payloads();
         let staged_entries: Vec<(String, Vec<u8>, Vec<u8>)> = staged_keys
             .into_iter()
@@ -570,6 +574,7 @@ impl TransactionCommitter for AccordTransactionCommitter {
             read_table_keys,
             read_watermark_keys,
             write_table_keys,
+            row_conflict_keys,
             row_reads: &reads,
         };
         match drive_accord_core(
@@ -600,17 +605,19 @@ impl TransactionCommitter for AccordTransactionCommitter {
 /// 1. each SCANNED table's READ key;
 /// 2. that table's WRITE WATERMARK read;
 /// 3. each WRITTEN table's WRITE WATERMARK;
-/// 4. every visited ROW key of a keyed read — STREAMED out of the disk-backed read set;
-/// 5. the two protocol markers.
+/// 4. the commit's ROW conflict keys (bounded per commit);
+/// 5. every visited ROW key of a keyed read — STREAMED out of the disk-backed read set;
+/// 6. the two protocol markers.
 ///
-/// Region 4 is as unbounded as the rows a keyed read visits, so it is handed over one key
-/// at a time through [`Self::for_each_key`] and is NEVER collected. Regions 1-3 and 5 are one
-/// entry per TABLE plus two, so they are legitimately resident.
+/// Region 5 is as unbounded as the rows a keyed read visits, so it is handed over one key
+/// at a time through [`Self::for_each_key`] and is NEVER collected. Regions 1-3 and 6 are one
+/// entry per TABLE plus two, and region 4 is capped, so they are legitimately resident.
 struct AppendedKeys<'a> {
     keyspace: &'a str,
     read_table_keys: Vec<Vec<u8>>,
     read_watermark_keys: Vec<Vec<u8>>,
     write_table_keys: Vec<Vec<u8>>,
+    row_conflict_keys: Vec<Vec<u8>>,
     row_reads: &'a ferrosa_storage::accord::PgReadSet,
 }
 
@@ -640,6 +647,9 @@ impl AppendedKeys<'_> {
         for key in &self.write_table_keys {
             visit(self.keyspace, key)?;
         }
+        for key in &self.row_conflict_keys {
+            visit(self.keyspace, key)?;
+        }
         {
             let keyspace = self.keyspace;
             self.row_reads.for_each_row_key(&mut |row_key| {
@@ -666,6 +676,7 @@ impl AppendedKeys<'_> {
         self.read_table_keys.len()
             + self.read_watermark_keys.len()
             + self.write_table_keys.len()
+            + self.row_conflict_keys.len()
             + self.row_reads.row_key_count()
             + 2
     }
@@ -682,7 +693,7 @@ fn resolve_driven_key(
     keyspace: &str,
     key: &[u8],
 ) -> Result<Vec<Uuid>, AccordDriverError> {
-    let resolve_key = ferrosa_storage::accord::conflict_index::postgres_read_lookup_key(key);
+    let resolve_key = ferrosa_storage::accord::conflict_index::postgres_routing_key(key);
     let replicas = (committer.resolve)(keyspace, resolve_key).ok_or_else(|| {
         AccordDriverError::Network(format!(
             "no replicas resolved for a key in keyspace '{keyspace}' (cluster mode required)"
@@ -1839,6 +1850,7 @@ mod tests {
                 .map(|table| postgres_read_key(&postgres_write_table_key(table)))
                 .collect(),
             write_table_keys: vec![postgres_write_table_key("public.doctors")],
+            row_conflict_keys: Vec::new(),
             row_reads: &reads,
         };
 

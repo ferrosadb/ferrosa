@@ -432,6 +432,8 @@ fn function(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
             Ok(best)
         }
         Func::Now => Ok(Value::Timestamp(env.rt.now_micros)),
+        Func::Extract => super::extract::extract(&eval(&args[0], env)?, &eval(&args[1], env)?),
+        Func::DatePart => super::extract::date_part(&eval(&args[0], env)?, &eval(&args[1], env)?),
         Func::Timezone => {
             let zone = eval(&args[0], env)?;
             let ts = eval(&args[1], env)?;
@@ -544,6 +546,9 @@ pub(crate) fn arith(op: BinOp, a: Value, b: Value, ty: ColumnType) -> R<Value> {
     }
     match (&a, &b) {
         (Value::Interval(_), _) | (_, Value::Interval(_)) => interval_arith(op, &a, &b),
+        (Value::Timestamp(x), Value::Timestamp(y)) if op == BinOp::Sub => {
+            timestamp_difference(*x, *y)
+        }
         (Value::Int(x), Value::Int(y)) => int_arith(op, *x, *y, ty),
         (Value::Float(_), _) | (_, Value::Float(_)) => float_arith(op, as_f64(&a)?, as_f64(&b)?),
         (Value::Numeric { .. } | Value::Int(_), Value::Numeric { .. } | Value::Int(_)) => {
@@ -570,6 +575,22 @@ fn interval_arith(op: BinOp, a: &Value, b: &Value) -> R<Value> {
         }
         _ => Err(no_operator(op_symbol(op), a, b)),
     }
+}
+
+/// `timestamp - timestamp`: PostgreSQL's `timestamp_mi`, an interval of whole days and
+/// a time part of the same sign (`justify_hours`), never months.
+fn timestamp_difference(x: i64, y: i64) -> R<Value> {
+    let diff = x
+        .checked_sub(y)
+        .ok_or_else(|| ExecError::eval("22008", "interval out of range"))?;
+    let day = crate::types::Interval::DAY_MICROS;
+    let days =
+        i32::try_from(diff / day).map_err(|_| ExecError::eval("22008", "interval out of range"))?;
+    Ok(Value::Interval(crate::types::Interval {
+        months: 0,
+        days,
+        micros: diff % day,
+    }))
 }
 
 fn int_arith(op: BinOp, x: i64, y: i64, ty: ColumnType) -> R<Value> {

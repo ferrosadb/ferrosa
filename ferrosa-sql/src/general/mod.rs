@@ -22,6 +22,7 @@
 mod constant;
 mod dml;
 mod eval;
+mod extract;
 mod interval;
 pub(crate) mod run;
 mod upsert;
@@ -216,6 +217,10 @@ pub(crate) enum Func {
     JsonBuildObject,
     /// `jsonb_typeof(jsonb)`: the top-level kind's name.
     JsonbTypeof,
+    /// `EXTRACT(field FROM source)` (parsed as `extract('field', source)`): numeric.
+    Extract,
+    /// `date_part('field', source)`: double precision.
+    DatePart,
 }
 
 /// Plan-time type of an expression. `None` is an untyped NULL or parameter,
@@ -1686,6 +1691,10 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
 /// involved). An untyped side (a parameter) takes the type the other side needs.
 fn interval_result(op: BinOp, l: Ty, r: Ty) -> Result<Option<ColumnType>, ExecError> {
     use ColumnType::{Interval, Timestamp, TimestampTz};
+    // `timestamp - timestamp` is the interval between them (`now() - last_accessed_at`).
+    if let (BinOp::Sub, Some(Timestamp | TimestampTz), Some(Timestamp | TimestampTz)) = (op, l, r) {
+        return Ok(Some(Interval));
+    }
     if l != Some(Interval) && r != Some(Interval) {
         return Ok(None);
     }
@@ -1785,6 +1794,14 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
         "least" => {
             arity(1..=usize::MAX)?;
             (Func::Least, first_typed())
+        }
+        "extract" => {
+            arity(2..=2)?;
+            (Func::Extract, Some(ColumnType::Numeric))
+        }
+        "date_part" => {
+            arity(2..=2)?;
+            (Func::DatePart, Some(ColumnType::Float))
         }
         "now" | "transaction_timestamp" | "statement_timestamp" | "current_timestamp" => {
             arity(0..=0)?;

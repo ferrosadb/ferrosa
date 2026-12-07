@@ -158,6 +158,154 @@ pub fn postgres_read_lookup_key(key: &[u8]) -> &[u8] {
     key.strip_prefix(POSTGRES_READ_KEY_PREFIX).unwrap_or(key)
 }
 
+/// Prefix of a PostgreSQL ROW conflict key: one written ROW (partition key plus
+/// clustering key) of a table whose partitions hold many rows.
+///
+/// Accord orders and applies a PostgreSQL commit by PARTITION key, so without a
+/// row key two transactions writing DIFFERENT rows of ONE partition (every row of
+/// a namespace in a `PRIMARY KEY (ns, h, sz)` table) collided on the shared
+/// partition key and one was refused 40001. A transaction that writes rows of a
+/// partition registers each row's key: the staleness check then judges that
+/// partition by its ROW keys and skips the partition key itself
+/// ([`postgres_row_granular_partitions`]), so disjoint rows commit concurrently
+/// while a second writer of the SAME row is still refused.
+///
+/// The key with an EMPTY clustering part is the partition's WIDE key: a write that
+/// is not confined to clustered rows (a partition- or static-level change, or a
+/// table without clustering columns) registers it, and every row writer of the
+/// partition READS it ([`postgres_read_key`]), so a row writer still sees a
+/// concurrent partition-wide write and vice versa (the partition-wide writer keeps
+/// the plain partition-key check, whose high-water mark every row writer raises).
+///
+/// A row key ROUTES by its partition ([`postgres_routing_key`]): it must land on
+/// the same replicas as the partition key it narrows, so a replica judging the
+/// partition sees the row keys that cover it.
+pub const POSTGRES_ROW_KEY_PREFIX: &[u8] = b"\0ferrosa:postgres:row:v1:";
+
+/// The ROW conflict key of `clustering` in `partition` ([`POSTGRES_ROW_KEY_PREFIX`]).
+/// An empty `clustering` is the partition's WIDE key.
+///
+/// # Panics
+///
+/// When `partition` is longer than `u32::MAX` bytes (a partition key is bounded
+/// far below that by the storage format).
+#[must_use]
+pub fn postgres_row_key(partition: &[u8], clustering: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(partition.len()).expect("partition key length fits u32");
+    let mut key =
+        Vec::with_capacity(POSTGRES_ROW_KEY_PREFIX.len() + 4 + partition.len() + clustering.len());
+    key.extend_from_slice(POSTGRES_ROW_KEY_PREFIX);
+    key.extend_from_slice(&len.to_be_bytes());
+    key.extend_from_slice(partition);
+    key.extend_from_slice(clustering);
+    key
+}
+
+/// Split a ROW conflict key into `(partition, clustering)`; `None` for any other key
+/// (including a malformed row key, which is then judged as an ordinary key).
+#[must_use]
+pub fn postgres_row_key_parts(key: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = key.strip_prefix(POSTGRES_ROW_KEY_PREFIX)?;
+    let (len, rest) = rest.split_first_chunk::<4>()?;
+    let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
+    (rest.len() >= len).then(|| rest.split_at(len))
+}
+
+/// The key a driven key is PLACED by: a READ registration routes by what it read
+/// and a ROW key by its partition, so both land on the replicas of the data key
+/// they guard.
+#[must_use]
+pub fn postgres_routing_key(key: &[u8]) -> &[u8] {
+    let key = postgres_read_lookup_key(key);
+    postgres_row_key_parts(key).map_or(key, |(partition, _)| partition)
+}
+
+/// The partitions a transaction's driven `keys` judge by ROW: those it registered
+/// a non-wide row key for and no WIDE key (a partition-wide write of its own keeps
+/// the whole-partition check). The staleness check skips exactly these partition
+/// keys; their rows are judged by the row keys.
+#[must_use]
+pub fn postgres_row_granular_partitions<'a>(
+    keys: &[&'a [u8]],
+) -> std::collections::HashSet<&'a [u8]> {
+    let mut rows = std::collections::HashSet::new();
+    let mut wide = std::collections::HashSet::new();
+    for (partition, clustering) in keys.iter().filter_map(|key| postgres_row_key_parts(key)) {
+        if clustering.is_empty() {
+            wide.insert(partition);
+        } else {
+            rows.insert(partition);
+        }
+    }
+    rows.retain(|partition| !wide.contains(partition));
+    rows
+}
+
+/// Collects a PostgreSQL commit's ROW conflict keys ([`POSTGRES_ROW_KEY_PREFIX`]) while
+/// its write-set streams past, one partition mutation at a time.
+///
+/// Bounded: past [`Self::MAX_ROWS`] row keys the collector OVERFLOWS and yields none,
+/// so a bulk commit is judged per partition exactly as before (conservative: more
+/// refusals, never a missed conflict) instead of growing the conflict index by one
+/// key per row. An overflow is logged.
+#[derive(Debug, Default)]
+pub struct PostgresRowConflictKeys {
+    keys: std::collections::BTreeSet<Vec<u8>>,
+    overflowed: bool,
+}
+
+impl PostgresRowConflictKeys {
+    /// The most row keys one commit registers before falling back to partition
+    /// granularity.
+    pub const MAX_ROWS: usize = 4096;
+
+    /// Record one partition mutation's rows by their clustering bytes. A row with an
+    /// EMPTY clustering is partition-wide (a table without clustering columns, a
+    /// partition deletion or a static row), so the partition registers its WIDE key
+    /// and keeps whole-partition conflicts.
+    pub fn record_partition<'r>(
+        &mut self,
+        partition: &[u8],
+        clusterings: impl IntoIterator<Item = &'r [u8]>,
+    ) {
+        if self.overflowed {
+            return;
+        }
+        let mut wide = false;
+        let mut rows = 0usize;
+        for clustering in clusterings {
+            if clustering.is_empty() {
+                wide = true;
+            } else {
+                rows += 1;
+                self.keys.insert(postgres_row_key(partition, clustering));
+            }
+        }
+        let wide_key = postgres_row_key(partition, &[]);
+        if wide || rows == 0 {
+            self.keys.insert(wide_key);
+        } else {
+            // A row writer READS the wide key: it sees a concurrent partition-wide write.
+            self.keys.insert(postgres_read_key(&wide_key));
+        }
+        if self.keys.len() > Self::MAX_ROWS {
+            tracing::info!(
+                limit = Self::MAX_ROWS,
+                "PostgreSQL commit writes more rows than the row-conflict limit; \
+                 judging its partitions whole (more 40001 refusals, never fewer)"
+            );
+            self.keys = std::collections::BTreeSet::new();
+            self.overflowed = true;
+        }
+    }
+
+    /// The collected keys; empty after an overflow.
+    #[must_use]
+    pub fn into_keys(self) -> Vec<Vec<u8>> {
+        self.keys.into_iter().collect()
+    }
+}
+
 /// Default pre-allocation hint for [`ConflictIndex::new`] — a starting buffer
 /// size for the hot maps, never a bound on how much they may hold.
 pub const DEFAULT_CONFLICT_INDEX_RESERVE: usize = 1024;
@@ -1223,6 +1371,57 @@ mod tests {
         assert!(
             !super::is_postgres_read_table_key(b"doctor-a"),
             "a row key must never be mistaken for a read-table key"
+        );
+    }
+
+    /// Row keys narrow a partition to its rows: they route by the partition, distinct
+    /// rows are distinct keys, and a partition the transaction also wrote WIDE stays
+    /// whole-partition.
+    #[test]
+    fn row_keys_route_by_partition_and_narrow_only_row_confined_partitions() {
+        let a = super::postgres_row_key(b"ns", b"row-1");
+        let b = super::postgres_row_key(b"ns", b"row-2");
+        assert_ne!(a, b, "distinct rows are distinct keys");
+        assert_eq!(
+            super::postgres_row_key_parts(&a),
+            Some((&b"ns"[..], &b"row-1"[..]))
+        );
+        assert_eq!(
+            super::postgres_routing_key(&a),
+            b"ns",
+            "a row key routes by its partition"
+        );
+        let wide = super::postgres_row_key(b"ns", b"");
+        let read_wide = super::postgres_read_key(&wide);
+        assert_eq!(super::postgres_routing_key(&read_wide), b"ns");
+        assert_eq!(super::postgres_routing_key(b"plain"), b"plain");
+        assert_eq!(super::postgres_row_key_parts(b"plain"), None);
+
+        let keys: Vec<&[u8]> = vec![b"ns", &a, &read_wide];
+        assert!(super::postgres_row_granular_partitions(&keys).contains(&b"ns"[..]));
+        let keys: Vec<&[u8]> = vec![b"ns", &a, &wide];
+        assert!(
+            super::postgres_row_granular_partitions(&keys).is_empty(),
+            "a partition written wide keeps the whole-partition check"
+        );
+
+        let mut collector = super::PostgresRowConflictKeys::default();
+        collector.record_partition(b"ns", [&b"row-1"[..], &b"row-2"[..]]);
+        collector.record_partition(b"solo", [&b""[..]]);
+        let keys = collector.into_keys();
+        assert!(keys.contains(&a) && keys.contains(&b) && keys.contains(&read_wide));
+        assert!(keys.contains(&super::postgres_row_key(b"solo", b"")));
+        assert_eq!(keys.len(), 4);
+
+        let mut bulk = super::PostgresRowConflictKeys::default();
+        let rows: Vec<Vec<u8>> = (0..=super::PostgresRowConflictKeys::MAX_ROWS)
+            .map(|row| row.to_be_bytes().to_vec())
+            .collect();
+        bulk.record_partition(b"ns", rows.iter().map(Vec::as_slice));
+        bulk.record_partition(b"ns2", [&b"r"[..]]);
+        assert!(
+            bulk.into_keys().is_empty(),
+            "past the bound the commit falls back to whole partitions"
         );
     }
 

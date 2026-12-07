@@ -58,6 +58,7 @@ pub mod store;
 mod txn_write_set;
 
 mod accord_access;
+pub mod autocommit_retry;
 
 pub use cluster_read::{ClusterRangeRead, ClusterRead, RangeRead};
 pub use connection::{ConnError, Connection, TlsPolicy};

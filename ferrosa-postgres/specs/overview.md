@@ -143,13 +143,15 @@ and CQL decode) → `Mutation`. An `UPDATE` whose SET right-hand side reads a co
 (`read_current_row_for_update`: committed point read + the transaction's own buffered
 writes overlaid), evaluates each side with `eval_set_expr`/`apply_arith` and writes the
 result (`42883` for an operand without an operator, `22003` on integer overflow, NULL
-propagating); a constant SET keeps the blind-upsert path and reads nothing. An `INSERT`
+propagating). Every keyed UPDATE/DELETE reads its row first (`matching_keyed_row`) and
+writes only when the row exists and matches the whole `WHERE`; otherwise it reports
+`UPDATE 0` / `DELETE 0` and writes nothing (PostgreSQL semantics, never an upsert). An `INSERT`
 of N rows builds and validates EVERY
 row first, then applies the whole set as ONE atomic batch (`apply_batch_or_buffer`):
 **autocommit** → `engine.write_atomic_batch` (or one MVCC commit), **in a
 transaction** → buffer the rows into the write-set for one commit at `COMMIT`.
 The statement announces its count only when every row landed → `CommandComplete
-"INSERT 0 N"` / `"UPDATE 1"` / `"DELETE 1"`.
+"INSERT 0 N"` / `"UPDATE N"` / `"DELETE N"`, N the rows actually written.
 
 See [data-flow.md](data-flow.md) for the sequence diagrams.
 
@@ -352,6 +354,17 @@ T-301 acceptance: `tests/jsonb_slice.rs` (no infrastructure) and the `differenti
 ### Extended-protocol transaction boundary
 
 Extended protocol: each implicit pipeline owns one snapshot and staged write-set until `Sync`. `handle_frontend` commits or rolls it back at that boundary; each `Execute` does not independently publish its write. Explicit transactions retain their existing COMMIT/ROLLBACK boundary.
+
+Exception: a pipeline that is ONE row-writing `Execute` with its `Sync` already buffered
+(`sync_is_next`) is committed before its replies are encoded (`execute_portal_autocommit`),
+so it can be re-executed when that commit loses a serialization race. The simple-query
+equivalent is `execute_simple_autocommit`. Both use `autocommit_retry::AutocommitRetry`
+(20 executions, full-jitter backoff, WARN plus the last `40001` on exhaustion) and mark
+the transaction `autocommit_statement`, which skips read-set recording
+(`track_select_reads`): the statement is validated only by the rows it writes, which is
+PostgreSQL's READ COMMITTED contract. Nothing is applied by a refused commit (MVCC
+validates before its storage effect; an Accord `SnapshotStale` abort precedes Apply), so
+re-execution cannot double-apply.
 
 
 Scalar primary-key SELECTs now request exactly one physical partition for
