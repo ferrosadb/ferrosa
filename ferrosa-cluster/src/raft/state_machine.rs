@@ -10675,6 +10675,14 @@ mod tests {
     #[tokio::test]
     async fn an_unproven_order_without_a_recovery_journal_still_refuses() {
         let fixture = replaced_after_snapshot(3).await;
+        // The durable log must end at entry 3 too: entries 4 and 5 would prove the
+        // order through WAL replay (the committed marker is only a hint).
+        for index in [4, 5] {
+            fixture
+                .log
+                .remove_entry_for_test(index)
+                .expect("the log ends at entry 3");
+        }
         let mut restarted = restart(&fixture);
         restarted.recovery_session = None;
 
