@@ -149,6 +149,34 @@ impl RecoverySession {
         }))
     }
 
+    /// Quarantine this group because its persisted startup snapshot cannot be
+    /// ordered against the table incarnations the engine holds and the
+    /// committed log does not create them (t_264c39f1). Nothing was
+    /// half-applied, so there is no failed index; the journal records the
+    /// reason before startup returns, so a restart resumes the same
+    /// quarantine and the repair prepares from it like any other.
+    pub(crate) fn quarantine_unordered_startup(&self, reason: &str) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("recovery session poisoned"))?;
+        self.initialize(&mut state)?;
+        if state.reopened_unclean {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "this Raft session is already quarantined",
+            ));
+        }
+        let record = state
+            .journal
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing recovery journal"))?
+            .quarantine(reason)?;
+        state.record = Some(record);
+        state.reopened_unclean = true;
+        Ok(())
+    }
+
     pub(crate) fn before_apply(&self, index: u64, previous: u64) -> io::Result<()> {
         let mut state = self
             .state
@@ -593,6 +621,51 @@ mod tests {
         assert!(
             crashed.startup_reason().unwrap().is_some(),
             "a group interrupted mid-effect must still quarantine"
+        );
+    }
+
+    /// t_264c39f1: an unordered startup snapshot quarantines a clean session
+    /// durably, so a restart resumes the quarantine and its repair prepares
+    /// like any other. An already-unclean session is not overwritten: its own
+    /// recovery (and failed index) must be resumed.
+    #[test]
+    fn an_unordered_startup_quarantines_a_clean_session_durably() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dc-a/state-machine.snapshot.bin");
+        let session = RecoverySession::for_snapshot(&path);
+        session
+            .execute::<(), io::Error>(3, 2, |_| {}, || Ok(()))
+            .unwrap();
+        assert_eq!(session.startup_reason().unwrap(), None);
+        session
+            .quarantine_unordered_startup("the committed log never creates ks.t")
+            .unwrap();
+        assert!(
+            session.before_apply(4, 3).is_err(),
+            "no apply while quarantined"
+        );
+        assert!(session
+            .quarantine_unordered_startup("again")
+            .is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists));
+        drop(session);
+
+        let reopened = RecoverySession::for_snapshot(&path);
+        let reason = reopened.startup_reason().unwrap().expect("quarantined");
+        assert!(reason.contains("never creates ks.t"), "{reason}");
+        let record = reopened.record().unwrap().unwrap();
+        assert_eq!(record.phase, RecoveryPhase::Quarantined);
+        assert_eq!(record.failed_at, None);
+
+        // A session interrupted mid-apply keeps its own record.
+        let interrupted_path = directory.path().join("dc-b/state-machine.snapshot.bin");
+        let interrupted = RecoverySession::for_snapshot(&interrupted_path);
+        interrupted.before_apply(9, 4).unwrap();
+        drop(interrupted);
+        let reopened = RecoverySession::for_snapshot(&interrupted_path);
+        assert!(reopened.quarantine_unordered_startup("unordered").is_err());
+        assert_eq!(
+            reopened.record().unwrap().unwrap().phase,
+            RecoveryPhase::SessionArmed
         );
     }
 
