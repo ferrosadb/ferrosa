@@ -3303,6 +3303,30 @@ fn lwt_gate_verdict(
     Ok(crate::accord_router::eval_lwt_for_statement(stmt, agreed).is_some_and(|r| r.applied))
 }
 
+/// Refuse `USING TIMESTAMP` on a statement staged in a transaction.
+///
+/// A transaction's writes take the timestamp it commits at: the applier moves
+/// every cell to the agreed stamp so last-write-wins follows the commit order.
+/// A client timestamp was accepted and then silently replaced, so the statement
+/// answered success for a write that did not carry the timestamp it asked for
+/// (t_caa4846c). Cassandra refuses it inside a transaction too.
+fn refuse_client_timestamp_in_transaction(stmt: &Statement) -> Result<(), CqlError> {
+    let using_timestamp = match stmt {
+        Statement::Insert(s) => &s.using_timestamp,
+        Statement::Update(s) => &s.using_timestamp,
+        Statement::Delete(s) => &s.using_timestamp,
+        _ => return Ok(()),
+    };
+    if using_timestamp.is_some() {
+        return Err(CqlError::Invalid(
+            "USING TIMESTAMP cannot be used inside a transaction: its writes take the \
+             timestamp the transaction commits at. Remove USING TIMESTAMP"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Encode a DML statement as a buffered [`TransactionWrite`] for a CQL
 /// `BEGIN`/`COMMIT` transaction — the same key + commit-log mutation encoding as
 /// [`build_lwt_mutation`], plus the keyspace so the committer can resolve the
@@ -3311,6 +3335,7 @@ fn build_transaction_write(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     stmt: &Statement,
+    timestamp: i64,
 ) -> Result<ferrosa_storage::accord::TransactionWrite, CqlError> {
     use ferrosa_storage::Mutation;
 
@@ -3326,22 +3351,16 @@ fn build_transaction_write(
             scope: "a BEGIN TRANSACTION block",
         });
     }
-
-    let now_micros = || -> Result<i64, CqlError> {
-        Ok(std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| CqlError::ServerError(format!("system clock error: {e}")))?
-            .as_micros() as i64)
-    };
+    refuse_client_timestamp_in_transaction(stmt)?;
 
     let (table_id, key, mut row, ts, list_append_cols) = match stmt {
         Statement::Insert(s) => {
-            let (t, k, r, ts) = materialize_insert(state, ctx, s, now_micros()?)?;
+            let (t, k, r, ts) = materialize_insert(state, ctx, s, timestamp)?;
             (t, k, r, ts, Vec::new())
         }
-        Statement::Update(s) => materialize_update(state, ctx, s, now_micros()?)?,
+        Statement::Update(s) => materialize_update(state, ctx, s, timestamp)?,
         Statement::Delete(s) => {
-            let (t, k, r, ts) = materialize_delete(state, ctx, s, now_micros()?)?;
+            let (t, k, r, ts) = materialize_delete(state, ctx, s, timestamp)?;
             (t, k, r, ts, Vec::new())
         }
         _ => {
@@ -4217,7 +4236,19 @@ fn stage_dml(
     id: crate::txn_registry::CqlTxnId,
     stmt: &Statement,
 ) -> Result<RouteResult, CqlError> {
-    match build_transaction_write(state, ctx, stmt) {
+    let now_micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| CqlError::ServerError(format!("system clock error: {e}")))?
+        .as_micros();
+    let now_micros = i64::try_from(now_micros)
+        .map_err(|_| CqlError::ServerError("system clock is past i64 microseconds".into()))?;
+    // Claimed before the build, so this statement stamps strictly above every
+    // earlier statement of the transaction (t_caa4846c).
+    let timestamp = state
+        .txn_registry
+        .lock()
+        .claim_write_timestamp(id, owner, now, now_micros)?;
+    match build_transaction_write(state, ctx, stmt, timestamp) {
         Ok(write) => {
             let mut reg = state.txn_registry.lock();
             match reg.stage(id, owner, now, write) {
@@ -11116,18 +11147,14 @@ async fn route_update(
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
-    let mut ck_values = Vec::new();
-    for ck_name in &ck_names {
-        for wc in &s.where_clauses {
-            if wc.column == *ck_name && wc.op == ComparisonOp::Eq {
-                let col_meta = &table_meta.columns[ck_name];
-                let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
-                let val = bridge::term_to_cql_value(&wc.value, &cql_type)?;
-                ck_values.push(val);
-                break;
-            }
-        }
-    }
+    let ck_values = statement_clustering_values(
+        "UPDATE",
+        &s.where_clauses,
+        &ck_names,
+        table_meta,
+        ks,
+        &state.schema,
+    )?;
 
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
     let table_id = TableId::new(ks, &s.table);
@@ -11789,18 +11816,14 @@ async fn route_delete(
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
-    let mut ck_values = Vec::new();
-    for ck_name in &ck_names {
-        for wc in &s.where_clauses {
-            if wc.column == *ck_name && wc.op == ComparisonOp::Eq {
-                let col_meta = &table_meta.columns[ck_name];
-                let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
-                let val = bridge::term_to_cql_value(&wc.value, &cql_type)?;
-                ck_values.push(val);
-                break;
-            }
-        }
-    }
+    let ck_values = statement_clustering_values(
+        "DELETE",
+        &s.where_clauses,
+        &ck_names,
+        table_meta,
+        ks,
+        &state.schema,
+    )?;
 
     // Build delete column indices (empty = row-level delete).
     // MapElement targets are treated as whole-column deletes for now —
@@ -12202,18 +12225,14 @@ fn materialize_update(
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
-    let mut ck_values = Vec::new();
-    for ck_name in &ck_names {
-        for wc in &s.where_clauses {
-            if wc.column == *ck_name && wc.op == ComparisonOp::Eq {
-                let col_meta = &table_meta.columns[ck_name];
-                let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
-                let val = bridge::term_to_cql_value(&wc.value, &cql_type)?;
-                ck_values.push(val);
-                break;
-            }
-        }
-    }
+    let ck_values = statement_clustering_values(
+        "UPDATE",
+        &s.where_clauses,
+        &ck_names,
+        table_meta,
+        ks,
+        &state.schema,
+    )?;
 
     let mut regular_cells: Vec<(u16, CqlValue)> = Vec::new();
     // CRDT per-element collection cells (D-write, t_83c4f093). A commutative
@@ -12342,6 +12361,83 @@ fn flag_accord_list_append_cells(row: &mut ferrosa_sstable::types::Row, list_app
     }
 }
 
+/// The CQL spelling of a WHERE operator, for a refusal message.
+fn comparison_spelling(op: &ComparisonOp) -> &'static str {
+    match op {
+        ComparisonOp::Eq => "=",
+        ComparisonOp::Lt => "<",
+        ComparisonOp::Gt => ">",
+        ComparisonOp::Le => "<=",
+        ComparisonOp::Ge => ">=",
+        ComparisonOp::In => "IN",
+        ComparisonOp::Ne => "!=",
+        ComparisonOp::Contains => "CONTAINS",
+        ComparisonOp::ContainsKey => "CONTAINS KEY",
+        ComparisonOp::SoundsLike => "SOUNDS LIKE",
+        ComparisonOp::Like => "LIKE",
+    }
+}
+
+/// The clustering values an UPDATE's or DELETE's WHERE clause fixes with `=`,
+/// in clustering order: the clustering-key prefix the write names.
+///
+/// Refuses any other restriction on a clustering column (a range, `IN`, a
+/// row-value tuple), and an `=` on a clustering column whose predecessor is
+/// unrestricted. Both used to be dropped silently: a DELETE of
+/// `c >= 1 AND c <= 2` kept no clustering value, became a PARTITION delete, and
+/// removed rows outside its range (t_caa4846c); an UPDATE wrote a row other than
+/// the one its WHERE clause described. Storage has no range tombstone to write,
+/// so the honest answer is a refusal that names the column.
+fn statement_clustering_values(
+    verb: &str,
+    where_clauses: &[WhereClause],
+    ck_names: &[String],
+    table_meta: &TableMetadata,
+    ks: &str,
+    schema: &Schema,
+) -> Result<Vec<CqlValue>, CqlError> {
+    let refuse = |column: &str, how: &str| {
+        CqlError::Invalid(format!(
+            "{verb} restricts clustering column '{column}' {how}: {verb} names rows only by `=` \
+             on a clustering-key prefix. Ferrosa has no range tombstone or multi-row write \
+             here, and widening it to the partition would touch rows outside the range. \
+             Name each row by its full key"
+        ))
+    };
+    for wc in where_clauses {
+        if let Some(columns) = wc.tuple_column_names() {
+            if let Some(column) = columns.iter().find(|c| ck_names.contains(c)) {
+                return Err(refuse(column, "inside a row-value tuple"));
+            }
+        } else if wc.op != ComparisonOp::Eq && ck_names.contains(&wc.column) {
+            return Err(refuse(
+                &wc.column,
+                &format!("with {}", comparison_spelling(&wc.op)),
+            ));
+        }
+    }
+    let mut values = Vec::with_capacity(ck_names.len());
+    let mut gap: Option<&str> = None;
+    for ck_name in ck_names {
+        let Some(wc) = where_clauses
+            .iter()
+            .find(|wc| wc.column == *ck_name && wc.op == ComparisonOp::Eq)
+        else {
+            gap.get_or_insert(ck_name.as_str());
+            continue;
+        };
+        if let Some(missing) = gap {
+            return Err(refuse(
+                ck_name,
+                &format!("with = while the earlier clustering column '{missing}' is unrestricted"),
+            ));
+        }
+        let cql_type = resolve_col_type(&table_meta.columns[ck_name].column_type, ks, schema)?;
+        values.push(bridge::term_to_cql_value(&wc.value, &cql_type)?);
+    }
+    Ok(values)
+}
+
 /// Materialize a DELETE statement into its key, row, and table ID without
 /// writing. Used by `route_logged_batch()` to collect mutations.
 fn materialize_delete(
@@ -12394,18 +12490,14 @@ fn materialize_delete(
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
-    let mut ck_values = Vec::new();
-    for ck_name in &ck_names {
-        for wc in &s.where_clauses {
-            if wc.column == *ck_name && wc.op == ComparisonOp::Eq {
-                let col_meta = &table_meta.columns[ck_name];
-                let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
-                let val = bridge::term_to_cql_value(&wc.value, &cql_type)?;
-                ck_values.push(val);
-                break;
-            }
-        }
-    }
+    let ck_values = statement_clustering_values(
+        "DELETE",
+        &s.where_clauses,
+        &ck_names,
+        table_meta,
+        ks,
+        &state.schema,
+    )?;
 
     let delete_columns: Vec<u16> = s
         .columns
@@ -21159,7 +21251,7 @@ mod tests {
         // path to `accord_list_cell_path(t, 0)`; a plain decode keeps the
         // coordinator-clock path. The difference proves the flag was set.
         let append = crate::parser::parse("UPDATE ks.t SET v = v + [7] WHERE k = 1").unwrap();
-        let w = build_transaction_write(&state, &ctx, &append).unwrap();
+        let w = build_transaction_write(&state, &ctx, &append, 1_791_437_153_001_234).unwrap();
         let rebound = Mutation::deserialize_from_rebinding_list_paths(&w.mutation, t).unwrap();
         let plain = Mutation::deserialize_from(&w.mutation).unwrap();
         let (_, list_rebound) = rebound.rows[0]
@@ -21186,7 +21278,7 @@ mod tests {
         // path exactly as a plain decode does (and would fail loud if flagged,
         // since a set<int> element path is not a 16-byte TimeUUID).
         let set_add = crate::parser::parse("UPDATE ks.t SET se = se + {9} WHERE k = 1").unwrap();
-        let w = build_transaction_write(&state, &ctx, &set_add).unwrap();
+        let w = build_transaction_write(&state, &ctx, &set_add, 1_791_437_153_001_234).unwrap();
         let set_rebound = Mutation::deserialize_from_rebinding_list_paths(&w.mutation, t).unwrap();
         let set_plain = Mutation::deserialize_from(&w.mutation).unwrap();
         let path_of = |m: &Mutation| {

@@ -475,6 +475,24 @@ impl TransactionRegistry {
         entry.txn.stage(write)
     }
 
+    /// The timestamp the next statement of an owned, open, not-yet-expired
+    /// transaction writes at (see [`CqlTransaction::claim_write_timestamp`]).
+    /// FAILS LOUD exactly like [`Self::stage`].
+    pub fn claim_write_timestamp(
+        &mut self,
+        id: CqlTxnId,
+        owner: &str,
+        now: Instant,
+        now_micros: i64,
+    ) -> Result<i64, CqlError> {
+        self.authorize(id, owner, now)?;
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .expect("entry present after a successful authorize");
+        Ok(entry.txn.claim_write_timestamp(now_micros))
+    }
+
     /// Poison an owned, open transaction after a statement failed inside it, so the
     /// next `COMMIT` fails loud rather than committing a partial write-set. Unknown
     /// or unowned ids are ignored (best-effort marking; the failing statement has

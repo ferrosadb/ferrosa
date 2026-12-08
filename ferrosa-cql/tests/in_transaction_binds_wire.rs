@@ -19,6 +19,11 @@
 //! defect lives in the opcode handlers, so an in-process `route_transactional`
 //! test (which takes a parsed, literal-only statement) cannot see it. Every
 //! assertion reads the VALUE back after COMMIT, not a row count or a void reply.
+//!
+//! The last section (t_caa4846c) holds what TrustStore's writes found next: a
+//! whole-value collection written in a transaction read back empty after a
+//! COMMIT that answered success, and the rest of that class (statement order on
+//! one row, range deletes, `USING TIMESTAMP`).
 
 #![cfg(feature = "test-util")]
 
@@ -288,6 +293,23 @@ fn read_type(cur: &mut &[u8]) -> u16 {
             let n = cur.get_u16() as usize;
             cur.advance(n);
         }
+        // UDT: keyspace, type name, then each field's name and type.
+        0x0030 => {
+            read_string(cur);
+            read_string(cur);
+            let fields = cur.get_u16();
+            for _ in 0..fields {
+                read_string(cur);
+                read_type(cur);
+            }
+        }
+        // Tuple: each element's type.
+        0x0031 => {
+            let elements = cur.get_u16();
+            for _ in 0..elements {
+                read_type(cur);
+            }
+        }
         _ => {}
     }
     id
@@ -439,10 +461,9 @@ const HOSTILE: &str = "it's'); DROP TABLE tx.acct; --";
 /// scoped statement reached the normal router (internal error)". It fails on
 /// the handler's behaviour, not on a symbol this change adds.
 ///
-/// The set is bound as an append (`tags = tags + ?`). A whole-value collection
-/// write inside a transaction is lost at COMMIT whether bound or literal; that
-/// is a separate defect in the commit path (t_caa4846c), held down by the parked
-/// red `in_transaction_collection_overwrite.rs.pending`.
+/// The set is bound as an append (`tags = tags + ?`). A bound whole-value set
+/// (`tags = ?`) is covered with the other overwrites in the t_caa4846c section
+/// below.
 #[tokio::test]
 async fn a_prepared_update_in_transaction_binds_its_values_and_commits() {
     let (_addr, _dir, mut conn) = server_with_zone().await;
@@ -917,4 +938,439 @@ async fn a_bound_limit_on_a_scoped_select_is_honoured() {
         "LIMIT ? bound to 2 returns exactly the first two rows"
     );
     conn.ok(&format!("ROLLBACK TRANSACTION '{id}'")).await;
+}
+
+// ── t_caa4846c: a whole-value write inside a transaction keeps its own order ─
+//
+// A statement's write carries more than one timestamp. A whole-value collection
+// write is a collection tombstone one microsecond before its elements
+// (`router.rs`, the `timestamp.saturating_sub(1)` sentinel), so the new
+// elements outlive the old ones. Two statements on one row in one transaction
+// are ordered by their own timestamps too. The Accord applier re-stamped every
+// cell of a committed write to the one agreed timestamp, so the tombstone tied
+// with the elements it was written to sit under, and a tie goes to the
+// tombstone: the COMMIT answered success and the collection read back empty.
+// Every assertion below reads back exactly the elements written, over a seeded
+// old value, so a stale element surviving is as red as a new one lost.
+
+/// A `list<text>` cell's elements, in list order.
+fn decode_text_list(cell: &[u8]) -> Vec<String> {
+    let mut cur = cell;
+    let n = cur.get_i32() as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = cur.get_i32() as usize;
+        out.push(String::from_utf8_lossy(&cur[..len]).to_string());
+        cur.advance(len);
+    }
+    out
+}
+
+/// A `map<text, text>` cell's entries, sorted by key.
+fn decode_text_map(cell: &[u8]) -> Vec<(String, String)> {
+    let mut cur = cell;
+    let n = cur.get_i32() as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let klen = cur.get_i32() as usize;
+        let k = String::from_utf8_lossy(&cur[..klen]).to_string();
+        cur.advance(klen);
+        let vlen = cur.get_i32() as usize;
+        let v = String::from_utf8_lossy(&cur[..vlen]).to_string();
+        cur.advance(vlen);
+        out.push((k, v));
+    }
+    out.sort();
+    out
+}
+
+/// A UDT cell's text fields in declaration order; `None` for a null field. A
+/// value may stop early: trailing fields it omits are null.
+fn decode_text_udt(cell: &[u8], fields: usize) -> Vec<Option<String>> {
+    let mut cur = cell;
+    let mut out = Vec::with_capacity(fields);
+    for _ in 0..fields {
+        if cur.is_empty() {
+            out.push(None);
+            continue;
+        }
+        let len = cur.get_i32();
+        if len < 0 {
+            out.push(None);
+            continue;
+        }
+        let len = len as usize;
+        out.push(Some(String::from_utf8_lossy(&cur[..len]).to_string()));
+        cur.advance(len);
+    }
+    out
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}
+
+/// Every row `cql` returns, read outside any transaction.
+async fn select(conn: &mut Conn, cql: &str) -> Vec<Vec<Option<Vec<u8>>>> {
+    let reply = conn.ok(cql).await;
+    assert_eq!(reply.kind(), KIND_ROWS, "{cql} returns rows");
+    decode_rows(&reply.body)
+}
+
+/// Row `k` with `tags = {'old1', 'old2'}` and `attrs = {'ok': 'ov'}`, written
+/// outside any transaction, so an overwrite has something to replace.
+async fn seed_collections(conn: &mut Conn, k: &str) {
+    conn.ok(&format!(
+        "INSERT INTO tx.acct (k, tags, attrs) VALUES ('{k}', {{'old1', 'old2'}}, {{'ok': 'ov'}})"
+    ))
+    .await;
+}
+
+/// RED before the fix, in all three forms: the COMMIT answered success and the
+/// overwritten set read back NULL, the elements shadowed by their own
+/// tombstone.
+#[tokio::test]
+async fn a_whole_value_set_and_map_written_in_a_transaction_read_back_exactly() {
+    let (_addr, _dir, mut conn) = server_with_zone().await;
+    conn.ok("ALTER TABLE tx.acct ADD attrs map<text, text>")
+        .await;
+
+    // Bound, IN TRANSACTION.
+    seed_collections(&mut conn, "b").await;
+    let id = conn.begin().await;
+    let plan = conn
+        .prepared(&format!(
+            "UPDATE tx.acct SET tags = ? WHERE k = ? IN TRANSACTION '{id}'"
+        ))
+        .await;
+    let staged = conn
+        .execute(&plan.id, &[text_set(&["owner", "admin"]), text("b")])
+        .await;
+    assert_eq!(staged.kind(), KIND_VOID, "stage the bound overwrite");
+    conn.ok(&format!("COMMIT TRANSACTION '{id}'")).await;
+    let row = conn.row("tags, attrs", "b").await.expect("row b");
+    assert_eq!(
+        decode_text_set(row[0].as_deref().expect("the bound set survives COMMIT")),
+        strings(&["admin", "owner"]),
+        "the bound set replaces the seeded one, exactly"
+    );
+    assert_eq!(
+        decode_text_map(row[1].as_deref().expect("the untouched map survives")),
+        pairs(&[("ok", "ov")])
+    );
+
+    // Literal set and map, IN TRANSACTION.
+    seed_collections(&mut conn, "e").await;
+    let id = conn.begin().await;
+    conn.ok(&format!(
+        "UPDATE tx.acct SET tags = {{'lit'}}, attrs = {{'k1': 'v1', 'k2': 'v2'}} \
+         WHERE k = 'e' IN TRANSACTION '{id}'"
+    ))
+    .await;
+    conn.ok(&format!("COMMIT TRANSACTION '{id}'")).await;
+    let row = conn.row("tags, attrs", "e").await.expect("row e");
+    assert_eq!(
+        decode_text_set(row[0].as_deref().expect("the literal set survives COMMIT")),
+        strings(&["lit"])
+    );
+    assert_eq!(
+        decode_text_map(row[1].as_deref().expect("the literal map survives COMMIT")),
+        pairs(&[("k1", "v1"), ("k2", "v2")])
+    );
+
+    // An INSERT IN TRANSACTION overwrites both too.
+    seed_collections(&mut conn, "i").await;
+    let id = conn.begin().await;
+    conn.ok(&format!(
+        "INSERT INTO tx.acct (k, tags, attrs) VALUES ('i', {{'ins'}}, {{'ik': 'iv'}}) \
+         IN TRANSACTION '{id}'"
+    ))
+    .await;
+    conn.ok(&format!("COMMIT TRANSACTION '{id}'")).await;
+    let row = conn.row("tags, attrs", "i").await.expect("row i");
+    assert_eq!(
+        decode_text_set(row[0].as_deref().expect("the inserted set survives COMMIT")),
+        strings(&["ins"])
+    );
+    assert_eq!(
+        decode_text_map(row[1].as_deref().expect("the inserted map survives COMMIT")),
+        pairs(&[("ik", "iv")])
+    );
+
+    // Block form.
+    seed_collections(&mut conn, "g").await;
+    conn.ok("BEGIN TRANSACTION; \
+         UPDATE tx.acct SET tags = {'blk'}, attrs = {'bk': 'bv'} WHERE k = 'g'; \
+         COMMIT TRANSACTION;")
+        .await;
+    let row = conn.row("tags, attrs", "g").await.expect("row g");
+    assert_eq!(
+        decode_text_set(
+            row[0]
+                .as_deref()
+                .expect("the block-form set survives COMMIT")
+        ),
+        strings(&["blk"])
+    );
+    assert_eq!(
+        decode_text_map(
+            row[1]
+                .as_deref()
+                .expect("the block-form map survives COMMIT")
+        ),
+        pairs(&[("bk", "bv")])
+    );
+}
+
+/// A whole-value list overwrite is the same tombstone-under-elements shape.
+#[tokio::test]
+async fn a_whole_value_list_written_in_a_transaction_reads_back_exactly() {
+    let (_addr, _dir, mut conn) = server_with_zone().await;
+    conn.ok("ALTER TABLE tx.acct ADD steps list<text>").await;
+    conn.ok("INSERT INTO tx.acct (k, steps) VALUES ('l', ['x', 'y', 'z'])")
+        .await;
+
+    let id = conn.begin().await;
+    conn.ok(&format!(
+        "UPDATE tx.acct SET steps = ['a', 'b'] WHERE k = 'l' IN TRANSACTION '{id}'"
+    ))
+    .await;
+    conn.ok(&format!("COMMIT TRANSACTION '{id}'")).await;
+
+    let row = conn.row("steps", "l").await.expect("row l");
+    assert_eq!(
+        decode_text_list(row[0].as_deref().expect("the list survives COMMIT")),
+        strings(&["a", "b"]),
+        "the list replaces the seeded one, exactly and in order"
+    );
+}
+
+/// A whole-value write of a non-frozen UDT replaces every field: one the new
+/// value leaves out reads back null, not the seeded value.
+#[tokio::test]
+async fn a_whole_value_udt_written_in_a_transaction_reads_back_exactly() {
+    let (_addr, _dir, mut conn) = server_with_zone().await;
+    conn.ok("CREATE TYPE tx.addr (street text, city text)")
+        .await;
+    conn.ok("ALTER TABLE tx.acct ADD home addr").await;
+    conn.ok("INSERT INTO tx.acct (k, home) VALUES ('u', {street: 's0', city: 'c0'})")
+        .await;
+
+    let id = conn.begin().await;
+    conn.ok(&format!(
+        "UPDATE tx.acct SET home = {{street: 's1'}} WHERE k = 'u' IN TRANSACTION '{id}'"
+    ))
+    .await;
+    conn.ok(&format!("COMMIT TRANSACTION '{id}'")).await;
+
+    let row = conn.row("home", "u").await.expect("row u");
+    assert_eq!(
+        decode_text_udt(row[0].as_deref().expect("the UDT survives COMMIT"), 2),
+        vec![Some("s1".to_string()), None],
+        "the UDT replaces the seeded one: street written, city cleared"
+    );
+}
+
+/// Two statements on one row are ordered as the client sent them. A DELETE
+/// then an INSERT leaves the inserted row; an INSERT then a DELETE leaves none.
+#[tokio::test]
+async fn delete_then_insert_of_one_row_in_a_transaction_keeps_the_insert() {
+    let (_addr, _dir, mut conn) = server_with_zone().await;
+
+    let id = conn.begin().await;
+    conn.ok(&format!(
+        "DELETE FROM tx.acct WHERE k = 'a' IN TRANSACTION '{id}'"
+    ))
+    .await;
+    conn.ok(&format!(
+        "INSERT INTO tx.acct (k, revision, note) VALUES ('a', 2, 'reborn') IN TRANSACTION '{id}'"
+    ))
+    .await;
+    conn.ok(&format!("COMMIT TRANSACTION '{id}'")).await;
+    let row = conn
+        .row("revision, note", "a")
+        .await
+        .expect("the INSERT after the DELETE leaves the row");
+    assert_eq!(as_bigint(&row[0]), 2);
+    assert_eq!(as_text(&row[1]), "reborn");
+
+    // The reverse order, in block form: the row ends deleted.
+    conn.ok("INSERT INTO tx.acct (k, revision, note) VALUES ('r', 1, 'seed')")
+        .await;
+    conn.ok("BEGIN TRANSACTION; \
+         INSERT INTO tx.acct (k, revision, note) VALUES ('r', 2, 'doomed'); \
+         DELETE FROM tx.acct WHERE k = 'r'; \
+         COMMIT TRANSACTION;")
+        .await;
+    assert!(
+        conn.row("revision, note", "r").await.is_none(),
+        "a DELETE after the INSERT leaves no row"
+    );
+}
+
+/// The `(c, v)` rows of partition `p` in `tx.events`, in clustering order.
+async fn events(conn: &mut Conn, p: &str) -> Vec<(i32, String)> {
+    select(conn, &format!("SELECT c, v FROM tx.events WHERE p = '{p}'"))
+        .await
+        .iter()
+        .map(|r| {
+            let c = i32::from_be_bytes(r[0].as_deref().expect("c").try_into().expect("int"));
+            (c, as_text(&r[1]))
+        })
+        .collect()
+}
+
+/// A partition DELETE followed by a write into that partition: the rows the
+/// DELETE covered are gone and the write after it lands.
+#[tokio::test]
+async fn a_partition_delete_then_a_write_in_a_transaction_keeps_the_write() {
+    let (_addr, _dir, mut conn) = server_with_zone().await;
+    conn.ok("CREATE TABLE tx.events (p text, c int, v text, PRIMARY KEY (p, c))")
+        .await;
+    for c in [1, 2] {
+        conn.ok(&format!(
+            "INSERT INTO tx.events (p, c, v) VALUES ('p1', {c}, 'old')"
+        ))
+        .await;
+    }
+
+    let id = conn.begin().await;
+    conn.ok(&format!(
+        "DELETE FROM tx.events WHERE p = 'p1' IN TRANSACTION '{id}'"
+    ))
+    .await;
+    conn.ok(&format!(
+        "INSERT INTO tx.events (p, c, v) VALUES ('p1', 3, 'new') IN TRANSACTION '{id}'"
+    ))
+    .await;
+    conn.ok(&format!("COMMIT TRANSACTION '{id}'")).await;
+    assert_eq!(
+        events(&mut conn, "p1").await,
+        vec![(3, "new".to_string())],
+        "the partition DELETE removed c=1 and c=2, and the write after it landed"
+    );
+
+    // The reverse order: the write, then the partition DELETE, leaves nothing.
+    conn.ok("BEGIN TRANSACTION; \
+         INSERT INTO tx.events (p, c, v) VALUES ('p1', 4, 'doomed'); \
+         DELETE FROM tx.events WHERE p = 'p1'; \
+         COMMIT TRANSACTION;")
+        .await;
+    assert_eq!(
+        events(&mut conn, "p1").await,
+        Vec::<(i32, String)>::new(),
+        "a partition DELETE after the write leaves the partition empty"
+    );
+}
+
+/// A DELETE that restricts a clustering column by a range or by IN removed the
+/// WHOLE partition: the clustering restriction was read only for `=`, so a
+/// range left no clustering values and the delete became a partition delete.
+/// Row c=3, outside `c >= 1 AND c <= 2`, was lost. An UPDATE read its
+/// clustering key the same way. Storage has no range tombstone to write, so
+/// such a statement is refused by name, in a transaction and outside one, and
+/// every row survives unchanged.
+#[tokio::test]
+async fn a_range_or_in_delete_is_refused_and_removes_nothing() {
+    let (addr, _dir, mut conn) = server_with_zone().await;
+    conn.ok("CREATE TABLE tx.events (p text, c int, v text, PRIMARY KEY (p, c))")
+        .await;
+    for c in [1, 2, 3] {
+        conn.ok(&format!(
+            "INSERT INTO tx.events (p, c, v) VALUES ('p2', {c}, 'old')"
+        ))
+        .await;
+    }
+    let all_old = vec![
+        (1, "old".to_string()),
+        (2, "old".to_string()),
+        (3, "old".to_string()),
+    ];
+
+    let id = conn.begin().await;
+    let reply = conn
+        .query(&format!(
+            "DELETE FROM tx.events WHERE p = 'p2' AND c >= 1 AND c <= 2 IN TRANSACTION '{id}'"
+        ))
+        .await;
+    let error = reply.expect_error("a range DELETE IN TRANSACTION");
+    assert!(
+        error.contains("clustering column 'c'"),
+        "the refusal names the restricted clustering column: {error}"
+    );
+    conn.query(&format!("ROLLBACK TRANSACTION '{id}'")).await;
+
+    for cql in [
+        "DELETE FROM tx.events WHERE p = 'p2' AND c >= 1 AND c <= 2",
+        "DELETE FROM tx.events WHERE p = 'p2' AND c IN (1, 2)",
+        "DELETE FROM tx.events WHERE p = 'p2' AND c > 2",
+        "UPDATE tx.events SET v = 'wide' WHERE p = 'p2' AND c >= 1",
+        "UPDATE tx.events SET v = 'wide' WHERE p = 'p2' AND c IN (1, 2)",
+    ] {
+        let error = conn.query(cql).await.expect_error(cql);
+        assert!(
+            error.contains("clustering column 'c'"),
+            "{cql}: the refusal names the restricted clustering column: {error}"
+        );
+    }
+
+    let mut reader = Conn::open(addr).await;
+    assert_eq!(
+        events(&mut reader, "p2").await,
+        all_old,
+        "no refused DELETE removed any row"
+    );
+}
+
+/// A transaction's writes take the timestamp the transaction commits at, so a
+/// client `USING TIMESTAMP` cannot be honoured inside one. Re-stamping it
+/// silently would answer success for a write that does not carry the timestamp
+/// the client asked for. It is refused by name, and nothing is written.
+#[tokio::test]
+async fn using_timestamp_inside_a_transaction_is_refused_and_writes_nothing() {
+    let (addr, _dir, mut conn) = server_with_zone().await;
+
+    let id = conn.begin().await;
+    let reply = conn
+        .query(&format!(
+            "UPDATE tx.acct USING TIMESTAMP 1000 SET note = 'stamped' WHERE k = 'a' \
+             IN TRANSACTION '{id}'"
+        ))
+        .await;
+    let error = reply.expect_error("USING TIMESTAMP IN TRANSACTION");
+    assert!(
+        error.contains("USING TIMESTAMP") && error.contains("transaction"),
+        "the refusal names USING TIMESTAMP and the transaction: {error}"
+    );
+    let commit = conn.query(&format!("COMMIT TRANSACTION '{id}'")).await;
+    commit.expect_error("a COMMIT after a refused statement");
+
+    let reply = conn
+        .query(
+            "BEGIN TRANSACTION; \
+             INSERT INTO tx.acct (k, note) VALUES ('t', 'stamped') USING TIMESTAMP 1000; \
+             COMMIT TRANSACTION;",
+        )
+        .await;
+    let error = reply.expect_error("USING TIMESTAMP in a BEGIN block");
+    assert!(
+        error.contains("USING TIMESTAMP"),
+        "the block-form refusal names USING TIMESTAMP: {error}"
+    );
+
+    // Read on a fresh connection: the block's BEGIN may still bind this one.
+    let mut reader = Conn::open(addr).await;
+    let row = reader.row("note", "a").await.expect("row a");
+    assert_eq!(as_text(&row[0]), "seed", "the refused UPDATE wrote nothing");
+    assert!(
+        reader.row("note", "t").await.is_none(),
+        "the refused INSERT wrote nothing"
+    );
 }
