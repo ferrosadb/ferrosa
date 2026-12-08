@@ -105,6 +105,18 @@ def classes_of(record: dict) -> tuple[dict[str, int], dict[str, list[str]]]:
     sorry = record.get("sorry_declarations") or 0
     if sorry:
         counts["sorry.declaration"] = sorry
+        # The declarations' names, so a re-pin can say which `sorry` became a boundary
+        # model and which was closed (repin_diff).
+        if record.get("sorry_names"):
+            where["sorry.declaration"] = [str(n) for n in record["sorry_names"]]
+
+    # Boundary models are opaque by design: counted, gated, and never a closed `sorry`.
+    models = record.get("boundary_models")
+    boundary = len(models) if models is not None else (record.get("boundary") or 0)
+    if boundary:
+        counts["boundary.model"] = boundary
+        if models:
+            where["boundary.model"] = [str(n) for n in models]
 
     stage = record.get("stage")
     if stage == "aeneas-crash":
@@ -174,15 +186,15 @@ def merge_record(row: dict, path: Path) -> dict:
         detail = {}
     same_run = bool(detail) and detail.get("lean_errors") == meas.get("lean_errors")
     rec = dict(detail) if same_run else {}
-    for key in ("stage", "translation_errors", "lean_errors", "seconds"):
+    for key in ("stage", "translation_errors", "lean_errors", "boundary", "seconds"):
         if key in meas:
             rec[key] = meas[key]
     # `state.json` names the hole count `sorry`; the record names it `sorry_declarations`.
     if meas.get("sorry") is not None:
         rec["sorry_declarations"] = meas["sorry"]
     if not same_run:
-        rec.pop("errors", None)
-        rec.pop("translation_messages", None)
+        for key in ("errors", "translation_messages", "sorry_names", "boundary_models"):
+            rec.pop(key, None)
     return rec
 
 
@@ -522,6 +534,106 @@ def class_diffs(where: str, base: dict, now: dict) -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------- re-pin
+
+
+SORRY = "sorry.declaration"
+BOUNDARY = "boundary.model"
+
+
+def units(entry: dict, crate: str) -> dict[str, dict]:
+    """The measured units of a baseline or record entry: its modules, or the crate itself."""
+    if str(entry.get("scope", "")).startswith("modules"):
+        return {f"{crate}::{m}": e for m, e in sorted((entry.get("modules") or {}).items())}
+    return {crate: entry}
+
+
+def unit_moves(where: str, base: dict, now: dict) -> tuple[list[str], list[str]]:
+    """(report, failures) for one unit across a re-pin: where each `sorry` went, by name.
+
+    A re-pin may lower `sorry` two ways. A boundary model takes over an item that was a
+    `sorry` stub (a move: the item is still unproven, it is just opaque on purpose now), or a
+    value model or a translator fix makes it elaborate (a close). Both are reported by name.
+    Anything else fails:
+    * a `sorry` name that was not there before (growth),
+    * a boundary model that was not a `sorry` before (a model replacing something that already
+      elaborated would lower the proof, not the gap),
+    * a `sorry` count that dropped while the old side has no names to account for it.
+    """
+    report: list[str] = []
+    fail: list[str] = []
+    b_cls, n_cls = base.get("classes") or {}, now.get("classes") or {}
+    b_inst, n_inst = base.get("instances") or {}, now.get("instances") or {}
+    old_n, new_n = b_cls.get(SORRY, 0), n_cls.get(SORRY, 0)
+    old_names, new_names = set(b_inst.get(SORRY, [])), set(n_inst.get(SORRY, []))
+    old_models, new_models = set(b_inst.get(BOUNDARY, [])), set(n_inst.get(BOUNDARY, []))
+
+    if old_n and not old_names:
+        fail.append(f"FAIL re-pin: {where} has {old_n} sorry in the baseline but no names; "
+                    f"re-record it under the old pin with this report first")
+        return report, fail
+    if new_n and not new_names:
+        fail.append(f"FAIL re-pin: {where} has {new_n} sorry now but no names")
+        return report, fail
+    if n_cls.get(BOUNDARY, 0) and not new_models:
+        fail.append(f"FAIL re-pin: {where} counts {n_cls[BOUNDARY]} boundary models "
+                    f"but names none")
+        return report, fail
+
+    gone = old_names - new_names
+    moved = sorted(gone & (new_models - old_models))
+    closed = sorted(gone - set(moved))
+    appeared = sorted(new_names - old_names)
+    unearned = sorted((new_models - old_models) - old_names)
+
+    if new_n > old_n or appeared:
+        fail.append(f"FAIL re-pin: {where} sorry {old_n} -> {new_n}; new: "
+                    + (", ".join(appeared[:20]) or "(same names, more of them)"))
+    if unearned:
+        fail.append(f"FAIL re-pin: {where} boundary models that were not sorry under the old "
+                    f"pin: {', '.join(unearned[:20])}")
+    if old_n != new_n or moved or closed:
+        report.append(f"{where}: sorry {old_n} -> {new_n}: {len(moved)} moved to boundary, "
+                      f"{len(closed)} closed")
+        report += [f"    -> boundary  {n}" for n in moved]
+        report += [f"    -> closed    {n}" for n in closed]
+    return report, fail
+
+
+def repin_diff(baseline: dict, fresh: dict[str, dict],
+               skip: set[str] | None = None) -> tuple[list[str], list[str]]:
+    """(report, failures) between a baseline under the old pin and records under a new one.
+
+    Every class except `sorry` and `boundary` is held to the ordinary ratchet: nothing may
+    grow across the re-pin. `sorry` and `boundary` are accounted for by name, per unit, in
+    unit_moves.
+    """
+    growth, _, _ = compare(baseline, fresh, skip=skip)
+    fail = [g for g in growth if f" {BOUNDARY} " not in g and f" {SORRY} " not in g]
+    report: list[str] = []
+    for crate, base in sorted((baseline.get("crates") or {}).items()):
+        now = fresh.get(crate)
+        if (skip and crate in skip) or now is None or outcome(base) != outcome(now):
+            continue                    # compare() already failed or noted these
+        now_units = units(now, crate)
+        for where, ubase in units(base, crate).items():
+            unow = now_units.get(where)
+            if unow is None or not (ubase.get("concluded", True) and unow.get("concluded", True)):
+                continue
+            r, f = unit_moves(where, ubase, unow)
+            report += r
+            fail += f
+    return report, fail
+
+
+def pin_changed(old: dict, new: dict) -> bool:
+    """Whether two toolchains differ in any translator commit (aeneas, charon or Lean)."""
+    def commits(tc: dict) -> tuple:
+        pin = as_pin(tc)
+        return tuple((pin.get(k) or {}).get("commit") for k in ("aeneas", "charon", "lean"))
+    return commits(old or {}) != commits(new or {})
+
+
 def load_scope(path: Path) -> dict[str, str]:
     """Crates deliberately outside the CI ceiling, with the reason, from ratchet-scope.txt.
 
@@ -577,9 +689,11 @@ def headline(baseline: dict) -> str:
     thousands of holes and makes neither number mean anything.
     """
     classes = totals(baseline)
-    reds = sum(n for k, n in classes.items() if not k.startswith("sorry."))
+    reds = sum(n for k, n in classes.items() if not k.startswith(("sorry.", "boundary.")))
     holes = sum(n for k, n in classes.items() if k.startswith("sorry."))
-    return f"{reds} reds across {len(baseline.get('crates') or {})} crates, {holes} sorry holes"
+    models = sum(n for k, n in classes.items() if k.startswith("boundary."))
+    return (f"{reds} reds across {len(baseline.get('crates') or {})} crates, {holes} sorry holes, "
+            f"{models} boundary models")
 
 
 def load(path: Path) -> dict:
@@ -737,7 +851,22 @@ def cmd_update(args) -> int:
     skipped = sorted(c for c in records if (not only or c in only)
                      and not records[c].get("concluded"))
 
-    if old is not None:
+    if old is not None and pin_changed(old.get("toolchain") or {}, toolchain or {}):
+        # A re-pin. The old counts were made by another translator, so the ordinary ratchet
+        # does not apply as is: boundary models are new, and every `sorry` they took over has
+        # to be shown as a move, by name, not as a close.
+        report, failures = repin_diff(old, records, skip=set(scope))
+        print(f"re-pin: {describe_toolchain(old.get('toolchain') or {})} -> "
+              f"{describe_toolchain(toolchain or {})}")
+        for line in report:
+            print(line)
+        if failures:
+            for line in failures:
+                print(line)
+            print("lean-gap-ratchet: refusing to record a re-pin baseline that grows a class "
+                  "or cannot account for a sorry by name")
+            return 1
+    elif old is not None:
         growth, shrink, _ = compare(old, records, only, skip=set(scope))
         # A crate leaving the measurable set is not "growth to accept": it is a crate with
         # no ceiling any more, and recording it would silently drop it from the ratchet.
@@ -768,6 +897,18 @@ def cmd_update(args) -> int:
         print(f"not recorded (did not conclude, so they have no ceiling to hold): "
               f"{', '.join(skipped)}")
     return 0
+
+
+def cmd_repin_diff(args) -> int:
+    """Print the per-unit `sorry` -> boundary moves and closes; fail as `update` would."""
+    baseline = load(Path(args.baseline))
+    records = read_records(Path(args.inventory))
+    report, failures = repin_diff(baseline, records, skip=set(load_scope(Path(args.scope))))
+    for line in report + failures:
+        print(line)
+    if not report and not failures:
+        print("no sorry moved or closed")
+    return 1 if failures else 0
 
 
 def cmd_list(args) -> int:
@@ -820,6 +961,10 @@ def main() -> int:
 
     d = sub.add_parser("show", help="summarise the baseline")
     d.set_defaults(func=cmd_show)
+
+    e = sub.add_parser("repin-diff",
+                       help="where each sorry went between the baseline's pin and the records'")
+    e.set_defaults(func=cmd_repin_diff)
 
     args = ap.parse_args()
     inventory = Path(args.inventory)

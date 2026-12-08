@@ -59,6 +59,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lean_gap_boundary as boundary  # noqa: E402  (a sibling script, not an installed package)
 import lean_gap_tracing_shim as shim  # noqa: E402  (a sibling script, not an installed package)
 
 REPO = Path(__file__).resolve().parent.parent
@@ -500,9 +501,27 @@ def elaborate(lean_file: Path) -> dict:
             errors.append({"location": f"{Path(m.group(1)).name}:{m.group(2)}:{m.group(3)}",
                            "kind": m.group(4), "message": m.group(5)[:300]})
     warns = out.count("declaration uses `sorry`")
+    text = lean_file.read_text()
+    # Names, not only counts: a re-pin has to show which `sorry` became a boundary model
+    # and which was closed (see scripts/lean_gap_boundary.py).
+    sorry_names = boundary.sorry_owners(text, out)
+    if len(sorry_names) != warns:
+        return {"stage": "elaboration", "lean_errors": None, "sorry_declarations": None,
+                "compiled": False,
+                "error": f"{warns} sorry warnings but {len(sorry_names)} were attributed; "
+                         f"the warning format changed"}
+    try:
+        manifest = boundary.load_manifest(Path(LEAN_PKG))
+    except ValueError as err:
+        return {"stage": "boundary-manifest", "lean_errors": None, "sorry_declarations": None,
+                "compiled": False, "error": str(err)}
     # [lake] exits non-zero on warnings in some configurations; the errors themselves are the
     # verdict, so do not let the exit status override a clean parse.
     return {"lean_errors": len(errors), "errors": errors[:200], "sorry_declarations": warns,
+            "sorry_names": sorry_names,
+            "boundary_models": boundary.referenced(text, manifest or []),
+            # None says this Aeneas declares no boundary models, so zero is the real count.
+            "boundary_manifest": str(Path(LEAN_PKG) / boundary.MANIFEST) if manifest else None,
             "compiled": not errors}
 
 
@@ -546,6 +565,7 @@ def main() -> int:
     ok = rec.get("compiled", False)
     print(f"{crate}: translation_errors={rec.get('translation_errors', '?')} "
           f"lean_errors={rec.get('lean_errors', '?')} sorry={rec.get('sorry_declarations', '?')} "
+          f"boundary={len(rec['boundary_models']) if 'boundary_models' in rec else '?'} "
           f"-> {'OK' if ok else 'GAPS'}  ({out})")
     if rec.get("error"):
         print("  " + str(rec["error"])[:400])

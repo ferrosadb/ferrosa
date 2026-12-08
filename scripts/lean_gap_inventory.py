@@ -455,6 +455,9 @@ def run_report(crate: str, prefix: str | None, budget: int, work_log: Path,
         "translation_errors": data.get("translation_errors") if measured else None,
         "lean_errors": data.get("lean_errors") if measured else None,
         "sorry": data.get("sorry_declarations") if measured else None,
+        # Boundary models: opaque by design, counted apart from `sorry` (lean_gap_boundary.py).
+        "boundary": (len(data["boundary_models"])
+                     if measured and data.get("boundary_models") is not None else None),
         "seconds": secs,
     }
     work_log.write_text(json.dumps(row))
@@ -482,6 +485,7 @@ def coverage_row(rows: dict[str, dict], crate_level: str) -> dict:
         "translation_errors": None,
         "lean_errors": None,
         "sorry": None,
+        "boundary": None,
         "seconds": sum(r.get("seconds") or 0 for r in rows.values()),
         "crate_level": crate_level,
         "modules": rows,
@@ -575,7 +579,8 @@ def measure_modules(crate: str, crates: dict[str, dict], whole: dict,
         on_crate_level(whole.get("stage"))
     if not mods:
         return {"scope": "none", "stage": "no_module", "translation_errors": None,
-                "lean_errors": None, "sorry": None, "seconds": whole.get("seconds", 0),
+                "lean_errors": None, "sorry": None, "boundary": None,
+                "seconds": whole.get("seconds", 0),
                 "crate_level": whole["stage"]}
     rows: dict[str, dict] = dict(prior or {})
     for i, mod in enumerate(mods, 1):
@@ -590,7 +595,8 @@ def measure_modules(crate: str, crates: dict[str, dict], whole: dict,
         row["scope"] = f"module {mod}"
         rows[mod] = row
         print(f"      -> {row['stage']} transl={row.get('translation_errors')} "
-              f"lean={row.get('lean_errors')} sorry={row.get('sorry')} {row.get('seconds')}s",
+              f"lean={row.get('lean_errors')} sorry={row.get('sorry')} "
+                  f"boundary={row.get('boundary')} {row.get('seconds')}s",
               flush=True)
         if on_row is not None:
             on_row(mod, row)
@@ -665,7 +671,8 @@ def measure(crate: str, crates: dict[str, dict], sample: bool = False,
     mod = sample_module(crates[crate]["dir"])
     if mod is None:
         return {"scope": "none", "stage": "no_module", "translation_errors": None,
-                "lean_errors": None, "sorry": None, "seconds": whole["seconds"]}
+                "lean_errors": None, "sorry": None, "boundary": None,
+                "seconds": whole["seconds"]}
     row = run_report(crate, f"{ident}::{mod}::*", MODULE_BUDGET,
                      Path(tempfile.gettempdir()) / f"mod-{crate}.json")
     row["scope"] = f"module {mod}"
@@ -696,7 +703,8 @@ def render(crates: dict[str, dict], order: list[str], state: dict) -> None:
         scope = m.get("scope", "-")
         rows.append(
             f"| {name} | {mark} | {scope} | {stage} | {m.get('translation_errors', '-')} "
-            f"| {m.get('lean_errors', '-')} | {m.get('sorry', '-')} | {m.get('seconds', '-')} "
+            f"| {m.get('lean_errors', '-')} | {m.get('sorry', '-')} | {m.get('boundary', '-')} "
+            f"| {m.get('seconds', '-')} "
             f"| {rec.get('measured_at', '-')} |")
         lines.append("")  # placeholder, mermaid already emitted
 
@@ -715,8 +723,8 @@ def render(crates: dict[str, dict], order: list[str], state: dict) -> None:
           "toolchain -- and whenever its last row did not measure the crate end to end. `scope` says",
           "which unit the numbers describe, so a module row is never read as a crate row.", "",
           "## Checklist", ""] + checklist + ["", "## Results", "",
-          "| crate | ok | scope | stage | transl | lean | sorry | s | measured |",
-          "|---|---|---|---|---|---|---|---|---|"] + rows + ["", "## Dependency order", ""] + lines
+          "| crate | ok | scope | stage | transl | lean | sorry | boundary | s | measured |",
+          "|---|---|---|---|---|---|---|---|---|---|"] + rows + ["", "## Dependency order", ""] + lines
     DAG_MD.write_text("\n".join(md) + "\n")
     DAG_JSON.write_text(json.dumps(
         {"order": order, "edges": {n: [d for d in crates[n]["deps"] if d in crates] for n in order},
@@ -903,7 +911,8 @@ def main() -> int:
             "measurement": row,
         }
         print(f"    -> {row.get('scope')} {row['stage']} transl={row.get('translation_errors')} "
-              f"lean={row.get('lean_errors')} sorry={row.get('sorry')} {row.get('seconds')}s", flush=True)
+              f"lean={row.get('lean_errors')} sorry={row.get('sorry')} "
+                  f"boundary={row.get('boundary')} {row.get('seconds')}s", flush=True)
         state["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         persist(name)
         render(crates, order, state)
