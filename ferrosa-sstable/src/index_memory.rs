@@ -22,7 +22,7 @@ const CONTROL_FILE_BUFFER_BYTES: u64 = 64 * 1024;
 /// indexing and arithmetic instead of the `FromStr` machinery it has no model for. Every
 /// helper below keeps to one loop over indices and returns no borrow, which is the shape
 /// Aeneas translates.
-fn parse_decimal_u64(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn parse_decimal_u64(bytes: &[u8]) -> Option<u64> {
     parse_decimal_range(bytes, 0, bytes.len())
 }
 
