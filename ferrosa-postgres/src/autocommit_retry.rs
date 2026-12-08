@@ -43,10 +43,19 @@ pub(crate) const SNAPSHOT_EXPIRED: &str = "PostgreSQL transaction snapshot expir
 /// executions; twenty keeps the tail far from the cap while bounding the worst case to
 /// about two seconds of backoff.
 pub(crate) const MAX_ATTEMPTS: u32 = 20;
-/// The first backoff's upper bound; each further retry doubles it.
-const BASE_BACKOFF: Duration = Duration::from_millis(2);
-/// No single backoff exceeds this.
-const MAX_BACKOFF: Duration = Duration::from_millis(100);
+/// The first backoff's upper bound, in milliseconds; each further retry doubles it.
+///
+/// The backoff is computed in whole milliseconds because that is the resolution
+/// `tokio::time::sleep` has: its timer wheel rounds a sub-millisecond pause up to the
+/// next millisecond, so a finer draw changes nothing about when the retry runs.
+/// Integer milliseconds also keep this module inside what the Lean extraction
+/// (specs/lean/gaps) models: `Duration` arithmetic, `f64` scaling and `Iterator::nth`
+/// each cost the crate an opaque `sorry` declaration per type that implements them.
+const BASE_BACKOFF_MS: u64 = 2;
+/// No single backoff exceeds this many milliseconds.
+const MAX_BACKOFF_MS: u64 = 100;
+/// The longest statement prefix, in characters, a log line carries.
+const LOGGED_STATEMENT_CHARS: usize = 200;
 
 static RETRIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static RECOVERED_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -137,39 +146,62 @@ impl AutocommitRetry {
 
     /// Wait before the next execution: full jitter over an exponentially growing bound.
     pub(crate) async fn backoff(&self) {
-        tokio::time::sleep(backoff_for(self.attempt, jitter())).await;
+        tokio::time::sleep(Duration::from_millis(backoff_ms(self.attempt, jitter()))).await;
     }
 }
 
-/// The pause before execution `attempt` (2-based), for a jitter draw in `[0, 1)`.
-fn backoff_for(attempt: u32, jitter: f64) -> Duration {
-    debug_assert!((0.0..1.0).contains(&jitter));
+/// The upper bound, in milliseconds, of the pause before execution `attempt` (2-based).
+fn backoff_bound_ms(attempt: u32) -> u64 {
     let doublings = attempt.saturating_sub(2).min(16);
-    let bound = BASE_BACKOFF
-        .saturating_mul(1u32 << doublings)
-        .min(MAX_BACKOFF);
-    bound.mul_f64(jitter)
+    let bound = BASE_BACKOFF_MS << doublings;
+    if bound > MAX_BACKOFF_MS {
+        MAX_BACKOFF_MS
+    } else {
+        bound
+    }
 }
 
-/// A draw in `[0, 1)` from OS randomness; a failed draw is logged and pauses the full
-/// bound (the safe direction: less contention, never a busy retry).
-fn jitter() -> f64 {
+/// The pause, in milliseconds, before execution `attempt` (2-based): full jitter, a
+/// uniform draw over `0..=bound`. `None` is a failed randomness draw, which pauses the
+/// full bound (the safe direction: less contention, never a busy retry).
+fn backoff_ms(attempt: u32, draw: Option<u64>) -> u64 {
+    let bound = backoff_bound_ms(attempt);
+    match draw {
+        Some(random) => random % (bound + 1),
+        None => bound,
+    }
+}
+
+/// A uniform `u64` from OS randomness, or `None` (logged) when the OS has none to give.
+fn jitter() -> Option<u64> {
     let mut bytes = [0u8; 8];
     match getrandom::fill(&mut bytes) {
-        Ok(()) => (u64::from_le_bytes(bytes) >> 11) as f64 / (1u64 << 53) as f64,
+        Ok(()) => Some(u64::from_le_bytes(bytes)),
         Err(error) => {
             tracing::warn!(%error, "no randomness for the autocommit retry backoff; using the full bound");
-            1.0 - f64::EPSILON
+            None
         }
     }
 }
 
+/// The first [`LOGGED_STATEMENT_CHARS`] characters of `statement`.
+///
+/// Counts UTF-8 lead bytes (every byte that is not `0b10xx_xxxx`), so the cut always
+/// lands on a character boundary and the slice cannot panic.
 fn truncate(statement: &str) -> &str {
-    let end = statement
-        .char_indices()
-        .nth(200)
-        .map_or(statement.len(), |(i, _)| i);
-    &statement[..end]
+    let bytes = statement.as_bytes();
+    let mut chars = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] & 0xC0 != 0x80 {
+            if chars == LOGGED_STATEMENT_CHARS {
+                return &statement[..i];
+            }
+            chars += 1;
+        }
+        i += 1;
+    }
+    statement
 }
 
 /// Append the autocommit re-execution counters in Prometheus text format.
@@ -258,12 +290,46 @@ mod tests {
 
     #[test]
     fn the_backoff_grows_and_is_capped() {
-        assert_eq!(backoff_for(2, 0.0), Duration::ZERO);
-        assert!(backoff_for(2, 0.999) <= BASE_BACKOFF);
-        assert!(backoff_for(3, 0.999) <= BASE_BACKOFF * 2);
-        assert!(backoff_for(3, 0.999) > BASE_BACKOFF);
-        assert!(backoff_for(40, 0.999) <= MAX_BACKOFF);
-        let draw = jitter();
-        assert!((0.0..1.0).contains(&draw));
+        assert_eq!(backoff_bound_ms(2), BASE_BACKOFF_MS);
+        assert_eq!(backoff_bound_ms(3), BASE_BACKOFF_MS * 2);
+        assert_eq!(backoff_bound_ms(4), BASE_BACKOFF_MS * 4);
+        assert_eq!(backoff_bound_ms(40), MAX_BACKOFF_MS);
+        assert_eq!(backoff_bound_ms(u32::MAX), MAX_BACKOFF_MS);
+        assert_eq!(backoff_ms(2, Some(0)), 0);
+        assert_eq!(
+            backoff_ms(3, Some(BASE_BACKOFF_MS * 2)),
+            BASE_BACKOFF_MS * 2
+        );
+        // Full jitter covers the whole range, and never exceeds the bound.
+        for random in [0, 1, 7, 99, 100, 101, u64::MAX] {
+            assert!(backoff_ms(40, Some(random)) <= MAX_BACKOFF_MS);
+            assert!(backoff_ms(3, Some(random)) <= BASE_BACKOFF_MS * 2);
+        }
+        assert_eq!(backoff_ms(3, Some(5)), 5 % (BASE_BACKOFF_MS * 2 + 1));
+        // A failed draw pauses the full bound.
+        assert_eq!(backoff_ms(40, None), MAX_BACKOFF_MS);
+        assert!(jitter().is_some(), "the test host has OS randomness");
+    }
+
+    #[test]
+    fn truncate_keeps_two_hundred_characters_on_a_boundary() {
+        assert_eq!(truncate("UPDATE t"), "UPDATE t");
+        let ascii = "x".repeat(300);
+        assert_eq!(truncate(&ascii).len(), LOGGED_STATEMENT_CHARS);
+        let exact = "y".repeat(LOGGED_STATEMENT_CHARS);
+        assert_eq!(truncate(&exact), exact);
+        // Multi-byte characters: the cut counts characters, not bytes.
+        let wide = "é".repeat(250);
+        let cut = truncate(&wide);
+        assert_eq!(cut.chars().count(), LOGGED_STATEMENT_CHARS);
+        assert_eq!(
+            cut,
+            wide.chars()
+                .take(LOGGED_STATEMENT_CHARS)
+                .collect::<String>()
+        );
+        let mixed = format!("{}{}", "a".repeat(199), "😀😀");
+        assert_eq!(truncate(&mixed), format!("{}😀", "a".repeat(199)));
+        assert_eq!(truncate(""), "");
     }
 }
