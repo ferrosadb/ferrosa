@@ -869,7 +869,8 @@ def cmd_update(args) -> int:
         # A re-pin. The old counts were made by another translator, so the ordinary ratchet
         # does not apply as is: boundary models are new, and every `sorry` they took over has
         # to be shown as a move, by name, not as a close.
-        report, failures = repin_diff(old, records, skip=set(scope))
+        old_pin = Path(args.old_pin_inventory) if args.old_pin_inventory else None
+        report, failures = repin_gate(old, records, old_pin, skip=set(scope), only=only)
         print(f"re-pin: {describe_toolchain(old.get('toolchain') or {})} -> "
               f"{describe_toolchain(toolchain or {})}")
         for line in report:
@@ -913,11 +914,41 @@ def cmd_update(args) -> int:
     return 0
 
 
+def repin_gate(baseline: dict, records: dict[str, dict], old_pin: Path | None,
+               skip: set[str], only: set[str] | None = None) -> tuple[list[str], list[str]]:
+    """(report, failures) for a re-pin, from two measurements of the same code.
+
+    The baseline holds the ceilings, but not necessarily the `sorry` names a move has to be
+    shown by, and its code may be older than the records'. So the moves are accounted between
+    `old_pin` (the records' code measured under the baseline's pin, with names) and the records
+    (the same code under the new pin). The ceilings are held separately: against the baseline,
+    no class may grow except `boundary`, which is new at a re-pin and has no ceiling yet.
+    """
+    if old_pin is None:
+        return [], ["FAIL re-pin: the pin changed; measure the same code under the old pin and "
+                    "pass that inventory as --old-pin-inventory, so every sorry can be "
+                    "accounted for by name"]
+    old_state = json.loads((old_pin / "state.json").read_text())
+    if pin_changed(baseline.get("toolchain") or {}, old_state.get("toolchain") or {}):
+        return [], [f"FAIL re-pin: {old_pin} was not measured under the baseline's pin "
+                    f"({describe_toolchain(baseline.get('toolchain') or {})})"]
+    old_records = read_records(old_pin)
+    crates = sorted(c for c in old_records if old_records[c].get("concluded"))
+    before = build_baseline(old_records, old_state.get("toolchain") or {}, crates)
+    report, failures = repin_diff(before, records, skip=skip)
+    growth, _, _ = compare(baseline, records, only, skip=skip)
+    failures += [f"{g} (against the baseline's ceiling)" for g in growth
+                 if f" {BOUNDARY} " not in g]
+    return report, failures
+
+
 def cmd_repin_diff(args) -> int:
     """Print the per-unit `sorry` -> boundary moves and closes; fail as `update` would."""
     baseline = load(Path(args.baseline))
     records = read_records(Path(args.inventory))
-    report, failures = repin_diff(baseline, records, skip=set(load_scope(Path(args.scope))))
+    old_pin = Path(args.old_pin_inventory) if args.old_pin_inventory else None
+    report, failures = repin_gate(baseline, records, old_pin,
+                                  skip=set(load_scope(Path(args.scope))))
     for line in report + failures:
         print(line)
     if not report and not failures:
@@ -968,6 +999,8 @@ def main() -> int:
     b.add_argument("--only", nargs="*", default=None)
     b.add_argument("--accept-growth", action="store_true")
     b.add_argument("--no-verify-build", action="store_true")
+    b.add_argument("--old-pin-inventory", default=None,
+                   help="at a re-pin: the same code measured under the baseline's pin")
     b.set_defaults(func=cmd_update)
 
     c = sub.add_parser("list-crates", help="print the gated crates, space separated")
@@ -978,6 +1011,8 @@ def main() -> int:
 
     e = sub.add_parser("repin-diff",
                        help="where each sorry went between the baseline's pin and the records'")
+    e.add_argument("--old-pin-inventory", default=None,
+                   help="the same code measured under the baseline's pin")
     e.set_defaults(func=cmd_repin_diff)
 
     args = ap.parse_args()

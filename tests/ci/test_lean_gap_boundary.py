@@ -293,58 +293,95 @@ class UnitMovesTest(unittest.TestCase):
 
 
 class RepinUpdateTest(unittest.TestCase):
-    """`update` across a pin change, run as a subprocess the way an operator runs it."""
+    """`update` across a pin change, run as a subprocess the way an operator runs it.
+
+    The baseline holds the ceilings (and, recorded before names existed, no names). The moves are
+    accounted between two measurements of the same code: one under the baseline's pin, passed
+    as --old-pin-inventory, and the records under the new pin.
+    """
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.fx = Fixture(Path(self._tmp.name))
+        root = Path(self._tmp.name)
+        self.fx = Fixture(root)
+        (root / "old").mkdir()
+        self.old = Fixture(root / "old")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def old_pin_baseline(self, rec: dict) -> None:
+    def ceilings(self, rec: dict) -> None:
         self.fx.write({"ferrosa-cdc": rec}, OLD_PIN)
         done = self.fx.run("update", "--no-verify-build")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
+    def repin(self, old_rec: dict, new_rec: dict, old_pin: dict = OLD_PIN, *extra: str):
+        self.old.write({"ferrosa-cdc": old_rec}, old_pin)
+        self.fx.write({"ferrosa-cdc": new_rec}, NEW_PIN)
+        return self.fx.run("update", "--no-verify-build",
+                           "--old-pin-inventory", str(self.old.inventory), *extra)
+
     def test_repin_shows_moves_by_name_and_records_the_boundary_class(self):
-        self.old_pin_baseline(with_names(record(lean_errors=1), [LOCK, MUTEX, "ferrosa.f"]))
-        self.fx.write({"ferrosa-cdc": with_names(record(lean_errors=1), ["ferrosa.f"],
-                                                 [LOCK, MUTEX])}, NEW_PIN)
-        done = self.fx.run("update", "--no-verify-build")
+        self.ceilings(record(lean_errors=1, sorry=3))          # no names: recorded before them
+        done = self.repin(with_names(record(lean_errors=1), [LOCK, MUTEX, "ferrosa.f"]),
+                          with_names(record(lean_errors=1), ["ferrosa.f"], [LOCK, MUTEX]))
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("ferrosa-cdc: sorry 3 -> 1: 2 moved to boundary, 0 closed, 0 were errors", done.stdout)
+        self.assertIn("ferrosa-cdc: sorry 3 -> 1: 2 moved to boundary, 0 closed, 0 were errors",
+                      done.stdout)
         self.assertIn(f"-> boundary  {LOCK}", done.stdout)
         entry = json.loads(self.fx.baseline.read_text())["crates"]["ferrosa-cdc"]
         self.assertEqual(entry["classes"]["boundary.model"], 2)
         self.assertEqual(entry["classes"]["sorry.declaration"], 1)
 
     def test_repin_refuses_a_boundary_model_that_was_not_a_sorry(self):
-        self.old_pin_baseline(with_names(record(lean_errors=1), ["ferrosa.f"]))
+        self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"]))
         before = self.fx.baseline.read_text()
-        self.fx.write({"ferrosa-cdc": with_names(record(lean_errors=1), ["ferrosa.f"],
-                                                 [LOAD])}, NEW_PIN)
-        done = self.fx.run("update", "--no-verify-build")
+        done = self.repin(with_names(record(lean_errors=1), ["ferrosa.f"]),
+                          with_names(record(lean_errors=1), ["ferrosa.f"], [LOAD]))
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("were not sorry under the old pin", done.stdout)
         self.assertEqual(self.fx.baseline.read_text(), before)
 
     def test_repin_refuses_growth_in_any_other_class(self):
-        self.old_pin_baseline(with_names(record(lean_errors=1), [LOCK]))
-        self.fx.write({"ferrosa-cdc": with_names(record(lean_errors=2), [], [LOCK])}, NEW_PIN)
-        done = self.fx.run("update", "--no-verify-build")
+        self.ceilings(with_names(record(lean_errors=1), [LOCK]))
+        done = self.repin(with_names(record(lean_errors=1), [LOCK]),
+                          with_names(record(lean_errors=2), [], [LOCK]))
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("FAIL growth: ferrosa-cdc lean.unknownIdentifier 1 -> 2", done.stdout)
 
-    def test_repin_refuses_a_baseline_with_unnamed_sorry(self):
-        self.old_pin_baseline(record(lean_errors=1, sorry=2))
-        self.fx.write({"ferrosa-cdc": with_names(record(lean_errors=1), [], [LOCK])}, NEW_PIN)
-        done = self.fx.run("update", "--no-verify-build")
+    def test_repin_refuses_old_pin_records_without_names(self):
+        self.ceilings(record(lean_errors=1, sorry=2))
+        done = self.repin(record(lean_errors=1, sorry=2),
+                          with_names(record(lean_errors=1), [], [LOCK]))
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("re-record it under the old pin", done.stdout)
 
+    def test_repin_refuses_without_old_pin_records(self):
+        self.ceilings(with_names(record(lean_errors=1), [LOCK]))
+        self.fx.write({"ferrosa-cdc": with_names(record(lean_errors=1), [], [LOCK])}, NEW_PIN)
+        done = self.fx.run("update", "--no-verify-build")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("--old-pin-inventory", done.stdout)
+
+    def test_repin_refuses_old_pin_records_from_another_pin(self):
+        self.ceilings(with_names(record(lean_errors=1), [LOCK]))
+        done = self.repin(with_names(record(lean_errors=1), [LOCK]),
+                          with_names(record(lean_errors=1), [], [LOCK]), NEW_PIN)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("was not measured under the baseline's pin", done.stdout)
+
+    def test_repin_holds_the_ceiling_even_when_every_sorry_is_accounted_for(self):
+        # The code grew under the old pin (3 sorry against a ceiling of 1). Every sorry is
+        # accounted for across the re-pin, but 2 is still above the ceiling.
+        self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"]))
+        done = self.repin(with_names(record(lean_errors=1), [LOCK, "ferrosa.f", "ferrosa.g"]),
+                          with_names(record(lean_errors=1), ["ferrosa.f", "ferrosa.g"], [LOCK]))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("sorry.declaration 1 -> 2", done.stdout)
+        self.assertIn("(against the baseline's ceiling)", done.stdout)
+
     def test_same_pin_boundary_growth_fails_check(self):
-        self.old_pin_baseline(with_names(record(lean_errors=1), ["ferrosa.f"], [LOCK]))
+        self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"], [LOCK]))
         self.fx.write({"ferrosa-cdc": with_names(record(lean_errors=1), ["ferrosa.f"],
                                                  [LOCK, MUTEX])}, OLD_PIN)
         done = self.fx.run("check", "--no-verify-build")
