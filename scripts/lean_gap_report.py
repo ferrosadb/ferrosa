@@ -330,6 +330,38 @@ def exclusions(crate: str, path: Path | None = None) -> list[str]:
     return found
 
 
+CHARON_LOG_LIMIT = 4000
+# Lines that say why charon failed. They come before the rustc command line charon prints
+# on failure, and that one line can be longer than the whole limit.
+CHARON_REASON = re.compile(r"error|failed to parse|panicked", re.IGNORECASE)
+
+
+def charon_log(stdout: str, stderr: str) -> str:
+    """What a failed charon run's record keeps: the lines naming the failure, then the tail.
+
+    The last CHARON_LOG_LIMIT characters alone are usually the rustc command line, which
+    names no reason at all.
+    """
+    full = "\n".join(part for part in (stdout.rstrip("\n"), stderr) if part)
+    if len(full) <= CHARON_LOG_LIMIT:
+        return full
+    reasons = "\n".join(line[:500] for line in full.splitlines() if CHARON_REASON.search(line))
+    reasons = reasons[:CHARON_LOG_LIMIT // 2]
+    tail_room = CHARON_LOG_LIMIT - len(reasons) - len("\n...\n")
+    return f"{reasons}\n...\n{full[-tail_room:]}"
+
+
+def check_start_from(prefix: str) -> None:
+    """Reject a `--start-from` pattern charon cannot parse, before running it.
+
+    charon only warns about an unparsable pattern and then fails to compile, which the record
+    would report as a charon failure with no reason. A Rust path separates with `::`.
+    """
+    if re.search(r"(?<!:):(?!:)", prefix):
+        raise ValueError(f"--prefix {prefix!r} is not a Rust path; write "
+                         f"{re.sub(r'(?<!:):(?!:)', '::', prefix)!r}")
+
+
 def charon_cmd(crate: str, prefix: str, exclude: list[str]) -> list[str]:
     cmd = [CHARON, "cargo", "--preset=aeneas", "--start-from", prefix]
     for pattern in exclude:
@@ -370,7 +402,7 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
                 llbc_path, newest = cand, m
     if llbc_path is None:
         return {"stage": "charon", "error": "no .llbc produced",
-                "log": ((charon.stdout or "") + (charon.stderr or ""))[-4000:]}
+                "log": charon_log(charon.stdout or "", charon.stderr or "")}
 
     t_aeneas = time.time() - 1
     aeneas = run([AENEAS, "-backend", "lean", "-dest", str(work), str(llbc_path)], cwd=crate_dir)
@@ -448,7 +480,11 @@ def main() -> int:
 
     crate = args.crate
     prefix = args.prefix or crate.replace("-", "_") + "::*"
-    work = Path(tempfile.mkdtemp(prefix=f"leangap-{crate}-"))
+    try:
+        check_start_from(prefix)
+    except ValueError as err:
+        ap.error(str(err))
+    work =Path(tempfile.mkdtemp(prefix=f"leangap-{crate}-"))
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
         # Serializing here is the whole point: extract() runs charon and then aeneas, and both
