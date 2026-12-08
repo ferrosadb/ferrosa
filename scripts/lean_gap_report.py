@@ -142,8 +142,10 @@ def scope_available() -> bool:
 def killed_by_cap(returncode: int, cap: str | None) -> bool:
     """Whether a child was killed for exceeding the ceiling rather than failing on its own.
 
-    An over-cap scope SIGKILLs its whole tree, so the direct child here is the killed
-    `systemd-run` and no error text survives. 137 is the only signal left, and it only means this
+    `bounded()` sets OOMPolicy=kill, so an over-cap scope SIGKILLs its whole tree and the direct
+    child here is the killed `systemd-run`; no error text survives. Without that policy only the
+    largest process dies, and a parent that outlives it (charon over its rustc driver, lake over
+    lean) exits with its own error code, which reads as a translator failure. 137 is the only signal left, and it only means this
     when a ceiling was actually in force.
     """
     return bool(cap) and returncode in (137, -9)
@@ -183,9 +185,17 @@ def bounded(cmd: list[str]) -> list[str]:
                   file=sys.stderr, flush=True)
             _WARNED_UNBOUNDED = True
         return cmd
+    # OOMPolicy=kill: the kernel's cgroup OOM killer takes one process, the largest. For charon
+    # that is the rustc driver two levels down. Under a scope's default policy (`stop`) the
+    # survivors then get SIGTERM, or exit on their own first, so the direct child ends in 143 or
+    # its own error code -- "no .llbc produced", recorded as a charon failure, which concludes the
+    # crate and skips the module sweep an `oom` gets. ferrosa-storage was misread that way on
+    # 2026-12-07. With kill, systemd SIGKILLs the whole scope on the first OOM kill, so the direct
+    # child ends in 137 and `killed_by_cap` attributes it.
     return ["systemd-run", "--user", "--scope", "--quiet",
             "-p", f"MemoryMax={cap}",
             "-p", f"MemorySwapMax={mem_swap_cap()}",
+            "-p", "OOMPolicy=kill",
             "--", *cmd]
 
 

@@ -44,6 +44,14 @@ CEILING_CHILD = (
 # Asks for more than the ceiling in one allocation; the kernel kills it well before that.
 OVER_CAP_CHILD = "x = bytearray(2 * 1024 * 1024 * 1024); print(len(x))\n"
 
+# The over-cap allocation happens in a grandchild while the direct child survives it and exits 3,
+# the shape of `charon cargo` over its rustc driver and of `lake env` over `lean`.
+OVER_CAP_GRANDCHILD = (
+    "import subprocess, sys\n"
+    "subprocess.run([sys.executable, '-c', 'x = bytearray(2 * 1024 * 1024 * 1024)'])\n"
+    "sys.exit(3)\n"
+)
+
 
 class CapDefaultTest(unittest.TestCase):
     def test_the_default_leaves_the_rest_of_the_box_a_working_set(self):
@@ -131,6 +139,20 @@ class RealScopeTest(unittest.TestCase):
             res = rep.run([sys.executable, "-c", OVER_CAP_CHILD])
             self.assertTrue(rep.killed_by_cap(res.returncode, rep.mem_cap()),
                             f"expected a capped kill, got rc={res.returncode} err={res.stderr!r}")
+
+    def test_a_grandchild_over_the_ceiling_is_attributed_to_the_ceiling(self):
+        """The cgroup OOM killer takes only the largest process unless the scope says otherwise.
+
+        charon's memory is in the rustc driver it starts through cargo. When the driver was killed,
+        charon outlived it and exited 1, the report said "no .llbc produced", and ferrosa-storage
+        was recorded as a charon failure rather than `oom` -- so it never got the module sweep.
+        """
+        with mock.patch.dict(os.environ, {"LEAN_GAP_MEM_MAX": "256M",
+                                          "LEAN_GAP_MEM_SWAP_MAX": "0"}):
+            res = rep.run([sys.executable, "-c", OVER_CAP_GRANDCHILD])
+            self.assertEqual(rep.death_stage("charon", res.returncode, rep.mem_cap(),
+                                             rep.mem_cap())[0], "oom",
+                             f"a kill inside the scope read as rc={res.returncode}")
 
 
 if __name__ == "__main__":
