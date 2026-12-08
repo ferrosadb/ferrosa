@@ -1,0 +1,224 @@
+"""The three gate rulings of 2026-12-08, made at the re-pin to fork main (aeneas fe2b3f37d).
+
+1. Translation errors are counted. aeneas reports each item it could not translate as an
+   `[Error]` line (ANSI-coloured). Until this change the report dropped every line starting
+   with `[` before matching, so the class was always 0. At a re-pin its ceiling is the count
+   measured under the OLD pin on the same tree; after it, the class ratchets like any other.
+2. A `sorry` stub for an item of ANOTHER crate (a library or dependency function the measured
+   code calls) is an `external.stub`: its own class, with its own per-crate ceiling, never
+   counted as proven. The measured crate's own `sorry` names still may not grow at a re-pin.
+3. A boundary model that replaces a Lean error (the model's name appeared in an old-pin error)
+   counts like an error that became a `sorry`: earned, not "unearned".
+
+Each class has a test that fails when it grows; the sabotage notes say what breaks each test.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts"))
+
+import lean_gap_boundary as boundary  # noqa: E402
+import lean_gap_ratchet as ratchet  # noqa: E402
+import lean_gap_report as report  # noqa: E402
+from tests.ci.test_lean_gap_boundary import NEW_PIN, OLD_PIN, with_names  # noqa: E402
+from tests.ci.test_lean_gap_ratchet import Fixture, record  # noqa: E402
+
+RED = "\x1b[91m"
+YELLOW = "\x1b[93m"
+RESET = "\x1b[39m"
+
+AENEAS_OUT = "\n".join([
+    f"[{RED}Error{RESET}] Dynamic trait types are not supported yet",
+    "Source: 'ferrosa-udf/src/plpgsql.rs', lines 46:0-55:1",
+    f"[{YELLOW}Warn{RESET} ] Could not translate type decl 'ferrosa_udf::plpgsql::CallState",
+    f"[{RED}Error{RESET}] Unimplemented: found an occurrence of a lifetime constraint relating",
+    "         a higher-ranked lifetime to a free lifetime.",
+    "Source: 'ferrosa-udf/src/executor.rs', lines 939:0-1051:1",
+    "[Error] Could not find: type name: wasmtime::UpdateDeadline",
+    "[Info ] Generated the partial file (because of 3 errors, including 3 unique errors): "
+    "/tmp/x/FerrosaUdf.lean",
+])
+
+
+class TranslationCountTest(unittest.TestCase):
+    """Ruling 1, the measurement. Sabotage: filter `[`-lines before matching (the old code), or
+    drop the ANSI strip -- either makes the count 0 again."""
+
+    def test_counts_every_error_line_including_coloured_ones(self):
+        msgs, unique = report.aeneas_errors(AENEAS_OUT)
+        self.assertEqual(len(msgs), 3)
+        self.assertEqual(unique, 3)
+        self.assertTrue(msgs[0].startswith("Dynamic trait types are not supported yet"))
+        self.assertIn("plpgsql.rs", msgs[0])          # the source line names the item
+
+    def test_warnings_and_info_are_not_errors(self):
+        msgs, _ = report.aeneas_errors(f"[{YELLOW}Warn{RESET} ] x\n[Info ] y\n")
+        self.assertEqual(msgs, [])
+
+
+LEAN = "\n".join([
+    "/-- [ferrosa_udf::executor::run]:",                       # 1
+    "    Source: 'ferrosa-udf/src/executor.rs', lines 1:0-2:1 -/",
+    "def executor.run (x : U32) : Result U32 := do",           # 3
+    "  sorry",                                                 # 4
+    "",
+    "/-- [core::option::{core::option::Option<@T>}::map_or]:",  # 6
+    "    Name pattern: [core::option::{core::option::Option<@T>}::map_or] -/",
+    "@[rust_fun \"core::option::{core::option::Option<@T>}::map_or\"]",
+    "def core.option.Option.map_or : U32 := sorry",            # 9
+    "",
+    "/-- Trait implementation: [ferrosa_sql::{impl Foo for Bar}]",   # 11
+    "    Source: 'ferrosa-sql/src/lib.rs', lines 1:0-1:1 -/",
+    "def ferrosa_sql.Bar.Insts.Foo : U32 := sorry",            # 13
+    "",
+    "@[reducible]",
+    "def P.Insts.CoreOpsFunctionFnOnce : U32 := sorry",        # 16
+])
+LEAN_OUT = "\n".join(f"FerrosaUdf.lean:{n}:4: warning: declaration uses `sorry`"
+                     for n in (3, 9, 13, 16))
+
+
+class ExternalStubSplitTest(unittest.TestCase):
+    """Ruling 2, the measurement. Sabotage: classify by name prefix instead of the doc comment,
+    or treat a declaration without a doc comment as external -- the own count changes."""
+
+    def test_split_by_the_rust_path_in_the_doc_comment(self):
+        own, external = boundary.split_sorry_owners(LEAN, LEAN_OUT, "ferrosa_udf")
+        self.assertEqual(own, ["executor.run", "P.Insts.CoreOpsFunctionFnOnce"])
+        self.assertEqual(external, ["core.option.Option.map_or", "ferrosa_sql.Bar.Insts.Foo"])
+
+    def test_classes_count_external_stubs_apart_from_sorry(self):
+        rec = {**record(lean_errors=0), "sorry_declarations": 1, "sorry_names": ["a.f"],
+               "external_stubs": ["core.x", "core.y"]}
+        counts, where = ratchet.classes_of(rec)
+        self.assertEqual(counts[ratchet.SORRY], 1)
+        self.assertEqual(counts[ratchet.EXTERNAL], 2)
+        self.assertEqual(where[ratchet.EXTERNAL], ["core.x", "core.y"])
+
+
+def with_external(rec: dict, external: list[str]) -> dict:
+    return {**rec, "external_stubs": external}
+
+
+def with_translation(rec: dict, messages: list[str]) -> dict:
+    return {**rec, "translation_errors": len(messages), "translation_messages": messages}
+
+
+class RepinRulingsTest(unittest.TestCase):
+    """The gate side of all three rulings, through `update` as an operator runs it."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.fx = Fixture(root)
+        (root / "old").mkdir()
+        self.old = Fixture(root / "old")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def ceilings(self, rec: dict) -> None:
+        self.fx.write({"ferrosa-cdc": rec}, OLD_PIN)
+        done = self.fx.run("update", "--no-verify-build")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def repin(self, old_rec: dict, new_rec: dict):
+        self.old.write({"ferrosa-cdc": old_rec}, OLD_PIN)
+        self.fx.write({"ferrosa-cdc": new_rec}, NEW_PIN)
+        return self.fx.run("update", "--no-verify-build",
+                           "--old-pin-inventory", str(self.old.inventory))
+
+    def entry(self) -> dict:
+        return json.loads(self.fx.baseline.read_text())["crates"]["ferrosa-cdc"]
+
+    # ------------------------------------------------------------ ruling 1
+
+    def test_translation_ceiling_is_the_old_pin_count_not_the_baseline(self):
+        # Sabotage: hold translation.error to the baseline (0) -- this re-pin then fails.
+        self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"]))
+        done = self.repin(with_translation(with_names(record(lean_errors=1), ["ferrosa.f"]),
+                                           ["a", "b"]),
+                          with_translation(with_names(record(lean_errors=1), ["ferrosa.f"]),
+                                           ["a"]))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.entry()["classes"][ratchet.TRANSLATION], 1)
+
+    def test_translation_growth_over_the_old_pin_fails_the_repin(self):
+        # Sabotage: exempt translation.error from the old-pin comparison too.
+        self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"]))
+        done = self.repin(with_translation(with_names(record(lean_errors=1), ["ferrosa.f"]),
+                                           ["a"]),
+                          with_translation(with_names(record(lean_errors=1), ["ferrosa.f"]),
+                                           ["a", "b"]))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f"{ratchet.TRANSLATION} 1 -> 2", done.stdout)
+
+    def test_translation_growth_fails_check_after_the_repin(self):
+        self.ceilings(with_translation(with_names(record(lean_errors=1), ["ferrosa.f"]), ["a"]))
+        self.fx.write({"ferrosa-cdc": with_translation(
+            with_names(record(lean_errors=1), ["ferrosa.f"]), ["a", "b"])}, OLD_PIN)
+        done = self.fx.run("check", "--no-verify-build")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f"FAIL growth: ferrosa-cdc {ratchet.TRANSLATION} 1 -> 2", done.stdout)
+
+    # ------------------------------------------------------------ ruling 2
+
+    def test_external_stubs_get_their_own_ceiling_at_the_repin(self):
+        # Sabotage: count an external stub as an appeared `sorry` name -- the re-pin fails.
+        self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"]))
+        done = self.repin(with_names(record(lean_errors=1), ["ferrosa.f"]),
+                          with_external(with_names(record(lean_errors=1), ["ferrosa.f"]),
+                                        ["core.option.Option.map_or"]))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.entry()["classes"][ratchet.EXTERNAL], 1)
+        self.assertEqual(self.entry()["classes"][ratchet.SORRY], 1)
+
+    def test_own_sorry_names_still_cannot_grow_beside_external_ones(self):
+        self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"]))
+        done = self.repin(with_names(record(lean_errors=1), ["ferrosa.f"]),
+                          with_external(with_names(record(lean_errors=1),
+                                                   ["ferrosa.f", "ferrosa.g"]), ["core.x"]))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("new: ferrosa.g", done.stdout)
+
+    def test_external_stub_growth_fails_check_after_the_repin(self):
+        # Sabotage: leave external.stub out of class_diffs -- this check passes.
+        self.ceilings(with_external(with_names(record(lean_errors=1), ["ferrosa.f"]), ["core.x"]))
+        self.fx.write({"ferrosa-cdc": with_external(
+            with_names(record(lean_errors=1), ["ferrosa.f"]), ["core.x", "core.y"])}, OLD_PIN)
+        done = self.fx.run("check", "--no-verify-build")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f"FAIL growth: ferrosa-cdc {ratchet.EXTERNAL} 1 -> 2", done.stdout)
+        self.assertIn("new at core.y", done.stdout)
+
+    # ------------------------------------------------------------ ruling 3
+
+    def test_a_boundary_model_that_replaced_an_error_is_earned(self):
+        # Sabotage: drop the error-identifier exemption -- "were not sorry under the old pin".
+        old = record(lean_errors=1)
+        old["errors"][0]["message"] = f"Unknown identifier `{MODEL}`"
+        new = record(lean_errors=0)
+        self.ceilings(with_names(old, ["ferrosa.f"]))
+        done = self.repin(with_names(old, ["ferrosa.f"]), with_names(new, ["ferrosa.f"], [MODEL]))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"error -> boundary  {MODEL}", done.stdout)
+
+    def test_a_boundary_model_with_no_old_sorry_or_error_is_still_unearned(self):
+        self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"]))
+        done = self.repin(with_names(record(lean_errors=1), ["ferrosa.f"]),
+                          with_names(record(lean_errors=1), ["ferrosa.f"], [MODEL]))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("were not sorry under the old pin", done.stdout)
+
+
+MODEL = "serde_core.de.Deserialize"
+
+
+if __name__ == "__main__":
+    unittest.main()

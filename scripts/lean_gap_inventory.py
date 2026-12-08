@@ -458,6 +458,9 @@ def run_report(crate: str, prefix: str | None, budget: int, work_log: Path,
         # Boundary models: opaque by design, counted apart from `sorry` (lean_gap_boundary.py).
         "boundary": (len(data["boundary_models"])
                      if measured and data.get("boundary_models") is not None else None),
+        # Stubs for other crates' items: their own class, never proven (ruling 2, 2026-12-08).
+        "external": (len(data["external_stubs"])
+                     if measured and data.get("external_stubs") is not None else None),
         "seconds": secs,
     }
     work_log.write_text(json.dumps(row))
@@ -486,6 +489,7 @@ def coverage_row(rows: dict[str, dict], crate_level: str) -> dict:
         "lean_errors": None,
         "sorry": None,
         "boundary": None,
+        "external": None,
         "seconds": sum(r.get("seconds") or 0 for r in rows.values()),
         "crate_level": crate_level,
         "modules": rows,

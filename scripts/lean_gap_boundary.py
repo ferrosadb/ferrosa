@@ -164,6 +164,63 @@ def owner(lines: list[str], line: int) -> str:
     return name or f"?line{line}"
 
 
+# The doc comment aeneas writes above a declaration names the Rust item it came from:
+# `/-- [crate::path]:` or `/-- Trait implementation: [crate::path]`.
+RE_RUST_ORIGIN = re.compile(r"^/--\s*(?:Trait (?:implementation|declaration):\s*)?\[([A-Za-z_]\w*)::")
+ORIGIN_WINDOW = 16
+
+
+def declaration_start(lines: list[str], index: int) -> int | None:
+    """The 0-based line where the declaration containing line `index` starts, if any."""
+    for i in range(index, max(index - OWNER_WINDOW, -1), -1):
+        if RE_DECL.match(lines[i]):
+            return i
+    return None
+
+
+def rust_crate_at(lines: list[str], start: int) -> str | None:
+    """The Rust crate a declaration starting at line `start` was translated from, or None.
+
+    Read from the doc comment directly above it (attributes may sit between). A declaration
+    aeneas wrote without a doc comment (a closure's or fn-pointer's instance) has no origin.
+    """
+    for i in range(start - 1, max(start - ORIGIN_WINDOW, -1), -1):
+        line = lines[i]
+        if not line.strip() or RE_DECL.match(line):
+            return None                 # reached the previous declaration
+        m = RE_RUST_ORIGIN.match(line)
+        if m:
+            return m.group(1)
+        if line.startswith("/--"):
+            return None
+    return None
+
+
+def split_sorry_owners(lean_text: str, lean_output: str,
+                       crate_lib: str) -> tuple[list[str], list[str]]:
+    """(own, external): `sorry_owners`, split by the Rust crate each declaration came from.
+
+    External means the doc comment names another crate (`core`, `alloc`, a dependency, another
+    Ferrosa crate): a stub aeneas emits because the measured code calls it, not a hole in the
+    measured crate. Ruling 2 of 2026-12-08 gives those their own class (`external.stub`).
+    Anything without a readable origin is kept as the crate's own, the conservative side: the
+    crate's own `sorry` names are the ones that may not grow.
+    """
+    lines = lean_text.splitlines()
+    own: list[str] = []
+    external: list[str] = []
+    for raw in lean_output.splitlines():
+        m = RE_SORRY_WARNING.match(re.sub(r"\x1b\[[0-9;]*m", "", raw))
+        if not m:
+            continue
+        line = int(m.group(1))
+        name = owner(lines, line)
+        start = declaration_start(lines, line - 1) if 0 < line <= len(lines) else None
+        origin = rust_crate_at(lines, start) if start is not None else None
+        (external if origin is not None and origin != crate_lib else own).append(name)
+    return own, external
+
+
 def sorry_owners(lean_text: str, lean_output: str) -> list[str]:
     """The declaration named by each `declaration uses sorry` warning, in warning order.
 

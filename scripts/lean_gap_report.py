@@ -70,8 +70,10 @@ GAPS = REPO / "specs/lean/gaps"
 # Generated items each crate carries, excluded from extraction (see exclusions()).
 EXCLUDES = Path(os.environ.get("LEAN_GAP_EXCLUDES", str(REPO / "specs/lean/excludes.txt")))
 
-# "Could not find: type name: X" / "unsupported: ..." -- aeneas prefixes each with [Error]
-RE_TRANSLATION = re.compile(r"^\[Error\].*?:\s*(.*)$", re.MULTILINE)
+# aeneas reports each item it could not translate ("Dynamic trait types are not supported yet",
+# "Could not find: type name: X", ...) on a line starting `[Error]`, coloured with ANSI escapes.
+RE_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+RE_TRANSLATION = re.compile(r"^\[Error\s*\]\s*(.*)$")
 RE_ERRORS_TOTAL = re.compile(r"Generated the partial file \(because of (\d+) errors, including (\d+) unique")
 RE_LEAN_ERROR = re.compile(r"^(.*?):(\d+):(\d+): error\(([^)]+)\): (.*)$")
 
@@ -451,8 +453,6 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
         return {"stage": stage, "memory_max": configured, "memory_in_force": applied,
                 "llbc": str(llbc_path), "error": why}
     raw = (aeneas.stdout or "") + (aeneas.stderr or "")
-    out = "\n".join(l for l in raw.splitlines() if not l.lstrip().startswith(("Applied", "[", "|")))
-    out = "\n".join(l for l in out.splitlines() if "prepasses" not in l and "\r" not in l)
 
     # A crash is not a translation error: aeneas dies with an uncaught exception and writes
     # nothing, usually a tool bug rather than an unsupported construct. Keep the frames.
@@ -474,22 +474,45 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
                 "log": "\n".join(raw.splitlines()[-40:])}
     lean_files.sort(key=lambda f: f.stat().st_mtime)
 
-    totals = RE_ERRORS_TOTAL.search(out)
-    translation = [m.strip() for m in RE_TRANSLATION.findall(out)]
+    translation, unique = aeneas_errors(raw)
     return {
         "stage": "aeneas",
         "llbc": str(llbc_path),
         "lean": str(lean_files[0]),
         "translation_errors": len(translation),
-        "translation_unique_reported": int(totals.group(2)) if totals else None,
+        "translation_unique_reported": unique,
         "translation_messages": translation[:200],
         "aeneas_exit": aeneas.returncode,
         "tracing_shim": shim.describe(tracing),
     }
 
 
-def elaborate(lean_file: Path) -> dict:
-    """Compile the generated module against the Aeneas Lean library."""
+def aeneas_errors(raw: str) -> tuple[list[str], int | None]:
+    """(one message per `[Error]` line, aeneas's own count of unique errors) from its output.
+
+    Each message carries the `Source:` line that follows it, which names the Rust item. Until
+    2026-12-08 every line starting with `[` was filtered out *before* this match, and the
+    lines are ANSI-coloured besides, so the class read 0 on every crate (t_e182afd6).
+    """
+    lines = [RE_ANSI.sub("", line) for line in raw.splitlines()]
+    messages: list[str] = []
+    for i, line in enumerate(lines):
+        m = RE_TRANSLATION.match(line)
+        if not m:
+            continue
+        source = next((nxt.strip() for nxt in lines[i + 1:i + 4]
+                       if nxt.strip().startswith("Source:")), "")
+        messages.append(f"{m.group(1).strip()} | {source}" if source else m.group(1).strip())
+    totals = RE_ERRORS_TOTAL.search("\n".join(lines))
+    return messages, int(totals.group(2)) if totals else None
+
+
+def elaborate(lean_file: Path, crate_lib: str) -> dict:
+    """Compile the generated module against the Aeneas Lean library.
+
+    `crate_lib` is the measured crate's Rust name: a `sorry` stub for any other crate's item is
+    an `external_stubs` entry, not one of the crate's own `sorry_names` (ruling 2, 2026-12-08).
+    """
     res = run(["lake", "env", "lean", str(lean_file.resolve())], cwd=Path(LEAN_PKG),
               timeout=1800)
     stage, why = death_stage("elaboration", res.returncode, ceiling_in_force(), mem_cap())
@@ -510,11 +533,12 @@ def elaborate(lean_file: Path) -> dict:
     text = lean_file.read_text()
     # Names, not only counts: a re-pin has to show which `sorry` became a boundary model
     # and which was closed (see scripts/lean_gap_boundary.py).
-    sorry_names = boundary.sorry_owners(text, out)
-    if len(sorry_names) != warns:
+    sorry_names, external = boundary.split_sorry_owners(text, out, crate_lib)
+    if len(sorry_names) + len(external) != warns:
         return {"stage": "elaboration", "lean_errors": None, "sorry_declarations": None,
                 "compiled": False,
-                "error": f"{warns} sorry warnings but {len(sorry_names)} were attributed; "
+                "error": f"{warns} sorry warnings but {len(sorry_names) + len(external)} were "
+                         f"attributed; "
                          f"the warning format changed"}
     try:
         manifest = boundary.load_manifest(Path(LEAN_PKG))
@@ -523,8 +547,9 @@ def elaborate(lean_file: Path) -> dict:
                 "compiled": False, "error": str(err)}
     # [lake] exits non-zero on warnings in some configurations; the errors themselves are the
     # verdict, so do not let the exit status override a clean parse.
-    return {"lean_errors": len(errors), "errors": errors[:200], "sorry_declarations": warns,
-            "sorry_names": sorry_names,
+    return {"lean_errors": len(errors), "errors": errors[:200],
+            "sorry_declarations": len(sorry_names), "sorry_names": sorry_names,
+            "external_stubs": external,
             "boundary_models": boundary.referenced(text, manifest) if manifest else [],
             # None says this Aeneas declares no boundary models, so zero is the real count.
             "boundary_manifest": str(Path(LEAN_PKG) / boundary.MANIFEST) if manifest else None,
@@ -572,7 +597,7 @@ def main() -> int:
         with single_extraction():
             rec = extract(crate, prefix, work)
             if rec.get("lean"):
-                rec.update(elaborate(Path(rec["lean"])))
+                rec.update(elaborate(Path(rec["lean"]), crate.replace("-", "_")))
             elif "error" not in rec:
                 rec["error"] = "no Lean file to elaborate"
     finally:
