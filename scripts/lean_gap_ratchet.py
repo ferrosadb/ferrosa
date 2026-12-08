@@ -69,6 +69,10 @@ CONCLUDED = ("aeneas", "compiled", "aeneas-crash")
 # ---------------------------------------------------------------- inventory -> classes
 
 
+# Instance key, not a class: the declarations that hold a Lean error.
+ERROR_OWNER = "error.owner"
+
+
 def crash_class(record: dict) -> str:
     """The exception a translator crash died of, as a class.
 
@@ -95,6 +99,10 @@ def classes_of(record: dict) -> tuple[dict[str, int], dict[str, list[str]]]:
         counts[kind] = counts.get(kind, 0) + 1
         loc = err.get("location") or "?"
         where.setdefault(kind, []).append(loc)
+        # Not a class (no count): the declarations that hold an error, so a re-pin can tell a
+        # `sorry` that replaced an error from one that is new (unit_moves).
+        if err.get("decl"):
+            where.setdefault(ERROR_OWNER, []).append(str(err["decl"]))
 
     transl = record.get("translation_errors") or 0
     if transl:
@@ -555,7 +563,9 @@ def unit_moves(where: str, base: dict, now: dict) -> tuple[list[str], list[str]]
     `sorry` stub (a move: the item is still unproven, it is just opaque on purpose now), or a
     value model or a translator fix makes it elaborate (a close). Both are reported by name.
     Anything else fails:
-    * a `sorry` name that was not there before (growth),
+    * a `sorry` name that was not there before (growth), unless that declaration held a Lean
+      error under the old pin: an error that became a `sorry` is reported, and the error class
+      it left is held to the ratchet by compare(),
     * a boundary model that was not a `sorry` before (a model replacing something that already
       elaborated would lower the proof, not the gap),
     * a `sorry` count that dropped while the old side has no names to account for it.
@@ -583,20 +593,24 @@ def unit_moves(where: str, base: dict, now: dict) -> tuple[list[str], list[str]]
     gone = old_names - new_names
     moved = sorted(gone & (new_models - old_models))
     closed = sorted(gone - set(moved))
-    appeared = sorted(new_names - old_names)
+    # Only where the error left: a declaration that keeps its error and gains a `sorry` grew.
+    was_error = set(b_inst.get(ERROR_OWNER, [])) - set(n_inst.get(ERROR_OWNER, []))
+    from_error = sorted((new_names - old_names) & was_error)
+    appeared = sorted(new_names - old_names - was_error)
     unearned = sorted((new_models - old_models) - old_names)
 
-    if new_n > old_n or appeared:
+    if new_n > old_n + len(from_error) or appeared:
         fail.append(f"FAIL re-pin: {where} sorry {old_n} -> {new_n}; new: "
                     + (", ".join(appeared[:20]) or "(same names, more of them)"))
     if unearned:
         fail.append(f"FAIL re-pin: {where} boundary models that were not sorry under the old "
                     f"pin: {', '.join(unearned[:20])}")
-    if old_n != new_n or moved or closed:
+    if old_n != new_n or moved or closed or from_error:
         report.append(f"{where}: sorry {old_n} -> {new_n}: {len(moved)} moved to boundary, "
-                      f"{len(closed)} closed")
+                      f"{len(closed)} closed, {len(from_error)} were errors")
         report += [f"    -> boundary  {n}" for n in moved]
         report += [f"    -> closed    {n}" for n in closed]
+        report += [f"    error -> sorry  {n}" for n in from_error]
     return report, fail
 
 

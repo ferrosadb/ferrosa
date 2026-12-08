@@ -30,20 +30,29 @@ MUTEX = "std.sync.poison.mutex.Mutex"
 LOCK = "std.sync.poison.mutex.Mutex.lock"
 GUARD = "std.sync.poison.mutex.MutexGuard"
 LOAD = "core.sync.atomic.AtomicU64Align8U64.load"
+POISON = "std.sync.poison.PoisonError"
 
+# The shape of the fork's Aeneas/Std/BoundaryManifest.lean: each entry is a name and the
+# boundary models its type mentions, wrapped the way the fork wraps a long entry.
 MANIFEST = f'''module
 public section
 /-- Names as extracted code writes them. -/
-meta def boundaryModels : List String := [
+meta def boundaryModels : List (String × List String) := [
   -- std::sync
-  "{MUTEX}",
-  "{LOCK}",
-  "{GUARD}",
-  "{LOAD}"
+  ("{MUTEX}", []),
+  ("{LOCK}",
+    ["{POISON}",
+     "{MUTEX}",
+     "{GUARD}"]),
+  ("{GUARD}", []),
+  ("{POISON}", []),
+  ("{LOAD}", [])
 ]
+
 run_cmd do
   pure ()
 '''
+GRAPH = {MUTEX: [], LOCK: [POISON, MUTEX, GUARD], GUARD: [], POISON: [], LOAD: []}
 
 OLD_PIN = {"charon": "7b462d9159db2ed3015162352183906a30bfafc6",
            "aeneas": "0d04b2ae12b7dab9970e88cca8af07430a529da7",
@@ -72,26 +81,41 @@ class ManifestTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def test_names_are_the_string_literals_of_boundary_models(self):
+    def test_each_entry_is_a_name_and_its_edges(self):
         self.write(MANIFEST)
-        self.assertEqual(boundary.load_manifest(self.pkg), sorted([MUTEX, LOCK, GUARD, LOAD]))
+        self.assertEqual(boundary.load_manifest(self.pkg), GRAPH)
+
+    def test_an_edge_to_an_unlisted_model_fails_loud(self):
+        self.write(MANIFEST.replace(f'  ("{POISON}", []),\n', ""))
+        with self.assertRaisesRegex(ValueError, "edges to unlisted models"):
+            boundary.load_manifest(self.pkg)
+
+    def test_an_entry_that_does_not_parse_fails_loud(self):
+        self.write(MANIFEST.replace(f'("{LOAD}", [])', f'"{LOAD}"'))
+        with self.assertRaisesRegex(ValueError, "could not parse"):
+            boundary.load_manifest(self.pkg)
 
     def test_an_aeneas_without_a_manifest_has_no_boundary_models(self):
         self.assertIsNone(boundary.load_manifest(self.pkg))
 
     def test_a_manifest_without_the_list_fails_loud(self):
-        self.write("module\nmeta def somethingElse : List String := []\n")
+        self.write("module\nmeta def somethingElse : List (String × List String) := [\n]\n")
         with self.assertRaisesRegex(ValueError, "boundaryModels"):
             boundary.load_manifest(self.pkg)
 
     def test_an_empty_list_fails_loud(self):
-        self.write("meta def boundaryModels : List String := [\n  -- nothing yet\n]\n")
+        self.write("meta def boundaryModels : List (String × List String) := [\n"
+                   "  -- nothing yet\n]\n")
         with self.assertRaisesRegex(ValueError, "lists nothing"):
             boundary.load_manifest(self.pkg)
 
 
 class ReferencedTest(unittest.TestCase):
-    NAMES = [MUTEX, LOCK, GUARD, LOAD]
+    NAMES = {MUTEX: [], LOCK: [], GUARD: [], LOAD: []}
+
+    def test_a_model_mentioned_by_a_used_model_is_used(self):
+        text = f"def f := {LOCK} m"
+        self.assertEqual(boundary.referenced(text, GRAPH), sorted([LOCK, POISON, MUTEX, GUARD]))
 
     def test_a_method_is_not_a_use_of_its_type(self):
         text = f"def f (g : {GUARD} U32) := {LOCK} x"
@@ -171,7 +195,7 @@ class UnitMovesTest(unittest.TestCase):
         now = self.entry(["ferrosa.f"], [LOCK, MUTEX])
         report, fail = ratchet.unit_moves("sstable::io", base, now)
         self.assertEqual(fail, [])
-        self.assertEqual(report[0], "sstable::io: sorry 4 -> 1: 2 moved to boundary, 1 closed")
+        self.assertEqual(report[0], "sstable::io: sorry 4 -> 1: 2 moved to boundary, 1 closed, 0 were errors")
         self.assertIn(f"    -> boundary  {LOCK}", report)
         self.assertIn(f"    -> boundary  {MUTEX}", report)
         self.assertIn("    -> closed    std.collections.hash.map.HashMap.get", report)
@@ -190,6 +214,31 @@ class UnitMovesTest(unittest.TestCase):
         _, fail = ratchet.unit_moves("sstable::io", base, now)
         self.assertEqual(len(fail), 1)
         self.assertIn("new: ferrosa.g", fail[0])
+
+    def test_an_error_that_became_a_sorry_is_reported_not_failed(self):
+        base = self.entry([LOCK])
+        base["instances"]["error.owner"] = ["Box.Insts.CoreConvertFromString"]
+        now = self.entry(["Box.Insts.CoreConvertFromString"], [LOCK])
+        report, fail = ratchet.unit_moves("sstable::io", base, now)
+        self.assertEqual(fail, [])
+        self.assertIn("    error -> sorry  Box.Insts.CoreConvertFromString", report)
+
+    def test_a_sorry_beside_an_error_that_stayed_is_growth(self):
+        base = self.entry([LOCK])
+        base["instances"]["error.owner"] = ["ferrosa.g"]
+        now = self.entry(["ferrosa.g"], [LOCK])
+        now["instances"]["error.owner"] = ["ferrosa.g"]
+        _, fail = ratchet.unit_moves("sstable::io", base, now)
+        self.assertEqual(len(fail), 1)
+        self.assertIn("new: ferrosa.g", fail[0])
+
+    def test_error_owners_are_recorded_beside_the_classes(self):
+        rec = record(lean_errors=0)
+        rec["errors"] = [{"location": "F.lean:9:2", "kind": "lean.synthInstanceFailed",
+                          "message": "x", "decl": "Box.Insts.CoreConvertFromString"}]
+        counts, where = ratchet.classes_of(rec)
+        self.assertNotIn("error.owner", counts)
+        self.assertEqual(where["error.owner"], ["Box.Insts.CoreConvertFromString"])
 
     def test_a_baseline_without_sorry_names_cannot_be_re_pinned(self):
         base = {"classes": {"sorry.declaration": 3}, "instances": {}}
@@ -224,7 +273,7 @@ class RepinUpdateTest(unittest.TestCase):
                                                  [LOCK, MUTEX])}, NEW_PIN)
         done = self.fx.run("update", "--no-verify-build")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("ferrosa-cdc: sorry 3 -> 1: 2 moved to boundary, 0 closed", done.stdout)
+        self.assertIn("ferrosa-cdc: sorry 3 -> 1: 2 moved to boundary, 0 closed, 0 were errors", done.stdout)
         self.assertIn(f"-> boundary  {LOCK}", done.stdout)
         entry = json.loads(self.fx.baseline.read_text())["crates"]["ferrosa-cdc"]
         self.assertEqual(entry["classes"]["boundary.model"], 2)

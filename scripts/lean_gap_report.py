@@ -494,12 +494,15 @@ def elaborate(lean_file: Path) -> dict:
         return {"stage": stage, "memory_max": mem_cap(), "lean_errors": None,
                 "sorry_declarations": None, "compiled": False, "error": why}
     out = (res.stdout or "") + (res.stderr or "")
+    lines = lean_file.read_text().splitlines()
     errors = []
     for line in out.splitlines():
         m = RE_LEAN_ERROR.match(line)
         if m:
+            # `decl` lets a re-pin see that an error became a `sorry` in the same declaration.
             errors.append({"location": f"{Path(m.group(1)).name}:{m.group(2)}:{m.group(3)}",
-                           "kind": m.group(4), "message": m.group(5)[:300]})
+                           "kind": m.group(4), "message": m.group(5)[:300],
+                           "decl": boundary.owner(lines, int(m.group(2)))})
     warns = out.count("declaration uses `sorry`")
     text = lean_file.read_text()
     # Names, not only counts: a re-pin has to show which `sorry` became a boundary model
@@ -519,7 +522,7 @@ def elaborate(lean_file: Path) -> dict:
     # verdict, so do not let the exit status override a clean parse.
     return {"lean_errors": len(errors), "errors": errors[:200], "sorry_declarations": warns,
             "sorry_names": sorry_names,
-            "boundary_models": boundary.referenced(text, manifest or []),
+            "boundary_models": boundary.referenced(text, manifest or {}),
             # None says this Aeneas declares no boundary models, so zero is the real count.
             "boundary_manifest": str(Path(LEAN_PKG) / boundary.MANIFEST) if manifest else None,
             "compiled": not errors}
