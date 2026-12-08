@@ -102,6 +102,35 @@ class ExternalStubSplitTest(unittest.TestCase):
         self.assertEqual(where[ratchet.EXTERNAL], ["core.x", "core.y"])
 
 
+MUTUAL_OUT = "\n".join([
+    "/w/FerrosaGraph.lean:4:0: error: Invalid mutually inductive types: `DeserializeSeed` has 2 "
+    "parameter(s), but the preceding type `Deserialize` has 1",
+    "",
+    "Note: All inductive types declared in the same `mutual` block must have the same parameters",
+    "/w/FerrosaGraph.lean:9:20: error(lean.unknownIdentifier): Unknown identifier "
+    "`serde_core.de.Deserialize`",
+    "/w/FerrosaGraph.lean:13:4: warning: declaration uses `sorry`",
+])
+
+
+class UntaggedLeanErrorTest(unittest.TestCase):
+    """Lean prints some errors with no `(lean.kind)` tag: an invalid `mutual` block is one. The
+    report used to match only tagged lines, so the error that broke serde's traits was never
+    counted, and only its knock-on `Unknown identifier` errors were. Sabotage: require the tag
+    again -- the count drops to 1 and the unparsed-line check fires."""
+
+    def test_an_untagged_error_is_counted_under_its_own_kind(self):
+        errors = report.lean_errors(MUTUAL_OUT, ["x"] * 20)
+        self.assertEqual([e["kind"] for e in errors],
+                         [report.UNTAGGED, "lean.unknownIdentifier"])
+        self.assertEqual(errors[0]["location"], "FerrosaGraph.lean:4:0")
+        self.assertIn("Invalid mutually inductive types", errors[0]["message"])
+
+    def test_an_error_line_the_parser_cannot_read_fails_loud(self):
+        with self.assertRaises(ValueError):
+            report.lean_errors("/w/F.lean:3: error: no column\n", ["x"] * 5)
+
+
 def with_external(rec: dict, external: list[str]) -> dict:
     return {**rec, "external_stubs": external}
 

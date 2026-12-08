@@ -75,7 +75,11 @@ EXCLUDES = Path(os.environ.get("LEAN_GAP_EXCLUDES", str(REPO / "specs/lean/exclu
 RE_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 RE_TRANSLATION = re.compile(r"^\[Error\s*\]\s*(.*)$")
 RE_ERRORS_TOTAL = re.compile(r"Generated the partial file \(because of (\d+) errors, including (\d+) unique")
-RE_LEAN_ERROR = re.compile(r"^(.*?):(\d+):(\d+): error\(([^)]+)\): (.*)$")
+# The `(lean.kind)` tag is optional: Lean prints some errors untagged (an invalid `mutual`
+# block, for one). Requiring it dropped those errors from every count.
+RE_LEAN_ERROR = re.compile(r"^(.*?):(\d+):(\d+): error(?:\(([^)]+)\))?: (.*)$")
+RE_ANY_LEAN_ERROR = re.compile(r"^\S.*?: error(?:\([^)]*\))?: ")
+UNTAGGED = "lean.untagged"
 
 
 # Charon drives its own nightly miri sysroot, so it must not share a target directory with
@@ -507,6 +511,25 @@ def aeneas_errors(raw: str) -> tuple[list[str], int | None]:
     return messages, int(totals.group(2)) if totals else None
 
 
+def lean_errors(out: str, lines: list[str]) -> list[dict]:
+    """Every error in Lean's output, tagged or not. `lines` is the Lean source, for `decl`.
+
+    Raises ValueError on an error line this parser cannot read: a format change must not turn
+    into a lower count."""
+    errors = []
+    for line in out.splitlines():
+        m = RE_LEAN_ERROR.match(line)
+        if not m:
+            if RE_ANY_LEAN_ERROR.match(line):
+                raise ValueError(f"unparsed Lean error line: {line[:200]}")
+            continue
+        # `decl` lets a re-pin see that an error became a `sorry` in the same declaration.
+        errors.append({"location": f"{Path(m.group(1)).name}:{m.group(2)}:{m.group(3)}",
+                       "kind": m.group(4) or UNTAGGED, "message": m.group(5)[:300],
+                       "decl": boundary.owner(lines, int(m.group(2)))})
+    return errors
+
+
 def elaborate(lean_file: Path, crate_lib: str) -> dict:
     """Compile the generated module against the Aeneas Lean library.
 
@@ -521,14 +544,11 @@ def elaborate(lean_file: Path, crate_lib: str) -> dict:
                 "sorry_declarations": None, "compiled": False, "error": why}
     out = (res.stdout or "") + (res.stderr or "")
     lines = lean_file.read_text().splitlines()
-    errors = []
-    for line in out.splitlines():
-        m = RE_LEAN_ERROR.match(line)
-        if m:
-            # `decl` lets a re-pin see that an error became a `sorry` in the same declaration.
-            errors.append({"location": f"{Path(m.group(1)).name}:{m.group(2)}:{m.group(3)}",
-                           "kind": m.group(4), "message": m.group(5)[:300],
-                           "decl": boundary.owner(lines, int(m.group(2)))})
+    try:
+        errors = lean_errors(out, lines)
+    except ValueError as err:
+        return {"stage": "elaboration", "lean_errors": None, "sorry_declarations": None,
+                "compiled": False, "error": str(err)}
     warns = out.count("declaration uses `sorry`")
     text = lean_file.read_text()
     # Names, not only counts: a re-pin has to show which `sorry` became a boundary model
