@@ -19,22 +19,32 @@ const CONTROL_FILE_BUFFER_BYTES: u64 = 64 * 1024;
 /// leading `+`, then at least one ASCII digit, and nothing else; overflow is `None`.
 ///
 /// Written over bytes rather than calling `parse`, so the Lean extraction sees slice
-/// indexing and checked arithmetic instead of the `FromStr` machinery it has no model for.
+/// indexing and arithmetic instead of the `FromStr` machinery it has no model for. Every
+/// helper below keeps to one loop over indices and returns no borrow, which is the shape
+/// Aeneas translates.
 fn parse_decimal_u64(bytes: &[u8]) -> Option<u64> {
-    let mut i = 0;
-    if bytes.len() > 1 && bytes[0] == b'+' {
-        i = 1;
-    }
-    if i >= bytes.len() {
+    parse_decimal_range(bytes, 0, bytes.len())
+}
+
+/// [`parse_decimal_u64`] of `bytes[start..end]`.
+fn parse_decimal_range(bytes: &[u8], start: usize, end: usize) -> Option<u64> {
+    if start >= end {
         return None;
     }
+    let first = if end - start > 1 && bytes[start] == b'+' {
+        start + 1
+    } else {
+        start
+    };
     let mut value: u64 = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if !byte.is_ascii_digit() {
+    let mut i = first;
+    while i < end {
+        // Every byte that is not an ASCII digit wraps to more than 9.
+        let digit = bytes[i].wrapping_sub(b'0');
+        if digit > 9 {
             return None;
         }
-        let digit = (byte - b'0') as u64;
+        let digit = digit as u64;
         // value * 10 + digit <= u64::MAX, tested without overflowing.
         if value > (u64::MAX - digit) / 10 {
             return None;
@@ -43,6 +53,22 @@ fn parse_decimal_u64(bytes: &[u8]) -> Option<u64> {
         i += 1;
     }
     Some(value)
+}
+
+/// Whether `bytes[start..end]` is `expected`, compared by index.
+#[cfg(any(target_os = "linux", test))]
+fn bytes_equal(bytes: &[u8], start: usize, end: usize, expected: &[u8]) -> bool {
+    if end < start || end - start != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if bytes[start + i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// `text.trim().parse::<u64>().ok()`, for operator-supplied values.
@@ -98,41 +124,71 @@ fn is_ascii_space(byte: u8) -> bool {
     byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r' || byte == 0x0b || byte == 0x0c
 }
 
-/// The end of the line starting at `start`: the index of its `\n`, or `bytes.len()`.
+/// The first index in `start..end` whose byte is not ASCII whitespace, or `end`.
 #[cfg(any(target_os = "linux", test))]
-fn line_end(bytes: &[u8], start: usize) -> usize {
-    let mut end = start;
-    while end < bytes.len() && bytes[end] != b'\n' {
-        end += 1;
+fn skip_spaces(bytes: &[u8], start: usize, end: usize) -> usize {
+    let mut i = start;
+    while i < end && is_ascii_space(bytes[i]) {
+        i += 1;
     }
-    end
+    i
+}
+
+/// The first index in `start..end` whose byte is ASCII whitespace, or `end`.
+#[cfg(any(target_os = "linux", test))]
+fn skip_field(bytes: &[u8], start: usize, end: usize) -> usize {
+    let mut i = start;
+    while i < end && !is_ascii_space(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// The first index in `start..end` holding `byte`, or `end`.
+#[cfg(any(target_os = "linux", test))]
+fn find_byte(bytes: &[u8], start: usize, end: usize, byte: u8) -> usize {
+    let mut i = start;
+    while i < end && bytes[i] != byte {
+        i += 1;
+    }
+    i
+}
+
+/// The first index from `start` that is not `byte`, or `end`.
+#[cfg(any(target_os = "linux", test))]
+fn skip_byte(bytes: &[u8], start: usize, end: usize, byte: u8) -> usize {
+    let mut i = start;
+    while i < end && bytes[i] == byte {
+        i += 1;
+    }
+    i
+}
+
+/// The `MemTotal` of one `/proc/meminfo` line `bytes[start..end]`, in bytes.
+#[cfg(any(target_os = "linux", test))]
+fn mem_total_on_line(bytes: &[u8], start: usize, end: usize) -> Option<u64> {
+    const PREFIX: &[u8] = b"MemTotal:";
+    if end - start < PREFIX.len() || !bytes_equal(bytes, start, start + PREFIX.len(), PREFIX) {
+        return None;
+    }
+    let first = skip_spaces(bytes, start + PREFIX.len(), end);
+    let last = skip_field(bytes, first, end);
+    match parse_decimal_range(bytes, first, last) {
+        Some(kib) => kib.checked_mul(1024),
+        None => None,
+    }
 }
 
 /// `MemTotal` from `/proc/meminfo` text, in bytes: the first `MemTotal:` line whose first
 /// field parses. The kernel writes this file in ASCII, so fields split on ASCII whitespace.
 #[cfg(any(target_os = "linux", test))]
-fn mem_total_bytes(text: &str) -> Option<u64> {
-    const PREFIX: &[u8] = b"MemTotal:";
-    let bytes = text.as_bytes();
+fn mem_total_bytes(bytes: &[u8]) -> Option<u64> {
     let mut start = 0;
     while start < bytes.len() {
-        let end = line_end(bytes, start);
-        if end - start >= PREFIX.len() && &bytes[start..start + PREFIX.len()] == PREFIX {
-            let mut first = start + PREFIX.len();
-            while first < end && is_ascii_space(bytes[first]) {
-                first += 1;
-            }
-            let mut last = first;
-            while last < end && !is_ascii_space(bytes[last]) {
-                last += 1;
-            }
-            if last > first {
-                if let Some(kib) = parse_decimal_u64(&bytes[first..last]) {
-                    if let Some(total) = kib.checked_mul(1024) {
-                        return Some(total);
-                    }
-                }
-            }
+        let end = find_byte(bytes, start, bytes.len(), b'\n');
+        let total = mem_total_on_line(bytes, start, end);
+        if total.is_some() {
+            return total;
         }
         start = end + 1;
     }
@@ -142,7 +198,7 @@ fn mem_total_bytes(text: &str) -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn physical_memory_bytes() -> Option<u64> {
     match control_text(Path::new("/proc/meminfo")) {
-        Some(text) => mem_total_bytes(&text),
+        Some(text) => mem_total_bytes(text.as_bytes()),
         None => None,
     }
 }
@@ -179,73 +235,86 @@ enum MemoryHierarchy {
     V1,
 }
 
-/// Whether a comma-separated controller list names `memory`.
+/// Whether the comma-separated controller list `bytes[start..end]` names `memory`.
 #[cfg(any(target_os = "linux", test))]
-fn names_memory_controller(controllers: &[u8]) -> bool {
-    let mut start = 0;
-    while start <= controllers.len() {
-        let mut end = start;
-        while end < controllers.len() && controllers[end] != b',' {
-            end += 1;
+fn names_memory_controller(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut segment = start;
+    let mut i = start;
+    while i <= end {
+        if i == end || bytes[i] == b',' {
+            if bytes_equal(bytes, segment, i, b"memory") {
+                return true;
+            }
+            segment = i + 1;
         }
-        if &controllers[start..end] == b"memory" {
-            return true;
-        }
-        start = end + 1;
+        i += 1;
     }
     false
 }
 
-/// The memory-controller cgroup paths in `/proc/self/cgroup` text. Each line is
-/// `id:controllers:path`; the path keeps any further `:`, and a line without two `:` is
-/// skipped. A trailing `\r` is not part of the path, as with `str::lines`.
+/// A memory controller's cgroup path, as the byte range `start..end` of the membership text.
 #[cfg(any(target_os = "linux", test))]
-fn memory_cgroup_paths(membership: &str) -> Vec<(MemoryHierarchy, &str)> {
-    let bytes = membership.as_bytes();
+#[derive(Debug, PartialEq, Eq)]
+struct MemoryCgroup {
+    hierarchy: MemoryHierarchy,
+    start: usize,
+    end: usize,
+}
+
+/// The memory cgroup named by one `/proc/self/cgroup` line `bytes[start..end]`, which is
+/// `id:controllers:path`. The path keeps any further `:`; a line without two `:` names
+/// nothing. A trailing `\r` is not part of the path, as with `str::lines`.
+#[cfg(any(target_os = "linux", test))]
+fn memory_cgroup_on_line(bytes: &[u8], start: usize, end: usize) -> Option<MemoryCgroup> {
+    let content_end = if end > start && bytes[end - 1] == b'\r' {
+        end - 1
+    } else {
+        end
+    };
+    let first = find_byte(bytes, start, content_end, b':');
+    if first >= content_end {
+        return None;
+    }
+    let second = find_byte(bytes, first + 1, content_end, b':');
+    if second >= content_end {
+        return None;
+    }
+    let hierarchy = if second == first + 1 {
+        MemoryHierarchy::Unified
+    } else if names_memory_controller(bytes, first + 1, second) {
+        MemoryHierarchy::V1
+    } else {
+        return None;
+    };
+    Some(MemoryCgroup {
+        hierarchy,
+        start: second + 1,
+        end: content_end,
+    })
+}
+
+/// The memory-controller cgroups in `/proc/self/cgroup` text, in line order.
+#[cfg(any(target_os = "linux", test))]
+fn memory_cgroup_paths(bytes: &[u8]) -> Vec<MemoryCgroup> {
     let mut found = Vec::new();
     let mut start = 0;
     while start < bytes.len() {
-        let end = line_end(bytes, start);
-        let mut content_end = end;
-        if content_end > start && bytes[content_end - 1] == b'\r' {
-            content_end -= 1;
-        }
-        let mut first = start;
-        while first < content_end && bytes[first] != b':' {
-            first += 1;
-        }
-        let mut second = first + 1;
-        while second < content_end && bytes[second] != b':' {
-            second += 1;
-        }
-        if second < content_end {
-            let path = &membership[second + 1..content_end];
-            let controllers = &bytes[first + 1..second];
-            if controllers.is_empty() {
-                found.push((MemoryHierarchy::Unified, path));
-            } else if names_memory_controller(controllers) {
-                found.push((MemoryHierarchy::V1, path));
-            }
+        let end = find_byte(bytes, start, bytes.len(), b'\n');
+        if let Some(cgroup) = memory_cgroup_on_line(bytes, start, end) {
+            found.push(cgroup);
         }
         start = end + 1;
     }
     found
 }
 
-/// `relative` without its leading `/`s.
+/// Every `name` limit from the cgroup directory `root/relative` up to `root`. `relative`
+/// may start with `/`s, which are dropped so the join stays under `root`.
 #[cfg(any(target_os = "linux", test))]
-fn without_leading_slashes(relative: &str) -> &str {
-    let bytes = relative.as_bytes();
-    let mut start = 0;
-    while start < bytes.len() && bytes[start] == b'/' {
-        start += 1;
-    }
-    &relative[start..]
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn collect_ancestor_limits(root: &Path, relative: &str, name: &str, limits: &mut Vec<u64>) {
-    let mut path = root.join(without_leading_slashes(relative));
+fn collect_ancestor_limits(root: &Path, relative: &[u8], name: &str, limits: &mut Vec<u64>) {
+    use std::os::unix::ffi::OsStrExt;
+    let first = skip_byte(relative, 0, relative.len(), b'/');
+    let mut path = root.join(std::ffi::OsStr::from_bytes(&relative[first..]));
     while path.starts_with(root) {
         if let Some(text) = control_text(&path.join(name)) {
             if let Some(limit) = parsed_limit(&text) {
@@ -265,16 +334,18 @@ fn detect_memory_bytes() -> Option<u64> {
     let limits: Vec<u64> = Vec::new();
     #[cfg(target_os = "linux")]
     {
-        collect_ancestor_limits(Path::new("/sys/fs/cgroup"), "", "memory.max", &mut limits);
+        collect_ancestor_limits(Path::new("/sys/fs/cgroup"), b"", "memory.max", &mut limits);
         collect_ancestor_limits(
             Path::new("/sys/fs/cgroup/memory"),
-            "",
+            b"",
             "memory.limit_in_bytes",
             &mut limits,
         );
         if let Some(membership) = control_text(Path::new("/proc/self/cgroup")) {
-            for (hierarchy, path) in memory_cgroup_paths(&membership) {
-                match hierarchy {
+            let bytes = membership.as_bytes();
+            for cgroup in memory_cgroup_paths(bytes) {
+                let path = &bytes[cgroup.start..cgroup.end];
+                match cgroup.hierarchy {
                     MemoryHierarchy::Unified => collect_ancestor_limits(
                         Path::new("/sys/fs/cgroup"),
                         path,
@@ -445,8 +516,16 @@ mod tests {
         std::fs::write(root.path().join("service/memory.max"), "256").unwrap();
         std::fs::write(root.path().join("service/child/memory.max"), "512").unwrap();
         let mut limits = Vec::new();
-        collect_ancestor_limits(root.path(), "service/child", "memory.max", &mut limits);
+        collect_ancestor_limits(root.path(), b"service/child", "memory.max", &mut limits);
         assert_eq!(smallest_limit(Some(2048), &limits), Some(256));
+    }
+
+    /// The parsed cgroups as `(hierarchy, path)`, the form the `splitn` scan produced.
+    fn cgroup_paths_as_text(text: &str) -> Vec<(MemoryHierarchy, &str)> {
+        memory_cgroup_paths(text.as_bytes())
+            .into_iter()
+            .map(|cgroup| (cgroup.hierarchy, &text[cgroup.start..cgroup.end]))
+            .collect()
     }
 
     /// The byte parser must agree with `str::parse::<u64>` after `trim`, for every input.
@@ -512,7 +591,7 @@ mod tests {
                     .ok()?
                     .checked_mul(1024)
             });
-            proptest::prop_assert_eq!(mem_total_bytes(&text), reference);
+            proptest::prop_assert_eq!(mem_total_bytes(text.as_bytes()), reference);
         }
 
         #[test]
@@ -530,27 +609,31 @@ mod tests {
                     reference.push((MemoryHierarchy::V1, path));
                 }
             }
-            proptest::prop_assert_eq!(memory_cgroup_paths(&text), reference);
+            proptest::prop_assert_eq!(cgroup_paths_as_text(&text), reference);
         }
     }
 
     #[test]
     fn meminfo_and_cgroup_samples() {
         let meminfo = "MemTotal:       32768000 kB\nMemFree:  1 kB\n";
-        assert_eq!(mem_total_bytes(meminfo), Some(32_768_000 * 1024));
+        assert_eq!(mem_total_bytes(meminfo.as_bytes()), Some(32_768_000 * 1024));
         assert_eq!(
-            mem_total_bytes("MemTotal: x kB\nMemTotal: 2 kB\n"),
+            mem_total_bytes(b"MemTotal: x kB\nMemTotal: 2 kB\n"),
             Some(2048)
         );
         let membership = "0::/user.slice/x.scope\n4:memory,cpu:/a:b\n5:cpu:/c\r\n";
         assert_eq!(
-            memory_cgroup_paths(membership),
+            cgroup_paths_as_text(membership),
             vec![
                 (MemoryHierarchy::Unified, "/user.slice/x.scope"),
                 (MemoryHierarchy::V1, "/a:b"),
             ]
         );
-        assert_eq!(without_leading_slashes("//a/b"), "a/b");
+        assert_eq!(skip_byte(b"//a/b", 0, 5, b'/'), 2);
+        assert!(bytes_equal(b"xmemory", 1, 7, b"memory"));
+        assert!(!bytes_equal(b"memor", 0, 5, b"memory"));
+        assert!(names_memory_controller(b"cpu,memory,io", 0, 13));
+        assert!(!names_memory_controller(b"cpu,memoryx", 0, 11));
         assert_eq!(reserved_total(u64::MAX, 1, u64::MAX), None);
         assert_eq!(reserved_total(3, 4, 7), Some(7));
         assert_eq!(reserved_total(3, 5, 7), None);
