@@ -1816,8 +1816,10 @@ impl<R: ReadAt> SSTableReader<R> {
 /// of opting in ad hoc (T-012). Pass `crc_path: None` for compressed tables:
 /// `CRC.db` never applies to them, and [`SSTableReader::load_crc_table`]
 /// would otherwise report a spurious parse failure.
+// The reader parameter is `table`, not `reader`: the Lean extraction names this module
+// `reader`, and a local of that name shadows it.
 pub fn load_checksums_if_present<R: ReadAt>(
-    reader: &mut SSTableReader<R>,
+    table: &mut SSTableReader<R>,
     gen: &str,
     digest_path: Option<&std::path::Path>,
     crc_path: Option<&std::path::Path>,
@@ -1828,7 +1830,7 @@ pub fn load_checksums_if_present<R: ReadAt>(
         None => None,
     };
     if let Some(digest) = digest {
-        if let Err(e) = reader.load_digest(&digest) {
+        if let Err(e) = table.load_digest(&digest) {
             tracing::warn!(
                 gen, error = %e, path = ?digest_path,
                 "failed to parse Digest.crc32; digest verification disabled for this generation"
@@ -1840,7 +1842,7 @@ pub fn load_checksums_if_present<R: ReadAt>(
         None => None,
     };
     if let Some(crc) = crc {
-        if let Err(e) = reader.load_crc_table(&crc) {
+        if let Err(e) = table.load_crc_table(&crc) {
             tracing::warn!(
                 gen, error = %e, path = ?crc_path,
                 "failed to parse CRC.db; chunk verification disabled for this generation"
@@ -1882,7 +1884,7 @@ fn classify_checksum_read(read: std::io::Result<Vec<u8>>) -> std::io::Result<Opt
 /// quarantine, `.tmp` staging names) resolve their own paths and call
 /// [`load_checksums_if_present`] directly instead.
 pub fn load_checksums_for_generation<R: ReadAt>(
-    reader: &mut SSTableReader<R>,
+    table: &mut SSTableReader<R>,
     dir: &std::path::Path,
     gen: &str,
     is_compressed: bool,
@@ -1890,7 +1892,7 @@ pub fn load_checksums_for_generation<R: ReadAt>(
     let digest_path = dir.join(format!("{gen}-Digest.crc32"));
     let crc_path = dir.join(format!("{gen}-CRC.db"));
     load_checksums_if_present(
-        reader,
+        table,
         gen,
         Some(&digest_path),
         if is_compressed { None } else { Some(&crc_path) },
