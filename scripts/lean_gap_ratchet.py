@@ -1019,7 +1019,6 @@ def cmd_list(args) -> int:
 def cmd_show(args) -> int:
     baseline = load(Path(args.baseline))
     print(f"toolchain: {describe_toolchain(baseline.get('toolchain') or {})}")
-    classes = totals(baseline)
     print(f"total:     {headline(baseline)}")
     for crate, entry in sorted((baseline.get("crates") or {}).items()):
         n = sum((entry.get("classes") or {}).values())

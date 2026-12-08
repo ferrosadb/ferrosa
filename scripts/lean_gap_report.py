@@ -470,10 +470,10 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
     # nothing, usually a tool bug rather than an unsupported construct. Keep the frames.
     if "Fatal error: exception" in raw:
         lines = raw.splitlines()
-        idx = next(i for i, l in enumerate(lines) if "Fatal error: exception" in l)
+        idx = next(i for i, line in enumerate(lines) if "Fatal error: exception" in line)
         return {"stage": "aeneas-crash",
                 "error": lines[idx].strip(),
-                "trace": [l.strip() for l in lines[idx:idx + 8]][:8],
+                "trace": [line.strip() for line in lines[idx:idx + 8]][:8],
                 "llbc": str(llbc_path),
                 "log": "\n".join(lines[-40:])}
 
