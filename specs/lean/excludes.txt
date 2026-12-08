@@ -10,6 +10,12 @@
 # A pattern is a charon name path: `crate::module::item` selects the item and its subitems, and a
 # trailing `::_` selects the subitems only. Adding a line here narrows what a crate's row means, so
 # say why in the comment above it.
+#
+# Logging is not excluded here, but it is not extracted either. Every charon run builds against
+# specs/lean/shims/tracing, a `tracing` whose event and span macros do nothing and whose
+# `enabled!` is false (scripts/lean_gap_tracing_shim.py; the lock is restored after each run).
+# The no-op shim proves the path where logging is disabled. Macro field arguments with side
+# effects are not extracted, which matches tracing's lazy fields when disabled.
 
 # ferrosa-net: capnproto envelope bindings (capnp build output, 31k lines, include!'d by protocol)
 ferrosa-net ferrosa_net::protocol::envelope_capnp

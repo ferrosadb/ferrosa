@@ -58,6 +58,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lean_gap_tracing_shim as shim  # noqa: E402  (a sibling script, not an installed package)
+
 REPO = Path(__file__).resolve().parent.parent
 CHARON = os.environ.get("CHARON", str(Path.home() / "src/aeneas/charon/bin/charon"))
 AENEAS = os.environ.get("AENEAS", str(Path.home() / "src/aeneas/src/_build/default/main.exe"))
@@ -379,10 +382,39 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
     # was requested.
     applied, configured = ceiling_in_force(), mem_cap()
 
+    lock = REPO / "Cargo.lock"
+    try:
+        tracing = shim.locked_tracing_version(lock.read_text())
+        real = shim.real_tracing_dir(tracing, work)
+        if real is None:
+            fetched = run(shim.fetch_cmd(), cwd=REPO)
+            if fetched.returncode != 0:
+                return {"stage": "tracing-shim", "error": "cargo fetch failed",
+                        "log": charon_log(fetched.stdout or "", fetched.stderr or "")}
+            real = shim.real_tracing_dir(tracing, work)
+        if real is None:
+            raise shim.ShimError(f"tracing shim: cargo fetch left no source for tracing {tracing}")
+        real = shim.safe_path(real)
+        shim_dir = shim.safe_path(shim.write_shim(work / "tracing-shim", tracing, real))
+    except shim.ShimError as err:
+        return {"stage": "tracing-shim", "error": str(err)}
+
     CHARON_TARGET.mkdir(parents=True, exist_ok=True)
     started = time.time()
-    charon = run(charon_cmd(crate, prefix, exclusions(crate)),
-                 cwd=crate_dir, env={"CARGO_TARGET_DIR": str(CHARON_TARGET)})
+    # The shim is patched in for this one charon run and the lock put back after it, however
+    # the run ends. See scripts/lean_gap_tracing_shim.py.
+    with shim.lock_restored(lock):
+        relock = run(shim.update_cmd(shim_dir, tracing), cwd=REPO)
+        if relock.returncode != 0:
+            return {"stage": "tracing-shim", "error": "cargo could not lock tracing to the shim",
+                    "log": charon_log(relock.stdout or "", relock.stderr or "")}
+        charon = run(charon_cmd(crate, prefix, exclusions(crate)) + shim.cargo_args(shim_dir),
+                     cwd=crate_dir, env={"CARGO_TARGET_DIR": str(CHARON_TARGET)})
+        try:
+            shim.check_applied(lock.read_text(), tracing)
+            unpatched = None
+        except shim.ShimError as err:
+            unpatched = str(err)
     stage, why = death_stage("charon", charon.returncode, applied, configured)
     if stage:
         # charon died of memory. That is not a translator error and not a timeout: it is this
@@ -402,6 +434,10 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
                 llbc_path, newest = cand, m
     if llbc_path is None:
         return {"stage": "charon", "error": "no .llbc produced",
+                "log": charon_log(charon.stdout or "", charon.stderr or "")}
+    if unpatched:
+        # An llbc built against real tracing measures different code. Never record it.
+        return {"stage": "tracing-shim", "error": unpatched,
                 "log": charon_log(charon.stdout or "", charon.stderr or "")}
 
     t_aeneas = time.time() - 1
@@ -444,6 +480,7 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
         "translation_unique_reported": int(totals.group(2)) if totals else None,
         "translation_messages": translation[:200],
         "aeneas_exit": aeneas.returncode,
+        "tracing_shim": shim.describe(tracing),
     }
 
 

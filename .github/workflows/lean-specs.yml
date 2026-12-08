@@ -240,7 +240,7 @@ jobs:
         run: echo "OPAM_VERSION=$(opam --version)" >> "$GITHUB_ENV"
 
       - name: Ratchet and bootstrap contracts
-        run: /usr/bin/python3 -m unittest -q tests.ci.test_lean_gap_ratchet tests.ci.test_lean_gap_ratchet_workflow tests.ci.test_lean_gap_bootstrap tests.ci.test_lean_gap_diagnostics
+        run: /usr/bin/python3 -m unittest -q tests.ci.test_lean_gap_ratchet tests.ci.test_lean_gap_ratchet_workflow tests.ci.test_lean_gap_bootstrap tests.ci.test_lean_gap_diagnostics tests.ci.test_lean_gap_tracing_shim tests.ci.test_lean_gap_charon_log
 
       - name: Install elan
         run: |
@@ -341,6 +341,14 @@ jobs:
           crates=$(python3 scripts/lean_gap_ratchet.py list-crates)
           echo "gated: $crates"
           python3 scripts/lean_gap_inventory.py --only $crates
+
+      # The tracing shim is patched in for each charon run only (scripts/lean_gap_tracing_shim.py).
+      # A lock or manifest left changed here would be a shim leaking into a real build.
+      - name: The tracing shim left the tree as it was
+        if: ${{ always() }}
+        run: |
+          git diff --exit-code -- Cargo.lock ':(glob)**/Cargo.toml'
+          test ! -e Cargo.lock.lean-gap-backup
 
       - name: Ratchet -- a class may shrink, never grow
         run: python3 scripts/lean_gap_ratchet.py check
