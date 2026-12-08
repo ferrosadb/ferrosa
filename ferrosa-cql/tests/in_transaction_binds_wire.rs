@@ -1329,6 +1329,86 @@ async fn a_range_or_in_delete_is_refused_and_removes_nothing() {
     );
 }
 
+/// The `(a, b, v)` rows of partition `p` in `tx.pairs`, in clustering order.
+async fn pairs_rows(conn: &mut Conn, p: &str) -> Vec<(i32, i32, String)> {
+    let int = |cell: &Option<Vec<u8>>| {
+        i32::from_be_bytes(cell.as_deref().expect("int").try_into().expect("4 bytes"))
+    };
+    select(conn, &format!("SELECT a, b, v FROM tx.pairs WHERE p = '{p}'"))
+        .await
+        .iter()
+        .map(|r| (int(&r[0]), int(&r[1]), as_text(&r[2])))
+        .collect()
+}
+
+/// A DELETE that fixes only a PREFIX of a compound clustering key (`a = 1` on
+/// `(a, b)`) names several rows. It was not refused: its one clustering value
+/// was encoded as a whole key, which matches no stored row, so the statement
+/// answered success and deleted nothing. It is refused by name, in a
+/// transaction and outside one, until storage can write a range tombstone, and
+/// every row survives unchanged. An UPDATE on a prefix names no single row and
+/// is refused the same way.
+#[tokio::test]
+async fn a_clustering_prefix_delete_is_refused_and_removes_nothing() {
+    let (addr, _dir, mut conn) = server_with_zone().await;
+    conn.ok("CREATE TABLE tx.pairs (p text, a int, b int, v text, PRIMARY KEY (p, a, b))")
+        .await;
+    for (a, b) in [(1, 1), (1, 2), (2, 1)] {
+        conn.ok(&format!(
+            "INSERT INTO tx.pairs (p, a, b, v) VALUES ('p3', {a}, {b}, 'old')"
+        ))
+        .await;
+    }
+    let all_old = vec![
+        (1, 1, "old".to_string()),
+        (1, 2, "old".to_string()),
+        (2, 1, "old".to_string()),
+    ];
+
+    let id = conn.begin().await;
+    let error = conn
+        .query(&format!(
+            "DELETE FROM tx.pairs WHERE p = 'p3' AND a = 1 IN TRANSACTION '{id}'"
+        ))
+        .await
+        .expect_error("a prefix DELETE IN TRANSACTION");
+    assert!(
+        error.contains("clustering column 'b'"),
+        "the refusal names the unrestricted clustering column: {error}"
+    );
+    conn.query(&format!("ROLLBACK TRANSACTION '{id}'")).await;
+
+    for cql in [
+        "DELETE FROM tx.pairs WHERE p = 'p3' AND a = 1",
+        "DELETE v FROM tx.pairs WHERE p = 'p3' AND a = 1",
+        "DELETE FROM tx.pairs WHERE p = 'p3' AND a = 1 AND b >= 1",
+        "DELETE FROM tx.pairs WHERE p = 'p3' AND a IN (1, 2)",
+        "UPDATE tx.pairs SET v = 'wide' WHERE p = 'p3' AND a = 1",
+    ] {
+        let error = conn.query(cql).await.expect_error(cql);
+        assert!(
+            error.contains("clustering column 'b'") || error.contains("clustering column 'a'"),
+            "{cql}: the refusal names a clustering column: {error}"
+        );
+    }
+
+    let mut reader = Conn::open(addr).await;
+    assert_eq!(
+        pairs_rows(&mut reader, "p3").await,
+        all_old,
+        "no refused statement changed any row"
+    );
+
+    // Control: a DELETE naming the full key still removes exactly that row.
+    conn.ok("DELETE FROM tx.pairs WHERE p = 'p3' AND a = 1 AND b = 2")
+        .await;
+    assert_eq!(
+        pairs_rows(&mut reader, "p3").await,
+        vec![(1, 1, "old".to_string()), (2, 1, "old".to_string())],
+        "a full-key DELETE removes only its row"
+    );
+}
+
 /// A transaction's writes take the timestamp the transaction commits at, so a
 /// client `USING TIMESTAMP` cannot be honoured inside one. Re-stamping it
 /// silently would answer success for a write that does not carry the timestamp

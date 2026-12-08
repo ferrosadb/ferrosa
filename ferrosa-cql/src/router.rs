@@ -12386,8 +12386,10 @@ fn comparison_spelling(op: &ComparisonOp) -> &'static str {
 /// unrestricted. Both used to be dropped silently: a DELETE of
 /// `c >= 1 AND c <= 2` kept no clustering value, became a PARTITION delete, and
 /// removed rows outside its range (t_caa4846c); an UPDATE wrote a row other than
-/// the one its WHERE clause described. Storage has no range tombstone to write,
-/// so the honest answer is a refusal that names the column.
+/// the one its WHERE clause described. A strict prefix of a compound key
+/// (`a = 1` on `(a, b)`) encoded as a whole key that matched no row, so a DELETE
+/// answered success and removed nothing. Storage has no range tombstone to
+/// write, so the honest answer is a refusal that names the column.
 fn statement_clustering_values(
     verb: &str,
     where_clauses: &[WhereClause],
@@ -12434,6 +12436,17 @@ fn statement_clustering_values(
         }
         let cql_type = resolve_col_type(&table_meta.columns[ck_name].column_type, ks, schema)?;
         values.push(bridge::term_to_cql_value(&wc.value, &cql_type)?);
+    }
+    // A strict prefix of a compound key names several rows. Its values encode
+    // as a whole key that matches no stored row, so the write answered success
+    // and touched nothing (a prefix DELETE), or wrote a phantom row (a prefix
+    // UPDATE). No clustering restriction is a partition-level write and the full
+    // key names one row; anything between is refused.
+    if let (Some(missing), false) = (gap, values.is_empty()) {
+        return Err(refuse(
+            missing,
+            "not at all while an earlier clustering column is fixed with =",
+        ));
     }
     Ok(values)
 }
