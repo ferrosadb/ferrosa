@@ -370,15 +370,25 @@ class RepinUpdateTest(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("was not measured under the baseline's pin", done.stdout)
 
-    def test_repin_holds_the_ceiling_even_when_every_sorry_is_accounted_for(self):
-        # The code grew under the old pin (3 sorry against a ceiling of 1). Every sorry is
-        # accounted for across the re-pin, but 2 is still above the ceiling.
+    def test_repin_ceilings_are_the_old_pin_counts_not_the_baseline(self):
+        # Ruling 4 (Ben, 2026-12-08): the baseline was measured with Lean's 100-error cap, so
+        # its counts are not ceilings. At a re-pin every class's ceiling is the old pin's
+        # uncapped count on the same tree: 1 -> 2 against the baseline is not a failure when
+        # the old pin measured 3 and every sorry is accounted for.
         self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"]))
-        done = self.repin(with_names(record(lean_errors=1), [LOCK, "ferrosa.f", "ferrosa.g"]),
-                          with_names(record(lean_errors=1), ["ferrosa.f", "ferrosa.g"], [LOCK]))
+        done = self.repin(with_names(record(lean_errors=4), [LOCK, "ferrosa.f", "ferrosa.g"]),
+                          with_names(record(lean_errors=4), ["ferrosa.f", "ferrosa.g"], [LOCK]))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("against the baseline's ceiling", done.stdout)
+        entry = json.loads(self.fx.baseline.read_text())["crates"]["ferrosa-cdc"]
+        self.assertEqual(entry["classes"]["sorry.declaration"], 2)
+
+    def test_repin_fails_growth_over_the_old_pin_in_every_class(self):
+        self.ceilings(with_names(record(lean_errors=9), ["ferrosa.f"]))
+        done = self.repin(with_names(record(lean_errors=4), ["ferrosa.f"]),
+                          with_names(record(lean_errors=5), ["ferrosa.f"]))
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("sorry.declaration 1 -> 2", done.stdout)
-        self.assertIn("(against the baseline's ceiling)", done.stdout)
+        self.assertIn("FAIL growth: ferrosa-cdc lean.unknownIdentifier 4 -> 5", done.stdout)
 
     def test_same_pin_boundary_growth_fails_check(self):
         self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"], [LOCK]))

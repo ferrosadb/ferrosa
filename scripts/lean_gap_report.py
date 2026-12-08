@@ -80,6 +80,14 @@ RE_ERRORS_TOTAL = re.compile(r"Generated the partial file \(because of (\d+) err
 RE_LEAN_ERROR = re.compile(r"^(.*?):(\d+):(\d+): error(?:\(([^)]+)\))?: (.*)$")
 RE_ANY_LEAN_ERROR = re.compile(r"^\S.*?: error(?:\([^)]*\))?: ")
 UNTAGGED = "lean.untagged"
+# Lean stops at 100 errors unless told otherwise. Ruling 4 (Ben, 2026-12-08): measure uncapped,
+# and treat output that still says the cap was hit as a failed measurement, not a count.
+RE_ERROR_CAP = re.compile(r"maximum number of errors \(\d+; from option `maxErrors`\) reached")
+
+
+def lean_command(lean_file: Path) -> list[str]:
+    """The elaboration command: uncapped, so every error in the file is reported."""
+    return ["lake", "env", "lean", "-DmaxErrors=0", str(lean_file.resolve())]
 
 
 # Charon drives its own nightly miri sysroot, so it must not share a target directory with
@@ -516,6 +524,8 @@ def lean_errors(out: str, lines: list[str]) -> list[dict]:
 
     Raises ValueError on an error line this parser cannot read: a format change must not turn
     into a lower count."""
+    if RE_ERROR_CAP.search(out):
+        raise ValueError("Lean stopped at its error cap; the counts would be truncated")
     errors = []
     for line in out.splitlines():
         m = RE_LEAN_ERROR.match(line)
@@ -536,7 +546,7 @@ def elaborate(lean_file: Path, crate_lib: str) -> dict:
     `crate_lib` is the measured crate's Rust name: a `sorry` stub for any other crate's item is
     an `external_stubs` entry, not one of the crate's own `sorry_names` (ruling 2, 2026-12-08).
     """
-    res = run(["lake", "env", "lean", str(lean_file.resolve())], cwd=Path(LEAN_PKG),
+    res = run(lean_command(lean_file), cwd=Path(LEAN_PKG),
               timeout=1800)
     stage, why = death_stage("elaboration", res.returncode, ceiling_in_force(), mem_cap())
     if stage:

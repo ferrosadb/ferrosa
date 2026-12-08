@@ -131,6 +131,28 @@ class UntaggedLeanErrorTest(unittest.TestCase):
             report.lean_errors("/w/F.lean:3: error: no column\n", ["x"] * 5)
 
 
+class UncappedElaborationTest(unittest.TestCase):
+    """Ruling 4 (Ben, 2026-12-08): Lean stops at 100 errors by default, so a large crate was
+    measured only up to its hundredth error (ferrosa-graph: line 12,774 of 162,126). The report
+    elaborates uncapped, and output that says the cap was hit fails the record. Sabotage: drop
+    `-DmaxErrors=0` from the command, or the cap check -- a test below fails."""
+
+    def test_the_command_lifts_the_error_cap(self):
+        self.assertIn("-DmaxErrors=0", report.lean_command(Path("F.lean")))
+
+    def test_output_that_hit_the_cap_fails_loud(self):
+        capped = "\n".join(
+            [f"/w/F.lean:{n}:0: error: Type mismatch" for n in range(1, 101)]
+            + ["/w/F.lean:101:0: error: maximum number of errors (100; from option "
+               "`maxErrors`) reached, exiting"])
+        with self.assertRaises(ValueError):
+            report.lean_errors(capped, ["x"] * 200)
+
+    def test_every_error_past_the_hundredth_is_counted(self):
+        out = "\n".join(f"/w/F.lean:{n}:0: error: Type mismatch" for n in range(1, 151))
+        self.assertEqual(len(report.lean_errors(out, ["x"] * 200)), 150)
+
+
 def with_external(rec: dict, external: list[str]) -> dict:
     return {**rec, "external_stubs": external}
 

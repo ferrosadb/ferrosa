@@ -28,7 +28,7 @@ Classes that are not Lean errors
                       code calls (core, alloc, a dependency, another Ferrosa crate); never proven.
   translation.error   an item aeneas could not translate (`[Error]` in its output).
 
-Re-pin rulings (Ben, 2026-12-08, at the re-pin to fork main fe2b3f37d)
+Re-pin rulings (Ben, 2026-12-08, at the re-pin to fork main)
   1. translation.error is counted (it read 0 until then: the report dropped those lines,
      t_e182afd6). At a re-pin its ceiling is the count measured under the OLD pin on the
      same tree, never the baseline's; after the re-pin it ratchets like any other class.
@@ -37,6 +37,11 @@ Re-pin rulings (Ben, 2026-12-08, at the re-pin to fork main fe2b3f37d)
      grow across a re-pin.
   3. A boundary model that replaces a Lean error (its name appears in an old-pin error)
      counts like an error that became a `sorry`. The boundary class stays separate.
+  4. Lean elaborates uncapped (`-DmaxErrors=0`); it used to stop at 100 errors, so a large
+     crate was measured only up to its hundredth error (ferrosa-graph: line 12,774 of 162,126)
+     and errors Lean prints with no `(kind)` tag were not counted at all (now
+     `lean.untagged`). At a re-pin every class's ceiling is the old pin's uncapped count on
+     the same tree, never the baseline's; growth beyond it fails (t_54993935).
   A re-pin is `update --old-pin-inventory <the same tree measured under the old pin>`; see
   repin_gate().
 
@@ -970,8 +975,9 @@ def repin_gate(baseline: dict, records: dict[str, dict], old_pin: Path | None,
     The baseline holds the ceilings, but not necessarily the `sorry` names a move has to be
     shown by, and its code may be older than the records'. So the moves are accounted between
     `old_pin` (the records' code measured under the baseline's pin, with names) and the records
-    (the same code under the new pin). The ceilings are held separately: against the baseline,
-    no class may grow except `boundary`, which is new at a re-pin and has no ceiling yet.
+    (the same code under the new pin). Every class's ceiling is the old pin's count on that
+    same code (ruling 4: the baseline was measured under Lean's 100-error cap, so its counts
+    are not ceilings); repin_diff fails any growth over it.
     """
     if old_pin is None:
         return [], ["FAIL re-pin: the pin changed; measure the same code under the old pin and "
@@ -983,15 +989,10 @@ def repin_gate(baseline: dict, records: dict[str, dict], old_pin: Path | None,
                     f"({describe_toolchain(baseline.get('toolchain') or {})})"]
     old_records = read_records(old_pin)
     crates = sorted(c for c in old_records if old_records[c].get("concluded"))
+    if only:
+        crates = [c for c in crates if c in only]
     before = build_baseline(old_records, old_state.get("toolchain") or {}, crates)
     report, failures = repin_diff(before, records, skip=skip)
-    growth, _, _ = compare(baseline, records, only, skip=skip)
-    # Not held to the baseline here: `boundary.model` and `external.stub` are new at a re-pin,
-    # and `translation.error`'s ceiling is the old pin's count on the same tree (ruling 1:
-    # the baseline's 0 was never a measurement, t_e182afd6). repin_diff holds all three
-    # against `before`.
-    failures += [f"{g} (against the baseline's ceiling)" for g in growth
-                 if not any(f" {cls} " in g for cls in (BOUNDARY, EXTERNAL, TRANSLATION))]
     return report, failures
 
 
