@@ -359,13 +359,24 @@ impl<'input> Lexer<'input> {
             // Identifier or keyword.
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(start),
 
-            other => Err(ParseError::new(
-                format!("unexpected character: '{}'", other as char),
-                Span {
-                    start,
-                    end: start + 1,
-                },
-            )),
+            _ => {
+                // Name the character as written: a non-ASCII one is several
+                // bytes, and its first byte alone is not that character.
+                // Every token starts on a char boundary; if one did not, the
+                // error says so with U+FFFD rather than panicking here.
+                let unexpected = self
+                    .input
+                    .get(start..)
+                    .and_then(|rest| rest.chars().next())
+                    .unwrap_or('\u{FFFD}');
+                Err(ParseError::new(
+                    format!("unexpected character: '{unexpected}'"),
+                    Span {
+                        start,
+                        end: start + unexpected.len_utf8(),
+                    },
+                ))
+            }
         }
     }
 
@@ -411,9 +422,15 @@ impl<'input> Lexer<'input> {
         })
     }
 
+    /// A quoted literal. The quote is ASCII, and no byte of a multi-byte
+    /// UTF-8 sequence is ASCII, so every quote position is a char boundary:
+    /// the text between quotes is copied from the input as `str` slices. It
+    /// used to push each byte as a char, which turned every non-ASCII
+    /// character into two to four Latin-1 ones.
     fn lex_string(&mut self, start: usize, quote: u8) -> ParseResult<Token<'input>> {
         self.pos += 1; // skip opening quote
         let mut s = String::new();
+        let mut segment = self.pos;
         loop {
             if self.pos >= self.bytes.len() {
                 return Err(ParseError::new(
@@ -424,19 +441,20 @@ impl<'input> Lexer<'input> {
                     },
                 ));
             }
-            let b = self.bytes[self.pos];
-            if b == quote {
+            if self.bytes[self.pos] != quote {
                 self.pos += 1;
-                // Check for escaped quote ('' or "").
-                if self.pos < self.bytes.len() && self.bytes[self.pos] == quote {
-                    s.push(quote as char);
-                    self.pos += 1;
-                } else {
-                    break;
-                }
+                continue;
+            }
+            s.push_str(&self.input[segment..self.pos]);
+            self.pos += 1;
+            // A doubled quote ('' or "") is one quote; any other quote ends
+            // the literal.
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == quote {
+                s.push(quote as char);
+                self.pos += 1;
+                segment = self.pos;
             } else {
-                s.push(b as char);
-                self.pos += 1;
+                break;
             }
         }
         Ok(Token {
@@ -585,6 +603,40 @@ mod tests {
                 TokenKind::StringLit("it's".into()),
             ]
         );
+    }
+
+    /// A string literal keeps non-ASCII text as written. The lexer pushed
+    /// each UTF-8 byte as a char, so `café` became `cafÃ©` and every
+    /// non-ASCII value stored through Cypher was corrupted.
+    #[test]
+    fn lex_string_literal_keeps_non_ascii_text() {
+        let tokens = lex_all("'café' \"naïve – 東京 🙂\" 'l''été'");
+        assert_eq!(
+            tokens,
+            vec![
+                TokenKind::StringLit("café".into()),
+                TokenKind::StringLit("naïve – 東京 🙂".into()),
+                TokenKind::StringLit("l'été".into()),
+            ]
+        );
+    }
+
+    /// The same, through the parser: a non-ASCII property value reaches the
+    /// statement intact.
+    #[test]
+    fn a_parsed_statement_keeps_a_non_ascii_value() {
+        let statement = crate::parser::parse("MATCH (n {name: 'Zoë 東京'}) RETURN n")
+            .expect("the statement parses");
+        let rendered = format!("{statement:?}");
+        assert!(rendered.contains("Zoë 東京"), "{rendered}");
+    }
+
+    /// A stray non-ASCII character outside a literal is named as itself in
+    /// the error, not as its first byte.
+    #[test]
+    fn an_unexpected_non_ascii_character_is_named_as_written() {
+        let error = Lexer::new("é").next_token().expect_err("é is not a token");
+        assert!(format!("{error}").contains("'é'"), "{error}");
     }
 
     #[test]
