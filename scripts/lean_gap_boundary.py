@@ -1,8 +1,10 @@
 """Boundary models: what the pinned Aeneas models as opaque on purpose, and what used them.
 
 A boundary model is a library item (`Mutex::lock`, `AtomicU64::load`, ...) that the Aeneas
-fork models as an uninterpreted function over an opaque carrier. It is sound and it claims
-nothing. Before the model existed, aeneas emitted the same item as a `sorry` stub, so a model
+fork models as an uninterpreted function over an opaque carrier. It claims nothing about what
+the item does. (What it does not capture is stated in the fork: calls are functions of their
+arguments, so a proof must not relate two calls on one handle, and no `sorryAx` marks one that
+does. That is why these are a class of their own.) Before the model existed, aeneas emitted the same item as a `sorry` stub, so a model
 removes one `sorry` from every extraction that uses the item, without proving anything.
 
 Counting that as a closed `sorry` would credit the ratchet with progress it did not make. So
@@ -15,17 +17,23 @@ The list of boundary models lives in the fork, in `Aeneas/Std/BoundaryManifest.l
 (`Mutex.lock` mentions `PoisonError`). The fork's own build checks that every listed name exists,
 is not a value model, and lists exactly the edges its type has, so this file only has to read the
 list, not judge it.
+
+Extracted code also reaches a model through a library definition it names instead: a trait
+instance such as `Arc.Insts.Arc_swapRef_cntRefCnt` holds the opaque `as_ptr`. The fork lists
+every such definition in `boundaryUsers`, with what its body names, and its build checks that
+list against the library too. Users are followed here and never counted: a `sorry` stub that
+became a model reached through an instance is a move to the boundary, not a close.
 """
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 MANIFEST = Path("Aeneas/Std/BoundaryManifest.lean")
 
-# The list ends at the first `]` alone on a line; entries' own brackets are indented.
-RE_LIST = re.compile(r"\bmeta def boundaryModels\s*:\s*List \(String × List String\)\s*:=\s*"
-                     r"\[(.*?)\n\]", re.S)
+# A list ends at the first `]` alone on a line; entries' own brackets are indented.
+LIST_PATTERN = r"\bmeta def {}\s*:\s*List \(String × List String\)\s*:=\s*\[(.*?)\n\]"
 RE_ENTRY = re.compile(r'\(\s*"([^"\\]+)"\s*,\s*\[([^\]]*)\]\s*\)')
 RE_STRING = re.compile(r'"([^"\\]+)"')
 RE_COMMENT = re.compile(r"--[^\n]*")
@@ -43,8 +51,42 @@ RE_NAME = re.compile(r"^[A-Za-z_][\w.']*$")
 OWNER_WINDOW = 120
 
 
-def load_manifest(lean_pkg: Path) -> dict[str, list[str]] | None:
-    """Each boundary model the pinned Aeneas declares, with the ones its type mentions.
+@dataclass
+class Manifest:
+    """The fork's boundary models and the library definitions that reach them.
+
+    Each maps a name, as extracted code writes it, to the names it leads to: a model's type
+    mentions other models, and a user's body names models and other users.
+    """
+    models: dict[str, list[str]]
+    users: dict[str, list[str]] = field(default_factory=dict)
+
+    def edges(self, name: str) -> list[str]:
+        return self.models.get(name) or self.users.get(name) or []
+
+
+def parse_list(path: Path, text: str, name: str) -> dict[str, list[str]]:
+    """The entries of `meta def <name> : List (String × List String)`, checked for shape."""
+    found = re.search(LIST_PATTERN.format(name), text, re.S)
+    if not found:
+        raise ValueError(f"{path}: no `meta def {name} : List (String × List String) "
+                         f":= [` ... `]`")
+    body = RE_COMMENT.sub("", found.group(1))
+    entries = {n: RE_STRING.findall(deps) for n, deps in RE_ENTRY.findall(body)}
+    # Every quoted name in the list must belong to a parsed entry, or an entry was misread.
+    quoted = set(RE_STRING.findall(body))
+    parsed = set(entries) | {d for deps in entries.values() for d in deps}
+    if quoted != parsed:
+        raise ValueError(f"{path}: could not parse the {name} entries for "
+                         f"{', '.join(sorted(quoted - parsed)[:5])}")
+    bad = [n for n in parsed if not RE_NAME.match(n)]
+    if bad:
+        raise ValueError(f"{path}: not Lean names in {name}: {', '.join(sorted(bad)[:5])}")
+    return entries
+
+
+def load_manifest(lean_pkg: Path) -> Manifest | None:
+    """The boundary models the pinned Aeneas declares, and the definitions that reach them.
 
     Returns None when it declares none.
 
@@ -56,40 +98,37 @@ def load_manifest(lean_pkg: Path) -> dict[str, list[str]] | None:
     if not path.is_file():
         return None
     text = path.read_text()
-    found = RE_LIST.search(text)
-    if not found:
-        raise ValueError(f"{path}: no `meta def boundaryModels : List (String × List String) "
-                         f":= [` ... `]`")
-    body = RE_COMMENT.sub("", found.group(1))
-    manifest = {name: RE_STRING.findall(deps) for name, deps in RE_ENTRY.findall(body)}
-    if not manifest:
+    models = parse_list(path, text, "boundaryModels")
+    if not models:
         raise ValueError(f"{path}: boundaryModels lists nothing")
-    # Every quoted name in the list must belong to a parsed entry, or an entry was misread.
-    quoted = set(RE_STRING.findall(body))
-    parsed = set(manifest) | {d for deps in manifest.values() for d in deps}
-    if quoted != parsed:
-        raise ValueError(f"{path}: could not parse the entries for "
-                         f"{', '.join(sorted(quoted - parsed)[:5])}")
-    bad = [n for n in parsed if not RE_NAME.match(n)]
-    if bad:
-        raise ValueError(f"{path}: not Lean names: {', '.join(sorted(bad)[:5])}")
-    dangling = sorted({d for deps in manifest.values() for d in deps} - set(manifest))
+    # A fork with models but no users list would count every model reached through an
+    # instance as closed. That is the miscount the list exists to prevent, so it is required.
+    users = parse_list(path, text, "boundaryUsers")
+    both = set(models) & set(users)
+    if both:
+        raise ValueError(f"{path}: listed as both a model and a user: "
+                         f"{', '.join(sorted(both)[:5])}")
+    dangling = sorted({d for deps in models.values() for d in deps} - set(models))
     if dangling:
-        raise ValueError(f"{path}: edges to unlisted models: {', '.join(dangling[:5])}")
-    return manifest
+        raise ValueError(f"{path}: model edges to unlisted models: {', '.join(dangling[:5])}")
+    dangling = sorted({d for deps in users.values() for d in deps} - set(models) - set(users))
+    if dangling:
+        raise ValueError(f"{path}: user edges to unlisted names: {', '.join(dangling[:5])}")
+    return Manifest(models, users)
 
 
-def referenced(lean_text: str, manifest: dict[str, list[str]]) -> list[str]:
-    """The boundary models an extraction uses: the ones it writes, and the ones those mention.
+def referenced(lean_text: str, manifest: Manifest) -> list[str]:
+    """The boundary models an extraction uses: those it names, and those its names lead to.
 
     A name is written where it occurs as a whole identifier: `std.sync.poison.mutex.Mutex`
     counts where the type is written, not inside `std.sync.poison.mutex.MutexGuard` or as the
     prefix of `...Mutex.lock`. The method is a boundary model of its own. A model's type can
-    mention another (`Mutex.lock` returns a `PoisonError`), and under the old pin aeneas emitted
-    a stub for both, so the second is used too.
+    mention another (`Mutex.lock` returns a `PoisonError`), and a library definition the
+    extraction names can hold one (`Arc.Insts.Arc_swapRef_cntRefCnt` holds `as_ptr`). Both are
+    followed. Only models are returned: users lead to models but are not counted.
     """
     used = set()
-    for name in manifest:
+    for name in [*manifest.models, *manifest.users]:
         # Not inside a longer identifier on either side, and not as the prefix of one
         # (`Mutex.lock`). A `Std.` qualifier in front is still the same item.
         pattern = r"(?:(?<![\w.'])|(?<=Std\.))" + re.escape(name) + r"(?![\w']|\.[\w])"
@@ -97,11 +136,11 @@ def referenced(lean_text: str, manifest: dict[str, list[str]]) -> list[str]:
             used.add(name)
     frontier = list(used)
     while frontier:                     # bounded: each name enters `used` at most once
-        for dep in manifest.get(frontier.pop(), []):
+        for dep in manifest.edges(frontier.pop()):
             if dep not in used:
                 used.add(dep)
                 frontier.append(dep)
-    return sorted(used)
+    return sorted(used & set(manifest.models))
 
 
 def declaration_at(lines: list[str], index: int) -> str | None:

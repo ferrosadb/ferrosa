@@ -31,6 +31,9 @@ LOCK = "std.sync.poison.mutex.Mutex.lock"
 GUARD = "std.sync.poison.mutex.MutexGuard"
 LOAD = "core.sync.atomic.AtomicU64Align8U64.load"
 POISON = "std.sync.poison.PoisonError"
+DEREF = "std.sync.poison.mutex.MutexGuard.Insts.CoreOpsDerefDeref.deref"
+DEREF_INST = "std.sync.poison.mutex.MutexGuard.Insts.CoreOpsDerefDeref"
+BLANKET = "arc_swap.strategy.Strategy.Blanket"
 
 # The shape of the fork's Aeneas/Std/BoundaryManifest.lean: each entry is a name and the
 # boundary models its type mentions, wrapped the way the fork wraps a long entry.
@@ -46,13 +49,24 @@ meta def boundaryModels : List (String × List String) := [
      "{GUARD}"]),
   ("{GUARD}", []),
   ("{POISON}", []),
+  ("{DEREF}", ["{GUARD}"]),
   ("{LOAD}", [])
+]
+
+meta def boundaryUsers : List (String × List String) := [
+  ("{BLANKET}", ["{DEREF_INST}"]),
+  ("{DEREF_INST}",
+    ["{GUARD}",
+     "{DEREF}"])
 ]
 
 run_cmd do
   pure ()
 '''
-GRAPH = {MUTEX: [], LOCK: [POISON, MUTEX, GUARD], GUARD: [], POISON: [], LOAD: []}
+MODELS = {MUTEX: [], LOCK: [POISON, MUTEX, GUARD], GUARD: [], POISON: [], DEREF: [GUARD],
+          LOAD: []}
+USERS = {BLANKET: [DEREF_INST], DEREF_INST: [GUARD, DEREF]}
+GRAPH = boundary.Manifest(MODELS, USERS)
 
 OLD_PIN = {"charon": "7b462d9159db2ed3015162352183906a30bfafc6",
            "aeneas": "0d04b2ae12b7dab9970e88cca8af07430a529da7",
@@ -85,9 +99,26 @@ class ManifestTest(unittest.TestCase):
         self.write(MANIFEST)
         self.assertEqual(boundary.load_manifest(self.pkg), GRAPH)
 
+    def test_a_manifest_without_users_fails_loud(self):
+        start = MANIFEST.index("meta def boundaryUsers")
+        self.write(MANIFEST[:start] + MANIFEST[MANIFEST.index("run_cmd"):])
+        with self.assertRaisesRegex(ValueError, "boundaryUsers"):
+            boundary.load_manifest(self.pkg)
+
+    def test_a_user_edge_to_an_unlisted_name_fails_loud(self):
+        self.write(MANIFEST.replace(f'("{BLANKET}", ["{DEREF_INST}"])',
+                                    f'("{BLANKET}", ["arc_swap.Nowhere"])'))
+        with self.assertRaisesRegex(ValueError, "user edges to unlisted names"):
+            boundary.load_manifest(self.pkg)
+
+    def test_a_name_both_model_and_user_fails_loud(self):
+        self.write(MANIFEST.replace(f'("{BLANKET}", ["{DEREF_INST}"])', f'("{LOAD}", [])'))
+        with self.assertRaisesRegex(ValueError, "both a model and a user"):
+            boundary.load_manifest(self.pkg)
+
     def test_an_edge_to_an_unlisted_model_fails_loud(self):
         self.write(MANIFEST.replace(f'  ("{POISON}", []),\n', ""))
-        with self.assertRaisesRegex(ValueError, "edges to unlisted models"):
+        with self.assertRaisesRegex(ValueError, "model edges to unlisted models"):
             boundary.load_manifest(self.pkg)
 
     def test_an_entry_that_does_not_parse_fails_loud(self):
@@ -111,11 +142,20 @@ class ManifestTest(unittest.TestCase):
 
 
 class ReferencedTest(unittest.TestCase):
-    NAMES = {MUTEX: [], LOCK: [], GUARD: [], LOAD: []}
+    NAMES = boundary.Manifest({MUTEX: [], LOCK: [], GUARD: [], LOAD: []})
 
     def test_a_model_mentioned_by_a_used_model_is_used(self):
         text = f"def f := {LOCK} m"
         self.assertEqual(boundary.referenced(text, GRAPH), sorted([LOCK, POISON, MUTEX, GUARD]))
+
+    def test_a_model_reached_through_a_named_instance_is_used(self):
+        # The caller names the instance, never the method it holds.
+        text = f"def f (g : Nat) := ({DEREF_INST} U32).deref g"
+        self.assertEqual(boundary.referenced(text, GRAPH), sorted([DEREF, GUARD]))
+
+    def test_users_are_followed_through_other_users_and_never_counted(self):
+        text = f"def f := {BLANKET} x"
+        self.assertEqual(boundary.referenced(text, GRAPH), sorted([DEREF, GUARD]))
 
     def test_a_method_is_not_a_use_of_its_type(self):
         text = f"def f (g : {GUARD} U32) := {LOCK} x"

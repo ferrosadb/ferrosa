@@ -291,8 +291,11 @@ def crate_dir_for(crate: str) -> Path | None:
     """
     global _CRATE_DIRS
     if _CRATE_DIRS is None:
-        meta = json.loads(run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
-                              cwd=REPO).stdout)
+        proc = run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=REPO)
+        if proc.returncode != 0:
+            raise RuntimeError(f"cargo metadata failed (exit {proc.returncode}): "
+                               f"{proc.stderr.strip()[-400:]}")
+        meta = json.loads(proc.stdout)
         _CRATE_DIRS = {p["name"]: Path(p["manifest_path"]).parent for p in meta["packages"]}
     found = _CRATE_DIRS.get(crate)
     if found is not None and found.is_dir():
@@ -522,10 +525,26 @@ def elaborate(lean_file: Path) -> dict:
     # verdict, so do not let the exit status override a clean parse.
     return {"lean_errors": len(errors), "errors": errors[:200], "sorry_declarations": warns,
             "sorry_names": sorry_names,
-            "boundary_models": boundary.referenced(text, manifest or {}),
+            "boundary_models": boundary.referenced(text, manifest) if manifest else [],
             # None says this Aeneas declares no boundary models, so zero is the real count.
             "boundary_manifest": str(Path(LEAN_PKG) / boundary.MANIFEST) if manifest else None,
             "compiled": not errors}
+
+
+def remove_work(work: Path, keep: bool) -> None:
+    """Remove the work directory, or say where it was kept. A failed removal is reported, not
+    raised: the measurement is already done, and only disk space is lost."""
+    if keep:
+        print(f"kept {work}", file=sys.stderr)
+        return
+
+    def report(path: str, exc: BaseException) -> None:
+        print(f"warning: could not remove {path}: {exc}", file=sys.stderr)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(work, onexc=lambda _f, path, exc: report(path, exc))
+    else:   # onexc is 3.12+; onerror is deprecated there
+        shutil.rmtree(work, onerror=lambda _f, path, info: report(path, info[1]))
 
 
 def main() -> int:
@@ -535,6 +554,8 @@ def main() -> int:
     ap.add_argument("--out", default=None,
                     help="record path (default specs/lean/gaps/<crate>.json); a per-module run "
                          "passes its own path so sibling modules do not overwrite each other")
+    ap.add_argument("--keep", action="store_true",
+                    help="keep the work directory (llbc and Lean output) and print its path")
     args = ap.parse_args()
 
     crate = args.crate
@@ -543,7 +564,7 @@ def main() -> int:
         check_start_from(prefix)
     except ValueError as err:
         ap.error(str(err))
-    work =Path(tempfile.mkdtemp(prefix=f"leangap-{crate}-"))
+    work = Path(tempfile.mkdtemp(prefix=f"leangap-{crate}-"))
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
         # Serializing here is the whole point: extract() runs charon and then aeneas, and both
@@ -555,7 +576,7 @@ def main() -> int:
             elif "error" not in rec:
                 rec["error"] = "no Lean file to elaborate"
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        remove_work(work, args.keep)
 
     rec.update({"crate": crate, "prefix": prefix, "generated_at": started,
                 "memory_max": mem_cap(),
