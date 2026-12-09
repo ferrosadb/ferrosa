@@ -273,6 +273,77 @@ class TranslationErrorBecameSorryTest(unittest.TestCase):
         self.assertIn("new: aggregate.count_expression", done.stdout)
 
 
+DEPENDENT_LEAN = "\n".join([
+    "def aggregate.Partial.Insts.Serde_coreSerSerialize : serde_core.ser.Serialize P := {",  # 1
+    "  serialize := x }",
+    "",
+    "def aggregate.Partial.Insts.Ferrosa_storageExternal_sortSpillRow :",                     # 4
+    "  SpillRow aggregate.Partial := {",
+    "  serializeInst := aggregate.Partial.Insts.Serde_coreSerSerialize",
+    "  retained_bytes := aggregate.Partial.retained_bytes }",
+    "",
+    "def aggregate.Partial.retained_bytes (p : P) : Result Usize := ok 0",                   # 9
+])
+
+
+def with_error_at(rec: dict, decl: str) -> dict:
+    errors = [{**e, "decl": decl} for e in rec["errors"]]
+    return {**rec, "errors": errors}
+
+
+class ErrorDependencyBecameSorryTest(unittest.TestCase):
+    """ferrosa-sparql's `aggregate.Partial` SpillRow instance. Under the old pin the instance it
+    names, `Partial.Insts.Serde_coreSerSerialize`, failed (serde's traits had no Lean form), and
+    Lean kept going with an error value in its place, so the SpillRow instance elaborated on top
+    of it with no error and no `sorry` of its own. The new pin prints serde's recursive traits as
+    holes, and the instances built on them as `sorry`. The SpillRow instance is not a new hole:
+    it stood on a failed declaration before. It is accounted when (a) its old-pin body named a
+    declaration that had an old-pin error, and (b) that error is gone under the new pin.
+    Sabotage: drop `error_dependents` from the report, or the (b) check -- a test below fails."""
+
+    def test_the_report_names_declarations_built_on_a_failed_one(self):
+        deps = boundary.error_dependents(DEPENDENT_LEAN,
+                                         {"aggregate.Partial.Insts.Serde_coreSerSerialize"})
+        self.assertEqual(deps, {"aggregate.Partial.Insts.Ferrosa_storageExternal_sortSpillRow":
+                                ["aggregate.Partial.Insts.Serde_coreSerSerialize"]})
+
+    def _repin(self, new_errors_at: str | None):
+        dep = "aggregate.Partial.Insts.Serde_coreSerSerialize"
+        inst = "aggregate.Partial.Insts.Ferrosa_storageExternal_sortSpillRow"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fx = Fixture(root)
+            (root / "old").mkdir()
+            old = Fixture(root / "old")
+            base = {**with_error_at(with_names(record(lean_errors=1), ["ferrosa.f"]), dep),
+                    "error_dependents": {inst: [dep]}}
+            fx.write({"ferrosa-cdc": base}, OLD_PIN)
+            done = fx.run("update", "--no-verify-build")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            old.write({"ferrosa-cdc": base}, OLD_PIN)
+            if new_errors_at is None:
+                new = with_names(record(lean_errors=0), ["ferrosa.f", dep, inst])
+            else:
+                new = with_error_at(with_names(record(lean_errors=1), ["ferrosa.f", inst]),
+                                    new_errors_at)
+            fx.write({"ferrosa-cdc": new}, NEW_PIN)
+            return fx.run("update", "--no-verify-build",
+                          "--old-pin-inventory", str(old.inventory))
+
+    def test_a_hole_built_on_a_failed_declaration_is_accounted(self):
+        done = self._repin(None)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("error dependency -> sorry  "
+                      "aggregate.Partial.Insts.Ferrosa_storageExternal_sortSpillRow "
+                      "(on aggregate.Partial.Insts.Serde_coreSerSerialize)", done.stdout)
+
+    def test_it_is_still_new_while_the_failed_declaration_keeps_its_error(self):
+        done = self._repin("aggregate.Partial.Insts.Serde_coreSerSerialize")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("new: aggregate.Partial.Insts.Ferrosa_storageExternal_sortSpillRow",
+                      done.stdout)
+
+
 class SorryOwnerNameTest(unittest.TestCase):
     """A `sorry` whose owner the report cannot name is recorded as `?line<n>`. That differs
     between pins, so at a re-pin it always reads as a new `sorry`. aeneas writes a recursive trait

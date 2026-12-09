@@ -615,6 +615,8 @@ def elaborate(lean_file: Path, crate_lib: str) -> dict:
     return {"lean_errors": len(errors), "errors": errors,
             "sorry_declarations": len(sorry_names), "sorry_names": sorry_names,
             "sorry_sources": boundary.sorry_sources(text, out),
+            "error_dependents": boundary.error_dependents(
+                text, {str(e["decl"]) for e in errors}),
             "external_stubs": external,
             "boundary_models": boundary.referenced(text, manifest) if manifest else [],
             # None says this Aeneas declares no boundary models, so zero is the real count.

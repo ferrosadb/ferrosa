@@ -267,6 +267,36 @@ def sorry_sources(lean_text: str, lean_output: str) -> dict[str, str]:
     return out
 
 
+RE_IDENT = re.compile(r"[A-Za-z_][\w.']*")
+
+
+def error_dependents(lean_text: str, errored: set[str]) -> dict[str, list[str]]:
+    """Each declaration whose text names a declaration that has a Lean error, with those names.
+
+    Lean adds a declaration that failed with an error value in its place and goes on, so one
+    built on it elaborates with no error and no `sorry` of its own. When a later pin prints the
+    failed one as a hole, the one built on it becomes a hole too. A re-pin needs this map to
+    tell that apart from a new hole (ratchet.unit_moves). A declaration with its own error is
+    left out: its error already accounts for it.
+    """
+    lines = lean_text.splitlines()
+    out: dict[str, set[str]] = {}
+    current: str | None = None
+    for i, line in enumerate(lines):
+        if RE_SCOPE_EDGE.match(line):
+            current = None
+            continue
+        if RE_DECL.match(line):
+            current = declaration_at(lines, i)
+        if current is None or current in errored:
+            continue
+        hits = {tok for tok in RE_IDENT.findall(RE_COMMENT.sub("", line))
+                if tok in errored and tok != current}
+        if hits:
+            out.setdefault(current, set()).update(hits)
+    return {name: sorted(deps) for name, deps in sorted(out.items())}
+
+
 def sorry_owners(lean_text: str, lean_output: str) -> list[str]:
     """The declaration named by each `declaration uses sorry` warning, in warning order.
 
