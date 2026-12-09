@@ -809,21 +809,30 @@ pub fn encode_clustering(values: &[CqlValue]) -> Vec<u8> {
     buf
 }
 
-/// The stored local deletion time for a TTL write: the write's wall-clock second,
-/// rounded **up**, plus the TTL.
+/// The stored local deletion time for a TTL write: the write's wall-clock second
+/// plus one, plus the TTL.
 ///
 /// The field is whole seconds and readers expire at `now_secs >=
 /// local_deletion_time`, so flooring it lets a `USING TTL 1` write at `X.999` be
-/// deleted at `X + 1` — a millisecond of life, which is how the go driver smoke
-/// test lost its row between the INSERT and the SELECT. Rounding up serves
-/// `[ttl, ttl + 1)` seconds: never shorter than the caller asked for.
+/// deleted at `X + 1`, a millisecond of life. That is how the go driver smoke
+/// test lost its row between the INSERT and the SELECT. Counting from the next
+/// whole second serves `(ttl, ttl + 1]` seconds: never shorter than the caller
+/// asked for. `TTL(col)` is computed from the write timestamp and the stored TTL,
+/// so it still reports at most the requested TTL.
+///
+/// Only `duration_since`, `unwrap` and `as_secs` are used, so the Aeneas
+/// extraction gains no new opaque standard-library declarations (the Lean gap
+/// ratchet counts each one).
+///
+/// # Panics
+///
+/// When the system clock reads earlier than the Unix epoch.
 pub fn ttl_local_deletion_time(ttl_secs: i32) -> i32 {
-    let now = SystemTime::now()
+    let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let now_secs = now
+        .unwrap()
         .as_secs()
-        .saturating_add(u64::from(now.subsec_nanos() > 0));
+        .saturating_add(1);
     i32::try_from(now_secs.saturating_add(ttl_secs as u64)).unwrap_or(i32::MAX)
 }
 

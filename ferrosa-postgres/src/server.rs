@@ -395,7 +395,19 @@ where
                 }
                 let flush = matches!(&msg, FrontendMessage::Query(_) | FrontendMessage::Sync)
                     || matches!(&msg, FrontendMessage::Unknown { tag: b'H', body } if body.is_empty());
-                if handle_frontend_buffered(stream, ctx, &mut session, msg, &mut output).await? {
+                // An `Execute` whose `Sync` is already buffered is a one-statement
+                // implicit transaction, which may be re-executed (`autocommit_retry`).
+                let sync_follows = sync_is_next(frames);
+                if handle_frontend_buffered(
+                    stream,
+                    ctx,
+                    &mut session,
+                    msg,
+                    &mut output,
+                    sync_follows,
+                )
+                .await?
+                {
                     return Ok(()); // Terminate
                 }
                 if flush || output.len() >= RESPONSE_BUFFER_BYTES {
@@ -530,6 +542,7 @@ async fn handle_frontend_buffered<St>(
     session: &mut Session,
     msg: FrontendMessage,
     out: &mut BytesMut,
+    sync_follows: bool,
 ) -> std::io::Result<bool>
 where
     St: AsyncRead + AsyncWrite + Unpin,
@@ -590,6 +603,19 @@ where
             // A pipeline is one implicit transaction until Sync, including on
             // a standalone node. Do not commit each Execute independently.
             session.start_statement();
+            // ... unless the pipeline IS this one Execute: its Sync is already
+            // buffered and no transaction is open. Then it commits here, and is
+            // re-executed if that commit loses a serialization race.
+            if sync_follows
+                && !session.in_txn()
+                && !session.in_failed_txn()
+                && portal_writes_rows(session, &portal)
+            {
+                for m in execute_portal_autocommit(ctx, session, &portal, max_rows).await? {
+                    m.encode(out);
+                }
+                return Ok(false);
+            }
             if !session.in_txn() && !session.in_failed_txn() {
                 if let Err(error) = begin_implicit_transaction(ctx, session).await {
                     session.fail(error).encode(out);
@@ -644,9 +670,92 @@ async fn handle_frontend<St: AsyncRead + AsyncWrite + Unpin>(
     msg: FrontendMessage,
 ) -> std::io::Result<bool> {
     let mut output = BytesMut::with_capacity(RESPONSE_BUFFER_BYTES);
-    let end = handle_frontend_buffered(stream, ctx, session, msg, &mut output).await?;
+    let end = handle_frontend_buffered(stream, ctx, session, msg, &mut output, false).await?;
     flush_output(stream, &mut output).await?;
     Ok(end)
+}
+
+/// Whether the next buffered frontend frame is a complete `Sync` (`'S'`, length 4).
+fn sync_is_next(frames: &BytesMut) -> bool {
+    frames.len() >= 5 && frames[0] == b'S' && frames[1..5] == [0, 0, 0, 4]
+}
+
+/// Whether `portal` is bound to a statement that writes rows (and so may be
+/// re-executed as an autocommit statement); a `SELECT` streams and never is.
+fn portal_writes_rows(session: &Session, portal: &str) -> bool {
+    session
+        .portal(portal)
+        .and_then(|portal| session.statement(&portal.stmt_name))
+        .is_some_and(|stmt| {
+            matches!(
+                &stmt.parsed,
+                PreparedKind::Insert(_)
+                    | PreparedKind::Update(_)
+                    | PreparedKind::Delete(_)
+                    | PreparedKind::Dml(_)
+            )
+        })
+}
+
+/// Run a one-Execute pipeline's row-writing portal as its own implicit transaction and
+/// commit it before replying, re-executing it on a fresh snapshot while the commit loses
+/// a serialization race ([`crate::autocommit_retry`]). Only the committed attempt's
+/// replies are returned. The following `Sync` finds no open transaction and only
+/// re-readies. A final failure leaves the error pending until that `Sync`.
+async fn execute_portal_autocommit(
+    ctx: &QueryContext,
+    session: &mut Session,
+    portal: &str,
+    max_rows: i32,
+) -> std::io::Result<Vec<BackendMessage>> {
+    let mut retry = crate::autocommit_retry::AutocommitRetry::new();
+    loop {
+        debug_assert!(
+            !session.in_txn(),
+            "each attempt is a fresh implicit transaction"
+        );
+        if let Err(error) = begin_implicit_transaction(ctx, session).await {
+            return Ok(vec![session.fail(error)]);
+        }
+        session.mark_extended_implicit();
+        let mut held: Vec<BackendMessage> = Vec::new();
+        let tail = execute_portal_to(ctx, session, portal, max_rows, &mut held).await?;
+        held.extend(tail);
+        if held
+            .iter()
+            .any(|m| matches!(m, BackendMessage::ErrorResponse { .. }))
+        {
+            // Only buffered writes exist yet: a lost race is discarded and re-run.
+            // Any other failure stays pending, and Sync ends the transaction.
+            if retry.should_retry(&held, &format!("extended portal {portal:?}")) {
+                session.discard_failed_attempt();
+                retry.backoff().await;
+                continue;
+            }
+            return Ok(held);
+        }
+        let commit = commit_txn(ctx, session).await;
+        match commit.first() {
+            Some(BackendMessage::CommandComplete { tag }) if tag == "COMMIT" => {
+                retry.committed();
+                return Ok(held);
+            }
+            Some(BackendMessage::ErrorResponse { .. }) => {
+                if !retry.should_retry(&commit, &format!("extended portal {portal:?}")) {
+                    session.mark_error();
+                    return Ok(commit);
+                }
+                retry.backoff().await;
+            }
+            _ => {
+                session.mark_error();
+                return Ok(vec![query::error_response(
+                    "58000",
+                    "implicit PostgreSQL transaction did not commit",
+                )]);
+            }
+        }
+    }
 }
 
 /// Finish the implicit extended-protocol group before ReadyForQuery.
@@ -681,8 +790,12 @@ pub(crate) async fn begin_implicit_transaction(
             ctx.mvcc.snapshot(),
         );
         session.txn_writes_mut().read_committed = true;
+        session.mark_implicit_txn();
         return Ok(());
     };
+    // Held across the barrier: keeps the history its snapshot will need
+    // (`MvccManager::reserve_cluster_snapshot_floor`).
+    let floor = ctx.mvcc.reserve_cluster_snapshot_floor();
     let cluster_ts = committer
         .begin_postgres_snapshot(&ctx.default_schema)
         .await
@@ -696,6 +809,8 @@ pub(crate) async fn begin_implicit_transaction(
         Some(ferrosa_sql::IsolationLevel::Serializable),
         ctx.mvcc.snapshot_with_cluster_ts(cluster_ts),
     );
+    drop(floor);
+    session.mark_implicit_txn();
     Ok(())
 }
 
@@ -884,8 +999,9 @@ async fn execute_simple_scoped<O: ReplySink>(
     out: &mut O,
 ) -> std::io::Result<Vec<BackendMessage>> {
     session.start_statement();
+    let parsed = ferrosa_sql::parse_statement(sql);
     let is_data_statement = matches!(
-        ferrosa_sql::parse_statement(sql),
+        parsed,
         Ok(ferrosa_sql::Statement::Select(_)
             | ferrosa_sql::Statement::Insert(_)
             | ferrosa_sql::Statement::Update(_)
@@ -900,6 +1016,19 @@ async fn execute_simple_scoped<O: ReplySink>(
     );
     if session.in_txn() || session.in_failed_txn() || !is_data_statement {
         return execute_simple_inner(ctx, session, sql, out).await;
+    }
+    // A row-writing statement is re-executed when its commit loses a serialization
+    // race (`autocommit_retry`); its replies are held until the attempt that commits.
+    // A SELECT streams to the client and is never re-executed.
+    let rewritable = matches!(
+        parsed,
+        Ok(ferrosa_sql::Statement::Insert(_)
+            | ferrosa_sql::Statement::Update(_)
+            | ferrosa_sql::Statement::Delete(_)
+            | ferrosa_sql::Statement::Dml(_))
+    );
+    if rewritable {
+        return execute_simple_autocommit(ctx, session, sql, out).await;
     }
     if let Err(error) = begin_implicit_transaction(ctx, session).await {
         return Ok(vec![error]);
@@ -923,6 +1052,63 @@ async fn execute_simple_scoped<O: ReplySink>(
             "implicit PostgreSQL transaction did not commit",
         )],
     })
+}
+
+/// One row-writing simple-query statement as its own implicit transaction, re-executed
+/// on a fresh snapshot while its COMMIT loses a serialization race
+/// ([`crate::autocommit_retry`]). The replies of an attempt are held back and only the
+/// committed attempt's reach `out`, so the client sees its tag and `RETURNING` rows.
+async fn execute_simple_autocommit<O: ReplySink>(
+    ctx: &QueryContext,
+    session: &mut Session,
+    sql: &str,
+    out: &mut O,
+) -> std::io::Result<Vec<BackendMessage>> {
+    let mut retry = crate::autocommit_retry::AutocommitRetry::new();
+    loop {
+        debug_assert!(
+            !session.in_txn(),
+            "each attempt is a fresh implicit transaction"
+        );
+        if let Err(error) = begin_implicit_transaction(ctx, session).await {
+            return Ok(vec![error]);
+        }
+        let mut held: Vec<BackendMessage> = Vec::new();
+        let messages = execute_simple_inner(ctx, session, sql, &mut held).await?;
+        if messages
+            .iter()
+            .any(|message| matches!(message, BackendMessage::ErrorResponse { .. }))
+        {
+            // Only buffered writes exist yet: a lost race is discarded and re-run.
+            session.end_txn();
+            if retry.should_retry(&messages, sql) {
+                retry.backoff().await;
+                continue;
+            }
+            out.send(held).await?;
+            return Ok(messages);
+        }
+        let commit_messages = commit_txn(ctx, session).await;
+        match commit_messages.first() {
+            Some(BackendMessage::CommandComplete { tag }) if tag == "COMMIT" => {
+                retry.committed();
+                out.send(held).await?;
+                return Ok(messages);
+            }
+            Some(BackendMessage::ErrorResponse { .. }) => {
+                if !retry.should_retry(&commit_messages, sql) {
+                    return Ok(commit_messages);
+                }
+                retry.backoff().await;
+            }
+            _ => {
+                return Ok(vec![query::error_response(
+                    "58000",
+                    "implicit PostgreSQL transaction did not commit",
+                )])
+            }
+        }
+    }
 }
 
 /// Execute one simple-query string with transaction-state awareness.
@@ -1054,6 +1240,8 @@ async fn begin_block(
         )];
     }
     let snapshot = if let Some(committer) = ctx.accord.committer() {
+        // Held across the barrier: keeps the history its snapshot will need.
+        let _floor = ctx.mvcc.reserve_cluster_snapshot_floor();
         match committer.begin_postgres_snapshot(&ctx.default_schema).await {
             Ok(cluster_ts) => ctx.mvcc.snapshot_with_cluster_ts(cluster_ts),
             Err(error) => {
@@ -1092,6 +1280,16 @@ fn track_select_reads(
     if !(session.in_txn()
         && session.txn_isolation() == Some(ferrosa_sql::IsolationLevel::Serializable))
     {
+        return Ok(());
+    }
+    // An IMPLICIT transaction (no `BEGIN`) keeps PostgreSQL's READ COMMITTED contract:
+    // its commit is judged only by the rows it WRITES (a concurrent writer of one of
+    // them refuses it, and an autocommit statement is then re-executed on a fresh
+    // snapshot). A row merely read, or a row another session inserts into a table it
+    // scanned, never refuses it, as in PostgreSQL, where neither `UPDATE t … FROM
+    // UNNEST(…)` nor a `SELECT` fails on a concurrent INSERT. Only an explicit block
+    // records reads for serializable validation.
+    if session.is_implicit_txn() {
         return Ok(());
     }
     if let Some(row) = point_read_row_key(ctx, select) {
@@ -1247,6 +1445,7 @@ pub(crate) fn dml_context<'a>(
         txn,
         jsonb_limits: &ctx.jsonb_limits,
         row_events: None,
+        cluster_read: ctx.cluster_read.reader(),
     }
 }
 
@@ -1371,7 +1570,7 @@ fn expired_transaction_error(ctx: &QueryContext, session: &Session) -> Option<Ba
     }
     Some(query::error_response(
         "40001",
-        "PostgreSQL transaction snapshot expired",
+        crate::autocommit_retry::SNAPSHOT_EXPIRED,
     ))
 }
 
@@ -1532,7 +1731,7 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
         session.end_txn();
         return vec![query::error_response(
             "40001",
-            "PostgreSQL transaction snapshot expired",
+            crate::autocommit_retry::SNAPSHOT_EXPIRED,
         )];
     }
     let snapshot = if read_committed {
@@ -1548,6 +1747,15 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
     // An empty write-set (`BEGIN; COMMIT;` with no DML, or only reads) is a
     // no-op that commits cleanly — there is nothing to apply, so no atomicity to
     // honor. This is NOT a fake success: zero writes means zero state change.
+    if staged.is_empty() && session.is_implicit_txn() {
+        // A read-only IMPLICIT transaction read one consistent snapshot and recorded no
+        // read set: there is nothing to validate, and PostgreSQL never aborts it. No
+        // Accord round trip either.
+        session.end_txn();
+        return vec![BackendMessage::CommandComplete {
+            tag: "COMMIT".to_string(),
+        }];
+    }
     if staged.is_empty() {
         if let Err(error) = ctx.mvcc.validate_commit(&snapshot, &read_tables) {
             session.end_txn();
@@ -1555,7 +1763,7 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
                 MvccCommitError::SerializationFailure | MvccCommitError::SnapshotExpired => {
                     vec![query::error_response(
                         "40001",
-                        "could not serialize PostgreSQL transaction",
+                        crate::autocommit_retry::SERIALIZATION_FAILURE,
                     )]
                 }
                 MvccCommitError::Storage(error) if error.is_backpressure() => {
@@ -1591,7 +1799,7 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
                 Ok(false) => {
                     vec![query::error_response(
                         "40001",
-                        "could not serialize PostgreSQL transaction",
+                        crate::autocommit_retry::SERIALIZATION_FAILURE,
                     )]
                 }
                 Err(error) => vec![query::error_response(
@@ -1661,12 +1869,16 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
             // buffer. `staged` is BORROWED, not consumed — the non-Accord commit path below
             // still needs it.
             let mut staged_writes = ferrosa_storage::accord::StagedAccordWriteSetBuilder::new();
-            let prepare_result = query::prepare_accord_writes_streaming(
+            let mut row_keys =
+                ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys::default();
+            let prepare_result = query::prepare_accord_writes_streaming_with_row_keys(
                 &ctx.engine,
                 &ctx.schema,
                 &staged,
                 &mut |write| staged_writes.accept(write),
+                &mut row_keys,
             );
+            staged_writes.set_row_conflict_keys(row_keys.into_keys());
             let accord_write_count = match prepare_result {
                 Ok(count) => count,
                 Err(error) => {
@@ -1802,11 +2014,11 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
         }],
         Err(MvccCommitError::SerializationFailure) => vec![query::error_response(
             "40001",
-            "could not serialize PostgreSQL transaction",
+            crate::autocommit_retry::SERIALIZATION_FAILURE,
         )],
         Err(MvccCommitError::SnapshotExpired) => vec![query::error_response(
             "40001",
-            "PostgreSQL transaction snapshot expired",
+            crate::autocommit_retry::SNAPSHOT_EXPIRED,
         )],
         // The final outcome arm, which every non-empty explicit transaction
         // lands on. Backpressure is retryable (53000); a real fault is not

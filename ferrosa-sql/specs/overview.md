@@ -41,6 +41,7 @@ inner equi-join — and widens outward.
 | `plan` (`src/plan.rs`) | ~1598 | Binder + planner: `execute`, `describe`, `infer_param_types`; scope resolution, Kleene WHERE/HAVING eval, `ExecError` |
 | `ast` (`src/ast.rs`) | ~737 | Logical AST: `Statement`, `SelectStmt`, DML statements, `Expr`, `Operand`, `Projection`, `OrderItem`; `UpdateStmt::assignments: Vec<(String, SetExpr)>` where `SetExpr{Value,Column,Binary}` + `ArithOp{Add,Sub,Mul}` model an arithmetic `SET` read-modify-write (`references_column`, `collect_params`) |
 | `general::upsert` (`src/general/upsert.rs`) | ~320 | `compile_conflict_update` / `ConflictUpdate`: an `ON CONFLICT DO UPDATE SET` list (`ConflictAction::Update(Vec<(String, ScalarExpr)>)`) compiled by the general planner's compiler, existing row as the inner scope under the table's name, `excluded` one scope out; `eval` per conflicting row, `param_types` for `ParameterDescription` |
+| `general::extract` (`src/general/extract.rs`) | ~190 | `EXTRACT(field FROM source)` (parsed as `extract('field', source)`, numeric) and `date_part` (float8) over timestamp/date/interval; exact microsecond arithmetic; unknown field 22023, known-but-unsupported 0A000. `timestamp - timestamp` (`eval::timestamp_difference`) is the interval it measures |
 | `catalog` (`src/catalog.rs`) | ~81 | `Catalog` trait + `MapCatalog`; name → provider resolution (fail-loud on miss) |
 | `provider` (`src/provider.rs`) | ~39 | `TableProvider` scan contract + `InMemoryTable` |
 

@@ -782,10 +782,18 @@ impl AccordStateMachine {
         if let Some(snapshot_ts) = snapshot_ts {
             use ferrosa_storage::accord::conflict_index::{
                 is_postgres_write_table_key, postgres_read_lookup_key,
+                postgres_row_granular_partitions,
             };
+            // A partition this transaction wrote ROW by row is judged by its ROW keys
+            // (`POSTGRES_ROW_KEY_PREFIX`), not by the shared partition key: two writers
+            // of DIFFERENT rows of one partition commit concurrently, a second writer
+            // of the SAME row is still refused on that row's key, and a partition-wide
+            // write is seen through the WIDE key every row writer reads.
+            let row_granular = postgres_row_granular_partitions(keys);
             let latest = keys
                 .iter()
                 .copied()
+                .filter(|key| !row_granular.contains(key))
                 .filter(|key| {
                     *key != ferrosa_storage::accord::conflict_index::POSTGRES_TRANSACTION_MARKER_KEY
                         && *key

@@ -66,7 +66,14 @@ exclude = ["ferrosa-jsonb-conformance"]
 # read-only getter, `RuntimeConfigHandle::elect_enabled()`, for the runtime
 # election switch. `trigger().elect()` ignores that switch, so the leadership
 # hand-off reads it before it reclaims leadership with an explicit campaign.
-openraft = { git = "https://github.com/ferrosadb/openraft.git", rev = "cb4a01f6" }
+#
+# `f2ede905` (branch `feat/batch-client-writes`) is `cb4a01f6` plus client-write
+# batching: the core appends every client write queued behind the first through
+# one `leader_append_entries`, so one log fsync covers the batch. Before it, each
+# write waited for its own fsync in turn, so a DDL burst queued behind serial
+# fsyncs until its 5 s budget ran out. The message that ends a batch is handled
+# on the next turn, after the batch's commands ran, as it was before batching.
+openraft = { git = "https://github.com/ferrosadb/openraft.git", rev = "f2ede905" }
 
 # chrono and humantime are unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0542)
 # and every object_store release requires both. The ferrosadb/arrow-rs fork's
@@ -213,7 +220,7 @@ opt-level = 3
 opt-level = 3
 
 [workspace.package]
-version = "0.40.1"
+version = "0.40.2"
 edition = "2021"
 license = "Apache-2.0"
 # No workspace crate is published to crates.io. Saying so lets cargo-deny

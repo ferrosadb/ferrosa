@@ -139,6 +139,30 @@ impl RecoveryJournal {
         Ok(record)
     }
 
+    /// Durably quarantine a clean record for `reason`, with no failed index:
+    /// nothing was half-applied, but startup cannot honour the persisted
+    /// state (t_264c39f1). Refuses a record that is already unclean, whose
+    /// own recovery must be resumed instead.
+    pub fn quarantine(&self, reason: &str) -> io::Result<RecoveryRecord> {
+        let mut record = self
+            .read_record()?
+            .ok_or_else(|| io::Error::other("initialized recovery record is missing"))?;
+        if !record.phase.is_clean() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "recovery record is already {:?}; resume that recovery",
+                    record.phase
+                ),
+            ));
+        }
+        record.phase = RecoveryPhase::Quarantined;
+        record.reason = reason.into();
+        record.failed_at = None;
+        self.persist(&record)?;
+        Ok(record)
+    }
+
     pub fn persist(&self, record: &RecoveryRecord) -> io::Result<()> {
         self.persist_with(record, |file, bytes| file.write_all(bytes))
     }
