@@ -105,6 +105,9 @@ pub struct Session {
     txn_timestamp_micros: Option<i64>,
     /// Extended protocol work commits or rolls back only at Sync.
     extended_implicit: bool,
+    /// The open transaction is IMPLICIT (no `BEGIN`): PostgreSQL runs it at READ
+    /// COMMITTED, so it records no read set and a read-only one validates nothing.
+    implicit_txn: bool,
     /// Explicit isolation mode for the current transaction. `None` means the
     /// session default.
     txn_isolation: Option<ferrosa_sql::IsolationLevel>,
@@ -192,6 +195,7 @@ impl Session {
             statement_timestamp_micros: crate::query::wall_clock_micros(),
             txn_timestamp_micros: None,
             extended_implicit: false,
+            implicit_txn: false,
             txn_isolation: None,
             txn_snapshot: None,
             txn_expiry_cleaned: false,
@@ -244,6 +248,25 @@ impl Session {
 
     pub(crate) fn is_extended_implicit(&self) -> bool {
         self.extended_implicit
+    }
+
+    /// Mark the open transaction as implicit (opened by the front end, not `BEGIN`).
+    pub(crate) fn mark_implicit_txn(&mut self) {
+        debug_assert!(self.in_txn(), "only an open transaction is marked implicit");
+        self.implicit_txn = true;
+    }
+
+    /// Whether the open transaction is implicit (no `BEGIN`).
+    pub(crate) fn is_implicit_txn(&self) -> bool {
+        self.implicit_txn
+    }
+
+    /// Abandon a failed implicit-transaction attempt that the front end is about to
+    /// re-execute (`autocommit_retry`): end its transaction and clear the error-skip
+    /// flag its failure set, as if the attempt never ran.
+    pub(crate) fn discard_failed_attempt(&mut self) {
+        self.end_txn();
+        self.error_pending = false;
     }
 
     /// Handle `Sync`: clear the error-skip flag. The caller then emits
@@ -452,6 +475,7 @@ impl Session {
     /// rolled-back (or committed) transaction never re-applies on the next one.
     pub fn end_txn(&mut self) {
         self.extended_implicit = false;
+        self.implicit_txn = false;
         // PostgreSQL destroys a transaction's portals when it ends; their
         // queries and node slots go with them.
         self.runs.clear();

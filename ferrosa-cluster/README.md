@@ -499,6 +499,10 @@ build; the codec's own cost is its delta against `none`.
   that would orphan local rows), purges its log, records `SnapshotSynced`, lifts
   the fence, releases admission and restarts the group. Peers refuse while their
   own admission is closed. A partially applied `DROP TABLE` stays refused.
+  A persisted startup snapshot that the committed log cannot order against the
+  engine's table incarnations (the log never creates them) enters the same
+  quarantine and repair instead of refusing Raft forever (t_264c39f1); the
+  committed peer cut decides which incarnation survives.
 - `multi_dc_apply.rs` / `group_id.rs` — per-DC Raft groups (UUID-v5 group ids),
   HLC reorder buffer + applied-txn ledger for cross-DC Accord apply (ADR-015).
 - `raft_forward.rs` — forward client writes / membership updates to the leader.
@@ -956,6 +960,20 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   the writer's and the check cannot silently miss. Test (red first):
   `quorum_availability::an_insert_into_a_table_a_scanner_read_is_refused`; the negative control — a
   writer that registers no watermark — leaves the stale scan committing (`got Committed`).
+- **Writers of DIFFERENT rows of ONE partition do not conflict.** Accord orders a PostgreSQL commit
+  by partition key, so a table whose partition holds many rows (`PRIMARY KEY (ns, h, sz)`) made
+  every two writers of a namespace collide. The front end now records each written row's ROW
+  conflict key (`postgres_row_key(partition, clustering)`, `POSTGRES_ROW_KEY_PREFIX`; at most
+  `PostgresRowConflictKeys::MAX_ROWS` per commit, past which the commit is judged by whole
+  partitions exactly as before) and `commit_postgres` drives them beside the partition keys. A
+  row key is ROUTED by its partition (`postgres_routing_key`), so it reaches the replicas that
+  judge the partition. The PreAccept staleness check skips a partition key the transaction wrote
+  row by row (`postgres_row_granular_partitions`) and judges those rows by their own keys: disjoint
+  rows commit concurrently, the same row is still refused (40001). A write not confined to
+  clustered rows (no clustering columns, partition deletion, static row) registers the
+  partition's WIDE key (empty clustering) and keeps the partition-key check; every row writer
+  READS the wide key, so the two still see each other in either order. The partition keys still
+  carry routing, dependencies and apply ordering. FMEA: `ferrosa-postgres` PG-ROWCONFLICT-01.
 - **The read set `commit_postgres` receives is HYBRID and STREAMED, not a table list.** The
   argument is a `ferrosa_storage::accord::PgReadSet`: `scan_tables` (the wide scans that could not be
   resolved to keys, each driving the synthetic `POSTGRES_READ_TABLE_KEY_PREFIX` key above) PLUS the
