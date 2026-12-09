@@ -604,7 +604,7 @@ impl Compiler<'_> {
                             return Err(ExecError::eval(
                                 "42804",
                                 format!("UNNEST needs an array argument, not {other:?}"),
-                            ));
+                            ))
                         }
                     });
                     compiled.push(c);
@@ -1121,7 +1121,7 @@ impl Compiler<'_> {
                         return Err(ExecError::eval(
                             "42883",
                             format!("AT TIME ZONE needs a timestamp, not {other:?}"),
-                        ));
+                        ))
                     }
                 }
             }
@@ -1689,69 +1689,43 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
 
 /// The result type of `+`/`-` with an interval operand (`None`: no interval
 /// involved). An untyped side (a parameter) takes the type the other side needs.
-///
-/// Written as a chain of single-scrutinee tests, first match wins, rather than one
-/// `match (op, l, r)` with or-patterns: the tuple form makes Aeneas' symbolic
-/// execution enumerate every `ColumnType` variant on every side, and with the
-/// `timestamp - timestamp` arm it took the whole `ferrosa-sql` extraction from about
-/// 7 GiB past the 9 GiB ceiling the Lean gap ratchet runs under (specs/lean/gaps).
 fn interval_result(op: BinOp, l: Ty, r: Ty) -> Result<Option<ColumnType>, ExecError> {
-    let add = matches!(op, BinOp::Add);
-    let add_or_sub = add || matches!(op, BinOp::Sub);
+    use ColumnType::{Interval, Timestamp, TimestampTz};
     // `timestamp - timestamp` is the interval between them (`now() - last_accessed_at`).
-    if matches!(op, BinOp::Sub) && is_timestamp(l) && is_timestamp(r) {
-        return Ok(Some(ColumnType::Interval));
+    if is_timestamp_difference(op, l, r) {
+        return Ok(Some(Interval));
     }
-    if !is_interval(l) && !is_interval(r) {
+    if l != Some(Interval) && r != Some(Interval) {
         return Ok(None);
     }
-    if add_or_sub {
-        if let Some(t) = timestamp_kind(l) {
-            return Ok(Some(t));
+    let ty = match (op, l, r) {
+        (BinOp::Add | BinOp::Sub, Some(t @ (Timestamp | TimestampTz)), _) => t,
+        (BinOp::Add, Some(Interval), Some(t @ (Timestamp | TimestampTz))) => t,
+        (BinOp::Add | BinOp::Sub, Some(Interval), Some(Interval)) => Interval,
+        // `$1 - interval`: mbx-cache's `now() - $1::interval` shape with a bound
+        // timestamp. Evaluation refuses a non-timestamp value by name (42883).
+        (BinOp::Add | BinOp::Sub, None, Some(Interval)) => TimestampTz,
+        (BinOp::Add, Some(Interval), None) => TimestampTz,
+        _ => {
+            return Err(ExecError::eval(
+                "42883",
+                format!("operator does not exist: {l:?} {} {r:?}", op_name(op)),
+            ))
         }
-    }
-    if add && is_interval(l) {
-        if let Some(t) = timestamp_kind(r) {
-            return Ok(Some(t));
-        }
-    }
-    if add_or_sub && is_interval(l) && is_interval(r) {
-        return Ok(Some(ColumnType::Interval));
-    }
-    // `$1 - interval`: mbx-cache's `now() - $1::interval` shape with a bound
-    // timestamp. Evaluation refuses a non-timestamp value by name (42883).
-    if add_or_sub && is_untyped(l) && is_interval(r) {
-        return Ok(Some(ColumnType::TimestampTz));
-    }
-    if add && is_interval(l) && is_untyped(r) {
-        return Ok(Some(ColumnType::TimestampTz));
-    }
-    Err(ExecError::eval(
-        "42883",
-        format!("operator does not exist: {l:?} {} {r:?}", op_name(op)),
-    ))
+    };
+    Ok(Some(ty))
 }
 
-/// `Some(t)` when `ty` is `timestamp` or `timestamptz`.
-fn timestamp_kind(ty: Ty) -> Option<ColumnType> {
-    match ty {
-        Some(ColumnType::Timestamp) => Some(ColumnType::Timestamp),
-        Some(ColumnType::TimestampTz) => Some(ColumnType::TimestampTz),
-        _ => None,
-    }
+/// `timestamp[tz] - timestamp[tz]`. A separate predicate, not an `if let` with nested
+/// alternatives in `interval_result`: every failed alternative of that pattern carried
+/// the rest of `interval_result` with it, and the Lean extraction of this module ran
+/// out of memory (14G+, against 8.9G before it). One boolean keeps a single join.
+fn is_timestamp_difference(op: BinOp, l: Ty, r: Ty) -> bool {
+    op == BinOp::Sub && is_timestamp(l) && is_timestamp(r)
 }
 
-fn is_timestamp(ty: Ty) -> bool {
-    matches!(ty, Some(ColumnType::Timestamp | ColumnType::TimestampTz))
-}
-
-fn is_interval(ty: Ty) -> bool {
-    matches!(ty, Some(ColumnType::Interval))
-}
-
-/// An untyped NULL or parameter.
-fn is_untyped(ty: Ty) -> bool {
-    matches!(ty, None)
+fn is_timestamp(t: Ty) -> bool {
+    matches!(t, Some(ColumnType::Timestamp | ColumnType::TimestampTz))
 }
 
 /// PostgreSQL's numeric promotion: int4 < int8 < numeric < float8.
@@ -1885,13 +1859,13 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
                     "{name}() is not supported: there are no sequences; bigserial columns \
                      get unique server-generated ids (D15)"
                 ),
-            ));
+            ))
         }
         _ => {
             return Err(ExecError::eval(
                 "42883",
                 format!("function {name} is not supported by the SQL engine"),
-            ));
+            ))
         }
     })
 }
@@ -1946,68 +1920,5 @@ fn json_operand(what: &str, ty: Ty) -> Result<(), ExecError> {
             "42883",
             format!("{what} is not defined for {other:?}; it takes jsonb"),
         )),
-    }
-}
-
-#[cfg(test)]
-mod interval_result_tests {
-    use super::*;
-
-    /// The tuple-match form `interval_result` replaced, kept as the reference.
-    fn reference(op: BinOp, l: Ty, r: Ty) -> Option<Option<ColumnType>> {
-        use ColumnType::{Interval, Timestamp, TimestampTz};
-        if let (BinOp::Sub, Some(Timestamp | TimestampTz), Some(Timestamp | TimestampTz)) =
-            (op, l, r)
-        {
-            return Some(Some(Interval));
-        }
-        if l != Some(Interval) && r != Some(Interval) {
-            return Some(None);
-        }
-        Some(Some(match (op, l, r) {
-            (BinOp::Add | BinOp::Sub, Some(t @ (Timestamp | TimestampTz)), _) => t,
-            (BinOp::Add, Some(Interval), Some(t @ (Timestamp | TimestampTz))) => t,
-            (BinOp::Add | BinOp::Sub, Some(Interval), Some(Interval)) => Interval,
-            (BinOp::Add | BinOp::Sub, None, Some(Interval)) => TimestampTz,
-            (BinOp::Add, Some(Interval), None) => TimestampTz,
-            _ => return None,
-        }))
-    }
-
-    #[test]
-    fn the_chain_agrees_with_the_tuple_match_on_every_operand_pair() {
-        let types = [
-            None,
-            Some(ColumnType::Int),
-            Some(ColumnType::BigInt),
-            Some(ColumnType::Text),
-            Some(ColumnType::Float),
-            Some(ColumnType::Numeric),
-            Some(ColumnType::Timestamp),
-            Some(ColumnType::TimestampTz),
-            Some(ColumnType::Date),
-            Some(ColumnType::Time),
-            Some(ColumnType::Interval),
-            Some(ColumnType::Jsonb),
-        ];
-        let ops = [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Mod];
-        let mut checked = 0;
-        for op in ops {
-            for l in types {
-                for r in types {
-                    let got = interval_result(op, l, r).ok();
-                    assert_eq!(got, reference(op, l, r), "{l:?} {op:?} {r:?}");
-                    if got.is_none() {
-                        let err = interval_result(op, l, r).unwrap_err();
-                        assert!(
-                            matches!(&err, ExecError::Eval { sqlstate, .. } if *sqlstate == "42883"),
-                            "{err:?}"
-                        );
-                    }
-                    checked += 1;
-                }
-            }
-        }
-        assert_eq!(checked, ops.len() * types.len() * types.len());
     }
 }

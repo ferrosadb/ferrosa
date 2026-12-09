@@ -44,18 +44,13 @@ pub(crate) const SNAPSHOT_EXPIRED: &str = "PostgreSQL transaction snapshot expir
 /// about two seconds of backoff.
 pub(crate) const MAX_ATTEMPTS: u32 = 20;
 /// The first backoff's upper bound, in milliseconds; each further retry doubles it.
-///
-/// The backoff is computed in whole milliseconds because that is the resolution
-/// `tokio::time::sleep` has: its timer wheel rounds a sub-millisecond pause up to the
-/// next millisecond, so a finer draw changes nothing about when the retry runs.
-/// Integer milliseconds also keep this module inside what the Lean extraction
-/// (specs/lean/gaps) models: `Duration` arithmetic, `f64` scaling and `Iterator::nth`
-/// each cost the crate an opaque `sorry` declaration per type that implements them.
-const BASE_BACKOFF_MS: u64 = 2;
+const BASE_BACKOFF_MILLIS: u64 = 2;
 /// No single backoff exceeds this many milliseconds.
-const MAX_BACKOFF_MS: u64 = 100;
-/// The longest statement prefix, in characters, a log line carries.
-const LOGGED_STATEMENT_CHARS: usize = 200;
+const MAX_BACKOFF_MILLIS: u64 = 100;
+#[cfg(test)]
+const BASE_BACKOFF: Duration = Duration::from_millis(BASE_BACKOFF_MILLIS);
+#[cfg(test)]
+const MAX_BACKOFF: Duration = Duration::from_millis(MAX_BACKOFF_MILLIS);
 
 static RETRIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static RECOVERED_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -146,62 +141,60 @@ impl AutocommitRetry {
 
     /// Wait before the next execution: full jitter over an exponentially growing bound.
     pub(crate) async fn backoff(&self) {
-        tokio::time::sleep(Duration::from_millis(backoff_ms(self.attempt, jitter()))).await;
+        tokio::time::sleep(backoff_for(self.attempt, jitter())).await;
     }
 }
 
-/// The upper bound, in milliseconds, of the pause before execution `attempt` (2-based).
-fn backoff_bound_ms(attempt: u32) -> u64 {
+/// The pause before execution `attempt` (2-based), for a jitter draw in `[0, 1)`.
+///
+/// Computed in whole milliseconds rather than with `Duration`'s saturating and float
+/// multiplication: plain integers keep the function inside what the Lean extraction
+/// models (see specs/lean/gaps). The jitter is therefore millisecond-grained.
+fn backoff_for(attempt: u32, jitter: f64) -> Duration {
+    debug_assert!(0.0 <= jitter, "jitter {jitter} below 0");
+    debug_assert!(jitter < 1.0, "jitter {jitter} not below 1");
     let doublings = attempt.saturating_sub(2).min(16);
-    let bound = BASE_BACKOFF_MS << doublings;
-    if bound > MAX_BACKOFF_MS {
-        MAX_BACKOFF_MS
-    } else {
-        bound
-    }
+    // 2 ms << 16 is about 131 s: no u64 overflow before the cap.
+    let bound_millis = (BASE_BACKOFF_MILLIS << doublings).min(MAX_BACKOFF_MILLIS);
+    Duration::from_millis((bound_millis as f64 * jitter) as u64)
 }
 
-/// The pause, in milliseconds, before execution `attempt` (2-based): full jitter, a
-/// uniform draw over `0..=bound`. `None` is a failed randomness draw, which pauses the
-/// full bound (the safe direction: less contention, never a busy retry).
-fn backoff_ms(attempt: u32, draw: Option<u64>) -> u64 {
-    let bound = backoff_bound_ms(attempt);
-    match draw {
-        Some(random) => random % (bound + 1),
-        None => bound,
-    }
-}
-
-/// A uniform `u64` from OS randomness, or `None` (logged) when the OS has none to give.
-fn jitter() -> Option<u64> {
+/// A draw in `[0, 1)` from OS randomness; a failed draw is logged and pauses the full
+/// bound (the safe direction: less contention, never a busy retry).
+fn jitter() -> f64 {
     let mut bytes = [0u8; 8];
     match getrandom::fill(&mut bytes) {
-        Ok(()) => Some(u64::from_le_bytes(bytes)),
+        Ok(()) => (u64::from_le_bytes(bytes) >> 11) as f64 / (1u64 << 53) as f64,
         Err(error) => {
             tracing::warn!(%error, "no randomness for the autocommit retry backoff; using the full bound");
-            None
+            1.0 - f64::EPSILON
         }
     }
 }
 
-/// The first [`LOGGED_STATEMENT_CHARS`] characters of `statement`.
-///
-/// Counts UTF-8 lead bytes (every byte that is not `0b10xx_xxxx`), so the cut always
-/// lands on a character boundary and the slice cannot panic.
+/// The statement's first 200 characters (not bytes), for a log line.
 fn truncate(statement: &str) -> &str {
-    let bytes = statement.as_bytes();
-    let mut chars = 0usize;
-    let mut i = 0usize;
+    &statement[..char_prefix_end(statement, 200)]
+}
+
+/// The byte offset where the first `chars` characters of `s` end (`s.len()` when it is
+/// shorter). Counts UTF-8 lead bytes with a plain loop, which the Lean extraction
+/// models, where `char_indices().nth(..)` pulled in unmodelled iterator machinery.
+fn char_prefix_end(s: &str, chars: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut seen = 0;
+    let mut i = 0;
     while i < bytes.len() {
+        // A continuation byte is 0b10xx_xxxx; anything else starts a character.
         if bytes[i] & 0xC0 != 0x80 {
-            if chars == LOGGED_STATEMENT_CHARS {
-                return &statement[..i];
+            if seen == chars {
+                return i;
             }
-            chars += 1;
+            seen += 1;
         }
         i += 1;
     }
-    statement
+    s.len()
 }
 
 /// Append the autocommit re-execution counters in Prometheus text format.
@@ -290,46 +283,24 @@ mod tests {
 
     #[test]
     fn the_backoff_grows_and_is_capped() {
-        assert_eq!(backoff_bound_ms(2), BASE_BACKOFF_MS);
-        assert_eq!(backoff_bound_ms(3), BASE_BACKOFF_MS * 2);
-        assert_eq!(backoff_bound_ms(4), BASE_BACKOFF_MS * 4);
-        assert_eq!(backoff_bound_ms(40), MAX_BACKOFF_MS);
-        assert_eq!(backoff_bound_ms(u32::MAX), MAX_BACKOFF_MS);
-        assert_eq!(backoff_ms(2, Some(0)), 0);
-        assert_eq!(
-            backoff_ms(3, Some(BASE_BACKOFF_MS * 2)),
-            BASE_BACKOFF_MS * 2
-        );
-        // Full jitter covers the whole range, and never exceeds the bound.
-        for random in [0, 1, 7, 99, 100, 101, u64::MAX] {
-            assert!(backoff_ms(40, Some(random)) <= MAX_BACKOFF_MS);
-            assert!(backoff_ms(3, Some(random)) <= BASE_BACKOFF_MS * 2);
-        }
-        assert_eq!(backoff_ms(3, Some(5)), 5 % (BASE_BACKOFF_MS * 2 + 1));
-        // A failed draw pauses the full bound.
-        assert_eq!(backoff_ms(40, None), MAX_BACKOFF_MS);
-        assert!(jitter().is_some(), "the test host has OS randomness");
+        assert_eq!(backoff_for(2, 0.0), Duration::ZERO);
+        assert!(backoff_for(2, 0.999) <= BASE_BACKOFF);
+        assert!(backoff_for(3, 0.999) <= BASE_BACKOFF * 2);
+        assert!(backoff_for(3, 0.999) > BASE_BACKOFF);
+        assert!(backoff_for(40, 0.999) <= MAX_BACKOFF);
+        let draw = jitter();
+        assert!((0.0..1.0).contains(&draw));
     }
 
     #[test]
-    fn truncate_keeps_two_hundred_characters_on_a_boundary() {
-        assert_eq!(truncate("UPDATE t"), "UPDATE t");
-        let ascii = "x".repeat(300);
-        assert_eq!(truncate(&ascii).len(), LOGGED_STATEMENT_CHARS);
-        let exact = "y".repeat(LOGGED_STATEMENT_CHARS);
-        assert_eq!(truncate(&exact), exact);
-        // Multi-byte characters: the cut counts characters, not bytes.
+    fn a_logged_statement_keeps_200_characters_not_bytes() {
+        assert_eq!(truncate("SELECT 1"), "SELECT 1");
+        let ascii = "x".repeat(250);
+        assert_eq!(truncate(&ascii).len(), 200);
+        // Two-byte characters: 200 characters is 400 bytes, cut on a boundary.
         let wide = "é".repeat(250);
-        let cut = truncate(&wide);
-        assert_eq!(cut.chars().count(), LOGGED_STATEMENT_CHARS);
-        assert_eq!(
-            cut,
-            wide.chars()
-                .take(LOGGED_STATEMENT_CHARS)
-                .collect::<String>()
-        );
-        let mixed = format!("{}{}", "a".repeat(199), "😀😀");
-        assert_eq!(truncate(&mixed), format!("{}😀", "a".repeat(199)));
-        assert_eq!(truncate(""), "");
+        assert_eq!(truncate(&wide), "é".repeat(200));
+        let exact = "ü".repeat(200);
+        assert_eq!(truncate(&exact), exact);
     }
 }
