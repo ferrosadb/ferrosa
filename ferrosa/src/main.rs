@@ -2492,7 +2492,7 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
         secrets: Box::new(ferrosa_schema::EnvSecretsProvider),
         mode: ferrosa_schema::DeploymentMode::Development,
     };
-    let mut schema = ferrosa_schema::Schema::new(schema_config)?;
+    let schema = ferrosa_schema::Schema::new(schema_config)?;
     // FERROSA_AUTH_WARN (Sprint D soak) is a node-wide policy, not a per-call
     // one: apply it to the schema here, at the single construction point, so
     // every permission decision the node makes — the router's front-line check,
