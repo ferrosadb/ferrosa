@@ -139,3 +139,15 @@ jobs:
           name: driver-test-logs-${{ matrix.os }}
           path: /tmp/driver-logs/
           retention-days: 7
+
+  # A failed or cancelled scheduled run opens (or comments on) this workflow's
+  # `scheduled-failure` issue. See scheduled-failure-alert.yml.
+  alert:
+    needs: [driver-smoke]
+    if: (failure() || cancelled()) && github.event_name == 'schedule'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/scheduled-failure-alert.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}

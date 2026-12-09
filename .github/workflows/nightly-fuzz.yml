@@ -55,7 +55,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: workspace-test-all-features-debug1
-          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
+          # Restore only. This job compiles a different graph from ci.yml's
+          # build-tests (ferrosa-loadgen is in it, and a second `-p
+          # ferrosa-storage` build), so a save here could win the shared key
+          # for a lockfile and leave every PR build restoring the wrong
+          # dependencies, which is what `integration` did until F3.
+          save-if: false
 
       - name: Build AssemblyScript UDF toolchain bundle
         # --all-features enables `asc-udf` + `live-infra-tests`, which run the
@@ -460,3 +465,15 @@ jobs:
         # overlapping another test's allocations.
         # --all-features enables `perf-tests`, which the binary requires.
         run: cargo test -p ferrosa-cluster --all-features --test accord_apply_decode_residency -- --nocapture --test-threads=1
+
+  # A failed or cancelled scheduled run opens (or comments on) this workflow's
+  # `scheduled-failure` issue. See scheduled-failure-alert.yml.
+  alert:
+    needs: [fuzz, smoke-test, perf-regression]
+    if: (failure() || cancelled()) && github.event_name == 'schedule'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/scheduled-failure-alert.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}

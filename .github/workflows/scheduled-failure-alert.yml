@@ -1,0 +1,66 @@
+name: Scheduled failure alert
+
+# Called by every scheduled workflow's `alert` job when a scheduled run fails or
+# is cancelled. A red scheduled run is otherwise a dot nobody is watching: the
+# fuzz nightly was red for a day on 2026-09-30 before anyone noticed, and most
+# nightlies had no signal at all (specs/ci-speed in ferrosa-suite, F0).
+#
+# It keeps ONE open issue per workflow, titled "Scheduled workflow failing:
+# <workflow name>" and labelled `scheduled-failure`. The first failure opens it;
+# every later failure comments on it, so a nightly that stays red for a week is
+# one issue with seven comments, not seven issues. Closing the issue is how a
+# human says "fixed"; the next failure opens a new one.
+#
+# Fail loud: if the issue cannot be filed or commented on, this job fails, so
+# the run shows the alert itself is broken. It never turns a red run green.
+#
+# tests/ci/test_scheduled_failure_alert.py pins that every workflow with a
+# `schedule:` trigger calls this.
+
+on:
+  workflow_call:
+    inputs:
+      needs-json:
+        description: "toJSON(needs) from the caller, to name the jobs that failed"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  file-issue:
+    name: Open or update the failure issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Open or update the issue for this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW: ${{ github.workflow }}
+          NEEDS_JSON: ${{ inputs.needs-json }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Scheduled workflow failing: ${WORKFLOW}"
+          failed=$(jq -r 'to_entries | map(select(.value.result != "success" and .value.result != "skipped")) | map("\(.key) (\(.value.result))") | join(", ")' <<<"$NEEDS_JSON")
+          if [ -z "$failed" ]; then
+            failed="no needed job reported a failure; the run was cancelled"
+          fi
+          line="Run ${RUN_URL} on \`${GITHUB_SHA::10}\` ($(date -u +%FT%TZ)): ${failed}"
+          gh label create scheduled-failure --color B60205 \
+            --description "A scheduled workflow failed; one open issue per workflow" --force
+          number=$(gh issue list --state open --label scheduled-failure --limit 200 \
+            --json number,title --jq "map(select(.title == \"${title}\")) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Failed again. ${line}"
+            echo "commented on #${number}"
+          else
+            gh issue create --title "$title" --label scheduled-failure --body "$(printf '%s\n\n%s\n\n%s\n' \
+              "\`${WORKFLOW}\` failed on its schedule. Later failures are added here as comments." \
+              "${line}" \
+              "Close this issue when the cause is fixed. The next failure opens a new one.")"
+          fi
+          echo "::error::${WORKFLOW} failed on its schedule: ${failed}"

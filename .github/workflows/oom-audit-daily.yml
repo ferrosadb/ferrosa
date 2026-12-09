@@ -103,3 +103,15 @@ jobs:
             echo "(\`expiring-allow-entry\`); warnings do not fail the gate, but they are"
             echo "the advance notice that keeps this job from firing in the first place."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # A failed or cancelled scheduled run opens (or comments on) this workflow's
+  # `scheduled-failure` issue. See scheduled-failure-alert.yml.
+  alert:
+    needs: [audit]
+    if: (failure() || cancelled()) && github.event_name == 'schedule'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/scheduled-failure-alert.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}

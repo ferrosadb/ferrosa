@@ -192,3 +192,14 @@ slow-timeout = { period = "300s", terminate-after = 2 }
 # by someone noticing a 45-minute run.
 final-status-level = "slow"
 fail-fast = false
+
+# PR CI (scripts/ci/pr-test-suite.sh). Both inherit everything above from the
+# default profile; they add only a JUnit report, which the `Tests` job reads to
+# prove the three shards ran the whole selection, each test once
+# (scripts/ci/check-test-shards.py). Two profiles so the harness run in shard 1
+# does not overwrite the main run's report.
+[profile.ci.junit]
+path = "junit.xml"
+
+[profile.ci-harness.junit]
+path = "junit.xml"

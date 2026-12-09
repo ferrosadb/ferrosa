@@ -1,0 +1,39 @@
+name: Scheduled workflows ran
+
+# The other half of F0. A scheduled workflow's `alert` job reports a run that
+# failed; it cannot report a run that never started (a schedule GitHub disabled
+# after 60 idle days, a workflow disabled by hand, a workflow file that no
+# longer parses). This fails when any scheduled workflow's newest scheduled run
+# is older than two periods of its cron. See
+# scripts/ci/check-scheduled-workflows-ran.py.
+
+on:
+  schedule:
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    name: Every scheduled workflow ran within two periods
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Check the newest scheduled run of each workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/check-scheduled-workflows-ran.py --repo "${{ github.repository }}"
+
+  alert:
+    needs: [check]
+    if: (failure() || cancelled()) && github.event_name == 'schedule'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/scheduled-failure-alert.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}
