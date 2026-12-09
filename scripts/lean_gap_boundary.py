@@ -41,7 +41,7 @@ RE_COMMENT = re.compile(r"--[^\n]*")
 # A declaration header in aeneas output: optional attributes and modifiers, the keyword, and the
 # name when it is on the same line. aeneas sometimes breaks after the keyword (`def\n  name`).
 RE_DECL = re.compile(r"^\s*(?:@\[[^\]]*\]\s*)?(?:(?:noncomputable|private|protected|partial|unsafe)\s+)*"
-                     r"(?:def|axiom|opaque|structure|inductive|instance|theorem|abbrev|class)\b"
+                     r"(?:def|axiom|opaque|structure|inductive|instance|theorem|abbrev|class|impl_def)\b"
                      r"(?:\s+(\S+))?")
 RE_SORRY_WARNING = re.compile(r"^[^:\n]*:(\d+):\d+: warning: declaration uses .sorry.")
 RE_NAME = re.compile(r"^[A-Za-z_][\w.']*$")

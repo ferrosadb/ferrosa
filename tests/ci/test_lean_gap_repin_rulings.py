@@ -196,6 +196,19 @@ class EveryErrorIsClassifiedTest(unittest.TestCase):
         self.assertEqual(entry["classes"]["lean.unclassified"], 5)
 
 
+class SorryOwnerNameTest(unittest.TestCase):
+    """A `sorry` whose owner the report cannot name is recorded as `?line<n>`. That differs
+    between pins, so at a re-pin it always reads as a new `sorry`. aeneas writes a recursive trait
+    impl as `impl_def NAME :` (fork 886f8ba18), which the header pattern did not know. Sabotage:
+    drop `impl_def` from RE_DECL -- this test fails."""
+
+    def test_an_impl_def_is_named(self):
+        lines = ["impl_def bolt.codec.PackValue.Insts.CoreCmpPartialEqPackValue :",
+                 "  core.cmp.PartialEq bolt.codec.PackValue bolt.codec.PackValue := {"]
+        self.assertEqual(boundary.owner(lines, 1),
+                         "bolt.codec.PackValue.Insts.CoreCmpPartialEqPackValue")
+
+
 class TraitImplMethodFilterTest(unittest.TestCase):
     """A Rust impl of a standard trait may define methods the Lean model of that trait has no
     field for (`impl Iterator for array::IntoIter` defines `count`, `fold`, `nth`; the model's
