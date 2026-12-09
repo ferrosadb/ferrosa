@@ -1692,7 +1692,7 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
 fn interval_result(op: BinOp, l: Ty, r: Ty) -> Result<Option<ColumnType>, ExecError> {
     use ColumnType::{Interval, Timestamp, TimestampTz};
     // `timestamp - timestamp` is the interval between them (`now() - last_accessed_at`).
-    if let (BinOp::Sub, Some(Timestamp | TimestampTz), Some(Timestamp | TimestampTz)) = (op, l, r) {
+    if is_timestamp_difference(op, l, r) {
         return Ok(Some(Interval));
     }
     if l != Some(Interval) && r != Some(Interval) {
@@ -1714,6 +1714,18 @@ fn interval_result(op: BinOp, l: Ty, r: Ty) -> Result<Option<ColumnType>, ExecEr
         }
     };
     Ok(Some(ty))
+}
+
+/// `timestamp[tz] - timestamp[tz]`. A separate predicate, not an `if let` with nested
+/// alternatives in `interval_result`: every failed alternative of that pattern carried
+/// the rest of `interval_result` with it, and the Lean extraction of this module ran
+/// out of memory (14G+, against 8.9G before it). One boolean keeps a single join.
+fn is_timestamp_difference(op: BinOp, l: Ty, r: Ty) -> bool {
+    op == BinOp::Sub && is_timestamp(l) && is_timestamp(r)
+}
+
+fn is_timestamp(t: Ty) -> bool {
+    matches!(t, Some(ColumnType::Timestamp | ColumnType::TimestampTz))
 }
 
 /// PostgreSQL's numeric promotion: int4 < int8 < numeric < float8.

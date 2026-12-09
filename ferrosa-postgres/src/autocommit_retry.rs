@@ -43,10 +43,14 @@ pub(crate) const SNAPSHOT_EXPIRED: &str = "PostgreSQL transaction snapshot expir
 /// executions; twenty keeps the tail far from the cap while bounding the worst case to
 /// about two seconds of backoff.
 pub(crate) const MAX_ATTEMPTS: u32 = 20;
-/// The first backoff's upper bound; each further retry doubles it.
-const BASE_BACKOFF: Duration = Duration::from_millis(2);
-/// No single backoff exceeds this.
-const MAX_BACKOFF: Duration = Duration::from_millis(100);
+/// The first backoff's upper bound, in milliseconds; each further retry doubles it.
+const BASE_BACKOFF_MILLIS: u64 = 2;
+/// No single backoff exceeds this many milliseconds.
+const MAX_BACKOFF_MILLIS: u64 = 100;
+#[cfg(test)]
+const BASE_BACKOFF: Duration = Duration::from_millis(BASE_BACKOFF_MILLIS);
+#[cfg(test)]
+const MAX_BACKOFF: Duration = Duration::from_millis(MAX_BACKOFF_MILLIS);
 
 static RETRIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static RECOVERED_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -142,13 +146,17 @@ impl AutocommitRetry {
 }
 
 /// The pause before execution `attempt` (2-based), for a jitter draw in `[0, 1)`.
+///
+/// Computed in whole milliseconds rather than with `Duration`'s saturating and float
+/// multiplication: plain integers keep the function inside what the Lean extraction
+/// models (see specs/lean/gaps). The jitter is therefore millisecond-grained.
 fn backoff_for(attempt: u32, jitter: f64) -> Duration {
-    debug_assert!((0.0..1.0).contains(&jitter));
+    debug_assert!(0.0 <= jitter, "jitter {jitter} below 0");
+    debug_assert!(jitter < 1.0, "jitter {jitter} not below 1");
     let doublings = attempt.saturating_sub(2).min(16);
-    let bound = BASE_BACKOFF
-        .saturating_mul(1u32 << doublings)
-        .min(MAX_BACKOFF);
-    bound.mul_f64(jitter)
+    // 2 ms << 16 is about 131 s: no u64 overflow before the cap.
+    let bound_millis = (BASE_BACKOFF_MILLIS << doublings).min(MAX_BACKOFF_MILLIS);
+    Duration::from_millis((bound_millis as f64 * jitter) as u64)
 }
 
 /// A draw in `[0, 1)` from OS randomness; a failed draw is logged and pauses the full
@@ -164,12 +172,29 @@ fn jitter() -> f64 {
     }
 }
 
+/// The statement's first 200 characters (not bytes), for a log line.
 fn truncate(statement: &str) -> &str {
-    let end = statement
-        .char_indices()
-        .nth(200)
-        .map_or(statement.len(), |(i, _)| i);
-    &statement[..end]
+    &statement[..char_prefix_end(statement, 200)]
+}
+
+/// The byte offset where the first `chars` characters of `s` end (`s.len()` when it is
+/// shorter). Counts UTF-8 lead bytes with a plain loop, which the Lean extraction
+/// models, where `char_indices().nth(..)` pulled in unmodelled iterator machinery.
+fn char_prefix_end(s: &str, chars: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut seen = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        // A continuation byte is 0b10xx_xxxx; anything else starts a character.
+        if bytes[i] & 0xC0 != 0x80 {
+            if seen == chars {
+                return i;
+            }
+            seen += 1;
+        }
+        i += 1;
+    }
+    s.len()
 }
 
 /// Append the autocommit re-execution counters in Prometheus text format.
@@ -265,5 +290,17 @@ mod tests {
         assert!(backoff_for(40, 0.999) <= MAX_BACKOFF);
         let draw = jitter();
         assert!((0.0..1.0).contains(&draw));
+    }
+
+    #[test]
+    fn a_logged_statement_keeps_200_characters_not_bytes() {
+        assert_eq!(truncate("SELECT 1"), "SELECT 1");
+        let ascii = "x".repeat(250);
+        assert_eq!(truncate(&ascii).len(), 200);
+        // Two-byte characters: 200 characters is 400 bytes, cut on a boundary.
+        let wide = "é".repeat(250);
+        assert_eq!(truncate(&wide), "é".repeat(200));
+        let exact = "ü".repeat(200);
+        assert_eq!(truncate(&exact), exact);
     }
 }
