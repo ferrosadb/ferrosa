@@ -7,9 +7,10 @@ name: Lean specs
 #
 # The `ratchet` job below is the other half of "the Lean side is honest": the gap inventory
 # (specs/lean/gaps/) records what does not elaborate yet, and that job re-measures it against
-# the pinned aeneas/charon and fails when any error class grew. It is weekly, not per-push:
-# one measurement is charon -> aeneas -> `lake env lean` per crate, tens of minutes and more
-# memory than a hosted runner has for the largest crates. Gated crates are whatever
+# the pinned aeneas/charon and fails when any error class grew. It is nightly, not per-push
+# or per-PR: one measurement is charon -> aeneas -> `lake env lean` per crate, over two hours
+# on a hosted runner, and gating every PR on it held each one for that long. A nightly
+# failure opens (or comments on) a `lean-gap-ratchet` issue, so growth is still loud. Gated crates are whatever
 # specs/lean/gaps/baseline.json holds; specs/lean/gaps/ratchet-scope.txt names the ones
 # deliberately outside the gate and why.
 
@@ -30,11 +31,11 @@ on:
       - "specs/lean4/**"
       - "specs/lean4-rust/**"
   schedule:
-    # Weekly, and deliberately outside the 03:00-08:00 UTC block the nightlies occupy
+    # Nightly, and deliberately outside the 03:00-08:00 UTC block the nightlies occupy
     # (nightly-fuzz 03:00, driver-tests 03:30, nightly-slow-tests 04:00, nightly-sim
     # 05:00, jepsen-multi-dc 06:00, elle 07:00, oom-audit 08:00). A measurement that
     # queues behind them reports a toolchain that was starved, not one that regressed.
-    - cron: '40 9 * * 1' # Mondays, 9:40 UTC
+    - cron: '40 9 * * *' # daily, 9:40 UTC
   workflow_dispatch:
     inputs:
       record_shrink:
@@ -55,7 +56,7 @@ env:
   LEAN_ABORT_ON_PANIC: "1"
 
 jobs:
-  # The weekly schedule is for the ratchet; rebuilding the corpus and the PDF every week
+  # The nightly schedule is for the ratchet; rebuilding the corpus and the PDF every week
   # would spend runner time to learn nothing new.
   specs:
     name: Build and run the harness
@@ -177,13 +178,16 @@ jobs:
   # or times out is a coverage regression, not a fix. Shrinking always passes and is
   # recorded with `scripts/lean_gap_ratchet.py update`, which refuses to raise a count.
   #
-  # Nothing here may run on every push: a measurement is tens of minutes. tests/ci/
+  # Nothing here may run on every push or PR: a measurement is over two hours. tests/ci/
   # test_lean_gap_ratchet_workflow.py pins the schedule, the pins below, and the commands.
   ratchet:
     name: The gap inventory may shrink, never grow
-    if: github.event_name == 'schedule' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    permissions:
+      contents: read
+      issues: write
     env:
       # The pin. `baseline.json` says which build the numbers in it came from, and the
       # check fails when these disagree with it -- comparing counts across toolchains is
@@ -360,6 +364,23 @@ jobs:
           path: .ci-artifacts/lean-gap-diagnostics.json
           if-no-files-found: error
           retention-days: 7
+
+      # A nightly red with no reader is a silent failure. Open one tracking issue, or comment
+      # on the open one, naming the run, so growth on main is seen the next morning.
+      - name: Report a nightly failure
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Lean gap ratchet failed on main"
+          body="Nightly ratchet failed at ${GITHUB_SHA}: ${RUN_URL}"
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
 
       # Shrinking is a result, not a failure. This records it into an artifact and refuses
       # if anything grew or a crate left the gate, so the artifact is a decision, not a dump.

@@ -539,3 +539,92 @@ fn seed_bootstrap_roles_authenticate_with_default_passwords() {
         .expect("app_reader must authenticate with password 'ferrosa_user'");
     assert!(!ar.is_superuser);
 }
+
+// ── F-ENF: a table-scoped grant covers that table and no other ───────────────
+
+fn non_superuser(name: &str) -> ferrosa_schema::auth::role::AuthContext {
+    ferrosa_schema::auth::role::AuthContext {
+        role: name.into(),
+        is_superuser: false,
+        must_change_password: false,
+    }
+}
+
+async fn route_as(
+    state: &Arc<SharedState>,
+    auth: &ferrosa_schema::auth::role::AuthContext,
+    cql: &str,
+) -> Result<(), ferrosa_cql::error::CqlError> {
+    let ctx = ferrosa_cql::router::RequestContext {
+        auth,
+        current_keyspace: &None,
+        consistency: ferrosa_cluster::consistency::ConsistencyLevel::One,
+        serial_consistency: None,
+        paging: ferrosa_cql::paging::PagingParams::default(),
+        client_address: "127.0.0.1:40001".into(),
+        protocol_version: 4,
+    };
+    let stmt = ferrosa_cql::parser::parse(cql).unwrap_or_else(|e| panic!("parse `{cql}`: {e}"));
+    ferrosa_cql::router::route(state, &ctx, stmt)
+        .await
+        .map(|_| ())
+}
+
+/// `GRANT SELECT ON TABLE ks.granted_t` lets the role read that table and
+/// refuses it every other table in the same keyspace, for both `SELECT` and
+/// `EXPLAIN` (which discloses the table's existence, key layout and index
+/// choice). The sibling table shares the keyspace on purpose: a table-level
+/// grant must not widen to the keyspace that holds it.
+#[tokio::test]
+async fn table_select_grant_is_refused_on_a_sibling_table() {
+    let dir = TempDir::new().unwrap();
+    let state = ferrosa_cql::test_util::standalone_for_test(dir.path());
+    state.engine.register_system_tables().unwrap();
+    let admin = ferrosa_schema::auth::role::AuthContext {
+        role: "cassandra".into(),
+        is_superuser: true,
+        must_change_password: false,
+    };
+    for cql in [
+        "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
+        "CREATE TABLE ks.granted_t (k int PRIMARY KEY, v int)",
+        "CREATE TABLE ks.other_t (k int PRIMARY KEY, v int)",
+        "INSERT INTO ks.granted_t (k, v) VALUES (1, 1)",
+        "INSERT INTO ks.other_t (k, v) VALUES (1, 1)",
+        "CREATE ROLE reader WITH PASSWORD = 'p' AND LOGIN = true",
+        "GRANT SELECT ON TABLE ks.granted_t TO reader",
+    ] {
+        route_as(&state, &admin, cql)
+            .await
+            .unwrap_or_else(|e| panic!("fixture `{cql}`: {e}"));
+    }
+    assert!(
+        !state.schema.auth_warn_mode(),
+        "this test asserts enforcement; the schema must not be in warn mode"
+    );
+    let reader = non_superuser("reader");
+
+    for cql in [
+        "SELECT * FROM ks.granted_t",
+        "EXPLAIN SELECT * FROM ks.granted_t",
+    ] {
+        route_as(&state, &reader, cql)
+            .await
+            .unwrap_or_else(|e| panic!("`{cql}` on the granted table must be permitted: {e}"));
+    }
+
+    for cql in [
+        "SELECT * FROM ks.other_t",
+        "EXPLAIN SELECT * FROM ks.other_t",
+    ] {
+        match route_as(&state, &reader, cql).await {
+            Err(ferrosa_cql::error::CqlError::Unauthorized(msg)) => assert!(
+                msg.contains("reader") && msg.contains("SELECT") && msg.contains("ks.other_t"),
+                "`{cql}` denial must name the role, the permission and the table; got {msg}"
+            ),
+            other => panic!(
+                "`{cql}`: SELECT ON TABLE ks.granted_t must NOT reach ks.other_t, got {other:?}"
+            ),
+        }
+    }
+}

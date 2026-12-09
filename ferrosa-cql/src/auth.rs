@@ -6,19 +6,20 @@
 //!    AUTH_RESPONSE containing a SASL PLAIN payload
 //!    (`\0username\0password`), and the server validates via
 //!    `ferrosa_schema::Schema::authenticate()`.
-//! 2. Permission enforcement helper [`enforce_permission`] that wraps
-//!    `ferrosa_schema::Schema::check_permission` with a warn-mode
-//!    escape hatch controlled by `StorageEngineConfig.auth_warn`. When
-//!    warn mode is on, denials are logged at `WARN` level and counted
-//!    (see [`warn_denial_stats`]) but the request still proceeds.
-//!    This is the soak stage of the rollout described in
+//! 2. Re-exports of the warn-mode soak types. The soak itself — the
+//!    warn/permit decision, the `WARN` log line and the would-be-denial
+//!    counters — lives in `ferrosa_schema::auth::permission`, beside
+//!    `Schema::check_permission`, because that is where every permission
+//!    decision is actually made (including the second, post-wait check a DDL
+//!    runs at the point of mutation). See
 //!    `specs/decisions/design-cql-role-auth-rollout.md` Sprint D.
-
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+//!
+//!    [`enforce_permission`] is kept as the CQL-facing entry point onto that
+//!    implementation; it is not the only way a check runs, so its presence is
+//!    not evidence that a statement kind is authorized. The router calls
+//!    `Schema::check_permission` directly in ~40 places.
 
 use bytes::BufMut;
-use dashmap::DashMap;
 
 use ferrosa_schema::auth::permission::{Permission, Resource};
 use ferrosa_schema::auth::role::AuthContext;
@@ -76,87 +77,42 @@ pub fn encode_auth_success() -> Vec<u8> {
 
 // ── Permission enforcement with warn-mode escape hatch ──────────────────
 
-/// Counter registry for would-be denials in warn mode, keyed by
-/// `role|resource|perm`. Lives at module scope so integrations (router,
-/// observability handlers) can all share the same view.
-fn warn_counters() -> &'static DashMap<String, AtomicU64> {
-    static C: OnceLock<DashMap<String, AtomicU64>> = OnceLock::new();
-    C.get_or_init(DashMap::new)
-}
+// The warn-mode soak itself — the decision, the log line and the would-be-denial
+// counters — lives in `ferrosa_schema::auth::permission`, beside
+// `Schema::check_permission`, because that is where every permission decision is
+// actually made. It used to live here, in a helper the router called from
+// nowhere: the counters and the log were correct but nothing reached them, so a
+// `FERROSA_AUTH_WARN=true` node denied exactly like an enforcing one and
+// `/api/observability/auth_warn_denials` always reported zero.
+//
+// These re-exports keep the existing CQL-facing API (and the tests and the web
+// handler that use it) pointed at the one implementation.
 
-fn counter_key(role: &str, resource: &Resource, perm: Permission) -> String {
-    // `Resource` and `Permission` already have human-friendly Display
-    // impls — reuse them so the counter keys and log lines match.
-    format!("{role}|{resource}|{perm}")
-}
+pub use ferrosa_schema::auth::permission::{
+    record_warn_denial, warn_denial_stats, WarnDenialSnapshot,
+};
 
-/// Bump the warn-mode denial counter for a (role, resource, perm) triple.
-///
-/// Exposed so integration code in sibling crates can write to the same
-/// counters without re-implementing the key format. Returns the new
-/// total for that triple.
-pub fn record_warn_denial(role: &str, resource: &Resource, perm: Permission) -> u64 {
-    let key = counter_key(role, resource, perm);
-    let cell = warn_counters()
-        .entry(key)
-        .or_insert_with(|| AtomicU64::new(0));
-    cell.fetch_add(1, Ordering::Relaxed) + 1
-}
-
-/// Read-only snapshot of the warn-mode denial counters.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WarnDenialSnapshot {
-    /// Total number of would-be denials, across all roles and resources.
-    pub total: u64,
-    /// `role -> count`.
-    pub by_role: std::collections::BTreeMap<String, u64>,
-    /// `resource -> count` (Display form, e.g. `table ks.tbl`).
-    pub by_resource: std::collections::BTreeMap<String, u64>,
-}
-
-/// Take an atomic-consistent-ish snapshot of the current counter state.
-///
-/// Racy — counters may change mid-read — but the counters themselves are
-/// additive so the total is at most slightly stale. This matches the
-/// semantics of the other `/api/observability/*` endpoints.
-pub fn warn_denial_stats() -> WarnDenialSnapshot {
-    let mut snap = WarnDenialSnapshot::default();
-    for entry in warn_counters().iter() {
-        let key = entry.key();
-        let count = entry.value().load(Ordering::Relaxed);
-        snap.total = snap.total.saturating_add(count);
-        // key format: `role|resource|perm`.
-        let mut parts = key.splitn(3, '|');
-        let role = parts.next().unwrap_or("").to_string();
-        let resource = parts.next().unwrap_or("").to_string();
-        *snap.by_role.entry(role).or_insert(0) += count;
-        *snap.by_resource.entry(resource).or_insert(0) += count;
-    }
-    snap
-}
-
-/// Test-only: clear all counters. Exposed via a `__`-prefixed name so
-/// callers know this is not part of the stable API.
+/// Test-only: clear all counters.
 #[doc(hidden)]
 pub fn __clear_warn_denial_counters_for_tests() {
-    warn_counters().clear();
+    ferrosa_schema::auth::permission::__clear_warn_denial_counters_for_tests();
 }
 
-/// Enforce a CQL permission check with an optional warn-mode escape
-/// hatch. The caller passes the current [`AuthContext`], the required
-/// [`Permission`], the [`Resource`], and the `auth_warn` flag read from
-/// `StorageEngineConfig.auth_warn`.
+/// Enforce a CQL permission check with an optional warn-mode escape hatch.
+///
+/// Thin wrapper over `ferrosa_schema`'s one implementation, kept because
+/// callers in this crate and its tests reference it by name. The decision, the
+/// `WARN` log line and the counter bump all happen inside
+/// `Schema::check_permission`, so a warning emitted here always corresponds to
+/// a request that really was permitted — a detail that matters when the same
+/// statement is also re-checked deeper in the schema at the point of mutation.
 ///
 /// - If the schema grants the permission: `Ok(())`.
 /// - If denied and `auth_warn == false`: `Err(CqlError::Unauthorized(..))`.
-/// - If denied and `auth_warn == true`: emit a `WARN` log line, bump
-///   the counter, and return `Ok(())`. The request then proceeds as if
-///   permitted. This is the soak mode described in Sprint D of
+/// - If denied and `auth_warn == true`: emit a `WARN` log line, bump the
+///   counter, and return `Ok(())`. The request then proceeds as if permitted.
+///   This is the soak described in Sprint D of
 ///   `specs/decisions/design-cql-role-auth-rollout.md`.
-///
-/// The warn-log line is shaped for easy `grep`: it always contains
-/// `auth: WARN MODE` plus the role/perm/resource triple so operators
-/// can watch for unexpected consumers before flipping enforcement on.
 pub fn enforce_permission(
     schema: &Schema,
     ctx: &AuthContext,
@@ -164,24 +120,14 @@ pub fn enforce_permission(
     resource: &Resource,
     auth_warn: bool,
 ) -> Result<(), CqlError> {
-    match schema.check_permission(ctx, perm, resource) {
-        Ok(()) => Ok(()),
-        Err(denied) if auth_warn => {
-            let new_count = record_warn_denial(&ctx.role, resource, perm);
-            tracing::warn!(
-                role = %ctx.role,
-                perm = %perm,
-                resource = %resource,
-                warn_denials = new_count,
-                "auth: WARN MODE — would deny but permitting \
-                 (FERROSA_AUTH_WARN=true). This is a soak; denials \
-                 become errors once FERROSA_AUTH_WARN=false. \
-                 Underlying error: {denied}"
-            );
-            Ok(())
-        }
-        Err(denied) => Err(denied.into()),
-    }
+    ferrosa_schema::auth::permission::check_permission_with_warn_mode(
+        &schema.snapshot(),
+        ctx,
+        perm,
+        resource,
+        auth_warn,
+    )
+    .map_err(CqlError::from)
 }
 
 #[cfg(test)]
