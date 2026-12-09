@@ -85,6 +85,16 @@ UNTAGGED = "lean.untagged"
 RE_ERROR_CAP = re.compile(r"maximum number of errors \(\d+; from option `maxErrors`\) reached")
 
 
+def aeneas_command(llbc_path: Path, dest: Path) -> list[str]:
+    """`-filter-trait-methods`: an impl of a standard trait whose Lean model lacks some of its
+    methods (`Iterator` models `next`, `step_by`, `enumerate`, `take`) keeps only the modelled
+    ones as fields. Without it each extra method is a field that cannot exist, one Lean error
+    apiece. The method bodies are still extracted as definitions of their own and elaborated;
+    a trait with no model keeps every method."""
+    return [AENEAS, "-backend", "lean", "-filter-trait-methods", "-dest", str(dest),
+            str(llbc_path)]
+
+
 def lean_command(lean_file: Path) -> list[str]:
     """The elaboration command: uncapped, so every error in the file is reported."""
     return ["lake", "env", "lean", "-DmaxErrors=0", str(lean_file.resolve())]
@@ -459,7 +469,7 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
                 "log": charon_log(charon.stdout or "", charon.stderr or "")}
 
     t_aeneas = time.time() - 1
-    aeneas = run([AENEAS, "-backend", "lean", "-dest", str(work), str(llbc_path)], cwd=crate_dir)
+    aeneas = run(aeneas_command(llbc_path, work), cwd=crate_dir)
     stage, why = death_stage("aeneas", aeneas.returncode, applied, configured)
     if stage:
         return {"stage": stage, "memory_max": configured, "memory_in_force": applied,

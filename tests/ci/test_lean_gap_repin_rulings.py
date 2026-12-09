@@ -153,6 +153,22 @@ class UncappedElaborationTest(unittest.TestCase):
         self.assertEqual(len(report.lean_errors(out, ["x"] * 200)), 150)
 
 
+class TraitImplMethodFilterTest(unittest.TestCase):
+    """A Rust impl of a standard trait may define methods the Lean model of that trait has no
+    field for (`impl Iterator for array::IntoIter` defines `count`, `fold`, `nth`; the model's
+    `Iterator` has `next`, `step_by`, `enumerate`, `take`). Without `-filter-trait-methods`
+    aeneas writes them as fields anyway, and Lean rejects every one: ferrosa-sparql measured
+    183 "`count` is not a field of structure `core.iter.traits.iterator.Iterator`" errors.
+    The method bodies are still extracted and elaborated as their own definitions; only the
+    field that cannot exist is left out. Traits with no model keep all their methods.
+    Sabotage: drop the flag from the command -- this test fails."""
+
+    def test_the_command_filters_methods_absent_from_the_trait_model(self):
+        cmd = report.aeneas_command(Path("c.llbc"), Path("out"))
+        self.assertIn("-filter-trait-methods", cmd)
+        self.assertEqual(cmd[-1], "c.llbc")
+
+
 def with_external(rec: dict, external: list[str]) -> dict:
     return {**rec, "external_stubs": external}
 
