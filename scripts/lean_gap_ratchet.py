@@ -640,7 +640,11 @@ def translation_holes(candidates: set[str], old_spans: list[str],
         hole = parse_span(span)
         if name not in candidates or hole is None:
             continue
-        if any(f == hole[0] and hole[1] <= a and b <= hole[2] for f, a, b in errors):
+        # Either span inside the other: an error inside the hole's item (a statement the old
+        # pin could not translate), or a hole inside the item the old pin failed on (the loop
+        # body of a function that failed as a whole). A partial overlap is not the same item.
+        if any(f == hole[0] and ((hole[1] <= a and b <= hole[2]) or (a <= hole[1] and hole[2] <= b))
+               for f, a, b in errors):
             found.add(name)
     return found
 

@@ -254,8 +254,21 @@ class TranslationErrorBecameSorryTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("translation error -> sorry  aggregate.count_expression", done.stdout)
 
+    def test_a_hole_inside_an_item_the_old_pin_failed_on_is_accounted(self):
+        # ferrosa-flight: the old pin failed on all of `record_batch_rows` (lines 203-225); the
+        # new pin translates it and prints only its loop body (207-225) as a hole. The hole is a
+        # piece of the item that failed.
+        done = self._repin("'ferrosa-sparql/src/aggregate.rs', lines 38:0-61:1")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("translation error -> sorry  aggregate.count_expression", done.stdout)
+
     def test_a_hole_with_no_old_error_inside_it_is_still_new(self):
         done = self._repin("'ferrosa-sparql/src/aggregate.rs', lines 70:0-71:1")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("new: aggregate.count_expression", done.stdout)
+
+    def test_an_error_that_only_overlaps_the_hole_does_not_account_for_it(self):
+        done = self._repin("'ferrosa-sparql/src/aggregate.rs', lines 55:0-70:1")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("new: aggregate.count_expression", done.stdout)
 
