@@ -252,3 +252,100 @@ async fn enforcing_mode_still_denies_and_keeps_the_warn_counter_at_zero() {
         warn_denial_stats()
     );
 }
+
+/// Captures `tracing` output in memory so a test can assert on the soak's log
+/// line, which is the operator-facing half of warn mode.
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+struct CapturedLogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log capture buffer poisoned")
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedLogWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        CapturedLogWriter(Arc::clone(&self.0))
+    }
+}
+
+impl CapturedLogs {
+    fn contents(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("log capture buffer poisoned")).into_owned()
+    }
+}
+
+/// The full soak on one live node, through `route`: with `FERROSA_AUTH_WARN`
+/// on, a would-be denial is permitted AND logged as `auth: WARN MODE` naming the
+/// role, permission and resource; flipping the flag off on the same schema makes
+/// the identical statement a refusal, with no further warn line.
+///
+/// The flip is on the same `Schema` (not a second fixture) because that is the
+/// rollout's last step: an operator who has watched the soak turns enforcement
+/// on, and the statements the soak reported must start failing.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(warn_counters)]
+async fn warn_mode_logs_the_would_be_denial_and_flipping_it_off_refuses() {
+    __clear_warn_denial_counters_for_tests();
+    let (state, _dir) = fixture(true).await;
+    let granted = role("granted");
+
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    run(&state, &granted, "SELECT * FROM b.t")
+        .await
+        .expect("warn mode must PERMIT the statement it would otherwise deny");
+    let soak = logs.contents();
+    let line = soak
+        .lines()
+        .find(|l| l.contains("auth: WARN MODE"))
+        .unwrap_or_else(|| panic!("warn mode must log `auth: WARN MODE`; got:\n{soak}"));
+    assert!(
+        line.contains("granted") && line.contains("SELECT") && line.contains("b.t"),
+        "the soak line must name the role, the permission and the resource; got: {line}"
+    );
+    assert_eq!(
+        warn_denial_stats().total,
+        1,
+        "the permitted denial is counted"
+    );
+
+    state.schema.set_auth_warn_mode(false);
+    match run(&state, &granted, "SELECT * FROM b.t").await {
+        Err(CqlError::Unauthorized(msg)) => assert!(
+            msg.contains("granted") && msg.contains("b.t"),
+            "the refusal must name the role and the table; got {msg}"
+        ),
+        other => panic!(
+            "with FERROSA_AUTH_WARN flipped off the statement must be refused, got {other:?}"
+        ),
+    }
+    let after = logs.contents();
+    assert_eq!(
+        after.matches("auth: WARN MODE").count(),
+        1,
+        "an enforced refusal must not log a soak line; got:\n{after}"
+    );
+    assert_eq!(
+        warn_denial_stats().total,
+        1,
+        "an enforced refusal must not be counted as a would-be denial"
+    );
+}
