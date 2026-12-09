@@ -371,11 +371,16 @@ impl SegmentBuffer {
         // Also the guard that a write after `release` panics instead of
         // reaching a freed allocation. One load, and it is the atomic the
         // release path has to update anyway.
+        //
+        // `checked_add`, not `+`: overflow checks are off in release builds, so an
+        // `off` near `usize::MAX` would wrap `off + len` to a small end that passes
+        // the bound and form the view far outside the allocation. An end that does
+        // not fit in `usize` is outside every buffer.
+        let allocated = self.allocated();
+        let end = off.checked_add(len);
         assert!(
-            off + len <= self.allocated(),
-            "segment buffer range {off}..{} is outside the {}-byte buffer",
-            off + len,
-            self.allocated()
+            end.is_some_and(|end| end <= allocated),
+            "segment buffer range {off}..{off}+{len} is outside the {allocated}-byte buffer",
         );
         // SAFETY: the caller owns the range and `off + len` is inside the
         // allocation, so the pointer arithmetic stays in bounds and the view
@@ -1405,6 +1410,40 @@ mod tests {
         // SAFETY: the tests below are single-threaded at the point they read,
         // and `written()` bounds the view to bytes that exist.
         unsafe { segment.buffer.prefix(segment.buffer.written()) }
+    }
+
+    /// `range_mut` is the only thing between a caller's offsets and
+    /// `from_raw_parts_mut`, so its bound must hold on its own, in release builds
+    /// too, where integer overflow wraps silently. An `off` near `usize::MAX` makes
+    /// `off + len` wrap to a small number that passes `<= allocated`, and the view
+    /// is then formed far outside the allocation.
+    ///
+    /// RED before the fix: in this (debug) test build the unchecked `off + len`
+    /// panics with "attempt to add with overflow" instead of the guard's refusal,
+    /// so the expected message never appears. In a release build the same input
+    /// passes the guard. It fails on the guard's arithmetic, not on a new symbol.
+    #[test]
+    #[should_panic(expected = "is outside the 64-byte buffer")]
+    fn range_mut_refuses_a_range_whose_end_overflows_usize() {
+        let buffer = SegmentBuffer::new(vec![0u8; 64]);
+        // `usize::MAX - 3 + 8` wraps to 4, which is inside a 64-byte buffer.
+        // SAFETY: the call must refuse before any view is formed; reaching
+        // `from_raw_parts_mut` with this range is the defect under test.
+        let _ = unsafe { buffer.range_mut(usize::MAX - 3, 8) };
+    }
+
+    /// Positive control for the guard above: a range that ends exactly at the
+    /// allocation is still handed out, so the checked bound did not tighten the
+    /// contract.
+    #[test]
+    fn range_mut_still_hands_out_a_range_ending_at_the_allocation() {
+        let buffer = SegmentBuffer::new(vec![0u8; 64]);
+        // SAFETY: single-threaded, and `[56, 64)` is the only live view.
+        let view = unsafe { buffer.range_mut(56, 8) };
+        view.copy_from_slice(&[7u8; 8]);
+        // SAFETY: the mutable view above is dead; `prefix` only reads.
+        buffer.publish(64);
+        assert_eq!(unsafe { buffer.prefix(64) }[56..], [7u8; 8]);
     }
 
     /// Helper to create a simple mutation for testing.
