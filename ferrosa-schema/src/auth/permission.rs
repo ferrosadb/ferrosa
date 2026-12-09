@@ -106,6 +106,12 @@ use crate::registry::SchemaSnapshot;
 ///
 /// Superusers bypass all checks. For non-superusers, walks the grant
 /// hierarchy (direct grants, resource hierarchy, role hierarchy via `member_of`).
+///
+/// This is the enforcing check: a denial is returned to the caller. The
+/// warn-mode soak is [`check_permission_with_warn_mode`], which every router
+/// site funnels through so that `FERROSA_AUTH_WARN` has exactly one meaning.
+/// Enforcing callers that are not on the statement path (tests, tooling, other
+/// front-ends) keep using this one.
 pub fn check_permission(
     snap: &SchemaSnapshot,
     auth: &AuthContext,
@@ -129,12 +135,76 @@ pub fn check_permission(
     }
 }
 
+/// [`check_permission`] with the rollout's warn-mode soak applied.
+///
+/// When `warn_mode` is false this is exactly [`check_permission`] and costs one
+/// already-predicted branch.
+///
+/// When `warn_mode` is true, a denial is logged at `WARN` (greppable tag
+/// `auth: WARN MODE`) and the check returns `Ok(())`, so the statement proceeds
+/// as if permitted. That is the documented soak: an operator starts the node
+/// with `FERROSA_AUTH_WARN=true`, watches for consumers that would break under
+/// enforcement, fixes them, then restarts without the flag.
+///
+/// Why this lives here rather than at each router call site: DDL is authorised
+/// twice — once in the CQL router, and again inside `Schema` at the point of
+/// mutation (the second check is what makes a schema change safe against a
+/// permission revoked while the DDL waited on the writer). A warn-mode that only
+/// wrapped the first check would log "would deny but permitting" and then have
+/// the statement rejected by the second, so the soak would silently not soak the
+/// statements most likely to need it. One chokepoint makes the flag mean one
+/// thing everywhere.
+pub fn check_permission_with_warn_mode(
+    snap: &SchemaSnapshot,
+    auth: &AuthContext,
+    perm: Permission,
+    resource: &Resource,
+    warn_mode: bool,
+) -> crate::Result<()> {
+    match check_permission(snap, auth, perm, resource) {
+        Ok(()) => Ok(()),
+        Err(denied) if warn_mode => {
+            report_warn_denial(auth, perm, resource, &denied);
+            Ok(())
+        }
+        Err(denied) => Err(denied),
+    }
+}
+
+/// Count and log a denial that warn mode is turning into a permit.
+///
+/// One function for both the owned and the borrowed check so the two can never
+/// disagree about whether a permitted denial was reported — the bug that made
+/// the first cut of this fix print warnings without moving the counter.
+fn report_warn_denial(
+    auth: &AuthContext,
+    perm: Permission,
+    resource: &Resource,
+    denied: &SchemaError,
+) {
+    let warn_denials = record_warn_denial(&auth.role, resource, perm);
+    tracing::warn!(
+        role = %auth.role,
+        perm = %perm,
+        resource = %resource,
+        warn_denials,
+        "auth: WARN MODE — would deny but permitting \
+         (FERROSA_AUTH_WARN=true). This is a soak; denials \
+         become errors once FERROSA_AUTH_WARN=false. \
+         Underlying error: {denied}"
+    );
+}
+
 /// Borrowed form of [`Resource`] for the permission-check hot path.
 ///
 /// Only the resource shapes a data-path statement needs; a hot path uses this
 /// so it does not build an owned [`Resource`] (two `String`s) for a check that
 /// a superuser — or an auth-disabled node — answers without inspecting any
 /// grant at all.
+///
+/// `Copy`: it is two borrows at most, and the warn-mode path needs to re-read
+/// it after the check has consumed it (to name the resource in the log line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BorrowedResource<'a> {
     /// All keyspaces (global scope).
     AllKeyspaces,
@@ -145,8 +215,13 @@ pub enum BorrowedResource<'a> {
 }
 
 impl BorrowedResource<'_> {
-    /// Materialise the owned [`Resource`] (used only on the granted check).
-    fn to_owned_resource(&self) -> Resource {
+    /// Materialise the owned [`Resource`].
+    ///
+    /// Used only on the DENIED path — the client-visible error and the
+    /// warn-mode log line both name the resource. A permitted check (every
+    /// check from a superuser, every check on a node with auth off) never
+    /// reaches it, so the borrowed form keeps its no-allocation property.
+    pub fn to_owned_resource(&self) -> Resource {
         match self {
             BorrowedResource::AllKeyspaces => Resource::AllKeyspaces,
             BorrowedResource::Keyspace(ks) => Resource::Keyspace((*ks).to_string()),
@@ -557,5 +632,95 @@ mod tests {
         let json = serde_json::to_string(&perm).unwrap();
         let deserialized: Permission = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized, perm);
+    }
+}
+
+// ── Warn-mode soak accounting ───────────────────────────────────────────
+
+/// Counter registry for would-be denials in warn mode, keyed by
+/// `role|resource|perm`.
+///
+/// Lives here, beside the decision itself, because the warn/permit decision is
+/// made inside `Schema::check_permission` — not in the CQL front-end that used
+/// to hold this counter. A counter living anywhere other than where the
+/// decision is made reports zero for exactly the denials an operator turned the
+/// soak on to find, which is the failure this relocation fixes.
+fn warn_counters() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Bump the warn-mode denial counter for a (role, resource, perm) triple.
+///
+/// Returns the new total for that triple. Public so the CQL router's
+/// observability surface can report the same numbers the log lines carry.
+pub fn record_warn_denial(role: &str, resource: &Resource, perm: Permission) -> u64 {
+    // `Resource` and `Permission` already have human-friendly Display impls —
+    // reuse them so counter keys, log lines and API fields agree.
+    let key = format!("{role}|{resource}|{perm}");
+    let mut counters = warn_counters().lock().unwrap();
+    let cell = counters.entry(key).or_insert(0);
+    *cell += 1;
+    *cell
+}
+
+/// Read-only snapshot of the warn-mode denial counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct WarnDenialSnapshot {
+    /// Total number of would-be denials, across all roles and resources.
+    pub total: u64,
+    /// `role -> count`.
+    pub by_role: std::collections::BTreeMap<String, u64>,
+    /// `resource -> count` (Display form, e.g. `table ks.tbl`).
+    pub by_resource: std::collections::BTreeMap<String, u64>,
+}
+
+/// Take a snapshot of the current counter state.
+///
+/// The counters are additive, so a concurrent bump can only make the snapshot
+/// slightly stale, never inconsistent. Matches the semantics of the other
+/// `/api/observability/*` endpoints.
+pub fn warn_denial_stats() -> WarnDenialSnapshot {
+    let mut snap = WarnDenialSnapshot::default();
+    for (key, count) in warn_counters().lock().unwrap().iter() {
+        snap.total = snap.total.saturating_add(*count);
+        // key format: `role|resource|perm`.
+        let mut parts = key.splitn(3, '|');
+        let role = parts.next().unwrap_or("").to_string();
+        let resource = parts.next().unwrap_or("").to_string();
+        *snap.by_role.entry(role).or_insert(0) += *count;
+        *snap.by_resource.entry(resource).or_insert(0) += *count;
+    }
+    snap
+}
+
+/// Test-only: clear all counters. Exposed via a `__`-prefixed name so callers
+/// know this is not part of the stable API.
+#[doc(hidden)]
+pub fn __clear_warn_denial_counters_for_tests() {
+    warn_counters().lock().unwrap().clear();
+}
+
+/// [`check_permission_borrowed`] with the rollout's warn-mode soak applied.
+///
+/// The borrowed twin of [`check_permission_with_warn_mode`]; it exists so the
+/// data-path checks (SELECT/INSERT/UPDATE/DELETE) report a permitted denial
+/// through the SAME counter and log line as the DDL checks, without paying for
+/// an owned [`Resource`] on the permitted path.
+pub fn check_permission_borrowed_with_warn_mode(
+    snap: &SchemaSnapshot,
+    auth: &AuthContext,
+    perm: Permission,
+    resource: BorrowedResource<'_>,
+    warn_mode: bool,
+) -> crate::Result<()> {
+    match check_permission_borrowed(snap, auth, perm, resource) {
+        Ok(()) => Ok(()),
+        Err(denied) if warn_mode => {
+            report_warn_denial(auth, perm, &resource.to_owned_resource(), &denied);
+            Ok(())
+        }
+        Err(denied) => Err(denied),
     }
 }

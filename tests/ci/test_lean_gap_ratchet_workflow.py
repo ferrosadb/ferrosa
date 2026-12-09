@@ -6,8 +6,8 @@ catch), the measurement stays off the every-push path, and the gate runs `check`
 `update`, which is the one command that can raise a ceiling.
 
 Correctness: execute checkout/bootstrap contracts against disposable tools and Git sources.
-Last revised: 2026-11-03
-Last changed: Reproduce opam's local fetch from the workflow's pinned Charon checkout.
+Last revised: 2026-12-09
+Last changed: The ratchet runs nightly and no longer gates pull requests.
 """
 from __future__ import annotations
 
@@ -42,8 +42,21 @@ class RatchetWorkflowTest(unittest.TestCase):
     def test_it_lives_in_the_lean_workflow_and_is_scheduled(self):
         self.assertIn("ratchet", self.doc["jobs"])
         self.assertIn("schedule", self.triggers,
-                      "a weekly run is what notices growth on a quiet repo")
+                      "a nightly run is what notices growth on main")
         self.assertIn("workflow_dispatch", self.triggers)
+        crons = [s["cron"] for s in self.triggers["schedule"]]
+        self.assertTrue(any(c.split()[2:] == ["*", "*", "*"] for c in crons),
+                        f"the ratchet runs nightly, got {crons}")
+
+    def test_the_ratchet_never_gates_a_pull_request(self):
+        # Over two hours per measurement; gating PRs on it held every one for that long.
+        self.assertNotIn("pull_request", self.job["if"])
+
+    def test_a_nightly_failure_is_reported(self):
+        steps = [s for s in self.job["steps"] if s.get("name") == "Report a nightly failure"]
+        self.assertEqual(len(steps), 1, "a nightly red with no reader is a silent failure")
+        self.assertIn("failure()", steps[0]["if"])
+        self.assertEqual(self.job["permissions"]["issues"], "write")
 
     def test_the_ratchet_never_runs_on_push(self):
         # `push` here is the corpus build; the measurement is too expensive for every push.
@@ -54,7 +67,7 @@ class RatchetWorkflowTest(unittest.TestCase):
         self.assertIn("specs/lean/**", pr_paths)
         self.assertIn("scripts/lean_gap_*.py", pr_paths)
 
-    def test_the_corpus_and_book_jobs_skip_the_weekly_run(self):
+    def test_the_corpus_and_book_jobs_skip_the_nightly_run(self):
         for job in ("specs", "book"):
             self.assertEqual(self.doc["jobs"][job]["if"], "github.event_name != 'schedule'")
 
