@@ -184,7 +184,7 @@ fn tag_count(messages: &[BackendMessage]) -> u64 {
         .iter()
         .rev()
         .find_map(|m| match m {
-            BackendMessage::CommandComplete { tag } => tag.rsplit(' ').next()?.parse().ok(),
+            BackendMessage::CommandComplete { tag } => last_word(tag).parse().ok(),
             _ => None,
         })
         .unwrap_or(0)
@@ -369,7 +369,9 @@ fn bind_scalar(value: &mut ferrosa_sql::ScalarValue, params: &[SqlValue]) -> Res
             bind_scalar(left, params)?;
             bind_scalar(right, params)?;
         }
-        ScalarValue::Cast { value, .. } => bind_scalar(value, params)?,
+        ScalarValue::Cast { value, .. } | ScalarValue::TypeCast { value, .. } => {
+            bind_scalar(value, params)?
+        }
         ScalarValue::Literal(_) | ScalarValue::Func(_) | ScalarValue::Subquery(_) => {}
     }
     Ok(())
@@ -388,4 +390,19 @@ fn answer<T>(reply: Reply<T>, result: Result<T, SqlError>) {
     if reply.send(result).is_err() {
         tracing::debug!("PL/pgSQL runtime ended before its answer was delivered");
     }
+}
+
+/// The text after the last space of `tag` (all of it with no space): a command tag's
+/// row count. By index, since the Lean extraction has no model of `str::rsplit`.
+fn last_word(tag: &str) -> &str {
+    let b = tag.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b' ' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    &tag[start..]
 }

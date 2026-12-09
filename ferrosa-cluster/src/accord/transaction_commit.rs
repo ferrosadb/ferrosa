@@ -23,10 +23,11 @@ use uuid::Uuid;
 
 use ferrosa_common::accord::HybridLogicalClock;
 use ferrosa_storage::accord::{
-    CommitError, CommitOutcome, StagedAccordWriteSet, TransactionCommitter, TransactionWrite,
+    CommitError, CommitOutcome, CommitReads, StagedAccordWriteSet, TransactionCommitter,
+    TransactionRead, TransactionWrite,
 };
 
-use crate::accord::apply::StorageApplier;
+use crate::accord::apply::{StorageApplier, StorageReader};
 use crate::accord::coordinator::{AccordCoordinatorDriver, AccordDriverError};
 use crate::accord::transport::AccordTransport;
 use crate::accord::wire::ReadPredicate;
@@ -56,6 +57,34 @@ pub trait AllServingMarkerWriter: Send + Sync {
     async fn write_marker_to_all_serving_nodes(&self, mutation_bytes: &[u8]) -> Result<(), String>;
 }
 
+/// Reads a row a CQL transaction read from a QUORUM of the row's replicas, as
+/// of `at` (CL-92(b), t_c399429f). A coordinator that is not a replica of a
+/// read key holds none of the row, so it asks the replicas instead of
+/// refusing the commit.
+///
+/// `Ok(None)` means a quorum agreed the row was absent at `at`. A row that a
+/// quorum could not return is an error, never `None`: reporting an unreadable
+/// row as absent would hand a caller a revision that does not exist.
+#[async_trait]
+pub trait ReplicaRowReader: Send + Sync {
+    /// The row `read` names as of `at`, encoded as the local reader encodes it
+    /// ([`encode_partition_at`](crate::accord::apply::encode_partition_at)).
+    async fn read_row_at_quorum(
+        &self,
+        read: &TransactionRead,
+        at: ferrosa_common::accord::Timestamp,
+    ) -> Result<Option<Vec<u8>>, crate::accord::apply::RowReadError>;
+}
+
+/// Where COMMIT reads one of a transaction's read rows from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSource {
+    /// This node is a replica: its own storage.
+    Local,
+    /// This node is not a replica: a quorum of the row's replicas.
+    Replicas,
+}
+
 /// Cluster-side [`TransactionCommitter`]: commits a buffered multi-key write-set
 /// as one unconditional Accord transaction.
 pub struct AccordTransactionCommitter {
@@ -83,6 +112,13 @@ pub struct AccordTransactionCommitter {
     /// than routing it through per-key Accord, which would reach only the
     /// reserved key's RF replica set.
     marker_writer: Option<Arc<dyn AllServingMarkerWriter>>,
+    /// Reads back the rows a CQL transaction READ, so COMMIT can return them
+    /// (CL-92). `None` refuses a commit that has a read set, before anything is
+    /// driven, rather than returning no rows and calling that absence.
+    row_reader: Option<Arc<dyn StorageReader>>,
+    /// Reads a read row from a quorum of its replicas when this node is not
+    /// one of them (CL-92(b)). `None` refuses such a commit up front.
+    replica_reader: Option<Arc<dyn ReplicaRowReader>>,
 }
 
 impl AccordTransactionCommitter {
@@ -102,7 +138,104 @@ impl AccordTransactionCommitter {
             local_accord_state: None,
             local_accord_state_slot: None,
             marker_writer: None,
+            row_reader: None,
+            replica_reader: None,
         }
+    }
+
+    /// Wire the reader a NON-replica coordinator uses to return a read row
+    /// from a quorum of the row's replicas (CL-92(b)). Left unwired, a commit
+    /// that read a row this node does not hold is refused before anything is
+    /// driven.
+    pub fn with_replica_row_reader(mut self, reader: Arc<dyn ReplicaRowReader>) -> Self {
+        self.replica_reader = Some(reader);
+        self
+    }
+
+    /// Wire the reader COMMIT uses to return the rows a transaction read
+    /// (CL-92). Production passes an engine-backed reader over this node's
+    /// storage; left unwired, a commit with a read set is refused loudly.
+    pub fn with_row_reader(mut self, reader: Arc<dyn StorageReader>) -> Self {
+        self.row_reader = Some(reader);
+        self
+    }
+
+    /// Where each of `reads` is read from, or a refusal when a row cannot be
+    /// returned. Checked BEFORE anything is driven.
+    ///
+    /// A row this node holds is read from its own storage. A row it does not
+    /// hold is read from a quorum of the row's replicas (CL-92(b)); without a
+    /// wired replica reader that is refused, never answered as absent.
+    fn sources_for(&self, reads: &[TransactionRead]) -> Result<Vec<RowSource>, CommitError> {
+        if self.row_reader.is_none() {
+            return Err(CommitError {
+                reason: "this committer has no row reader, so the rows this transaction read \
+                         cannot be returned from COMMIT; refusing before anything is applied"
+                    .to_string(),
+            });
+        }
+        reads
+            .iter()
+            .map(|read| {
+                let replicas = (self.resolve)(&read.keyspace, &read.key).unwrap_or_default();
+                if replicas.iter().any(|host| node_id_of(host) == self.node_id) {
+                    return Ok(RowSource::Local);
+                }
+                if self.replica_reader.is_some() {
+                    return Ok(RowSource::Replicas);
+                }
+                Err(CommitError {
+                    reason: format!(
+                        "this node is not a replica of a row the transaction read in {}.{}, and \
+                         no replica reader is wired, so COMMIT cannot return that row; nothing \
+                         was applied. Run the transaction through a replica of the rows it reads",
+                        read.keyspace, read.table
+                    ),
+                })
+            })
+            .collect()
+    }
+
+    /// The rows `reads` name as of `at`, from the sources [`Self::sources_for`]
+    /// chose, positionally aligned with `reads`. A read that fails is an error,
+    /// never reported as absence.
+    async fn read_committed_rows(
+        &self,
+        reads: &[TransactionRead],
+        sources: &[RowSource],
+        at: ferrosa_common::accord::Timestamp,
+    ) -> Result<CommitReads, CommitError> {
+        debug_assert_eq!(reads.len(), sources.len());
+        let mut rows = Vec::with_capacity(reads.len());
+        for (read, source) in reads.iter().zip(sources) {
+            let row = match (source, &self.row_reader, &self.replica_reader) {
+                (RowSource::Local, Some(local), _) => {
+                    local.read_row_at(&read.keyspace, &read.table, &read.key, at)
+                }
+                (RowSource::Replicas, _, Some(replicas)) => {
+                    replicas.read_row_at_quorum(read, at).await
+                }
+                _ => Err(crate::accord::apply::RowReadError {
+                    reason: "the reader chosen before the commit is no longer wired".to_string(),
+                }),
+            }
+            .map_err(|error| CommitError {
+                reason: format!(
+                    "the row the transaction read in {}.{} could not be read back{}, so COMMIT \
+                     was refused before anything was applied: {}",
+                    read.keyspace,
+                    read.table,
+                    if *source == RowSource::Replicas {
+                        " from a quorum of its replicas"
+                    } else {
+                        ""
+                    },
+                    error.reason
+                ),
+            })?;
+            rows.push(row);
+        }
+        Ok(CommitReads { rows })
     }
 
     /// Wire the all-serving-node writer used for table-level tombstones
@@ -203,6 +336,100 @@ impl TransactionCommitter for AccordTransactionCommitter {
                 reason: error.to_string(),
             })?;
         Ok(CommitOutcome::Committed)
+    }
+
+    /// COMMIT a CQL transaction that READ rows, validating the read set against
+    /// the snapshot the transaction took at `BEGIN` (t_45a5ff18).
+    ///
+    /// The validation is not implemented here: it is Accord's own. Each read is
+    /// registered under
+    /// [`postgres_read_key`](ferrosa_storage::accord::conflict_index::postgres_read_key),
+    /// which is the namespaced form for
+    /// a READ OF THAT ROW, and the state machine's PreAccept refuses with
+    /// [`SnapshotStale`](crate::accord::coordinator::AccordDriverError::SnapshotStale)
+    /// when any of those rows has a high-water mark later than
+    /// the transaction's snapshot. Supplying `snapshot_ts` is what turns that
+    /// check on — with `None` the state machine skips it entirely, which is why
+    /// an override that registered read keys but passed no snapshot committed a
+    /// lost update.
+    ///
+    /// Row-granular on purpose: unlike [`Self::commit_postgres`], no table-level
+    /// or write-watermark key is appended. A CQL read names ONE row, so a write
+    /// to a DIFFERENT row of the same table must commit — refusing it is the
+    /// false refusal `t_5504f601` fixed for conditional statements.
+    async fn commit_with_reads(
+        &self,
+        writes: Vec<TransactionWrite>,
+        reads: Vec<TransactionRead>,
+        snapshot_ts: Option<ferrosa_common::accord::Timestamp>,
+    ) -> Result<(CommitOutcome, CommitReads), CommitError> {
+        use ferrosa_storage::accord::conflict_index::postgres_read_key;
+
+        // A write-only transaction is the pre-existing shape; never drive a read
+        // phase for a set that has none.
+        if reads.is_empty() {
+            return self
+                .commit(writes)
+                .await
+                .map(|outcome| (outcome, CommitReads::default()));
+        }
+        // Without a snapshot the state machine skips the read check entirely,
+        // which commits the lost update. Refuse instead.
+        let snapshot = snapshot_ts.ok_or_else(|| CommitError {
+            reason: "a read set reached the Accord committer without a snapshot; refusing \
+                     rather than committing a lost update"
+                .to_string(),
+        })?;
+
+        // The read registrations are APPENDED after the staged payloads, so the
+        // staged region stays an exact prefix (the driver's requirement).
+        let mut driven: Vec<TransactionWrite> = writes;
+        let keyspace = reads
+            .first()
+            .map(|read| read.keyspace.clone())
+            .unwrap_or_default();
+        for read in &reads {
+            driven.push(TransactionWrite {
+                keyspace: keyspace.clone(),
+                key: postgres_read_key(&read.key),
+                mutation: Vec::new(),
+            });
+        }
+
+        // Refuse BEFORE driving when the rows cannot be returned (CL-92).
+        let sources = self.sources_for(&reads)?;
+        // The rows the transaction read, as it read them: at its snapshot, and
+        // read BEFORE its own writes apply (t_d712b9cd). Storage keeps only the
+        // newest cell per column, so once this transaction overwrites a row it
+        // read, the cell it read is gone: a read "as of the snapshot" taken
+        // after the apply filters out the new cell and finds nothing in its
+        // place. These rows are returned only if the commit below succeeds,
+        // which proves no write to them was ordered between the snapshot and
+        // the commit, so they are also the values the writes applied over.
+        let rows = self.read_committed_rows(&reads, &sources, snapshot).await?;
+        match drive_accord(self, driven, ReadPredicate::Always, Some(snapshot)).await {
+            Ok(_) => {}
+            // A row this transaction read moved after its snapshot. Nothing was
+            // applied; a fresh read resolves it, so this is a clean retryable
+            // abort rather than an error.
+            Err(AccordDriverError::SnapshotStale) => {
+                return Ok((
+                    CommitOutcome::Aborted {
+                        reason: "a row this transaction read changed before it committed; \
+                                 nothing was applied, retry"
+                            .to_string(),
+                    },
+                    CommitReads::default(),
+                ));
+            }
+            Err(error) => {
+                return Err(CommitError {
+                    reason: error.to_string(),
+                });
+            }
+        }
+
+        Ok((CommitOutcome::Committed, rows))
     }
 
     async fn begin_postgres_snapshot(
@@ -474,6 +701,40 @@ fn resolve_driven_key(
 /// here: it stages its write-set, MOVES its routing index into [`drive_accord_core`], and
 /// streams its read-set row keys in with it, so neither the payload bulk nor the conflict-key
 /// set is ever duplicated.
+/// The node id a host UUID maps to: its first eight bytes, as the driver
+/// derives it.
+fn node_id_of(host: &Uuid) -> u64 {
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&host.as_bytes()[..8]);
+    u64::from_be_bytes(prefix)
+}
+
+/// The rows `reads` name, as of `at`, positionally aligned with `reads`
+/// ([`CommitReads`]). A row absent at `at` is `None`; a read that FAILS is an
+/// error, never reported as absence.
+pub(crate) fn read_rows_at(
+    reader: &dyn StorageReader,
+    reads: &[TransactionRead],
+    at: ferrosa_common::accord::Timestamp,
+) -> Result<CommitReads, CommitError> {
+    let rows = reads
+        .iter()
+        .map(|read| {
+            reader
+                .read_row_at(&read.keyspace, &read.table, &read.key, at)
+                .map_err(|error| CommitError {
+                    reason: format!(
+                        "the row the transaction read in {}.{} could not be read back, so \
+                         COMMIT was refused before anything was applied: {}",
+                        read.keyspace, read.table, error.reason
+                    ),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    debug_assert_eq!(rows.len(), reads.len());
+    Ok(CommitReads { rows })
+}
+
 async fn drive_accord(
     committer: &AccordTransactionCommitter,
     mut writes: Vec<TransactionWrite>,

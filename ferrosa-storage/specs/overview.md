@@ -677,3 +677,78 @@ wake mutex. Dirty-offset CAS and identity-checked removal preserve a newer mark
 racing conditional discard. The file-flush, marker and rotation locks retain their
 original durability responsibilities. Observer retirement completion parks on a
 bounded token rather than spinning while callbacks finish.
+
+## Overlap-aware size-tier planning (2026-12-04)
+
+Ordinary size-tier planning sorts references within each size bucket into
+connected, inclusive token-overlap runs. A run must meet `min_threshold` before
+it produces work. Disjoint shards from one flush are retained independently;
+subsequent overlapping versions remain eligible. Nested token ranges retain
+the complete connected run, shared boundary tokens count as overlap, and
+invalid/wrapped bounds are conservatively treated as the full ring.
+
+Existing input-count/byte bounds, legacy rewrites and the engine's bounded
+backlog fallback remain in force. The fallback can still consolidate disjoint
+files when protecting the backlog bound. More physical files can remain live
+under the ordinary policy; foreground reads prune their cached token bounds.
+The change introduces no row materialization or new synchronization on reads.
+
+## Immutable table-deletion probes
+
+Descriptors share only successful immutable-generation deletion results, including
+known absence. Active/flushing memtables remain live probes, and quarantine is
+checked before memo use. The process-wide reserved key is borrowed on reads.
+Recovery/quarantine irreversibly disables memos for the table-store instance;
+old StoreViews consult the same flag, and an enabled probe racing invalidation
+signals the existing fresh-view retry. No failure is memoized. Reconstruction
+restores eligibility. S3 read-through retains the existing immutable-generation
+content assumption. Tests cover cloned descriptors, live markers, quarantine,
+same-generation recovery through held views and mid-probe invalidation.
+Matched end-to-end performance verification remains outstanding; Criterion
+component results are not a Cassandra throughput/latency comparison.
+
+## Seeded maintenance dispersion
+
+Server startup attaches a host-ID-derived immutable policy after new/replay/
+restore construction. Soft per-table flush thresholds and routine background
+phases use reproducible offsets, controlled by
+`FERROSA_MAINTENANCE_JITTER_PERCENT` (default 10, zero disables) and optional
+`FERROSA_MAINTENANCE_JITTER_SEED`. Existing engine config literals are unchanged.
+Per-row scheduling uses only a precomputed atomic threshold. Hard memory/WAL
+pressure and explicit durability operations bypass offsets; routine intervals
+skip missed ticks. Offset arithmetic and pressure bypass have focused tests;
+throughput, p99, backlog and memory effects require matched load validation.
+
+### Shared OS read cache
+
+`FERROSA_STORAGE_PAGE_CACHE` defaults to `1`: checksum-verified foreground SSTable pages remain eligible for reuse in the OS page cache. Compaction inputs independently default to bounded direct scans (`O_DIRECT` on Linux, `F_NOCACHE` on macOS), including when foreground caching is enabled. `FERROSA_COMPACTION_DIRECT_READ=0` explicitly selects buffered compaction inputs; otherwise the broader `FERROSA_DIRECT_IO` setting applies, with the specific setting taking precedence. Unsupported direct I/O falls back with a warning and a counter. Setting `FERROSA_STORAGE_PAGE_CACHE=0` restores post-verification DONTNEED hints without changing compaction input selection. After publishing a compacted view, removed input readers leave the reader pool; their native chunks retire when the last reader closes, while borrowed immutable buffers remain valid and charged until released. New reads populate chunks belonging to the replacement SSTables. Checksum verification, corruption refusal, WAL sync and atomic publication are unchanged. Output verification still includes buffered reads; this policy does not eliminate all background page-cache traffic.
+
+The cache is demand-filled and reclaimable by the kernel under host/cgroup memory pressure. It adds no private full-file cache, eager host-sized allocation, or foreground lock. This switch does not reserve headroom or enforce an exact cache byte capacity. `MemAvailable` includes reclaimable cache; it is not a target allocation. Streaming/bulk workloads can opt out when measured cache pollution outweighs reuse.
+
+
+Compaction writes its uniquely owned output row directly through the borrowed
+SSTable writer API, returning that row by move for buffer reuse. It does not
+allocate a temporary `Arc<Row>` or a one-row partition wrapper per output row.
+Legacy regular collection blobs are expanded only when present; static rows are
+expanded once at partition begin. Metadata reconciliation, loser-span checksum
+validation, tombstone/purge rules and output verification remain enforced. The
+public-executor guard `compaction_streams_partitions_and_large_values_with_bounded_heap`
+covers compressed scalar rows, complex collection/purge output and large values.
+This removes one allocation per emitted row, not all compaction allocations.
+
+Recovery and self-heal validation open partition/clustering indexes through the
+same component loader but bypass whole-index heap buffers. They retain mapped
+or bounded positional access, including for components below the foreground
+buffer threshold. Validation uses the existing task-owned scan cursor, bypassing
+shared point-read chunk caches instead of retaining an entry for every scanned
+chunk. Recovered pooled readers retain the index policy. Integrity,
+checksum and truncation validation are unchanged; the recovery heap-scaling
+regression guard exercises the production smoke-test entry point.
+
+## Scored full-text search (2026-12-06)
+
+`StorageEngine::fulltext_search_scored(table, index, query, limit)` returns
+`(doc_key, BM25 score)` pairs ordered by score descending with a deterministic
+doc-key tie-break. `fulltext_search` remains as the key-only compatibility
+wrapper. Cross-source hits are deduplicated by doc key with the maximum score
+before ordering/truncation. The key-only wrapper preserves the new order.

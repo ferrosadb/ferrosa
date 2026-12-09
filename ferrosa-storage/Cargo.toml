@@ -123,6 +123,7 @@ race-stress = []
 slow-tests = []
 
 [dev-dependencies]
+criterion = "0.5"
 async-trait = "0.1"
 ferrosa-common = { path = "../ferrosa-common", features = ["test-generators"] }
 # Builds `CqlValue::Jsonb` values for the external-sort accounting test (T-150).
@@ -147,3 +148,7 @@ tempfile = "3"
 # Tests that assert on what WAS or WAS NOT logged: a degraded index and a
 # working one return the same rows, so the log line is the only difference.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[bench]]
+name = "point_read_tombstone"
+harness = false

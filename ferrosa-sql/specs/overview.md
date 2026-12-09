@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sql
 status: implemented
-last_updated: 2026-10-26
+last_updated: 2026-12-05
 executive_summary: >
   The bespoke relational query engine (lexer + recursive-descent parser, binder/
   planner, Volcano-style physical operators) behind Ferrosa's Postgres front-end.
@@ -40,6 +40,7 @@ inner equi-join — and widens outward.
 | `parser_ddl` (`src/parser_ddl.rs`, child of `parser`) | ~430 | `CREATE TABLE` (Ecto subset, D10): PG type map, PRIMARY KEY merge/validation, optional `WITH (key = value, ...)` storage parameters recorded on the AST, typed refusal of out-of-scope clauses; also the `COPY ... FROM STDIN` option list (incl. the recorded-no-op `FREEZE`). Parse only |
 | `plan` (`src/plan.rs`) | ~1598 | Binder + planner: `execute`, `describe`, `infer_param_types`; scope resolution, Kleene WHERE/HAVING eval, `ExecError` |
 | `ast` (`src/ast.rs`) | ~737 | Logical AST: `Statement`, `SelectStmt`, DML statements, `Expr`, `Operand`, `Projection`, `OrderItem`; `UpdateStmt::assignments: Vec<(String, SetExpr)>` where `SetExpr{Value,Column,Binary}` + `ArithOp{Add,Sub,Mul}` model an arithmetic `SET` read-modify-write (`references_column`, `collect_params`) |
+| `general::upsert` (`src/general/upsert.rs`) | ~320 | `compile_conflict_update` / `ConflictUpdate`: an `ON CONFLICT DO UPDATE SET` list (`ConflictAction::Update(Vec<(String, ScalarExpr)>)`) compiled by the general planner's compiler, existing row as the inner scope under the table's name, `excluded` one scope out; `eval` per conflicting row, `param_types` for `ParameterDescription` |
 | `catalog` (`src/catalog.rs`) | ~81 | `Catalog` trait + `MapCatalog`; name → provider resolution (fail-loud on miss) |
 | `provider` (`src/provider.rs`) | ~39 | `TableProvider` scan contract + `InMemoryTable` |
 
@@ -108,6 +109,16 @@ clock evaluation. `ColumnType::TimestampTz` distinguishes timestamp-with-time-zo
 results from `ColumnType::Timestamp`; both carry `Value::Timestamp` microseconds,
 with the column type supplying temporal interpretation and wire typing. This
 adds no new dependency. Table projections and precision arguments are unchanged.
+
+### Casts in `INSERT ... VALUES` and `timestamptz` input (t_59df79e5)
+
+A VALUES item takes postfix `::type` casts (`Parser::parse_values_item`). `regclass`
+stays `ScalarValue::Cast` (front-end semantics); any other name must resolve through
+the general planner's cast table (`cast_target_type`) and becomes
+`ScalarValue::TypeCast { ty: ColumnType }`, or the parse fails `UnsupportedCast`.
+`cast_value` exposes the general evaluator's `cast` so the front end applies the same
+conversion. Text cast to `timestamptz` applies a numeric offset (`±HH`, `±HH:MM`,
+`±HHMM`, up to 15:59); `timestamp` still refuses a non-UTC offset (`0A000`).
 
 ### Scalar accumulation and projection ownership
 

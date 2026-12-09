@@ -287,6 +287,17 @@ pub struct TransactionRegistry {
     default_timeout: Duration,
     max_timeout: Duration,
     reaper_sweep_interval: Duration,
+    /// Standalone commit history; see [`Self::local_commit_state`].
+    local_commit: Arc<ferrosa_cluster::accord::local_commit::LocalCommitState>,
+}
+
+/// The node's standalone commit history, keeping marks for as long as the
+/// longest transaction this registry admits may stay open (ADR-025). A mark
+/// older than that can concern no live transaction: the reaper ended it.
+fn local_commit_history(
+    max_timeout: Duration,
+) -> Arc<ferrosa_cluster::accord::local_commit::LocalCommitState> {
+    Arc::new(ferrosa_cluster::accord::local_commit::LocalCommitState::new(0, max_timeout))
 }
 
 impl Default for TransactionRegistry {
@@ -306,6 +317,7 @@ impl TransactionRegistry {
             default_timeout,
             max_timeout,
             reaper_sweep_interval: REAPER_SWEEP_INTERVAL,
+            local_commit: local_commit_history(max_timeout),
         }
     }
 
@@ -318,7 +330,17 @@ impl TransactionRegistry {
             default_timeout: config.default_timeout,
             max_timeout: config.max_timeout,
             reaper_sweep_interval: config.reaper_sweep_interval,
+            local_commit: local_commit_history(config.max_timeout),
         }
+    }
+
+    /// This node's ONE standalone commit history (ADR-025). The registry is
+    /// already the node-wide home of CQL transaction state, so every standalone
+    /// COMMIT on this node validates against the same marks.
+    pub fn local_commit_state(
+        &self,
+    ) -> Arc<ferrosa_cluster::accord::local_commit::LocalCommitState> {
+        Arc::clone(&self.local_commit)
     }
 
     /// Build a shared (Arc + Mutex) registry with the production defaults —
@@ -393,6 +415,44 @@ impl TransactionRegistry {
             },
         );
         Ok(id)
+    }
+
+    /// Record the snapshot an owned, open transaction's reads are taken at.
+    ///
+    /// # Errors
+    /// FAILS LOUD on an unknown id, or one owned by a different connection (F1).
+    pub fn take_snapshot(
+        &mut self,
+        id: CqlTxnId,
+        owner: &str,
+        snapshot: ferrosa_common::accord::Timestamp,
+        origin: crate::session::SnapshotOrigin,
+    ) -> Result<(), CqlError> {
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .ok_or_else(|| CqlError::Invalid(format!("unknown transaction {id}")))?;
+        if entry.owner != owner {
+            return Err(CqlError::Invalid(format!(
+                "transaction {id} belongs to another connection"
+            )));
+        }
+        entry.txn.take_snapshot(snapshot, origin);
+        Ok(())
+    }
+
+    /// The snapshot an owned transaction took at BEGIN, and the history it
+    /// belongs to. `None` for an unknown id, another owner, or no snapshot.
+    pub fn snapshot_of(
+        &self,
+        id: CqlTxnId,
+        owner: &str,
+    ) -> Option<(
+        ferrosa_common::accord::Timestamp,
+        crate::session::SnapshotOrigin,
+    )> {
+        let entry = self.entries.get(&id).filter(|entry| entry.owner == owner)?;
+        Some((entry.txn.snapshot()?, entry.txn.snapshot_origin()?))
     }
 
     /// Stage one DML write under an owned, open, not-yet-expired transaction.
@@ -820,6 +880,38 @@ mod tests {
         assert_eq!(config.reaper_sweep_interval, REAPER_SWEEP_INTERVAL);
     }
 
+    /// ADR-025: the standalone commit history keeps marks for exactly the
+    /// CONFIGURED maximum transaction lifetime, not a duplicated constant, on
+    /// both construction paths.
+    #[tokio::test]
+    async fn local_commit_history_retains_marks_for_the_configured_max_timeout() {
+        let config = TransactionRegistryConfig::from_overrides(
+            None,
+            None,
+            Some("20000"),
+            Some("90000"),
+            None,
+        )
+        .unwrap();
+        let configured = TransactionRegistry::with_config(config);
+        assert_eq!(
+            configured.local_commit_state().retention().await,
+            Duration::from_millis(90_000)
+        );
+        let explicit = TransactionRegistry::new(4, DEFAULT_OPEN_TIMEOUT, Duration::from_secs(42));
+        assert_eq!(
+            explicit.local_commit_state().retention().await,
+            Duration::from_secs(42)
+        );
+        assert_eq!(
+            TransactionRegistry::default()
+                .local_commit_state()
+                .retention()
+                .await,
+            MAX_OPEN_TIMEOUT
+        );
+    }
+
     #[test]
     fn transaction_registry_config_accepts_runtime_overrides() {
         let config = TransactionRegistryConfig::from_overrides(
@@ -893,46 +985,6 @@ mod tests {
             );
         }
     }
-}
-
-/// Stage the partition keys one in-transaction statement reads.
-///
-/// A statement that names no partition key (an unfiltered scan, `ALLOW
-/// FILTERING`, a system table) reads more rows than a key set can express.
-/// Staging nothing would silently lose a concurrent write, so the transaction
-/// records that it holds an UNVALIDATED read. That is refused at COMMIT when
-/// the transaction also wrote — a read-then-write is the lost-update shape.
-/// A transaction that only read has nothing to lose and still commits, which is
-/// what keeps `BEGIN; SELECT * FROM system.local; ROLLBACK` working.
-pub fn stage_statement_reads(
-    state: &crate::router::SharedState,
-    id: CqlTxnId,
-    owner: &str,
-    now: Instant,
-    statement: &crate::ast::Statement,
-    default_keyspace: &str,
-) -> Result<(), CqlError> {
-    let keys = crate::transaction_keys::extract_keys(statement, default_keyspace);
-    if keys.read_set.is_empty() {
-        state.txn_registry.lock().mark_unvalidated_read(id, owner);
-        return Ok(());
-    }
-    let mut reg = state.txn_registry.lock();
-    for ((keyspace, table), keys) in keys.read_set {
-        for key in keys {
-            reg.stage_read(
-                id,
-                owner,
-                now,
-                ferrosa_storage::accord::TransactionRead {
-                    keyspace: keyspace.clone(),
-                    table: table.clone(),
-                    key,
-                },
-            )?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

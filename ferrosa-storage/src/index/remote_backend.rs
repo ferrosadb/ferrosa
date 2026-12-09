@@ -401,6 +401,12 @@ fn build_request_body(job: &IndexBuildJob, resolver: &S3PathResolver) -> serde_j
         body["filter_predicate"] = serde_json::to_value(predicate)
             .expect("FilterPredicate serializes to JSON (Vec<u8>/enum/usize)");
     }
+    // Always sent: the builder sorts the sidecar's postings in the order these
+    // types define (sidecar v3, t_81752c74). A builder that predates the field
+    // ignores it and writes a v2 (byte-order) sidecar, which this node
+    // converts to v3 when it opens the file.
+    body["clustering_types"] = serde_json::to_value(&job.clustering_types)
+        .expect("a list of type names serializes to JSON");
     if let Some(src) = &job.clustering_source {
         body["clustering_source"] = serde_json::to_value(src)
             .expect("ClusteringComponentRef serializes to JSON (usize fields)");
@@ -600,6 +606,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         }
     }
 
@@ -668,6 +675,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: Some(predicate.clone()),
+            clustering_types: vec!["blob".to_string()],
         };
 
         let body = build_request_body(&job, &resolver);
@@ -701,6 +709,7 @@ mod tests {
             clustering_source: Some(source),
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
 
         let body = build_request_body(&job, &resolver);
@@ -731,6 +740,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
         let body = build_request_body(&job, &resolver);
         assert!(

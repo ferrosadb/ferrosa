@@ -456,6 +456,11 @@ fn function(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
             Ok(Value::Array(ArrayValue::new(elem, items)))
         }
         Func::JsonBuildObject => json_build_object(args, env),
+        Func::JsonbTypeof => match eval(&args[0], env)? {
+            Value::Null => Ok(Value::Null),
+            Value::Jsonb(doc) => json_typeof(&doc),
+            other => Err(no_json_operator("jsonb_typeof", &other)),
+        },
     }
 }
 
@@ -519,6 +524,7 @@ fn negate(v: Value, ty: ColumnType) -> R<Value> {
         Value::Int(n) => int_result(n.checked_neg(), ty),
         Value::Float(x) => Ok(Value::float(-x.0)),
         Value::Numeric { unscaled, scale } => Ok(Value::numeric(-unscaled, scale)),
+        Value::Interval(iv) => super::interval::negate(&iv).map(Value::Interval),
         other => Err(no_operator("-", &other, &other)),
     }
 }
@@ -528,18 +534,41 @@ pub(crate) fn arith(op: BinOp, a: Value, b: Value, ty: ColumnType) -> R<Value> {
     if a.is_null() || b.is_null() {
         return Ok(Value::Null);
     }
+    if matches!(op, BinOp::JsonGet | BinOp::JsonGetText | BinOp::JsonHasKey) {
+        return json_op(op, a, b);
+    }
     if op == BinOp::Concat {
         let mut s = text_of(&a)?;
         s.push_str(&text_of(&b)?);
         return Ok(Value::Text(s.into()));
     }
     match (&a, &b) {
+        (Value::Interval(_), _) | (_, Value::Interval(_)) => interval_arith(op, &a, &b),
         (Value::Int(x), Value::Int(y)) => int_arith(op, *x, *y, ty),
         (Value::Float(_), _) | (_, Value::Float(_)) => float_arith(op, as_f64(&a)?, as_f64(&b)?),
         (Value::Numeric { .. } | Value::Int(_), Value::Numeric { .. } | Value::Int(_)) => {
             numeric_arith(op, as_numeric(&a)?, as_numeric(&b)?)
         }
         _ => Err(no_operator(op_symbol(op), &a, &b)),
+    }
+}
+
+/// `timestamp ± interval`, `interval + timestamp`, `interval ± interval`.
+fn interval_arith(op: BinOp, a: &Value, b: &Value) -> R<Value> {
+    use super::interval::{add, add_to_timestamp, negate};
+    match (op, a, b) {
+        (BinOp::Add, Value::Timestamp(t), Value::Interval(i))
+        | (BinOp::Add, Value::Interval(i), Value::Timestamp(t)) => {
+            add_to_timestamp(*t, i).map(Value::Timestamp)
+        }
+        (BinOp::Sub, Value::Timestamp(t), Value::Interval(i)) => {
+            add_to_timestamp(*t, &negate(i)?).map(Value::Timestamp)
+        }
+        (BinOp::Add, Value::Interval(x), Value::Interval(y)) => add(x, y).map(Value::Interval),
+        (BinOp::Sub, Value::Interval(x), Value::Interval(y)) => {
+            add(x, &negate(y)?).map(Value::Interval)
+        }
+        _ => Err(no_operator(op_symbol(op), a, b)),
     }
 }
 
@@ -664,11 +693,19 @@ pub(crate) fn cast(v: Value, ty: ColumnType) -> R<Value> {
         },
         ColumnType::Timestamp | ColumnType::TimestampTz => match v {
             Value::Timestamp(_) => Ok(v),
+            Value::Text(t) if ty == ColumnType::TimestampTz => {
+                parse_timestamptz(t.as_str()).map(Value::Timestamp)
+            }
             Value::Text(t) => parse_timestamp(t.as_str()).map(Value::Timestamp),
             Value::Date(d) => Ok(Value::Timestamp(i64::from(d) * 86_400_000_000)),
             other => Err(cannot_cast(&other, ty)),
         },
         ColumnType::Array(elem) => cast_array(v, elem),
+        ColumnType::Interval => match v {
+            Value::Interval(_) => Ok(v),
+            Value::Text(t) => super::interval::parse(t.as_str()).map(Value::Interval),
+            other => Err(cannot_cast(&other, ty)),
+        },
         ColumnType::Jsonb => match v {
             Value::Jsonb(_) => Ok(v),
             Value::Text(t) => {
@@ -727,6 +764,60 @@ fn parse_timestamp(input: &str) -> R<i64> {
         .ok_or_else(bad)
 }
 
+/// `timestamptz` text input: [`parse_timestamp`]'s forms, plus a numeric UTC offset
+/// (`±HH`, `±HH:MM`, `±HHMM`, up to 15:59 as in PostgreSQL) that is applied, so
+/// `'2024-01-01 05:00:00+05'` is the instant `2024-01-01 00:00:00+00`. A named zone
+/// is not an offset and stays refused by `parse_timestamp`.
+fn parse_timestamptz(input: &str) -> R<i64> {
+    let s = input.trim();
+    let (local, offset_secs) = split_utc_offset(s).ok_or_else(|| {
+        ExecError::eval(
+            "22007",
+            format!("invalid input syntax for type timestamp with time zone: \"{input}\""),
+        )
+    })?;
+    let micros = parse_timestamp(local)?;
+    micros
+        .checked_sub(offset_secs * 1_000_000)
+        .ok_or_else(|| out_of_range("timestamp with time zone"))
+}
+
+/// Split a trailing numeric UTC offset off timestamp text: `(text before it, offset in
+/// seconds east of UTC)`, or `(s, 0)` when there is none. A sign is an offset only after
+/// the date (`YYYY-MM-DD` and its separator, 11 bytes). `None` when the offset is
+/// malformed or beyond ±15:59.
+fn split_utc_offset(s: &str) -> Option<(&str, i64)> {
+    let bytes = s.as_bytes();
+    let mut sign_at = 0;
+    let mut i = 11;
+    while i < bytes.len() {
+        if bytes[i] == b'+' || bytes[i] == b'-' {
+            sign_at = i;
+        }
+        i += 1;
+    }
+    if sign_at == 0 {
+        return Some((s, 0));
+    }
+    let (local, zone) = s.split_at(sign_at);
+    let (sign, digits) = zone.split_at(1);
+    let (hours, minutes): (i64, i64) = match digits.split_once(':') {
+        Some((h, m)) if h.len() == 2 && m.len() == 2 => (h.parse().ok()?, m.parse().ok()?),
+        Some(_) => return None,
+        None if digits.len() == 4 => {
+            let n: i64 = digits.parse().ok()?;
+            (n / 100, n % 100)
+        }
+        None if digits.len() == 2 || digits.len() == 1 => (digits.parse().ok()?, 0),
+        None => return None,
+    };
+    if hours > 15 || minutes > 59 || !digits.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return None;
+    }
+    let east = hours * 3600 + minutes * 60;
+    Some((local, if sign == "-" { -east } else { east }))
+}
+
 fn parse_date_days(d: &str) -> Option<i64> {
     let mut parts = d.splitn(3, '-');
     let y: i64 = parts.next()?.parse().ok()?;
@@ -777,7 +868,7 @@ fn parse_time_micros(t: &str) -> Option<i64> {
 }
 
 /// Howard Hinnant's civil-to-days algorithm, the inverse of `civil_from_days`.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(super) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
@@ -907,6 +998,7 @@ pub(crate) fn text_of(v: &Value) -> R<String> {
             .map_err(|e| ExecError::eval("54000", format!("{e:?}")))?
         }
         Value::Timestamp(micros) => timestamp_text(*micros),
+        Value::Interval(iv) => super::interval::format(iv),
         Value::Array(a)
             if a.elem == ArrayElem::Text
                 || a.elem == ArrayElem::Int
@@ -952,7 +1044,7 @@ fn timestamp_text(micros: i64) -> String {
 }
 
 /// Howard Hinnant's days-to-civil algorithm (proleptic Gregorian).
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub(super) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -985,6 +1077,9 @@ fn op_symbol(op: BinOp) -> &'static str {
         BinOp::Div => "/",
         BinOp::Mod => "%",
         BinOp::Concat => "||",
+        BinOp::JsonGet => "->",
+        BinOp::JsonGetText => "->>",
+        BinOp::JsonHasKey => "?",
         _ => "?",
     }
 }
@@ -1005,6 +1100,7 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
         Value::Numeric { .. } => "numeric",
         Value::Jsonb(_) => "jsonb",
         Value::JsonPath(_) => "jsonpath",
+        Value::Interval(_) => "interval",
         Value::TextArray(_) | Value::Array(_) => "array",
     }
 }
@@ -1045,6 +1141,66 @@ fn no_function(name: &str, arg: &Value) -> ExecError {
     )
 }
 
+// ---- jsonb field access (`specs/lean4/Ferrosa/Sql/JsonbAccess.lean`) -------------
+
+fn json_fault(e: ferrosa_jsonb::JsonbError) -> ExecError {
+    ExecError::eval("22023", format!("invalid jsonb cell: {e}"))
+}
+
+fn no_json_operator(what: &str, v: &Value) -> ExecError {
+    ExecError::eval(
+        "42883",
+        format!("{what} is not defined for {}; it takes jsonb", type_name(v)),
+    )
+}
+
+/// `->`, `->>`, `?` on non-NULL operands.
+fn json_op(op: BinOp, a: Value, b: Value) -> R<Value> {
+    use ferrosa_jsonb::access;
+    let Value::Jsonb(doc) = &a else {
+        return Err(no_json_operator(op_symbol(op), &a));
+    };
+    if op == BinOp::JsonHasKey {
+        let Value::Text(key) = &b else {
+            return Err(ExecError::eval("42883", "jsonb ? takes a text key"));
+        };
+        return access::has_key(doc, key.as_str())
+            .map(Value::Bool)
+            .map_err(json_fault);
+    }
+    let found = match &b {
+        Value::Text(key) => access::member(doc, key.as_str(), json_limits()?),
+        Value::Int(i) => access::element(doc, *i, json_limits()?),
+        other => {
+            return Err(ExecError::eval(
+                "42883",
+                format!(
+                    "jsonb -> takes a text key or an integer index, not {}",
+                    type_name(other)
+                ),
+            ))
+        }
+    }
+    .map_err(json_fault)?;
+    let Some(found) = found else {
+        return Ok(Value::Null);
+    };
+    if op != BinOp::JsonGetText {
+        return Ok(Value::Jsonb(found));
+    }
+    match access::text(&found) {
+        Ok(Some(s)) => Ok(Value::Text(s.into())),
+        Ok(None) => Ok(Value::Null),
+        Err(e) => Err(ExecError::eval("54000", format!("{e:?}"))),
+    }
+}
+
+/// `jsonb_typeof(j)` (`JsonbAccess.typeOf`).
+fn json_typeof(doc: &ferrosa_jsonb::JsonbValue) -> R<Value> {
+    let name = ferrosa_jsonb::access::type_name(doc).map_err(json_fault)?;
+    Ok(Value::Text(String::from(name).into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1062,6 +1218,44 @@ mod tests {
         assert!(parse_timestamp("2021-02-29").is_err(), "not a leap year");
         assert!(matches!(
             parse_timestamp("2020-01-02 00:00:00+05"),
+            Err(ExecError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn timestamptz_casts_apply_a_numeric_offset() {
+        let new_year = Value::Timestamp(1_704_067_200_000_000); // 2024-01-01 00:00:00 UTC
+        let tz = |s: &str| cast(Value::Text(s.into()), ColumnType::TimestampTz);
+        for text in [
+            "2024-01-01 00:00:00",
+            "2024-01-01 00:00:00+00",
+            "2024-01-01T00:00:00Z",
+            "2024-01-01 05:00:00+05",
+            "2024-01-01 05:30:00+05:30",
+            "2024-01-01 05:30:00+0530",
+            "2023-12-31 19:00:00-05",
+            "2023-12-31 18:30:00.000-05:30",
+        ] {
+            assert_eq!(tz(text), Ok(new_year.clone()), "{text}");
+        }
+        for bad in [
+            "2024-01-01 00:00:00+16",
+            "2024-01-01 00:00:00+05:60",
+            "2024-01-01 00:00:00+5:3",
+            "2024-01-01 00:00:00+abc",
+        ] {
+            let err = tz(bad).expect_err(bad);
+            assert!(
+                matches!(&err, ExecError::Eval { sqlstate, .. } if *sqlstate == "22007"),
+                "{bad}: {err:?}"
+            );
+        }
+        // `timestamp` (without time zone) still refuses a non-UTC offset loudly.
+        assert!(matches!(
+            cast(
+                Value::Text("2024-01-01 05:00:00+05".into()),
+                ColumnType::Timestamp
+            ),
             Err(ExecError::Unsupported(_))
         ));
     }

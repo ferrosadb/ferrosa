@@ -1051,7 +1051,9 @@ mod tests {
         ) {
             let pol = policy(guard);
             let mut p = partition(DeletionTime::LIVE, rows);
-            p.rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+            // Test keys are opaque bytes: a `blob` clustering column.
+            let blob = ferrosa_common::ClusteringComparator::from_types(["blob"]);
+            p.rows.sort_by(|a, b| blob.compare(&a.clustering, &b.clustering));
             p.rows.dedup_by(|a, b| a.clustering == b.clustering);
             let before = p.clone();
             purge_partition(&mut p, &pol);

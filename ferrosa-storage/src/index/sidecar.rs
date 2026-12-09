@@ -4,10 +4,13 @@
 //! `(partition key, clustering)` — exactly once each, a corrupt file is
 //! refused at open rather than half-read, and a reader's heap does not grow
 //! with the file.
-//! Last revised: 2026-09-11
-//! Last changed: v2 format with an entry-offset table, read through a memory
-//! map instead of loaded onto the heap; streaming atomic writer; v1 files are
-//! converted at open with a spilling sort (t_7ac6b0e3).
+//! Last revised: 2026-12-03
+//! Last changed: v3 format — the v2 layout with postings in TYPED order
+//! ([`PostingOrder`]: partition key bytes, then the table's clustering
+//! comparator) instead of raw clustering bytes, which put `-1` after `1`.
+//! A v2 file is converted at open, like v1, unless the table's clustering
+//! order is bytewise compatible, in which case its order already is the
+//! typed order and it is read as it is (t_81752c74).
 //!
 //! ## Why a map
 //!
@@ -26,16 +29,17 @@
 //! turns a mapped read into SIGBUS). Deleting a mapped file is safe; the
 //! mapping keeps the inode alive.
 //!
-//! ## File format (v2)
+//! ## File format (v3)
 //!
 //! ```text
 //! +------- Header (17 bytes) --------+
 //! | magic:       b"FXSI" (4 bytes)   |
-//! | version:     u8 = 2  (1 byte)    |
+//! | version:     u8 = 3  (1 byte)    |
 //! | entry_count: u64 LE  (8 bytes)   |
 //! | header_crc:  u32 LE  (4 bytes)   |  <- CRC32 of the first 13 bytes
 //! +----------------------------------+
-//! | entries, sorted by (key, partition key, clustering), unique:
+//! | entries, sorted by (key bytes, partition key bytes, clustering key by
+//! | the table's ClusteringComparator), unique:
 //! |   key_len u32 | key | pk_len u32 | pk | ck_len u32 | ck
 //! +----------------------------------+
 //! | offsets: entry_count x u64 LE — file offset of each entry
@@ -46,12 +50,22 @@
 //! +----------------------------------+
 //! ```
 //!
+//! v2 is the same layout with the clustering key compared as raw bytes. The
+//! table's clustering types are not in the file (a sidecar is per index, the
+//! schema is the table's), so the reader is handed the table's
+//! [`PostingOrder`] at open; schema evolution cannot change clustering
+//! types, so the order a file was written in never changes under it.
+//!
 //! v1 (the same header with version 1, then entries sorted by index key only,
 //! no offsets, no footer) cannot be binary-searched in place and its
-//! within-key order is arrival order. [`SidecarReader::open`] converts a v1
-//! file to v2 — streamed through [`crate::external_sort::ExternalSorter`], so
-//! the conversion's memory is bounded by the spill threshold — rewrites it
-//! atomically, and maps the result.
+//! within-key order is arrival order.
+//!
+//! [`SidecarReader::open`] converts a v1 file, and a v2 file whose table
+//! order is not bytewise compatible, to v3 — streamed through
+//! [`crate::external_sort::ExternalSorter`], so the conversion's memory is
+//! bounded by the spill threshold — rewrites it atomically, logs it, and maps
+//! the result. A v2 file of a bytewise-compatible table is mapped as it is:
+//! byte order IS its typed order, so rewriting it would change nothing.
 
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
@@ -60,14 +74,19 @@ use std::sync::Arc;
 
 use ferrosa_index::{IndexError, IndexKey, IndexResult, RowPosition};
 
+use super::PostingOrder;
+
 /// Magic bytes identifying a sidecar index file.
 const SIDECAR_MAGIC: &[u8; 4] = b"FXSI";
 
 /// The legacy format: entries sorted by key only, no offsets, no footer.
 const SIDECAR_VERSION_V1: u8 = 1;
 
-/// Current sidecar format version.
-const SIDECAR_VERSION: u8 = 2;
+/// The v3 layout with clustering keys in raw byte order.
+const SIDECAR_VERSION_V2: u8 = 2;
+
+/// Current sidecar format version: postings in typed [`PostingOrder`].
+const SIDECAR_VERSION: u8 = 3;
 
 /// Header size: magic(4) + version(1) + entry_count(8) + crc(4) = 17.
 const HEADER_SIZE: usize = 17;
@@ -87,9 +106,10 @@ const OFFSET_SIZE: usize = 8;
 // ── Borrowed postings ────────────────────────────────────────────────────────
 
 /// A row position borrowed from a sidecar mapping (or a memtable posting
-/// list). Ordered like [`RowPosition`] — `(partition_key, clustering_key)`
-/// bytes — so borrowed and owned positions merge in the same order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// list). Like [`RowPosition`] it is not `Ord`: postings are ordered by
+/// [`PostingOrder`], which compares clustering keys by
+/// the table's column types (t_81752c74).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowPositionRef<'a> {
     pub partition_key: &'a [u8],
     pub clustering_key: &'a [u8],
@@ -158,16 +178,18 @@ pub struct SidecarWriter;
 
 impl SidecarWriter {
     /// Write a sidecar index file. Entries are sorted by index key, then row
-    /// position, and deduplicated before writing (see `posting_order`).
-    pub fn write(path: &Path, entries: &[(IndexKey, RowPosition)]) -> IndexResult<()> {
-        let mut sorted: Vec<_> = entries.to_vec();
-        sorted.sort_by(posting_order);
-        sorted.dedup();
-        Self::write_sorted(path, sorted.into_iter().map(Ok))?;
+    /// position in `order`, and deduplicated before writing.
+    pub fn write(
+        path: &Path,
+        entries: &[(IndexKey, RowPosition)],
+        order: &PostingOrder,
+    ) -> IndexResult<()> {
+        let sorted = sorted_unique(entries.to_vec(), order);
+        Self::write_sorted(path, sorted.into_iter().map(Ok), order)?;
         Ok(())
     }
 
-    /// Stream entries already in `(key, row)` order into a v2 sidecar at
+    /// Stream entries already in `(key, row)` `order` into a v3 sidecar at
     /// `path`, returning the number written. Adjacent duplicates are dropped;
     /// an entry out of order is refused (the reader's binary search and the
     /// store's ordered merge both depend on the order).
@@ -176,11 +198,11 @@ impl SidecarWriter {
     /// table stream to separate temp files, which are joined, fsynced and
     /// renamed into place — so a published sidecar is never truncated or
     /// rewritten under a reader that has it mapped.
-    pub fn write_sorted<I>(path: &Path, entries: I) -> IndexResult<u64>
+    pub fn write_sorted<I>(path: &Path, entries: I, order: &PostingOrder) -> IndexResult<u64>
     where
         I: IntoIterator<Item = IndexResult<(IndexKey, RowPosition)>>,
     {
-        Self::write_streaming(path, |sink| {
+        Self::write_streaming(path, order, |sink| {
             for entry in entries {
                 let (key, position) = entry?;
                 sink.push(&key.0, RowPositionRef::from(&position))?;
@@ -189,15 +211,19 @@ impl SidecarWriter {
         })
     }
 
-    /// Stream a [`SidecarSource`]'s postings into a v2 sidecar at `path`,
-    /// returning the number written.
+    /// Stream a [`SidecarSource`]'s postings into a v3 sidecar at `path`,
+    /// returning the number written. The source must yield them in `order`.
     ///
     /// The same guarantees as [`write_sorted`](Self::write_sorted), without
     /// the source having to own its entries in a `Vec` first: this is what
     /// lets a flush write a memtable index's sidecar in memory that does not
     /// grow with the index.
-    pub fn write_from_source(path: &Path, source: &dyn SidecarSource) -> IndexResult<u64> {
-        Self::write_streaming(path, |sink| {
+    pub fn write_from_source(
+        path: &Path,
+        source: &dyn SidecarSource,
+        order: &PostingOrder,
+    ) -> IndexResult<u64> {
+        Self::write_streaming(path, order, |sink| {
             source.visit(&mut |key, position| sink.push(&key.0, RowPositionRef::from(position)))
         })
     }
@@ -205,12 +231,13 @@ impl SidecarWriter {
     /// The temp-file, fsync and rename dance both streaming writers share.
     fn write_streaming(
         path: &Path,
-        fill: impl FnOnce(&mut V2Sink) -> IndexResult<()>,
+        order: &PostingOrder,
+        fill: impl FnOnce(&mut Sink) -> IndexResult<()>,
     ) -> IndexResult<u64> {
         let body_path = temp_sibling(path, "body");
         let offsets_path = temp_sibling(path, "offsets");
         let result = (|| {
-            let mut sink = V2Sink::create(&body_path, &offsets_path)?;
+            let mut sink = Sink::create(&body_path, &offsets_path, order.clone())?;
             fill(&mut sink)?;
             sink.finish(&offsets_path)
         })();
@@ -234,12 +261,22 @@ impl SidecarWriter {
     }
 }
 
-/// Sidecar entry order: index key, then row position — `(partition key,
-/// clustering)` bytes. Row-ordered postings let an index read merge the
+/// `entries` sorted by index key, then row position in `order`, with exact
+/// repeats dropped. Row-ordered postings let an index read merge the
 /// memtable's and every sidecar's postings, and resume after a row, holding
 /// only one cursor per source (t_50c8bc7d).
-fn posting_order(a: &(IndexKey, RowPosition), b: &(IndexKey, RowPosition)) -> std::cmp::Ordering {
-    a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+fn sorted_unique(
+    mut entries: Vec<(IndexKey, RowPosition)>,
+    order: &PostingOrder,
+) -> Vec<(IndexKey, RowPosition)> {
+    entries.sort_by(|a, b| {
+        order.entries(
+            (&a.0 .0, RowPositionRef::from(&a.1)),
+            (&b.0 .0, RowPositionRef::from(&b.1)),
+        )
+    });
+    entries.dedup();
+    entries
 }
 
 /// A temp path beside `path` — same directory, so the final rename is atomic.
@@ -266,14 +303,14 @@ fn sync_parent_dir(path: &Path) -> IndexResult<()> {
 
 /// Write the body to `body_path` and the offset table to `offsets_path`, then
 /// append the table and footer to the body and fill in the header.
-/// The streaming half of the v2 writer: everything that can be done knowing
+/// The streaming half of the v3 writer: everything that can be done knowing
 /// only the entry in hand.
 ///
 /// It exists so a caller that holds its postings somewhere already — a
 /// memtable index, a merge of sidecars — can hand them over one borrowed
 /// entry at a time instead of building a `Vec` for the writer to copy. Its
 /// buffers are reused, so a push allocates nothing after the first few.
-struct V2Sink {
+struct Sink {
     body: BufWriter<std::fs::File>,
     offsets: BufWriter<std::fs::File>,
     crc: crc32fast::Hasher,
@@ -281,10 +318,11 @@ struct V2Sink {
     count: u64,
     encoded: Vec<u8>,
     previous: Option<(Vec<u8>, RowPosition)>,
+    order: PostingOrder,
 }
 
-impl V2Sink {
-    fn create(body_path: &Path, offsets_path: &Path) -> IndexResult<Self> {
+impl Sink {
+    fn create(body_path: &Path, offsets_path: &Path, order: PostingOrder) -> IndexResult<Self> {
         let mut body = BufWriter::new(std::fs::File::create(body_path)?);
         let offsets = BufWriter::new(std::fs::File::create(offsets_path)?);
         body.write_all(&[0u8; HEADER_SIZE])?;
@@ -296,15 +334,16 @@ impl V2Sink {
             count: 0,
             encoded: Vec::new(),
             previous: None,
+            order,
         })
     }
 
     /// Append one entry, which must not sort before the last one written.
-    /// An exact repeat is dropped (the reader's binary search and the store's
+    /// A repeat is dropped (the reader's binary search and the store's
     /// ordered merge both assume unique, ascending entries).
     fn push(&mut self, key: &[u8], position: RowPositionRef<'_>) -> IndexResult<()> {
         if let Some((prev_key, prev_position)) = &self.previous {
-            match ref_posting_order(
+            match self.order.entries(
                 (prev_key.as_slice(), RowPositionRef::from(prev_position)),
                 (key, position),
             ) {
@@ -407,17 +446,7 @@ fn encode_entry_into(buf: &mut Vec<u8>, key: &[u8], position: RowPositionRef<'_>
     }
 }
 
-/// [`posting_order`] over borrowed entries.
-fn ref_posting_order(
-    a: (&[u8], RowPositionRef<'_>),
-    b: (&[u8], RowPositionRef<'_>),
-) -> std::cmp::Ordering {
-    a.0.cmp(b.0)
-        .then_with(|| a.1.partition_key.cmp(b.1.partition_key))
-        .then_with(|| a.1.clustering_key.cmp(b.1.clustering_key))
-}
-
-/// Serialize sorted, unique entries into a complete v2 image in memory — for
+/// Serialize sorted, unique entries into a complete v3 image in memory — for
 /// in-memory flush targets, which have no file to map.
 fn encode_v2_in_memory(sorted: &[(IndexKey, RowPosition)]) -> Vec<u8> {
     let mut image = header_bytes(SIDECAR_VERSION, sorted.len() as u64).to_vec();
@@ -477,14 +506,17 @@ impl SidecarBytes {
     }
 }
 
-/// Reads a v2 sidecar: header and footer validated, the whole body checked
-/// once at open, then entries decoded in place from the mapping. Cloning is
-/// cheap — clones share the mapping.
+/// Reads a v3 sidecar (or a v2 one whose byte order is its typed order):
+/// header and footer validated, the whole body checked once at open, then
+/// entries decoded in place from the mapping. Cloning is cheap — clones
+/// share the mapping.
 #[derive(Clone)]
 pub struct SidecarReader {
     bytes: SidecarBytes,
     entry_count: u64,
     offsets_start: usize,
+    /// The order the entries are in, which every seek searches by.
+    order: PostingOrder,
 }
 
 impl std::fmt::Debug for SidecarReader {
@@ -506,19 +538,24 @@ impl SidecarReader {
     /// Construct a reader over an in-memory image of `entries` (no disk I/O).
     /// Used by flush targets that have no file to map; a store backed by
     /// files maps the published sidecar instead.
-    pub fn from_entries(entries: Vec<(IndexKey, RowPosition)>) -> Self {
-        let mut sorted = entries;
-        sorted.sort_by(posting_order);
-        sorted.dedup();
+    pub fn from_entries(entries: Vec<(IndexKey, RowPosition)>, order: &PostingOrder) -> Self {
+        let sorted = sorted_unique(entries, order);
         let image = encode_v2_in_memory(&sorted);
-        Self::from_bytes(SidecarBytes::Heap(Arc::from(image)))
-            .expect("an image this module encoded is a valid v2 sidecar")
+        Self::from_bytes(SidecarBytes::Heap(Arc::from(image)), order)
+            .expect("an image this module encoded is a valid v3 sidecar")
     }
 
-    /// Open, validate and map a sidecar file. A v1 file is first converted to
-    /// v2 in place (bounded memory, atomic rename). Returns
-    /// `IndexError::Corrupt` for a bad magic, CRC, footer, entry or order.
-    pub fn open(path: &Path) -> IndexResult<Self> {
+    /// Open, validate and map the sidecar file of a table whose postings are
+    /// ordered by `order`. A v1 file, and a v2 file whose byte order is not
+    /// `order`, is first converted to v3 in place (bounded memory, atomic
+    /// rename, logged). Returns `IndexError::Corrupt` for a bad magic, CRC,
+    /// footer, entry or order.
+    pub fn open(path: &Path, order: &PostingOrder) -> IndexResult<Self> {
+        Self::open_bounded(path, order, 0)
+    }
+
+    /// [`Self::open`], re-entered at most once after a conversion.
+    fn open_bounded(path: &Path, order: &PostingOrder, conversions: u8) -> IndexResult<Self> {
         let file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
         if (len as usize) < HEADER_SIZE {
@@ -533,29 +570,40 @@ impl SidecarReader {
         let map = unsafe { memmap2::Mmap::map(&file)? };
         drop(file);
         let version = validate_header(&map)?.0;
-        if version == SIDECAR_VERSION_V1 {
-            convert_v1_file(path, &map)?;
+        if needs_conversion(version, order) {
+            if conversions > 0 {
+                return Err(IndexError::Corrupt(format!(
+                    "sidecar {} is still version {version} after converting it",
+                    path.display()
+                )));
+            }
+            convert_file(path, &map, version, order)?;
             drop(map);
-            return Self::open(path);
+            return Self::open_bounded(path, order, conversions + 1);
         }
         #[cfg(unix)]
         if let Err(error) = map.advise(memmap2::Advice::Random) {
             // A readahead hint only; lookups are correct without it.
             tracing::debug!(%error, path = %path.display(), "sidecar: madvise(RANDOM) refused");
         }
-        Self::from_bytes(SidecarBytes::Mapped(Arc::new(MappedSidecar::new(map))))
+        Self::from_bytes(
+            SidecarBytes::Mapped(Arc::new(MappedSidecar::new(map))),
+            order,
+        )
     }
 
-    /// Validate a v2 image and build a reader over it.
-    fn from_bytes(bytes: SidecarBytes) -> IndexResult<Self> {
+    /// Validate a v3 image (or a v2 image already in `order`) and build a
+    /// reader over it.
+    fn from_bytes(bytes: SidecarBytes, order: &PostingOrder) -> IndexResult<Self> {
         let data = bytes.as_slice();
         let (version, entry_count) = validate_header(data)?;
-        if version != SIDECAR_VERSION {
+        if version != SIDECAR_VERSION && needs_conversion(version, order) {
             return Err(IndexError::Corrupt(format!(
-                "unsupported sidecar version: {version}"
+                "sidecar version {version} is not in this table's posting order; \
+                 it must be converted at open"
             )));
         }
-        let offsets_start = validate_v2_body(data, entry_count)?;
+        let offsets_start = validate_v2_body(data, entry_count, order)?;
         let bytes = if entry_count == 0 {
             SidecarBytes::Empty
         } else {
@@ -565,7 +613,13 @@ impl SidecarReader {
             bytes,
             entry_count,
             offsets_start,
+            order: order.clone(),
         })
+    }
+
+    /// The order this reader's entries are in.
+    pub fn order(&self) -> &PostingOrder {
+        &self.order
     }
 
     /// Number of entries in the sidecar index.
@@ -661,9 +715,10 @@ impl SidecarReader {
     ) -> impl Iterator<Item = RowPositionRef<'a>> + 'a {
         let start = self.partition_point(|entry| match entry.key.cmp(key.0.as_slice()) {
             std::cmp::Ordering::Less => true,
-            std::cmp::Ordering::Equal => {
-                from.is_some_and(|start| entry.position < RowPositionRef::from(start))
-            }
+            std::cmp::Ordering::Equal => from.is_some_and(|start| {
+                self.order.rows(entry.position, RowPositionRef::from(start))
+                    == std::cmp::Ordering::Less
+            }),
             std::cmp::Ordering::Greater => false,
         });
         self.key_run(start, &key.0).map(|entry| entry.position)
@@ -738,7 +793,10 @@ fn validate_header(data: &[u8]) -> IndexResult<(u8, u64)> {
         )));
     }
     let version = data[4];
-    if version != SIDECAR_VERSION && version != SIDECAR_VERSION_V1 {
+    if !matches!(
+        version,
+        SIDECAR_VERSION | SIDECAR_VERSION_V2 | SIDECAR_VERSION_V1
+    ) {
         return Err(IndexError::Corrupt(format!(
             "unsupported sidecar version: {version}"
         )));
@@ -747,10 +805,22 @@ fn validate_header(data: &[u8]) -> IndexResult<(u8, u64)> {
     Ok((version, entry_count))
 }
 
-/// Validate a v2 body in one pass over the bytes — footer, CRC, every offset,
-/// every entry's bounds, and strictly increasing `(key, row)` order — holding
-/// only the previous entry's borrowed slices. Returns the offset table start.
-fn validate_v2_body(data: &[u8], entry_count: u64) -> IndexResult<usize> {
+/// Whether a file of `version` must be rewritten before a table with posting
+/// `order` can binary-search it: v1 always; v2 unless its raw byte order
+/// already is `order`.
+fn needs_conversion(version: u8, order: &PostingOrder) -> bool {
+    match version {
+        SIDECAR_VERSION_V1 => true,
+        SIDECAR_VERSION_V2 => !order.is_bytewise_compatible(),
+        _ => false,
+    }
+}
+
+/// Validate a v2/v3 body in one pass over the bytes — footer, CRC, every
+/// offset, every entry's bounds, and strictly increasing `(key, row)` `order`
+/// — holding only the previous entry's borrowed slices. Returns the offset
+/// table start.
+fn validate_v2_body(data: &[u8], entry_count: u64, order: &PostingOrder) -> IndexResult<usize> {
     if data.len() < HEADER_SIZE + FOOTER_SIZE {
         return Err(IndexError::Corrupt(
             "sidecar file too short for footer".into(),
@@ -792,7 +862,9 @@ fn validate_v2_body(data: &[u8], entry_count: u64) -> IndexResult<usize> {
         }
         let entry = decode_entry(data, offset, offsets_start)?;
         if let Some(prev) = previous {
-            if (prev.key, prev.position) >= (entry.key, entry.position) {
+            if order.entries((prev.key, prev.position), (entry.key, entry.position))
+                != std::cmp::Ordering::Less
+            {
                 return Err(IndexError::Corrupt(format!(
                     "sidecar entry {index} is out of (key, row) order"
                 )));
@@ -845,7 +917,7 @@ fn read_field<'a>(data: &'a [u8], cursor: &mut usize, limit: usize) -> IndexResu
     Ok(field)
 }
 
-// ── v1 conversion ────────────────────────────────────────────────────────────
+// ── v1 / v2 conversion ───────────────────────────────────────────────────────
 
 /// One posting as the spilling sort carries it.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -865,58 +937,83 @@ impl crate::external_sort::SpillRow for SpillPosting {
     }
 }
 
-/// `(key, row)` order for [`SpillPosting`].
+/// `(key, row)` [`PostingOrder`] for [`SpillPosting`].
 #[derive(Clone)]
-struct SpillPostingOrder;
+struct SpillPostingOrder(PostingOrder);
 
 impl crate::external_sort::SpillOrder<SpillPosting> for SpillPostingOrder {
     fn compare(&self, a: &SpillPosting, b: &SpillPosting) -> std::cmp::Ordering {
-        (&a.key, &a.partition_key, &a.clustering_key).cmp(&(
-            &b.key,
-            &b.partition_key,
-            &b.clustering_key,
-        ))
+        self.0.entries(a.entry(), b.entry())
     }
 }
 
-/// Rewrite a v1 sidecar at `path` as v2: stream its entries off the mapping
-/// into a spilling sort (memory bounded by the spill threshold), then stream
-/// the sorted, deduplicated result through the atomic v2 writer.
-fn convert_v1_file(path: &Path, v1: &[u8]) -> IndexResult<()> {
-    let (_, entry_count) = validate_header(v1)?;
+impl SpillPosting {
+    fn entry(&self) -> (&[u8], RowPositionRef<'_>) {
+        (
+            &self.key,
+            RowPositionRef {
+                partition_key: &self.partition_key,
+                clustering_key: &self.clustering_key,
+            },
+        )
+    }
+}
+
+/// Rewrite a v1 or v2 sidecar at `path` as v3 in `order`: stream its entries
+/// off the mapping into a spilling sort (memory bounded by the spill
+/// threshold), then stream the sorted, deduplicated result through the
+/// atomic v3 writer.
+fn convert_file(path: &Path, old: &[u8], version: u8, order: &PostingOrder) -> IndexResult<()> {
+    let (_, entry_count) = validate_header(old)?;
+    // Where the entries end: a v1 body runs to the end of the file; a v2 body
+    // is checked whole (footer, CRC, its own byte order) before any of it is
+    // trusted, and ends at its offset table.
+    let body_end = match version {
+        SIDECAR_VERSION_V1 => old.len(),
+        SIDECAR_VERSION_V2 => validate_v2_body(old, entry_count, &PostingOrder::raw_bytes())?,
+        other => {
+            return Err(IndexError::Corrupt(format!(
+                "sidecar version {other} has no conversion"
+            )))
+        }
+    };
     let spill_dir = temp_sibling(path, "convert");
     std::fs::create_dir_all(&spill_dir)?;
-    let converted = convert_v1_through(&spill_dir, path, v1, entry_count);
+    let converted = convert_through(&spill_dir, path, &old[..body_end], entry_count, order);
     if let Err(error) = std::fs::remove_dir_all(&spill_dir) {
-        tracing::warn!(%error, dir = %spill_dir.display(), "sidecar: could not remove the v1 conversion spill directory");
+        tracing::warn!(%error, dir = %spill_dir.display(), "sidecar: could not remove the conversion spill directory");
     }
     let written = converted?;
     tracing::info!(
         path = %path.display(),
+        from_version = version,
+        to_version = SIDECAR_VERSION,
         entries = entry_count,
         written,
-        "sidecar: converted a v1 sidecar to the mapped v2 format"
+        "sidecar: converted a sidecar to the typed-order v3 format"
     );
     Ok(())
 }
 
-fn convert_v1_through(
+/// Sort the `entry_count` entries of `body` (header included, entries
+/// contiguous after it) into `order` and write them to `path` as v3.
+fn convert_through(
     spill_dir: &Path,
     path: &Path,
-    v1: &[u8],
+    body: &[u8],
     entry_count: u64,
+    order: &PostingOrder,
 ) -> IndexResult<u64> {
-    let spill_error = |error: ferrosa_common::Error| {
-        IndexError::Corrupt(format!("v1 sidecar conversion: {error}"))
-    };
+    let spill_error =
+        |error: ferrosa_common::Error| IndexError::Corrupt(format!("sidecar conversion: {error}"));
     let mut sorter = crate::external_sort::ExternalSorter::new(
         spill_dir,
-        SpillPostingOrder,
+        SpillPostingOrder(order.clone()),
         crate::spill_budget::process_spill_threshold_bytes(),
     );
     let mut cursor = HEADER_SIZE;
     for _ in 0..entry_count {
-        let entry = decode_entry(v1, cursor, v1.len())?;
+        let entry = decode_entry(body, cursor, body.len())?;
         cursor += entry.len;
         sorter
             .push(SpillPosting {
@@ -940,7 +1037,17 @@ fn convert_v1_through(
                 )
             })
         }),
+        order,
     )
+}
+
+/// Encode `entries` in the v2 layout, in the order given (a v2 writer gave
+/// raw byte order). Test support for the v2 → v3 upgrade.
+#[cfg(test)]
+pub(crate) fn encode_v2_for_test(entries: &[(IndexKey, RowPosition)]) -> Vec<u8> {
+    let mut image = encode_v2_in_memory(entries);
+    image[..HEADER_SIZE].copy_from_slice(&header_bytes(SIDECAR_VERSION_V2, entries.len() as u64));
+    image
 }
 
 /// Encode `entries` in the v1 layout (header, then entries in the order
@@ -967,6 +1074,173 @@ mod tests {
         }
     }
 
+    /// The tests below use opaque byte keys: a `blob` clustering column.
+    fn blob() -> PostingOrder {
+        PostingOrder::opaque_bytes()
+    }
+
+    fn test_write(path: &Path, entries: &[(IndexKey, RowPosition)]) -> IndexResult<()> {
+        SidecarWriter::write(path, entries, &blob())
+    }
+
+    fn test_open(path: &Path) -> IndexResult<SidecarReader> {
+        SidecarReader::open(path, &blob())
+    }
+
+    fn int_order() -> PostingOrder {
+        PostingOrder::new(&ferrosa_common::ClusteringComparator::from_types(["int"]))
+    }
+
+    fn int(v: i32) -> Vec<u8> {
+        v.to_be_bytes().to_vec()
+    }
+
+    /// Signed `int` postings in two partitions, plus another key's posting.
+    fn signed_entries() -> Vec<(IndexKey, RowPosition)> {
+        let k = IndexKey(b"k".to_vec());
+        let mut entries = Vec::new();
+        for (pk, ck) in [
+            (b"p0", 300),
+            (b"p0", -1),
+            (b"p1", 2),
+            (b"p0", 0),
+            (b"p1", -7),
+        ] {
+            entries.push((k.clone(), row(pk, &int(ck))));
+        }
+        for (pk, ck) in [(b"p0", -5), (b"p1", -300), (b"p0", 1), (b"p1", 70)] {
+            entries.push((k.clone(), row(pk, &int(ck))));
+        }
+        entries.push((IndexKey(b"j".to_vec()), row(b"p9", &int(-9))));
+        entries
+    }
+
+    /// `(pk, ck)` in the order a reader walks key `k`.
+    fn walked(reader: &SidecarReader) -> Vec<(Vec<u8>, i32)> {
+        visit_all(reader, &IndexKey(b"k".to_vec()))
+            .into_iter()
+            .map(|p| {
+                let ck = i32::from_be_bytes(p.clustering_key.as_slice().try_into().unwrap());
+                (p.partition_key, ck)
+            })
+            .collect()
+    }
+
+    fn typed_walk() -> Vec<(Vec<u8>, i32)> {
+        [
+            (b"p0", -5),
+            (b"p0", -1),
+            (b"p0", 0),
+            (b"p0", 1),
+            (b"p0", 300),
+        ]
+        .into_iter()
+        .chain([(b"p1", -300), (b"p1", -7), (b"p1", 2), (b"p1", 70)])
+        .map(|(pk, ck)| (pk.to_vec(), ck))
+        .collect()
+    }
+
+    /// A v3 sidecar walks signed clustering keys in type order, and a seek
+    /// from a negative row lands on it (the binary search uses the order).
+    #[test]
+    fn v3_sidecar_walks_and_seeks_signed_clustering_in_type_order() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("signed.sidecar");
+        SidecarWriter::write(&path, &signed_entries(), &int_order()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap()[4], SIDECAR_VERSION);
+        let reader = SidecarReader::open(&path, &int_order()).unwrap();
+        assert_eq!(walked(&reader), typed_walk());
+
+        let key = IndexKey(b"k".to_vec());
+        let from = row(b"p0", &int(-1));
+        let sought: Vec<i32> = reader
+            .postings_from(&key, Some(&from))
+            .take(3)
+            .map(|p| i32::from_be_bytes(p.clustering_key.try_into().unwrap()))
+            .collect();
+        assert_eq!(sought, [-1, 0, 1]);
+
+        // Negative control: the same postings in raw byte order walk `-1`
+        // after `300`, which is the bug the typed order fixes.
+        let bytewise = SidecarReader::from_entries(signed_entries(), &PostingOrder::raw_bytes());
+        assert_ne!(walked(&bytewise), typed_walk());
+    }
+
+    /// The upgrade: a version 2 file, written in raw byte order by the
+    /// previous build, is converted at open to v3 in the table's typed order,
+    /// stays v3 on the next open (the restart), and reads the same rows.
+    #[test]
+    fn a_v2_sidecar_is_upgraded_to_v3_typed_order_at_open_and_stays_upgraded() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("7-idx.sidecar");
+        let old_order = sorted_unique(signed_entries(), &PostingOrder::raw_bytes());
+        std::fs::write(&path, encode_v2_for_test(&old_order)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap()[4], SIDECAR_VERSION_V2);
+        // The previous build's reader saw byte order.
+        let as_written = SidecarReader::from_bytes(
+            SidecarBytes::Heap(Arc::from(encode_v2_for_test(&old_order))),
+            &PostingOrder::raw_bytes(),
+        )
+        .unwrap();
+        assert_ne!(walked(&as_written), typed_walk(), "v2 is in byte order");
+
+        let upgraded = SidecarReader::open(&path, &int_order()).unwrap();
+        assert_eq!(walked(&upgraded), typed_walk());
+        assert!(upgraded.is_mapped());
+        assert_eq!(
+            std::fs::read(&path).unwrap()[4],
+            SIDECAR_VERSION,
+            "the v2 file was rewritten as v3"
+        );
+        assert_eq!(upgraded.entry_count(), signed_entries().len() as u64);
+
+        // Restart: the rewritten file opens as v3 without converting again.
+        let before = std::fs::read(&path).unwrap();
+        let reopened = SidecarReader::open(&path, &int_order()).unwrap();
+        assert_eq!(walked(&reopened), typed_walk());
+        assert_eq!(std::fs::read(&path).unwrap(), before, "no second rewrite");
+    }
+
+    /// A v2 file of a table whose order is bytewise compatible is already in
+    /// typed order: it is read as it is, never rewritten.
+    #[test]
+    fn a_v2_sidecar_of_a_bytewise_compatible_table_is_read_in_place() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("text.sidecar");
+        let k = IndexKey(b"k".to_vec());
+        let entries = sorted_unique(
+            vec![
+                (k.clone(), row(b"p", b"b")),
+                (k.clone(), row(b"p", b"a")),
+                (k.clone(), row(b"p", b"")),
+            ],
+            &PostingOrder::raw_bytes(),
+        );
+        let image = encode_v2_for_test(&entries);
+        std::fs::write(&path, &image).unwrap();
+        let text = PostingOrder::new(&ferrosa_common::ClusteringComparator::from_types(["text"]));
+        let reader = SidecarReader::open(&path, &text).unwrap();
+        assert_eq!(
+            visit_all(&reader, &k),
+            vec![row(b"p", b""), row(b"p", b"a"), row(b"p", b"b")]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), image, "not rewritten");
+    }
+
+    /// A v3 file whose entries are out of the table's order is refused, not
+    /// half-read: its binary search would silently miss rows.
+    #[test]
+    fn a_sidecar_out_of_typed_order_is_refused() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bad.sidecar");
+        let bytewise = sorted_unique(signed_entries(), &PostingOrder::raw_bytes());
+        let mut image = encode_v2_for_test(&bytewise);
+        image[..HEADER_SIZE].copy_from_slice(&header_bytes(SIDECAR_VERSION, bytewise.len() as u64));
+        std::fs::write(&path, &image).unwrap();
+        let error = SidecarReader::open(&path, &int_order()).unwrap_err();
+        assert!(format!("{error}").contains("order"), "{error}");
+    }
+
     fn visit_all(reader: &SidecarReader, key: &IndexKey) -> Vec<RowPosition> {
         let mut visited = Vec::new();
         reader
@@ -990,8 +1264,8 @@ mod tests {
         }
         let dir = tempdir().unwrap();
         let path = dir.path().join("range.sidecar");
-        SidecarWriter::write(&path, &entries).unwrap();
-        let reader = SidecarReader::open(&path).unwrap();
+        test_write(&path, &entries).unwrap();
+        let reader = test_open(&path).unwrap();
         for (start, end) in [(0u8, 31u8), (4, 9), (9, 9), (31, 31), (20, 3)] {
             let (start, end) = (IndexKey(vec![start]), IndexKey(vec![end]));
             let lazy: Vec<(Vec<u8>, RowPosition)> = reader
@@ -1022,19 +1296,16 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let fresh = dir.path().join("fresh.sidecar");
-        SidecarWriter::write(&fresh, &arrival).unwrap();
-        assert_eq!(
-            visit_all(&SidecarReader::open(&fresh).unwrap(), &tenant),
-            expected
-        );
+        test_write(&fresh, &arrival).unwrap();
+        assert_eq!(visit_all(&test_open(&fresh).unwrap(), &tenant), expected);
 
         // The previous writer's layout: v1, sorted by index key only. Opening
-        // it converts it to the mapped v2 format in place.
+        // it converts it to the mapped v3 format in place.
         let mut legacy_order = arrival.clone();
         legacy_order.sort_by(|a, b| a.0.cmp(&b.0));
         let legacy_path = dir.path().join("legacy.sidecar");
         std::fs::write(&legacy_path, encode_v1_for_test(&legacy_order)).unwrap();
-        let legacy = SidecarReader::open(&legacy_path).unwrap();
+        let legacy = test_open(&legacy_path).unwrap();
         assert_eq!(visit_all(&legacy, &tenant), expected);
         assert!(
             legacy.is_mapped(),
@@ -1043,11 +1314,11 @@ mod tests {
         assert_eq!(
             std::fs::read(&legacy_path).unwrap()[4],
             SIDECAR_VERSION,
-            "the v1 file was rewritten as v2"
+            "the v1 file was rewritten as v3"
         );
 
         assert_eq!(
-            visit_all(&SidecarReader::from_entries(arrival), &tenant),
+            visit_all(&SidecarReader::from_entries(arrival, &blob()), &tenant),
             expected
         );
     }
@@ -1063,11 +1334,11 @@ mod tests {
         let before: Vec<_> = (0..500)
             .map(|i| (key.clone(), row(format!("pk{i:04}").as_bytes(), b"")))
             .collect();
-        SidecarWriter::write(&path, &before).unwrap();
-        let mapped = SidecarReader::open(&path).unwrap();
+        test_write(&path, &before).unwrap();
+        let mapped = test_open(&path).unwrap();
         assert!(mapped.is_mapped());
 
-        SidecarWriter::write(&path, &[(key.clone(), row(b"only", b""))]).unwrap();
+        test_write(&path, &[(key.clone(), row(b"only", b""))]).unwrap();
 
         assert_eq!(
             visit_all(&mapped, &key).len(),
@@ -1075,7 +1346,7 @@ mod tests {
             "the old mapping is untouched"
         );
         assert_eq!(
-            visit_all(&SidecarReader::open(&path).unwrap(), &key),
+            visit_all(&test_open(&path).unwrap(), &key),
             vec![row(b"only", b"")],
             "a new reader sees the new file"
         );
@@ -1098,8 +1369,8 @@ mod tests {
     fn mapped_sidecars_are_counted_for_the_life_of_the_mapping() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("7-idx.sidecar");
-        SidecarWriter::write(&path, &sample_entries()).unwrap();
-        let reader = SidecarReader::open(&path).unwrap();
+        test_write(&path, &sample_entries()).unwrap();
+        let reader = test_open(&path).unwrap();
         let clone = reader.clone();
         assert!(crate::metrics::index_sidecar_mapped_files() >= 1);
         assert!(crate::metrics::index_sidecar_mapped_bytes() >= reader.byte_len() as i64);
@@ -1149,9 +1420,9 @@ mod tests {
         let path = dir.path().join("test.sidecar");
 
         let entries = sample_entries();
-        SidecarWriter::write(&path, &entries).unwrap();
+        test_write(&path, &entries).unwrap();
 
-        let reader = SidecarReader::open(&path).unwrap();
+        let reader = test_open(&path).unwrap();
         assert_eq!(reader.entry_count(), 3);
 
         let results = reader.lookup(&IndexKey(b"bob".to_vec())).unwrap();
@@ -1165,9 +1436,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("empty.sidecar");
 
-        SidecarWriter::write(&path, &[]).unwrap();
+        test_write(&path, &[]).unwrap();
 
-        let reader = SidecarReader::open(&path).unwrap();
+        let reader = test_open(&path).unwrap();
         assert_eq!(reader.entry_count(), 0);
         let results = reader.lookup(&IndexKey(b"anything".to_vec())).unwrap();
         assert!(results.is_empty());
@@ -1178,14 +1449,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("corrupt_magic.sidecar");
 
-        SidecarWriter::write(&path, &sample_entries()).unwrap();
+        test_write(&path, &sample_entries()).unwrap();
 
         // Corrupt the magic bytes
         let mut data = std::fs::read(&path).unwrap();
         data[0] = 0xFF;
         std::fs::write(&path, &data).unwrap();
 
-        let result = SidecarReader::open(&path);
+        let result = test_open(&path);
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
         assert!(
@@ -1199,14 +1470,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("corrupt_crc.sidecar");
 
-        SidecarWriter::write(&path, &sample_entries()).unwrap();
+        test_write(&path, &sample_entries()).unwrap();
 
         // Corrupt the entry_count field (byte 5-12) to trigger CRC mismatch
         let mut data = std::fs::read(&path).unwrap();
         data[6] ^= 0xFF;
         std::fs::write(&path, &data).unwrap();
 
-        let result = SidecarReader::open(&path);
+        let result = test_open(&path);
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
         assert!(
@@ -1221,7 +1492,7 @@ mod tests {
         let path = dir.path().join("short.sidecar");
         std::fs::write(&path, [0u8; 10]).unwrap();
 
-        let result = SidecarReader::open(&path);
+        let result = test_open(&path);
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
         assert!(
@@ -1260,8 +1531,8 @@ mod tests {
             ),
         ];
 
-        SidecarWriter::write(&path, &entries).unwrap();
-        let reader = SidecarReader::open(&path).unwrap();
+        test_write(&path, &entries).unwrap();
+        let reader = test_open(&path).unwrap();
 
         // Range query should work correctly since entries are sorted
         let results = reader
@@ -1304,8 +1575,8 @@ mod tests {
             ),
         ];
 
-        SidecarWriter::write(&sidecar_path, &entries).unwrap();
-        let reader = SidecarReader::open(&sidecar_path).unwrap();
+        test_write(&sidecar_path, &entries).unwrap();
+        let reader = test_open(&sidecar_path).unwrap();
 
         // Point lookup
         let results = reader.lookup(&IndexKey(b"beta".to_vec())).unwrap();
@@ -1353,8 +1624,8 @@ mod tests {
             ),
         ];
 
-        SidecarWriter::write(&sidecar_path, &entries).unwrap();
-        let reader = SidecarReader::open(&sidecar_path).unwrap();
+        test_write(&sidecar_path, &entries).unwrap();
+        let reader = test_open(&sidecar_path).unwrap();
 
         let results = reader
             .range(&IndexKey(b"bbb".to_vec()), &IndexKey(b"ccc".to_vec()))
@@ -1386,8 +1657,8 @@ mod tests {
             ),
         ];
 
-        SidecarWriter::write(&sidecar_path, &entries).unwrap();
-        let reader = SidecarReader::open(&sidecar_path).unwrap();
+        test_write(&sidecar_path, &entries).unwrap();
+        let reader = test_open(&sidecar_path).unwrap();
 
         let results = reader
             .range(&IndexKey(b"aaa".to_vec()), &IndexKey(b"zzz".to_vec()))
@@ -1401,19 +1672,19 @@ mod tests {
     fn single_bit_flip_in_header_detected() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("bitflip.sidecar");
-        SidecarWriter::write(&path, &sample_entries()).unwrap();
+        test_write(&path, &sample_entries()).unwrap();
         let mut data = std::fs::read(&path).unwrap();
         data[7] ^= 0x01; // flip one bit in entry_count
         std::fs::write(&path, &data).unwrap();
-        assert!(SidecarReader::open(&path).is_err());
+        assert!(test_open(&path).is_err());
     }
 
     #[test]
     fn valid_sidecar_opens_without_error() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("valid.sidecar");
-        SidecarWriter::write(&path, &sample_entries()).unwrap();
-        assert!(SidecarReader::open(&path).is_ok());
+        test_write(&path, &sample_entries()).unwrap();
+        assert!(test_open(&path).is_ok());
     }
 
     #[test]
@@ -1445,8 +1716,8 @@ mod tests {
             ),
         ];
 
-        SidecarWriter::write(&path, &entries).unwrap();
-        let reader = SidecarReader::open(&path).unwrap();
+        test_write(&path, &entries).unwrap();
+        let reader = test_open(&path).unwrap();
 
         let results = reader.lookup(&IndexKey(b"same".to_vec())).unwrap();
         assert_eq!(results.len(), 2);

@@ -40,7 +40,12 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
 
 - **TCP server** (`server.rs`) — accept loop, per-connection Tokio task, optional
   rustls TLS, per-IP and global connection caps, per-connection in-flight
-  semaphore returning `Overloaded` on saturation, `auth_disabled` resolution.
+  semaphore pausing socket reads on saturation, `auth_disabled` resolution.
+  Responses continue draining while input is paused, releasing capacity without
+  an extra request queue. `max_in_flight_per_connection` must be positive
+  (default 128). Clients can request fail-fast admission with STARTUP
+  `THROW_ON_OVERLOAD=1` (`true` is also accepted). This changes connection
+  admission only; storage/resource errors can still return `Overloaded`.
 - **Frame codec** (`frame.rs`) — `tokio_util::codec` `Framed` decoder/encoder for
   the 9-byte CQL header + body, opcode table, LZ4/Snappy body compression, and a
   custom `STREAMING_FLAG` (bit 0x10) for SUBSCRIBE response frames.
@@ -557,3 +562,29 @@ in prerequisite PR #699. Non-ascending partitions currently materialize the
 whole partition to reorder rows, and resumed pages re-read their partition.
 Reverse storage reads and index-path ordering remain follow-ups; this candidate
 does not claim zero-allocation or bounded-memory DESC scans.
+
+
+### Prepared SELECT storage-layout reuse
+
+Prepared EXECUTE shares immutable partition/clustering column indices, storage-to-table
+mappings and full column-name arrays through `Arc`. Entries require the same schema
+snapshot identity and resolved keyspace/table; a schema publication makes old entries
+ineligible. Old borrowers can finish using their immutable arrays. Authorization,
+bind values and partition reads still run for every execution. No row results are
+memoized. Result type resolution and projection-vector construction still occur per
+request; this is not an allocation-free query path.
+
+The configured prepared-cache approximate byte weight is divided 75% for AST plans
+and 25% for storage layouts. Layout weights include vector/string capacity. These
+Moka eviction limits are cache weights, not a hard process RSS limit; active Arc
+borrowers can outlive eviction. A controlled mixed-CQL A/B test found no adaptive throughput improvement; this cache is not a validated throughput optimization.
+
+## Scored full-text search (2026-12-06)
+
+`SELECT id, fts_score(body) FROM t WHERE body = fts_match('query') LIMIT k`
+projects the engine BM25 score as a `double`. LIMIT queries return rows in
+BM25 order (score desc, doc key asc) and apply the LIMIT after post-filtering.
+A no-LIMIT `fts_score()` query materializes the complete scored match set;
+key-only no-LIMIT queries keep the bounded streaming path. `fts_score()` is
+rejected without an `fts_match` predicate. The parser does not accept
+`SELECT *, fts_score(...)`; project columns explicitly.

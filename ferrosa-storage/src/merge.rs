@@ -17,6 +17,7 @@
 //! - **Row-level deletion:** When merging two versions of the same row, the
 //!   newer deletion timestamp wins.
 
+use ferrosa_common::ClusteringComparator;
 use ferrosa_sstable::types::{DeletionTime, Partition, Row};
 use std::sync::Arc;
 
@@ -26,21 +27,32 @@ use std::sync::Arc;
 /// cell-level last-write-wins, resolves deletions, and produces a single
 /// consistent partition view.
 ///
+/// Rows are ordered by `order`, the table's clustering comparator
+/// (t_8f93be9a); every source must already be in that order or be folded by
+/// it.
+///
 /// # Panics
 ///
 /// Panics if `sources` is empty.
-pub fn merge_partitions(sources: Vec<Partition>) -> Partition {
-    merge_partition_metadata(sources, true)
+pub fn merge_partitions(sources: Vec<Partition>, order: &ClusteringComparator) -> Partition {
+    merge_partition_metadata(sources, true, order)
 }
 
 /// Merge projection metadata without discarding cells or clustering cursors
 /// covered by tombstones. Callers must apply their own visibility rules; this
 /// is not a logical query result. Input pages remain bounded by the store.
-pub(crate) fn merge_projection_metadata(sources: Vec<Partition>) -> Partition {
-    merge_partition_metadata(sources, false)
+pub(crate) fn merge_projection_metadata(
+    sources: Vec<Partition>,
+    order: &ClusteringComparator,
+) -> Partition {
+    merge_partition_metadata(sources, false, order)
 }
 
-fn merge_partition_metadata(sources: Vec<Partition>, suppress_deletions: bool) -> Partition {
+fn merge_partition_metadata(
+    sources: Vec<Partition>,
+    suppress_deletions: bool,
+    order: &ClusteringComparator,
+) -> Partition {
     assert!(
         !sources.is_empty(),
         "merge_partitions requires at least one source"
@@ -80,7 +92,7 @@ fn merge_partition_metadata(sources: Vec<Partition>, suppress_deletions: bool) -
         all_rows.extend(source.rows);
     }
 
-    sort_and_fold_rows(&mut all_rows);
+    sort_and_fold_rows(&mut all_rows, order);
 
     let mut result = Partition {
         key: result_key,
@@ -107,8 +119,8 @@ fn merge_partition_metadata(sources: Vec<Partition>, suppress_deletions: bool) -
 /// the source's own `Arc`. Folding two versions is a genuine mutation, so the
 /// surviving row is copied on write only if another owner (the memtable, a
 /// reader) still holds it.
-fn sort_and_fold_rows(rows: &mut Vec<Arc<Row>>) {
-    rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+fn sort_and_fold_rows(rows: &mut Vec<Arc<Row>>, order: &ClusteringComparator) {
+    rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
     rows.dedup_by(|later, earlier| {
         if later.clustering != earlier.clustering {
             return false;
@@ -131,14 +143,14 @@ fn sort_and_fold_rows(rows: &mut Vec<Arc<Row>>) {
 /// `is_sorted_by` guard makes it a cheap O(n) check (no reorder) for the common
 /// already-sorted case — including every multi-source `merge_partitions` output,
 /// which is already sorted.
-pub fn ensure_partition_rows_sorted(partition: &mut Partition) {
+pub fn ensure_partition_rows_sorted(partition: &mut Partition, order: &ClusteringComparator) {
     if partition
         .rows
-        .is_sorted_by(|a, b| a.clustering <= b.clustering)
+        .is_sorted_by(|a, b| order.compare(&a.clustering, &b.clustering).is_le())
     {
         return;
     }
-    sort_and_fold_rows(&mut partition.rows);
+    sort_and_fold_rows(&mut partition.rows, order);
 }
 
 /// Merge two rows with the same clustering key using cell-level LWW.
@@ -289,6 +301,11 @@ pub fn reclaim_covers_table(partition: &mut Partition, table_delete: DeletionTim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests' keys are opaque bytes: order them as a blob column.
+    fn test_order() -> ClusteringComparator {
+        ClusteringComparator::from_types(["blob"])
+    }
     use ferrosa_common::cell::CellValue;
     use ferrosa_common::key::{DecoratedKey, PartitionKey};
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo};
@@ -433,7 +450,7 @@ mod tests {
                 make_row_with_clustering(b"c4", vec![make_cell(0, b"v", 4)], 4),
             ],
         );
-        let mut merged = merge_partitions(vec![misordered]);
+        let mut merged = merge_partitions(vec![misordered], &test_order());
         let before: Vec<Vec<u8>> = merged.rows.iter().map(|r| r.clustering.clone()).collect();
         assert_eq!(
             before,
@@ -447,7 +464,7 @@ mod tests {
             "precondition: merge_partitions leaves the single source unsorted"
         );
 
-        ensure_partition_rows_sorted(&mut merged);
+        ensure_partition_rows_sorted(&mut merged, &test_order());
         let after: Vec<Vec<u8>> = merged.rows.iter().map(|r| r.clustering.clone()).collect();
         assert_eq!(
             after,
@@ -462,7 +479,7 @@ mod tests {
         );
 
         // Idempotent: a second call changes nothing.
-        ensure_partition_rows_sorted(&mut merged);
+        ensure_partition_rows_sorted(&mut merged, &test_order());
         let again: Vec<Vec<u8>> = merged.rows.iter().map(|r| r.clustering.clone()).collect();
         assert_eq!(again, after, "re-sorting already-sorted rows is a no-op");
     }
@@ -477,7 +494,7 @@ mod tests {
                 1000,
             )],
         );
-        let merged = merge_partitions(vec![p.clone()]);
+        let merged = merge_partitions(vec![p.clone()], &test_order());
         assert_eq!(merged.rows.len(), 1);
         assert_eq!(merged.rows[0].cells.len(), 1);
         assert_eq!(merged.rows[0].cells[0].1.timestamp, 1000);
@@ -562,7 +579,7 @@ mod tests {
                 2000,
             )],
         );
-        let merged = merge_partitions(vec![p1, p2]);
+        let merged = merge_partitions(vec![p1, p2], &test_order());
         assert_eq!(merged.rows.len(), 1);
         assert_eq!(merged.rows[0].cells.len(), 1);
         assert_eq!(
@@ -591,8 +608,8 @@ mod tests {
             )],
         );
 
-        let merged_ab = merge_partitions(vec![p1.clone(), p2.clone()]);
-        let merged_ba = merge_partitions(vec![p2, p1]);
+        let merged_ab = merge_partitions(vec![p1.clone(), p2.clone()], &test_order());
+        let merged_ba = merge_partitions(vec![p2, p1], &test_order());
 
         assert_eq!(
             merged_ab.rows[0].cells[0].1.value,
@@ -622,7 +639,7 @@ mod tests {
                 2000,
             )],
         );
-        let merged = merge_partitions(vec![p1, p2]);
+        let merged = merge_partitions(vec![p1, p2], &test_order());
         assert_eq!(merged.rows.len(), 2);
         assert_eq!(merged.rows[0].clustering, b"c1");
         assert_eq!(merged.rows[1].clustering, b"c2");
@@ -646,7 +663,7 @@ mod tests {
                 2000,
             )],
         );
-        let merged = merge_partitions(vec![p1, p2]);
+        let merged = merge_partitions(vec![p1, p2], &test_order());
         assert_eq!(merged.rows.len(), 1);
         assert_eq!(merged.rows[0].cells.len(), 2);
         assert_eq!(merged.rows[0].cells[0].0, 0);
@@ -672,7 +689,7 @@ mod tests {
                 primary_key_liveness: LivenessInfo::NONE,
             }],
         );
-        let merged = merge_partitions(vec![p1, p2]);
+        let merged = merge_partitions(vec![p1, p2], &test_order());
         assert_eq!(merged.rows.len(), 1);
         assert!(
             merged.rows[0].cells.is_empty(),
@@ -690,7 +707,7 @@ mod tests {
             ],
         );
         p.deletion = DeletionTime::new(2000, 100);
-        let merged = merge_partitions(vec![p]);
+        let merged = merge_partitions(vec![p], &test_order());
         assert!(merged.rows.is_empty(), "all rows should be suppressed");
     }
 
@@ -704,7 +721,7 @@ mod tests {
             ],
         );
         p.deletion = DeletionTime::new(2000, 100);
-        let merged = merge_partitions(vec![p]);
+        let merged = merge_partitions(vec![p], &test_order());
         assert_eq!(merged.rows.len(), 1);
         assert_eq!(merged.rows[0].clustering, b"c2");
     }
@@ -720,7 +737,7 @@ mod tests {
         });
         let p2 = make_partition("k1", vec![]);
 
-        let merged = merge_partitions(vec![p1, p2]);
+        let merged = merge_partitions(vec![p1, p2], &test_order());
         assert!(merged.static_row.is_some());
         assert_eq!(merged.static_row.as_ref().unwrap().cells.len(), 1);
     }
@@ -743,7 +760,7 @@ mod tests {
             primary_key_liveness: LivenessInfo::NONE,
         });
 
-        let merged = merge_partitions(vec![p1, p2]);
+        let merged = merge_partitions(vec![p1, p2], &test_order());
         assert!(merged.static_row.is_some());
         let static_row = merged.static_row.as_ref().unwrap();
         assert_eq!(static_row.cells.len(), 1);
@@ -756,6 +773,6 @@ mod tests {
     #[test]
     #[should_panic(expected = "merge_partitions requires at least one source")]
     fn empty_inputs() {
-        merge_partitions(vec![]);
+        merge_partitions(vec![], &test_order());
     }
 }

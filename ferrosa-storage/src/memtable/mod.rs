@@ -569,6 +569,33 @@ pub(crate) fn expand_collection_blobs_in_place(
     Ok(true)
 }
 
+/// Expand a compaction-owned regular row without manufacturing shared ownership.
+/// Static rows are handled once by the partition's begin step. Normal scalar
+/// and already-expanded collection rows return without allocating or mutating.
+pub(crate) fn expand_owned_regular_row_collection_blobs_in_place(
+    row: &mut Row,
+    partition: &Partition,
+    header: &ferrosa_sstable::statistics::SerializationHeader,
+    table: &str,
+) -> Result<bool> {
+    let type_at = |idx| header_collection_type(&header.regular_columns, idx);
+    if !header.complex_collections || !row_has_collection_blob(row, &type_at) {
+        return Ok(false);
+    }
+    let indices = expand_row_collection_blobs(row, type_at).map_err(|e| {
+        Error::InvalidData(format!(
+            "{table}: whole-value collection cell in partition key={:?} cannot be expanded \
+             for a complex-framed SSTable: {e}",
+            String::from_utf8_lossy(partition.key.key.as_bytes())
+        ))
+    })?;
+    record_blob_expansions(
+        table,
+        header_column_names(&header.regular_columns, &indices),
+    );
+    Ok(true)
+}
+
 /// Count whole-value collection cells rewritten into elements and WARN on
 /// the first one per (table, column) in this process. Every expansion site
 /// (writer boundary, commit-log replay, memtable merge) reports here, so no

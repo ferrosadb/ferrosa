@@ -237,3 +237,10 @@ vector codec beyond a couple of unit cases.
 - [Architecture overview](specs/overview.md) — module map, the four API surfaces, data flow, invariants
 - [FMEA / known issues](specs/fmea.md) — failure modes + gaps, RPN-ranked
 - [Roadmap](specs/roadmap.md) — Now / Next / Later
+
+## Scored full-text ranking (2026-12-06)
+
+`FullTextIndexReader::search` returns BM25 hits in a deterministic total order:
+score descending, then doc key ascending. Equal-score hits are therefore stable
+across processes and index layouts. `search_top_k` and the streaming top-k path
+already use the same ordering.

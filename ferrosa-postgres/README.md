@@ -30,8 +30,8 @@ register, exact-key predicate/phantom, and write-skew histories. Its single-repl
 schedule checks history validity and convergence on the active quorum; it does
 not establish post-resume catch-up for the paused replica or mixed
 CQL/PostgreSQL serializability.
-Other query gaps include `ON CONFLICT`, `UPDATE`/`DELETE … RETURNING`, and
-`= ANY($N)` / IN-lists.
+Other query gaps include `UPDATE`/`DELETE … RETURNING` and `= ANY($N)` / IN-lists.
+`INSERT … ON CONFLICT` is supported; see below.
 
 ## Scan and count ownership
 
@@ -44,6 +44,31 @@ constant time. Inline keys enlarge hash-set entries; end-to-end gains for this
 latest change have not yet been measured.
 
 ## What's implemented
+
+- **`interval` (OID 1186):** text parameters (OID 25 under `$1::interval`, or 1186)
+  and binary 1186 (interval_send's micros/days/months); results in text
+  (`IntervalStyle = postgres`) and binary. Value-only: no interval column. Stored row
+  changes carry it as `PgMvccValue.intervalValue` (`ferrosa-net` envelope).
+  `tests/pg_interval_wire.rs`.
+
+- **`timestamptz` columns (OID 1184), casts in `INSERT ... VALUES`, timestamp text
+  input (t_59df79e5).** `CREATE TABLE t (at timestamptz)` (also `timestamp with time
+  zone`, and `ALTER TABLE ... ADD COLUMN`) stores a CQL `timestamp` cell and records the
+  table extension `pg.column_type.<col> = timestamptz` (`pg_types::COLUMN_TYPE_PREFIX`).
+  Every place that types a table column applies it through
+  `pg_types::table_column_type` (scan schema, RowDescription, RETURNING, parameter
+  inference, `pg_attribute`, CHECK relations, trigger records), so the column is OID
+  1184 in text (`2024-01-01 00:00:00+00`) and binary; a `timestamp` column stays 1114.
+  `DROP COLUMN` clears the marker; `ALTER COLUMN TYPE` between the two is refused (a
+  type change), and `timestamptz[]` is refused `0A000` (no array mapping). A VALUES item
+  takes postfix casts (`$4::timestamp`, `'...'::date::timestamptz`) to any type the
+  engine's general cast implements; the front end applies them with
+  `ferrosa_sql::cast_value`, the same conversion as a cast in a query, and a cast `$n`
+  is typed by its cast (PostgreSQL's rule). A cast to an unknown type is `0A000` at
+  parse. Text written to a `timestamp` column parses as UTC; text written to a
+  `timestamptz` column applies its zone offset (`query::column_value_to_cql`). An
+  offset written to a `timestamp` column is refused `0A000` (PostgreSQL discards it);
+  malformed text is `22007`. Cells keep whole milliseconds. `tests/pg_timestamptz.rs`.
 
 - **Wire protocol (v3)** — startup, the sans-IO [`Connection`] phase machine
   (`AwaitingStartup → [AwaitingTls →] Authenticating → Ready → Closed`), and
@@ -116,8 +141,33 @@ latest change have not yet been measured.
   RETURNING col,…` / `RETURNING *` echoes the just-written values as a `DataRow`
   (built in-memory — no storage read-back), exactly what Ecto needs to recover a
   generated/echoed key. RETURNING rows honor the portal's result formats (binary
-  works). `UPDATE`/`DELETE … RETURNING`, `ON CONFLICT`, and `= ANY($N)` are
-  **not yet supported** and fail loud (`0A000`/parse error), never silently.
+  works). `UPDATE`/`DELETE … RETURNING` and `= ANY($N)` are **not yet supported**
+  and fail loud (`0A000`/parse error), never silently.
+- **`INSERT … ON CONFLICT` (pg-mbx-cache-sql items 8, 9)** — `[(key cols)] DO NOTHING`
+  and `(key cols) DO UPDATE SET col = <expr>, …`. The target must be exactly the primary
+  key (`42P10`); `DO UPDATE` needs one (`42601`). Each proposed row takes its writer
+  stripe, then reads the existing row with `read_current_row_for_update`, so the read
+  joins the serializable read set. `DO NOTHING` skips a row whose key exists or was
+  claimed earlier in the statement; `DO UPDATE` evaluates its SET list with ferrosa-sql's
+  general expression evaluator (`compile_conflict_update`, compiled once per statement:
+  `CASE`, function calls such as `now()`, `$n`, arithmetic), with `excluded.col` reading
+  the proposed row and unqualified or table-qualified columns the existing row, then
+  writes the values through the UPDATE path; a second proposed row for one key is
+  `21000`. A `$n` used only in `DO UPDATE SET` is counted in `ParameterDescription` and
+  typed by its use (mbx-cache's `CASE WHEN $5` is `bool`). The tag counts inserted plus
+  updated rows; `RETURNING` reports those rows only. Refused: `ON CONSTRAINT`, a
+  `WHERE` on the target or the update, and tables with triggers (`0A000`). Model
+  `specs/lean4/Ferrosa/Sql/Upsert.lean`; tests `tests/pg_on_conflict.rs`. A plain
+  INSERT of an existing key still overwrites it (no `23505`).
+- **`(VALUES …)` and `UNNEST(…) [WITH ORDINALITY]` as FROM items (items 5, 6)** — parsed
+  and run by ferrosa-sql's general planner. Over the wire, mbx-cache's own statements work
+  (`tests/pg_from_rows.rs`):
+  - the correlated sweep `DELETE … WHERE EXISTS (SELECT 1 FROM (VALUES (results.result
+    -> 'metadata'), …) AS referenced(digest) … NOT EXISTS (…))`;
+  - the UNNEST-to-table join;
+  - `UPDATE … FROM UNNEST(…)`;
+  - a correlated scalar subquery over UNNEST.
+  Array parameters arrive as `text[]` / `int8[]` binds.
 - **Corrupt stored cells fail the query (t_cf7ca2cc)** — the shared row bridge
   returns `RowDecodeError`; the streaming scan records a failure naming
   `keyspace.table` and the column, so the client gets an error rather than a NULL
@@ -948,8 +998,14 @@ Key columns are NOT NULL by construction.
   for a write path (enum labels, `NOT NULL`, CHECKs) on the complete, typed new row.
 - **SET UNLOGGED** is recorded (`pg.unlogged`), not applied: the table stays durable, which
   is stronger than requested. `DROP CONSTRAINT` of a key or foreign key is `0A000`.
-- A `CHECK` written inside `CREATE TABLE` is still refused by name (`0A000`); Oban adds its
-  checks with `ALTER TABLE`.
+- An inline `CHECK` in `CREATE TABLE` (column or table level) becomes the same
+  `pg.check.<name>` constraint `ADD CHECK` records, enforced on INSERT and UPDATE with
+  `23514` (`ddl::inline_check_extensions`). Unnamed ones get PostgreSQL's names:
+  `<table>_<col>_check` when the expression reads one column, else `<table>_check`,
+  numbered when taken. An unknown column is `42703`, a duplicate name `42710`.
+  Identifiers are not truncated to PostgreSQL's 63 bytes. `ADD COLUMN ... CHECK` is
+  refused; add the column, then `ADD CHECK`. Tests: `inline_check_constraints_are_enforced`,
+  `unnamed_table_checks_get_distinct_names` (`tests/pg_oban_ddl.rs`).
 
 ### `CREATE INDEX` / `DROP INDEX` (`pg_index`)
 
@@ -970,7 +1026,10 @@ yet projected into `pg_class`/`pg_index`. Both statements are transactional DDL.
 one-dimensional array columns stored as a **frozen** CQL list, so the array is one cell and
 an empty array (`'{}'`) stays distinct from NULL. Input: PostgreSQL's array text form
 (`'{a,"b c"}'`, quoted elements, backslash escapes) for literals and text parameters, and
-`array_recv`'s binary form for `text[]`/`jsonb[]` parameters (OIDs 1009/3807). Output is
+`array_recv`'s binary form for `text[]`/`jsonb[]` parameters (OIDs 1009/3807). `int8[]`
+parameters (OID 1016) decode in both formats straight to a `bigint` array, NULL elements
+kept (a value, not a stored column); a binary array of another element type under 1016 is
+`42804` (`tests/pg_int8_array_wire.rs`). Output is
 W1's `array_out`/`array_send`; the binary header carries the column's element OID even for
 an empty array. Refused, never substituted: a NULL element (`0A000` — a CQL list cannot
 hold NULL), a multi-dimensional or size-bounded array type (`0A000`), a malformed literal
@@ -1031,9 +1090,10 @@ Clock SELECT results advertise `timestamptz` (OID 1184), with UTC text (`+00`) a
 PostgreSQL-epoch binary microseconds. Assignment to a `timestamp` column uses UTC
 and RETURNING retains OID 1114. The SQL column type distinguishes the two temporal
 types; both use the existing microsecond value representation. Persisted CQL
-`timestamp` cells still have millisecond precision. `timestamptz` table DDL,
-non-UTC session timezone conversion, precision arguments, and other clock
-functions remain unsupported. Unknown functions fail loudly.
+`timestamp` cells still have millisecond precision. `timestamptz` table columns are
+supported (t_59df79e5, see "What's implemented"). Non-UTC session timezone
+conversion, precision arguments, and other clock functions remain unsupported.
+Unknown functions fail loudly.
 
 
 ### PostgreSQL table incarnation isolation (2026-10-26)
@@ -1144,6 +1204,42 @@ Unfiltered `COUNT(*)` on tables with one partition-key column and no clustering/
 Scans consume each owned storage partition through the row bridge, retaining text/blob payload backing in CQL and SQL values. Own writes and MVCC images remain immutable value owners; cloning a text/blob value shares its payload. The direct row encoder borrows these values while appending protocol bytes to its reusable output buffer. The per-row bounded producer channel, MVCC key tracking, storage reconciliation and final wire serialization still have costs; this ownership change does not claim those waits or all scan bottlenecks are eliminated.
 
 The PostgreSQL consumer pulls owned rows lazily from `OwnedPartitionRows`, without collecting a second decoded partition buffer. A decoding failure terminates the iterator and records a statement failure; a streamed prefix never becomes a successful truncated result.
+
+## Session-level advisory locks
+
+`SELECT pg_advisory_lock(k)`, `pg_try_advisory_lock(k)` and `pg_advisory_unlock(k)` with one
+`bigint` key (a literal or `$n`, bound as `int8`) and an optional alias. This is the shape
+sqlx's migrator uses. Both protocols are supported, and the column is described as
+PostgreSQL does (`void` for the lock, `bool` for the try and the unlock).
+`src/advisory.rs`; model `specs/lean4/Ferrosa/Sql/AdvisoryLock.lean`.
+
+- One table per node (`AdvisoryHub`, owned by `procedural::Procedural`). Holds are
+  re-entrant: n locks need n unlocks. A disconnect releases every key the session holds.
+- `pg_advisory_lock` waits for the key. A wait that would close a wait-for cycle is refused
+  with `40P01`. A session may hold up to `FERROSA_PG_ADVISORY_LOCKS_PER_SESSION` distinct keys
+  (default 4096; `53200` beyond, like PostgreSQL's `max_locks_per_transaction`). A value
+  that is not a positive whole number stops the node at startup rather than falling back.
+- Unlocking a key the session does not hold returns `false`. PostgreSQL also sends a
+  WARNING; here it is logged instead.
+- **Cluster (t_b2d244ba):** a cluster node configured with
+  `Procedural::with_cluster_advisory` keeps the lock table cluster-wide
+  (`src/advisory_cluster.rs`; model `specs/lean4/Ferrosa/Sql/ClusterAdvisoryLock.lean`).
+  - Every change is a compare-and-set on one row of a linearizable store. The `ferrosa`
+    binary's store (`ferrosa/src/advisory_store.rs`) uses Accord conditional writes on the
+    `ferrosa_pg_advisory` keyspace (RF 3).
+  - Each node renews a liveness row every second. A node that cannot complete a renewal
+    within 5 s of starting one **fences**: its lock-holding connections are closed with
+    FATAL `57P01`, and the next use starts a new incarnation.
+  - Another node takes a silent node's keys only after 20 s without a renewal, and only by
+    first marking that node's incarnation dead.
+  - `ClusterTiming::new` refuses timings without `fence * 3 < takeover`. The Lean theorem
+    `fence_before_takeover` shows that fencing then precedes takeover. This needs no
+    synchronized clocks, only clocks whose rates differ by less than a factor of three.
+  - A cluster node without a configured store still refuses lock/try with `0A000`.
+  - Not provided on a cluster node: deadlock detection (a cycle waits until a session
+    ends). Also open: the commit-after-fence window in `specs/fmea.md`.
+- Not built: the two-key forms, `_shared` locks, and transaction-level
+  `pg_advisory_xact_lock`. These fall to the general grammar, which refuses the function.
 
 ## PL/pgSQL, triggers and LISTEN/NOTIFY (D13)
 

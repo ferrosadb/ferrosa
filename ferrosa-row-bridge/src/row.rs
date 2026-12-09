@@ -809,6 +809,24 @@ pub fn encode_clustering(values: &[CqlValue]) -> Vec<u8> {
     buf
 }
 
+/// The stored local deletion time for a TTL write: the write's wall-clock second,
+/// rounded **up**, plus the TTL.
+///
+/// The field is whole seconds and readers expire at `now_secs >=
+/// local_deletion_time`, so flooring it lets a `USING TTL 1` write at `X.999` be
+/// deleted at `X + 1` — a millisecond of life, which is how the go driver smoke
+/// test lost its row between the INSERT and the SELECT. Rounding up serves
+/// `[ttl, ttl + 1)` seconds: never shorter than the caller asked for.
+pub fn ttl_local_deletion_time(ttl_secs: i32) -> i32 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let now_secs = now
+        .as_secs()
+        .saturating_add(u64::from(now.subsec_nanos() > 0));
+    i32::try_from(now_secs.saturating_add(ttl_secs as u64)).unwrap_or(i32::MAX)
+}
+
 /// Build a storage [`Row`] from non-key column values + clustering values.
 ///
 /// - `column_values`: `(storage_column_index, value)` for non-key columns.
@@ -838,15 +856,12 @@ pub fn build_row(
             }
             let encoded = encode_value(val);
             let cell = match ttl {
-                Some(ttl_secs) => {
-                    let now_secs = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs();
-                    let local_deletion_time =
-                        i32::try_from(now_secs.saturating_add(ttl_secs as u64)).unwrap_or(i32::MAX);
-                    CellValue::expiring(encoded, timestamp, ttl_secs, local_deletion_time)
-                }
+                Some(ttl_secs) => CellValue::expiring(
+                    encoded,
+                    timestamp,
+                    ttl_secs,
+                    ttl_local_deletion_time(ttl_secs),
+                ),
                 None => CellValue::live(encoded, timestamp),
             };
             (*idx, cell)
@@ -856,13 +871,7 @@ pub fn build_row(
 
     let primary_key_liveness = match ttl {
         Some(ttl_secs) => {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            let local_deletion_time =
-                i32::try_from(now_secs.saturating_add(ttl_secs as u64)).unwrap_or(i32::MAX);
-            LivenessInfo::with_ttl(timestamp, ttl_secs, local_deletion_time)
+            LivenessInfo::with_ttl(timestamp, ttl_secs, ttl_local_deletion_time(ttl_secs))
         }
         None => LivenessInfo::with_timestamp(timestamp),
     };
@@ -924,6 +933,19 @@ mod tests {
     use super::*;
     use crate::codec::encode_value;
     use crate::collection::{build_collection_cells, CollectionOp};
+
+    /// The write second must never be the deletion second: a `USING TTL 1` write
+    /// that lands at `X.999` still has to be readable at `X+1.001`.
+    #[test]
+    fn ttl_is_never_served_shorter_than_requested() {
+        let ldt = ttl_local_deletion_time(1);
+        let one_second_on = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 1) as i32;
+        assert!(!ldt_is_expired(ldt, one_second_on));
+    }
 
     fn single_row_partition(cells: Vec<(u16, CellValue)>) -> Partition {
         let dk = DecoratedKey::new(PartitionKey::new(encode_value(&CqlValue::Int(1))));

@@ -30,6 +30,17 @@ pub struct TransactionWrite {
     pub mutation: Vec<u8>,
 }
 
+/// The `keyspace` a CQL transaction's snapshot was taken in.
+///
+/// `commit_with_reads` has no keyspace parameter, but the snapshot has to be
+/// taken under one: `begin_postgres_snapshot` publishes a barrier that ORDERS
+/// the snapshot in Accord, and an order without a keyspace/routing key cannot
+/// be placed. CQL `BEGIN TRANSACTION` is not scoped to a keyspace (one
+/// transaction may touch several), so the barrier is taken in this sentinel
+/// keyspace instead of any user keyspace. It is a marker, never data: nothing
+/// reads or writes a table under it.
+pub const CQL_SNAPSHOT_KEYSPACE: &str = "\0ferrosa:cql:txn";
+
 /// One buffered read in a transaction: the partition key and the keyspace/table
 /// it targets. Evaluated at the transaction's agreed commit timestamp so the
 /// returned rows are part of the same atomic transaction as the writes.
@@ -417,7 +428,9 @@ pub trait TransactionCommitter: Send + Sync {
         &self,
         writes: Vec<TransactionWrite>,
         reads: Vec<TransactionRead>,
+        snapshot_ts: Option<Timestamp>,
     ) -> Result<(CommitOutcome, CommitReads), CommitError> {
+        let _ = snapshot_ts;
         if !reads.is_empty() {
             return Err(CommitError {
                 reason: format!(
@@ -539,6 +552,7 @@ impl TransactionCommitter for MockTransactionCommitter {
         &self,
         writes: Vec<TransactionWrite>,
         reads: Vec<TransactionRead>,
+        _snapshot_ts: Option<Timestamp>,
     ) -> Result<(CommitOutcome, CommitReads), CommitError> {
         self.read.lock().expect("committer mutex").push(reads);
         let outcome = self.commit(writes).await?;
@@ -588,7 +602,7 @@ mod tests {
     async fn default_commit_with_reads_accepts_empty_read_set() {
         let committer = WriteOnlyCommitter;
         let (outcome, reads) = committer
-            .commit_with_reads(vec![write("ks", b"a")], Vec::new())
+            .commit_with_reads(vec![write("ks", b"a")], Vec::new(), None)
             .await
             .expect("empty read-set must commit through the default impl");
         assert_eq!(outcome, CommitOutcome::Committed);
@@ -603,7 +617,7 @@ mod tests {
     async fn default_commit_with_reads_rejects_staged_reads_loudly() {
         let committer = WriteOnlyCommitter;
         let err = committer
-            .commit_with_reads(vec![write("ks", b"a")], vec![read("ks", "t", b"a")])
+            .commit_with_reads(vec![write("ks", b"a")], vec![read("ks", "t", b"a")], None)
             .await
             .expect_err("non-empty read-set against the default impl must fail loud");
         assert!(
@@ -620,7 +634,7 @@ mod tests {
         let reads = vec![read("ks", "t", b"a"), read("ks", "t", b"b")];
 
         let (outcome, got) = committer
-            .commit_with_reads(vec![write("ks", b"a")], reads.clone())
+            .commit_with_reads(vec![write("ks", b"a")], reads.clone(), None)
             .await
             .expect("commit_with_reads");
 

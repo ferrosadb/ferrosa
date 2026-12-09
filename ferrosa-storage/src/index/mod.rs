@@ -7,6 +7,7 @@
 //! `CompactionExecutor`.
 
 pub mod orphan;
+pub mod posting_order;
 pub mod remote_backend;
 pub mod scheduler;
 pub mod sidecar;
@@ -86,6 +87,7 @@ pub mod artifact_manifest;
 pub use artifact_manifest::{
     ArtifactManifestEntry, ArtifactPublishCandidate, QuantizedArtifactCacheKey,
 };
+pub use posting_order::PostingOrder;
 pub use remote_backend::{IndexBackendConfig, RemoteBackend, S3PathResolver};
 pub use scheduler::{
     BuildError, BuildPriority, ClusteringComponentRef, IndexBuildBackend, IndexBuildJob,

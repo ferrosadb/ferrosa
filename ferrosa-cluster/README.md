@@ -974,6 +974,16 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   after PreAccept and return that effective set in AcceptOK; the coordinator
   unions the accepted quorum's dependencies before Commit. This prevents a
   delayed Accept from dropping a conflict discovered during the first round.
+  **The protocol runs detached from its caller (CL-93, t_7f4b2649).**
+  `run_transaction` spawns the protocol on its own task and only awaits its
+  outcome, so a caller that stops waiting (a timeout, a dropped connection, the
+  PostgreSQL advisory-lock renewal at its fence deadline) loses only the reply.
+  Before, dropping the caller's future cancelled the in-flight Commit/Apply sends
+  after the coordinator had committed locally, stranding the transaction
+  `Committed` here and `Accepted` on its peers with nothing left to finish it.
+  A coordinator *crash* mid-protocol still strands it: peer-driven recovery is
+  not wired (`recovery.rs` is unused in production) because only the coordinator
+  holds the write set before Apply.
   **The conflict index is UNBOUNDED — it grows to hold any write-set.**
   A PreAccept registers the transaction under EVERY key in its write-set and is
   all-or-nothing, so a bound here was a hard floor on the largest decidable
@@ -1125,6 +1135,8 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   to pin the criterion: a live quorum commits while one replica is paused, and a
   lost quorum fails promptly naming the quorum.
 - `recovery.rs` — Paxos-style recovery selecting by highest `accepted_ballot`.
+  Exercised by the deterministic scenarios only; no production path drives it yet
+  (see CL-93's residual in `specs/fmea.md`).
 - `transaction_commit.rs` — `AccordTransactionCommitter`: the cluster-side
   implementation of `ferrosa_storage`'s `TransactionCommitter` seam (ADR-021). CQL/
   Postgres `BEGIN`/`COMMIT` buffer DML and call it; it resolves replicas per key
@@ -1501,3 +1513,13 @@ log readers share the controller's recovery admission.
 
 
 Recovery sessions retain a durable pre-effect guard beside each Raft group directory. The guard is armed before an apply group's physical effects and settles once they all complete, so a restart after completed applies replays the un-snapshotted log tail as normal. Only a group interrupted mid-effect, or one whose apply failed or panicked, is an unsafe restart. After an unsafe restart, native startup keeps admission closed, drains that group’s actual state-machine owner, and records the retirement scope plus committed and purged bounds for repair preparation. Repeated peer discovery retains that session rather than reopening its files. Preparation does not authorize data installation, Core replacement, or healthy admission; verified physical-data installation and the corresponding release path remain unfinished.
+
+## Scored full-text search (2026-12-06)
+
+Cluster full-text search has a scored path gated by `CAP_FULLTEXT_SCORED`
+(handshake bit 12). `FulltextSearchScoredRequest`/`Response` (wire types
+`0x6C`/`0x6D`) carry `(doc_key, score)` pairs; the coordinator merges replicas
+by maximum score per doc key, sorts score descending with a doc-key tie-break,
+and applies the global LIMIT. Peers that do not advertise the capability fail
+cleanly instead of receiving an unknown message type. The legacy key-only
+`fulltext_search` API and streaming path remain available.

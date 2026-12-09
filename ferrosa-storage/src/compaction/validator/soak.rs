@@ -64,8 +64,9 @@ fn check(
             "seed {seed}: real compaction output diverged from the oracle"
         ));
     }
+    let order = ferrosa_common::ClusteringComparator::for_schema(&super::corpus::schema());
     for partition in actual {
-        let violations = audit_partition(partition);
+        let violations = audit_partition(partition, &order);
         if !violations.is_empty() {
             return Err(format!("seed {seed}: format violations: {violations:?}"));
         }

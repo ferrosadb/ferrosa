@@ -67,6 +67,25 @@ pub async fn run_supervised(ctx: MaintenanceContext) {
     .await;
 }
 
+/// Spread routine work across nodes, and never replay a burst of missed ticks.
+/// Urgent memory/WAL flush polling deliberately retains its original cadence.
+fn background_interval(
+    engine: &ferrosa_storage::StorageEngine,
+    period: Duration,
+    domain: &str,
+) -> tokio::time::Interval {
+    let offset = engine.maintenance_phase_offset(period, domain);
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + offset, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tracing::info!(
+        domain,
+        offset_micros = offset.as_micros() as u64,
+        period_millis = period.as_millis() as u64,
+        "background maintenance phase"
+    );
+    interval
+}
+
 /// One incarnation of the loop. Never returns on its own; the supervisor
 /// treats a return as a failure.
 async fn run_maintenance_loop(ctx: MaintenanceContext) {
@@ -77,12 +96,14 @@ async fn run_maintenance_loop(ctx: MaintenanceContext) {
         ctx.escalation.clone(),
     );
     let has_s3 = ctx.engine.has_s3();
-    let mut flush_interval = tokio::time::interval(ctx.intervals.flush);
+    let mut flush_interval = background_interval(&ctx.engine, ctx.intervals.flush, "flush-poll");
     let mut urgent_flush_interval = tokio::time::interval(ctx.intervals.urgent_flush);
     let mut urgent_s3_sync_interval = tokio::time::interval(ctx.intervals.urgent_s3_sync);
-    let mut compact_interval = tokio::time::interval(Duration::from_secs(10));
+    let mut compact_interval =
+        background_interval(&ctx.engine, Duration::from_secs(10), "compaction-poll");
     // Persist schema snapshot + flush all memtables to S3 every 30s.
-    let mut schema_sync_interval = tokio::time::interval(Duration::from_secs(30));
+    let mut schema_sync_interval =
+        background_interval(&ctx.engine, Duration::from_secs(30), "schema-sync");
 
     loop {
         ctx.heartbeat.beat();

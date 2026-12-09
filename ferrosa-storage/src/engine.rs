@@ -1167,13 +1167,13 @@ fn sidecar_installer(
     let tables = Arc::clone(tables);
     let pending_uploads = Arc::clone(pending_uploads);
     Arc::new(move |job, index_name, path| {
-        let reader = crate::index::sidecar::SidecarReader::open(path)
-            .map_err(|e| format!("map {}: {e}", path.display()))?;
         let table_id = TableId::new(&job.table.0, &job.table.1);
         let tables = tables.load();
         let state = tables
             .get(&table_id)
             .ok_or_else(|| format!("table {table_id} is not registered"))?;
+        let reader = crate::index::sidecar::SidecarReader::open(path, &state.store.posting_order())
+            .map_err(|e| format!("map {}: {e}", path.display()))?;
         if !state
             .store
             .install_sidecar(&job.sstable_id, index_name, reader)
@@ -1505,6 +1505,7 @@ fn eager_index_build_job(
         clustering_source,
         partition_key_source,
         filter_predicate,
+        clustering_types: store.clustering_types(),
     })
 }
 
@@ -1636,7 +1637,7 @@ impl std::error::Error for TableUnregistrationFailure {
 
 pub struct StorageEngine {
     config: StorageEngineConfig,
-    runtime_tuning: crate::runtime_tuning::StorageRuntimeTuning,
+    runtime_tuning: &'static crate::runtime_tuning::StorageRuntimeTuning,
     write_admission: WriteAdmissionSettings,
     /// Shared with the index scheduler's sidecar installer (t_7ac6b0e3).
     tables: SharedTables,
@@ -1751,6 +1752,7 @@ pub struct StorageEngine {
     /// Set when the write path observes a memtable at/near the flush threshold.
     /// The process maintenance loop consumes this flag to run an urgent flush
     /// outside request handling.
+    maintenance_jitter: crate::maintenance_jitter::MaintenanceJitter,
     flush_requested: AtomicBool,
     /// Cached rate of write-pump resource blocking, sampled at a bounded
     /// cadence so requests do not contend on a process-wide lock.
@@ -1859,6 +1861,9 @@ impl PinState {
 /// Shared as `Arc<TableState>` and never mutated through `&mut`: every field
 /// that changes after registration is atomic or `ArcSwap`-published.
 struct TableState {
+    /// Soft scheduling threshold derived once from node seed and table identity.
+    /// Stored as a scalar so request tasks never hash, allocate, sleep or wait.
+    automatic_flush_threshold_bytes: AtomicU64,
     store: TableStore<FileFlushTarget>,
     /// The table's NVMe pin, if any; see [`PinState`].
     pin: ArcSwap<PinState>,
@@ -1894,6 +1899,57 @@ struct TableState {
     /// deliberately never stamp it: they touch every table and would make
     /// everything look hot. Lock-free so the read path pays one relaxed store.
     last_foreground_read_unix_ms: AtomicU64,
+    /// Per-row timestamp watermarks raised by CQL transactions; a plain write
+    /// at or below its row's watermark is refused (ADR-025, CL-90).
+    row_watermarks: Arc<crate::row_watermark::RowWatermarks>,
+}
+
+/// The row watermarks a newly registered table starts with: absent, or, for
+/// a table carrying the "transactional table" advisory, floored at this
+/// node's clock (ADR-025 point 10).
+///
+/// **Restart floor (decided by the stakeholder, 2026-12-05).** Watermarks
+/// live in memory, so a restart forgets every one. Registration runs at boot
+/// before any write is served, so flooring here refuses every plain write
+/// stamped before the boot: a backdated `USING TIMESTAMP`, or a hint or
+/// in-flight write issued before the restart, can then never land under a
+/// commit made before it. A replica copy (repair, streaming) bypasses it
+/// through `write_replica_copy`. This is the one seam that implements it.
+fn row_watermarks_for(
+    table_id: &TableId,
+    schema: &TableSchema,
+) -> Arc<crate::row_watermark::RowWatermarks> {
+    let marks = Arc::new(crate::row_watermark::RowWatermarks::default());
+    if ferrosa_common::schema::has_transaction_advisory(&schema.extensions) {
+        floor_at_clock(table_id, &marks);
+    }
+    marks
+}
+
+/// Raise `marks`' floor to the wall clock in cell-timestamp units
+/// (microseconds), the clock that stamps server-side writes, and log it.
+fn floor_at_clock(table_id: &TableId, marks: &crate::row_watermark::RowWatermarks) {
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |since| {
+            i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
+        });
+    marks.raise_floor(now_us);
+    tracing::info!(
+        table = %table_id,
+        floor_us = now_us,
+        "transactional table advisory: row watermarks floored at the clock; a write \
+         stamped at or below it is refused (ADR-025 point 10)"
+    );
+}
+
+/// Whether an atomic batch is held to the row watermarks (ADR-025, CL-90).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watermarks {
+    /// A plain write: refused at or below its row's watermark.
+    Enforce,
+    /// A transaction committer's validated write-set, at its agreed timestamp.
+    AgreedCommit,
 }
 
 #[derive(Clone, Copy)]
@@ -3774,7 +3830,11 @@ impl StorageEngine {
     fn request_flush_if_needed(&self, state: &TableState) {
         let memtable_size = state.store.memtable_size() as u64;
         crate::metrics::observe_memtable_size(memtable_size);
-        if memtable_size >= self.config.flush_threshold_bytes {
+        if memtable_size
+            >= state
+                .automatic_flush_threshold_bytes
+                .load(Ordering::Relaxed)
+        {
             self.request_flush();
         }
     }
@@ -3860,7 +3920,7 @@ impl StorageEngine {
         );
         let engine = Self {
             config,
-            runtime_tuning: *crate::runtime_tuning::storage_runtime_tuning(),
+            runtime_tuning: crate::runtime_tuning::storage_runtime_tuning(),
             write_admission: WriteAdmissionSettings::from_env(),
             pump_rate_sample_at_ns: AtomicU64::new(reference_instant().elapsed().as_nanos() as u64),
             pump_rate_sample_total_ns: AtomicU64::new(
@@ -3915,6 +3975,7 @@ impl StorageEngine {
             s3_sync_requested: AtomicBool::new(false),
             cached_disk_free_bytes: AtomicU64::new(0),
             disk_free_checked_at_ms: AtomicU64::new(u64::MAX),
+            maintenance_jitter: crate::maintenance_jitter::MaintenanceJitter::disabled(),
             flush_requested: AtomicBool::new(false),
             s3_manifest_stats: RwLock::new(HashMap::new()),
             reader_pool,
@@ -4146,7 +4207,7 @@ impl StorageEngine {
         );
         let engine = Self {
             config,
-            runtime_tuning: *crate::runtime_tuning::storage_runtime_tuning(),
+            runtime_tuning: crate::runtime_tuning::storage_runtime_tuning(),
             write_admission: WriteAdmissionSettings::from_env(),
             pump_rate_sample_at_ns: AtomicU64::new(reference_instant().elapsed().as_nanos() as u64),
             pump_rate_sample_total_ns: AtomicU64::new(
@@ -4201,6 +4262,7 @@ impl StorageEngine {
             s3_sync_requested: AtomicBool::new(false),
             cached_disk_free_bytes: AtomicU64::new(0),
             disk_free_checked_at_ms: AtomicU64::new(u64::MAX),
+            maintenance_jitter: crate::maintenance_jitter::MaintenanceJitter::disabled(),
             flush_requested: AtomicBool::new(false),
             s3_manifest_stats: RwLock::new(HashMap::new()),
             reader_pool,
@@ -4452,7 +4514,7 @@ impl StorageEngine {
         );
         let engine = Self {
             config,
-            runtime_tuning: *crate::runtime_tuning::storage_runtime_tuning(),
+            runtime_tuning: crate::runtime_tuning::storage_runtime_tuning(),
             write_admission: WriteAdmissionSettings::from_env(),
             pump_rate_sample_at_ns: AtomicU64::new(reference_instant().elapsed().as_nanos() as u64),
             pump_rate_sample_total_ns: AtomicU64::new(
@@ -4512,6 +4574,7 @@ impl StorageEngine {
             s3_sync_requested: AtomicBool::new(false),
             cached_disk_free_bytes: AtomicU64::new(0),
             disk_free_checked_at_ms: AtomicU64::new(u64::MAX),
+            maintenance_jitter: crate::maintenance_jitter::MaintenanceJitter::disabled(),
             flush_requested: AtomicBool::new(false),
             s3_manifest_stats: RwLock::new(HashMap::new()),
             reader_pool,
@@ -5734,6 +5797,7 @@ impl StorageEngine {
         }
 
         let table_id = TableId::new(&schema.keyspace, &schema.table);
+        let row_watermarks = row_watermarks_for(&table_id, &schema);
         let recovery_incomplete = recovery_status::incomplete(&config.data_dir, &table_id)?;
         let table_dir = config.data_dir.join("sstables").join(table_id.to_string());
 
@@ -5791,6 +5855,7 @@ impl StorageEngine {
                 &table_id.to_string(),
                 Self::startup_sstable_repair_mode(),
                 &mut index_failures,
+                &crate::index::PostingOrder::for_schema(&schema),
             );
 
         let flush_target = FileFlushTarget::new_starting_at(table_dir)?;
@@ -5829,6 +5894,7 @@ impl StorageEngine {
         }
 
         Ok(TableState {
+            automatic_flush_threshold_bytes: AtomicU64::new(config.flush_threshold_bytes),
             store,
             pin: ArcSwap::from_pointee(PinState::default()),
             first_unflushed_write_at_nanos: std::sync::atomic::AtomicI64::new(0),
@@ -5838,6 +5904,7 @@ impl StorageEngine {
             write_pressure_percent: Arc::new(AtomicU64::new(0)),
             in_write_soft_zone: AtomicBool::new(false),
             last_foreground_read_unix_ms: AtomicU64::new(0),
+            row_watermarks,
         })
     }
 
@@ -5900,6 +5967,7 @@ impl StorageEngine {
             indexed_columns,
             Arc::clone(&self.reader_pool),
         )?;
+        self.configure_table_maintenance(&table_id, &state);
 
         // The initial read-side absence check above keeps the common path
         // cheap, but it cannot make registration atomic: another schema replay
@@ -6034,6 +6102,12 @@ impl StorageEngine {
         let _recovery = self.recovery_checkpoint_gate.read();
         let time_series_handle = self.build_time_series_consolidator(table_id, &new_schema)?;
         let state = self.require_table(table_id)?;
+        // This node applying the advisory (ALTER … WITH extensions, replicated
+        // through Raft on a cluster) floors the table here, before the new
+        // schema is published (ADR-025 point 10).
+        if ferrosa_common::schema::has_transaction_advisory(&new_schema.extensions) {
+            floor_at_clock(table_id, &state.row_watermarks);
+        }
         // The old-schema flush and the schema swap are ONE memtable rotation
         // in the store (`flush_and_update_schema`): the frozen memtable is
         // serialized under the schema its rows were written with, and the new
@@ -6966,6 +7040,7 @@ impl StorageEngine {
                             clustering_source: None,
                             partition_key_source: None,
                             filter_predicate: None,
+                            clustering_types: state.store.clustering_types(),
                         };
                         if let Err(e) = scheduler.submit(job) {
                             tracing::error!(%e, index_name, "reload: failed to submit fulltext reindex");
@@ -7288,6 +7363,7 @@ impl StorageEngine {
                     clustering_source: None,
                     partition_key_source: None,
                     filter_predicate: source_filter_predicate,
+                    clustering_types: state.store.clustering_types(),
                 };
                 if let Err(e) = scheduler.submit(job) {
                     tracing::error!(%e, "engine: failed to submit index backfill");
@@ -7361,6 +7437,7 @@ impl StorageEngine {
                     }),
                     partition_key_source: None,
                     filter_predicate: None,
+                    clustering_types: state.store.clustering_types(),
                 };
                 if let Err(e) = scheduler.submit(job) {
                     tracing::error!(%e, "engine: failed to submit clustering index backfill");
@@ -7482,6 +7559,7 @@ impl StorageEngine {
                     total: pk_total,
                 }),
                 filter_predicate: None,
+                clustering_types: state.store.clustering_types(),
             };
             let settled = self
                 .settle_generation(&table_dir, &sst_id)
@@ -7615,6 +7693,7 @@ impl StorageEngine {
         let backend = crate::index::LocalBackend::new(self.config.data_dir.clone());
         let result = crate::index::IndexBuildBackend::build(&backend, job)?;
         let sst_id = &job.sstable_id;
+        let order = state.store.posting_order();
         for (built_index, entries) in &result.sidecar_entries {
             if entries.is_empty() {
                 continue;
@@ -7622,19 +7701,20 @@ impl StorageEngine {
             // Persist, so the backfill survives a restart.
             let path = crate::index::scheduler::sidecar_output_dir(&self.config.data_dir, job)
                 .join(format!("{sst_id}-{built_index}.sidecar"));
-            crate::index::sidecar::SidecarWriter::write(&path, entries).map_err(|e| {
+            crate::index::sidecar::SidecarWriter::write(&path, entries, &order).map_err(|e| {
                 format!(
                     "sidecar for {sst_id} built but could NOT be written to {}: {e}",
                     path.display()
                 )
             })?;
             // And install, so it is usable now.
-            let reader = crate::index::sidecar::SidecarReader::open(&path).map_err(|e| {
-                format!(
-                    "sidecar for {sst_id} at {} cannot be reopened: {e}",
-                    path.display()
-                )
-            })?;
+            let reader =
+                crate::index::sidecar::SidecarReader::open(&path, &order).map_err(|e| {
+                    format!(
+                        "sidecar for {sst_id} at {} cannot be reopened: {e}",
+                        path.display()
+                    )
+                })?;
             if !state.store.install_sidecar(sst_id, built_index, reader) {
                 return Err(format!(
                     "backfilled sidecar for {sst_id} not installed — the SSTable left the \
@@ -8395,7 +8475,7 @@ impl StorageEngine {
         // Keep this pass streaming. Self-heal runs the same smoke test on
         // every unverified generation; materializing a whole SSTable here can
         // turn corruption detection itself into an OOM vector.
-        let mut iter = reader.partitions_iter()?;
+        let mut iter = reader.scan_iter()?;
         let mut previous_key: Option<DecoratedKey> = None;
         let mut saw_real_cell_timestamp = false;
         while let Some((key, _deletion, static_row)) = iter.next_partition_header_only()? {
@@ -8765,6 +8845,8 @@ impl StorageEngine {
             pool_table_key,
             repair_mode,
             &mut index_failures,
+            // These tests' sidecars carry opaque byte keys.
+            &crate::index::PostingOrder::opaque_bytes(),
         )
     }
 
@@ -8778,6 +8860,7 @@ impl StorageEngine {
         pool_table_key: &str,
         repair_mode: StartupSstableRepairMode,
         index_failures: &mut Vec<String>,
+        posting_order: &crate::index::PostingOrder,
     ) -> (
         Vec<crate::store::SstableDescriptor>,
         Vec<SSTableSidecarMap>,
@@ -8920,7 +9003,7 @@ impl StorageEngine {
             let gen_num = crate::store::SstableDescriptor::gen_num_for(&gen_str);
             let pool_key = (pool_table_key.to_string(), gen_num);
             let open_result = reader_pool.get_or_open(pool_key, || {
-                Self::open_sstable_from_dir(&table_dir_owned, &gen_str)
+                Self::open_sstable_for_validation(&table_dir_owned, &gen_str)
             });
             match open_result {
                 Ok(reader) => {
@@ -9026,6 +9109,7 @@ impl StorageEngine {
                         table_dir,
                         gen,
                         index_failures,
+                        posting_order,
                     )));
                     ids.push((gen_str.clone(), sstable_dir));
                 }
@@ -9108,6 +9192,7 @@ impl StorageEngine {
         table_dir: &std::path::Path,
         gen: u64,
         index_failures: &mut Vec<String>,
+        posting_order: &crate::index::PostingOrder,
     ) -> HashMap<String, crate::index::sidecar::SidecarReader> {
         use crate::index::sidecar::SidecarReader;
 
@@ -9147,7 +9232,7 @@ impl StorageEngine {
             if name.starts_with(&sidecar_prefix) && name.ends_with(SIDECAR_SUFFIX) {
                 // Extract index name from "{gen}-{index_name}.sidecar"
                 let index_name = &name[sidecar_prefix.len()..name.len() - SIDECAR_SUFFIX.len()];
-                match SidecarReader::open(&entry.path()) {
+                match SidecarReader::open(&entry.path(), posting_order) {
                     Ok(reader) => {
                         sidecars.insert(index_name.to_string(), reader);
                     }
@@ -10111,6 +10196,19 @@ impl StorageEngine {
             .map(|s| TableSchema::clone(&s.schema()))
     }
 
+    /// The clustering order of `table_id`'s rows (t_8f93be9a): how storage
+    /// and every replica merge order a partition's rows. `None` when the
+    /// engine does not serve the table.
+    pub fn clustering_order(
+        &self,
+        table_id: &TableId,
+    ) -> Option<ferrosa_common::ClusteringComparator> {
+        self.tables
+            .load()
+            .get(table_id)
+            .map(|s| ferrosa_common::ClusteringComparator::for_schema(&s.schema()))
+    }
+
     /// The purge horizon a read digest uses for `table_id`: the `gc_before` second
     /// compaction compares local deletion times against
     /// ([`crate::compaction::purge::PurgePolicy::gc_before`]), taken now.
@@ -10218,7 +10316,7 @@ impl StorageEngine {
                 }
             }
         }
-        let reader = Self::open_sstable_from_dir(table_dir, &gen_str)?;
+        let reader = Self::open_sstable_for_validation(table_dir, &gen_str)?;
         Self::validate_sstable_for_startup_repair(&reader)
     }
 
@@ -10401,6 +10499,7 @@ impl StorageEngine {
                 timestamp,
             );
 
+            let _admitted = self.admit_plain_write(table_id, &mutation.key, timestamp)?;
             // Append to commit log.
             let cl_pos = self.commit_log.append(&mutation)?;
 
@@ -10467,16 +10566,43 @@ impl StorageEngine {
     /// larger than a fresh commit-log segment) fails the whole set before
     /// anything is appended. A staging or decode failure fails loud.
     pub fn write_atomic_batch<S: WriteSetSource>(&self, source: S) -> ferrosa_common::Result<()> {
-        self.write_atomic_batch_inner(source, None)
+        self.write_atomic_batch_inner(source, None, Watermarks::Enforce)
+    }
+
+    /// [`Self::write_atomic_batch`] for a write-set a transaction committer
+    /// already validated and stamped at its agreed commit timestamp. The
+    /// committer raised the rows' watermarks to that very timestamp, so the
+    /// plain-write watermark check would refuse the transaction's own writes;
+    /// it is skipped here and only here (ADR-025, CL-90).
+    pub fn write_committed_transaction<S: WriteSetSource>(
+        &self,
+        source: S,
+    ) -> ferrosa_common::Result<()> {
+        self.write_atomic_batch_inner(source, None, Watermarks::AgreedCommit)
     }
 
     fn write_atomic_batch_inner<S: WriteSetSource>(
         &self,
         source: S,
         record: Option<Mutation>,
+        watermarks: Watermarks,
     ) -> ferrosa_common::Result<()> {
         if source.is_empty_set() {
             return Ok(());
+        }
+        // Admit every plain write against its row watermark before anything is
+        // appended, and hold the admissions until the memtable apply is done:
+        // one guard per mutation of the inbound batch.
+        let mut admitted = Vec::new();
+        if watermarks == Watermarks::Enforce {
+            source.for_each_mutation(&mut |m| {
+                admitted.push(self.admit_plain_write(
+                    &TableId::new(&m.keyspace, &m.table),
+                    &m.key,
+                    m.timestamp,
+                )?);
+                Ok(())
+            })?;
         }
 
         if let Some(record) = &record {
@@ -11148,6 +11274,24 @@ impl StorageEngine {
         query: &str,
         limit: Option<usize>,
     ) -> ferrosa_common::Result<Vec<Vec<u8>>> {
+        Ok(self
+            .fulltext_search_scored(table_id, index_name, query, limit)?
+            .into_iter()
+            .map(|(key, _score)| key)
+            .collect())
+    }
+
+    /// Scored form of [`Self::fulltext_search`]. Returns `(doc_key, BM25 score)`
+    /// pairs ordered by score descending with a deterministic doc-key
+    /// tie-break. Callers that need relevance (e.g. CQL/memory BM25) should use
+    /// this rather than the key-only wrapper.
+    pub fn fulltext_search_scored(
+        &self,
+        table_id: &TableId,
+        index_name: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> ferrosa_common::Result<Vec<(Vec<u8>, f64)>> {
         use ferrosa_index::fulltext::analyzer::default_analyzer;
         use ferrosa_index::fulltext::query::{analyze_query, parse_fts_query};
         use ferrosa_index::fulltext::reader::FullTextIndexReader;
@@ -11318,11 +11462,11 @@ impl StorageEngine {
         }
 
         let mut results: Vec<(Vec<u8>, f64)> = score_map.into_iter().collect();
-        results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         if let Some(k) = limit {
             results.truncate(k);
         }
-        Ok(results.into_iter().map(|(pk, _)| pk).collect())
+        Ok(results)
     }
 
     /// Give up to `budget` of `table_id`'s legacy FTI sidecars a term index
@@ -12606,7 +12750,12 @@ impl StorageEngine {
             .iter()
             .filter(|(table_id, state)| {
                 let memtable_size = state.store.memtable_size();
-                let size_exceeded = memtable_size as u64 >= self.config.flush_threshold_bytes;
+                let size_exceeded = memtable_size as u64
+                    >= state
+                        .automatic_flush_threshold_bytes
+                        .load(Ordering::Relaxed);
+                let urgent_memory_pressure = self.config.memtable_backpressure_bytes > 0
+                    && memtable_size as u64 >= self.config.memtable_backpressure_bytes;
                 let first = state
                     .first_unflushed_write_at_nanos
                     .load(std::sync::atomic::Ordering::Relaxed);
@@ -12614,7 +12763,11 @@ impl StorageEngine {
                     && first > 0
                     && now_nanos.saturating_sub(first) >= max_age_nanos;
                 let pins_retained_wal = self.commit_log.table_pins_retained_wal_pressure(table_id);
-                memtable_size > 0 && (size_exceeded || age_and_volume_exceeded || pins_retained_wal)
+                memtable_size > 0
+                    && (urgent_memory_pressure
+                        || size_exceeded
+                        || age_and_volume_exceeded
+                        || pins_retained_wal)
             })
             .take(self.runtime_tuning.max_automatic_flushes_per_poll)
             .map(|(id, _)| id.clone())
@@ -13791,6 +13944,31 @@ impl StorageEngine {
     ) -> ferrosa_common::Result<
         ferrosa_sstable::reader::SSTableReader<ferrosa_sstable::io::FileReadAt>,
     > {
+        Self::open_sstable_with_index_opener(dir, gen, |path| {
+            ferrosa_sstable::io::FileReadAt::open(path)
+        })
+    }
+
+    fn open_sstable_for_validation(
+        dir: &std::path::Path,
+        gen: &str,
+    ) -> ferrosa_common::Result<
+        ferrosa_sstable::reader::SSTableReader<ferrosa_sstable::io::FileReadAt>,
+    > {
+        Self::open_sstable_with_index_opener(
+            dir,
+            gen,
+            ferrosa_sstable::io::FileReadAt::open_index_for_validation,
+        )
+    }
+
+    fn open_sstable_with_index_opener(
+        dir: &std::path::Path,
+        gen: &str,
+        open_index: impl Fn(&std::path::Path) -> ferrosa_common::Result<ferrosa_sstable::io::FileReadAt>,
+    ) -> ferrosa_common::Result<
+        ferrosa_sstable::reader::SSTableReader<ferrosa_sstable::io::FileReadAt>,
+    > {
         use ferrosa_sstable::io::FileReadAt;
         use ferrosa_sstable::reader::SSTableComponents;
 
@@ -13815,7 +13993,7 @@ impl StorageEngine {
                     dir.display()
                 ))
             })?;
-        let partitions = FileReadAt::open(partitions)?;
+        let partitions = open_index(&partitions)?;
 
         let rows = Self::generation_component_path(dir, gen, "Rows.db").ok_or_else(|| {
             ferrosa_common::Error::InvalidFormat(format!(
@@ -13823,7 +14001,7 @@ impl StorageEngine {
                 dir.display()
             ))
         })?;
-        let rows = FileReadAt::open(rows)?;
+        let rows = open_index(&rows)?;
 
         let filter = Self::generation_component_path(dir, gen, "Filter.db")
             .and_then(|p| std::fs::read(p).ok())
@@ -14821,6 +14999,40 @@ impl StorageEngine {
 
     pub fn take_s3_sync_request(&self) -> bool {
         self.s3_sync_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Attach seeded background dispersion before sharing the engine. Existing
+    /// loaded tables and subsequently registered tables receive the same policy.
+    pub fn with_maintenance_jitter(
+        mut self,
+        policy: crate::maintenance_jitter::MaintenanceJitter,
+    ) -> Self {
+        self.maintenance_jitter = policy;
+        for (table_id, state) in self.tables.load().iter() {
+            self.configure_table_maintenance(table_id, state);
+        }
+        self
+    }
+
+    fn configure_table_maintenance(&self, table_id: &TableId, state: &TableState) {
+        let threshold = self.maintenance_jitter.flush_threshold(
+            self.config.flush_threshold_bytes,
+            self.config.memtable_backpressure_bytes,
+            table_id,
+        );
+        state
+            .automatic_flush_threshold_bytes
+            .store(threshold, Ordering::Relaxed);
+        tracing::info!(table=%table_id,seed=self.maintenance_jitter.seed(),jitter_percent=self.maintenance_jitter.percent(),base_flush_bytes=self.config.flush_threshold_bytes,automatic_flush_threshold_bytes=threshold,"background maintenance schedule");
+    }
+
+    /// Reproducible background timer phase. This is never a foreground wait.
+    pub fn maintenance_phase_offset(
+        &self,
+        period: std::time::Duration,
+        domain: &str,
+    ) -> std::time::Duration {
+        self.maintenance_jitter.phase_offset(period, domain)
     }
 
     pub fn request_flush(&self) {
@@ -17241,7 +17453,7 @@ impl StorageEngine {
         );
         let engine = Self {
             config,
-            runtime_tuning: *crate::runtime_tuning::storage_runtime_tuning(),
+            runtime_tuning: crate::runtime_tuning::storage_runtime_tuning(),
             write_admission: WriteAdmissionSettings::from_env(),
             tables,
             pending_index_uploads,
@@ -17289,6 +17501,7 @@ impl StorageEngine {
             s3_sync_requested: AtomicBool::new(false),
             cached_disk_free_bytes: AtomicU64::new(0),
             disk_free_checked_at_ms: AtomicU64::new(u64::MAX),
+            maintenance_jitter: crate::maintenance_jitter::MaintenanceJitter::disabled(),
             flush_requested: AtomicBool::new(false),
             pump_rate_sample_at_ns: AtomicU64::new(pump_sample_at_ns),
             pump_rate_sample_total_ns: AtomicU64::new(pump_sample_total_ns),
@@ -22965,6 +23178,115 @@ mod tests {
             engine.sstable_count(&tid),
             1,
             "one SSTable should exist after flush_all"
+        );
+    }
+
+    #[test]
+    fn seeded_policy_updates_preloaded_tables_and_applies_to_future_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageEngineConfig::test_config(dir.path());
+        let base = config.flush_threshold_bytes;
+        let hard = config.memtable_backpressure_bytes;
+        let engine = StorageEngine::new(config, None).unwrap();
+        let tid = table_id();
+        engine.register_table(test_schema()).unwrap();
+        let held = engine.require_table(&tid).unwrap();
+        assert_eq!(
+            held.automatic_flush_threshold_bytes.load(Ordering::Relaxed),
+            base
+        );
+        let policy = crate::maintenance_jitter::MaintenanceJitter::new(42, 10).unwrap();
+        let engine = engine.with_maintenance_jitter(policy);
+        assert_eq!(
+            held.automatic_flush_threshold_bytes.load(Ordering::Relaxed),
+            policy.flush_threshold(base, hard, &tid)
+        );
+        let mut schema = test_schema();
+        schema.table = "future_jitter_table".into();
+        let later = TableId::new(&schema.keyspace, &schema.table);
+        engine.register_table(schema).unwrap();
+        assert_eq!(
+            engine
+                .require_table(&later)
+                .unwrap()
+                .automatic_flush_threshold_bytes
+                .load(Ordering::Relaxed),
+            policy.flush_threshold(base, hard, &later)
+        );
+    }
+
+    #[test]
+    fn seeded_flush_threshold_is_background_only_and_explicit_flush_still_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageEngineConfig {
+            flush_threshold_bytes: 4096,
+            memtable_backpressure_bytes: 64 * 1024,
+            flush_max_age_secs: 3600,
+            ..StorageEngineConfig::test_config(dir.path())
+        };
+        let jitter = crate::maintenance_jitter::MaintenanceJitter::new(42, 100).unwrap();
+        let expected = jitter.flush_threshold(4096, 64 * 1024, &table_id());
+        let engine = StorageEngine::new(config, None)
+            .unwrap()
+            .with_maintenance_jitter(jitter);
+        let tid = table_id();
+        engine.register_table(test_schema()).unwrap();
+        assert_eq!(
+            engine
+                .require_table(&tid)
+                .unwrap()
+                .automatic_flush_threshold_bytes
+                .load(Ordering::Relaxed),
+            expected
+        );
+        let mut n = 0;
+        while engine.memtable_size(&tid) < 4096 {
+            assert!(n < 1000);
+            n += 1;
+            engine
+                .write(
+                    &tid,
+                    &make_key(&format!("jitter-{n}")),
+                    Arc::new(make_row(b"x", n)),
+                    n,
+                )
+                .unwrap();
+        }
+        assert!(
+            (engine.memtable_size(&tid) as u64) < expected,
+            "fixture must land within the jittered soft zone"
+        );
+        engine.flush_if_needed().unwrap();
+        assert_eq!(engine.sstable_count(&tid), 0);
+        engine.flush(&tid).unwrap();
+        assert!(engine.sstable_count(&tid) > 0);
+        assert_eq!(engine.memtable_size(&tid), 0);
+    }
+
+    #[test]
+    fn automatic_flush_bypasses_soft_threshold_under_hard_memory_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageEngineConfig {
+            flush_threshold_bytes: 1024 * 1024,
+            memtable_backpressure_bytes: 1024,
+            ..StorageEngineConfig::test_config(dir.path())
+        };
+        let engine = StorageEngine::new(config, None).unwrap();
+        let tid = table_id();
+        engine.register_table(test_schema()).unwrap();
+        engine
+            .write(
+                &tid,
+                &make_key("urgent"),
+                Arc::new(make_row(&vec![7; 2048], 100)),
+                100,
+            )
+            .unwrap();
+        assert!(engine.memtable_size(&tid) >= 1024);
+        engine.flush_if_needed().unwrap();
+        assert!(
+            engine.sstable_count(&tid) > 0,
+            "hard memory pressure must bypass deferred soft scheduling"
         );
     }
 
@@ -40315,6 +40637,91 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fts_equal_scores_return_doc_keys_in_deterministic_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageEngineConfig::test_config(dir.path());
+        let engine = StorageEngine::new(config, None).unwrap();
+        engine.register_table(test_schema()).unwrap();
+        let tid = table_id();
+        engine.add_fulltext_index(&tid, "idx_body", 0).unwrap();
+        for key in ["r3", "r1", "r2"] {
+            engine
+                .write(
+                    &tid,
+                    &make_key(key),
+                    std::sync::Arc::new(make_row(b"rust", 1000)),
+                    1000,
+                )
+                .unwrap();
+        }
+        engine.flush(&tid).unwrap();
+
+        let mut expected = vec![
+            ferrosa_index::fulltext::keys::encode_doc_key(b"r1", &[0, 0, 0, 1]),
+            ferrosa_index::fulltext::keys::encode_doc_key(b"r2", &[0, 0, 0, 1]),
+            ferrosa_index::fulltext::keys::encode_doc_key(b"r3", &[0, 0, 0, 1]),
+        ];
+        expected.sort();
+        for attempt in 0..20 {
+            let hits = engine
+                .fulltext_search(&tid, "idx_body", "rust", Some(10))
+                .unwrap();
+            assert_eq!(
+                hits, expected,
+                "equal-score FTS hits must be ordered by doc key (attempt {attempt})"
+            );
+        }
+    }
+
+    #[test]
+    fn fts_scored_search_exposes_bm25_and_matches_key_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageEngineConfig::test_config(dir.path());
+        let engine = StorageEngine::new(config, None).unwrap();
+        engine.register_table(test_schema()).unwrap();
+        let tid = table_id();
+        engine.add_fulltext_index(&tid, "idx_body", 0).unwrap();
+        for (key, text) in [
+            ("r1", "rust rust rust"),
+            ("r2", "rust database"),
+            ("r3", "rust"),
+        ] {
+            engine
+                .write(
+                    &tid,
+                    &make_key(key),
+                    std::sync::Arc::new(make_row(text.as_bytes(), 1000)),
+                    1000,
+                )
+                .unwrap();
+        }
+        engine.flush(&tid).unwrap();
+
+        let scored = engine
+            .fulltext_search_scored(&tid, "idx_body", "rust", Some(10))
+            .unwrap();
+        assert_eq!(scored.len(), 3, "all three rows match");
+        assert!(
+            scored.windows(2).all(|pair| pair[0].1 >= pair[1].1),
+            "scored hits must be sorted by BM25 descending: {scored:?}"
+        );
+        assert!(
+            scored.iter().all(|(_, score)| score.is_finite()),
+            "BM25 scores must be finite"
+        );
+        let keys: Vec<Vec<u8>> = scored.iter().map(|(key, _)| key.clone()).collect();
+        assert_eq!(
+            engine
+                .fulltext_search(&tid, "idx_body", "rust", Some(10))
+                .unwrap(),
+            keys,
+            "key-only wrapper must preserve the scored order"
+        );
+        let best = ferrosa_index::fulltext::keys::encode_doc_key(b"r1", &[0, 0, 0, 1]);
+        assert_eq!(scored[0].0, best, "highest term frequency ranks first");
+    }
+
     // ── FT-018: FTI sidecar created on flush ─────────────────────────────────
 
     /// Verifies that flushing a table with a fulltext index produces an FTI
@@ -41594,7 +42001,7 @@ mod tests {
                 },
             );
 
-            // A real v2 sidecar image, uploaded as the generation's object.
+            // A real sidecar image, uploaded as the generation's object.
             let staging = tempfile::tempdir().unwrap();
             let sidecar_path = staging.path().join("1-val_idx.sidecar");
             crate::index::sidecar::SidecarWriter::write(
@@ -41606,6 +42013,7 @@ mod tests {
                         clustering_key: Vec::new(),
                     },
                 )],
+                &crate::index::PostingOrder::opaque_bytes(),
             )
             .unwrap();
             let sidecar_bytes = std::fs::read(&sidecar_path).unwrap();

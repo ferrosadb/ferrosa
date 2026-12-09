@@ -248,6 +248,9 @@ services:
   # Java driver tests (CQL)
   # -------------------------------------------------------------------------
   java-tests:
+    # Named so the Driver Smoke workflow can copy the resolved Maven repository
+    # out of it into its cache (see driver-tests.yml).
+    image: ferrosa-driver-java-tests:latest
     build:
       context: ./java
       dockerfile: Dockerfile

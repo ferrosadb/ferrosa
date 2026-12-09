@@ -208,7 +208,7 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
 |------|-------------------|
 | Framing | `InternodeCodec`, `Frame`, `FrameHeader`, `Lane`, `MsgType`, `TraceContext`, `WireFrameFormat`, `HEADER_SIZE` |
 | Messages | `Message`, `accord_messages::AccordMessageType` |
-| Cap'n Proto envelope | `CapnpEnvelope`, `encode_message_envelope`, `decode_message_envelope`, `negotiate_capnp_capabilities`; Accord family: `AccordControlMessage`, `encode_accord_envelope`, `decode_accord_envelope`; PG MVCC row-version family (`PgMvccRowChanges`/`PgMvccRowChange`/`PgMvccRow`/`PgMvccValue`) consumed by `ferrosa-postgres`'s `row_change_codec` |
+| Cap'n Proto envelope | `CapnpEnvelope`, `encode_message_envelope`, `decode_message_envelope`, `negotiate_capnp_capabilities`; Accord family: `AccordControlMessage`, `encode_accord_envelope`, `decode_accord_envelope`; PG MVCC row-version family (`PgMvccRowChanges`/`PgMvccRowChange`/`PgMvccRow`/`PgMvccValue`) consumed by `ferrosa-postgres`'s `row_change_codec`. `PgMvccValue.intervalValue @16` (`PgMvccInterval`) was appended for `Value::Interval`; an older peer decoding it gets a not-in-schema error, never a guessed value |
 | Handshake | `initiate_handshake`, `accept_handshake`, `compute_auth_token`, `verify_auth_token`, `HandshakePeer` |
 | Pool / lanes | `PriorityPool`, `LaneHandle`, `LaneOutcome`, `LaneStatusReport`, `spawn_lane_actor` |
 | RPC | `RpcServer`, `RpcClient`, `HandlerRegistry`, `RpcHandler`, `PeerId`, `InboundPeerCallback`, `RpcErrorReply`, `RemoteFailureKind`, `NetError::RemoteHandlerFailed` |
@@ -282,3 +282,12 @@ and validates the versioned prepare/challenge/grant payload and persists pair
 identity, generation and owner. Existing `RoleSwap` wire layout is unchanged;
 current cluster handlers refuse its unversioned assignments. A sender that does
 not observe the new capability fails handoff before withdrawing its writer.
+
+## Scored full-text message pair (2026-12-06)
+
+`CAP_FULLTEXT_SCORED` (bit 12) advertises support for
+`FulltextSearchScoredRequest`/`FulltextSearchScoredResponse` (wire types
+`0x6C`/`0x6D`). The request reuses the existing full-text request payload; the
+response carries `(doc_key, BM25 score)` pairs. Senders must check the peer
+capability before using the new types, because an unknown message type byte
+drops the internode connection.

@@ -12,6 +12,13 @@ real backlog is structural and security-shaped.
 
 ## Recently addressed
 
+- **Connection backpressure (2026-12-04).** At the per-connection dispatch
+  limit, stop reading input and keep draining responses. Immediate overload
+  rejection is opt-in through STARTUP `THROW_ON_OVERLOAD=1` or `true`.
+  Capacity-one wire tests cover pipelining, policy selection and cancellation;
+  zero capacity is rejected before binding. This does not eliminate overload
+  responses from other resource limits.
+
 - **Table-access metrics wiring.** The production virtual-table reader and
   ordinary/prepared CQL routes share one tracker. Router regressions cover
   scalar INSERT/SELECT, metadata COUNT, token ranges and bounded scans; a live
@@ -189,3 +196,7 @@ real backlog is structural and security-shaped.
 ## jsonb (T-150)
 
 Done: type threading. Remaining: T-170/T-171: CQL jsonb literals, bind values and nested wire form.
+
+## Now
+
+- Validate scored full-text search end-to-end: engine, CQL projection, cluster merge, and memory RRF consumption.

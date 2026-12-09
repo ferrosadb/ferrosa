@@ -113,13 +113,14 @@ fn be_i32(bytes: &[u8], at: usize) -> Result<i32, BackendMessage> {
         .ok_or_else(|| error_response("08P01", "binary array parameter is truncated"))
 }
 
-/// Decode an `array_recv` binary array of text or jsonb elements.
+/// Decode an `array_recv` binary array of text, jsonb or int8 elements.
 pub(crate) fn decode_binary_array(bytes: &[u8]) -> Result<Value, BackendMessage> {
     let ndim = be_i32(bytes, 0)?;
     let elem_oid = be_i32(bytes, 8)?;
     let elem = match elem_oid {
         25 | 1043 => ArrayElem::Text,
         3802 => ArrayElem::Jsonb,
+        20 => ArrayElem::BigInt,
         other => {
             return Err(error_response(
                 "0A000",
@@ -152,6 +153,13 @@ pub(crate) fn decode_binary_array(bytes: &[u8]) -> Result<Value, BackendMessage>
             .get(at..at + len)
             .ok_or_else(|| error_response("08P01", "binary array element is truncated"))?;
         at += len;
+        if elem == ArrayElem::BigInt {
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| error_response("08P01", "an int8 array element is not 8 bytes"))?;
+            items.push(Value::Int(i64::from_be_bytes(bytes)));
+            continue;
+        }
         let body = if elem == ArrayElem::Jsonb {
             raw.get(1..).unwrap_or(&[])
         } else {

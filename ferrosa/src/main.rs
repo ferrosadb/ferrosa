@@ -121,6 +121,7 @@ static GLOBAL: counting_alloc::CountingJemalloc = counting_alloc::CountingJemall
 #[export_name = "malloc_conf"]
 pub static malloc_conf: &[u8] = b"dirty_decay_ms:0,muzzy_decay_ms:0\0";
 
+mod advisory_store;
 mod cql_broadcast;
 mod data_dir_lock;
 #[cfg(not(target_env = "msvc"))]
@@ -2425,6 +2426,11 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
             ferrosa_storage::StorageEngine::new(storage_config, Some(&storage_upload_handle))?;
         (engine, Vec::new())
     };
+    let storage = storage.with_maintenance_jitter(
+        ferrosa_storage::maintenance_jitter::MaintenanceJitter::from_env_for_identity(
+            &host_id.to_string(),
+        )?,
+    );
     // Object-store access validation and the CAS probe used to be awaited here,
     // before the internode listener bound. A slow or black-holed object store
     // then held a restarting node off the internode lane for up to
@@ -3621,6 +3627,21 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
             auto_cfg,
         );
         ferrosa_cluster::AutoRepairScheduler::spawn(scheduler, shutdown_rx.clone());
+
+        // The transaction fence (ADR-025 point 10): record this node's applied
+        // advisories through Raft and, on the driving node, open a table's
+        // fence once every member applied its advisory and a repair reached
+        // every replica. Cluster transactions that read the table refuse
+        // until then.
+        ferrosa_cluster::txn_fence::spawn_fence_loop(
+            std::sync::Arc::new(ferrosa_cluster::txn_fence::ClusterFencePorts {
+                schema: schema.clone(),
+                ddl_path: cluster_ddl_path.clone(),
+                mode_controller: mode_controller.clone(),
+                engine: storage.clone(),
+            }),
+            shutdown_rx.clone(),
+        );
     }
 
     // `[graph] bind` is authoritative over FERROSA_GRAPH_BIND, then the
@@ -3903,10 +3924,35 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
                 "this ferrosa was built without the `plpgsql-compile` feature".into(),
             )
         };
+        // How many distinct advisory keys one session may hold; a malformed setting
+        // stops the node rather than silently serving the default.
+        let advisory_limit = match ferrosa_postgres::advisory::locks_per_session_from(
+            std::env::var(ferrosa_postgres::advisory::LOCKS_PER_SESSION_ENV)
+                .ok()
+                .as_deref(),
+        ) {
+            Ok(limit) => limit,
+            Err(error) => lifecycle::fatal_exit(1, &error),
+        };
         let query_ctx = std::sync::Arc::new(ferrosa_postgres::QueryContext {
-            procedural: Arc::new(ferrosa_postgres::procedural::Procedural::new(
-                procedural_backend,
-            )),
+            // Advisory locks: on a cluster node (an Accord committer resolves), the lock
+            // table is cluster-wide, kept by Accord conditional writes (t_b2d244ba). A
+            // standalone node keeps its per-node table and never touches this store.
+            procedural: Arc::new(
+                ferrosa_postgres::procedural::Procedural::new(procedural_backend)
+                    .with_advisory_limit(advisory_limit)
+                    .with_cluster_advisory(
+                        u64::from_be_bytes(
+                            host_id.as_bytes()[..8]
+                                .try_into()
+                                .expect("uuid has 16 bytes"),
+                        ),
+                        Arc::new(advisory_store::CqlAdvisoryStore::new(Arc::clone(
+                            &shared_state,
+                        ))),
+                        ferrosa_postgres::advisory_cluster::ClusterTiming::production(),
+                    ),
+            ),
             // A `SELECT` must consult the ring, not only this node's local
             // store: at a replication factor below the node count the local scan
             // returns a fraction of the committed rows, and an unreachable owner
@@ -6961,6 +7007,10 @@ mod tests {
 
     #[cfg(feature = "flight")]
     #[test]
+    // `resolve_flight_bind` reads FERROSA_FLIGHT_BIND, which
+    // `core_listener_binds_resolve_toml_over_env` sets; without the shared
+    // `env` group the two race under `cargo test` and this one reads 18815.
+    #[serial_test::serial(env)]
     fn flight_advertised_port_follows_the_bind_port_unless_overridden() {
         let bind: std::net::SocketAddr = "0.0.0.0:28815".parse().unwrap();
         assert_eq!(resolve_flight_advertised_port(None, bind), Ok(28815));

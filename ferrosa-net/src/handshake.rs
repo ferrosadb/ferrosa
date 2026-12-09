@@ -95,6 +95,11 @@ pub const CAP_INDEX_PARTITION_STREAM: u32 = 1 << 10;
 /// the bit is never asked; an unknown type byte would drop the connection.
 pub const CAP_RAFT_REPAIR_SNAPSHOT: u32 = 1 << 11;
 
+/// The node serves the scored full-text search message pair: results carry
+/// BM25 scores and are returned in deterministic score order. A peer without
+/// this bit must not be sent `FulltextSearchScoredRequest`.
+pub const CAP_FULLTEXT_SCORED: u32 = 1 << 12;
+
 /// Every capability this build understands, advertised in its Handshake and
 /// HandshakeAck.
 pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
@@ -107,7 +112,8 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_ACCORD_CAPNP
     | CAP_ACCORD_APPLY_REGION
     | CAP_ACCORD_APPLY_REGION_COMPRESSED
-    | CAP_RAFT_SCHEMA_CAPNP;
+    | CAP_RAFT_SCHEMA_CAPNP
+    | CAP_FULLTEXT_SCORED;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]

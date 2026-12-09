@@ -69,6 +69,13 @@ for a larger static table in a crate that has no generics, no `unsafe` and no pr
 alternative was to leave the 352 `.met` rows unexported, which is what let a stale model survive
 undetected, so the ceiling is raised deliberately here rather than silently.
 
+PR #715 (deterministic scored fulltext) records a baseline correction, not a proof regression.
+On the pinned `0d04b2ae` toolchain, clean `main` at `bcc4dcdd` and the PR's exact merge revision
+both measure `ferrosa-graph` at `sorry.declaration` 613 -> 615 and `lean.synthInstanceFailed`
+30 -> 31. The scored-fulltext functions are not reachable from the graph extraction, so the two
+new ceilings record obligations that already exist on main; the PR does not create them. The
+`lean.unknownIdentifier` ceiling stays at 49, matching the PR's CI measurement.
+
 Step 3's opaque cut was implemented and measured before this pin (aeneas branch
 `feat/trait-group-cut`, `b8e5e200`, not pinned). Cutting the format-side serde traits and
 emitting the rest in dependency order removes the unknown identifiers, but costs a hole per cut

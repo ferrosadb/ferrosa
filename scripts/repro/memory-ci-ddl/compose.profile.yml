@@ -1,0 +1,7 @@
+# Overlay for run.sh SAMPLE=1: lets gdb (shipped in the test-node image)
+# attach to node1's ferrosa process from inside its own container. Nothing else
+# about the cluster changes.
+services:
+  node1:
+    cap_add:
+      - SYS_PTRACE

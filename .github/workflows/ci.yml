@@ -49,6 +49,20 @@ jobs:
         run: |
           python3 scripts/ci-gates/guard-unsafe.py
           python3 -m unittest -q tests.ci.test_guard_unsafe
+      # Clustering keys are ordered by ONE type-aware comparator
+      # (ferrosa_common::ClusteringComparator, t_8f93be9a). A raw byte compare of
+      # clustering keys anywhere else puts -1 after 1; this fails on one, and its
+      # tests prove it goes red on the reverted pre-fix lines.
+      - name: No raw byte compares of clustering keys
+        run: |
+          bash scripts/ci-gates/no-raw-clustering-compare.sh
+          python3 -m unittest -q tests.ci.test_no_raw_clustering_compare
+      # A timing-sensitive test binary with no nextest group runs wide on the
+      # runner and measures the scheduler, not the code -- leadership_handoff
+      # failed #711 that way while 11,448 other tests passed. The group is the
+      # fix; this is the guard that the next such binary gets one.
+      - name: Every budgeted test binary owns a nextest group
+        run: python3 -m unittest -q tests.ci.test_budgeted_binaries_own_a_nextest_group
       - name: Check Cluster Data Loss workflow contract
         run: python3 -m unittest tests.ci.test_cluster_data_loss_workflow
       - name: Check Install Smoke workflow contract
@@ -476,7 +490,7 @@ jobs:
           # is how this step once ran 9,740 tests and failed six of them.
           cargo nextest run --all-features --workspace --lib --tests \
             --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
-            -E 'not binary(accord_apply_decode_residency) and not binary(commit_guarantee_replica_process) and not binary(data_center_process) and not binary(data_dir_lock_process) and not binary(drop_table_replica_process) and not binary(formation_late_node_first_ddl_process) and not binary(jsonb_first_class_cluster_process) and not binary(pg_public_keyspace_rf_process) and not binary(pg_select_cluster_read_process) and not binary(pg_txn_value_process) and not binary(raft_repair_process) and not binary(role_replay_failure_process) and not binary(sentry_dsn_startup_process)' \
+            -E 'not binary(accord_apply_decode_residency) and not binary(commit_guarantee_replica_process) and not binary(data_center_process) and not binary(data_dir_lock_process) and not binary(drop_table_replica_process) and not binary(formation_late_node_first_ddl_process) and not binary(jsonb_first_class_cluster_process) and not binary(pg_advisory_cluster_process) and not binary(pg_public_keyspace_rf_process) and not binary(pg_select_cluster_read_process) and not binary(pg_txn_value_process) and not binary(raft_repair_process) and not binary(role_replay_failure_process) and not binary(sentry_dsn_startup_process)' \
             -- --skip ::slow:: --skip accord::perf --skip conflict_index_residency_projection_absolute \
                --skip apply_writeset_peak_stays_within_the_input_size \
                --skip apply_writeset_borrowed_does_not_hold_the_decoded_batch_resident \
@@ -528,7 +542,7 @@ jobs:
         run: |
           cargo nextest run --all-features --workspace --lib --tests \
             --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
-            -E 'package(ferrosa) and (binary(commit_guarantee_replica_process) or binary(data_center_process) or binary(data_dir_lock_process) or binary(drop_table_replica_process) or binary(formation_late_node_first_ddl_process) or binary(jsonb_first_class_cluster_process) or binary(pg_public_keyspace_rf_process) or binary(pg_select_cluster_read_process) or binary(pg_txn_value_process) or binary(raft_repair_process) or binary(role_replay_failure_process) or binary(sentry_dsn_startup_process))'
+            -E 'package(ferrosa) and (binary(commit_guarantee_replica_process) or binary(data_center_process) or binary(data_dir_lock_process) or binary(drop_table_replica_process) or binary(formation_late_node_first_ddl_process) or binary(jsonb_first_class_cluster_process) or binary(pg_advisory_cluster_process) or binary(pg_public_keyspace_rf_process) or binary(pg_select_cluster_read_process) or binary(pg_txn_value_process) or binary(raft_repair_process) or binary(role_replay_failure_process) or binary(sentry_dsn_startup_process))'
 
   # ── Stage 2a': Differential oracle vs real PostgreSQL ──────────────
   # The `test` job above skips `differential_oracle` because it has no

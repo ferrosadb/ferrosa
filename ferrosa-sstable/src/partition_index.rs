@@ -1,4 +1,7 @@
 //! Partitions.db reader for the BTI partition index.
+//! Correctness: Lookup payloads and hash checks are unchanged; reader sessions own no result data.
+//! Last revised: 2026-12-04
+//! Last changed: Borrow one descriptor per trie lookup rather than per node read.
 //!
 //! The partition index file contains:
 //! 1. A trie mapping byte-comparable encoded partition keys to payload (hash, idxpos)
@@ -105,7 +108,10 @@ impl<R: ReadAt> PartitionIndex<R> {
     pub fn lookup(&self, key: &DecoratedKey) -> Result<PartitionLookup> {
         let encoded = byte_comparable::encode(key);
 
-        match walker::lookup(&self.reader, self.root_pos, &encoded)? {
+        match self
+            .reader
+            .with_read_session(|reader| walker::lookup(reader, self.root_pos, &encoded))?
+        {
             LookupResult::Found {
                 payload_pb,
                 payload_bytes,

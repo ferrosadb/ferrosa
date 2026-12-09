@@ -194,6 +194,11 @@ impl NodeRegistry {
         g.isolated.insert(node_id);
     }
 
+    fn rejoin(&self, node_id: u64) {
+        let mut g = self.inner.lock().expect("registry lock");
+        g.isolated.remove(&node_id);
+    }
+
     fn heal_all(&self) {
         let mut g = self.inner.lock().expect("registry lock");
         g.partitions.clear();
@@ -802,10 +807,54 @@ impl TestCluster {
         // Hold the slot through the election (the oversubscription-sensitive
         // window), then release it. Bounded so a cluster that intentionally does
         // not elect a leader still returns; the test proceeds exactly as before.
-        let _ = cluster.wait_for_leader(Duration::from_secs(10)).await;
+        if cluster
+            .wait_for_leader(Duration::from_secs(10))
+            .await
+            .is_some()
+        {
+            // Only node 1 was initialized: the others report `Learner` (openraft's
+            // state for an uninitialized node) until the leader's membership entry
+            // reaches them. A test that picks "a follower" right after the election
+            // could pick one that does not yet know it votes, and it would never
+            // campaign (t_90757fd0). Every node must see itself as a voter first.
+            cluster
+                .wait_for_every_node_to_vote(Duration::from_secs(10))
+                .await;
+        }
         drop(slot);
 
         cluster
+    }
+
+    /// Wait until every bootstrap node's own metrics show it as a voter in a
+    /// non-Learner state. Panics on timeout: a node that never learns its
+    /// membership is a broken cluster, not a slow one.
+    async fn wait_for_every_node_to_vote(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let pending: Vec<(u64, openraft::ServerState)> = self
+                .nodes
+                .iter()
+                .filter_map(|n| {
+                    let m = n.raft.metrics().borrow().clone();
+                    let votes = m
+                        .membership_config
+                        .membership()
+                        .voter_ids()
+                        .any(|id| id == n.node_id)
+                        && m.state != openraft::ServerState::Learner;
+                    (!votes).then_some((n.node_id, m.state))
+                })
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bootstrap nodes never learned they vote within {timeout:?}: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Spin up a new `TestNode` with the given `node_id`, register its
@@ -955,9 +1004,15 @@ impl TestCluster {
             .iter()
             .map(|n| n.raft.metrics().borrow().current_term)
             .collect();
-        let leader_node = self.nodes.iter().find(|n| n.node_id == leader)?;
-        let is_leader = leader_node.raft.metrics().borrow().state == openraft::ServerState::Leader;
-        (terms.len() == 1 && is_leader).then_some(leader)
+        // Bootstrap voters may agree on a leader added after bootstrap. Resolve
+        // that node through the same full-node lookup used by membership tests.
+        let leader_raft = self.raft_for_node_id(leader)?;
+        let rx = leader_raft.metrics();
+        let leader_metrics = rx.borrow();
+        (terms.len() == 1
+            && terms.contains(&leader_metrics.current_term)
+            && leader_metrics.state == openraft::ServerState::Leader)
+            .then_some(leader)
     }
 
     /// Undo [`Self::pin_leadership`]: tick-driven elections run again on every node.
@@ -1126,6 +1181,16 @@ impl TestCluster {
     /// to partition a 4th node added post-bootstrap.
     pub fn isolate_by_node_id(&self, node_id: u64) {
         self.registry.isolate(node_id);
+    }
+
+    /// End [`Self::isolate_by_node_id`] for ONE node, leaving every other
+    /// isolation in place. This is how a test makes a commit slow: isolate every
+    /// follower, propose, then let one back in at the moment the commit should
+    /// happen. openraft gives up on an append after `replication_lag_timeout`
+    /// (500 ms here), so a delayed network would never deliver the entry at all;
+    /// an isolation that ends does.
+    pub fn rejoin_by_node_id(&self, node_id: u64) {
+        self.registry.rejoin(node_id);
     }
 
     /// Make every (pre)vote request `node_id` sends fail, or let them through

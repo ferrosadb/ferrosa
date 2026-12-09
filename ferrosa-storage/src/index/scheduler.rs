@@ -92,6 +92,21 @@ pub struct IndexBuildJob {
     /// predicate, so the sidecar holds only matching rows. `None` for every
     /// other index type (the whole-column index).
     pub filter_predicate: Option<ferrosa_index::FilterPredicate>,
+    /// The table's clustering column types, in key order (marshal or CQL
+    /// spellings): the built sidecar's postings are sorted in the
+    /// [`PostingOrder`](crate::index::PostingOrder) they define, so an index
+    /// read returns rows in typed clustering order (t_81752c74). Empty for a
+    /// table without clustering columns.
+    pub clustering_types: Vec<String>,
+}
+
+impl IndexBuildJob {
+    /// The order the built sidecar's postings must be in.
+    pub fn posting_order(&self) -> crate::index::PostingOrder {
+        crate::index::PostingOrder::new(&ferrosa_common::ClusteringComparator::from_types(
+            &self.clustering_types,
+        ))
+    }
 }
 
 /// Strategy for executing index builds.
@@ -1085,7 +1100,7 @@ fn publish_sidecars(
         }
         let path = sidecar_output_dir(data_dir, job)
             .join(format!("{}-{}.sidecar", job.sstable_id, index_name));
-        crate::index::sidecar::SidecarWriter::write(&path, entries)
+        crate::index::sidecar::SidecarWriter::write(&path, entries, &job.posting_order())
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         if let Some(install) = installer {
             install(job, index_name, &path)?;
@@ -1167,6 +1182,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
 
         scheduler.submit(job).unwrap();
@@ -1223,6 +1239,7 @@ mod tests {
                     clustering_source: None,
                     partition_key_source: None,
                     filter_predicate: None,
+                    clustering_types: vec!["blob".to_string()],
                 })
                 .unwrap();
         }
@@ -1296,6 +1313,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
         let result = backend.build(&job).unwrap();
         assert_eq!(result.sstable_id, "mock");
@@ -1317,6 +1335,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
         let result = backend.build(&job);
         assert!(result.is_err());
@@ -1407,6 +1426,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
         let result = backend.build(&job).unwrap();
 
@@ -1537,6 +1557,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: Some(FilterPredicate::single(1, FilterOp::Eq, b"active".to_vec())),
+            clustering_types: vec!["blob".to_string()],
         };
         let result = backend.build(&job).unwrap();
 
@@ -1572,6 +1593,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
         assert_eq!(job.column_position, 2);
     }
@@ -1591,6 +1613,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
         let result = backend.build(&job);
         assert!(result.is_err(), "expected error for missing SSTable");
@@ -1642,6 +1665,7 @@ mod tests {
                 clustering_source: None,
                 partition_key_source: None,
                 filter_predicate: None,
+                clustering_types: vec!["blob".to_string()],
             })
             .unwrap();
 
@@ -1682,6 +1706,7 @@ mod tests {
                 clustering_source: None,
                 partition_key_source: None,
                 filter_predicate: None,
+                clustering_types: vec!["blob".to_string()],
             })
             .unwrap();
 
@@ -1740,6 +1765,7 @@ mod tests {
                 clustering_source: None,
                 partition_key_source: None,
                 filter_predicate: None,
+                clustering_types: vec!["blob".to_string()],
             })
             .unwrap();
 
@@ -1785,6 +1811,7 @@ mod tests {
                 clustering_source: None,
                 partition_key_source: None,
                 filter_predicate: None,
+                clustering_types: vec!["blob".to_string()],
             })
             .unwrap();
 
@@ -1857,6 +1884,7 @@ mod tests {
                 clustering_source: None,
                 partition_key_source: None,
                 filter_predicate: None,
+                clustering_types: vec!["blob".to_string()],
             })
             .unwrap();
 
@@ -1871,7 +1899,11 @@ mod tests {
         );
 
         // Verify contents.
-        let reader = crate::index::sidecar::SidecarReader::open(&sidecar_path).unwrap();
+        let reader = crate::index::sidecar::SidecarReader::open(
+            &sidecar_path,
+            &crate::index::PostingOrder::opaque_bytes(),
+        )
+        .unwrap();
         assert_eq!(reader.entry_count(), 1);
         let results = reader.lookup(&IndexKey(b"val1".to_vec())).unwrap();
         assert_eq!(results.len(), 1);
@@ -1912,6 +1944,7 @@ mod tests {
                 clustering_source: None,
                 partition_key_source: None,
                 filter_predicate: None,
+                clustering_types: vec!["blob".to_string()],
             })
             .unwrap();
 
@@ -2031,6 +2064,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
 
         let result = backend
@@ -2104,6 +2138,7 @@ mod tests {
                 clustering_source: None,
                 partition_key_source: None,
                 filter_predicate: None,
+                clustering_types: vec!["blob".to_string()],
             })
             .unwrap();
 
@@ -2142,6 +2177,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
 
         let result = backend.build(&job).unwrap();
@@ -2187,6 +2223,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
 
         let result = backend.build(&job).unwrap();
@@ -2213,6 +2250,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
 
         let result = backend.build(&job).unwrap();
@@ -2240,6 +2278,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
 
         let result = backend.build(&job).unwrap();
@@ -2284,6 +2323,7 @@ mod tests {
             clustering_source: None,
             partition_key_source: None,
             filter_predicate: None,
+            clustering_types: vec!["blob".to_string()],
         };
 
         let result = backend.build(&job).unwrap();
@@ -2339,6 +2379,7 @@ mod tests {
                     clustering_source: None,
                     partition_key_source: None,
                     filter_predicate: None,
+                    clustering_types: vec!["blob".to_string()],
                 })
                 .unwrap();
         }

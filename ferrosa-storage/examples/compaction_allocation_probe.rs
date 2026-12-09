@@ -257,6 +257,7 @@ pub struct Config {
     pub max_peak_bytes: Option<usize>,
     pub max_alloc_events: Option<usize>,
     pub max_allocated_bytes: Option<usize>,
+    pub max_direct_read_bytes: Option<usize>,
 }
 
 impl Default for Config {
@@ -273,6 +274,7 @@ impl Default for Config {
             max_peak_bytes: None,
             max_alloc_events: None,
             max_allocated_bytes: None,
+            max_direct_read_bytes: None,
         }
     }
 }
@@ -305,6 +307,7 @@ fn main() {
         max_peak_bytes: budget("COMPACTION_MAX_PEAK_BYTES"),
         max_alloc_events: budget("COMPACTION_MAX_ALLOC_EVENTS"),
         max_allocated_bytes: budget("COMPACTION_MAX_ALLOCATED_BYTES"),
+        max_direct_read_bytes: budget("COMPACTION_MAX_DIRECT_READ_BYTES"),
     });
 }
 
@@ -326,6 +329,7 @@ pub fn run(config: Config) {
         max_peak_bytes,
         max_alloc_events,
         max_allocated_bytes,
+        max_direct_read_bytes,
     } = config;
     assert!(rows > 0 && partitions > 0 && fanin > 0);
     let schema = schema(complex);
@@ -358,6 +362,7 @@ pub fn run(config: Config) {
         BYTES.store(0, Ordering::Relaxed);
         let initial = LIVE.load(Ordering::Relaxed);
         PEAK.store(initial, Ordering::Relaxed);
+        let initial_direct_reads = ferrosa_sstable::direct::direct_read_bytes_total();
         ARMED.store(true, Ordering::SeqCst);
         let start = Instant::now();
         executor.submit(task).unwrap();
@@ -367,6 +372,8 @@ pub fn run(config: Config) {
         );
         let mut results = executor.poll_results();
         let elapsed = start.elapsed();
+        let direct_read_bytes =
+            (ferrosa_sstable::direct::direct_read_bytes_total() - initial_direct_reads) as usize;
         ARMED.store(false, Ordering::SeqCst);
         let events = EVENTS.load(Ordering::Relaxed);
         let allocated = BYTES.load(Ordering::Relaxed);
@@ -383,12 +390,17 @@ pub fn run(config: Config) {
             purge,
         );
         executor.release_task_inputs(&result.task);
-        println!("{{\"correct\":true,\"rows\":{rows},\"partitions\":{partitions},\"fanin\":{fanin},\"value_bytes\":{bytes},\"complex\":{complex},\"purge\":{purge},\"compressed\":{compressed},\"repetition\":{repetition},\"alloc_events\":{events},\"allocated_bytes\":{allocated},\"peak_live_delta_bytes\":{peak},\"elapsed_ns\":{}}}", elapsed.as_nanos());
+        println!("{{\"correct\":true,\"rows\":{rows},\"partitions\":{partitions},\"fanin\":{fanin},\"value_bytes\":{bytes},\"complex\":{complex},\"purge\":{purge},\"compressed\":{compressed},\"repetition\":{repetition},\"alloc_events\":{events},\"allocated_bytes\":{allocated},\"peak_live_delta_bytes\":{peak},\"direct_read_bytes\":{direct_read_bytes},\"elapsed_ns\":{}}}", elapsed.as_nanos());
         // Optional deterministic RED/GREEN budgets are calibrated from measured
         // curves. Timing is deliberately reported without a CI wall-clock gate.
         for (name, observed, budget) in [
             ("COMPACTION_MAX_PEAK_BYTES", peak, max_peak_bytes),
             ("COMPACTION_MAX_ALLOC_EVENTS", events, max_alloc_events),
+            (
+                "COMPACTION_MAX_DIRECT_READ_BYTES",
+                direct_read_bytes,
+                max_direct_read_bytes,
+            ),
             (
                 "COMPACTION_MAX_ALLOCATED_BYTES",
                 allocated,

@@ -60,6 +60,16 @@ pub enum CqlError {
     Unauthorized(String),
     /// 0x2200 — valid syntax but semantic error.
     Invalid(String),
+    /// 0x2200 — a read-set conflict: a row this transaction read changed before
+    /// it committed, so the transaction was refused unapplied and is safe to
+    /// retry (t_45a5ff18).
+    ///
+    /// 0x2200 rather than 0x0000 on purpose. A driver does not retry an
+    /// internal server error, and this IS retryable: nothing was applied and a
+    /// fresh read of the row resolves it. `TrustStore::commit` turns it into
+    /// `Conflict { current }`, which is the whole reason the distinction
+    /// exists.
+    ReadConflict(String),
     /// 0x2300 — invalid DDL configuration.
     ConfigError(String),
     /// 0x2400 — object already exists.
@@ -82,6 +92,17 @@ pub enum CqlError {
     /// written: a condition is never dropped and the write never applied
     /// unconditionally.
     ConditionalUnsupported { scope: &'static str },
+    /// 0x2200 — a cluster transaction read a table whose transaction fence is
+    /// not open on this node yet (ADR-025 point 10; t_2ad8bdb5, t_c57e6b0f).
+    /// The fence opens once every ring member applied the table's advisory and
+    /// a repair left every pre-advisory write on a quorum; before that a read
+    /// could miss a write acknowledged at ONE. Nothing was applied, and a retry
+    /// succeeds once the fence opens. `reason` names the condition not met.
+    TransactionFenceClosed {
+        keyspace: String,
+        table: String,
+        reason: String,
+    },
     /// 0x0000 — a stored cell could not be decoded. The read fails; the value
     /// is never returned as NULL (FM CQL-Tcf7ca2cc). Carries table, column and
     /// partition-key context.
@@ -101,7 +122,10 @@ impl CqlError {
             Self::ReadTimeout { .. } => 0x1200,
             Self::SyntaxError(_) => 0x2000,
             Self::Unauthorized(_) => 0x2100,
-            Self::Invalid(_) | Self::ConditionalUnsupported { .. } => 0x2200,
+            Self::Invalid(_)
+            | Self::ConditionalUnsupported { .. }
+            | Self::ReadConflict(_)
+            | Self::TransactionFenceClosed { .. } => 0x2200,
             Self::ConfigError(_) => 0x2300,
             Self::AlreadyExists { .. } => 0x2400,
             Self::Unprepared(_) => 0x2500,
@@ -260,7 +284,7 @@ impl std::fmt::Display for CqlError {
             Self::Overloaded(msg) => write!(f, "{msg}"),
             Self::SyntaxError(msg) => write!(f, "{msg}"),
             Self::Unauthorized(msg) => write!(f, "unauthorized: {msg}"),
-            Self::Invalid(msg) => write!(f, "{msg}"),
+            Self::Invalid(msg) | Self::ReadConflict(msg) => write!(f, "{msg}"),
             Self::ConfigError(msg) => write!(f, "config error: {msg}"),
             Self::AlreadyExists { keyspace, table } => {
                 if table.is_empty() {
@@ -297,6 +321,17 @@ impl std::fmt::Display for CqlError {
                 "IF conditions are not supported in {scope}: the statement was \
                  rejected and nothing was written (issue the conditional \
                  statement on its own instead)"
+            ),
+            Self::TransactionFenceClosed {
+                keyspace,
+                table,
+                reason,
+            } => write!(
+                f,
+                "transaction fence closed on {keyspace}.{table}: {reason}. A cluster \
+                 transaction may read the table once every node applied its \
+                 transaction advisory and a repair placed every earlier write on a \
+                 quorum; nothing was applied, retry"
             ),
         }
     }
@@ -818,5 +853,49 @@ mod tests {
         fn assert_sync<T: Sync>() {}
         assert_send::<CqlError>();
         assert_sync::<CqlError>();
+    }
+}
+
+#[cfg(test)]
+mod read_conflict_tests {
+    //! t_45a5ff18: a stale read set is a conflict the caller retries, not a
+    //! server error it reports.
+
+    use super::CqlError;
+
+    #[test]
+    fn a_read_conflict_is_a_semantic_conflict_code() {
+        let error = CqlError::ReadConflict("a row this transaction read changed".into());
+        assert_eq!(
+            error.error_code(),
+            0x2200,
+            "0x0000 tells a driver the server broke; this is retryable, and a \
+             driver does not retry an internal error"
+        );
+    }
+
+    #[test]
+    fn a_read_conflict_is_retryable_and_an_internal_error_is_not() {
+        // The DISTINCTION is the contract: if both mapped the same way the
+        // caller could not choose between "retry" and "report".
+        assert_ne!(
+            CqlError::ReadConflict("x".into()).error_code(),
+            CqlError::ServerError("x".into()).error_code(),
+            "a retryable conflict must be distinguishable from an internal error"
+        );
+    }
+
+    #[test]
+    fn the_message_says_nothing_was_applied() {
+        // A caller that retries deserves to know the retry is safe.
+        let rendered = format!(
+            "{}",
+            CqlError::ReadConflict(
+                "a row this transaction read changed before it committed; nothing was \
+             applied, retry"
+                    .into()
+            )
+        );
+        assert!(rendered.contains("nothing was applied"), "{rendered}");
     }
 }

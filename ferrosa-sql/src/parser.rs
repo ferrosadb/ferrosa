@@ -3,10 +3,10 @@
 use std::fmt;
 
 use crate::ast::{
-    AggArg, ArithOp, BinOp, CastTarget, ColumnRef, Cte, DeleteStmt, Expr, InsertStmt,
-    IsolationLevel, Join, JoinClause, JoinKind, Operand, OrderItem, Projection, Returning,
-    ScalarExpr, ScalarItem, ScalarValue, SelectItem, SelectStmt, SetExpr, Statement, TableRef,
-    Term, UnsupportedClause, UpdateStmt,
+    AggArg, ArithOp, BinOp, CastTarget, ColumnRef, ConflictAction, Cte, DeleteStmt, Expr,
+    InsertStmt, IsolationLevel, Join, JoinClause, JoinKind, OnConflict, Operand, OrderItem,
+    Projection, Returning, RowSource, ScalarExpr, ScalarItem, ScalarValue, SelectItem, SelectStmt,
+    SetExpr, Statement, TableRef, Term, TypeName, UnsupportedClause, UpdateStmt,
 };
 use crate::exec::{AggFunc, CmpOp, SortDir};
 use crate::types::Value;
@@ -173,6 +173,9 @@ pub(crate) fn parse_scalar_expression(sql: &str) -> Result<crate::ast::ScalarExp
 pub fn parse_statement(sql: &str) -> Result<Statement, ParseError> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let toks = lex_statement(trimmed)?;
+    if let Some(call) = crate::parser_advisory::match_advisory(&toks) {
+        return Ok(call);
+    }
     let mut p = Parser::new(toks);
     match p.peek() {
         Some(Tok::Select) => {
@@ -271,6 +274,12 @@ pub(crate) enum Tok {
     RParen,
     /// The `||` string-concatenation operator (one token, not two pipes).
     Concat,
+    /// `->`: jsonb member or element.
+    Arrow,
+    /// `->>`: jsonb member or element as text.
+    ArrowText,
+    /// `?`: jsonb top-level key exists.
+    Question,
     /// The `::` cast operator (one token, not two colons).
     Cast,
     Eq,
@@ -301,7 +310,8 @@ pub(crate) enum Tok {
 /// they can only surface as a named refusal or an `Unexpected` error.
 fn lex_statement(sql: &str) -> Result<Vec<Tok>, ParseError> {
     match lex_mode(sql, false) {
-        Err(first) if sql.trim_start().to_ascii_uppercase().starts_with("CREATE") => {
+        // `trim`, not `trim_start`: trailing space cannot change a prefix test.
+        Err(first) if sql.trim().to_ascii_uppercase().starts_with("CREATE") => {
             lex_mode(sql, true).map_err(|_| first)
         }
         result => result,
@@ -464,8 +474,23 @@ fn lex_mode(sql: &str, lenient: bool) -> Result<Vec<Tok>, ParseError> {
                 toks.push(Tok::Plus);
                 i += 1;
             }
+            // `->` / `->>` before the lone minus. (`-1` never reaches here: the
+            // numeric arm above takes a minus followed by a digit.)
+            '-' if chars.get(i + 1) == Some(&'>') => {
+                if chars.get(i + 2) == Some(&'>') {
+                    toks.push(Tok::ArrowText);
+                    i += 3;
+                } else {
+                    toks.push(Tok::Arrow);
+                    i += 2;
+                }
+            }
             '-' => {
                 toks.push(Tok::Minus);
+                i += 1;
+            }
+            '?' => {
+                toks.push(Tok::Question);
                 i += 1;
             }
             // General scalar expressions (`parser_scalar`): division, modulo and
@@ -760,7 +785,7 @@ impl Parser {
         // No FROM: the general planner evaluates the items over one empty row.
         let (from, join, joins) = if matches!(self.peek(), Some(Tok::From)) {
             self.next();
-            let from = self.parse_table_ref()?;
+            let from = self.parse_from_item()?;
             let (join, joins) = self.parse_joins()?;
             (from, join, joins)
         } else {
@@ -1168,9 +1193,7 @@ impl Parser {
             rows.push(self.parse_values_row(&columns)?);
         }
 
-        // ON CONFLICT is recognized to fail loud (out of scope), never silently
-        // ignored — a client that relies on upsert semantics must learn it.
-        self.reject_on_conflict()?;
+        let on_conflict = self.parse_on_conflict()?;
         let returning = self.parse_returning()?;
         self.expect_end()?;
 
@@ -1178,6 +1201,7 @@ impl Parser {
             table,
             columns,
             rows,
+            on_conflict,
             returning,
         })))
     }
@@ -1186,10 +1210,10 @@ impl Parser {
     /// exactly one value per named column; a short or long row fails loud.
     fn parse_values_row(&mut self, columns: &[String]) -> Result<Vec<ScalarValue>, ParseError> {
         self.expect(&Tok::LParen, "(")?;
-        let mut values = vec![self.parse_scalar_value()?];
+        let mut values = vec![self.parse_values_item()?];
         while matches!(self.peek(), Some(Tok::Comma)) {
             self.next();
-            values.push(self.parse_scalar_value()?);
+            values.push(self.parse_values_item()?);
         }
         self.expect(&Tok::RParen, ")")?;
         if values.len() != columns.len() {
@@ -1199,6 +1223,23 @@ impl Parser {
             });
         }
         Ok(values)
+    }
+
+    /// One value of an INSERT `VALUES` tuple: a [`Self::parse_scalar_value`] followed by
+    /// any number of postfix `::type` casts (`$4::timestamp`, `'x'::date::timestamptz`).
+    ///
+    /// `::regclass` keeps its front-end meaning ([`ScalarValue::Cast`]); any other name
+    /// must be a cast the engine implements ([`crate::cast_target_type`]) and becomes a
+    /// [`ScalarValue::TypeCast`]. An unknown name is refused by name here, never parsed
+    /// and then ignored.
+    fn parse_values_item(&mut self) -> Result<ScalarValue, ParseError> {
+        let mut value = self.parse_scalar_value()?;
+        while matches!(self.peek(), Some(Tok::Cast)) {
+            self.next();
+            let ty = self.parse_type_name()?;
+            value = values_cast(value, ty)?;
+        }
+        Ok(value)
     }
 
     /// `UPDATE [schema.]table SET col = <expr>, ... WHERE col = val [AND ...]`.
@@ -1279,20 +1320,53 @@ impl Parser {
         Ok(Some(Returning::Columns(cols)))
     }
 
-    /// Fail loud on an `ON CONFLICT` clause: upsert/`DO` semantics are out of
-    /// scope, and silently dropping the clause would change the statement's
-    /// meaning. A bare `ON` not followed by `CONFLICT` is left for the caller's
-    /// `expect_end`/`parse_returning` to reject in context.
-    fn reject_on_conflict(&mut self) -> Result<(), ParseError> {
-        if matches!(self.peek(), Some(Tok::On))
-            && matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(w)) if w.eq_ignore_ascii_case("CONFLICT"))
-        {
-            return Err(ParseError::Unexpected {
-                expected: "no ON CONFLICT (not yet supported)",
-                found: "ON CONFLICT".to_string(),
-            });
+    /// `ON CONFLICT [(col, ...)] DO NOTHING | DO UPDATE SET col = <expr>, ...`.
+    /// `ON CONSTRAINT name` and a `WHERE` on either the target or the update are
+    /// refused by name rather than ignored. A bare `ON` not followed by `CONFLICT` is
+    /// left for the caller's `expect_end`/`parse_returning` to reject in context.
+    fn parse_on_conflict(&mut self) -> Result<Option<OnConflict>, ParseError> {
+        let is_conflict = matches!(self.peek(), Some(Tok::On))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(w)) if w.eq_ignore_ascii_case("CONFLICT"));
+        if !is_conflict {
+            return Ok(None);
         }
-        Ok(())
+        self.next(); // ON
+        self.next(); // CONFLICT
+        let target = if matches!(self.peek(), Some(Tok::LParen)) {
+            self.parse_paren_ident_list()?
+        } else if matches!(self.peek(), Some(Tok::On)) {
+            return Err(ParseError::UnsupportedAlter(
+                "ON CONFLICT ON CONSTRAINT (name the key columns instead)".into(),
+            ));
+        } else {
+            Vec::new()
+        };
+        if matches!(self.peek(), Some(Tok::Where)) {
+            return Err(ParseError::UnsupportedAlter(
+                "a WHERE on an ON CONFLICT target".into(),
+            ));
+        }
+        self.expect_ident_kw("DO")?;
+        let action = if self.peek_is_kw("NOTHING") {
+            self.next();
+            ConflictAction::Nothing
+        } else {
+            self.expect_ident_kw("UPDATE")?;
+            self.expect_ident_kw("SET")?;
+            // The general `UPDATE`'s SET grammar: each value is a scalar expression.
+            let mut assignments = vec![self.parse_dml_assignment()?];
+            while matches!(self.peek(), Some(Tok::Comma)) {
+                self.next();
+                assignments.push(self.parse_dml_assignment()?);
+            }
+            if matches!(self.peek(), Some(Tok::Where)) {
+                return Err(ParseError::UnsupportedAlter(
+                    "a WHERE on ON CONFLICT DO UPDATE".into(),
+                ));
+            }
+            ConflictAction::Update(assignments)
+        };
+        Ok(Some(OnConflict { target, action }))
     }
 
     /// Parse `[schema.]table` with NO trailing alias — for DML targets, where a
@@ -1309,6 +1383,7 @@ impl Parser {
             schema,
             table,
             alias: None,
+            rows: None,
         })
     }
 
@@ -1523,7 +1598,97 @@ impl Parser {
             schema,
             table,
             alias,
+            rows: None,
         })
+    }
+
+    /// A FROM / JOIN / `UPDATE … FROM` item: a table, `(VALUES …) AS v(cols)`, or
+    /// `UNNEST(…) [WITH ORDINALITY] AS r(cols)`.
+    pub(crate) fn parse_from_item(&mut self) -> Result<TableRef, ParseError> {
+        let values = matches!(self.peek(), Some(Tok::LParen)) && self.peek_word_at(1, "VALUES");
+        let unnest =
+            self.peek_word("UNNEST") && matches!(self.toks.get(self.pos + 1), Some(Tok::LParen));
+        if !values && !unnest {
+            return self.parse_table_ref();
+        }
+        let source = if values {
+            self.next(); // (
+            self.next(); // VALUES
+            let rows = self.parse_values_rows()?;
+            self.expect(&Tok::RParen, ")")?;
+            RowSource::Values {
+                rows,
+                columns: Vec::new(),
+            }
+        } else {
+            self.next(); // UNNEST
+            self.expect(&Tok::LParen, "(")?;
+            let mut args = vec![self.parse_scalar_expr()?];
+            while matches!(self.peek(), Some(Tok::Comma)) {
+                self.next();
+                args.push(self.parse_scalar_expr()?);
+            }
+            self.expect(&Tok::RParen, ")")?;
+            let ordinality = if self.peek_word("WITH") && self.peek_word_at(1, "ORDINALITY") {
+                self.next();
+                self.next();
+                true
+            } else {
+                false
+            };
+            RowSource::Unnest {
+                args,
+                ordinality,
+                columns: Vec::new(),
+            }
+        };
+        if matches!(self.peek(), Some(Tok::As)) {
+            self.next();
+        }
+        let alias = self.ident()?;
+        let names = if matches!(self.peek(), Some(Tok::LParen)) {
+            self.parse_paren_ident_list()?
+        } else {
+            Vec::new()
+        };
+        let source = match source {
+            RowSource::Values { rows, .. } => RowSource::Values {
+                rows,
+                columns: names,
+            },
+            RowSource::Unnest {
+                args, ordinality, ..
+            } => RowSource::Unnest {
+                args,
+                ordinality,
+                columns: names,
+            },
+        };
+        Ok(TableRef {
+            schema: None,
+            table: alias.clone(),
+            alias: Some(alias),
+            rows: Some(Box::new(source)),
+        })
+    }
+
+    /// `(e, …), (e, …)` after `VALUES`, each a general scalar expression.
+    fn parse_values_rows(&mut self) -> Result<Vec<Vec<ScalarExpr>>, ParseError> {
+        let mut rows = Vec::new();
+        loop {
+            self.expect(&Tok::LParen, "(")?;
+            let mut row = vec![self.parse_scalar_expr()?];
+            while matches!(self.peek(), Some(Tok::Comma)) {
+                self.next();
+                row.push(self.parse_scalar_expr()?);
+            }
+            self.expect(&Tok::RParen, ")")?;
+            rows.push(row);
+            if !matches!(self.peek(), Some(Tok::Comma)) {
+                return Ok(rows);
+            }
+            self.next();
+        }
     }
 
     /// Zero or more `[INNER | LEFT [OUTER]] JOIN table ON condition`. A single inner
@@ -1547,7 +1712,7 @@ impl Parser {
                 break;
             };
             self.expect(&Tok::Join, "JOIN")?;
-            let table = self.parse_table_ref()?;
+            let table = self.parse_from_item()?;
             self.expect(&Tok::On, "ON")?;
             let on = self.parse_top_scalar_expr()?;
             joins.push(JoinClause { kind, table, on });
@@ -1821,6 +1986,29 @@ impl Parser {
 /// **without** parentheses (`CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`).
 /// pg_dump and pgbench emit these bare. `now()` is spelled with parentheses and
 /// is handled separately; both map to the same function name here.
+/// Wrap `value` in the cast `ty` names (see `Parser::parse_values_item`).
+fn values_cast(value: ScalarValue, ty: TypeName) -> Result<ScalarValue, ParseError> {
+    let regclass = !ty.array
+        && ty.name == "regclass"
+        && ty
+            .schema
+            .as_deref()
+            .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog"));
+    if regclass {
+        return Ok(ScalarValue::Cast {
+            value: Box::new(value),
+            ty: CastTarget::Regclass,
+        });
+    }
+    match crate::cast_target_type(&ty) {
+        Some(column_type) => Ok(ScalarValue::TypeCast {
+            value: Box::new(value),
+            ty: column_type,
+        }),
+        None => Err(ParseError::UnsupportedCast(ty.name)),
+    }
+}
+
 fn bare_value_function(upper: &str) -> bool {
     matches!(upper, "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME")
 }
@@ -2902,14 +3090,133 @@ mod tests {
     }
 
     #[test]
-    fn parse_statement_insert_on_conflict_is_clear_error() {
-        let err = parse_statement("INSERT INTO t (id) VALUES (1) ON CONFLICT DO NOTHING")
-            .expect_err("ON CONFLICT must be rejected, not silently ignored");
-        // The error message names ON CONFLICT so the boundary is explicit.
-        assert!(
-            err.to_string().contains("ON CONFLICT"),
-            "error should mention ON CONFLICT, got: {err}"
+    fn values_casts_resolve_to_engine_types_in_order() {
+        use crate::types::ColumnType;
+        let Statement::Insert(ins) = parse_statement(
+            "INSERT INTO t (a, b, c, d) VALUES ($1, $4::timestamp, \
+             '2024-01-01'::date::timestamp with time zone, 'x'::regclass)",
+        )
+        .unwrap() else {
+            panic!("not an insert")
+        };
+        let row = &ins.rows[0];
+        assert_eq!(row[0], ScalarValue::Param(1));
+        assert_eq!(
+            row[1],
+            ScalarValue::TypeCast {
+                value: Box::new(ScalarValue::Param(4)),
+                ty: ColumnType::Timestamp,
+            }
         );
+        // Postfix casts apply left to right: the date cast first, then timestamptz.
+        assert_eq!(
+            row[2],
+            ScalarValue::TypeCast {
+                value: Box::new(ScalarValue::TypeCast {
+                    value: Box::new(ScalarValue::Literal(Value::Text("2024-01-01".into()))),
+                    ty: ColumnType::Date,
+                }),
+                ty: ColumnType::TimestampTz,
+            }
+        );
+        assert_eq!(
+            row[3],
+            ScalarValue::Cast {
+                value: Box::new(ScalarValue::Literal(Value::Text("x".into()))),
+                ty: CastTarget::Regclass,
+            }
+        );
+        assert!(row[1].references_param());
+    }
+
+    #[test]
+    fn a_values_cast_to_an_unimplemented_type_is_refused_by_name() {
+        let err = parse_statement("INSERT INTO t (a) VALUES ('1'::money)").unwrap_err();
+        assert_eq!(err, ParseError::UnsupportedCast("money".to_string()));
+    }
+
+    #[test]
+    fn insert_on_conflict_parses_both_actions() {
+        let Statement::Insert(ins) =
+            parse_statement("INSERT INTO t (id) VALUES (1) ON CONFLICT DO NOTHING").unwrap()
+        else {
+            panic!("not an insert")
+        };
+        assert_eq!(
+            ins.on_conflict,
+            Some(OnConflict {
+                target: vec![],
+                action: ConflictAction::Nothing
+            })
+        );
+        let Statement::Insert(ins) = parse_statement(
+            "INSERT INTO t (a, b, n) VALUES (1, 2, 3) ON CONFLICT (a, b) \
+             DO UPDATE SET n = t.n + EXCLUDED.n RETURNING a",
+        )
+        .unwrap() else {
+            panic!("not an insert")
+        };
+        let oc = ins.on_conflict.expect("ON CONFLICT recorded");
+        assert_eq!(oc.target, vec!["a".to_string(), "b".to_string()]);
+        let ConflictAction::Update(sets) = oc.action else {
+            panic!("DO UPDATE")
+        };
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].0, "n");
+        assert!(ins.returning.is_some());
+    }
+
+    /// `DO UPDATE SET` values use the general scalar grammar: mbx-cache's
+    /// `register_blob` (a `CASE` on a bound boolean, `now()`) parses.
+    #[test]
+    fn on_conflict_do_update_set_takes_general_expressions() {
+        let Statement::Insert(ins) = parse_statement(
+            "INSERT INTO namespace_blobs (namespace, algorithm, hash, size) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (namespace, algorithm, hash, size) DO UPDATE SET \
+             created_at = CASE WHEN $5 THEN now() ELSE namespace_blobs.created_at END, \
+             last_accessed_at = now()",
+        )
+        .unwrap() else {
+            panic!("not an insert")
+        };
+        let action = ins.on_conflict.expect("ON CONFLICT recorded").action;
+        let ConflictAction::Update(sets) = action else {
+            panic!("DO UPDATE")
+        };
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].0, "created_at");
+        assert!(
+            matches!(sets[0].1, ScalarExpr::Case { operand: None, .. }),
+            "{:?}",
+            sets[0].1
+        );
+        assert!(
+            matches!(&sets[1].1, ScalarExpr::Func { name, .. } if name.eq_ignore_ascii_case("now")),
+            "{:?}",
+            sets[1].1
+        );
+    }
+
+    #[test]
+    fn on_conflict_forms_without_semantics_here_are_refused_by_name() {
+        for (sql, named) in [
+            (
+                "INSERT INTO t (id) VALUES (1) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING",
+                "ON CONSTRAINT",
+            ),
+            (
+                "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) WHERE id > 0 DO NOTHING",
+                "WHERE",
+            ),
+            (
+                "INSERT INTO t (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 3 WHERE t.n < 9",
+                "WHERE",
+            ),
+        ] {
+            let err = parse_statement(sql).expect_err(sql);
+            assert!(err.to_string().contains(named), "{sql}: {err}");
+        }
     }
 
     #[test]
@@ -3280,12 +3587,9 @@ mod tests {
     fn pg_ddl_out_of_scope_clause_named_in_error() {
         // Each clause fails with a typed error whose message names it (D10);
         // the per-clause tests below pin the exact variant. `FOREIGN KEY` is no
-        // longer in this list — it parses and is enforced (see the foreign-key tests).
+        // longer in this list — it parses and is enforced (see the foreign-key tests),
+        // and neither is an inline CHECK (`inline_checks_are_recorded_with_their_columns`).
         let cases = [
-            (
-                "CREATE TABLE t (id int PRIMARY KEY, n int, CHECK (n > 0))",
-                "CHECK",
-            ),
             ("CREATE TABLE t (id serial PRIMARY KEY)", "SERIAL"),
             ("CREATE TABLE other.t (id int PRIMARY KEY)", "schema"),
         ];
@@ -3485,19 +3789,38 @@ mod tests {
     }
 
     #[test]
-    fn check_table_and_column_are_refused_by_name() {
+    fn inline_checks_are_recorded_with_their_columns() {
+        let t = create(
+            "CREATE TABLE t (id int PRIMARY KEY, n int CHECK (n > 0), m int, \
+             CONSTRAINT c CHECK (n < m), CHECK (m > 0))",
+        );
+        let got: Vec<_> = t
+            .checks
+            .iter()
+            .map(|c| (c.name.as_deref(), c.columns.join(","), c.sql.as_str()))
+            .collect();
         assert_eq!(
-            refused("CREATE TABLE t (id int PRIMARY KEY, n int, CHECK (n > 0))"),
+            got,
+            vec![
+                (None, "n".to_string(), "n > 0"),
+                (Some("c"), "n,m".to_string(), "n < m"),
+                (None, "m".to_string(), "m > 0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn check_on_add_column_and_inherit_forms_are_refused_by_name() {
+        assert_eq!(
+            refused("ALTER TABLE t ADD COLUMN n int CHECK (n > 0)"),
             UnsupportedClause::Check
         );
-        assert_eq!(
-            refused("CREATE TABLE t (id int PRIMARY KEY, n int CHECK (n > 0))"),
-            UnsupportedClause::Check
-        );
-        assert_eq!(
-            refused("CREATE TABLE t (id int PRIMARY KEY, n int, CONSTRAINT c CHECK (n > 0))"),
-            UnsupportedClause::Check
-        );
+        for sql in [
+            "CREATE TABLE t (id int PRIMARY KEY, n int CHECK (n > 0) NO INHERIT)",
+            "CREATE TABLE t (id int PRIMARY KEY, n int, CHECK (n > 0) NOT VALID)",
+        ] {
+            assert!(parse_statement(sql).is_err(), "{sql}");
+        }
     }
 
     #[test]

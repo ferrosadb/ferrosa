@@ -880,6 +880,14 @@ pub(crate) async fn execute_create_table(
             .filter(|def| def.serial)
             .map(|def| crate::pg_default::serial_extension(&def.name)),
     );
+    match inline_check_extensions(stmt) {
+        Ok(checks) => {
+            for (key, value) in checks {
+                table.extensions.insert(key, value);
+            }
+        }
+        Err(refusal) => return vec![refusal],
+    }
     if let Err(error) = env.schema.check_create_table_jsonb(&table) {
         return vec![schema_refusal(&error)];
     }
@@ -957,6 +965,68 @@ fn existing_table_reply(
 
 /// Build the `TableMetadata` for `stmt` in `keyspace`, or the refusal.
 ///
+/// Inline `CHECK`s as the `pg.check.<name>` extensions `ALTER TABLE ... ADD CHECK`
+/// writes, so one enforcement path covers both (pg-mbx-cache-sql item 4).
+///
+/// Unnamed constraints get PostgreSQL's names: `<table>_<column>_check` when the
+/// expression reads exactly one column, else `<table>_check`, numbered `1`, `2`, ...
+/// when taken. A duplicate explicit name is `42710`; an unknown column is `42703`.
+fn inline_check_extensions(
+    stmt: &CreateTableStmt,
+) -> Result<Vec<(String, String)>, BackendMessage> {
+    let table = &stmt.name.table;
+    for check in &stmt.checks {
+        if let Some(missing) = check
+            .columns
+            .iter()
+            .find(|c| !stmt.columns.iter().any(|d| &d.name == *c))
+        {
+            return Err(error_response(
+                "42703",
+                &format!("column \"{missing}\" does not exist"),
+            ));
+        }
+    }
+    let mut taken: Vec<String> = Vec::with_capacity(stmt.checks.len());
+    for name in stmt.checks.iter().filter_map(|c| c.name.as_ref()) {
+        if taken.contains(name) {
+            return Err(error_response(
+                "42710",
+                &format!("constraint \"{name}\" for relation \"{table}\" already exists"),
+            ));
+        }
+        taken.push(name.clone());
+    }
+    let mut out = Vec::with_capacity(stmt.checks.len());
+    for check in &stmt.checks {
+        let name = match &check.name {
+            Some(name) => name.clone(),
+            None => {
+                let base = match check.columns.as_slice() {
+                    [only] => format!("{table}_{only}_check"),
+                    _ => format!("{table}_check"),
+                };
+                // At most one candidate per constraint is taken, so this ends within
+                // `checks.len() + 1` tries.
+                let name = (0..=stmt.checks.len())
+                    .map(|n| {
+                        if n == 0 {
+                            base.clone()
+                        } else {
+                            format!("{base}{n}")
+                        }
+                    })
+                    .find(|candidate| !taken.contains(candidate))
+                    .expect("a free name among checks.len() + 1 candidates");
+                taken.push(name.clone());
+                name
+            }
+        };
+        out.push(crate::pg_constraint::check_extension(&name, &check.sql));
+    }
+    Ok(out)
+}
+
 /// The first primary-key column is the partition key and the rest are
 /// clustering columns in declared order, ascending (D10). Columns keep their
 /// declared order.
@@ -1061,9 +1131,39 @@ pub(crate) fn plan_create_table(
             .collect(),
         params: TableParams::default(),
         flags: HashSet::new(),
-        extensions: declared_key_extension(&stmt.primary_key),
+        extensions: column_type_extensions(
+            &stmt.columns,
+            declared_key_extension(&stmt.primary_key),
+        ),
         is_system: false,
     })
+}
+
+/// `extensions` plus the [`crate::pg_types::COLUMN_TYPE_PREFIX`] marker of every
+/// `timestamptz` column in `columns`.
+fn column_type_extensions(
+    columns: &[ColumnDef],
+    mut extensions: HashMap<String, String>,
+) -> HashMap<String, String> {
+    for def in columns {
+        if let Some((key, value)) = column_type_extension(def) {
+            extensions.insert(key, value);
+        }
+    }
+    extensions
+}
+
+/// The [`crate::pg_types::COLUMN_TYPE_PREFIX`] marker a column definition needs: a
+/// `timestamptz` column is stored as CQL `timestamp` and typed OID 1184 by this marker.
+pub(crate) fn column_type_extension(def: &ColumnDef) -> Option<(String, String)> {
+    if def.ty == PgType::TimestampTz {
+        Some((
+            crate::pg_types::column_type_key(&def.name),
+            crate::pg_types::TIMESTAMPTZ_MARKER.to_string(),
+        ))
+    } else {
+        None
+    }
 }
 
 /// The primary key PostgreSQL should later report, recorded on the table as
@@ -1142,6 +1242,21 @@ pub(crate) fn cql_type_string(def: &ColumnDef) -> Result<String, BackendMessage>
 }
 
 fn scalar_cql_type_string(def: &ColumnDef) -> Result<&'static str, BackendMessage> {
+    // CQL has one timestamp cell type. A `timestamptz` column stores UTC instants in
+    // it and is typed OID 1184 by its column-type marker (`column_type_extension`);
+    // the D10 name map refuses `timestamptz` so no other path can drop the zone.
+    if def.ty == PgType::TimestampTz {
+        if def.array {
+            return Err(error_response(
+                "0A000",
+                &format!(
+                    "column \"{}\": timestamptz[] is not supported (no timestamptz array type)",
+                    def.name
+                ),
+            ));
+        }
+        return Ok("timestamp");
+    }
     let cql = cql_type_for_pg_name(pg_type_name(def.ty)).map_err(|e| match e {
         PgTypeError::UnknownPgTypeName(name) => error_response(
             "42704",
@@ -1239,6 +1354,33 @@ mod tests {
 
     fn plan_err(sql: &str) -> String {
         format!("{:?}", plan(sql).expect_err("must be refused"))
+    }
+
+    /// A `timestamptz` column is a CQL `timestamp` cell with the column-type marker that
+    /// types it OID 1184; a `timestamp` column has no marker (t_59df79e5).
+    #[test]
+    fn a_timestamptz_column_is_a_marked_timestamp_cell() {
+        let meta = plan(
+            "CREATE TABLE t (id bigint PRIMARY KEY, a timestamptz, \
+             b timestamp with time zone, c timestamp)",
+        )
+        .expect("timestamptz DDL plans");
+        for name in ["a", "b", "c"] {
+            assert_eq!(meta.columns[name].column_type, "timestamp", "{name}");
+        }
+        assert!(crate::pg_types::is_timestamptz_column(&meta, "a"));
+        assert!(crate::pg_types::is_timestamptz_column(&meta, "b"));
+        assert!(!crate::pg_types::is_timestamptz_column(&meta, "c"));
+        let base = crate::pg_types::for_column_type(ferrosa_sql::ColumnType::Timestamp);
+        let typed = |c: &str| crate::pg_types::table_column_type(&meta, c, base).map(|p| p.oid);
+        assert_eq!(typed("a"), Ok(1184));
+        assert_eq!(typed("c"), Ok(1114));
+        // A marker on a column whose cells are not timestamps is refused, not ignored.
+        let int = crate::pg_types::for_column_type(ferrosa_sql::ColumnType::BigInt);
+        assert!(crate::pg_types::table_column_type(&meta, "a", int).is_err());
+        assert!(
+            plan_err("CREATE TABLE t (id bigint PRIMARY KEY, a timestamptz[])").contains("0A000")
+        );
     }
 
     /// PostgreSQL allows a table with no PRIMARY KEY. ferrosa's storage needs a partition
