@@ -587,7 +587,9 @@ def elaborate(lean_file: Path, crate_lib: str) -> dict:
                 "compiled": False, "error": str(err)}
     # [lake] exits non-zero on warnings in some configurations; the errors themselves are the
     # verdict, so do not let the exit status override a clean parse.
-    return {"lean_errors": len(errors), "errors": errors[:200],
+    # Every error, not the first 200: the ratchet's classes are counted from this list, so a
+    # truncated list gave every Lean class a ceiling it could grow past unseen.
+    return {"lean_errors": len(errors), "errors": errors,
             "sorry_declarations": len(sorry_names), "sorry_names": sorry_names,
             "external_stubs": external,
             "boundary_models": boundary.referenced(text, manifest) if manifest else [],

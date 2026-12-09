@@ -153,6 +153,49 @@ class UncappedElaborationTest(unittest.TestCase):
         self.assertEqual(len(report.lean_errors(out, ["x"] * 200)), 150)
 
 
+class EveryErrorIsClassifiedTest(unittest.TestCase):
+    """The record kept only the first 200 Lean errors, and the classes are counted from that
+    list. ferrosa-graph has 768 errors under the old pin, so 568 were in no class. The rescue
+    that should have counted them as `lean.unclassified` compared the Lean error count with the
+    sum of EVERY class, sorry and translation errors included, and those were larger, so it
+    never fired. Each Lean class therefore had a ceiling of at most 200, and growth past it went
+    unseen. Sabotage: truncate `errors` in elaborate() again, or compare against all classes in
+    read_records(). A test below fails."""
+
+    def test_the_record_keeps_every_lean_error(self):
+        out = "\n".join(f"/w/F.lean:{n}:0: error: Type mismatch" for n in range(1, 301))
+        with tempfile.TemporaryDirectory() as tmp:
+            lean_file = Path(tmp) / "F.lean"
+            lean_file.write_text("\n".join(["x"] * 400))
+            done = type("Done", (), {"returncode": 1, "stdout": out, "stderr": ""})()
+            saved = report.run, report.LEAN_PKG
+            report.run = lambda *a, **k: done
+            report.LEAN_PKG = tmp
+            try:
+                rec = report.elaborate(lean_file, "ferrosa_x")
+            finally:
+                report.run, report.LEAN_PKG = saved
+        self.assertEqual(rec["lean_errors"], 300)
+        self.assertEqual(len(rec["errors"]), 300)
+
+    def test_a_short_error_list_is_rescued_even_beside_large_other_classes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            rec = {**record(lean_errors=2), "translation_errors": 50,
+                   "sorry_declarations": 40, "sorry_names": [f"a.f{i}" for i in range(40)]}
+            fx.write({"ferrosa-cdc": rec})
+            detail = json.loads((fx.inventory / "ferrosa-cdc.json").read_text())
+            state = json.loads(fx.state.read_text())
+            state["crates"]["ferrosa-cdc"]["measurement"]["lean_errors"] = 7
+            detail["lean_errors"] = 7          # same run: the detail list holds only 2 of 7
+            fx.state.write_text(json.dumps(state))
+            (fx.inventory / "ferrosa-cdc.json").write_text(json.dumps(detail))
+            entry = ratchet.read_records(fx.inventory)["ferrosa-cdc"]
+        lean = sum(n for k, n in entry["classes"].items() if k.startswith("lean."))
+        self.assertEqual(lean, 7)
+        self.assertEqual(entry["classes"]["lean.unclassified"], 5)
+
+
 class TraitImplMethodFilterTest(unittest.TestCase):
     """A Rust impl of a standard trait may define methods the Lean model of that trait has no
     field for (`impl Iterator for array::IntoIter` defines `count`, `fold`, `nth`; the model's

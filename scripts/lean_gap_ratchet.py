@@ -278,11 +278,12 @@ def read_records(inventory: Path) -> dict[str, dict]:
             entry = crate_entry(merged)
             # A count with no error list must still be ratcheted: an unclassified total that
             # grew is exactly the silent growth this gate exists to stop.
-            if (merged.get("lean_errors") or 0) > sum(entry["classes"].values()):
-                missing = merged["lean_errors"] - sum(
-                    n for k, n in entry["classes"].items() if k.startswith("lean."))
-                if missing > 0:
-                    entry["classes"]["lean.unclassified"] = missing
+            # Only the Lean classes measure the same thing as `lean_errors`: comparing against
+            # every class let a large sorry or translation count hide hundreds of missing errors.
+            missing = (merged.get("lean_errors") or 0) - sum(
+                n for k, n in entry["classes"].items() if k.startswith("lean."))
+            if missing > 0:
+                entry["classes"]["lean.unclassified"] = missing
         entry["measured_at"] = row.get("measured_at")
         entry["fingerprint"] = row.get("fingerprint")
         out[name] = entry
