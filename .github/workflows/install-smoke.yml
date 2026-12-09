@@ -48,8 +48,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            runner: ubuntu-latest
+          - os: ubuntu-24.04
+            runner: ubuntu-24.04
           - os: macos-15
             runner: macos-15
     runs-on: ${{ matrix.runner }}
@@ -134,8 +134,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            runner: ubuntu-latest
+          - os: ubuntu-24.04
+            runner: ubuntu-24.04
           - os: macos-15
             runner: macos-15
     runs-on: ${{ matrix.runner }}
@@ -169,8 +169,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            runner: ubuntu-latest
+          - os: ubuntu-24.04
+            runner: ubuntu-24.04
           - os: macos-15
             runner: macos-15
     runs-on: ${{ matrix.runner }}

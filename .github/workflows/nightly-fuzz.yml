@@ -26,7 +26,7 @@ permissions:
 jobs:
   fuzz:
     name: Property Test Fuzzing (bounded)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Sized so the WHOLE job (setup + both bounded fuzz steps + verdict) fits
     # under the cap and the run completes instead of being cancelled. Each fuzz
     # step is bounded by an inner `timeout` (wall-clock budget) BELOW its step
@@ -283,7 +283,7 @@ jobs:
 
   smoke-test:
     name: Docker Smoke Test (Pair Mode)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Image build (cold cache) + rustfs bring-up + pair/cluster tests can exceed
     # 35 min on GitHub-hosted runners. Size this to the same cap as the fuzz job
     # so a slow build does not cancel the run before the smoke test completes.
@@ -406,7 +406,7 @@ jobs:
 
   perf-regression:
     name: Accord perf regression (absolute thresholds)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # These assertions are ABSOLUTE bounds — wall-clock for the accord::perf /
     # accord::perf_regression benchmarks, resident bytes for
     # tests/accord_apply_decode_residency.rs — so they only mean something when

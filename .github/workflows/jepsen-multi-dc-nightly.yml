@@ -31,7 +31,7 @@ jobs:
   # ── Build phase: compile the jepsen driver ONCE (no Docker here) ─────────
   build-driver:
     name: Build ferrosa-jepsen driver (once)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -71,7 +71,7 @@ jobs:
   tier-multi-dc:
     name: tier-multi-dc bank workload (T3)
     needs: build-driver
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
