@@ -196,6 +196,70 @@ class EveryErrorIsClassifiedTest(unittest.TestCase):
         self.assertEqual(entry["classes"]["lean.unclassified"], 5)
 
 
+SOURCED_LEAN = "\n".join([
+    "/-- [ferrosa_sparql::aggregate::count_expression]:",            # 1
+    "    Source: 'ferrosa-sparql/src/aggregate.rs', lines 40:0-61:1",
+    "    Visibility: public -/",
+    "def aggregate.count_expression : U32 → Result U32 := sorry",     # 4
+    "",
+    "def P.Insts.CoreOpsFunctionFnOnce : U32 := sorry",               # 6
+])
+SOURCED_OUT = "\n".join(f"FerrosaSparql.lean:{n}:4: warning: declaration uses `sorry`"
+                        for n in (4, 6))
+
+
+class TranslationErrorBecameSorryTest(unittest.TestCase):
+    """A translation error (ruling 1) is an error like a Lean error. When the new pin prints the
+    item it failed on as a `sorry` hole, that is an error that became a `sorry`, the move
+    unit_moves already allows for a Lean error. measure7 had hundreds of these: ferrosa-sparql's
+    `aggregate.count_expression` failed to translate under the old pin and is a hole under the
+    new one. The match is by Rust source span: the old error's `Source:` lies inside the span
+    in the hole's doc comment. Sabotage: drop the span match -- the re-pin test fails ("new:").
+    Truncating `translation_messages` again fails the count test."""
+
+    def test_sorry_sources_come_from_the_doc_comment(self):
+        self.assertEqual(boundary.sorry_sources(SOURCED_LEAN, SOURCED_OUT),
+                         {"aggregate.count_expression": "ferrosa-sparql/src/aggregate.rs:40-61"})
+
+    def test_every_translation_message_is_kept(self):
+        raw = "\n".join(f"[Error] e{i}\nSource: 'x/src/a.rs', lines {i}:0-{i}:1"
+                        for i in range(1, 301))
+        fields = report.translation_fields(raw)
+        self.assertEqual(fields["translation_errors"], 300)
+        self.assertEqual(len(fields["translation_messages"]), 300)
+
+    def _repin(self, old_span: str):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fx = Fixture(root)
+            (root / "old").mkdir()
+            old = Fixture(root / "old")
+            base = with_names(record(lean_errors=1), ["ferrosa.f"])
+            fx.write({"ferrosa-cdc": base}, OLD_PIN)
+            done = fx.run("update", "--no-verify-build")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            old.write({"ferrosa-cdc": with_translation(
+                base, [f"Dynamic trait types are not supported yet | Source: {old_span}"])},
+                OLD_PIN)
+            new = {**with_names(record(lean_errors=1),
+                                ["ferrosa.f", "aggregate.count_expression"]),
+                   "sorry_sources": {"aggregate.count_expression":
+                                     "ferrosa-sparql/src/aggregate.rs:40-61"}}
+            fx.write({"ferrosa-cdc": new}, NEW_PIN)
+            return fx.run("update", "--no-verify-build",
+                          "--old-pin-inventory", str(old.inventory))
+
+    def test_a_hole_where_the_old_pin_had_a_translation_error_is_accounted(self):
+        done = self._repin("'ferrosa-sparql/src/aggregate.rs', lines 45:8-47:9")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("translation error -> sorry  aggregate.count_expression", done.stdout)
+
+    def test_a_hole_with_no_old_error_inside_it_is_still_new(self):
+        done = self._repin("'ferrosa-sparql/src/aggregate.rs', lines 70:0-71:1")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("new: aggregate.count_expression", done.stdout)
+
+
 class SorryOwnerNameTest(unittest.TestCase):
     """A `sorry` whose owner the report cannot name is recorded as `?line<n>`. That differs
     between pins, so at a re-pin it always reads as a new `sorry`. aeneas writes a recursive trait

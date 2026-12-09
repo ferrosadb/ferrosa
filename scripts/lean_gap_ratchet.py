@@ -104,6 +104,22 @@ RE_ERROR_IDENT = re.compile(r"(?:Unknown (?:identifier|constant)|does not contai
 # Instance key, not a class: the declarations that hold a Lean error.
 ERROR_OWNER = "error.owner"
 
+# Instance keys, not classes: the Rust span (`file:first-last`) of each translation error, and
+# `name@file:first-last` for each `sorry` whose doc comment has one. A re-pin uses them to see a
+# hole standing where the old pin had a translation error.
+TRANSLATION_SPAN = "translation.span"
+SORRY_SOURCE = "sorry.source"
+RE_MESSAGE_SPAN = re.compile(r"Source: '([^']+)', lines (\d+):\d+-(\d+):\d+")
+
+
+def parse_span(span: str) -> tuple[str, int, int] | None:
+    """`file:first-last` as (file, first, last), or None."""
+    path, _, lines = span.rpartition(":")
+    first, _, last = lines.partition("-")
+    if not path or not first.isdigit() or not last.isdigit():
+        return None
+    return path, int(first), int(last)
+
 
 def crash_class(record: dict) -> str:
     """The exception a translator crash died of, as a class.
@@ -145,6 +161,11 @@ def classes_of(record: dict) -> tuple[dict[str, int], dict[str, list[str]]]:
         counts[TRANSLATION] = counts.get(TRANSLATION, 0) + transl
         where.setdefault(TRANSLATION, []).extend(
             str(m)[:160] for m in (record.get("translation_messages") or [])[:transl])
+        for m in record.get("translation_messages") or []:
+            span = RE_MESSAGE_SPAN.search(str(m))
+            if span:
+                where.setdefault(TRANSLATION_SPAN, []).append(
+                    f"{span.group(1)}:{span.group(2)}-{span.group(3)}")
 
     sorry = record.get("sorry_declarations") or 0
     if sorry:
@@ -153,6 +174,8 @@ def classes_of(record: dict) -> tuple[dict[str, int], dict[str, list[str]]]:
         # model and which was closed (repin_diff).
         if record.get("sorry_names"):
             where["sorry.declaration"] = [str(n) for n in record["sorry_names"]]
+        for name, span in (record.get("sorry_sources") or {}).items():
+            where.setdefault(SORRY_SOURCE, []).append(f"{name}@{span}")
 
     # Boundary models are opaque by design: counted, gated, and never a closed `sorry`.
     models = record.get("boundary_models")
@@ -245,8 +268,8 @@ def merge_record(row: dict, path: Path) -> dict:
     if meas.get("sorry") is not None:
         rec["sorry_declarations"] = meas["sorry"]
     if not same_run:
-        for key in ("errors", "translation_messages", "sorry_names", "boundary_models",
-                    "external_stubs"):
+        for key in ("errors", "translation_messages", "sorry_names", "sorry_sources",
+                    "boundary_models", "external_stubs"):
             rec.pop(key, None)
     return rec
 
@@ -602,6 +625,26 @@ def units(entry: dict, crate: str) -> dict[str, dict]:
     return {crate: entry}
 
 
+def translation_holes(candidates: set[str], old_spans: list[str],
+                      new_sources: list[str]) -> set[str]:
+    """The candidate `sorry` names whose Rust span holds an old-pin translation error.
+
+    Ruling 1 counts a translation error as an error. When the new pin prints the item it failed
+    on as a hole, the error became a `sorry`: the same move as a Lean error that became one. The
+    item is matched by span, because the error names a source location, not a Lean name.
+    """
+    errors = [s for s in (parse_span(x) for x in old_spans) if s]
+    found: set[str] = set()
+    for entry in new_sources:
+        name, _, span = entry.rpartition("@")
+        hole = parse_span(span)
+        if name not in candidates or hole is None:
+            continue
+        if any(f == hole[0] and hole[1] <= a and b <= hole[2] for f, a, b in errors):
+            found.add(name)
+    return found
+
+
 def unit_moves(where: str, base: dict, now: dict) -> tuple[list[str], list[str]]:
     """(report, failures) for one unit across a re-pin: where each `sorry` went, by name.
 
@@ -642,7 +685,10 @@ def unit_moves(where: str, base: dict, now: dict) -> tuple[list[str], list[str]]
     # Only where the error left: a declaration that keeps its error and gains a `sorry` grew.
     was_error = set(b_inst.get(ERROR_OWNER, [])) - set(n_inst.get(ERROR_OWNER, []))
     from_error = sorted((new_names - old_names) & was_error)
-    appeared = sorted(new_names - old_names - was_error)
+    from_translation = sorted(translation_holes(new_names - old_names - was_error,
+                                                b_inst.get(TRANSLATION_SPAN, []),
+                                                n_inst.get(SORRY_SOURCE, [])))
+    appeared = sorted(new_names - old_names - was_error - set(from_translation))
     # Ruling 3: a model named by an old-pin error replaced that error, like an error that
     # became a `sorry`. It is still a boundary model, never a close.
     old_idents = set(b_inst.get(ERROR_IDENT, []))
@@ -654,18 +700,22 @@ def unit_moves(where: str, base: dict, now: dict) -> tuple[list[str], list[str]]
     external_models = sorted((new_models - old_models - old_names - old_idents) & old_external)
     unearned = sorted((new_models - old_models) - old_names - old_idents - old_external)
 
-    if new_n > old_n + len(from_error) or appeared:
+    if new_n > old_n + len(from_error) + len(from_translation) or appeared:
         fail.append(f"FAIL re-pin: {where} sorry {old_n} -> {new_n}; new: "
                     + (", ".join(appeared[:20]) or "(same names, more of them)"))
     if unearned:
         fail.append(f"FAIL re-pin: {where} boundary models that were not sorry under the old "
                     f"pin: {', '.join(unearned[:20])}")
-    if old_n != new_n or moved or closed or from_error or error_models or external_models:
+    if (old_n != new_n or moved or closed or from_error or from_translation or error_models
+            or external_models):
         report.append(f"{where}: sorry {old_n} -> {new_n}: {len(moved)} moved to boundary, "
-                      f"{len(closed)} closed, {len(from_error)} were errors")
+                      f"{len(closed)} closed, {len(from_error)} were errors"
+                      + (f", {len(from_translation)} were translation errors"
+                         if from_translation else ""))
         report += [f"    -> boundary  {n}" for n in moved]
         report += [f"    -> closed    {n}" for n in closed]
         report += [f"    error -> sorry  {n}" for n in from_error]
+        report += [f"    translation error -> sorry  {n}" for n in from_translation]
         report += [f"    error -> boundary  {n}" for n in error_models]
         report += [f"    external -> boundary  {n}" for n in external_models]
     return report, fail

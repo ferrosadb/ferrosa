@@ -221,6 +221,42 @@ def split_sorry_owners(lean_text: str, lean_output: str,
     return own, external
 
 
+RE_DOC_SOURCE = re.compile(r"^\s*Source: '([^']+)', lines (\d+):\d+-(\d+):\d+")
+
+
+def doc_source_at(lines: list[str], start: int) -> str | None:
+    """`file:first-last`, the Rust span in the doc comment above a declaration starting at
+    `start`, or None when it has no doc comment with a `Source:` line."""
+    for i in range(start - 1, max(start - ORIGIN_WINDOW, -1), -1):
+        line = lines[i]
+        if not line.strip() or RE_DECL.match(line):
+            return None                 # reached the previous declaration
+        m = RE_DOC_SOURCE.match(line)
+        if m:
+            return f"{m.group(1)}:{m.group(2)}-{m.group(3)}"
+    return None
+
+
+def sorry_sources(lean_text: str, lean_output: str) -> dict[str, str]:
+    """Each `sorry` owner that has a Rust source span in its doc comment, with that span.
+
+    A re-pin uses it to see that a hole stands where the old pin had a translation error: the
+    error's `Source:` lies inside the hole's span (ruling 1 counts translation errors as errors,
+    and an error that becomes a `sorry` is accounted, not new)."""
+    lines = lean_text.splitlines()
+    out: dict[str, str] = {}
+    for raw in lean_output.splitlines():
+        m = RE_SORRY_WARNING.match(re.sub(r"\x1b\[[0-9;]*m", "", raw))
+        if not m:
+            continue
+        line = int(m.group(1))
+        start = declaration_start(lines, line - 1) if 0 < line <= len(lines) else None
+        span = doc_source_at(lines, start) if start is not None else None
+        if span:
+            out[owner(lines, line)] = span
+    return out
+
+
 def sorry_owners(lean_text: str, lean_output: str) -> list[str]:
     """The declaration named by each `declaration uses sorry` warning, in warning order.
 

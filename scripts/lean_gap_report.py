@@ -496,17 +496,24 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
                 "log": "\n".join(raw.splitlines()[-40:])}
     lean_files.sort(key=lambda f: f.stat().st_mtime)
 
-    translation, unique = aeneas_errors(raw)
     return {
         "stage": "aeneas",
         "llbc": str(llbc_path),
         "lean": str(lean_files[0]),
-        "translation_errors": len(translation),
-        "translation_unique_reported": unique,
-        "translation_messages": translation[:200],
+        **translation_fields(raw),
         "aeneas_exit": aeneas.returncode,
         "tracing_shim": shim.describe(tracing),
     }
+
+
+def translation_fields(raw: str) -> dict:
+    """The record's translation-error fields. Every message is kept: a re-pin matches each one's
+    `Source:` against the holes the new pin prints, so a truncated list would turn accounted
+    holes into new ones."""
+    translation, unique = aeneas_errors(raw)
+    return {"translation_errors": len(translation),
+            "translation_unique_reported": unique,
+            "translation_messages": translation}
 
 
 def aeneas_errors(raw: str) -> tuple[list[str], int | None]:
@@ -591,6 +598,7 @@ def elaborate(lean_file: Path, crate_lib: str) -> dict:
     # truncated list gave every Lean class a ceiling it could grow past unseen.
     return {"lean_errors": len(errors), "errors": errors,
             "sorry_declarations": len(sorry_names), "sorry_names": sorry_names,
+            "sorry_sources": boundary.sorry_sources(text, out),
             "external_stubs": external,
             "boundary_models": boundary.referenced(text, manifest) if manifest else [],
             # None says this Aeneas declares no boundary models, so zero is the real count.
