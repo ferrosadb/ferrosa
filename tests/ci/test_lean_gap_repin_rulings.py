@@ -285,6 +285,18 @@ class SorryOwnerNameTest(unittest.TestCase):
         self.assertEqual(boundary.owner(lines, 1),
                          "bolt.codec.PackValue.Insts.CoreCmpPartialEqPackValue")
 
+    def test_an_error_that_names_its_declaration_is_owned_by_it(self):
+        # ferrosa-sparql under the old pin: Lean reported this at the start of the next
+        # declaration (a closure instance), so the position gave the wrong owner, and the
+        # new pin's `spill.term_key` hole read as new. The message names the declaration.
+        lines = ["def spill.term_key (t : Term) : Result Key := do",
+                 "  sorry",
+                 "def spill.term_key.closure.Insts.CoreOpsFunctionFnOnce : U32 := 0"]
+        out = ("/w/FerrosaSparql.lean:3:0: error: declaration `ferrosa_sparql.spill.term_key` "
+               "contains universe level metavariables at the expression")
+        errors = report.lean_errors(out, lines, crate_lib="ferrosa_sparql")
+        self.assertEqual(errors[0]["decl"], "spill.term_key")
+
 
 class TraitImplMethodFilterTest(unittest.TestCase):
     """A Rust impl of a standard trait may define methods the Lean model of that trait has no

@@ -536,8 +536,24 @@ def aeneas_errors(raw: str) -> tuple[list[str], int | None]:
     return messages, int(totals.group(2)) if totals else None
 
 
-def lean_errors(out: str, lines: list[str]) -> list[dict]:
-    """Every error in Lean's output, tagged or not. `lines` is the Lean source, for `decl`.
+RE_NAMED_DECL = re.compile(r"^declaration `([^`]+)`")
+
+
+def error_owner(message: str, lines: list[str], line: int, crate_lib: str | None) -> str:
+    """The declaration an error belongs to. Lean names it in some messages ("declaration `X`
+    contains universe level metavariables"), and reports those at a position that may already
+    be the next declaration's; the name wins over the position."""
+    m = RE_NAMED_DECL.match(message)
+    if m:
+        name = m.group(1)
+        prefix = f"{crate_lib}." if crate_lib else ""
+        return name[len(prefix):] if prefix and name.startswith(prefix) else name
+    return boundary.owner(lines, line)
+
+
+def lean_errors(out: str, lines: list[str], crate_lib: str | None = None) -> list[dict]:
+    """Every error in Lean's output, tagged or not. `lines` is the Lean source, for `decl`;
+    `crate_lib`, the namespace Lean prefixes to the crate's own names.
 
     Raises ValueError on an error line this parser cannot read: a format change must not turn
     into a lower count."""
@@ -553,7 +569,7 @@ def lean_errors(out: str, lines: list[str]) -> list[dict]:
         # `decl` lets a re-pin see that an error became a `sorry` in the same declaration.
         errors.append({"location": f"{Path(m.group(1)).name}:{m.group(2)}:{m.group(3)}",
                        "kind": m.group(4) or UNTAGGED, "message": m.group(5)[:300],
-                       "decl": boundary.owner(lines, int(m.group(2)))})
+                       "decl": error_owner(m.group(5), lines, int(m.group(2)), crate_lib)})
     return errors
 
 
@@ -572,7 +588,7 @@ def elaborate(lean_file: Path, crate_lib: str) -> dict:
     out = (res.stdout or "") + (res.stderr or "")
     lines = lean_file.read_text().splitlines()
     try:
-        errors = lean_errors(out, lines)
+        errors = lean_errors(out, lines, crate_lib)
     except ValueError as err:
         return {"stage": "elaboration", "lean_errors": None, "sorry_declarations": None,
                 "compiled": False, "error": str(err)}
