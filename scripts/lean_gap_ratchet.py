@@ -647,7 +647,12 @@ def unit_moves(where: str, base: dict, now: dict) -> tuple[list[str], list[str]]
     # became a `sorry`. It is still a boundary model, never a close.
     old_idents = set(b_inst.get(ERROR_IDENT, []))
     error_models = sorted((new_models - old_models - old_names) & old_idents)
-    unearned = sorted((new_models - old_models) - old_names - old_idents)
+    # An external stub is a `sorry` hole for another crate's item (ruling 2). A model taking it
+    # over is the same move as one taking over an own `sorry`; the external class it left is
+    # held to its old-pin ceiling by compare().
+    old_external = set(b_inst.get(EXTERNAL, []))
+    external_models = sorted((new_models - old_models - old_names - old_idents) & old_external)
+    unearned = sorted((new_models - old_models) - old_names - old_idents - old_external)
 
     if new_n > old_n + len(from_error) or appeared:
         fail.append(f"FAIL re-pin: {where} sorry {old_n} -> {new_n}; new: "
@@ -655,13 +660,14 @@ def unit_moves(where: str, base: dict, now: dict) -> tuple[list[str], list[str]]
     if unearned:
         fail.append(f"FAIL re-pin: {where} boundary models that were not sorry under the old "
                     f"pin: {', '.join(unearned[:20])}")
-    if old_n != new_n or moved or closed or from_error or error_models:
+    if old_n != new_n or moved or closed or from_error or error_models or external_models:
         report.append(f"{where}: sorry {old_n} -> {new_n}: {len(moved)} moved to boundary, "
                       f"{len(closed)} closed, {len(from_error)} were errors")
         report += [f"    -> boundary  {n}" for n in moved]
         report += [f"    -> closed    {n}" for n in closed]
         report += [f"    error -> sorry  {n}" for n in from_error]
         report += [f"    error -> boundary  {n}" for n in error_models]
+        report += [f"    external -> boundary  {n}" for n in external_models]
     return report, fail
 
 

@@ -319,6 +319,19 @@ class RepinRulingsTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn(f"error -> boundary  {MODEL}", done.stdout)
 
+    def test_a_boundary_model_that_replaced_an_external_stub_is_a_move(self):
+        # An external stub is a `sorry` hole for another crate's item (ruling 2). A boundary model
+        # that takes it over is the same move as one that takes over an own `sorry`: still
+        # unproven, opaque on purpose. measure5 found this for every new model (core.sync.atomic,
+        # OsStr, arc_swap ...). Sabotage: drop the external-stub exemption -- "were not sorry".
+        model = "core.sync.atomic.Atomic"
+        old = with_external(with_names(record(lean_errors=1), ["ferrosa.f"]), [model, "core.x"])
+        new = with_external(with_names(record(lean_errors=1), ["ferrosa.f"], [model]), ["core.x"])
+        self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"]))
+        done = self.repin(old, new)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"external -> boundary  {model}", done.stdout)
+
     def test_a_boundary_model_with_no_old_sorry_or_error_is_still_unearned(self):
         self.ceilings(with_names(record(lean_errors=1), ["ferrosa.f"]))
         done = self.repin(with_names(record(lean_errors=1), ["ferrosa.f"]),
