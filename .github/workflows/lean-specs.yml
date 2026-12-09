@@ -60,7 +60,7 @@ jobs:
   specs:
     name: Build and run the harness
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -103,7 +103,7 @@ jobs:
   book:
     name: Build the PDF
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -182,7 +182,7 @@ jobs:
   ratchet:
     name: The gap inventory may shrink, never grow
     if: github.event_name == 'schedule' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
       # The pin. `baseline.json` says which build the numbers in it came from, and the

@@ -30,7 +30,7 @@ jobs:
   # ── Stage 1: Format + Lint (fast feedback) ──────────────────────────
   fmt:
     name: Format
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
@@ -165,7 +165,7 @@ jobs:
   # SAFETY comment names no mechanism. The rule is docs/unsafe-policy.md.
   unsafe-allowlist:
     name: unsafe is only where the platform forces it
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Every production unsafe site is allowlisted with a mechanism
@@ -175,7 +175,7 @@ jobs:
 
   no-memory-public:
     name: memory-public is NOT TO BE USED
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: No reference to memory-public
@@ -188,7 +188,7 @@ jobs:
   # scripts/README.md.
   no-python-data-writes:
     name: scripts must not write into a data dir
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: No script writes into a data directory
@@ -204,7 +204,7 @@ jobs:
   # requests before anyone read the run page (47230297095, 2026-12-03).
   no-pr-target-trigger:
     name: no workflow triggers pull_request_target
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: No blocked trigger
@@ -226,7 +226,7 @@ jobs:
   # file. The cgroup cases skip where there is no user manager, as in this runner.
   lean-gap-extraction-limits:
     name: Lean gap extraction is serialized and capped
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Extraction lock, memory ceiling and exclusion tests
@@ -256,7 +256,7 @@ jobs:
   # is the invariant; the test proves it fails on a drifted lane.
   all-features-lane-live-infra:
     name: every --all-features lane excludes the live-infra tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Live-infra tests are excluded from every all-features lane
@@ -271,7 +271,7 @@ jobs:
   # list includes ferrosa-jsonb (T-100).
   json-guards:
     name: jsonb guards (serde_json features, arrow-free)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
@@ -292,7 +292,7 @@ jobs:
   # guard-excluded-crates-have-ci.sh step in json-guards fails if it is dropped.
   jsonb-conformance:
     name: jsonb conformance oracle (clippy + tests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
@@ -318,7 +318,7 @@ jobs:
     # a merely skipped required job must not make a regression mergeable.
     needs: criterion-regression
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Require the Criterion gate to succeed
         if: needs.criterion-regression.result != 'success'
@@ -356,7 +356,7 @@ jobs:
   # ── Stage 2: Tests ──────────────────────────────────────────────────
   test:
     name: Test + Coverage
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # Line-tables-only debuginfo for test binaries: the dominant disk cost
       # in this job. Keeps usable panic backtraces; halves target size.
@@ -551,7 +551,7 @@ jobs:
   # ferrosa Postgres front-end's SELECT/DML semantics to PostgreSQL.
   postgres-oracle:
     name: Differential Oracle (vs PostgreSQL)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # Our digest-pinned mirror, not Docker Hub. Published from
       # ferrosa-installer's service catalog (sources.json; see
@@ -641,7 +641,7 @@ jobs:
   # new listener, and a job that needs Flight sets it to true.
   musl:
     name: Static Build (musl)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
@@ -758,7 +758,7 @@ jobs:
     # Packages the glibc job's binaries; a container job has no docker daemon,
     # so the image is built here, on the host, without compiling anything.
     needs: glibc
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
@@ -836,7 +836,7 @@ jobs:
   # they don't have Docker.
   jepsen-smoke:
     name: Jepsen Smoke Tier
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -939,7 +939,7 @@ jobs:
     # gate actually exercises the fix it ships with.
     # If this goes red, fix the Accord path — do not re-add a skip.
     needs: build-node-image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       # The image `cqlsh` runs from in the two steps below. Our digest-pinned
@@ -1143,7 +1143,7 @@ jobs:
   secure-compose:
     name: Production Compose overlay (TLS + auth)
     needs: build-node-image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       # Pin the runtime: ubuntu-latest ships podman too, and a previous
@@ -1201,7 +1201,7 @@ jobs:
   # ── Stage 2c: Example CQL tests (runs the node image) ──────────────
   examples:
     name: Example CQL Scripts
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build-node-image
     timeout-minutes: 20
     steps:
@@ -1380,7 +1380,7 @@ jobs:
   install-smoke:
     name: Install smoke (${{ matrix.libc }} tarball)
     needs: [glibc, musl]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -1410,7 +1410,7 @@ jobs:
   # ── Stage 2d: Cluster integration tests (--ignored, Docker) ────────
   integration:
     name: Cluster integration tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build-node-image
     # Run on PRs, on main, AND in the merge queue (`merge_group`). Without the
     # merge_group arm this job is skipped in the queue, so a red integration run
@@ -1501,7 +1501,7 @@ jobs:
   # ── Stage 3: Documentation ─────────────────────────────────────────
   docs:
     name: Docs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
