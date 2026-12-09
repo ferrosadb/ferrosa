@@ -46,9 +46,19 @@ RE_DECL = re.compile(r"^\s*(?:@\[[^\]]*\]\s*)?(?:(?:noncomputable|private|protec
 RE_SORRY_WARNING = re.compile(r"^[^:\n]*:(\d+):\d+: warning: declaration uses .sorry.")
 RE_NAME = re.compile(r"^[A-Za-z_][\w.']*$")
 
-# How far above a warning to look for the declaration it belongs to. aeneas emits long
-# signatures, but a declaration header further than this is someone else's.
-OWNER_WINDOW = 120
+# A line that closes or opens a scope at column 0. A declaration's text never contains one, so
+# the search for the declaration a line belongs to stops there. There is no distance limit: a
+# derived `PartialEq::eq` over a 30-variant enum is 600 lines, and a fixed window left its errors
+# owned by `?line<n>`, which a re-pin could not match to the hole that replaced them.
+RE_SCOPE_EDGE = re.compile(r"^(?:end|namespace|section|mutual|noncomputable section)\b")
+
+
+def scan_up(lines: list[str], index: int):
+    """The lines from `index` up to the nearest scope edge, nearest first (bounded by `index`)."""
+    for i in range(index, -1, -1):
+        if RE_SCOPE_EDGE.match(lines[i]):
+            return
+        yield i
 
 
 @dataclass
@@ -145,7 +155,7 @@ def referenced(lean_text: str, manifest: Manifest) -> list[str]:
 
 def declaration_at(lines: list[str], index: int) -> str | None:
     """The name of the declaration whose text contains line `index` (0-based), if any."""
-    for i in range(index, max(index - OWNER_WINDOW, -1), -1):
+    for i in scan_up(lines, index):
         m = RE_DECL.match(lines[i])
         if not m:
             continue
@@ -172,7 +182,7 @@ ORIGIN_WINDOW = 16
 
 def declaration_start(lines: list[str], index: int) -> int | None:
     """The 0-based line where the declaration containing line `index` starts, if any."""
-    for i in range(index, max(index - OWNER_WINDOW, -1), -1):
+    for i in scan_up(lines, index):
         if RE_DECL.match(lines[i]):
             return i
     return None

@@ -203,6 +203,34 @@ class SorryOwnersTest(unittest.TestCase):
         self.assertEqual(boundary.sorry_owners(self.LEAN, out), ["?line40"])
 
 
+class LongBodyOwnerTest(unittest.TestCase):
+    """An error deep in a long body belongs to that body's declaration.
+
+    ferrosa-udf's derived `PartialEq::eq` for a 30-variant enum is 600 lines. Its errors 500
+    lines down were owned by `?line4683` and the like, so when the new pin printed the function
+    as a hole the re-pin could not see that the hole replaced those errors.
+    """
+    BODY = 600
+    LEAN = "\n".join([
+        "namespace ferrosa_udf",                                  # 1
+        "def convert.WitCqlValue.Insts.CoreCmpPartialEqWitCqlValue.eq",  # 2
+        "  (self other : convert.WitCqlValue) : Result Bool := do",       # 3
+        *["  ok true" for _ in range(BODY)],                     # 4 .. 603
+        "end ferrosa_udf",                                       # 604
+        "",                                                      # 605
+        "  stray",                                               # 606
+    ])
+
+    def test_an_error_far_into_a_body_is_owned_by_its_declaration(self):
+        lines = self.LEAN.splitlines()
+        self.assertEqual(boundary.owner(lines, 500),
+                         "convert.WitCqlValue.Insts.CoreCmpPartialEqWitCqlValue.eq")
+
+    def test_a_line_after_the_namespace_ends_has_no_owner(self):
+        lines = self.LEAN.splitlines()
+        self.assertEqual(boundary.owner(lines, 606), "?line606")
+
+
 class ClassesTest(unittest.TestCase):
     def test_boundary_models_are_their_own_class_with_names(self):
         rec = with_names(record(lean_errors=0), ["a", "b"], [LOCK, MUTEX])
