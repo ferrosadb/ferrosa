@@ -921,17 +921,22 @@ impl Segment {
                 self.id
             ))
         })?;
-        let end = head as usize + SYNC_MARKER_SIZE;
+        // `checked_add`: release builds wrap on overflow, and a wrapped end would
+        // pass the allocation check below. An end that does not fit in `usize`
+        // is outside every buffer, so it maps to the same refusal.
+        let end = usize::try_from(head)
+            .ok()
+            .and_then(|head| head.checked_add(SYNC_MARKER_SIZE));
         // Checked against the allocation, not the view: a released buffer must
         // fail loudly here rather than hand back a slice of freed memory.
-        if end > self.buffer.allocated() {
+        let Some(end) = end.filter(|end| *end <= self.buffer.allocated()) else {
             return Err(ferrosa_common::Error::InvalidData(format!(
-                "commit-log segment {}: head marker {head}..{end} lies outside the \
-                 {}-byte buffer (released before its chain was closed?)",
+                "commit-log segment {}: head marker {head}..{head}+{SYNC_MARKER_SIZE} lies \
+                 outside the {}-byte buffer (released before its chain was closed?)",
                 self.id,
                 self.buffer.allocated()
             )));
-        }
+        };
         // SAFETY: `marker_link` is held for the duration, so no other marker writer
         // can claim these eight bytes; `range_mut`'s bound check then confirms the
         // reservation is still within the allocation rather than trusting the caller.
@@ -1444,6 +1449,28 @@ mod tests {
         // SAFETY: the mutable view above is dead; `prefix` only reads.
         buffer.publish(64);
         assert_eq!(unsafe { buffer.prefix(64) }[56..], [7u8; 8]);
+    }
+
+    /// `write_head_marker` must refuse a head whose marker end does not fit in
+    /// `usize` with its own named error. Unchecked, `head as usize + 8` wraps in
+    /// release builds to a small end that passes the allocation check.
+    ///
+    /// RED before the fix: the unchecked add panics (debug build) instead of
+    /// returning the `InvalidData` refusal, so the call never returns at all.
+    #[test]
+    fn write_head_marker_refuses_a_head_whose_marker_end_overflows() {
+        let dir = tempfile::tempdir().unwrap();
+        let segment = Segment::new(1, 4096, dir.path());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            segment.write_head_marker(u64::MAX - 3, 0)
+        }));
+        let err = result
+            .expect("an overflowing head must be refused, not panic")
+            .expect_err("an overflowing head must be refused");
+        assert!(
+            err.to_string().contains("lies outside the"),
+            "unexpected refusal: {err}"
+        );
     }
 
     /// Helper to create a simple mutation for testing.
