@@ -1132,6 +1132,43 @@ impl CommitLog {
         row: &Arc<Row>,
         timestamp: i64,
     ) -> ferrosa_common::Result<CommitLogPosition> {
+        self.append_single_row_with(table_id, key, row, timestamp, SegmentRotation::Allowed)?
+            .ok_or_else(|| {
+                ferrosa_common::Error::InvalidData(
+                    "commit log: append reported a full segment although it may rotate".into(),
+                )
+            })
+    }
+
+    /// [`Self::append_single_row`] that never rotates: `Ok(None)` when the
+    /// active segment has no room for the entry (or is sealed by a rotation in
+    /// progress), with nothing appended. Rotation creates a segment file and
+    /// writes and fsyncs the old one, so a caller on an async runtime worker
+    /// uses this and hands a `None` to a blocking thread.
+    pub fn try_append_single_row_without_rotation(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        row: &Arc<Row>,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<Option<CommitLogPosition>> {
+        self.append_single_row_with(table_id, key, row, timestamp, SegmentRotation::Refused)
+    }
+
+    /// True when an acknowledged append waits for an fsync before it returns
+    /// (batch and group sync). See [`SyncStrategy::ack_waits_for_fsync`].
+    pub fn append_waits_for_fsync(&self) -> bool {
+        self.sync_strategy.ack_waits_for_fsync()
+    }
+
+    fn append_single_row_with(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        row: &Arc<Row>,
+        timestamp: i64,
+        rotation: SegmentRotation,
+    ) -> ferrosa_common::Result<Option<CommitLogPosition>> {
         let total_size =
             Segment::entry_total_size_single_row(&table_id.keyspace, &table_id.table, key, row);
 
@@ -1147,6 +1184,9 @@ impl CommitLog {
                 break (segment, offset);
             }
             drop(segment);
+            if rotation == SegmentRotation::Refused {
+                return Ok(None);
+            }
             let rotate_start = Instant::now();
             self.force_rotate()?;
             COMMITLOG_APPEND_ROTATIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -1217,7 +1257,7 @@ impl CommitLog {
             mutation_id,
         );
 
-        Ok(position)
+        Ok(Some(position))
     }
 
     /// Discards commit log data for a table up to the given position.
@@ -1722,6 +1762,15 @@ impl CommitLog {
             }
         }
     }
+}
+
+/// Whether an append may rotate the active segment when the entry does not fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentRotation {
+    /// Rotate and retry: may create a file and write and fsync the old segment.
+    Allowed,
+    /// Report the full segment to the caller instead.
+    Refused,
 }
 
 /// A point in one segment that a caller needs durable: everything allocated
