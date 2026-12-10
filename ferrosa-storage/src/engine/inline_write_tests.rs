@@ -98,7 +98,10 @@ fn batch_sync_refuses_the_inline_write_and_writes_nothing() {
 
     let (returned, reason) = refusal(outcome);
     assert_eq!(reason, InlineWriteRefusal::SyncWaitsForFsync);
-    assert!(Arc::ptr_eq(&returned, &sent), "the row comes back unchanged");
+    assert!(
+        Arc::ptr_eq(&returned, &sent),
+        "the row comes back unchanged"
+    );
     assert!(
         engine.read(&table(), &key(1)).unwrap().is_none(),
         "a refused inline write must not have written anything"
