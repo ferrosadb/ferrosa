@@ -1,5 +1,5 @@
-//! Last revised: 2026-12-03
-//! Last changed: Publish Arc reader entries; hits update atomic recency without a writer guard.
+//! Last revised: 2026-12-10
+//! Last changed: `get` serves a hit from a borrowed key, so a hit allocates nothing.
 //! Correctness: Reader ownership survives eviction; cold changes serialize and publish snapshots.
 //!
 //! Bounded LRU pool of open SSTable readers.
@@ -29,6 +29,7 @@
 //! real SSTable files; production uses `K = (TableId, gen)` and
 //! `V = SSTableReader<FileReadAt>`.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -159,6 +160,25 @@ impl<K: Eq + Hash + Clone, V> ReaderPool<K, V> {
         self.clock.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Return the cached reader for `key` and bump its recency, or `None` when
+    /// it is not resident (or is being evicted). Never opens anything.
+    ///
+    /// `key` may be any borrowed form of `K`, so a caller on a hot path can
+    /// look up without building an owned key first. This is the hit path of
+    /// [`Self::get_or_open`]: the pin, the clone and the recency bump are the
+    /// same.
+    pub fn get<Q>(&self, key: &Q) -> Option<Arc<V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let snapshot = self.published.load();
+        let entry = snapshot.get(key)?;
+        let value = entry.acquire()?;
+        entry.last_used.fetch_max(self.tick(), Ordering::Relaxed);
+        Some(value)
+    }
+
     /// Return the cached reader for `key`, or open it via `open` and cache it.
     ///
     /// `open` is invoked **without** the pool lock held, so opens of distinct
@@ -170,14 +190,8 @@ impl<K: Eq + Hash + Clone, V> ReaderPool<K, V> {
         F: FnOnce() -> Result<V, E>,
     {
         // Fast path: already cached. Bump recency and return.
-        {
-            let snapshot = self.published.load();
-            if let Some(entry) = snapshot.get(&key) {
-                if let Some(value) = entry.acquire() {
-                    entry.last_used.fetch_max(self.tick(), Ordering::Relaxed);
-                    return Ok(value);
-                }
-            }
+        if let Some(value) = self.get(&key) {
+            return Ok(value);
         }
 
         // Open outside the lock (may do file IO).
@@ -330,6 +344,30 @@ mod tests {
         assert_eq!(*b, 100);
         assert_eq!(opens.load(Ordering::SeqCst), 1, "cache hit must not reopen");
         assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn get_serves_a_hit_from_a_borrowed_key_and_never_opens() {
+        let pool: ReaderPool<String, u32> = ReaderPool::new(2);
+        assert!(pool.get("a").is_none(), "a miss must not open or insert");
+        assert_eq!(pool.resident(), 0);
+
+        let a = pool.get_or_open("a".to_string(), || Ok::<_, ()>(1)).unwrap();
+        let hit = pool.get("a").expect("resident reader");
+        assert!(Arc::ptr_eq(&a, &hit));
+        drop((a, hit));
+
+        // A `get` hit counts as a use: "a" is now more recent than "b", so the
+        // next insert past the cap evicts "b".
+        pool.get_or_open("b".to_string(), || Ok::<_, ()>(2)).unwrap();
+        assert!(pool.get("a").is_some());
+        pool.get_or_open("c".to_string(), || Ok::<_, ()>(3)).unwrap();
+        assert!(pool.get("a").is_some(), "the recently used reader stays");
+        assert!(pool.get("b").is_none(), "the least recently used one goes");
+        // Nothing is left pinned: every idle reader can still be evicted.
+        pool.get_or_open("d".to_string(), || Ok::<_, ()>(4)).unwrap();
+        assert_eq!(pool.resident(), 2);
+        assert_eq!(pool.soft_cap_breaches(), 0);
     }
 
     #[test]
