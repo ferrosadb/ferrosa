@@ -7613,7 +7613,7 @@ mod tests {
     }
 
     async fn drain_plan(plan: PhysicalPlan) -> Result<Vec<Vec<serde_json::Value>>> {
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let config = GraphEngineConfig::default();
         let (_, rows, _) = execute_streaming(plan, &wp, "social", &config, None, None).await?;
         crate::executor::stream::collect_rows(rows).await
@@ -7658,7 +7658,7 @@ mod tests {
     /// The binding-only `project_state` path (no pattern comprehension).
     #[tokio::test]
     async fn expand_projection_error_fails_the_query() {
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let stream = project_states_stream(
             vec![projection_state("Alice")],
             projection_ctx(&wp, clause_of(&[bad_in()], None), false),
@@ -7675,7 +7675,7 @@ mod tests {
     #[tokio::test]
     async fn expand_order_by_errors_fail_the_query() {
         use crate::executor::spill::test_support::{spilling_config, TempDirReserver};
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let spill_dir = tempfile::tempdir().unwrap();
         let spill = spilling_config(
             TempDirReserver::new(spill_dir.path()),
@@ -7755,7 +7755,7 @@ mod tests {
         if let PhysicalPlan::Expand { return_clause, .. } = &mut plan {
             *return_clause = clause_of(&[bad_in()], None);
         }
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let result = execute(
             plan,
             &wp,
@@ -7773,7 +7773,7 @@ mod tests {
     /// Cypher null, and stays a Null cell with the query succeeding.
     #[tokio::test]
     async fn a_missing_property_is_still_null_not_an_error() {
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let stream = project_states_stream(
             vec![projection_state("Alice")],
             projection_ctx(
@@ -7855,7 +7855,7 @@ mod tests {
                 }
             })
             .collect();
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
 
         for direction in [SortDir::Asc, SortDir::Desc] {
             let return_clause = ReturnClause {
@@ -9228,6 +9228,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_unregistered_physical_table_propagates_storage_error() {
+        let registry = VirtualTableRegistry::new();
+        let plan = virtual_anchor_plan("social", "person_v", &[("n", "name")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let wp = WritePath::direct(test_storage_engine(tmp.path()));
+        let result = execute(
+            plan,
+            &wp,
+            "social",
+            &GraphEngineConfig::default(),
+            Some(&registry),
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(crate::error::GraphError::Storage(_))));
+    }
+
+    #[tokio::test]
     async fn execute_non_virtual_table_falls_through_to_storage() {
         // When virtual tables registry exists but table is NOT registered,
         // execution should fall through to the normal storage path.
@@ -9236,12 +9254,10 @@ mod tests {
 
         let plan = virtual_anchor_plan("social", "person_v", &[("n", "name")]);
 
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = test_storage_engine(tmp.path());
+        let (_tmp, wp) = registered_empty_test_write_path();
 
         let config = GraphEngineConfig::default();
-        // This should succeed (empty result from storage, not error).
-        let wp = WritePath::direct(storage);
+        // The physical table exists; only the virtual registry entry is absent.
         let result = execute(plan, &wp, "social", &config, Some(&registry), None)
             .await
             .unwrap();
@@ -9253,11 +9269,9 @@ mod tests {
         // When no virtual table registry is provided, execute normally.
         let plan = virtual_anchor_plan("social", "person_v", &[("n", "name")]);
 
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = test_storage_engine(tmp.path());
+        let (_tmp, wp) = registered_empty_test_write_path();
 
         let config = GraphEngineConfig::default();
-        let wp = WritePath::direct(storage);
         let result = execute(plan, &wp, "social", &config, None, None)
             .await
             .unwrap();
@@ -10109,7 +10123,7 @@ mod tests {
     //       measurement, not a result value).
     // ---------------------------------------------------------------------
 
-    fn streaming_test_write_path() -> (tempfile::TempDir, WritePath) {
+    fn registered_empty_test_write_path() -> (tempfile::TempDir, WritePath) {
         let tmp = tempfile::tempdir().unwrap();
         let storage = test_storage_engine(tmp.path());
         // Empty physical graph storage still requires the same registration as DDL.
@@ -10157,7 +10171,7 @@ mod tests {
         keyspace: &str,
         registry: Option<&VirtualTableRegistry>,
     ) -> GraphResult {
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let config = GraphEngineConfig::default();
 
         let buffered = execute(build_plan(), &wp, keyspace, &config, registry, None)
@@ -10207,7 +10221,7 @@ mod tests {
 
     #[tokio::test]
     async fn owned_streaming_matches_the_borrowed_entry_point() {
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let wp = Arc::new(wp);
         let config = GraphEngineConfig::default();
         let build = || PhysicalPlan::Union {
@@ -10265,7 +10279,7 @@ mod tests {
             .unwrap()
         }
 
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let (columns, stream, _stats) = build_stream(Arc::new(wp)).await;
         let stream: RowStream<'static> = stream;
         assert_eq!(columns, vec!["a".to_string()]);
@@ -10281,7 +10295,7 @@ mod tests {
     /// body starts there is no status left to choose.
     #[tokio::test]
     async fn owned_streaming_setup_error_surfaces_before_the_stream() {
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let plan = PhysicalPlan::Union {
             arms: vec![
                 return_one_plan(&[("a", 1)], None),
@@ -10308,7 +10322,7 @@ mod tests {
     async fn owned_streaming_take_still_short_circuits() {
         use futures::StreamExt as _;
 
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let plan = PhysicalPlan::Union {
             arms: (0..64)
                 .map(|i| return_one_plan(&[("a", i)], None))
@@ -10335,7 +10349,7 @@ mod tests {
     async fn owned_streaming_propagates_a_mid_stream_error() {
         use futures::StreamExt as _;
 
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let (_columns, rows_stream, _stats) = execute_streaming_owned(
             return_one_plan(&[("a", 1)], None),
             owned_test_ctx(Arc::new(wp), "social"),
@@ -10381,7 +10395,7 @@ mod tests {
         use crate::parser::{Expr, ReturnClause, ReturnItem};
         use futures::StreamExt as _;
 
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let failing_arm = PhysicalPlan::ReturnOnly {
             return_clause: ReturnClause {
                 distinct: false,
@@ -10524,7 +10538,7 @@ mod tests {
     /// abandoned early without error), not the arm-execution schedule.
     #[tokio::test]
     async fn union_all_streams_without_pulling_later_arms() {
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let config = GraphEngineConfig::default();
         let plan = PhysicalPlan::Union {
             arms: (0..64)
@@ -10554,7 +10568,7 @@ mod tests {
 
     #[tokio::test]
     async fn union_streaming_column_mismatch_still_errors() {
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let config = GraphEngineConfig::default();
         let build = || PhysicalPlan::Union {
             arms: vec![
@@ -10724,7 +10738,7 @@ mod tests {
 
     #[tokio::test]
     async fn project_states_stream_yields_one_row_per_state_in_order() {
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let states = vec![
             projection_state("Cara"),
             projection_state("Alice"),
@@ -10757,7 +10771,7 @@ mod tests {
     #[tokio::test]
     async fn project_states_stream_defers_projection_until_pulled() {
         use crate::parser::{Expr, ReturnClause, ReturnItem};
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let erroring = ReturnClause {
             distinct: false,
             items: vec![ReturnItem {
@@ -10804,7 +10818,7 @@ mod tests {
     #[tokio::test]
     async fn project_states_stream_take_projects_only_the_pulled_prefix() {
         use crate::parser::{Expr, ReturnClause, ReturnItem};
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         // Item 1 always evaluates; a SECOND item is an unbound parameter, so
         // projecting ANY state fails. With `take(0)` nothing is projected.
         let clause = ReturnClause {
@@ -10838,7 +10852,7 @@ mod tests {
     async fn project_states_stream_stops_after_a_projection_error() {
         use crate::parser::{Expr, ReturnClause, ReturnItem};
         use futures::StreamExt as _;
-        let (_tmp, wp) = streaming_test_write_path();
+        let (_tmp, wp) = registered_empty_test_write_path();
         let clause = ReturnClause {
             distinct: false,
             items: vec![ReturnItem {

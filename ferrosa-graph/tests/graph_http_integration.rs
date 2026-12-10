@@ -843,6 +843,7 @@ async fn explain_returns_query_plan() {
 async fn query_vertex_scan() {
     let (schema, storage, _dir) = setup();
     create_social_graph_schema(&schema);
+    register_social_tables_with_storage(&storage);
     let app = build_app(schema, storage);
 
     let req = json_request(
