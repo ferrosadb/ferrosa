@@ -132,6 +132,19 @@ re-read — via `ChecksummedDataDbWriter`/`checksum::ChunkCrc`; for the
 uncompressed file-backed rename path the accumulator lives on `DataBuffer`
 itself, since that path never touches `ChecksummedDataDbWriter`.
 
+**Write-time bounds.** The writer records what it encoded
+(`statistics::WriteTimeBounds`): the largest timestamp of any cell,
+primary-key liveness, row deletion or partition deletion, and whether it wrote
+any partition deletion, row deletion or static row. It is observed in
+`serialize_row` and where a partition deletion is encoded, so it describes the
+file whatever header the caller passed, and is stored as a 14-byte trailer of
+the SerializationHeader component (`FWTB`, version, flags, `i64` maximum) after
+the `max_timestamp` and `complex_collections` extensions. A file with a
+trailer always writes both of those. `SSTableReader::write_time_bounds()`
+returns it, or `None` for a file without a well-formed trailer of a known
+version (older ferrosa files, Cassandra files) or with legacy nanosecond
+timestamps. `ferrosa-storage` uses it to skip SSTables on point reads.
+
 **Read path** (disk → engine): `SSTableReader::open` parses the bloom filter,
 compression info, and statistics header, and opens the partition trie.
 `get_partition` checks the bloom filter, walks the trie to a Data.db offset, and

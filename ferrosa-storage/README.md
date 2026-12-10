@@ -1623,10 +1623,39 @@ so they are deferred rather than removed unsafely. They are tracked here and in
 | RRD ring memory budget | `timeseries/aggregator.rs` | a rollup ring is SKIPPED when the budget is exhausted | spill rollups to disk instead of skipping the ring |
 | u32 staging bounds | `write_set_spill.rs`, `external_sort.rs` | a payload above 4 GiB is REFUSED | a `u64` length prefix in the spill format |
 
+## Point-read early exit
+
+`read_limited_rows` on a table with no clustering and no static columns does
+not read every SSTable that holds the key. SSTables are visited newest-first
+by the maximum timestamp their writer recorded
+(`ferrosa_sstable::statistics::WriteTimeBounds`), and an SSTable is skipped
+without being opened when the sources already read (memtable, flushing
+memtables, SSTables) hold a primary-key liveness and a simple cell for every
+column that are strictly newer than everything in it, and it holds no row or
+partition deletion they do not supersede. The result equals the full merge;
+`early_exit_read_equals_full_merge_read` checks that on random histories.
+
+- Not covered, and read in full as before: clustered tables, tables with
+  static columns, collections, UDTs, counters, rows written only by UPDATE,
+  deleted keys, resumed (`_from`) and projection reads, and SSTables written
+  before the bounds existed (until compaction rewrites them).
+- A quarantined generation over the key still fails the read. An SSTable that
+  is skipped is not opened, so it cannot fail the read.
+- `FERROSA_POINT_READ_EARLY_EXIT=0` (or `false`, `off`) disables it for the
+  process; `TableStore::set_point_read_early_exit` for one store.
+- Metrics: `ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total`,
+  `ferrosa_storage_read_limited_rows_sstable_unbounded_total`,
+  `ferrosa_storage_read_limited_rows_early_exit_ineligible_total`.
+- Bench: `PATH_HANDOFF_OVERWRITE_DEPTH=1 cargo bench -p ferrosa-storage --bench path_handoff`.
+
+Invariants and the proof: [specs/point-read-early-exit.md](specs/point-read-early-exit.md).
+
 ## Specs
 
 - [Architecture overview](specs/overview.md) — module map, invariants, position
 - [Data flow](specs/data-flow.md) — write path and read path (mermaid)
+- [Point-read early exit](specs/point-read-early-exit.md) — when a point read
+  stops before reading every SSTable, the invariants, what is excluded
 - [FMEA / known issues](specs/fmea.md) — failure modes ranked by RPN
 - [Roadmap](specs/roadmap.md) — Now / Next / Later
 

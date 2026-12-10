@@ -35,7 +35,120 @@ pub struct Statistics {
     pub compaction: CompactionMetadata,
     pub stats: StatsMetadata,
     pub header: SerializationHeader,
+    /// What the writer observed about the write times it stored, or `None`
+    /// for a file whose writer did not record them (written before the
+    /// trailer existed, or by Cassandra). See [`WriteTimeBounds`].
+    pub write_time_bounds: Option<WriteTimeBounds>,
 }
+
+/// What an SSTable writer observed about the data it wrote, recorded so a
+/// point read can prove the file holds nothing newer than what it already
+/// read (`ferrosa-storage/specs/point-read-early-exit.md`).
+///
+/// These are facts about the bytes in `Data.db`, gathered at the one place
+/// every row and partition deletion is encoded. They do not depend on the
+/// [`SerializationHeader`] the writer's caller supplied, whose
+/// `max_timestamp` is caller-computed and does not cover partition deletions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteTimeBounds {
+    /// Largest timestamp written anywhere in the file: cell, primary-key
+    /// liveness, row deletion or partition deletion. `i64::MIN` when the file
+    /// holds no timestamp at all.
+    pub max_timestamp: i64,
+    /// At least one partition was written with a non-live deletion.
+    pub has_partition_deletion: bool,
+    /// At least one row (clustered or static) was written with a non-live
+    /// deletion.
+    pub has_row_deletion: bool,
+    /// At least one static row was written.
+    pub has_static_row: bool,
+}
+
+impl WriteTimeBounds {
+    /// The bounds of a file nothing has been written to yet.
+    pub const EMPTY: WriteTimeBounds = WriteTimeBounds {
+        max_timestamp: i64::MIN,
+        has_partition_deletion: false,
+        has_row_deletion: false,
+        has_static_row: false,
+    };
+
+    const FLAG_PARTITION_DELETION: u8 = 0x01;
+    const FLAG_ROW_DELETION: u8 = 0x02;
+    const FLAG_STATIC_ROW: u8 = 0x04;
+    const KNOWN_FLAGS: u8 =
+        Self::FLAG_PARTITION_DELETION | Self::FLAG_ROW_DELETION | Self::FLAG_STATIC_ROW;
+
+    fn observe_timestamp(&mut self, timestamp: i64) {
+        self.max_timestamp = self.max_timestamp.max(timestamp);
+    }
+
+    /// Record a partition's deletion as it is encoded.
+    pub fn observe_partition_deletion(&mut self, deletion: crate::types::DeletionTime) {
+        if !deletion.is_live() {
+            self.has_partition_deletion = true;
+            self.observe_timestamp(deletion.marked_for_delete_at);
+        }
+    }
+
+    /// Record one row (static or clustered) as it is encoded.
+    pub fn observe_row(&mut self, row: &crate::types::Row, is_static: bool) {
+        self.has_static_row |= is_static;
+        self.observe_timestamp(row.primary_key_liveness.timestamp);
+        if !row.deletion.is_live() {
+            self.has_row_deletion = true;
+            self.observe_timestamp(row.deletion.marked_for_delete_at);
+        }
+        for (_, cell) in &row.cells {
+            self.observe_timestamp(cell.timestamp);
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        let mut flags = 0u8;
+        if self.has_partition_deletion {
+            flags |= Self::FLAG_PARTITION_DELETION;
+        }
+        if self.has_row_deletion {
+            flags |= Self::FLAG_ROW_DELETION;
+        }
+        if self.has_static_row {
+            flags |= Self::FLAG_STATIC_ROW;
+        }
+        out.extend_from_slice(WRITE_TIME_BOUNDS_MAGIC);
+        out.push(WRITE_TIME_BOUNDS_VERSION);
+        out.push(flags);
+        out.extend_from_slice(&self.max_timestamp.to_be_bytes());
+    }
+
+    /// Decode the trailer if `data` is exactly one well-formed trailer of a
+    /// known version with no unknown flag bit. Anything else is "no bounds":
+    /// the file is then read on every point read, which is always correct.
+    fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() != WRITE_TIME_BOUNDS_LEN
+            || &data[..4] != WRITE_TIME_BOUNDS_MAGIC
+            || data[4] != WRITE_TIME_BOUNDS_VERSION
+        {
+            return None;
+        }
+        let flags = data[5];
+        if flags & !Self::KNOWN_FLAGS != 0 {
+            return None;
+        }
+        Some(WriteTimeBounds {
+            max_timestamp: i64::from_be_bytes(data[6..14].try_into().ok()?),
+            has_partition_deletion: flags & Self::FLAG_PARTITION_DELETION != 0,
+            has_row_deletion: flags & Self::FLAG_ROW_DELETION != 0,
+            has_static_row: flags & Self::FLAG_STATIC_ROW != 0,
+        })
+    }
+}
+
+/// Marks the [`WriteTimeBounds`] trailer of the SerializationHeader component.
+const WRITE_TIME_BOUNDS_MAGIC: &[u8; 4] = b"FWTB";
+const WRITE_TIME_BOUNDS_VERSION: u8 = 1;
+/// Magic (4) + version (1) + flags (1) + max timestamp (8).
+const WRITE_TIME_BOUNDS_LEN: usize = 14;
 
 /// Ordinal 0 — partitioner class name and Bloom filter false-positive chance.
 #[derive(Debug, Clone)]
@@ -351,13 +464,14 @@ pub fn read_statistics(data: &[u8]) -> Result<Statistics> {
     let stats = StatsMetadata {
         data: find(2)?.to_vec(),
     };
-    let header = read_serialization_header(find(3)?)?;
+    let (header, write_time_bounds) = read_serialization_header_with_bounds(find(3)?)?;
 
     Ok(Statistics {
         validation,
         compaction,
         stats,
         header,
+        write_time_bounds,
     })
 }
 
@@ -369,7 +483,8 @@ pub fn write_statistics(stats: &Statistics) -> Vec<u8> {
     let comp0 = write_validation_metadata(&stats.validation);
     let comp1 = stats.compaction.data.clone();
     let comp2 = stats.stats.data.clone();
-    let comp3 = write_serialization_header(&stats.header);
+    let comp3 =
+        write_serialization_header_with_bounds(&stats.header, stats.write_time_bounds.as_ref());
 
     let components: [(i32, &[u8]); 4] = [(0, &comp0), (1, &comp1), (2, &comp2), (3, &comp3)];
 
@@ -456,6 +571,14 @@ const TTL_EPOCH: i32 = 0;
 /// All fields use unsigned varints. The min_timestamp, min_local_deletion_time,
 /// and min_ttl are delta-encoded against epoch constants.
 pub fn read_serialization_header(data: &[u8]) -> Result<SerializationHeader> {
+    read_serialization_header_with_bounds(data).map(|(header, _)| header)
+}
+
+/// [`read_serialization_header`] plus the [`WriteTimeBounds`] trailer, when
+/// the component carries a well-formed one.
+pub fn read_serialization_header_with_bounds(
+    data: &[u8],
+) -> Result<(SerializationHeader, Option<WriteTimeBounds>)> {
     let mut pos = 0;
 
     let min_timestamp = (read_uvint_u64(data, &mut pos)? as i64).wrapping_add(TIMESTAMP_EPOCH);
@@ -499,18 +622,24 @@ pub fn read_serialization_header(data: &[u8]) -> Result<SerializationHeader> {
     };
     // A trailing byte after max_timestamp is the complex_collections flag.
     let complex_collections = pos < data.len() && data[pos] != 0;
+    // The write-time bounds trailer follows the complex_collections byte,
+    // which is always present (0 or 1) in a file that carries the trailer.
+    let write_time_bounds = data.get(pos + 1..).and_then(WriteTimeBounds::decode);
 
-    Ok(SerializationHeader {
-        complex_collections,
-        min_timestamp,
-        min_local_deletion_time,
-        min_ttl,
-        max_timestamp,
-        key_type,
-        clustering_types,
-        static_columns,
-        regular_columns,
-    })
+    Ok((
+        SerializationHeader {
+            complex_collections,
+            min_timestamp,
+            min_local_deletion_time,
+            min_ttl,
+            max_timestamp,
+            key_type,
+            clustering_types,
+            static_columns,
+            regular_columns,
+        },
+        write_time_bounds,
+    ))
 }
 
 /// Encode a `SerializationHeader` into its binary representation.
@@ -518,6 +647,16 @@ pub fn read_serialization_header(data: &[u8]) -> Result<SerializationHeader> {
 /// All fields use unsigned varints. The min_timestamp, min_local_deletion_time,
 /// and min_ttl are delta-encoded against epoch constants.
 pub fn write_serialization_header(h: &SerializationHeader) -> Vec<u8> {
+    write_serialization_header_with_bounds(h, None)
+}
+
+/// [`write_serialization_header`] followed by the [`WriteTimeBounds`]
+/// trailer when `bounds` is given. With `None` the bytes are exactly what
+/// `write_serialization_header` always produced.
+pub fn write_serialization_header_with_bounds(
+    h: &SerializationHeader,
+    bounds: Option<&WriteTimeBounds>,
+) -> Vec<u8> {
     let mut out = Vec::new();
     let mut vbuf = [0u8; 9];
 
@@ -572,13 +711,21 @@ pub fn write_serialization_header(h: &SerializationHeader) -> Vec<u8> {
     // ONLY when true; when it is written, `max_timestamp` is ALSO written (even
     // if `i64::MAX`) so the reader never mistakes the complex byte for the
     // max_timestamp vint.
-    if h.max_timestamp != i64::MAX || h.complex_collections {
+    //
+    // The write-time bounds trailer comes last. A reader locates it after the
+    // complex_collections byte, so with a trailer both earlier extensions are
+    // always written (the byte as 0 when false). A reader that predates the
+    // trailer reads the two extensions and ignores the rest.
+    if h.max_timestamp != i64::MAX || h.complex_collections || bounds.is_some() {
         let max_ts_delta = h.max_timestamp.wrapping_sub(TIMESTAMP_EPOCH) as u64;
         let n = varint::write_unsigned_vint(&mut vbuf, max_ts_delta);
         out.extend_from_slice(&vbuf[..n]);
     }
-    if h.complex_collections {
-        out.push(1u8);
+    if h.complex_collections || bounds.is_some() {
+        out.push(u8::from(h.complex_collections));
+    }
+    if let Some(bounds) = bounds {
+        bounds.encode(&mut out);
     }
 
     out
@@ -792,6 +939,7 @@ mod tests {
                 data: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02],
             },
             header: sample_header(),
+            write_time_bounds: None,
         }
     }
 
@@ -985,11 +1133,162 @@ mod tests {
                 static_columns: vec![],
                 regular_columns: vec![],
             },
+            write_time_bounds: None,
         };
         let encoded = write_statistics(&stats);
         let decoded = read_statistics(&encoded).unwrap();
         assert!(decoded.compaction.data.is_empty());
         assert!(decoded.stats.data.is_empty());
+        assert_eq!(decoded.write_time_bounds, None);
+    }
+
+    // -- WriteTimeBounds trailer (point-read early exit, invariant I4) --
+
+    fn sample_bounds() -> WriteTimeBounds {
+        WriteTimeBounds {
+            max_timestamp: 1_700_000_000_123_456,
+            has_partition_deletion: true,
+            has_row_deletion: false,
+            has_static_row: true,
+        }
+    }
+
+    /// The trailer round-trips for every combination of the two extensions
+    /// that precede it, and leaves the header fields as they were.
+    #[test]
+    fn write_time_bounds_round_trip_with_every_extension_combination() {
+        for max_timestamp in [i64::MAX, 1_700_000_000_000] {
+            for complex in [false, true] {
+                for bounds in [
+                    sample_bounds(),
+                    WriteTimeBounds::EMPTY,
+                    WriteTimeBounds {
+                        max_timestamp: -5,
+                        has_partition_deletion: false,
+                        has_row_deletion: true,
+                        has_static_row: false,
+                    },
+                ] {
+                    let mut h = sample_header();
+                    h.max_timestamp = max_timestamp;
+                    h.complex_collections = complex;
+                    let encoded = write_serialization_header_with_bounds(&h, Some(&bounds));
+                    let (decoded, got) = read_serialization_header_with_bounds(&encoded).unwrap();
+                    assert_eq!(got, Some(bounds), "complex={complex} max={max_timestamp}");
+                    assert_eq!(decoded.max_timestamp, max_timestamp);
+                    assert_eq!(decoded.complex_collections, complex);
+                    assert_eq!(decoded.regular_columns, h.regular_columns);
+                }
+            }
+        }
+    }
+
+    /// A header written without the trailer (every file before it existed,
+    /// and every Cassandra file) reads as having no bounds, and its bytes are
+    /// what they always were.
+    #[test]
+    fn header_without_trailer_has_no_write_time_bounds() {
+        for max_timestamp in [i64::MAX, 1_700_000_000_000] {
+            for complex in [false, true] {
+                let mut h = sample_header();
+                h.max_timestamp = max_timestamp;
+                h.complex_collections = complex;
+                let encoded = write_serialization_header(&h);
+                assert_eq!(
+                    encoded,
+                    write_serialization_header_with_bounds(&h, None),
+                    "no bounds must not change the encoding"
+                );
+                let (_, got) = read_serialization_header_with_bounds(&encoded).unwrap();
+                assert_eq!(got, None, "complex={complex} max={max_timestamp}");
+            }
+        }
+    }
+
+    /// Anything that is not exactly one known trailer is "no bounds", never a
+    /// guess: an unknown version, an unknown flag bit, a short or long tail,
+    /// a wrong magic.
+    #[test]
+    fn malformed_or_unknown_trailer_is_no_bounds() {
+        let h = sample_header();
+        let good = write_serialization_header_with_bounds(&h, Some(&sample_bounds()));
+        let trailer_at = good.len() - WRITE_TIME_BOUNDS_LEN;
+        let read = |bytes: &[u8]| read_serialization_header_with_bounds(bytes).unwrap().1;
+        assert_eq!(read(&good), Some(sample_bounds()), "positive control");
+
+        let mut unknown_version = good.clone();
+        unknown_version[trailer_at + 4] = WRITE_TIME_BOUNDS_VERSION + 1;
+        assert_eq!(read(&unknown_version), None);
+
+        let mut unknown_flag = good.clone();
+        unknown_flag[trailer_at + 5] |= 0x80;
+        assert_eq!(read(&unknown_flag), None);
+
+        let mut wrong_magic = good.clone();
+        wrong_magic[trailer_at] ^= 0xff;
+        assert_eq!(read(&wrong_magic), None);
+
+        assert_eq!(read(&good[..good.len() - 1]), None, "truncated trailer");
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(read(&long), None, "trailing byte after the trailer");
+    }
+
+    /// A reader that predates the trailer stops after the complex byte: the
+    /// two older extensions decode to the same values with or without it.
+    #[test]
+    fn trailer_does_not_change_what_an_older_reader_decodes() {
+        let mut h = sample_header();
+        h.max_timestamp = 1_700_000_000_000;
+        let with = write_serialization_header_with_bounds(&h, Some(&sample_bounds()));
+        // An older reader's view: everything up to and including the complex byte.
+        let older = &with[..with.len() - WRITE_TIME_BOUNDS_LEN];
+        let decoded = read_serialization_header(older).unwrap();
+        assert_eq!(decoded.max_timestamp, h.max_timestamp);
+        assert!(!decoded.complex_collections);
+    }
+
+    #[test]
+    fn statistics_round_trip_carries_write_time_bounds() {
+        let mut stats = sample_statistics();
+        stats.write_time_bounds = Some(sample_bounds());
+        let decoded = read_statistics(&write_statistics(&stats)).unwrap();
+        assert_eq!(decoded.write_time_bounds, Some(sample_bounds()));
+    }
+
+    #[test]
+    fn observe_covers_every_timestamp_a_row_or_partition_carries() {
+        use crate::types::{DeletionTime, LivenessInfo, Row};
+        use ferrosa_common::CellValue;
+        let row = |liveness, deletion, cell_ts| Row {
+            clustering: vec![],
+            cells: vec![(0, CellValue::live(b"v".to_vec(), cell_ts))],
+            deletion,
+            primary_key_liveness: liveness,
+        };
+        let mut b = WriteTimeBounds::EMPTY;
+        b.observe_row(&row(LivenessInfo::NONE, DeletionTime::LIVE, 10), false);
+        assert_eq!(b.max_timestamp, 10);
+        assert!(!b.has_row_deletion && !b.has_static_row && !b.has_partition_deletion);
+        b.observe_row(
+            &row(LivenessInfo::with_timestamp(20), DeletionTime::LIVE, 5),
+            false,
+        );
+        assert_eq!(b.max_timestamp, 20, "primary-key liveness counts");
+        b.observe_row(&row(LivenessInfo::NONE, DeletionTime::new(30, 1), 5), false);
+        assert_eq!(b.max_timestamp, 30, "row deletion counts");
+        assert!(b.has_row_deletion);
+        b.observe_partition_deletion(DeletionTime::LIVE);
+        assert!(
+            !b.has_partition_deletion,
+            "a live deletion is not a deletion"
+        );
+        b.observe_partition_deletion(DeletionTime::new(40, 1));
+        assert_eq!(b.max_timestamp, 40, "partition deletion counts");
+        assert!(b.has_partition_deletion);
+        b.observe_row(&row(LivenessInfo::NONE, DeletionTime::LIVE, 1), true);
+        assert!(b.has_static_row);
+        assert_eq!(b.max_timestamp, 40);
     }
 
     #[test]

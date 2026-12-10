@@ -271,7 +271,12 @@ local evidence does not establish an end-to-end throughput improvement.
   flows to every `DataReader`/`SSTableWriter` uniformly (a per-SSTable format
   switch), and is **persisted** in Statistics.db (a trailing byte after the
   `max_timestamp` Ferrosa extension; a Cassandra header lacks it → `false`), so a
-  complex SSTable round-trips across reopen (`verify_output` included). Still
+  complex SSTable round-trips across reopen (`verify_output` included). The
+  writer also appends its observed **write-time bounds**
+  (`statistics::WriteTimeBounds`: largest timestamp written, and whether any
+  partition deletion, row deletion or static row was written) as a trailer
+  after that byte; `SSTableReader::write_time_bounds()` returns `None` for a
+  file without it, and point reads in `ferrosa-storage` skip SSTables by it. Still
   deferred: **tuple** complex columns; the engine setting it `true` on flush
   (D-write emits per-element cells); and deriving `true` when importing a
   Cassandra *BTI* SSTable with collections via `SSTableReader` (its header has no
