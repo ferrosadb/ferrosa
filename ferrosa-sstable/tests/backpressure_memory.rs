@@ -55,6 +55,23 @@ fn rss_kib() -> u64 {
         .unwrap()
 }
 
+fn rss_growth_kib(samples: &[u64]) -> u64 {
+    samples
+        .iter()
+        .fold((u64::MAX, 0), |(low, growth), &sample| {
+            (low.min(sample), growth.max(sample.saturating_sub(low)))
+        })
+        .1
+}
+
+#[test]
+fn rss_plateau_allows_reclamation_but_detects_cumulative_growth() {
+    assert_eq!(rss_growth_kib(&[9152, 9152, 2448, 2480]), 32);
+    assert_eq!(rss_growth_kib(&[2400, 3000, 3500, 4200]), 1800);
+    assert_eq!(rss_growth_kib(&[4096; 4]), 0);
+    assert_eq!(rss_growth_kib(&[9152, 2448, 4200, 3000]), 1752);
+}
+
 mod measurements {
     mod slow {
         use super::super::*;
@@ -127,7 +144,7 @@ mod measurements {
                         "live heap grew while blocked: {live:?}"
                     );
                     assert!(
-                        *rss.iter().max().unwrap() - *rss.iter().min().unwrap() <= 1024,
+                        rss_growth_kib(&rss) <= 1024,
                         "RSS grew by more than1MiB while blocked: {rss:?}"
                     );
                     assert_eq!(gate.progress().completed, 0);
