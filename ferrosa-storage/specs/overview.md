@@ -778,3 +778,14 @@ admission. Completion runs on the coordinator blocking pool before local ack;
 it dispatches observers once and never replays the source write. Sync derivation
 and async full/closed-queue fallback both use that completion. A dropped local
 join handle detaches the work; a worker panic produces failure rather than ack.
+
+## Resident-first compaction input
+
+**Resident-first direct compaction inputs** — direct compaction reuses an
+  existing generation reader from the engine reader pool after strict component
+  checks. Its private cursor borrows resident verified chunks and opens a bounded
+  direct source only on a miss, without admitting scan data or promoting cache
+  eviction age. Inputs absent from the pool keep private direct scan readers;
+  those readers are never installed into the foreground pool. Output verification,
+  publication, purge and durability rules remain unchanged. Explicit buffered
+  compaction mode retains its existing scan behavior.

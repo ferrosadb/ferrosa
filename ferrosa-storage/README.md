@@ -48,6 +48,15 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
 
 ## What's implemented
 
+- **Resident-first direct compaction inputs** — direct compaction reuses an
+  existing generation reader from the engine reader pool after strict component
+  checks. Its private cursor borrows resident verified chunks and opens a bounded
+  direct source only on a miss, without admitting scan data or promoting cache
+  eviction age. Inputs absent from the pool keep private direct scan readers;
+  those readers are never installed into the foreground pool. Output verification,
+  publication, purge and durability rules remain unchanged. Explicit buffered
+  compaction mode retains its existing scan behavior.
+
 - **Write observers** — synchronous derivation borrows the write's mutation;
   asynchronous queues share one `Arc<Mutation>` per write instead of copying
   rows and cells for every observer. A full or closed async queue derives inline

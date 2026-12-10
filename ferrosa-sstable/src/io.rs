@@ -30,6 +30,8 @@ impl AppendSink for Vec<u8> {
     }
 }
 
+mod compaction_scan;
+
 use ferrosa_common::Result;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};

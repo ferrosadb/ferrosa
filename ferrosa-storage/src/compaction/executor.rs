@@ -1368,7 +1368,24 @@ impl CompactionExecutor {
                 "compaction: opening input SSTable"
             );
 
-            let data = open_input_data(&data_path, read_mode)
+            // Cache identity belongs to the pooled immutable reader, not its path.
+            // Never publish a task-owned DirectScan reader into the live pool.
+            let resident_reader = if matches!(read_mode, InputReadMode::DirectScan { .. }) {
+                reader_pool.and_then(|pool| {
+                    pool.get(&(
+                        pool_table_key.clone(),
+                        crate::store::SstableDescriptor::gen_num_for(gen),
+                    ))
+                })
+            } else {
+                None
+            };
+            let data_mode = if resident_reader.is_some() {
+                InputReadMode::Cached
+            } else {
+                read_mode
+            };
+            let data = open_input_data(&data_path, data_mode)
                 .map_err(|e| format!("aborting compaction: SSTable {gen}: {e}"))?;
             let partitions_path = dir.join(format!("{gen}-Partitions.db"));
             input_size_bytes = input_size_bytes.saturating_add(
@@ -1429,11 +1446,11 @@ impl CompactionExecutor {
                 is_compressed,
             );
 
-            // A DirectScan reader is private to this task: parked in the shared pool
-            // it would be handed to the live read path, which does point reads that
-            // a one-pass window cannot serve. Its residency is bounded by
-            // `task.inputs.len()` x two windows for the life of the merge instead of
-            // by the pool (FMEA #11 covers only the pooled, cached mode).
+            // Cold DirectScan readers stay private: never hand their one-pass
+            // windows to foreground point reads. Existing pooled readers retain
+            // their cache identity and get an independent compaction cursor.
+            // Cold-reader residency is bounded by inputs x two windows for the
+            // merge lifetime; existing readers retain the pool's bound.
             let pool_for_input = match read_mode {
                 InputReadMode::Cached => reader_pool,
                 InputReadMode::DirectScan { .. } => None,
@@ -1454,7 +1471,14 @@ impl CompactionExecutor {
                     // the cached reader is returned and this one is dropped.
                     pool.get_or_open(key, move || Ok::<_, String>(reader))?
                 }
-                None => Arc::new(reader),
+                None => match resident_reader {
+                    Some(resident) => {
+                        crate::metrics::inc_compaction_pool_input_opens();
+                        pool_input_opens += 1;
+                        resident
+                    }
+                    None => Arc::new(reader),
+                },
             };
 
             readers.push(reader);
@@ -1517,6 +1541,10 @@ impl CompactionExecutor {
                 task,
                 readers: &readers,
                 mappings: &mappings,
+                direct_window: match read_mode {
+                    InputReadMode::Cached => None,
+                    InputReadMode::DirectScan { window } => Some(window),
+                },
             },
             &output_header,
             &mut writer,
@@ -3231,6 +3259,73 @@ mod tests {
         // nothing else running in the process can move them.
         assert_eq!(pool.resident(), 0);
         assert_eq!(result.pool_input_opens, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_compaction_reuses_pooled_generation_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = test_schema_with_columns();
+        let inputs = two_inputs_for_scan(tmp.path(), &schema);
+        let first_dir = tmp.path().join("first");
+        let second_dir = tmp.path().join("second");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        let mut task = CompactionTask {
+            inputs,
+            output_dir: first_dir,
+            schema,
+            table_id: test_table_id(),
+            purge: None,
+        };
+        let pool: CompactionReaderPool = Arc::new(crate::reader_pool::ReaderPool::new(256));
+        let cancel = ferrosa_common::CancelToken::new();
+        let first = CompactionExecutor::execute_task_with_policy(
+            &task,
+            Some(&pool),
+            InputReadMode::Cached,
+            true,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let mut held = Vec::new();
+        for input in &task.inputs {
+            let key = (
+                task.table_id.to_string(),
+                crate::store::SstableDescriptor::gen_num_for(&input.id),
+            );
+            let reader = pool.get(&key).expect("cached input reader");
+            let mut iter = reader.partitions_iter().unwrap();
+            while iter.next_partition().unwrap().is_some() {}
+            drop(iter);
+            held.push((key, reader));
+        }
+        task.output_dir = second_dir;
+        let second = CompactionExecutor::execute_task_with_policy(
+            &task,
+            Some(&pool),
+            InputReadMode::DirectScan { window: 4096 },
+            true,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            second.pool_input_opens,
+            task.inputs.len(),
+            "direct compaction must find live cache owners"
+        );
+        assert_eq!(
+            first.metadata.partition_count,
+            second.metadata.partition_count
+        );
+        for (key, reader) in held {
+            assert!(
+                Arc::ptr_eq(&reader, &pool.get(&key).unwrap()),
+                "must not replace foreground readers with scan readers"
+            );
+        }
     }
 
     const PURGE_OLD_LDT: u32 = 1_000_000_000; // long past any test grace period

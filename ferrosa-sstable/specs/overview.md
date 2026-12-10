@@ -483,3 +483,12 @@ Data and partition-index extents are established when opening a sealed SSTable a
 Independent integrity verification uses a forward physical stream and task-private decoding state. Digest calculation covers every raw byte once, including skipped payloads and the final tail; chunk CRC and enabled framing/full-decoding checks operate on the same stream. Bounded logical replay handles legacy parser probes without a physical reread. Digest failures retain precedence over parse or cancellation failures, so a failed parse still drains the raw tail for the digest check.
 
 A successful receipt has private fields, borrows the exact reader and reports verified counts. A publisher must match its owner and discharge any writer-delegated partition count. Full decoding counts clustered rows; framing counts static and clustered rows according to the existing parser. Scratch is per attempt and reused across chunks, never a whole-file materialization or a shared mutable row payload.
+
+## Resident-first compaction input
+
+**Resident-first compaction cursor** — `compaction_scan_iter` borrows verified
+  native-arena or legacy shared chunks without copying their payload or changing
+  their eviction age. A miss lazily opens the same generation's bounded direct
+  source, validates/decompresses into reusable cursor-owned buffers, and does not
+  admit scan data into the shared cache. Deferred value spans use this cursor too.
+  Requested decoder/writer spans still copy through the existing `ReadAt` API.

@@ -25,6 +25,7 @@ use crate::types::Partition;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+mod compaction_scan;
 pub mod verification;
 
 const DEFAULT_DECOMPRESSED_CHUNK_CACHE_ENTRIES: usize = 128;
@@ -896,6 +897,7 @@ impl<R: ReadAt> ReadAt for ScanData<'_, R> {
 }
 
 enum ReadSource<'a, R: ReadAt> {
+    Compaction(compaction_scan::CompactionData<'a, R>),
     Scan(ScanData<'a, R>),
     Compressed(ChunkedCompressedData<'a, R>),
     Verified(ChunkedUncompressedData<'a, R>),
@@ -905,6 +907,7 @@ enum ReadSource<'a, R: ReadAt> {
 impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
     fn read_exact_slice<'a>(&'a self, scratch: &'a mut [u8], offset: u64) -> Result<&'a [u8]> {
         match self {
+            Self::Compaction(d) => d.read_exact_slice(scratch, offset),
             Self::Scan(d) => d.read_exact_slice(scratch, offset),
             Self::Compressed(d) => d.read_exact_slice(scratch, offset),
             Self::Verified(d) => d.read_exact_slice(scratch, offset),
@@ -914,6 +917,7 @@ impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
 
     fn validate_range(&self, offset: u64, len: usize) -> Result<()> {
         match self {
+            Self::Compaction(d) => d.validate_range(offset, len),
             Self::Scan(d) => d.validate_range(offset, len),
             Self::Compressed(d) => d.validate_range(offset, len),
             Self::Verified(d) => d.validate_range(offset, len),
@@ -922,6 +926,7 @@ impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
     }
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         match self {
+            Self::Compaction(d) => d.read_at(buf, offset),
             Self::Scan(d) => d.read_at(buf, offset),
             Self::Compressed(d) => d.read_at(buf, offset),
             Self::Verified(d) => d.read_at(buf, offset),
@@ -931,6 +936,7 @@ impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
 
     fn len(&self) -> Result<u64> {
         match self {
+            Self::Compaction(d) => d.len(),
             Self::Scan(d) => d.len(),
             Self::Compressed(d) => d.len(),
             Self::Verified(d) => d.len(),

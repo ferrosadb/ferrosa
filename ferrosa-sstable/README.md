@@ -21,6 +21,13 @@ resolution beyond the serialization header, or cluster routing.
 
 ## What's implemented
 
+- **Resident-first compaction cursor** — `compaction_scan_iter` borrows verified
+  native-arena or legacy shared chunks without copying their payload or changing
+  their eviction age. A miss lazily opens the same generation's bounded direct
+  source, validates/decompresses into reusable cursor-owned buffers, and does not
+  admit scan data into the shared cache. Deferred value spans use this cursor too.
+  Requested decoder/writer spans still copy through the existing `ReadAt` API.
+
 - **Payload ownership boundary** — cell decoding uses caller-owned
   `CellBytesMut` scratch and publishes immutable `CellBytes`. Deferred-value
   readers accept `CellReadBuffer`, retaining the same corrupt-length checks for

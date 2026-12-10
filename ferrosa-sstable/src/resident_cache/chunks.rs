@@ -10,6 +10,8 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+mod compaction;
+
 type Key = (u64, usize);
 
 // Bound cold-path eviction work, without limiting any query's results.
