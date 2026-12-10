@@ -12322,6 +12322,12 @@ impl StorageEngine {
         self.commit_log.with_flush_held_for_test(hold);
     }
 
+    /// Inject commit-log sync delays and failures (see `SyncFaults`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn commit_log_sync_faults_for_test(&self) -> Arc<crate::commitlog::SyncFaults> {
+        self.commit_log.sync_faults_for_test()
+    }
+
     /// Make the commit-log sync thread panic at its next sync attempt.
     #[cfg(any(test, feature = "test-support"))]
     pub fn inject_commit_log_sync_panic(&self) {

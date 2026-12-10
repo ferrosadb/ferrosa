@@ -46,6 +46,8 @@ pub use replay_progress::{
     LogReplayProgress, ReplayProgress, ReplayProgressReport, REPLAY_PROGRESS_INTERVAL,
 };
 use replay_progress::{ReplayTally, SegmentRetirer};
+#[cfg(any(test, feature = "test-support"))]
+pub use segment::{SyncFault, SyncFaults};
 
 /// Retain at most this many segment-equivalents of dirty closed WAL data
 /// before asking the table that pins the oldest segment to flush.
@@ -384,6 +386,13 @@ fn write_prometheus(out: &mut String) {
         "ferrosa_commitlog_sync_parent_dir_seconds_max {:.9}",
         flush.sync_parent_dir_micros_max as f64 / 1_000_000.0
     );
+    out.push_str("# HELP ferrosa_commitlog_failed_sync_ranges_total Commit-log sync ranges whose write or sync failed; each also failed every later unpublished range, and the bytes are rewritten by the next flush.\n");
+    out.push_str("# TYPE ferrosa_commitlog_failed_sync_ranges_total counter\n");
+    let _ = writeln!(
+        out,
+        "ferrosa_commitlog_failed_sync_ranges_total {}",
+        flush.failed_sync_ranges
+    );
     out.push_str("# HELP ferrosa_commitlog_periodic_idle_flushes_skipped_total Periodic commit-log timer ticks skipped because no writes were pending.\n");
     out.push_str("# TYPE ferrosa_commitlog_periodic_idle_flushes_skipped_total counter\n");
     let _ = writeln!(
@@ -522,6 +531,9 @@ pub struct CommitLog {
     rotation: Mutex<()>,
     #[cfg(test)]
     before_dirty_hook: Mutex<Option<BeforeDirtyHook>>,
+    /// Injected sync delays and failures, shared with every segment.
+    #[cfg(any(test, feature = "test-support"))]
+    sync_faults: Arc<segment::SyncFaults>,
     /// Strict pair mode retains every unarchived segment before admission.
     strict_archive: std::sync::atomic::AtomicBool,
 
@@ -597,12 +609,17 @@ impl CommitLog {
             );
         }
 
-        let first_segment = Arc::new(Segment::with_sync_mode(
+        let first_segment = Segment::with_sync_mode(
             first_segment_id,
             config.segment_size,
             &config.log_dir,
             config.batch.sync_mode,
-        ));
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        let sync_faults = Arc::new(segment::SyncFaults::default());
+        #[cfg(any(test, feature = "test-support"))]
+        let first_segment = first_segment.with_sync_faults(Arc::clone(&sync_faults));
+        let first_segment = Arc::new(first_segment);
         let active = Arc::new(ArcSwap::from(first_segment));
 
         let sync_strategy = Self::create_sync_strategy(&config, Arc::clone(&active));
@@ -618,6 +635,8 @@ impl CommitLog {
             rotation: Mutex::new(()),
             #[cfg(test)]
             before_dirty_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            sync_faults,
             strict_archive: std::sync::atomic::AtomicBool::new(false),
             archive_tx: None,
             cdc: ArcSwapOption::empty(),
@@ -1505,12 +1524,15 @@ impl CommitLog {
     pub fn force_rotate(&self) -> ferrosa_common::Result<()> {
         let _rotation = self.rotation.lock();
         let new_id = self.next_segment_id.fetch_add(1, Ordering::AcqRel);
-        let new_segment = Arc::new(Segment::with_sync_mode(
+        let new_segment = Segment::with_sync_mode(
             new_id,
             self.config.segment_size,
             &self.config.log_dir,
             self.config.batch.sync_mode,
-        ));
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        let new_segment = new_segment.with_sync_faults(Arc::clone(&self.sync_faults));
+        let new_segment = Arc::new(new_segment);
 
         // Swap the new segment in and get the old one.
         let old_segment = self.active.swap(new_segment);
@@ -1659,6 +1681,12 @@ impl CommitLog {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_flush_held_for_test(&self, hold: impl FnOnce()) {
         self.active.load().with_flush_held_for_test(hold);
+    }
+
+    /// Sync delay and failure injection for every segment of this log.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sync_faults_for_test(&self) -> Arc<SyncFaults> {
+        Arc::clone(&self.sync_faults)
     }
 
     /// How far the active segment must be durable to cover every entry
@@ -1977,6 +2005,9 @@ mod tests {
         "# HELP ferrosa_commitlog_sync_parent_dir_seconds_max Maximum wall time spent syncing a commit-log parent directory.",
         "# TYPE ferrosa_commitlog_sync_parent_dir_seconds_max gauge",
         "ferrosa_commitlog_sync_parent_dir_seconds_max",
+        "# HELP ferrosa_commitlog_failed_sync_ranges_total Commit-log sync ranges whose write or sync failed; each also failed every later unpublished range, and the bytes are rewritten by the next flush.",
+        "# TYPE ferrosa_commitlog_failed_sync_ranges_total counter",
+        "ferrosa_commitlog_failed_sync_ranges_total",
         "# HELP ferrosa_commitlog_periodic_idle_flushes_skipped_total Periodic commit-log timer ticks skipped because no writes were pending.",
         "# TYPE ferrosa_commitlog_periodic_idle_flushes_skipped_total counter",
         "ferrosa_commitlog_periodic_idle_flushes_skipped_total",
@@ -3458,6 +3489,195 @@ mod tests {
         assert!(
             std::fs::metadata(&path).unwrap().len() > durable,
             "a target that was not yet durable must still be flushed"
+        );
+        cl.shutdown().unwrap();
+    }
+
+    /// A durable write waits for ONE device sync, not for the in-flight sync
+    /// of someone else's bytes and then its own.
+    ///
+    /// Measured 2026-12-10: a pair write spent 30-450 ms queued on the
+    /// segment's flush lock behind another writer's sync before paying its own
+    /// 25-134 ms sync, so a slow disk doubled every acknowledgment (build host:
+    /// probe p50 30 ms, p99 616 ms against a 300 ms bound). Every sync here takes
+    /// `SYNC` = 200 ms; a background writer keeps a sync in flight at all
+    /// times, and each probe must still be durable within the 300 ms bound.
+    #[test]
+    fn a_durable_write_does_not_queue_behind_an_in_flight_sync() {
+        const SYNC: Duration = Duration::from_millis(200);
+        const BOUND: Duration = Duration::from_millis(300);
+        const PROBES: usize = 10;
+        let dir = tempfile::tempdir().unwrap();
+        let config = CommitLogConfig {
+            segment_size: 1024 * 1024,
+            ..CommitLogConfig::test_config(dir.path())
+        };
+        let cl = Arc::new(CommitLog::new(config).unwrap());
+        cl.sync_faults_for_test().set_delay(SYNC);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let background = {
+            let (cl, stop) = (Arc::clone(&cl), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut writes = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                    cl.force_sync().unwrap();
+                    writes += 1;
+                }
+                writes
+            })
+        };
+        std::thread::sleep(SYNC / 2);
+        let mut latencies = Vec::with_capacity(PROBES);
+        for probe in 0..PROBES {
+            // Land each probe at a different point of the in-flight sync.
+            std::thread::sleep(Duration::from_millis(37 * probe as u64 % 190));
+            let started = Instant::now();
+            cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+            cl.force_sync_through(cl.sync_target()).unwrap();
+            latencies.push(started.elapsed());
+        }
+        stop.store(true, Ordering::Release);
+        let writes = background.join().unwrap();
+        latencies.sort();
+        let p50 = latencies[PROBES / 2];
+        let p99 = latencies[PROBES * 99 / 100];
+        eprintln!("probe p50 {p50:?} p99 {p99:?} (sync {SYNC:?}, background writes {writes})");
+        assert!(
+            p99 < BOUND,
+            "probe p99 {p99:?} (p50 {p50:?}) exceeds {BOUND:?} with {SYNC:?} syncs: a durable \
+             write waited for another writer's in-flight sync before starting its own"
+        );
+        cl.shutdown().unwrap();
+    }
+
+    /// Spawn `f` and give it time to claim its flush range (or reach its wait).
+    fn spawn_and_settle<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        let handle = std::thread::spawn(f);
+        std::thread::sleep(Duration::from_millis(60));
+        handle
+    }
+
+    /// Overlapping flushes finish out of order, but no write is acknowledged
+    /// until every byte below its entry has been synced.
+    ///
+    /// The first flush's sync takes 400 ms and the second's none, so the
+    /// second range is on disk first. Its writer must still wait for the
+    /// first: acknowledging it would claim the earlier bytes durable. The
+    /// check is against the ranges the sync hook saw complete, not timing.
+    #[test]
+    fn no_write_is_acknowledged_before_its_bytes_are_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CommitLogConfig {
+            segment_size: 1024 * 1024,
+            ..CommitLogConfig::test_config(dir.path())
+        };
+        let cl = Arc::new(CommitLog::new(config).unwrap());
+        let faults = cl.sync_faults_for_test();
+        let segment_id = cl.active.load().id;
+        faults.push(SyncFault {
+            delay: Duration::from_millis(400),
+            fail: false,
+        });
+        faults.push(SyncFault::default());
+
+        let write = |cl: Arc<CommitLog>, faults: Arc<SyncFaults>| {
+            move || {
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                let target = cl.sync_target();
+                let offset = target.offset;
+                cl.force_sync_through(target).unwrap();
+                (offset, faults.synced_prefix(segment_id))
+            }
+        };
+        let slow = spawn_and_settle(write(Arc::clone(&cl), Arc::clone(&faults)));
+        let fast = spawn_and_settle(write(Arc::clone(&cl), Arc::clone(&faults)));
+        // More writers racing both, each checked the same way.
+        let racers: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(write(Arc::clone(&cl), Arc::clone(&faults))))
+            .collect();
+        for (offset, synced) in [slow.join().unwrap(), fast.join().unwrap()]
+            .into_iter()
+            .chain(racers.into_iter().map(|r| r.join().unwrap()))
+        {
+            assert!(
+                synced >= offset,
+                "a write at offset {offset} was acknowledged with only {synced} bytes synced"
+            );
+        }
+        cl.shutdown().unwrap();
+    }
+
+    /// A failed sync fails its own range, every unpublished range claimed
+    /// after it, and every writer waiting on any of them; nothing becomes
+    /// durable, and the next flush rewrites the bytes.
+    #[test]
+    fn a_failed_sync_fails_every_writer_it_covered_or_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CommitLogConfig {
+            segment_size: 1024 * 1024,
+            ..CommitLogConfig::test_config(dir.path())
+        };
+        let cl = Arc::new(CommitLog::new(config).unwrap());
+        let faults = cl.sync_faults_for_test();
+        let segment = cl.active.load_full();
+        faults.push(SyncFault {
+            delay: Duration::from_millis(400),
+            fail: true,
+        });
+        faults.push(SyncFault::default());
+
+        // Writer A claims the first range; its sync will fail.
+        let a = spawn_and_settle({
+            let cl = Arc::clone(&cl);
+            move || {
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                cl.force_sync()
+            }
+        });
+        // Writer C appends now and asks for durability only after writer B
+        // has claimed a range covering C's entry: C must join B, not sync.
+        cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+        let c_target = cl.sync_target();
+        let b = spawn_and_settle({
+            let cl = Arc::clone(&cl);
+            move || {
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                cl.force_sync()
+            }
+        });
+        let c = cl.force_sync_through(c_target);
+
+        let a = a.join().unwrap();
+        let b = b.join().unwrap();
+        assert!(a.is_err(), "the writer whose sync failed was acknowledged");
+        assert!(
+            b.is_err(),
+            "a writer whose own sync succeeded after a failed earlier range was acknowledged"
+        );
+        assert!(
+            c.is_err(),
+            "a writer that joined an unpublished range behind a failed sync was acknowledged"
+        );
+        assert_eq!(
+            segment.durable_watermark(),
+            0,
+            "a failed sync must not publish anything"
+        );
+
+        cl.force_sync()
+            .expect("the next flush rewrites the failed bytes");
+        let replayed = SegmentReader::open(segment.path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(
+            replayed.len(),
+            3,
+            "every entry must be durable after the retry"
         );
         cl.shutdown().unwrap();
     }
