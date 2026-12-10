@@ -57,6 +57,28 @@ use futures::SinkExt;
 /// Idle timeout: drop connection if no complete frame arrives within this duration (M11).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Most responses encoded into the write buffer before it is flushed.
+///
+/// Responses from concurrently dispatched requests reach the connection loop
+/// on a channel. The loop encodes every response already queued there and
+/// flushes once, so responses that are ready together cost one socket write
+/// instead of one each. It never waits for a response that is not queued.
+///
+/// The bound keeps one batch from holding the loop: after it the loop goes
+/// back to its `select!`, which also reads client frames and events. 64 is
+/// half of the default 128 requests in flight per connection, so a full
+/// connection drains in two writes while input is still polled between them.
+pub(crate) const MAX_COALESCED_RESPONSES: usize = 64;
+
+/// Most response bytes held in the write buffer before it is flushed.
+///
+/// 64 KiB is about one socket send buffer; a larger batch would be split by
+/// the kernel into several writes anyway. A response is always encoded
+/// whole, so the buffer can pass this by one response; the next response
+/// then waits for the flush. `Framed` enforces it as its backpressure
+/// boundary (its default, 8 KiB, would split a batch of small responses).
+pub(crate) const MAX_COALESCED_RESPONSE_BYTES: usize = 64 * 1024;
+
 const CONSENSUS_UNAVAILABLE_MESSAGE: &str =
     "node unavailable: consensus runtime failed; retry another node";
 
@@ -406,6 +428,9 @@ pub(crate) async fn handle_connection<S>(
 
     let codec = CqlCodec::new(max_frame_size);
     let mut framed = Framed::new(stream, codec);
+    // See `MAX_COALESCED_RESPONSE_BYTES`: the write buffer is flushed by the
+    // response batch below, or by `Framed` itself at this size.
+    framed.set_backpressure_boundary(MAX_COALESCED_RESPONSE_BYTES);
     let mut phase = ConnectionPhase::AwaitingStartup;
     let mut auth_context: Option<AuthContext> = None;
     let mut current_keyspace: Option<String> = None;
@@ -488,7 +513,9 @@ pub(crate) async fn handle_connection<S>(
                             },
                             body: body.freeze(),
                         };
-                        let _ = framed.send(resp).await;
+                        if let Err(e) = framed.send(resp).await {
+                            debug!("could not send the version-mismatch error to {peer}: {e}");
+                        }
                         break;
                     }
                     Ok(Some(Err(e))) => {
@@ -515,31 +542,55 @@ pub(crate) async fn handle_connection<S>(
 
         match frame_or_push {
             FrameOrPush::CapacityAvailable => continue,
-            FrameOrPush::Response(resp) => {
-                // Apply any keyspace mutation that the spawned handler
-                // observed (e.g. a `USE` statement). Mutations land here in
-                // spawn-completion order, not request-arrival order — same
-                // semantics as Cassandra under concurrent USE issuance.
-                if let Some(ks) = resp.keyspace_after {
-                    current_keyspace = ks;
+            FrameOrPush::Response(first) => {
+                // Encode this response and every response already queued
+                // behind it, then flush once: responses that are ready
+                // together share one socket write. `try_recv` never waits, so
+                // a lone response is flushed at once. Responses keep their
+                // queue order. See `MAX_COALESCED_RESPONSES`.
+                let mut keep_open = true;
+                let mut batched = 0usize;
+                let mut next = Some(first);
+                while let Some(resp) = next.take() {
+                    // Apply any keyspace mutation that the spawned handler
+                    // observed (e.g. a `USE` statement). Mutations land here in
+                    // spawn-completion order, not request-arrival order — same
+                    // semantics as Cassandra under concurrent USE issuance.
+                    if let Some(ks) = resp.keyspace_after {
+                        current_keyspace = ks;
+                    }
+                    if resp.bump_request_counter {
+                        state.connection_tracker.increment_requests(&peer);
+                    }
+                    keep_open = apply_handle_result(
+                        resp.result,
+                        resp.stream_id,
+                        resp.response_version,
+                        &mut framed,
+                        &state,
+                        peer,
+                        &auth_context,
+                        &current_keyspace,
+                        &sub_tx,
+                        &mut subscription_state,
+                    )
+                    .await;
+                    batched += 1;
+                    if !keep_open || batched >= MAX_COALESCED_RESPONSES {
+                        break;
+                    }
+                    // `Err` is not a failure: `Empty` means nothing else is
+                    // ready. The channel cannot disconnect while this loop
+                    // holds `resp_tx`.
+                    next = resp_rx.try_recv().ok();
                 }
-                if resp.bump_request_counter {
-                    state.connection_tracker.increment_requests(&peer);
+                // The loop does not read another request until this returns,
+                // so a client that stops reading still stops the reader.
+                if let Err(e) = framed.flush().await {
+                    debug!("response write to {peer} failed, closing connection: {e}");
+                    break;
                 }
-                if !apply_handle_result(
-                    resp.result,
-                    resp.stream_id,
-                    resp.response_version,
-                    &mut framed,
-                    &state,
-                    peer,
-                    &auth_context,
-                    &current_keyspace,
-                    &sub_tx,
-                    &mut subscription_state,
-                )
-                .await
-                {
+                if !keep_open {
                     break;
                 }
             }
@@ -727,7 +778,7 @@ pub(crate) async fn handle_connection<S>(
                         if let Some(timer) = request_timer {
                             timer.finish(request_outcome(&result));
                         }
-                        let _ = resp_tx
+                        let delivered = resp_tx
                             .send(SpawnedResponse {
                                 result,
                                 stream_id,
@@ -741,6 +792,15 @@ pub(crate) async fn handle_connection<S>(
                                 _permit: permit,
                             })
                             .await;
+                        if delivered.is_err() {
+                            // The connection loop has ended (client gone or
+                            // a write failed); the request ran, its response
+                            // has nowhere to go.
+                            debug!(
+                                "response for stream {stream_id} dropped: \
+                                 connection from {peer_addr} already closed"
+                            );
+                        }
                     });
                     continue;
                 }
@@ -1009,7 +1069,9 @@ pub(crate) async fn handle_connection<S>(
                             },
                             body: body_bytes,
                         };
-                        let _ = framed.send(frame).await;
+                        if let Err(e) = framed.send(frame).await {
+                            debug!("could not send the closing frame to {peer}: {e}");
+                        }
                         break;
                     }
                     HandleResult::CloseNow => {
@@ -1045,6 +1107,10 @@ fn dispatches_concurrently(opcode: Opcode) -> bool {
 /// kicks off / cancels subscriptions if requested. Returns `false` if the
 /// caller should break out of the connection loop (e.g. socket send
 /// failure or `HandleResult::Close*`).
+///
+/// A plain `Reply` is only encoded into the write buffer. The caller must
+/// flush `framed` after its batch of results; every other arm flushes
+/// itself (and with it anything buffered before it).
 ///
 /// Only handles cases reachable from `Query` / `Execute` / `Batch` —
 /// handshake-driven codec changes (compression, v5-framing) stay on the
@@ -1082,8 +1148,15 @@ where
                 },
                 body: body.clone(),
             };
-            let send_ok = framed.send(frame).await.is_ok();
-            send_ok
+            // Buffered, not flushed: the caller flushes once for the whole
+            // batch of ready responses.
+            match framed.feed(frame).await {
+                Ok(()) => true,
+                Err(e) => {
+                    debug!("response write to {peer} failed, closing connection: {e}");
+                    false
+                }
+            }
         }
         HandleResult::StartSubscription {
             inner,
@@ -1212,7 +1285,9 @@ where
                 },
                 body: body.freeze(),
             };
-            let _ = framed.send(frame).await;
+            if let Err(e) = framed.send(frame).await {
+                debug!("could not send the closing frame to {peer}: {e}");
+            }
             false
         }
         HandleResult::CloseNow => false,

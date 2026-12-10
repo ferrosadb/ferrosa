@@ -74,6 +74,17 @@ additional decoded-request queue. STARTUP `THROW_ON_OVERLOAD=1` (or `true`)
 opts into the previous immediate `Overloaded` response. The limit bounds
 concurrent dispatched requests, not total process memory or inline queries.
 
+Responses from dispatched requests are written in batches. When the connection
+loop takes a response from its channel it also encodes every response already
+queued behind it (at most `MAX_COALESCED_RESPONSES` = 64, with the write
+buffer flushed early at `MAX_COALESCED_RESPONSE_BYTES` = 64 KiB) and flushes
+once, so responses that are ready together share one socket write. It never
+waits for a response that is not queued: a lone response is flushed at once,
+and there is no timer. Each response keeps its own v5 segments, and bytes and
+order on the wire are those of separate sends. The loop reads no further
+request until the flush returns, so a client that stops reading still stops
+the reader. Pinned by `connection_write_coalescing_tests.rs`.
+
 ## Data flow
 
 **Optional metadata discovery.** After registered virtual-table lookup, a

@@ -1814,6 +1814,79 @@ mod tests {
         assert!(buf.is_empty());
     }
 
+    /// The connection loop encodes several responses into one write buffer
+    /// and flushes once. Each response must still be framed on its own: the
+    /// bytes are those of separate sends, no segment exceeds the v5 payload
+    /// limit (the encoder's debug assertions and the decoder both check it),
+    /// and a response larger than one segment is still split.
+    ///
+    /// This held before responses were coalesced (the encoder appends to
+    /// whatever the buffer holds); it pins that the batch relies on it.
+    #[tokio::test]
+    async fn frames_fed_into_one_buffer_keep_their_own_v5_segments() {
+        use futures::SinkExt;
+        use tokio::io::AsyncReadExt;
+        use tokio_util::codec::Framed;
+
+        let bodies = [
+            patterned(48),
+            patterned(V5_MAX_PAYLOAD * 2 + 17),
+            patterned(96),
+        ];
+        let v5_lz4 = || {
+            let mut codec = CqlCodec::new(DEFAULT_MAX_FRAME_SIZE);
+            codec.set_compression(Compression::Lz4);
+            codec.enable_v5_framing();
+            codec
+        };
+        let frames = || {
+            bodies.iter().enumerate().map(|(i, body)| CqlFrame {
+                header: request_header(body.len(), i as i16 + 1),
+                body: Bytes::copy_from_slice(body),
+            })
+        };
+
+        let mut unbatched = BytesMut::new();
+        let mut codec = v5_lz4();
+        for frame in frames() {
+            codec.encode(frame, &mut unbatched).unwrap();
+        }
+
+        let (server, mut client) = tokio::io::duplex(4 << 20);
+        let mut framed = Framed::new(server, v5_lz4());
+        for frame in frames() {
+            framed.feed(frame).await.unwrap();
+        }
+        framed.flush().await.unwrap();
+        drop(framed);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire, unbatched.to_vec());
+
+        let mut decoder = v5_lz4();
+        let mut buf = BytesMut::from(&wire[..]);
+        let mut decoded = Vec::new();
+        for _ in 0..10_000 {
+            if buf.is_empty() {
+                break;
+            }
+            if let Some(frame) = decoder.decode(&mut buf).expect("decode must not error") {
+                decoded.push(frame);
+            }
+        }
+        assert!(buf.is_empty(), "decode made no progress");
+        assert_eq!(
+            decoded
+                .iter()
+                .map(|f| f.header.stream_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        for (frame, body) in decoded.iter().zip(&bodies) {
+            assert_eq!(&frame.body[..], &body[..]);
+        }
+    }
+
     #[test]
     fn a_request_pipelined_after_a_split_message_is_decoded_without_another_read() {
         let big = patterned(V5_MAX_PAYLOAD + 100);
