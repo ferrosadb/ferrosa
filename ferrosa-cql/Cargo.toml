@@ -88,3 +88,7 @@ harness = false
 [[bench]]
 name = "param_cache_bench"
 harness = false
+
+[[bench]]
+name = "read_buffering_bench"
+harness = false

@@ -37,6 +37,9 @@ pub mod parser;
 pub mod planner;
 pub mod prepared;
 pub mod prometheus;
+#[cfg(test)]
+mod read_buffering_tests;
+mod read_room;
 pub mod request_metrics;
 pub mod result;
 pub mod result_cursor;
