@@ -423,12 +423,6 @@ fn local_point_read<'a>(
     }
 }
 
-/// `FERROSA_READ_INLINE`: unset or blank keeps inline local reads on; the
-/// off spellings turn them off; anything else is an error.
-fn inline_reads_enabled_from(value: Option<&str>) -> Result<bool, String> {
-    ferrosa_common::read_scope::inline_reads_enabled_from(value)
-}
-
 /// Whether the coordinator tries its local read inline. Read once.
 fn inline_reads_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
