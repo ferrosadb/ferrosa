@@ -1,6 +1,6 @@
-//! Last revised: 2026-12-03
-//! Last changed: Atomically track dirty offsets through immutable map publication and retirement CAS.
-//! Correctness: Discard cannot erase a concurrent newer dirty position.
+//! Last revised: 2026-12-10
+//! Last changed: Overlap flushes: claim the range under the flush lock, sync outside it, publish in order.
+//! Correctness: Discard cannot erase a concurrent newer dirty position; `last_flushed` never passes an unsynced byte.
 //! Segment: fixed-size byte buffer with lock-free CAS allocation.
 //!
 //! A `Segment` is the central building block of the commit log. Writers
@@ -151,6 +151,7 @@ pub(crate) struct CommitLogFlushMetrics {
     pub sync_data_micros_max: u64,
     pub sync_parent_dir_micros_total: u64,
     pub sync_parent_dir_micros_max: u64,
+    pub failed_sync_ranges: u64,
 }
 
 pub(crate) fn flush_metrics() -> CommitLogFlushMetrics {
@@ -172,6 +173,7 @@ pub(crate) fn flush_metrics() -> CommitLogFlushMetrics {
         sync_data_micros_max: SYNC_DATA_MICROS_MAX.load(Ordering::Relaxed),
         sync_parent_dir_micros_total: SYNC_PARENT_DIR_MICROS_TOTAL.load(Ordering::Relaxed),
         sync_parent_dir_micros_max: SYNC_PARENT_DIR_MICROS_MAX.load(Ordering::Relaxed),
+        failed_sync_ranges: FAILED_SYNC_RANGES_TOTAL.load(Ordering::Relaxed),
     }
 }
 
@@ -488,14 +490,22 @@ pub struct Segment {
     sealed: std::sync::atomic::AtomicBool,
 
     /// Persistent file handle for incremental flush. Opened on first flush,
-    /// reused for subsequent appends.
-    file_handle: Mutex<Option<std::fs::File>>,
+    /// reused for subsequent appends. Its mutex is the flush lock: held while
+    /// a flusher chooses its range, NOT while it writes and syncs (a claimed
+    /// range holds its own `Arc` of the file).
+    file_handle: Mutex<Option<Arc<std::fs::File>>>,
 
     /// Byte position up to which data has been flushed AND synced. Every byte
     /// below it is durable and is never written again. Only advanced under
-    /// `file_handle`, after the sync succeeds. While the chain is open it is
-    /// always the offset of a reserved head slot that is not yet on disk.
+    /// `flight`, after the sync succeeds and every earlier claimed range has
+    /// been published. While the chain is open it is always the offset of a
+    /// reserved head slot that is not yet on disk.
     last_flushed: AtomicU64,
+
+    /// Claimed-but-unpublished flush ranges; see `flush_through`.
+    flight: Mutex<FlightState>,
+    /// Signalled whenever a claimed range is published or fails.
+    flight_done: parking_lot::Condvar,
 
     /// Offset of the CURRENT section's head marker slot: reserved, not yet
     /// written to the buffer with its final value, never yet on disk. The
@@ -525,7 +535,97 @@ pub struct Segment {
 
     /// The system call every sync of this segment issues.
     sync_mode: CommitLogSyncMode,
+
+    /// Injected sync delays and failures for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    sync_faults: Arc<SyncFaults>,
 }
+
+/// One scripted sync: how long it takes and whether it fails.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncFault {
+    /// Added to the real sync, as a slow device would.
+    pub delay: Duration,
+    /// Report the sync as failed (after the delay) without trusting its bytes.
+    pub fail: bool,
+}
+
+/// Test-only fault injection for the commit-log device sync, shared by every
+/// segment of one commit log (rotation hands it to the next segment).
+///
+/// A scripted fault, if any, applies to the next flush to choose its range;
+/// otherwise every sync is delayed by the default delay. Every successful
+/// sync records the byte range it made durable, so a test can check that no
+/// write was acknowledged before its bytes were synced.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+pub struct SyncFaults {
+    default_delay_micros: AtomicU64,
+    script: Mutex<std::collections::VecDeque<SyncFault>>,
+    synced: Mutex<Vec<(u64, u64, u64)>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SyncFaults {
+    /// Delay every unscripted sync by `delay`.
+    pub fn set_delay(&self, delay: Duration) {
+        self.default_delay_micros
+            .store(duration_micros(delay), Ordering::Release);
+    }
+
+    /// Script the next flush (in the order flushes choose their ranges).
+    pub fn push(&self, fault: SyncFault) {
+        self.script.lock().push_back(fault);
+    }
+
+    fn next(&self) -> SyncFault {
+        self.script.lock().pop_front().unwrap_or(SyncFault {
+            delay: Duration::from_micros(self.default_delay_micros.load(Ordering::Acquire)),
+            fail: false,
+        })
+    }
+
+    fn record(&self, segment_id: u64, start: u64, end: u64) {
+        self.synced.lock().push((segment_id, start, end));
+    }
+
+    /// How far `[0, n)` of `segment_id` is covered by syncs that completed
+    /// successfully, merging their ranges from offset 0.
+    pub fn synced_prefix(&self, segment_id: u64) -> u64 {
+        let mut ranges: Vec<(u64, u64)> = self
+            .synced
+            .lock()
+            .iter()
+            .filter(|(id, _, _)| *id == segment_id)
+            .map(|(_, start, end)| (*start, *end))
+            .collect();
+        ranges.sort_unstable();
+        let mut covered = 0;
+        for (start, end) in ranges {
+            if start > covered {
+                break;
+            }
+            covered = covered.max(end);
+        }
+        covered
+    }
+}
+
+/// Flush ranges claimed under the flush lock and written outside it.
+#[derive(Default)]
+struct FlightState {
+    /// End of the highest claimed range: the next flush claims from here.
+    /// Never below `last_flushed`; a failed sync rolls it back to it.
+    planned: u64,
+    /// Claimed ranges not yet published or failed.
+    in_flight: usize,
+    /// Bumped by a failed sync: every range or waiter of an older epoch fails.
+    epoch: u64,
+}
+
+/// Sync ranges that failed, each failing every later unpublished range.
+static FAILED_SYNC_RANGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct SyncPhaseDurations {
@@ -631,11 +731,22 @@ impl Segment {
             sealed: std::sync::atomic::AtomicBool::new(false),
             file_handle: Mutex::new(None),
             last_flushed: AtomicU64::new(0),
+            flight: Mutex::new(FlightState::default()),
+            flight_done: parking_lot::Condvar::new(),
             head_marker_offset: AtomicU64::new(HEADER_SIZE as u64),
             chain_closed: std::sync::atomic::AtomicBool::new(false),
             marker_link: Mutex::new(()),
             sync_mode,
+            #[cfg(any(test, feature = "test-support"))]
+            sync_faults: Arc::default(),
         }
+    }
+
+    /// Share one commit log's sync fault injection with this segment.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_sync_faults(mut self, faults: Arc<SyncFaults>) -> Self {
+        self.sync_faults = faults;
+        self
     }
 
     /// The system call this segment's syncs issue.
@@ -1006,42 +1117,77 @@ impl Segment {
     /// last_flushed` counts. Anything else is answered "not durable", which
     /// costs at most a flush, never an early acknowledgement.
     pub(crate) fn is_durable_through(&self, target: u64) -> bool {
-        let flushed = self.last_flushed.load(Ordering::Acquire);
-        if target <= flushed {
+        self.covered_by(self.last_flushed.load(Ordering::Acquire), target)
+    }
+
+    /// Whether `target` lies below `watermark`, with the head-slot allowance
+    /// described at [`is_durable_through`](Self::is_durable_through).
+    fn covered_by(&self, watermark: u64, target: u64) -> bool {
+        if target <= watermark {
             return true;
         }
         !self.chain_closed.load(Ordering::Acquire)
-            && flushed > 0
-            && flushed == self.head_marker_offset.load(Ordering::Acquire)
-            && target <= flushed + SYNC_MARKER_SIZE as u64
+            && watermark > 0
+            && watermark == self.head_marker_offset.load(Ordering::Acquire)
+            && target <= watermark + SYNC_MARKER_SIZE as u64
     }
 
     /// [`flush_to_disk`](Self::flush_to_disk) for a caller that needs only
-    /// the bytes below `target`: once it holds the flush lock it returns
-    /// without I/O if the flush it queued behind already covered `target`,
-    /// instead of fsyncing entries other writers appended after it.
+    /// the bytes below `target`.
+    ///
+    /// # Overlapping flushes
+    ///
+    /// The flush lock (`file_handle`) is held only to CHOOSE a range: close
+    /// the section, drain the append path, and claim `[planned, end)`. The
+    /// write and the device sync run outside it, so a writer that appends
+    /// while another flush is in flight starts its own sync at once instead
+    /// of waiting for that one to finish first. A durable write therefore
+    /// waits for one device sync, not two (measured 2026-12-10: 30-450 ms of
+    /// lock wait in front of 25-134 ms syncs).
+    ///
+    /// Durability is published strictly in order: a range raises
+    /// `last_flushed` only once every range before it has, so the watermark
+    /// never covers a byte whose sync has not completed.
+    ///
+    /// Group commit: a caller whose `target` already lies inside a claimed
+    /// range issues no sync; it waits for that range to be published.
+    ///
+    /// Failure: a failed sync fails its own range and every range claimed
+    /// before the failure that is not yet published (the epoch changes), and
+    /// every caller waiting on any of them. The claim rolls back to
+    /// `last_flushed`, so the next flush rewrites those bytes. Nothing is
+    /// ever reported durable that a successful sync did not cover.
     pub(crate) fn flush_through(&self, target: u64) -> ferrosa_common::Result<()> {
-        // File I/O happens under the file_handle mutex so concurrent flushers
-        // never write the same range twice. `release_buffer()` also takes
-        // this lock, so once we hold it the buffer's (ptr, len, cap) is
-        // stable for the duration of this flush. Lock order: file_handle,
-        // then marker_link (inside `close_section`), as in `release_buffer`.
+        // Lock order: file_handle, then marker_link (inside `close_section`),
+        // then `flight`, as in `release_buffer`.
         let lock_start = Instant::now();
         self.flush_waiters.fetch_add(1, Ordering::AcqRel);
-        let mut handle = self.file_handle.lock();
+        let handle = self.file_handle.lock();
         self.flush_waiters.fetch_sub(1, Ordering::AcqRel);
         let file_lock_wait = lock_start.elapsed();
         if self.is_durable_through(target) {
             return Ok(());
         }
+        {
+            let flight = self.flight.lock();
+            if self.covered_by(flight.planned, target) {
+                let epoch = flight.epoch;
+                drop(flight);
+                drop(handle);
+                return self.wait_for_published(target, epoch);
+            }
+        }
         let end = self.close_section()?;
-        self.write_through(&mut handle, end as usize, file_lock_wait)
+        self.flush_claimed(handle, end as usize, target, file_lock_wait)
     }
 
-    fn write_through(
+    /// Claim `[planned, end)` under the flush lock, then write and sync it
+    /// outside the lock and publish it in order.
+    fn flush_claimed(
         &self,
-        handle: &mut Option<std::fs::File>,
+        mut handle: parking_lot::MutexGuard<'_, Option<Arc<std::fs::File>>>,
         end: usize,
+        target: u64,
         file_lock_wait: Duration,
     ) -> ferrosa_common::Result<()> {
         let sync_start = Instant::now();
@@ -1060,7 +1206,6 @@ impl Segment {
             &SYNC_FILE_LOCK_WAIT_MICROS_MAX,
             phases.file_lock_wait,
         );
-        let start = self.last_flushed.load(Ordering::Acquire) as usize;
         // Publish only bytes that exist. `end` comes from the allocation, and a
         // writer can hold a reservation for a while before it has written a byte
         // of it; taking the smaller of the two costs a slow writer one extra
@@ -1068,29 +1213,26 @@ impl Segment {
         // range and then move the watermark past it, so the entry would never
         // reach disk while the index said it was there.
         let end = end.min(self.buffer.written());
-        if end <= start {
-            // Already durable: a flusher with a later end wrote AND synced
-            // this range under this lock before advancing the watermark (or
-            // the segment was closed and released after its final flush).
-            // `end` is never 0 (the header precedes the first head slot), so
-            // a never-flushed segment (`start == 0`) always gets here with
-            // something to write.
-            return Ok(());
+        let (claimed_start, epoch) = {
+            let flight = self.flight.lock();
+            (flight.planned as usize, flight.epoch)
+        };
+        if end <= claimed_start {
+            // Every byte up to `end` is already claimed by an in-flight flush
+            // (or durable, or the segment was released after its final
+            // flush): wait for it instead of syncing again.
+            drop(handle);
+            return self.wait_for_published(target, epoch);
         }
-
         if self.buffer.allocated() < end {
             return Err(ferrosa_common::Error::InvalidData(format!(
                 "commit-log segment {}: flush to {end} past the {}-byte buffer with only \
-                 {start} bytes durable",
+                 {} bytes durable",
                 self.id,
-                self.buffer.allocated()
+                self.buffer.allocated(),
+                self.last_flushed.load(Ordering::Acquire)
             )));
         }
-
-        // SAFETY: `wait_for_writers()` above drained every writer of the bytes
-        // below `end`; `prefix` additionally asserts they were published, so the
-        // view cannot cover a reservation whose writer has not written yet.
-        let buf = unsafe { self.buffer.prefix(end) };
 
         let created = handle.is_none() && !self.path.exists();
         if handle.is_none() {
@@ -1100,54 +1242,163 @@ impl Segment {
             // Truncate only a file this segment has never made durable.
             let f = fs::OpenOptions::new()
                 .create(true)
-                .truncate(start == 0)
+                .truncate(claimed_start == 0)
                 .write(true)
                 .open(&self.path)?;
-            *handle = Some(f);
+            *handle = Some(Arc::new(f));
         }
-        let Some(file) = handle.as_mut() else {
+        let Some(file) = handle.as_ref().map(Arc::clone) else {
             unreachable!("file handle opened above");
         };
+        // SAFETY: `wait_for_writers()` above drained every writer of the bytes
+        // below `end`; `prefix` additionally asserts they were published, so the
+        // view cannot cover a reservation whose writer has not written yet. The
+        // view outlives the flush lock: no writer reaches below `position`, the
+        // next head slot (at `end`) is outside it, and `release_buffer` waits
+        // for every claimed range to finish before it frees the allocation.
+        let buf = unsafe { self.buffer.prefix(end) };
 
-        // Positional write: the range lands at its own offset even if an
-        // earlier attempt failed partway, so a retry can never misplace it.
-        use std::os::unix::fs::FileExt;
-        let write_start = Instant::now();
-        file.write_all_at(&buf[start..end], start as u64)?;
-        phases.write = write_start.elapsed();
-        observe_phase(
-            &SYNC_WRITE_MICROS_TOTAL,
-            &SYNC_WRITE_MICROS_MAX,
-            phases.write,
-        );
-        let sync_data_start = Instant::now();
-        sync_file(file, self.sync_mode)?;
-        phases.sync_data = sync_data_start.elapsed();
-        observe_phase(
-            &SYNC_DATA_MICROS_TOTAL,
-            &SYNC_DATA_MICROS_MAX,
-            phases.sync_data,
-        );
-        if created {
-            let parent_sync_start = Instant::now();
-            sync_parent_dir(&self.path, self.sync_mode)?;
-            phases.parent_dir_sync = parent_sync_start.elapsed();
+        let (start, epoch) = {
+            let mut flight = self.flight.lock();
+            let start = flight.planned as usize;
+            flight.planned = end as u64;
+            flight.in_flight += 1;
+            (start, flight.epoch)
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let fault = self.sync_faults.next();
+        // The WRITE stays under the flush lock, in claim order, so the file is
+        // always a contiguous prefix of the buffer: a reader tailing the open
+        // segment, or replay after a crash, never finds a later section on
+        // disk with an earlier one missing. It is a page-cache copy; only the
+        // device sync below, the slow part, runs outside the lock.
+        // Positional: the range lands at its own offset even if an earlier
+        // attempt failed partway, so a retry can never misplace it.
+        let written = {
+            use std::os::unix::fs::FileExt;
+            let write_start = Instant::now();
+            let written = file.write_all_at(&buf[start..end], start as u64);
+            phases.write = write_start.elapsed();
             observe_phase(
-                &SYNC_PARENT_DIR_MICROS_TOTAL,
-                &SYNC_PARENT_DIR_MICROS_MAX,
-                phases.parent_dir_sync,
+                &SYNC_WRITE_MICROS_TOTAL,
+                &SYNC_WRITE_MICROS_MAX,
+                phases.write,
             );
+            written
+        };
+        drop(handle);
+
+        let io = (|| -> ferrosa_common::Result<()> {
+            written?;
+            let sync_data_start = Instant::now();
+            sync_file(&file, self.sync_mode)?;
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                std::thread::sleep(fault.delay);
+                if fault.fail {
+                    return Err(std::io::Error::other("injected commit-log sync failure").into());
+                }
+                self.sync_faults.record(self.id, start as u64, end as u64);
+            }
+            phases.sync_data = sync_data_start.elapsed();
+            observe_phase(
+                &SYNC_DATA_MICROS_TOTAL,
+                &SYNC_DATA_MICROS_MAX,
+                phases.sync_data,
+            );
+            if created {
+                let parent_sync_start = Instant::now();
+                sync_parent_dir(&self.path, self.sync_mode)?;
+                phases.parent_dir_sync = parent_sync_start.elapsed();
+                observe_phase(
+                    &SYNC_PARENT_DIR_MICROS_TOTAL,
+                    &SYNC_PARENT_DIR_MICROS_MAX,
+                    phases.parent_dir_sync,
+                );
+            }
+            Ok(())
+        })();
+        let published = self.publish_in_order(start as u64, end as u64, epoch, io);
+        if published.is_ok() {
+            let written = end - start;
+            INCREMENTAL_FLUSHES_TOTAL.fetch_add(1, Ordering::Relaxed);
+            INCREMENTAL_FLUSH_BYTES_TOTAL.fetch_add(written as u64, Ordering::Relaxed);
+            SYNCS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            let total = sync_start.elapsed();
+            observe_sync(total);
+            maybe_warn_slow_sync(self.id, written, total, &phases);
         }
-        let written = end - start;
-        INCREMENTAL_FLUSHES_TOTAL.fetch_add(1, Ordering::Relaxed);
-        INCREMENTAL_FLUSH_BYTES_TOTAL.fetch_add(written as u64, Ordering::Relaxed);
-        SYNCS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        let total = sync_start.elapsed();
-        observe_sync(total);
-        maybe_warn_slow_sync(self.id, written, total, &phases);
-        // Only now is [start, end) durable.
-        self.last_flushed.store(end as u64, Ordering::Release);
-        Ok(())
+        published
+    }
+
+    /// Raise `last_flushed` to `end` once every earlier range is published,
+    /// or fail: a failed sync rolls the claim back and changes the epoch,
+    /// which fails every other unpublished range and its waiters.
+    fn publish_in_order(
+        &self,
+        start: u64,
+        end: u64,
+        epoch: u64,
+        io: ferrosa_common::Result<()>,
+    ) -> ferrosa_common::Result<()> {
+        let mut flight = self.flight.lock();
+        let outcome = match io {
+            Err(error) => {
+                if flight.epoch == epoch {
+                    flight.epoch += 1;
+                    flight.planned = self.last_flushed.load(Ordering::Acquire);
+                    FAILED_SYNC_RANGES_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(
+                        segment_id = self.id,
+                        start,
+                        end,
+                        %error,
+                        "commitlog: sync failed; this range and every later unpublished range \
+                         are NOT durable and will be rewritten by the next flush"
+                    );
+                }
+                Err(error)
+            }
+            Ok(()) => loop {
+                if flight.epoch != epoch {
+                    break Err(self.earlier_sync_failed(start));
+                }
+                if self.last_flushed.load(Ordering::Acquire) == start {
+                    // Only now is [start, end) durable, and so is all before it.
+                    self.last_flushed.store(end, Ordering::Release);
+                    break Ok(());
+                }
+                self.flight_done.wait(&mut flight);
+            },
+        };
+        flight.in_flight -= 1;
+        drop(flight);
+        self.flight_done.notify_all();
+        outcome
+    }
+
+    /// Wait until `target` is durable, or fail if a sync claimed in `epoch`
+    /// failed first.
+    fn wait_for_published(&self, target: u64, epoch: u64) -> ferrosa_common::Result<()> {
+        let mut flight = self.flight.lock();
+        loop {
+            if self.is_durable_through(target) {
+                return Ok(());
+            }
+            if flight.epoch != epoch {
+                return Err(self.earlier_sync_failed(target));
+            }
+            self.flight_done.wait(&mut flight);
+        }
+    }
+
+    fn earlier_sync_failed(&self, offset: u64) -> ferrosa_common::Error {
+        std::io::Error::other(format!(
+            "commit-log segment {}: a sync covering offset {offset} or an earlier range failed; \
+             these bytes are not durable",
+            self.id
+        ))
+        .into()
     }
 
     /// Closes the persistent file handle, releasing the file descriptor.
@@ -1385,6 +1636,15 @@ impl Segment {
         // is not finds the buffer gone and fails loudly.
         let _handle = self.file_handle.lock();
         let _linking = self.marker_link.lock();
+        // A claimed range writes from a view of the buffer outside the flush
+        // lock: wait until every one has finished before freeing it. They
+        // need only `flight` to finish, so holding the locks above is safe.
+        {
+            let mut flight = self.flight.lock();
+            while flight.in_flight > 0 {
+                self.flight_done.wait(&mut flight);
+            }
+        }
         // SAFETY: `marker_link` and `file_handle` are held for the duration, so no
         // flusher can be inside a prefix view and no marker writer inside a range
         // view; `release` is atomic (it zeroes the published length `Release` before

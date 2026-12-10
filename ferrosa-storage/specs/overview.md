@@ -640,9 +640,24 @@ A segment is a chain of sections, each opened by an 8-byte head marker
 `HEADER_SIZE` is the first head. `Segment::flush_to_disk` is the only path to
 disk, and every call closes the current section under `marker_link`: it
 reserves the next head slot `S` (counted as an in-flight writer), writes the
-current head with `next = S`, then writes `[last_flushed, min(S, written))` at
-its own offset and syncs. `last_flushed` becomes that end. A flush with nothing
-allocated since the head reserves nothing.
+current head with `next = S`, then claims `[planned, min(S, written))`, writes
+it at its own offset and syncs. A flush with nothing allocated since the head
+reserves nothing.
+
+Flushes overlap (FMEA ST-115). The flush lock (`file_handle`) covers choosing
+the range, draining the append path and the page-cache write, in claim order,
+so the file is always a contiguous prefix of the buffer. The device sync runs
+after the lock is released, so a writer that appends during another writer's
+sync starts its own sync at once and waits for one device flush, not two.
+`last_flushed` is raised to a range's end only under `flight` and only once it
+equals that range's start, so durability is published in order even when a
+later sync finishes first. A caller whose target already lies in a claimed
+range (`planned`) joins it and issues no sync. A failed write or sync bumps
+the flight epoch: every unpublished range and every joined caller fails,
+`planned` rolls back to `last_flushed`, and the next flush rewrites the same
+bytes (they were never durable, so the no-rewrite invariant holds).
+`release_buffer` waits until no claimed range is in flight. Tests inject sync
+delays and failures through `SyncFaults` (`test-support`).
 
 `min` with the published length is what keeps a flush from publishing a range a
 writer has reserved but not yet filled: `allocate`'s CAS names the bytes, and
