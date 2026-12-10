@@ -21,7 +21,7 @@ use crate::partition_index::{PartitionIndex, PartitionLookup};
 use crate::row_index::{lookup_clustering_in_entry, RowIndex};
 use crate::statistics::{read_statistics, ClusteringRowOrder, SerializationHeader};
 use crate::types::Partition;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const DEFAULT_DECOMPRESSED_CHUNK_CACHE_ENTRIES: usize = 128;
@@ -485,16 +485,51 @@ fn pinned_chunk_view(
     Ok(bytes.get(start..end))
 }
 
+/// Bytes of chunk `index` for one piece of a `read_at`.
+///
+/// With `pin_first`, the first chunk a read session touches is resolved once
+/// and kept in `first` for the session, exactly as [`pinned_chunk_view`] keeps
+/// it for `read_exact_slice`; every later small read inside that chunk borrows
+/// it instead of looking the cache up again. Any other chunk is resolved per
+/// call through `load` and held in `unpinned` for the caller's copy.
+fn session_chunk<'a>(
+    first: &'a std::sync::OnceLock<(usize, ChunkBytes)>,
+    pin_first: bool,
+    index: usize,
+    unpinned: &'a mut Option<ChunkBytes>,
+    load: impl Fn() -> Result<ChunkBytes>,
+) -> Result<&'a [u8]> {
+    if pin_first && first.get().is_none() {
+        let bytes = load()?;
+        first.get_or_init(|| (index, bytes));
+    }
+    if let Some((_, bytes)) = first.get().filter(|(key, _)| *key == index) {
+        return Ok(bytes);
+    }
+    let bytes: &'a ChunkBytes = unpinned.insert(load()?);
+    Ok(bytes)
+}
+
 struct ChunkedCompressedData<'a, R: ReadAt> {
     data: &'a R,
     ci: &'a CompressionInfo,
     compressed_file_len: u64,
     cache: &'a ChunkCache,
     first: std::sync::OnceLock<(usize, ChunkBytes)>,
+    /// Point reads only: `read_at` keeps the first chunk it resolves.
+    pin_first_chunk: bool,
 }
 
 impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
-    fn new(data: &'a R, ci: &'a CompressionInfo, cache: &'a ChunkCache) -> Result<Self> {
+    /// `compressed_file_len` is the Data.db length every chunk extent is
+    /// bounds-checked against. The caller supplies it so a point read can
+    /// reuse the length captured by an earlier read of the same immutable file.
+    fn new(
+        data: &'a R,
+        ci: &'a CompressionInfo,
+        compressed_file_len: u64,
+        cache: &'a ChunkCache,
+    ) -> Result<Self> {
         if ci.chunk_length == 0 {
             return Err(ferrosa_common::Error::InvalidFormat(
                 "compressed SSTable has zero chunk length".into(),
@@ -503,10 +538,17 @@ impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
         Ok(Self {
             data,
             ci,
-            compressed_file_len: data.len()?,
+            compressed_file_len,
             cache,
             first: std::sync::OnceLock::new(),
+            pin_first_chunk: false,
         })
+    }
+
+    /// Keep the first chunk `read_at` resolves for this session's lifetime.
+    fn pin_first_chunk(mut self, pin: bool) -> Self {
+        self.pin_first_chunk = pin;
+        self
     }
 
     fn chunk(&self, chunk_index: usize) -> Result<ChunkBytes> {
@@ -586,7 +628,14 @@ impl<R: ReadAt> ReadAt for ChunkedCompressedData<'_, R> {
             let pos = offset + copied as u64;
             let chunk_index = (pos / self.ci.chunk_length as u64) as usize;
             let chunk_offset = (pos % self.ci.chunk_length as u64) as usize;
-            let chunk = self.chunk(chunk_index)?;
+            let mut unpinned = None;
+            let chunk = session_chunk(
+                &self.first,
+                self.pin_first_chunk,
+                chunk_index,
+                &mut unpinned,
+                || self.chunk(chunk_index),
+            )?;
             if chunk_offset >= chunk.len() {
                 break;
             }
@@ -613,11 +662,24 @@ struct ChunkedUncompressedData<'a, R: ReadAt> {
     data_len: u64,
     cache: &'a ChunkCache,
     first: std::sync::OnceLock<(usize, ChunkBytes)>,
+    /// Point reads only: `read_at` keeps the first chunk it resolves.
+    pin_first_chunk: bool,
 }
 
 impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
+    #[cfg(test)]
     fn new(data: &'a R, table: &'a ChunkCrcTable, cache: &'a ChunkCache) -> Result<Self> {
-        let data_len = data.len()?;
+        Self::with_len(data, table, data.len()?, cache)
+    }
+
+    /// `data_len` is the Data.db length the `CRC.db` chunk count is checked
+    /// against on every construction; see [`ChunkedCompressedData::new`].
+    fn with_len(
+        data: &'a R,
+        table: &'a ChunkCrcTable,
+        data_len: u64,
+        cache: &'a ChunkCache,
+    ) -> Result<Self> {
         let expected = table.expected_chunk_count(data_len);
         if expected != table.crcs.len() as u64 {
             return Err(ferrosa_common::Error::InvalidFormat(format!(
@@ -633,7 +695,14 @@ impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
             data_len,
             cache,
             first: std::sync::OnceLock::new(),
+            pin_first_chunk: false,
         })
+    }
+
+    /// Keep the first chunk `read_at` resolves for this session's lifetime.
+    fn pin_first_chunk(mut self, pin: bool) -> Self {
+        self.pin_first_chunk = pin;
+        self
     }
 
     fn chunk(&self, chunk_index: usize) -> Result<ChunkBytes> {
@@ -706,7 +775,14 @@ impl<R: ReadAt> ReadAt for ChunkedUncompressedData<'_, R> {
             let pos = offset + copied as u64;
             let chunk_index = (pos / self.table.chunk_size as u64) as usize;
             let chunk_offset = (pos % self.table.chunk_size as u64) as usize;
-            let chunk = self.chunk(chunk_index)?;
+            let mut unpinned = None;
+            let chunk = session_chunk(
+                &self.first,
+                self.pin_first_chunk,
+                chunk_index,
+                &mut unpinned,
+                || self.chunk(chunk_index),
+            )?;
             if chunk_offset >= chunk.len() {
                 break;
             }
@@ -908,6 +984,48 @@ pub struct SSTableComponents<R> {
 /// full (stride-1) index. See `build_token_summary`.
 const PARTITION_TOKEN_SUMMARY_MAX_ENTRIES: usize = 65_536;
 
+/// One partition key prepared for a point read that probes many SSTables.
+///
+/// The key's filter hash (Murmur3) and its byte-comparable encoding depend on
+/// the key alone, not on the SSTable, so a read computes each at most once and
+/// every [`SSTableReader`] it probes reuses them. Both are computed on first
+/// use: a read that prunes every SSTable by token never hashes, and one that
+/// every bloom filter rejects never encodes.
+pub struct PointKey<'a> {
+    key: &'a DecoratedKey,
+    filter_hash: std::cell::OnceCell<(i64, i64)>,
+    encoded: std::cell::OnceCell<Vec<u8>>,
+}
+
+impl<'a> PointKey<'a> {
+    /// Prepare `key`. Nothing is computed yet.
+    pub fn new(key: &'a DecoratedKey) -> Self {
+        Self {
+            key,
+            filter_hash: std::cell::OnceCell::new(),
+            encoded: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The key this was prepared from.
+    pub fn key(&self) -> &'a DecoratedKey {
+        self.key
+    }
+
+    fn filter_hash(&self) -> (i64, i64) {
+        *self.filter_hash.get_or_init(|| self.key.filter_hash())
+    }
+
+    fn encoded(&self) -> &[u8] {
+        self.encoded
+            .get_or_init(|| crate::byte_comparable::encode(self.key))
+    }
+}
+
+/// "Not measured yet" for [`SSTableReader::point_read_data_len`]. No Data.db
+/// is this long, so it cannot collide with a real length.
+const DATA_LEN_UNKNOWN: u64 = u64::MAX;
+
 /// Composes all SSTable component readers into a single read interface.
 pub struct SSTableReader<R: ReadAt> {
     partition_index: PartitionIndex<R>,
@@ -920,6 +1038,13 @@ pub struct SSTableReader<R: ReadAt> {
     /// [`Self::header`] returns.
     header: SerializationHeader,
     data: R,
+    /// Data.db length for point reads, or [`DATA_LEN_UNKNOWN`]. A published
+    /// Data.db is immutable, so the first point read asks the file for its
+    /// length and later ones reuse it instead of paying one `fstat` each. A
+    /// point read that fails resets it ([`Self::point_read`]), so a file that
+    /// was cut short and later restored in place is measured again and a
+    /// transient failure is never made permanent by a remembered length.
+    point_read_data_len: AtomicU64,
     /// Bounded cache of decompressed compressed Data.db chunks. Point reads use
     /// this to avoid decompressing the whole SSTable for one partition/row.
     decompressed_chunks: ChunkCache,
@@ -1017,6 +1142,7 @@ impl<R: ReadAt> SSTableReader<R> {
             stored: header,
             header: normalised_header,
             data: components.data,
+            point_read_data_len: AtomicU64::new(DATA_LEN_UNKNOWN),
             decompressed_chunks: ChunkCache::for_reader()?,
             crc_table: None,
             verified_uncompressed_chunks: ChunkCache::for_reader()?,
@@ -1146,18 +1272,67 @@ impl<R: ReadAt> SSTableReader<R> {
 
     /// Preserve decompression and checksum caches while borrowing a session reader.
     fn data_source_with<'a, T: ReadAt>(&'a self, data: &'a T) -> Result<ReadSource<'a, T>> {
+        self.data_source_sized(data, || data.len(), false)
+    }
+
+    /// [`Self::data_source_with`] for a point read: the Data.db length comes
+    /// from [`Self::point_read_data_len`]. Call it inside [`Self::point_read`]
+    /// so a failed read forgets the length.
+    fn point_read_source<'a, T: ReadAt>(&'a self, data: &'a T) -> Result<ReadSource<'a, T>> {
+        self.data_source_sized(data, || self.point_read_data_len(data), true)
+    }
+
+    /// Data.db length for a point read: the remembered value, or `data`'s
+    /// answer, remembered for the next read. A failed `len` is returned and
+    /// nothing is remembered.
+    fn point_read_data_len(&self, data: &impl ReadAt) -> Result<u64> {
+        let known = self.point_read_data_len.load(Ordering::Relaxed);
+        if known != DATA_LEN_UNKNOWN {
+            return Ok(known);
+        }
+        let len = data.len()?;
+        self.point_read_data_len.store(len, Ordering::Relaxed);
+        Ok(len)
+    }
+
+    /// Run one point read of Data.db. A failure forgets the remembered
+    /// Data.db length, so the next point read measures the file again: the
+    /// error itself is returned unchanged for the caller to report.
+    fn point_read<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        let result = read();
+        if result.is_err() {
+            self.point_read_data_len
+                .store(DATA_LEN_UNKNOWN, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Build the read source; `data_len` is asked only by the variants that
+    /// bounds-check against the Data.db length. `pin_first_chunk` is set for
+    /// point reads, whose decoder makes many small reads inside one chunk: the
+    /// chunk is resolved once and held until the source is dropped. Scans and
+    /// iterators pass `false` and resolve per read, holding nothing.
+    fn data_source_sized<'a, T: ReadAt>(
+        &'a self,
+        data: &'a T,
+        data_len: impl FnOnce() -> Result<u64>,
+        pin_first_chunk: bool,
+    ) -> Result<ReadSource<'a, T>> {
         if let Some(ref ci) = self.compression_info {
-            Ok(ReadSource::Compressed(ChunkedCompressedData::new(
-                data,
-                ci,
-                &self.decompressed_chunks,
-            )?))
+            Ok(ReadSource::Compressed(
+                ChunkedCompressedData::new(data, ci, data_len()?, &self.decompressed_chunks)?
+                    .pin_first_chunk(pin_first_chunk),
+            ))
         } else if let Some(ref table) = self.crc_table {
-            Ok(ReadSource::Verified(ChunkedUncompressedData::new(
-                data,
-                table,
-                &self.verified_uncompressed_chunks,
-            )?))
+            Ok(ReadSource::Verified(
+                ChunkedUncompressedData::with_len(
+                    data,
+                    table,
+                    data_len()?,
+                    &self.verified_uncompressed_chunks,
+                )?
+                .pin_first_chunk(pin_first_chunk),
+            ))
         } else {
             if !self.crc_missing_warned.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
@@ -1304,14 +1479,40 @@ impl<R: ReadAt> SSTableReader<R> {
         key: &DecoratedKey,
         row_limit: usize,
     ) -> Result<Option<Partition>> {
+        let key = PointKey::new(key);
         // Step 1: bloom filter check
-        let (h1, h2) = key.filter_hash();
-        if !self.bloom_filter.is_present(h1, h2) {
+        if !self.bloom_admits(&key) {
             return Ok(None);
         }
+        self.read_admitted_partition(&key, row_limit)
+    }
 
+    fn bloom_admits(&self, key: &PointKey<'_>) -> bool {
+        let (h1, h2) = key.filter_hash();
+        self.bloom_filter.is_present(h1, h2)
+    }
+
+    /// Partition-index lookup for a prepared key, reusing its encoding and
+    /// filter hash.
+    fn lookup_point_key(&self, key: &PointKey<'_>) -> Result<PartitionLookup> {
+        self.partition_index
+            .lookup_encoded(key.encoded(), || key.filter_hash().1)
+    }
+
+    /// [`Self::get_partition_limited_rows`] without the bloom filter check,
+    /// for a caller that has already asked [`Self::may_contain_point_key`]
+    /// about this key and was told `true`.
+    ///
+    /// The bloom filter only prunes: the partition index decides whether the
+    /// key is present, so calling this for a key the filter would reject
+    /// returns `Ok(None)` as well, after an index walk.
+    pub fn read_admitted_partition(
+        &self,
+        key: &PointKey<'_>,
+        row_limit: usize,
+    ) -> Result<Option<Partition>> {
         // Step 2: partition index lookup
-        let lookup = self.partition_index.lookup(key)?;
+        let lookup = self.lookup_point_key(key)?;
 
         let data_position = match lookup {
             PartitionLookup::RowIndex { position } => {
@@ -1328,17 +1529,19 @@ impl<R: ReadAt> SSTableReader<R> {
         // an uncompressed-offset view that decompresses only addressed
         // chunks; for uncompressed tables with a loaded CRC.db, verify each
         // chunk as it is read.
-        self.data.with_read_session(|data| {
-            let source = self.data_source_with(data)?;
-            if self.rows_need_resort() {
-                return self.read_resorted_partition(&source, data_position, None, row_limit);
-            }
-            let mut data_reader = DataReader::new(&source, &self.stored, data_position);
-            if row_limit > 0 {
-                data_reader.read_partition_prefix_rows(row_limit)
-            } else {
-                data_reader.read_partition_limited_rows(0)
-            }
+        self.point_read(|| {
+            self.data.with_read_session(|data| {
+                let source = self.point_read_source(data)?;
+                if self.rows_need_resort() {
+                    return self.read_resorted_partition(&source, data_position, None, row_limit);
+                }
+                let mut data_reader = DataReader::new(&source, &self.stored, data_position);
+                if row_limit > 0 {
+                    data_reader.read_partition_prefix_rows(row_limit)
+                } else {
+                    data_reader.read_partition_limited_rows(0)
+                }
+            })
         })
     }
 
@@ -1387,28 +1590,41 @@ impl<R: ReadAt> SSTableReader<R> {
         start_clustering: &[u8],
         row_limit: usize,
     ) -> Result<Option<Partition>> {
-        let (h1, h2) = key.filter_hash();
-        if !self.bloom_filter.is_present(h1, h2) {
+        let key = PointKey::new(key);
+        if !self.bloom_admits(&key) {
             return Ok(None);
         }
-        let data_position = match self.partition_index.lookup(key)? {
+        self.read_admitted_partition_from(&key, start_clustering, row_limit)
+    }
+
+    /// [`Self::get_partition_limited_rows_from`] without the bloom filter
+    /// check; see [`Self::read_admitted_partition`].
+    pub fn read_admitted_partition_from(
+        &self,
+        key: &PointKey<'_>,
+        start_clustering: &[u8],
+        row_limit: usize,
+    ) -> Result<Option<Partition>> {
+        let data_position = match self.lookup_point_key(key)? {
             PartitionLookup::RowIndex { position } => {
                 RowIndex::read_entry(&self.rows, position)?.data_position
             }
             PartitionLookup::DataDirect { position } => position,
             PartitionLookup::NotFound => return Ok(None),
         };
-        let source = self.data_source()?;
-        if self.rows_need_resort() {
-            return self.read_resorted_partition(
-                &source,
-                data_position,
-                Some(start_clustering),
-                row_limit,
-            );
-        }
-        let mut reader = DataReader::new(&source, &self.stored, data_position);
-        reader.read_partition_suffix_rows(start_clustering, row_limit, &self.stored_order)
+        self.point_read(|| {
+            let source = self.point_read_source(&self.data)?;
+            if self.rows_need_resort() {
+                return self.read_resorted_partition(
+                    &source,
+                    data_position,
+                    Some(start_clustering),
+                    row_limit,
+                );
+            }
+            let mut reader = DataReader::new(&source, &self.stored, data_position);
+            reader.read_partition_suffix_rows(start_clustering, row_limit, &self.stored_order)
+        })
     }
 
     /// Return whether a point read should probe this SSTable for `key`.
@@ -1419,14 +1635,19 @@ impl<R: ReadAt> SSTableReader<R> {
     /// work. Older fixtures stored raw key bytes in that slot, so range pruning
     /// is enabled only when both bounds decode as byte-comparable keys.
     pub fn may_contain_key(&self, key: &DecoratedKey) -> bool {
-        let (h1, h2) = key.filter_hash();
-        if !self.bloom_filter.is_present(h1, h2) {
+        self.may_contain_point_key(&PointKey::new(key))
+    }
+
+    /// [`Self::may_contain_key`] for a key prepared once for the whole read,
+    /// so its hash and encoding are shared by every SSTable the read probes
+    /// and by the [`Self::read_admitted_partition`] that follows a `true`.
+    pub fn may_contain_point_key(&self, key: &PointKey<'_>) -> bool {
+        if !self.bloom_admits(key) {
             return false;
         }
 
         if self.index_bounds_are_byte_comparable {
-            let encoded = crate::byte_comparable::encode(key);
-            let encoded = encoded.as_slice();
+            let encoded = key.encoded();
             if encoded < self.partition_index.smallest_key()
                 || encoded > self.partition_index.largest_key()
             {
@@ -3297,6 +3518,297 @@ mod tests {
     #[test]
     fn compressed_get_partition_limited_rows_reads_only_needed_chunks() {
         compressed_point_read_cache_case(false);
+    }
+
+    /// Data.db whose bytes a test can cut short and restore, counting `len`.
+    #[derive(Clone)]
+    struct MutableReadAt {
+        data: Arc<std::sync::Mutex<Vec<u8>>>,
+        len_calls: Arc<AtomicU64>,
+    }
+
+    impl crate::io::ReadAt for MutableReadAt {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+            self.data.lock().unwrap().read_at(buf, offset)
+        }
+
+        fn len(&self) -> Result<u64> {
+            self.len_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.data.lock().unwrap().len() as u64)
+        }
+    }
+
+    /// A compressed two-row SSTable over a [`MutableReadAt`] Data.db, with the
+    /// chunk caches off so every point read goes back to the bytes.
+    fn mutable_compressed_reader() -> (SSTableReader<MutableReadAt>, MutableReadAt, DecoratedKey) {
+        use crate::compression::Compression;
+        use crate::types::{DeletionTime, LivenessInfo, Row};
+        use crate::writer::{SSTableWriter, WriteOptions};
+        use ferrosa_common::CellValue;
+
+        let dk = DecoratedKey::new(PartitionKey::from(b"len-once".as_slice()));
+        let rows = (0_i32..2)
+            .map(|idx| {
+                Arc::new(Row {
+                    clustering: (idx + 1).to_be_bytes().to_vec(),
+                    cells: vec![(0, CellValue::live(b"value".to_vec(), 1_000_000))],
+                    deletion: DeletionTime::LIVE,
+                    primary_key_liveness: LivenessInfo::with_timestamp(1_000_000),
+                })
+            })
+            .collect();
+        let mut writer = SSTableWriter::new(
+            WriteOptions {
+                compression: Some(Compression::Lz4),
+                bloom_fp_chance: 0.01,
+                chunk_size: 512,
+                verify_output: false,
+            },
+            test_header(),
+        );
+        writer
+            .add_partition(&Partition {
+                key: dk.clone(),
+                deletion: DeletionTime::LIVE,
+                static_row: None,
+                rows,
+            })
+            .unwrap();
+        let output = writer.finish().unwrap();
+        let data = MutableReadAt {
+            data: Arc::new(std::sync::Mutex::new(output.data)),
+            len_calls: Arc::new(AtomicU64::new(0)),
+        };
+        let fixed = |bytes: Vec<u8>| MutableReadAt {
+            data: Arc::new(std::sync::Mutex::new(bytes)),
+            len_calls: Arc::new(AtomicU64::new(0)),
+        };
+        let mut reader = SSTableReader::open(SSTableComponents {
+            data: data.clone(),
+            partitions: fixed(output.partitions),
+            rows: fixed(output.rows),
+            filter: output.filter,
+            compression_info: output.compression_info,
+            statistics: output.statistics,
+        })
+        .unwrap();
+        reader.decompressed_chunks = ChunkCache::new(ChunkCacheConfig {
+            max_entries: 0,
+            max_bytes: 0,
+        });
+        (reader, data, dk)
+    }
+
+    /// An uncompressed SSTable holding one two-row partition per key.
+    fn written_reader(keys: &[&[u8]]) -> SSTableReader<Vec<u8>> {
+        use crate::types::{DeletionTime, LivenessInfo, Row};
+        use crate::writer::{SSTableWriter, WriteOptions};
+        use ferrosa_common::CellValue;
+
+        let mut keys: Vec<DecoratedKey> = keys
+            .iter()
+            .map(|key| DecoratedKey::new(PartitionKey::from(*key)))
+            .collect();
+        keys.sort();
+        let mut writer = SSTableWriter::new(
+            WriteOptions {
+                compression: None,
+                bloom_fp_chance: 0.01,
+                chunk_size: 65_536,
+                verify_output: false,
+            },
+            test_header(),
+        );
+        for key in keys {
+            let rows = (0_i32..2)
+                .map(|idx| {
+                    Arc::new(Row {
+                        clustering: (idx + 1).to_be_bytes().to_vec(),
+                        cells: vec![(0, CellValue::live(key.key.as_bytes().to_vec(), 1_000_000))],
+                        deletion: DeletionTime::LIVE,
+                        primary_key_liveness: LivenessInfo::with_timestamp(1_000_000),
+                    })
+                })
+                .collect();
+            writer
+                .add_partition(&Partition {
+                    key,
+                    deletion: DeletionTime::LIVE,
+                    static_row: None,
+                    rows,
+                })
+                .unwrap();
+        }
+        let output = writer.finish().unwrap();
+        SSTableReader::open(SSTableComponents {
+            data: output.data,
+            partitions: output.partitions,
+            rows: output.rows,
+            filter: output.filter,
+            compression_info: output.compression_info,
+            statistics: output.statistics,
+        })
+        .unwrap()
+    }
+
+    /// A key prepared once gives, on every SSTable, exactly what the per-call
+    /// lookups give: present, absent, and present in only one of the two.
+    #[test]
+    fn prepared_point_key_reads_match_per_sstable_lookups() {
+        let older = written_reader(&[b"k1", b"k2", b"k4"]);
+        let newer = written_reader(&[b"k2", b"k3", b"k4"]);
+        let mut admitted = 0;
+        for raw in [
+            b"k1".as_slice(),
+            b"k2",
+            b"k3",
+            b"k4",
+            b"absent",
+            b"",
+            b"k0",
+            b"zz",
+        ] {
+            let dk = DecoratedKey::new(PartitionKey::from(raw));
+            let point = PointKey::new(&dk);
+            for reader in [&older, &newer] {
+                let may = reader.may_contain_key(&dk);
+                assert_eq!(reader.may_contain_point_key(&point), may, "key {raw:?}");
+                admitted += usize::from(may);
+                // Also for a key the filter rejects: skipping the filter must
+                // not change the answer, only the work.
+                assert_eq!(
+                    reader.read_admitted_partition(&point, 0).unwrap(),
+                    reader.get_partition(&dk).unwrap(),
+                    "key {raw:?}"
+                );
+                assert_eq!(
+                    reader.read_admitted_partition(&point, 1).unwrap(),
+                    reader.get_partition_limited_rows(&dk, 1).unwrap(),
+                    "key {raw:?}"
+                );
+                assert_eq!(
+                    reader
+                        .read_admitted_partition_from(&point, &1_i32.to_be_bytes(), 1)
+                        .unwrap(),
+                    reader
+                        .get_partition_limited_rows_from(&dk, &1_i32.to_be_bytes(), 1)
+                        .unwrap(),
+                    "key {raw:?}"
+                );
+            }
+        }
+        assert!(
+            admitted >= 6,
+            "the six present (key, SSTable) pairs are admitted"
+        );
+        let k1 = DecoratedKey::new(PartitionKey::from(b"k1".as_slice()));
+        assert!(older.get_partition(&k1).unwrap().is_some());
+        assert!(newer.get_partition(&k1).unwrap().is_none());
+    }
+
+    #[test]
+    fn prepared_point_key_hashes_and_encodes_once_for_all_sstables() {
+        let first = written_reader(&[b"k1", b"k2"]);
+        let second = written_reader(&[b"k2", b"k3"]);
+        let dk = DecoratedKey::new(PartitionKey::from(b"k2".as_slice()));
+        let point = PointKey::new(&dk);
+        assert!(point.filter_hash.get().is_none() && point.encoded.get().is_none());
+
+        assert!(first.may_contain_point_key(&point));
+        assert_eq!(point.filter_hash.get(), Some(&dk.filter_hash()));
+        let encoded = point.encoded.get().expect("bounds check encodes").as_ptr();
+        assert_eq!(point.encoded(), byte_comparable::encode(&dk).as_slice());
+
+        assert!(first.read_admitted_partition(&point, 0).unwrap().is_some());
+        assert!(second.may_contain_point_key(&point));
+        assert!(second.read_admitted_partition(&point, 0).unwrap().is_some());
+        assert_eq!(
+            point.encoded.get().unwrap().as_ptr(),
+            encoded,
+            "the encoding made for the first SSTable serves the second"
+        );
+    }
+
+    /// The decoder makes many small reads inside the partition's chunk; a
+    /// point read resolves that chunk in the resident cache once, not once per
+    /// small read.
+    #[test]
+    fn point_read_resolves_its_chunk_once() {
+        let (mut reader, _data, dk) = mutable_compressed_reader();
+        let native = crate::resident_cache::ResidentCache::new(256 * 1024).unwrap();
+        reader.decompressed_chunks.resident = Some(native.handle());
+
+        let first = reader.get_partition(&dk).unwrap().expect("row is present");
+        let loaded = native.stats();
+        assert_eq!(loaded.loads, 1, "the partition lives in one chunk");
+
+        let second = reader.get_partition(&dk).unwrap().expect("row is present");
+        assert_eq!(first, second);
+        let after = native.stats();
+        assert_eq!(after.loads, loaded.loads, "the chunk stays resident");
+        assert_eq!(
+            after.hits - loaded.hits,
+            1,
+            "one cache lookup for the whole partition decode"
+        );
+
+        // A resumed read builds a new session and resolves the chunk once too.
+        let suffix = reader
+            .get_partition_limited_rows_from(&dk, &1_i32.to_be_bytes(), 1)
+            .unwrap()
+            .expect("row is present");
+        assert_eq!(suffix.rows.len(), 1);
+        assert_eq!(native.stats().hits - after.hits, 1);
+    }
+
+    #[test]
+    fn point_reads_measure_data_db_once() {
+        let (reader, data, dk) = mutable_compressed_reader();
+        for _ in 0..5 {
+            let partition = reader.get_partition(&dk).unwrap().expect("row is present");
+            assert_eq!(partition.rows.len(), 2);
+            let suffix = reader
+                .get_partition_limited_rows_from(&dk, &1_i32.to_be_bytes(), 1)
+                .unwrap()
+                .expect("row is present");
+            assert_eq!(suffix.rows.len(), 1);
+        }
+        assert_eq!(
+            data.len_calls.load(Ordering::Relaxed),
+            1,
+            "an immutable Data.db is measured once, not once per point read"
+        );
+    }
+
+    /// The remembered length must not hide a Data.db that was cut short, nor
+    /// keep failing once the file is whole again.
+    #[test]
+    fn truncated_data_db_fails_point_reads_until_restored() {
+        let (reader, data, dk) = mutable_compressed_reader();
+        assert!(reader.get_partition(&dk).unwrap().is_some());
+        let whole = data.data.lock().unwrap().clone();
+
+        data.data.lock().unwrap().truncate(6);
+        let first = reader.get_partition(&dk);
+        assert!(first.is_err(), "a cut Data.db must fail, got {first:?}");
+        // The failure dropped the remembered length: this read measures the
+        // file again and reports what a reader opened on the cut file reports.
+        let second = reader.get_partition(&dk).expect_err("still cut short");
+        assert!(
+            second
+                .to_string()
+                .contains("compressed chunk shorter than LZ4 length prefix"),
+            "unexpected error: {second}"
+        );
+        assert_eq!(data.len_calls.load(Ordering::Relaxed), 2);
+
+        *data.data.lock().unwrap() = whole;
+        let partition = reader
+            .get_partition(&dk)
+            .unwrap()
+            .expect("restored file reads again");
+        assert_eq!(partition.rows.len(), 2);
+        assert_eq!(data.len_calls.load(Ordering::Relaxed), 3);
     }
 
     #[test]
