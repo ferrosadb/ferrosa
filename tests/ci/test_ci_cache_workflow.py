@@ -54,19 +54,30 @@ RELEASE_SHAPED_JOBS = {
 # rust-cache `workspaces:` that points at what the script actually compiles.
 SCRIPT_COMPILES = {
     ("install-smoke.yml", "memory-smoke"): "workspaces: ferrosa-memory -> target",
+    # scripts/ci/pr-test-suite.sh: `cargo nextest list|run` of SELECTION.
+    ("ci.yml", "test"): "shared-key: workspace-test-all-features-debug1",
 }
 
 CARGO_COMPILE = re.compile(
     r"\bcargo (?:clippy|test|check|doc|build|run|llvm-cov|nextest)\b[^\n|;&]*"
 )
 
-# ci.yml `test`, ci.yml `integration` and nightly-fuzz `fuzz` compile the same
-# workspace, features, profile and debug level, so they can share one cache.
+# ci.yml `test` (the three shards) is the one job that compiles the PR test
+# selection, and its shard 1 is the one that saves this key. When `integration` (a narrow `-p` build)
+# shared it, integration finished first on main and its graph won the key, so
+# every PR rebuilt 358 of 387 crates (F3, specs/ci-speed in ferrosa-suite).
+# nightly-fuzz `fuzz` compiles a near-identical graph, so it restores the key,
+# but never saves it.
 SHARED_TEST_KEY = "workspace-test-all-features-debug1"
 SHARED_TEST_JOBS = {
     ("ci.yml", "test"),
-    ("ci.yml", "integration"),
     ("nightly-fuzz.yml", "fuzz"),
+}
+SHARED_TEST_SAVER = ("ci.yml", "test")
+
+# Jobs whose rust-cache restores and never saves, and why.
+RESTORE_ONLY = {
+    ("nightly-fuzz.yml", "fuzz"): "restores the PR test cache; its graph differs, so it must not save the key",
 }
 
 
@@ -156,6 +167,9 @@ class CiCacheWorkflowTests(unittest.TestCase):
                         step.startswith(RUST_CACHE), f"{where} must pin {RUST_CACHE}"
                     )
                     condition = save_if(step)
+                    if (path.name, name) in RESTORE_ONLY:
+                        self.assertEqual(condition, "false", f"{where} must restore only")
+                        continue
                     self.assertIn(MAIN_ONLY, condition, f"{where} saves from any ref")
                     self.assertIn(HOSTED_ONLY, condition, f"{where} saves from self-hosted")
                     if pr_target:
@@ -214,6 +228,10 @@ class CiCacheWorkflowTests(unittest.TestCase):
                     key = shared_key(step)
                     if (path.name, name) in SHARED_TEST_JOBS:
                         self.assertEqual(key, SHARED_TEST_KEY, f"{path.name}:{name}")
+                        if (path.name, name) == SHARED_TEST_SAVER:
+                            self.assertIn("matrix.shard == 1", save_if(step), "one shard saves; three race")
+                        else:
+                            self.assertIn((path.name, name), RESTORE_ONLY, "only the test shards may save the shared key")
                         # Job-level, so rust-cache hashes it into the key and a
                         # job at another debug level can never restore this cache.
                         self.assertEqual(

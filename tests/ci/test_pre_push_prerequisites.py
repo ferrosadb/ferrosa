@@ -68,7 +68,7 @@ else:
         # guard's integration-target discovery. It must never use CI credentials
         # implicitly or fail a credential-free all-features run.
         skip = "--skip strict_pair_live_s3_ack_replays_exact_mutation"
-        for lane in (".github/workflows/ci.yml",
+        for lane in ("scripts/ci/pr-test-suite.sh",  # ci.yml's PR test shards
                      ".github/workflows/nightly-fuzz.yml",
                      "scripts/pre-push-mirror-ci.sh"):
             with self.subTest(lane=lane):

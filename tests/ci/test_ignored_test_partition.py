@@ -32,6 +32,8 @@ import re
 import unittest
 from pathlib import Path
 
+from tests.ci import test_pr_test_shards
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 NIGHTLY = REPO_ROOT / ".github" / "workflows" / "nightly-slow-tests.yml"
@@ -201,17 +203,19 @@ class NightlyRunsEverySlowTest(unittest.TestCase):
     def setUpClass(cls):
         cls.ci = CI.read_text(encoding="utf-8")
         cls.nightly = NIGHTLY.read_text(encoding="utf-8")
-        cls.pr_step = step(cls.ci, "Run tests")
+        # PR CI's selection and skips live in scripts/ci/pr-test-suite.sh.
+        suite = test_pr_test_shards.suite()
+        cls.pr_selection = suite["selection"]
+        cls.pr_skips = suite["skips"]
         cls.slow_step = step(cls.nightly, "Run the slow tests")
         cls.count_step = step(cls.nightly, "Fail if no slow or ignored tests were selected")
-        cls.pr_cmd = cargo_command(cls.pr_step)
         cls.slow_cmd = cargo_command(cls.slow_step)
         cls.slow_count_cmd = cargo_command_containing(cls.count_step, "::slow::")
 
     def test_pr_ci_compiles_but_skips_the_slow_tests(self):
-        self.assertIn("--all-features", self.pr_cmd, "PR CI must still compile the slow-tests feature")
+        self.assertIn("--all-features", self.pr_selection, "PR CI must still compile the slow-tests feature")
         self.assertIn(
-            "--skip ::slow::", self.pr_cmd,
+            "::slow::", self.pr_skips,
             "PR CI must skip running slow tests; they run in nightly-slow-tests.yml",
         )
 
@@ -224,8 +228,8 @@ class NightlyRunsEverySlowTest(unittest.TestCase):
         self.assertIn("--no-fail-fast", self.slow_cmd)
 
     def test_the_nightly_slow_run_covers_the_same_packages_as_pr_ci(self):
-        self.assertTrue(excluded_packages(self.pr_cmd), "PR CI excludes nothing; the premise is gone")
-        self.assertLessEqual(excluded_packages(self.slow_cmd), excluded_packages(self.pr_cmd))
+        self.assertTrue(excluded_packages(self.pr_selection), "PR CI excludes nothing; the premise is gone")
+        self.assertLessEqual(excluded_packages(self.slow_cmd), excluded_packages(self.pr_selection))
 
     def test_the_slow_selection_count_uses_the_same_selection_as_the_run(self):
         self.assertEqual(excluded_packages(self.slow_count_cmd), excluded_packages(self.slow_cmd))

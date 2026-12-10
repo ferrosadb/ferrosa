@@ -2,7 +2,8 @@
 
 Each case builds a throwaway repository whose lane files are real text, so the
 guard's parser is exercised against the same shapes it meets in this tree
-(YAML block scalars with `\\` continuations, a shell `SKIPS=( ... )` array).
+(YAML block scalars with `\\` continuations, a shell `SKIPS=( ... )` array,
+and the PR suite script's selection and filter variables).
 The last case runs it on this repository.
 """
 
@@ -82,16 +83,19 @@ fn an_ordinary_unit_test() {
 }
 '''
 
-CI_YAML = """name: CI
-jobs:
-  test:
-    steps:
-      - name: Run the suite
-        run: |
-          cargo nextest run --all-features --workspace --lib --tests \\
-            --exclude fake-jepsen \\
-            -E 'not binary(process_probe)' \\
-            -- --skip a_noisy_test @EXTRA_CI@
+# The PR lane: ci.yml's shards run scripts/ci/pr-test-suite.sh, which keeps
+# the archive's selection, the filter expression and the skips in variables.
+CI_SUITE = """#!/usr/bin/env bash
+set -euo pipefail
+SELECTION=(--all-features --workspace --lib --tests --exclude fake-jepsen)
+MAIN_FILTER='not binary(process_probe)'
+SKIPS=(
+  --skip a_noisy_test
+  @EXTRA_CI@
+)
+case "$1" in
+  run-main) cargo nextest run "${SELECTION[@]}" --partition "hash:$2/3" -E "$MAIN_FILTER" -- "${SKIPS[@]}" ;;
+esac
 """
 
 NIGHTLY_YAML = """name: Nightly Fuzz
@@ -131,7 +135,7 @@ def fixture(
     extra_ci: str = "",
     extra_nightly: str = "",
     extra_prepush: str = "",
-    ci_yaml: str = CI_YAML,
+    ci_suite: str = CI_SUITE,
     nightly_yaml: str = NIGHTLY_YAML,
     prepush: str = PREPUSH_SH,
     files: dict | None = None,
@@ -145,13 +149,13 @@ def fixture(
     (root / "fake-jepsen" / "Cargo.toml").write_text('[package]\nname = "fake-jepsen"\n')
     (root / "fake-jepsen" / "tests" / "live_jepsen.rs").write_text(GATED_TARGET)
     (root / ".github" / "workflows").mkdir(parents=True)
-    (root / ".github" / "workflows" / "ci.yml").write_text(
-        ci_yaml.replace("@EXTRA_CI@", extra_ci)
+    (root / "scripts" / "ci").mkdir(parents=True)
+    (root / "scripts" / "ci" / "pr-test-suite.sh").write_text(
+        ci_suite.replace("@EXTRA_CI@", extra_ci)
     )
     (root / ".github" / "workflows" / "nightly-fuzz.yml").write_text(
         nightly_yaml.replace("@EXTRA_NIGHTLY@", extra_nightly)
     )
-    (root / "scripts").mkdir(parents=True)
     (root / "scripts" / "pre-push-mirror-ci.sh").write_text(
         prepush.replace("@EXTRA_PREPUSH@", extra_prepush)
     )
@@ -226,7 +230,7 @@ class GuardTest(unittest.TestCase):
         self.expect(
             0,
             "binary exclusion",
-            ci_yaml=CI_YAML.replace("not binary(process_probe)", "not binary(live_cluster)"),
+            ci_suite=CI_SUITE.replace("not binary(process_probe)", "not binary(live_cluster)"),
             extra_nightly="--skip needs_a_cluster",
             extra_prepush="  --skip needs_a_cluster",
         )
@@ -302,11 +306,29 @@ class GuardTest(unittest.TestCase):
         # told to skip it (that would drop the only place it runs).
         got = self.expect(0, "Linux lanes run it",
                           **self.linux_only_fixture_kwargs(non_linux="  --skip probe_runs_on_a_real_linux_file"))
-        self.assertNotIn("ci.yml", got.stderr)
+        self.assertNotIn("pr-test-suite.sh", got.stderr)
 
     def test_this_repository_covers_every_live_infra_test_in_every_lane(self):
         got = run_guard(REPO)
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+
+    def test_a_suite_whose_selection_drops_all_features_is_not_a_lane(self):
+        # The selection array is what makes the script an --all-features lane.
+        # Without it the parser must say so, not pass on zero commands.
+        got = self.expect(
+            1, "selection without --all-features",
+            ci_suite=CI_SUITE.replace("SELECTION=(--all-features ", "SELECTION=("),
+            extra_ci="--skip needs_a_cluster", extra_nightly="--skip needs_a_cluster",
+            extra_prepush="  --skip needs_a_cluster",
+        )
+        self.assertIn("pr-test-suite.sh", got.stderr, got.stderr)
+        self.assertIn("no `cargo test", got.stderr, got.stderr)
+
+    def test_a_skip_only_in_the_suite_script_comments_does_not_count_for_other_lanes(self):
+        got = self.expect(1, "nightly still needs its own", extra_ci="--skip needs_a_cluster",
+                          extra_prepush="  --skip needs_a_cluster")
+        self.assertIn("nightly-fuzz.yml", got.stderr, got.stderr)
+        self.assertNotIn("pr-test-suite.sh", got.stderr, got.stderr)
 
 
 if __name__ == "__main__":
