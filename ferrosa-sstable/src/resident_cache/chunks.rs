@@ -238,6 +238,11 @@ impl CacheHandle {
         if let Some(cached) = self.get(chunk) {
             return Ok(Some(cached));
         }
+        // Loading takes the policy mutex, may evict, and reads the device: a
+        // resident-only read stops here.
+        ferrosa_common::read_scope::gate(
+            ferrosa_common::read_scope::ReadRefusal::ChunkNotResident,
+        )?;
         let Some(charge) = self.reserve_entry(chunk) else {
             self.cache.counters.refusals.fetch_add(1, Ordering::Relaxed);
             return Ok(None);

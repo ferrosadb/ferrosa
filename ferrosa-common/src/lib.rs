@@ -36,6 +36,7 @@ pub mod key;
 pub mod mem_probe;
 pub mod murmur3;
 pub mod pooled_sequence;
+pub mod read_scope;
 pub mod reusable;
 pub mod schema;
 pub mod task_pool;

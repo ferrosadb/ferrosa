@@ -1,0 +1,393 @@
+//! Resident-only read scope: run a synchronous read on an async runtime worker
+//! and have it stop, with a reason, at the first step that could wait.
+//!
+//! A storage read is synchronous code that usually needs nothing but memory:
+//! a memtable, a pooled SSTable reader, a cached chunk. Occasionally it needs
+//! a file open, a `pread`, a contended lock or an object-store fetch, and then
+//! it must not run on a runtime worker. [`resident_only`] marks the current
+//! thread for the duration of one read. While the mark is set, each place that
+//! could wait calls [`gate`] (or [`refuse`]) and returns an error instead of
+//! proceeding; the caller of [`resident_only`] gets the read's result together
+//! with the first refusal, and hands the read to a blocking thread when there
+//! is one.
+//!
+//! The refusal is recorded in the scope, not only in the returned error, so a
+//! layer that wraps, logs or swallows the error cannot turn a refused read
+//! into a completed one. Code that treats read errors as evidence (retry,
+//! quarantine) checks [`refused`] first.
+//!
+//! [`assert_may_block`] is the complement: blocking primitives call it, and a
+//! call that happens inside a scope means a gate is missing. That is a bug; it
+//! is counted, logged once, and panics in debug and test builds.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Why a resident-only read stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadRefusal {
+    /// Inline reads are switched off; the caller never entered a scope.
+    Disabled,
+    /// A memtable partition lock was held by a writer.
+    MemtableBusy,
+    /// Some SSTable recently failed to open; the fail-fast cache needs its lock.
+    KnownMissingSstable,
+    /// An SSTable reader is not in the reader pool and would have to be opened.
+    ReaderNotResident,
+    /// A data chunk is not in the resident cache and would have to be read.
+    ChunkNotResident,
+    /// An index component is a demand-paged file mapping, which can page-fault.
+    IndexMapped,
+    /// A file would have to be opened, read or stat'ed, or fetched remotely.
+    FileIo,
+    /// The read needs more chunks, SSTables or memtable rows than one inline
+    /// read may use.
+    BudgetExceeded,
+}
+
+impl ReadRefusal {
+    /// Every refusal, for metrics that keep one counter per reason.
+    pub const ALL: [Self; 8] = [
+        Self::Disabled,
+        Self::MemtableBusy,
+        Self::KnownMissingSstable,
+        Self::ReaderNotResident,
+        Self::ChunkNotResident,
+        Self::IndexMapped,
+        Self::FileIo,
+        Self::BudgetExceeded,
+    ];
+
+    /// Stable label for metrics and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::MemtableBusy => "memtable_busy",
+            Self::KnownMissingSstable => "known_missing_sstable",
+            Self::ReaderNotResident => "reader_not_resident",
+            Self::ChunkNotResident => "chunk_not_resident",
+            Self::IndexMapped => "index_mapped",
+            Self::FileIo => "file_io",
+            Self::BudgetExceeded => "budget_exceeded",
+        }
+    }
+}
+
+/// The most work one inline read may do before it is handed off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadBudget {
+    /// Data chunks resolved from the resident cache.
+    pub chunks: u32,
+    /// SSTable readers taken from the pool.
+    pub sstables: u32,
+    /// Rows in one memtable partition the read may copy.
+    pub memtable_rows: usize,
+}
+
+impl Default for ReadBudget {
+    /// 8 chunks (512 KiB decoded at 64 KiB chunks), 32 SSTables, 1,024 rows.
+    fn default() -> Self {
+        Self {
+            chunks: 8,
+            sstables: 32,
+            memtable_rows: 1024,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Scope {
+    budget: ReadBudget,
+    chunks: u32,
+    /// The chunk charged last, so a decoder that asks for the same chunk
+    /// once per field is charged for it once.
+    last_chunk: Option<usize>,
+    sstables: u32,
+    refused: Option<ReadRefusal>,
+}
+
+thread_local! {
+    /// The resident-only scope of the read running on this thread, if any.
+    static SCOPE: Cell<Option<Scope>> = const { Cell::new(None) };
+}
+
+static VIOLATIONS: AtomicU64 = AtomicU64::new(0);
+static VIOLATION_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Restores the thread's previous scope on drop, including on a panic.
+struct Restore(Option<Scope>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        SCOPE.with(|scope| scope.set(self.0));
+    }
+}
+
+/// Run `read` on this thread with blocking work refused, and return its
+/// result with the first refusal, if any.
+///
+/// When the second value is `Some`, the first is not a usable answer whatever
+/// it looks like: run the read again where it may block.
+///
+/// `read` is a plain closure so the scope cannot be held across an `.await`.
+pub fn resident_only<T>(budget: ReadBudget, read: impl FnOnce() -> T) -> (T, Option<ReadRefusal>) {
+    let previous = SCOPE.with(|scope| {
+        scope.replace(Some(Scope {
+            budget,
+            chunks: 0,
+            last_chunk: None,
+            sstables: 0,
+            refused: None,
+        }))
+    });
+    debug_assert!(
+        previous.is_none(),
+        "a resident-only read scope was entered inside another one"
+    );
+    let restore = Restore(previous);
+    let result = read();
+    let refused = refused();
+    drop(restore);
+    (result, refused)
+}
+
+/// Whether a resident-only read is running on this thread.
+pub fn active() -> bool {
+    SCOPE.with(|scope| scope.get().is_some())
+}
+
+/// The reason the read on this thread was refused, if it was.
+pub fn refused() -> Option<ReadRefusal> {
+    SCOPE.with(|scope| scope.get().and_then(|s| s.refused))
+}
+
+/// Record that the read on this thread cannot continue without waiting, and
+/// build the error that unwinds it. The first reason recorded is kept.
+///
+/// Call only when [`active`]; outside a scope there is nothing to refuse.
+pub fn refuse(reason: ReadRefusal) -> crate::Error {
+    SCOPE.with(|scope| {
+        if let Some(mut current) = scope.get() {
+            current.refused.get_or_insert(reason);
+            scope.set(Some(current));
+        } else {
+            debug_assert!(false, "read_scope::refuse called outside a scope");
+        }
+    });
+    crate::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!("resident-only read refused: {}", reason.name()),
+    ))
+}
+
+/// Pass outside a scope; refuse with `reason` inside one.
+pub fn gate(reason: ReadRefusal) -> crate::Result<()> {
+    if active() {
+        return Err(refuse(reason));
+    }
+    Ok(())
+}
+
+fn charge(spend: impl FnOnce(&mut Scope) -> bool) -> crate::Result<()> {
+    let within = SCOPE.with(|scope| match scope.get() {
+        None => true,
+        Some(mut current) => {
+            let within = spend(&mut current);
+            scope.set(Some(current));
+            within
+        }
+    });
+    if within {
+        Ok(())
+    } else {
+        Err(refuse(ReadRefusal::BudgetExceeded))
+    }
+}
+
+/// Count one resolved data chunk against the scope's budget.
+///
+/// `chunk` identifies the chunk (any value that differs between chunks of
+/// the readers one read touches). Consecutive charges for the same chunk
+/// count once: some decoders resolve their chunk again for every field.
+pub fn charge_chunk(chunk: usize) -> crate::Result<()> {
+    charge(|scope| {
+        if scope.last_chunk != Some(chunk) {
+            scope.last_chunk = Some(chunk);
+            scope.chunks += 1;
+        }
+        scope.chunks <= scope.budget.chunks
+    })
+}
+
+/// Count one consulted SSTable against the scope's budget.
+pub fn charge_sstable() -> crate::Result<()> {
+    charge(|scope| {
+        scope.sstables += 1;
+        scope.sstables <= scope.budget.sstables
+    })
+}
+
+/// Refuse when a memtable partition holds more rows than the scope may copy.
+pub fn check_memtable_rows(rows: usize) -> crate::Result<()> {
+    let limit = SCOPE.with(|scope| scope.get().map(|s| s.budget.memtable_rows));
+    match limit {
+        Some(limit) if rows > limit => Err(refuse(ReadRefusal::BudgetExceeded)),
+        _ => Ok(()),
+    }
+}
+
+/// Called by a primitive that may wait (file open, device read, object-store
+/// fetch, blocking-pool submission) just before it does.
+///
+/// Inside a resident-only scope this means a gate is missing above `site`.
+/// The call is counted and logged once per process; debug and test builds
+/// panic so the missing gate fails the test that reached it.
+pub fn assert_may_block(site: &'static str) {
+    if !active() {
+        return;
+    }
+    VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+    if !VIOLATION_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::error!(
+            site,
+            "blocking work reached inside a resident-only read: a runtime worker is \
+             waiting. Further occurrences are counted in \
+             ferrosa_read_scope_violations_total, not logged"
+        );
+    }
+    if cfg!(debug_assertions) {
+        panic!("blocking work at {site} inside a resident-only read scope");
+    }
+}
+
+/// How many times blocking work was reached inside a scope. Zero unless a
+/// gate is missing.
+pub fn violations_total() -> u64 {
+    VIOLATIONS.load(Ordering::Relaxed)
+}
+
+/// Whether `error` is the one [`refuse`] builds.
+pub fn is_refusal(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gates_pass_outside_a_scope_and_refuse_inside_one() {
+        assert!(!active());
+        assert!(gate(ReadRefusal::FileIo).is_ok());
+        assert_eq!(refused(), None);
+
+        let (result, refusal) = resident_only(ReadBudget::default(), || {
+            assert!(active());
+            gate(ReadRefusal::FileIo)
+        });
+
+        assert!(is_refusal(&result.unwrap_err()));
+        assert_eq!(refusal, Some(ReadRefusal::FileIo));
+        assert!(!active(), "the scope ends with the closure");
+        assert!(gate(ReadRefusal::FileIo).is_ok());
+    }
+
+    #[test]
+    fn a_read_that_meets_no_gate_is_not_refused() {
+        let (value, refusal) = resident_only(ReadBudget::default(), || 7);
+        assert_eq!((value, refusal), (7, None));
+    }
+
+    #[test]
+    fn the_first_refusal_is_kept_even_when_the_error_is_swallowed() {
+        let (value, refusal) = resident_only(ReadBudget::default(), || {
+            let _swallowed = gate(ReadRefusal::ReaderNotResident);
+            let _later = gate(ReadRefusal::ChunkNotResident);
+            "looks complete"
+        });
+        assert_eq!(value, "looks complete");
+        assert_eq!(refusal, Some(ReadRefusal::ReaderNotResident));
+    }
+
+    #[test]
+    fn budgets_refuse_past_the_limit_and_not_at_it() {
+        let budget = ReadBudget {
+            chunks: 2,
+            sstables: 1,
+            memtable_rows: 3,
+        };
+        let (_, refusal) = resident_only(budget, || {
+            charge_chunk(1).unwrap();
+            charge_chunk(1).unwrap();
+            charge_chunk(1).unwrap();
+            charge_chunk(2).unwrap();
+            charge_sstable().unwrap();
+            check_memtable_rows(3).unwrap();
+        });
+        assert_eq!(refusal, None);
+
+        for over in [
+            (|| {
+                charge_chunk(1)
+                    .and_then(|()| charge_chunk(2))
+                    .and_then(|()| charge_chunk(1))
+            }) as fn() -> crate::Result<()>,
+            || charge_sstable().and_then(|()| charge_sstable()),
+            || check_memtable_rows(4),
+        ] {
+            let (result, refusal) = resident_only(budget, over);
+            assert!(is_refusal(&result.unwrap_err()));
+            assert_eq!(refusal, Some(ReadRefusal::BudgetExceeded));
+        }
+    }
+
+    #[test]
+    fn budgets_are_not_charged_outside_a_scope() {
+        for _ in 0..100 {
+            charge_chunk(0).unwrap();
+            charge_sstable().unwrap();
+        }
+        check_memtable_rows(usize::MAX).unwrap();
+    }
+
+    #[test]
+    fn a_panic_inside_the_scope_leaves_the_thread_unscoped() {
+        let outcome = std::panic::catch_unwind(|| {
+            resident_only(ReadBudget::default(), || panic!("controlled panic"))
+        });
+        assert!(outcome.is_err());
+        assert!(!active());
+        assert!(gate(ReadRefusal::FileIo).is_ok());
+    }
+
+    #[test]
+    fn blocking_work_outside_a_scope_is_allowed() {
+        // Must neither panic nor refuse: this is every ordinary blocking read.
+        assert_may_block("test");
+        assert_eq!(refused(), None);
+    }
+
+    // Release builds count and log instead of panicking.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn blocking_work_inside_a_scope_fails_loud() {
+        let before = violations_total();
+        let outcome = std::panic::catch_unwind(|| {
+            resident_only(ReadBudget::default(), || assert_may_block("test"))
+        });
+        assert!(
+            outcome.is_err(),
+            "a missing gate must fail the test that reaches it"
+        );
+        assert!(violations_total() > before);
+        assert!(!active());
+    }
+
+    #[test]
+    fn every_reason_has_a_distinct_label() {
+        let mut names: Vec<_> = ReadRefusal::ALL.iter().map(|r| r.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), ReadRefusal::ALL.len());
+    }
+}

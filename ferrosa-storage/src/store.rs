@@ -3970,6 +3970,9 @@ impl<F: FlushTarget> TableStore<F> {
     /// owned pool key is built only when the reader has to be opened.
     fn open_reader(&self, desc: &SstableDescriptor) -> Result<Arc<SSTableReader<F::Reader>>> {
         let gen = desc.gen_num();
+        if ferrosa_common::read_scope::active() {
+            return self.resident_reader(gen);
+        }
         self.missing_sstables.open_through(&desc.gen, || {
             let resident: &dyn ReaderPoolKeyRef = &(self.pool_table_key.as_str(), gen);
             if let Some(reader) = self.reader_pool.get(resident) {
@@ -3979,6 +3982,25 @@ impl<F: FlushTarget> TableStore<F> {
                 self.flush_target.open_reader(&desc.dir, gen)
             })
         })
+    }
+
+    /// [`Self::open_reader`] for a resident-only read: the pooled reader, or a
+    /// refusal. Never opens a file and never takes a lock.
+    ///
+    /// The fail-fast cache of generations that recently failed to open is
+    /// consulted under a mutex once it holds anything, and a pool hit must not
+    /// bypass it, so a non-empty cache refuses. An open failure is never
+    /// recorded from here: a refusal is not a failed open.
+    fn resident_reader(&self, gen: u64) -> Result<Arc<SSTableReader<F::Reader>>> {
+        use ferrosa_common::read_scope::{self, ReadRefusal};
+        read_scope::charge_sstable()?;
+        if self.missing_sstables.len() != 0 {
+            return Err(read_scope::refuse(ReadRefusal::KnownMissingSstable));
+        }
+        let resident: &dyn ReaderPoolKeyRef = &(self.pool_table_key.as_str(), gen);
+        self.reader_pool
+            .get(resident)
+            .ok_or_else(|| read_scope::refuse(ReadRefusal::ReaderNotResident))
     }
 
     /// Open (pooled) the readers for every descriptor whose key range overlaps
@@ -4410,6 +4432,14 @@ impl<F: FlushTarget> TableStore<F> {
             }
 
             let (result, corrupt) = attempt(&view)?;
+            // A resident-only read that met a gate has no answer and no
+            // evidence about any SSTable: return the refusal before the
+            // retry and quarantine policy below can treat it as a failure to
+            // consult one. Checked on the scope, not on `corrupt`, so a
+            // refusal that some layer turned into "unreadable" is still caught.
+            if let Some(reason) = ferrosa_common::read_scope::refused() {
+                return Err(ferrosa_common::read_scope::refuse(reason));
+            }
             let Some(corrupt) = corrupt else {
                 // No snapshotted SSTable failed to be consulted — clean attempt.
                 return Ok(result);
@@ -4579,6 +4609,11 @@ impl<F: FlushTarget> TableStore<F> {
         desc: &SstableDescriptor,
         cause: &ferrosa_common::Error,
     ) -> ferrosa_common::Error {
+        // A resident-only read that stopped before I/O says nothing about the
+        // SSTable: no warning, no error count, and the refusal stays a refusal.
+        if let Some(reason) = ferrosa_common::read_scope::refused() {
+            return ferrosa_common::read_scope::refuse(reason);
+        }
         tracing::warn!(
             op,
             stage,
@@ -4754,6 +4789,12 @@ impl<F: FlushTarget> TableStore<F> {
         self.missing_sstables
             .fast_fails
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Generations currently held in the fail-fast cache of failed opens.
+    #[cfg(test)]
+    pub(crate) fn known_missing_sstables_for_test(&self) -> usize {
+        self.missing_sstables.len()
     }
 
     /// Whether `gen` is currently quarantined (reads overlapping it fail fast).
@@ -4978,6 +5019,7 @@ impl<F: FlushTarget> TableStore<F> {
             // In range — open the reader (pooled) and bloom-check precisely.
             let sstable = match self.open_reader(desc) {
                 Ok(r) => r,
+                Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
                 Err(e) => {
                     tracing::error!(%e, gen = %desc.gen, "point read: failed to open SSTable reader");
                     self.sstable_read_errors
@@ -5005,6 +5047,9 @@ impl<F: FlushTarget> TableStore<F> {
                     sources.push(p);
                 }
                 Ok(None) => {}
+                // Not an SSTable failure: the resident-only read stopped
+                // before I/O. No error count, no log, no retry.
+                Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
                 Err(e) => {
                     // A mid-read error after a SUCCESSFUL open is the residual
                     // read-vs-compaction window: the descriptor came from a view
@@ -5181,6 +5226,7 @@ impl<F: FlushTarget> TableStore<F> {
             }
             let sstable = match self.open_reader(desc) {
                 Ok(r) => r,
+                Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
                 Err(e) => {
                     tracing::error!(%e, gen = %desc.gen, "clustering read: failed to open SSTable reader");
                     self.sstable_read_errors
@@ -5199,6 +5245,7 @@ impl<F: FlushTarget> TableStore<F> {
                     sources.push(p);
                 }
                 Ok(None) => {}
+                Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
                 Err(e) => {
                     // Mid-read error after a successful open: same residual
                     // read-vs-compaction window as the partition-read path —

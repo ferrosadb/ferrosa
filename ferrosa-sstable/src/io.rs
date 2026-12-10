@@ -30,6 +30,7 @@ impl AppendSink for Vec<u8> {
     }
 }
 
+use ferrosa_common::read_scope::{self, ReadRefusal};
 use ferrosa_common::Result;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -313,6 +314,7 @@ impl FdCache {
                 drop(previous);
             }
         }
+        ferrosa_common::read_scope::assert_may_block("fd cache open");
         let file = std::sync::Arc::new(std::fs::File::open(path)?);
         self.opens
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -465,6 +467,7 @@ fn snapshot_hooks<H: ?Sized>(registry: &RwLock<Vec<Arc<H>>>, name: &str) -> Vec<
 }
 
 fn try_read_file_range(path: &Path, offset: u64, buf: &mut [u8]) -> Result<Option<usize>> {
+    ferrosa_common::read_scope::assert_may_block("file read range hook");
     let hooks = snapshot_hooks(file_read_range_hooks(), "range");
     for hook in &hooks {
         if let Some(bytes) = hook(path, offset, buf.len())? {
@@ -477,6 +480,7 @@ fn try_read_file_range(path: &Path, offset: u64, buf: &mut [u8]) -> Result<Optio
 }
 
 fn try_file_len(path: &Path) -> Result<Option<u64>> {
+    ferrosa_common::read_scope::assert_may_block("file len hook");
     let hooks = snapshot_hooks(file_read_len_hooks(), "len");
     for hook in &hooks {
         if let Some(len) = hook(path)? {
@@ -487,6 +491,7 @@ fn try_file_len(path: &Path) -> Result<Option<u64>> {
 }
 
 fn try_rehydrate_file(path: &Path) -> Result<bool> {
+    ferrosa_common::read_scope::assert_may_block("file rehydration hook");
     let hooks = snapshot_hooks(file_read_rehydration_hooks(), "rehydration");
     for hook in &hooks {
         if hook(path)? {
@@ -572,11 +577,26 @@ fn index_mmap_limit_from_value(value: Option<&str>, effective_memory_bytes: u64)
 
 /// Whether `path` names an index component this crate maps when it is small
 /// enough. The length test is applied by the caller, which knows the file size.
+///
+/// Staged names count too. Flush and compaction open the reader they go on to
+/// publish while its components are still named `{component}.{pid}.tmp`, and
+/// keep that reader after the rename ([`FileReadAt::after_rename`]); treating
+/// the staged index as an ordinary file left every lookup through the
+/// published reader doing positional file reads.
 fn is_index_component(path: &std::path::Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
+        .map(staged_component_base)
         .map(|name| name.ends_with("-Partitions.db") || name.ends_with("-Rows.db"))
         .unwrap_or(false)
+}
+
+/// `{component}.{pid}.tmp` -> `{component}`; any other name is returned as is.
+fn staged_component_base(name: &str) -> &str {
+    name.strip_suffix(".tmp")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .filter(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name, |(base, _)| base)
 }
 
 /// Load one bounded immutable component, retaining its byte reservation with
@@ -777,6 +797,7 @@ impl Drop for FileReadAt {
 
 /// Use the standard positional-read primitive once descriptor ownership is resolved.
 fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> Result<usize> {
+    ferrosa_common::read_scope::assert_may_block("positional file read");
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -794,7 +815,11 @@ fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> Result<usi
 impl ReadAt for FileReadAt {
     fn read_exact_slice<'a>(&'a self, scratch: &'a mut [u8], offset: u64) -> Result<&'a [u8]> {
         let memory = match &self.inner {
-            FileReadAtInner::Mmap { mmap, .. } => Some(mmap.as_ref().as_ref()),
+            FileReadAtInner::Mmap { mmap, .. } => {
+                // A demand-paged mapping can fault to the device.
+                read_scope::gate(ReadRefusal::IndexMapped)?;
+                Some(mmap.as_ref().as_ref())
+            }
             FileReadAtInner::BufferedIndex(index) => Some(index.bytes.as_slice()),
             _ => None,
         };
@@ -824,6 +849,11 @@ impl ReadAt for FileReadAt {
 
     fn with_read_session<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         if let FileReadAtInner::CachedFd { path, cache } = &self.inner {
+            // A resident-only read must not open a descriptor it may never
+            // use; if it does reach the file, `read_at` refuses.
+            if read_scope::active() {
+                return read(self);
+            }
             match cache.get_or_open(path) {
                 Ok(file) => {
                     return read(&Self {
@@ -848,7 +878,10 @@ impl ReadAt for FileReadAt {
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         match &self.inner {
-            FileReadAtInner::Pinned(file) => read_file_at(file, buf, offset),
+            FileReadAtInner::Pinned(file) => {
+                read_scope::gate(ReadRefusal::FileIo)?;
+                read_file_at(file, buf, offset)
+            }
             FileReadAtInner::BufferedIndex(index) => {
                 let available = usize::try_from(offset)
                     .ok()
@@ -862,6 +895,8 @@ impl ReadAt for FileReadAt {
                 if buf.is_empty() || offset >= *len {
                     return Ok(0);
                 }
+                // A demand-paged mapping can fault to the device.
+                read_scope::gate(ReadRefusal::IndexMapped)?;
                 let offset = offset as usize;
                 let n = buf.len().min(mmap.len().saturating_sub(offset));
                 buf[..n].copy_from_slice(&mmap[offset..offset + n]);
@@ -869,8 +904,12 @@ impl ReadAt for FileReadAt {
             }
             FileReadAtInner::Empty => Ok(0),
             #[cfg(unix)]
-            FileReadAtInner::Scan(reader) => reader.read_at(buf, offset),
+            FileReadAtInner::Scan(reader) => {
+                read_scope::gate(ReadRefusal::FileIo)?;
+                reader.read_at(buf, offset)
+            }
             FileReadAtInner::CachedFd { path, cache } => {
+                read_scope::gate(ReadRefusal::FileIo)?;
                 let file = match cache.get_or_open(path) {
                     Ok(file) => file,
                     Err(e) if is_not_found(&e) => {
@@ -893,27 +932,36 @@ impl ReadAt for FileReadAt {
 
     fn len(&self) -> Result<u64> {
         match &self.inner {
-            FileReadAtInner::Pinned(file) => Ok(file.metadata()?.len()),
+            FileReadAtInner::Pinned(file) => {
+                read_scope::gate(ReadRefusal::FileIo)?;
+                Ok(file.metadata()?.len())
+            }
             FileReadAtInner::BufferedIndex(index) => Ok(index.bytes.len() as u64),
             FileReadAtInner::Mmap { len, .. } => Ok(*len),
             FileReadAtInner::Empty => Ok(0),
             #[cfg(unix)]
-            FileReadAtInner::Scan(reader) => reader.len(),
-            FileReadAtInner::CachedFd { path, cache } => match std::fs::metadata(path) {
-                Ok(metadata) => Ok(metadata.len()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(len) = try_file_len(path)? {
-                        return Ok(len);
+            FileReadAtInner::Scan(reader) => {
+                read_scope::gate(ReadRefusal::FileIo)?;
+                reader.len()
+            }
+            FileReadAtInner::CachedFd { path, cache } => {
+                read_scope::gate(ReadRefusal::FileIo)?;
+                match std::fs::metadata(path) {
+                    Ok(metadata) => Ok(metadata.len()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if let Some(len) = try_file_len(path)? {
+                            return Ok(len);
+                        }
+                        if try_rehydrate_file(path)? {
+                            cache.invalidate(path);
+                            Ok(std::fs::metadata(path)?.len())
+                        } else {
+                            Err(e.into())
+                        }
                     }
-                    if try_rehydrate_file(path)? {
-                        cache.invalidate(path);
-                        Ok(std::fs::metadata(path)?.len())
-                    } else {
-                        Err(e.into())
-                    }
+                    Err(e) => Err(e.into()),
                 }
-                Err(e) => Err(e.into()),
-            },
+            }
         }
     }
 }
@@ -1325,6 +1373,102 @@ mod tests {
             FileReadAt::open(&rows).unwrap().inner,
             FileReadAtInner::BufferedIndex(_)
         ));
+    }
+
+    /// Flush and compaction open the reader they publish on the staged names
+    /// (`{gen}-Partitions.db.{pid}.tmp`) and keep it after the rename. Its
+    /// index must be held in memory like any other, or every lookup through
+    /// the published reader is a positional file read.
+    #[test]
+    fn staged_index_components_use_shared_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"index bytes").unwrap();
+            FileReadAt::open(&path).unwrap()
+        };
+
+        for name in ["7-Partitions.db.4242.tmp", "7-Rows.db.4242.tmp"] {
+            let reader = staged(name);
+            assert!(
+                matches!(reader.inner, FileReadAtInner::BufferedIndex(_)),
+                "{name} must be memory-backed"
+            );
+            // After promotion the bytes are still served, from memory.
+            let published = dir.path().join(name.trim_end_matches(".4242.tmp"));
+            std::fs::rename(dir.path().join(name), &published).unwrap();
+            let reader = reader.after_rename(&dir.path().join(name), &published);
+            let mut buf = [0u8; 5];
+            reader.read_exact_at(&mut buf, 0).unwrap();
+            assert_eq!(&buf, b"index");
+        }
+        // Not index components: staged data, and names that only resemble one.
+        for name in [
+            "7-Data.db.4242.tmp",
+            "7-Partitions.db.bak",
+            "7-Partitions.db.x1.tmp",
+            "7-Partitions.db..tmp",
+        ] {
+            assert!(
+                matches!(staged(name).inner, FileReadAtInner::CachedFd { .. }),
+                "{name} must stay file-backed"
+            );
+        }
+    }
+
+    /// A resident-only read is served by memory-backed components and stops
+    /// before any descriptor is opened or read on a file-backed one.
+    #[test]
+    fn resident_only_reads_refuse_file_backed_components() {
+        use ferrosa_common::read_scope::{resident_only, ReadBudget, ReadRefusal};
+
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("1-Partitions.db");
+        let data = dir.path().join("1-Data.db");
+        std::fs::write(&index, b"partitions").unwrap();
+        std::fs::write(&data, b"data bytes").unwrap();
+        let cache = Arc::new(FdCache::with_capacity(
+            std::num::NonZeroUsize::new(4).unwrap(),
+        ));
+        let buffered = FileReadAt::open(&index).unwrap();
+        let file_backed = FileReadAt::open_with_cache(&data, Arc::clone(&cache)).unwrap();
+        let mapped = FileReadAt::open_index_with_policy(&index, u64::MAX, 0).unwrap();
+        assert!(matches!(mapped.inner, FileReadAtInner::Mmap { .. }));
+
+        let (read, refused) = resident_only(ReadBudget::default(), || {
+            let mut buf = [0u8; 4];
+            buffered.with_read_session(|r| r.read_exact_at(&mut buf, 0))?;
+            Ok::<_, ferrosa_common::Error>(buf)
+        });
+        assert_eq!((&read.unwrap(), refused), (b"part", None));
+
+        let opens_before = cache.opens_observed();
+        for (reader, expected) in [
+            (&file_backed, ReadRefusal::FileIo),
+            (&mapped, ReadRefusal::IndexMapped),
+        ] {
+            let (read, refused) = resident_only(ReadBudget::default(), || {
+                let mut buf = [0u8; 4];
+                reader.with_read_session(|r| r.read_exact_at(&mut buf, 0))
+            });
+            assert!(read.is_err());
+            assert_eq!(refused, Some(expected));
+        }
+        let (len, refused) = resident_only(ReadBudget::default(), || file_backed.len());
+        assert!(len.is_err());
+        assert_eq!(refused, Some(ReadRefusal::FileIo));
+        assert_eq!(
+            cache.opens_observed(),
+            opens_before,
+            "a refused read opens no descriptor"
+        );
+
+        // Outside a scope the same readers read normally.
+        let mut buf = [0u8; 4];
+        file_backed.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"data");
+        mapped.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"part");
     }
 
     /// The mapping's SAFETY claim is that a component is never truncated or rewritten in place:

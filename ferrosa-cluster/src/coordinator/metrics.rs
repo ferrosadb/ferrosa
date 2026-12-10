@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use ferrosa_common::read_scope::ReadRefusal;
 use ferrosa_storage::InlineWriteRefusal;
 
 static LOCAL_WRITES_INLINE: AtomicU64 = AtomicU64::new(0);
@@ -143,9 +144,71 @@ pub fn anti_entropy_repairs_requested_total() -> u64 {
     ANTI_ENTROPY_REPAIRS_REQUESTED.load(Ordering::Relaxed)
 }
 
+static LOCAL_READS_INLINE: AtomicU64 = AtomicU64::new(0);
+/// One counter per [`ReadRefusal`], in the order of [`ReadRefusal::ALL`].
+static LOCAL_READ_HANDOFFS: [AtomicU64; ReadRefusal::ALL.len()] =
+    [const { AtomicU64::new(0) }; ReadRefusal::ALL.len()];
+
+/// The coordinator's own replica read ran inline on the async task: every
+/// block it needed was already in memory.
+pub fn inc_local_read_inline() {
+    LOCAL_READS_INLINE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Local replica reads that ran inline so far.
+pub fn local_reads_inline_total() -> u64 {
+    LOCAL_READS_INLINE.load(Ordering::Relaxed)
+}
+
+fn local_read_handoff_counter(reason: ReadRefusal) -> &'static AtomicU64 {
+    let index = ReadRefusal::ALL
+        .iter()
+        .position(|candidate| *candidate == reason)
+        .expect("ReadRefusal::ALL lists every reason");
+    &LOCAL_READ_HANDOFFS[index]
+}
+
+/// The coordinator's own replica read was handed to a blocking thread because
+/// finishing it inline could wait (on the disk, a lock or object storage), or
+/// would exceed the inline work budget.
+pub fn inc_local_read_handoff(reason: ReadRefusal) {
+    local_read_handoff_counter(reason).fetch_add(1, Ordering::Relaxed);
+}
+
+/// Local replica reads handed to a blocking thread for `reason` so far.
+pub fn local_read_handoffs_total(reason: ReadRefusal) -> u64 {
+    local_read_handoff_counter(reason).load(Ordering::Relaxed)
+}
+
+fn render_local_read_paths() -> String {
+    let mut out = format!(
+        "# HELP ferrosa_coordinator_local_read_inline_total Local replica point reads run inline on the coordinator task.\n\
+         # TYPE ferrosa_coordinator_local_read_inline_total counter\n\
+         ferrosa_coordinator_local_read_inline_total {}\n\
+         # HELP ferrosa_coordinator_local_read_handoffs_total Local replica point reads handed to a blocking thread, by reason.\n\
+         # TYPE ferrosa_coordinator_local_read_handoffs_total counter\n",
+        local_reads_inline_total(),
+    );
+    for reason in ReadRefusal::ALL {
+        out.push_str(&format!(
+            "ferrosa_coordinator_local_read_handoffs_total{{reason=\"{}\"}} {}\n",
+            reason.name(),
+            local_read_handoffs_total(reason),
+        ));
+    }
+    out.push_str(&format!(
+        "# HELP ferrosa_read_scope_violations_total Blocking work reached inside a resident-only read; non-zero means a runtime worker waited.\n\
+         # TYPE ferrosa_read_scope_violations_total counter\n\
+         ferrosa_read_scope_violations_total {}\n",
+        ferrosa_common::read_scope::violations_total(),
+    ));
+    out
+}
+
 pub fn render_prometheus() -> String {
     let mut out = render_replica_write_counters();
     out.push_str(&render_local_write_paths());
+    out.push_str(&render_local_read_paths());
     out
 }
 
