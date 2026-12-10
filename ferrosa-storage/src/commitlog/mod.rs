@@ -1156,7 +1156,8 @@ impl CommitLog {
     }
 
     /// True when an acknowledged append waits for an fsync before it returns
-    /// (batch and group sync). See [`SyncStrategy::ack_waits_for_fsync`].
+    /// (batch and group sync), as reported by the sync strategy's
+    /// `ack_waits_for_fsync` decision.
     pub fn append_waits_for_fsync(&self) -> bool {
         self.sync_strategy.ack_waits_for_fsync()
     }
