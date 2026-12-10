@@ -100,7 +100,14 @@ threshold is met. The local write runs inline on the async task when it avoids
 known fsync and rotation waits (periodic commit-log sync, no observers, room in
 the commit-log segment) and on the `coordinator-local-write` blocking pool
 otherwise; both are counted as the same local acknowledgment. Failed replicas get hints; post-quorum stragglers are drained in
-a detached task. See [data-flow.md](data-flow.md).
+a detached task. Remote replica writes are futures polled by the coordinator's
+own task (`ReplicaFanOut`), not a spawned task each: a write the local replica
+acknowledges at `ONE`/`LOCAL_ONE` spawns one task, the drain, for the remote
+writes still pending. If the coordinator's future is dropped before the
+threshold is met, the fan-out hands its unfinished writes to a task so they
+still reach their replicas, and a panic in one replica's write counts as that
+replica not acknowledging. `coordinate_all_serving_write` (TRUNCATE markers)
+still spawns a task per remote node. See [data-flow.md](data-flow.md).
 
 **Tunable-CL read.** `coordinate_read*` issues one full read + (block_for − 1)
 digest reads, then resolves. Every digest (`raft::handlers::read_digest`) is taken
