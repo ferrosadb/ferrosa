@@ -103,6 +103,14 @@ pub trait SyncStrategy: Send + Sync {
         ack: AckPolicy,
     ) -> ferrosa_common::Result<()>;
 
+    /// True when [`on_write`](SyncStrategy::on_write) under
+    /// [`AckPolicy::Durable`] does not return until an fsync covers the write:
+    /// its own (batch) or the sync thread's (group). A caller on an async
+    /// runtime worker must hand such an append to a blocking thread. False
+    /// when `on_write` only records the write and wakes the sync thread
+    /// (periodic).
+    fn ack_waits_for_fsync(&self) -> bool;
+
     /// Start background sync work (if any).
     fn start(&self) -> ferrosa_common::Result<()>;
 
@@ -686,6 +694,11 @@ impl SyncStrategy for BatchSync {
         }
     }
 
+    fn ack_waits_for_fsync(&self) -> bool {
+        // `on_write` fsyncs the segment itself.
+        true
+    }
+
     fn start(&self) -> ferrosa_common::Result<()> {
         // No background thread needed.
         Ok(())
@@ -1032,6 +1045,11 @@ impl SyncStrategy for PeriodicSync {
             AckPolicy::Durable => shared.health.admit(now),
             AckPolicy::CallerSyncs => Ok(()),
         }
+    }
+
+    fn ack_waits_for_fsync(&self) -> bool {
+        // `on_write` bumps counters and wakes the sync thread; it never waits.
+        false
     }
 
     fn start(&self) -> ferrosa_common::Result<()> {
@@ -1388,6 +1406,11 @@ impl SyncStrategy for GroupSync {
             // A timeout re-checks the deadline above.
             let _ = cvar.wait_for(&mut guard, deadline - waited);
         }
+    }
+
+    fn ack_waits_for_fsync(&self) -> bool {
+        // `on_write` parks on a condvar until the flush thread's fsync covers it.
+        true
     }
 
     fn start(&self) -> ferrosa_common::Result<()> {
