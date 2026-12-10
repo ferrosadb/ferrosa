@@ -15,7 +15,7 @@ fn engine_with(
     dir: &std::path::Path,
     sync: SyncStrategyConfig,
     configure: impl FnOnce(&mut StorageEngineConfig),
-) -> StorageEngine {
+) -> Arc<StorageEngine> {
     let mut config = StorageEngineConfig::test_config(dir);
     config.commit_log.sync_strategy = sync;
     configure(&mut config);
@@ -34,7 +34,7 @@ fn engine_with(
             extensions: Default::default(),
         })
         .expect("register table");
-    engine
+    Arc::new(engine)
 }
 
 fn periodic() -> SyncStrategyConfig {
@@ -67,6 +67,7 @@ fn refusal(outcome: InlineWrite) -> (Arc<Row>, InlineWriteRefusal) {
     match outcome {
         InlineWrite::NeedsBlockingThread { row, reason } => (row, reason),
         InlineWrite::Applied => panic!("the write was applied inline; expected a refusal"),
+        InlineWrite::NeedsObserverDispatch(_) => panic!("unexpected observer completion"),
     }
 }
 
@@ -142,6 +143,7 @@ fn full_commit_log_segment_refuses_the_inline_write_without_rotating() {
             .unwrap()
         {
             InlineWrite::Applied => {}
+            InlineWrite::NeedsObserverDispatch(_) => panic!("no observers registered"),
             InlineWrite::NeedsBlockingThread { row, reason } => {
                 refused = Some((n, row, reason));
                 break;
@@ -170,6 +172,155 @@ fn full_commit_log_segment_refuses_the_inline_write_without_rotating() {
 }
 
 struct NoopObserver;
+
+struct CountingObserver(Arc<std::sync::atomic::AtomicUsize>);
+
+struct DerivingLateObserver {
+    mode: crate::observer::ObserverMode,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    callback_thread: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+}
+
+impl crate::observer::WriteObserver for DerivingLateObserver {
+    fn mode(&self) -> crate::observer::ObserverMode {
+        self.mode
+    }
+    fn tables(&self) -> Vec<TableId> {
+        vec![table()]
+    }
+    fn on_write(&self, _: &TableId, _: &Mutation) -> Vec<Mutation> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        *self.callback_thread.lock().unwrap() = Some(std::thread::current().id());
+        vec![Mutation::new(
+            "ks".into(),
+            "tbl".into(),
+            key(77),
+            vec![row(1800)],
+            1000,
+        )]
+    }
+}
+
+#[test]
+fn late_observer_rotation_is_deferred_and_source_is_logged_once() {
+    for mode in [
+        crate::observer::ObserverMode::Sync,
+        crate::observer::ObserverMode::Async,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with(dir.path(), periodic(), |config| {
+            config.flush_threshold_bytes = u64::MAX
+        });
+        assert!(!engine.has_observers_for_table(&table()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback_thread = Arc::new(std::sync::Mutex::new(None));
+        // Async registration deliberately has no receiver: exercise the closed
+        // queue's derive-inline fallback on the completion thread too.
+        engine.register_observer(Arc::new(DerivingLateObserver {
+            mode,
+            calls: Arc::clone(&calls),
+            callback_thread: Arc::clone(&callback_thread),
+        }));
+        let outcome = engine
+            .write_row(
+                &table(),
+                &key(1),
+                row(16),
+                1000,
+                WatermarkAdmission::PlainWrite,
+                BlockingWork::Refused(&engine),
+            )
+            .unwrap();
+        let InlineWrite::NeedsObserverDispatch(pending) = outcome else {
+            panic!("late observer completion");
+        };
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(engine.read(&table(), &key(1)).unwrap().is_some());
+        // Fill only the remaining WAL space without invoking observers. The
+        // completion's derived entry must rotate; the source is already present.
+        for _ in 0..16 {
+            if engine
+                .commit_log
+                .try_append_single_row_without_rotation(&table(), &key(55), &row(400), 1000)
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+        }
+        let closed_before = engine.commit_log_closed_segment_count();
+        let inline_thread = std::thread::current().id();
+        std::thread::spawn(move || pending.complete())
+            .join()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_ne!(*callback_thread.lock().unwrap(), Some(inline_thread));
+        assert_eq!(engine.commit_log_closed_segment_count(), closed_before + 1);
+        assert!(engine.read(&table(), &key(77)).unwrap().is_some());
+        let replay = engine
+            .commit_log
+            .replay_from(crate::commitlog::CommitLogPosition {
+                segment_id: 0,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            replay.iter().filter(|m| m.key == key(1)).count(),
+            1,
+            "observer completion must not replay the source write"
+        );
+        assert_eq!(replay.iter().filter(|m| m.key == key(77)).count(), 1);
+    }
+}
+
+impl crate::observer::WriteObserver for CountingObserver {
+    fn mode(&self) -> crate::observer::ObserverMode {
+        crate::observer::ObserverMode::Sync
+    }
+
+    fn tables(&self) -> Vec<TableId> {
+        vec![table()]
+    }
+
+    fn on_write(&self, _table: &TableId, _mutation: &Mutation) -> Vec<Mutation> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Vec::new()
+    }
+}
+
+#[test]
+fn observer_registered_after_inline_admission_is_not_called_inline() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_with(dir.path(), periodic(), |_| {});
+    assert!(!engine.has_observers_for_table(&table()));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Deterministic registration after the eligibility check, before its
+    // write_row continuation. No timing sleep or probabilistic race loop.
+    engine.register_observer(Arc::new(CountingObserver(Arc::clone(&calls))));
+    let outcome = engine
+        .write_row(
+            &table(),
+            &key(1),
+            row(16),
+            1000,
+            WatermarkAdmission::PlainWrite,
+            BlockingWork::Refused(&engine),
+        )
+        .unwrap();
+    assert!(engine.read(&table(), &key(1)).unwrap().is_some());
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "a late observer must not execute on the inline caller"
+    );
+    let InlineWrite::NeedsObserverDispatch(pending) = outcome else {
+        panic!("late registration requires deferred completion");
+    };
+    std::thread::spawn(move || pending.complete())
+        .join()
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
 
 impl crate::observer::WriteObserver for NoopObserver {
     fn mode(&self) -> crate::observer::ObserverMode {

@@ -18,9 +18,13 @@ the append would rotate the segment. Acknowledgment counting, error handling and
 hints are unchanged: an inline result is counted exactly as the blocking task's
 result was. Inline writes are bounded by the coordinator write semaphore
 (`write_concurrency_limit`), which is acquired before the write; the blocking
-pool's admission still bounds the handed-off ones. This is not a universal
-nonblocking guarantee: a disk-space refresh, contended memtable shard lock or
-concurrently registered observer can still delay the async worker.
+pool's admission still bounds the handed-off ones. A concurrently registered
+observer returns an engine-bound, single-use completion receipt: only observer
+work is handed off, and the local acknowledgment waits for it. The source WAL
+append and memtable insert are not repeated. The detached completion survives a
+dropped coordinator handle and retains the watermark admission through dispatch.
+A disk-space refresh or contended memtable shard lock can still delay the async
+worker, so this is not a universal nonblocking guarantee.
 `ferrosa_coordinator_local_write_inline_total` and
 `ferrosa_coordinator_local_write_handoffs_total{reason}` count the two paths.
 Local reads still always use the `coordinator-local-read` blocking pool: the

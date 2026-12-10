@@ -9,7 +9,9 @@ use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 use ferrosa_sstable::types::Row;
-use ferrosa_storage::{InlineWrite, StorageEngine, TableId};
+use ferrosa_storage::{
+    InlineWrite, InlineWriteRefusal, PendingObserverDispatch, StorageEngine, TableId,
+};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
@@ -47,6 +49,33 @@ enum LocalReplicaWrite {
     HandedOff(ReplicaWriteJoin),
 }
 
+enum LocalWriteWork {
+    Write {
+        table_id: TableId,
+        key: DecoratedKey,
+        row: Arc<Row>,
+        timestamp: i64,
+    },
+    Observers(PendingObserverDispatch),
+}
+
+impl LocalWriteWork {
+    fn run(self, storage: &StorageEngine) -> Result<(), ferrosa_common::Error> {
+        match self {
+            Self::Write {
+                table_id,
+                key,
+                row,
+                timestamp,
+            } => storage.write(&table_id, &key, row, timestamp),
+            Self::Observers(pending) => {
+                pending.complete();
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Writes the local replica's copy of a row.
 ///
 /// The write runs inline when storage can finish it without waiting on the
@@ -59,8 +88,9 @@ enum LocalReplicaWrite {
 /// observed table; a segment rotation) storage hands the row back untouched
 /// and the write goes to a blocking thread. Each hand-off is counted by reason.
 /// This avoids known fsync/rotation waits, not every synchronous wait: disk-space
-/// refresh, memtable lock contention, and concurrently registered observers can
-/// still delay the runtime worker (see `StorageEngine::try_write_inline`).
+/// refresh and memtable lock contention can still delay the runtime worker.
+/// Concurrently registered observers return an owned completion, which goes to
+/// this same blocking pool before acknowledgment without replaying the write.
 ///
 /// Inline writes are bounded by the coordinator write semaphore, which every
 /// caller holds; handed-off writes are also bounded by the blocking pool's
@@ -74,13 +104,25 @@ fn write_local_replica(
     context: &'static str,
 ) -> LocalReplicaWrite {
     metrics::inc_replica_write_attempt(true);
-    let (row, reason) = match storage.try_write_inline(table_id, key, row, timestamp) {
+    let (work, reason) = match storage.try_write_inline(table_id, key, row, timestamp) {
         Ok(InlineWrite::Applied) => {
             metrics::inc_local_write_inline();
             metrics::inc_replica_write_ack(true);
             return LocalReplicaWrite::Done(ReplicaResult::Ack { host_id: None });
         }
-        Ok(InlineWrite::NeedsBlockingThread { row, reason }) => (row, reason),
+        Ok(InlineWrite::NeedsBlockingThread { row, reason }) => (
+            LocalWriteWork::Write {
+                table_id: table_id.clone(),
+                key: key.clone(),
+                row,
+                timestamp,
+            },
+            reason,
+        ),
+        Ok(InlineWrite::NeedsObserverDispatch(pending)) => (
+            LocalWriteWork::Observers(pending),
+            InlineWriteRefusal::TableHasObservers,
+        ),
         Err(e) => {
             tracing::warn!(%e, context, "local write failed");
             metrics::inc_replica_write_failure(true);
@@ -90,10 +132,8 @@ fn write_local_replica(
 
     metrics::inc_local_write_handoff(reason);
     let storage = Arc::clone(storage);
-    let table_id = table_id.clone();
-    let key = key.clone();
     LocalReplicaWrite::HandedOff(tokio::spawn(async move {
-        match spawn_storage_blocking(move || storage.write(&table_id, &key, row, timestamp))
+        match spawn_storage_blocking(move || work.run(&storage))
             .await
             .await
         {

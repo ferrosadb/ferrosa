@@ -102,6 +102,85 @@ async fn local_replica_write_runs_inline_under_periodic_sync() {
     assert!(storage.read(&test_table(), &key).unwrap().is_some());
 }
 
+// Dynamic watched-table membership models a watcher becoming interested just
+// after the eligibility probe. Storage separately tests actual registration in
+// the shared continuation, with a normal always-watching observer.
+struct LateObserver {
+    checks: std::sync::atomic::AtomicUsize,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    callback_thread: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+    panic_on_write: bool,
+}
+
+impl ferrosa_storage::observer::WriteObserver for LateObserver {
+    fn mode(&self) -> ferrosa_storage::observer::ObserverMode {
+        ferrosa_storage::observer::ObserverMode::Sync
+    }
+    fn tables(&self) -> Vec<TableId> { vec![test_table()] }
+    fn watches_table(&self, table: &TableId) -> bool {
+        table == &test_table() && self.checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
+    }
+    fn on_write(&self, _: &TableId, _: &ferrosa_storage::Mutation) -> Vec<ferrosa_storage::Mutation> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.callback_thread.lock().unwrap() = Some(std::thread::current().id());
+        assert!(!self.panic_on_write, "controlled observer panic");
+        Vec::new()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_observer_completion_is_handed_off_before_local_ack() {
+    for panic_on_write in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage_with_sync(dir.path(), periodic_sync());
+        register_test_table(&storage);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback_thread = Arc::new(std::sync::Mutex::new(None));
+        storage.register_observer(Arc::new(LateObserver {
+            checks: std::sync::atomic::AtomicUsize::new(0), calls: Arc::clone(&calls),
+            callback_thread: Arc::clone(&callback_thread), panic_on_write,
+        }));
+        let runtime_thread = std::thread::current().id();
+        let outcome = write_local_replica(&storage, &test_table(), &test_key(), Arc::new(test_row()), 1000, "late-observer-test");
+        let LocalReplicaWrite::HandedOff(join) = outcome else {
+            panic!("late observer dispatch must complete off the runtime worker");
+        };
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0,
+            "the detached completion cannot run until this current-thread task yields");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), join).await.unwrap().unwrap();
+        if panic_on_write {
+            assert!(matches!(result, ReplicaResult::Failure { .. }), "a failed completion must not ack");
+        } else {
+            assert!(matches!(result, ReplicaResult::Ack { .. }));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_ne!(*callback_thread.lock().unwrap(), Some(runtime_thread));
+        assert!(storage.read(&test_table(), &test_key()).unwrap().is_some());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_observer_completion_survives_dropped_local_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = test_storage_with_sync(dir.path(), periodic_sync());
+    register_test_table(&storage);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    storage.register_observer(Arc::new(LateObserver {
+        checks: std::sync::atomic::AtomicUsize::new(0), calls: Arc::clone(&calls),
+        callback_thread: Arc::new(std::sync::Mutex::new(None)), panic_on_write: false,
+    }));
+    let LocalReplicaWrite::HandedOff(join) = write_local_replica(&storage, &test_table(), &test_key(), Arc::new(test_row()), 1000, "drop-test") else {
+        panic!("late observer completion must be detached");
+    };
+    drop(join); // drop before the detached task first reaches pool admission
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("dropping the coordinator handle must retain pending work");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// Batch sync fsyncs inside `storage.write`. That must never run on the
 /// runtime worker, so the write is handed off and only its handle returns.
 #[tokio::test]

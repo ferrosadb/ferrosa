@@ -69,7 +69,7 @@ use crate::upload::{ObjectStoreConfig, UploadManager};
 use crate::write_set_stage::WriteSetSource;
 mod index_read;
 mod write;
-pub use write::{InlineWrite, InlineWriteRefusal};
+pub use write::{InlineWrite, InlineWriteRefusal, PendingObserverDispatch};
 
 // T-023 crash injection belongs to the poll future that explicitly opts in.
 // Task-local scope follows Tokio task migration and resets on unwind/drop;

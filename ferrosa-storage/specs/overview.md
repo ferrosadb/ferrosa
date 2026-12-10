@@ -768,3 +768,13 @@ before ordering/truncation. The key-only wrapper preserves the new order.
 File-output publication follows staged-length checks, component sync, a combined independent data-verification gate, component identity recheck, promotion and directory sync. Private verification receipts identify the reader that performed the checks; the publisher also validates deferred writer counts before assigning live names. Immutable parsed metadata is moved across the same-object rename rather than loaded by a second reader.
 
 Optional compaction full decoding is integrated into this pre-promotion gate. It preserves clustered-row/partition tally checks and cancellation boundaries while retaining mandatory digest/framing validation when disabled. Corruption or incomplete validation cannot produce a usable publication receipt. Cancellation may still drain raw bytes to preserve digest-first error precedence. Component identity checks assume the staging generation namespace remains exclusively owned; they are not a security boundary against unrelated external filesystem writers.
+
+### Late observer completion on inline writes
+
+Inline eligibility is optimistic. If an observer appears before the shared
+write path selects dispatch, the WAL and memtable application are retained and
+a non-Clone completion owns the originating engine, mutation and watermark
+admission. Completion runs on the coordinator blocking pool before local ack;
+it dispatches observers once and never replays the source write. Sync derivation
+and async full/closed-queue fallback both use that completion. A dropped local
+join handle detaches the work; a worker panic produces failure rather than ack.
