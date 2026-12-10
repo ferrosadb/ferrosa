@@ -352,20 +352,25 @@ mod tests {
         assert!(pool.get("a").is_none(), "a miss must not open or insert");
         assert_eq!(pool.resident(), 0);
 
-        let a = pool.get_or_open("a".to_string(), || Ok::<_, ()>(1)).unwrap();
+        let a = pool
+            .get_or_open("a".to_string(), || Ok::<_, ()>(1))
+            .unwrap();
         let hit = pool.get("a").expect("resident reader");
         assert!(Arc::ptr_eq(&a, &hit));
         drop((a, hit));
 
         // A `get` hit counts as a use: "a" is now more recent than "b", so the
         // next insert past the cap evicts "b".
-        pool.get_or_open("b".to_string(), || Ok::<_, ()>(2)).unwrap();
+        pool.get_or_open("b".to_string(), || Ok::<_, ()>(2))
+            .unwrap();
         assert!(pool.get("a").is_some());
-        pool.get_or_open("c".to_string(), || Ok::<_, ()>(3)).unwrap();
+        pool.get_or_open("c".to_string(), || Ok::<_, ()>(3))
+            .unwrap();
         assert!(pool.get("a").is_some(), "the recently used reader stays");
         assert!(pool.get("b").is_none(), "the least recently used one goes");
         // Nothing is left pinned: every idle reader can still be evicted.
-        pool.get_or_open("d".to_string(), || Ok::<_, ()>(4)).unwrap();
+        pool.get_or_open("d".to_string(), || Ok::<_, ()>(4))
+            .unwrap();
         assert_eq!(pool.resident(), 2);
         assert_eq!(pool.soft_cap_breaches(), 0);
     }
