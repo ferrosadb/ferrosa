@@ -791,3 +791,7 @@ SSTable readers capture the generation's data and partition-index lengths once. 
 File-backed writers can use `finish_for_publication` to delegate their enabled partition-count check to the publisher's mandatory independent pass. The output retains that required count. Standalone finish methods keep their existing immediate check. `map_readers` moves parsed metadata and caches when the caller preserves component bytes, such as a controlled rename; it does not validate different replacement data.
 
 The receipt also reports `raw_bytes()`, the stored `Data.db` bytes the pass read from the backing file. A completed pass reads each stored byte once, so the value equals the file length; the storage engine reports it as read I/O per purpose (`ferrosa_storage_sstable_read_pass_bytes_total`).
+
+## Index buffer and mapping ceilings
+
+`FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES` (default 16 MiB; TOML `[storage] index_buffer_max_bytes`) is the largest index component loaded once into a shared heap buffer. `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES` (default half of effective memory; TOML `[storage] index_mmap_max_bytes`) is the largest served from a whole-file map. A value that is set but not a whole number of bytes is an error naming the variable: `io::validate_index_env` reports it at startup and an index open returns it as `InvalidData`. It is never replaced by the default.
