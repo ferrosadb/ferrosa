@@ -1547,8 +1547,7 @@ impl SSTableWriter {
 
         // 3. Build statistics -> Statistics.db
         let statistics = Self::build_statistics_db(
-            &header,
-            self.write_time_bounds,
+            (&header, self.write_time_bounds),
             bloom_fp_chance,
             (&first_key, &last_key),
             partition_count,
@@ -1728,8 +1727,7 @@ impl SSTableWriter {
         let filter_len = filter.finish_file_with_sync(&filter_path, sync_components)?;
 
         let statistics = Self::build_statistics_db(
-            &header,
-            self.write_time_bounds,
+            (&header, self.write_time_bounds),
             bloom_fp_chance,
             (&first_key, &last_key),
             partition_count,
@@ -2469,8 +2467,7 @@ impl SSTableWriter {
 
     /// Build Statistics.db.
     fn build_statistics_db(
-        header: &SerializationHeader,
-        write_time_bounds: crate::statistics::WriteTimeBounds,
+        (header, write_time_bounds): (&SerializationHeader, crate::statistics::WriteTimeBounds),
         bloom_fp_chance: f64,
         (first_key, last_key): (&[u8], &[u8]),
         partition_count: u64,
