@@ -1,0 +1,244 @@
+//! Write-amplification ledger for the storage engine on real files.
+//!
+//! Drives `StorageEngine` the way a replica is driven by the KeyValue
+//! workload: uniform overwrites of a fixed key set with ~150-byte values,
+//! periodic 10 ms commit log, publication verification on, size-tiered
+//! compaction run to idle after each flush. One process measures one flush
+//! threshold, because the byte counters are process-wide.
+//!
+//! Prints one JSON line: payload bytes, bytes written per purpose (commit
+//! log, flush, compaction output), compaction input bytes read back, counts,
+//! wall and CPU time. Amplification = written bytes / payload bytes.
+//!
+//! Environment: `WA_FLUSH_THRESHOLD_MB` (default 64), `WA_WRITES` (default
+//! 3,000,000), `WA_KEYS` (default 1,000,000), `WA_VERIFY` (default 1).
+//!
+//! Not measured: replication, the filesystem journal, device-level bytes.
+//! Publication verification re-reads are not counted by any engine metric on
+//! this revision; compare runs with `WA_VERIFY=0` for their CPU cost.
+use ferrosa_common::cell::CellValue;
+use ferrosa_common::key::{DecoratedKey, PartitionKey};
+use ferrosa_common::schema::{ColumnDefinition, TableSchema};
+use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+use ferrosa_storage::{
+    CommitLogConfig, CompactionConfig, StorageEngine, StorageEngineConfig, TableId,
+};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const VALUE_BYTES: usize = 150;
+const COMPACTION_HANG_GUARD: Duration = Duration::from_secs(600);
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .parse()
+            .unwrap_or_else(|e| panic!("{name}={raw:?} is not an integer: {e}")),
+        Err(_) => default,
+    }
+}
+
+fn config(dir: &Path, flush_threshold_bytes: u64, write_verify: bool) -> StorageEngineConfig {
+    StorageEngineConfig {
+        commit_log: CommitLogConfig {
+            log_dir: dir.join("commitlog"),
+            checkpoint_dir: dir.join("commitlog"),
+            ..CommitLogConfig::default()
+        },
+        compaction: CompactionConfig::from_env(dir.join("compaction")),
+        object_store: None,
+        local_cache_max_bytes: 8 * 1024 * 1024 * 1024,
+        local_disk_free_reserve_bytes: 0,
+        flush_threshold_bytes,
+        memtable_backpressure_bytes: u64::MAX,
+        flush_max_age_secs: 3600,
+        data_dir: dir.to_path_buf(),
+        index_backend: ferrosa_storage::index::IndexBackendConfig::Local,
+        auth_enabled: false,
+        auth_warn: false,
+        max_pending_replay_mutations_without_schema: 1024,
+        memtable_num_shards: 64,
+        cache_hot_window_secs: 900,
+        write_verify,
+    }
+}
+
+fn schema() -> TableSchema {
+    TableSchema {
+        keyspace: "ks".into(),
+        table: "keyvalue".into(),
+        key_type: "org.apache.cassandra.db.marshal.UTF8Type".into(),
+        clustering_columns: vec![],
+        static_columns: vec![],
+        regular_columns: vec![ColumnDefinition {
+            name: "value".into(),
+            type_name: "org.apache.cassandra.db.marshal.UTF8Type".into(),
+        }],
+        extensions: Default::default(),
+    }
+}
+
+/// Printable, poorly compressible value, like the stress client's random text.
+fn value(seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..VALUE_BYTES)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            b'!' + (x % 94) as u8
+        })
+        .collect()
+}
+
+/// Sum every sample of `metric` in Prometheus text (labelled or not).
+fn counter(text: &str, metric: &str) -> u64 {
+    let mut total = 0f64;
+    let mut seen = false;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix(metric) else {
+            continue;
+        };
+        if !(rest.starts_with(' ') || rest.starts_with('{')) {
+            continue;
+        }
+        let raw = rest.rsplit(' ').next().unwrap_or("");
+        total += raw
+            .parse::<f64>()
+            .unwrap_or_else(|e| panic!("metric line {line:?} has no numeric value: {e}"));
+        seen = true;
+    }
+    assert!(
+        seen,
+        "metric {metric} is not exported; the ledger would read zero"
+    );
+    total as u64
+}
+
+fn cpu_seconds() -> (f64, f64) {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a valid, writable rusage for the duration of the call.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    assert_eq!(rc, 0, "getrusage failed");
+    let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    (secs(usage.ru_utime), secs(usage.ru_stime))
+}
+
+struct Snapshot {
+    commitlog_append: u64,
+    commitlog_written: u64,
+    flush_bytes: u64,
+    flushes: u64,
+    compaction_in: u64,
+    compaction_out: u64,
+}
+
+fn snapshot() -> Snapshot {
+    let storage = ferrosa_storage::metrics::render_prometheus();
+    let log = ferrosa_storage::commitlog::render_prometheus();
+    Snapshot {
+        commitlog_append: counter(&log, "ferrosa_commitlog_append_bytes_total"),
+        commitlog_written: counter(&log, "ferrosa_commitlog_flush_bytes_total")
+            + counter(&log, "ferrosa_commitlog_full_flush_bytes_total"),
+        flush_bytes: counter(&storage, "ferrosa_storage_flush_bytes_total"),
+        flushes: counter(&storage, "ferrosa_storage_flushes_total"),
+        compaction_in: counter(&storage, "ferrosa_storage_compaction_input_bytes_total"),
+        compaction_out: counter(&storage, "ferrosa_storage_compaction_output_bytes_total"),
+    }
+}
+
+fn main() {
+    let threshold_mb = env_u64("WA_FLUSH_THRESHOLD_MB", 64);
+    let writes = env_u64("WA_WRITES", 3_000_000);
+    let keys = env_u64("WA_KEYS", 1_000_000);
+    let verify = env_u64("WA_VERIFY", 1) != 0;
+    assert!(threshold_mb > 0 && writes > 0 && keys > 0, "empty run");
+    let threshold = threshold_mb * 1024 * 1024;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let engine = StorageEngine::new(config(dir.path(), threshold, verify), Some(rt.handle()))
+        .expect("engine");
+    engine.register_table(schema()).expect("register table");
+    let tid = TableId::new("ks", "keyvalue");
+
+    let before = snapshot();
+    let (user0, sys0) = cpu_seconds();
+    let started = Instant::now();
+    let mut payload_bytes = 0u64;
+    let mut write_secs = 0f64;
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    for n in 0..writes {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let key_bytes = format!("key-{:08}", (state >> 33) % keys).into_bytes();
+        let ts = 1_000 + n as i64;
+        let cell = value(state);
+        payload_bytes += (key_bytes.len() + cell.len()) as u64;
+        let key = DecoratedKey::new(PartitionKey::new(key_bytes));
+        let row = Arc::new(Row {
+            clustering: vec![],
+            cells: vec![(0, CellValue::live(cell, ts))],
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: LivenessInfo::with_timestamp(ts),
+        });
+        let t = Instant::now();
+        engine.write(&tid, &key, row, ts).expect("write");
+        write_secs += t.elapsed().as_secs_f64();
+        if engine.memtable_size(&tid) as u64 >= threshold {
+            engine.flush(&tid).expect("flush");
+            rt.block_on(engine.drive_compactions_until_idle(&tid, COMPACTION_HANG_GUARD));
+        }
+    }
+    let wall = started.elapsed().as_secs_f64();
+    let (user1, sys1) = cpu_seconds();
+    let after = snapshot();
+
+    let commitlog = after.commitlog_written - before.commitlog_written;
+    let flush = after.flush_bytes - before.flush_bytes;
+    let compaction_out = after.compaction_out - before.compaction_out;
+    let compaction_in = after.compaction_in - before.compaction_in;
+    let written = commitlog + flush + compaction_out;
+    let ratio = |n: u64| n as f64 / payload_bytes as f64;
+    println!(
+        concat!(
+            "{{\"flush_threshold_mb\":{},\"verify\":{},\"writes\":{},\"keys\":{},",
+            "\"payload_bytes\":{},\"commitlog_append_bytes\":{},\"commitlog_written_bytes\":{},",
+            "\"flush_bytes\":{},\"flushes\":{},\"compaction_output_bytes\":{},",
+            "\"compaction_input_bytes\":{},\"written_total_bytes\":{},",
+            "\"write_amplification\":{:.3},\"wa_commitlog\":{:.3},\"wa_flush\":{:.3},",
+            "\"wa_compaction\":{:.3},\"readback_compaction_per_payload\":{:.3},",
+            "\"wall_secs\":{:.2},\"foreground_write_secs\":{:.2},\"cpu_user_secs\":{:.2},",
+            "\"cpu_sys_secs\":{:.2},\"cpu_us_per_write\":{:.2},\"final_memtable_bytes\":{}}}"
+        ),
+        threshold_mb,
+        verify,
+        writes,
+        keys,
+        payload_bytes,
+        after.commitlog_append - before.commitlog_append,
+        commitlog,
+        flush,
+        after.flushes - before.flushes,
+        compaction_out,
+        compaction_in,
+        written,
+        ratio(written),
+        ratio(commitlog),
+        ratio(flush),
+        ratio(compaction_out),
+        ratio(compaction_in),
+        wall,
+        write_secs,
+        user1 - user0,
+        sys1 - sys0,
+        ((user1 - user0) + (sys1 - sys0)) * 1e6 / writes as f64,
+        engine.memtable_size(&tid),
+    );
+}
