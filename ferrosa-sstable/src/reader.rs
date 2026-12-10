@@ -1060,6 +1060,9 @@ pub struct SSTableReader<R: ReadAt> {
     /// The order rows and row-index keys are ACTUALLY stored in:
     /// `clustering_cmp` for version 2, raw bytes for a legacy version 1 file.
     stored_order: ferrosa_common::ClusteringComparator,
+    /// What the writer of this file recorded about the write times in it, if
+    /// it recorded them. See [`Self::write_time_bounds`].
+    write_time_bounds: Option<crate::statistics::WriteTimeBounds>,
 }
 
 impl<R: ReadAt> SSTableReader<R> {
@@ -1090,6 +1093,7 @@ impl<R: ReadAt> SSTableReader<R> {
             row_order: self.row_order,
             clustering_cmp: self.clustering_cmp,
             stored_order: self.stored_order,
+            write_time_bounds: self.write_time_bounds,
         })
     }
 
@@ -1108,6 +1112,7 @@ impl<R: ReadAt> SSTableReader<R> {
 
         let stats = read_statistics(&components.statistics)?;
         let row_order = stats.stats.clustering_row_order(&stats.header);
+        let write_time_bounds = stats.write_time_bounds;
         let header = stats.header;
         let clustering_cmp =
             ferrosa_common::ClusteringComparator::from_types(&header.clustering_types).ascending();
@@ -1155,7 +1160,22 @@ impl<R: ReadAt> SSTableReader<R> {
             row_order,
             clustering_cmp,
             stored_order,
+            write_time_bounds,
         })
+    }
+
+    /// What this file's writer recorded about the write times it stored: an
+    /// upper bound on every timestamp in the file and which kinds of deletion
+    /// and row it holds. `None` when the file carries no such record (written
+    /// before it existed, or by Cassandra) or when its stored header shows
+    /// legacy nanosecond timestamps, whose decoded values are in a different
+    /// domain from the recorded bound. A caller that gets `None` must treat
+    /// the file as possibly holding anything.
+    pub fn write_time_bounds(&self) -> Option<crate::statistics::WriteTimeBounds> {
+        if self.may_hold_legacy_ns_timestamps() {
+            return None;
+        }
+        self.write_time_bounds
     }
 
     /// Clustering-order version of this SSTable (t_8f93be9a).
@@ -3341,6 +3361,7 @@ mod tests {
             compaction: CompactionMetadata { data: vec![0x00] },
             stats: StatsMetadata { data: vec![0x00] },
             header,
+            write_time_bounds: None,
         };
         write_statistics(&stats)
     }

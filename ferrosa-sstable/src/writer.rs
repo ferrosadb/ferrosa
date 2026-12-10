@@ -1137,6 +1137,11 @@ pub struct SSTableWriter {
     /// order. Cleared and refilled per complex-column run instead of
     /// allocating a fresh `Vec<&CellValue>` + sort per row.
     complex_order_scratch: Vec<usize>,
+    /// What this writer has encoded so far: the largest timestamp and which
+    /// kinds of deletion and row. Updated where each partition deletion and
+    /// each row is encoded, and stored in Statistics.db at finish, so it
+    /// describes the file whatever header the caller supplied.
+    write_time_bounds: crate::statistics::WriteTimeBounds,
 }
 
 impl SSTableWriter {
@@ -1168,6 +1173,7 @@ impl SSTableWriter {
             stream_failed: false,
             present_columns_scratch: Vec::new(),
             complex_order_scratch: Vec::new(),
+            write_time_bounds: crate::statistics::WriteTimeBounds::EMPTY,
         }
     }
 
@@ -1259,6 +1265,7 @@ impl SSTableWriter {
             stream_failed: false,
             present_columns_scratch: Vec::new(),
             complex_order_scratch: Vec::new(),
+            write_time_bounds: crate::statistics::WriteTimeBounds::EMPTY,
         })
     }
 
@@ -1304,6 +1311,7 @@ impl SSTableWriter {
         self.data_buf
             .extend_from_slice(&(self.stream_key.len() as u16).to_be_bytes())?;
         self.data_buf.extend_from_slice(&self.stream_key)?;
+        self.write_time_bounds.observe_partition_deletion(deletion);
         if deletion.is_live() {
             self.data_buf.push(DELETION_IS_LIVE)?;
         } else {
@@ -1540,6 +1548,7 @@ impl SSTableWriter {
         // 3. Build statistics -> Statistics.db
         let statistics = Self::build_statistics_db(
             &header,
+            self.write_time_bounds,
             bloom_fp_chance,
             (&first_key, &last_key),
             partition_count,
@@ -1720,6 +1729,7 @@ impl SSTableWriter {
 
         let statistics = Self::build_statistics_db(
             &header,
+            self.write_time_bounds,
             bloom_fp_chance,
             (&first_key, &last_key),
             partition_count,
@@ -2089,6 +2099,8 @@ impl SSTableWriter {
         self.data_buf.extend_from_slice(key_bytes)?;
 
         // Deletion time: Cassandra 5.x UInt format
+        self.write_time_bounds
+            .observe_partition_deletion(partition.deletion);
         if partition.deletion.is_live() {
             self.data_buf.push(DELETION_IS_LIVE)?;
         } else {
@@ -2144,6 +2156,9 @@ impl SSTableWriter {
 
     /// Serialize a single row to the data buffer.
     fn serialize_row(&mut self, row: &crate::types::Row, is_static: bool) -> Result<()> {
+        // Every row this writer encodes passes through here, so this is where
+        // the file's write-time bounds are observed.
+        self.write_time_bounds.observe_row(row, is_static);
         // Determine flags
         let mut flags: u8 = 0;
         let mut extended_flags: u8 = 0;
@@ -2455,6 +2470,7 @@ impl SSTableWriter {
     /// Build Statistics.db.
     fn build_statistics_db(
         header: &SerializationHeader,
+        write_time_bounds: crate::statistics::WriteTimeBounds,
         bloom_fp_chance: f64,
         (first_key, last_key): (&[u8], &[u8]),
         partition_count: u64,
@@ -2488,6 +2504,7 @@ impl SSTableWriter {
                 }
             }),
             header: header.clone(),
+            write_time_bounds: Some(write_time_bounds),
         };
         write_statistics(&stats)
     }
