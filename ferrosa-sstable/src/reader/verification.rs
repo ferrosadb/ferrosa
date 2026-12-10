@@ -17,6 +17,8 @@ pub enum VerificationEvent {
 struct Counts {
     partitions: u64,
     rows: usize,
+    /// Stored `Data.db` bytes this pass read and hashed.
+    raw_bytes: u64,
 }
 
 /// Proof that this exact reader completed the independent verification gate.
@@ -48,6 +50,12 @@ impl<R: ReadAt> VerifiedData<'_, R> {
     /// Framing rows, or clustered rows when full decoding is requested.
     pub fn rows(&self) -> usize {
         self.counts.rows
+    }
+    /// Stored `Data.db` bytes the pass read from the backing file and hashed.
+    /// A completed pass reads every stored byte exactly once, so this equals
+    /// the file length; it is what a caller reports as read I/O.
+    pub fn raw_bytes(&self) -> u64 {
+        self.counts.raw_bytes
     }
     /// Bind publication to the reader that actually performed the checks.
     pub fn belongs_to(&self, reader: &SSTableReader<R>) -> bool {
@@ -408,6 +416,10 @@ impl<R: ReadAt> SSTableReader<R> {
                 };
                 // Preserve the former digest-before-framing failure priority.
                 let digest = source.physical.finish(expected);
+                let counts = Counts {
+                    raw_bytes: source.physical.state.borrow().pos,
+                    ..counts
+                };
                 Ok((counts, digest, parsed))
             })
             .map_err(VerificationError::Digest)
