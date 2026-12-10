@@ -10112,6 +10112,21 @@ mod tests {
     fn streaming_test_write_path() -> (tempfile::TempDir, WritePath) {
         let tmp = tempfile::tempdir().unwrap();
         let storage = test_storage_engine(tmp.path());
+        // Empty physical graph storage still requires the same registration as DDL.
+        storage
+            .register_table(TableSchema {
+                keyspace: "social".into(),
+                table: "person_v".into(),
+                key_type: "org.apache.cassandra.db.marshal.BytesType".into(),
+                clustering_columns: vec![],
+                static_columns: vec![],
+                regular_columns: vec![ferrosa_common::schema::ColumnDefinition {
+                    name: "name".into(),
+                    type_name: "org.apache.cassandra.db.marshal.UTF8Type".into(),
+                }],
+                extensions: HashMap::new(),
+            })
+            .unwrap();
         (tmp, WritePath::direct(storage))
     }
 
