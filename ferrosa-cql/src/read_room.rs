@@ -37,14 +37,16 @@ pub(crate) const MIN_READ_ROOM: usize = READ_CHUNK / 4;
 /// while more than a chunk of a large frame is buffered; that frame's own
 /// reservation, made when its header arrived, already covers it.
 pub(crate) fn reserve_read_room(src: &mut BytesMut, frame_remainder: usize) {
+    let tunables = crate::tunables::cql_tunables();
+    let (read_chunk, min_read_room) = (tunables.read_chunk, tunables.min_read_room);
     let room = src.capacity() - src.len();
     let short_of_frame = room < frame_remainder;
-    let short_of_chunk = room < MIN_READ_ROOM && src.len() <= READ_CHUNK;
+    let short_of_chunk = room < min_read_room && src.len() <= read_chunk;
     if short_of_frame || short_of_chunk {
         src.reserve(
             frame_remainder
-                .saturating_add(MIN_READ_ROOM)
-                .max(READ_CHUNK),
+                .saturating_add(min_read_room)
+                .max(read_chunk),
         );
     }
     debug_assert!(src.capacity() - src.len() >= frame_remainder);
