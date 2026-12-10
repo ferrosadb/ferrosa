@@ -49,7 +49,6 @@ pub enum InlineWrite {
 #[must_use = "complete observer dispatch before acknowledging the write"]
 pub struct PendingObserverDispatch {
     engine: Arc<StorageEngine>,
-    table_id: TableId,
     mutation: Mutation,
     total_start: Instant,
     // Preserve the ordinary write's watermark-admission lifetime through dispatch.
@@ -59,7 +58,8 @@ pub struct PendingObserverDispatch {
 impl std::fmt::Debug for PendingObserverDispatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingObserverDispatch")
-            .field("table_id", &self.table_id)
+            .field("keyspace", &self.mutation.keyspace)
+            .field("table", &self.mutation.table)
             .finish_non_exhaustive()
     }
 }
@@ -70,11 +70,13 @@ impl PendingObserverDispatch {
     pub fn complete(self) {
         let Self {
             engine,
-            table_id,
             mutation,
             total_start,
             admitted,
         } = self;
+        // The mutation already owns these names. Construct the dispatch key
+        // here instead of carrying a second TableId through every InlineWrite.
+        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
         engine.finish_row_write(&table_id, Some(mutation), total_start);
         drop(admitted);
     }
@@ -495,7 +497,6 @@ impl StorageEngine {
                 return Ok(InlineWrite::NeedsObserverDispatch(
                     PendingObserverDispatch {
                         engine: Arc::clone(engine),
-                        table_id: table_id.clone(),
                         mutation,
                         total_start,
                         admitted: _admitted,
