@@ -9,7 +9,7 @@ use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 use ferrosa_sstable::types::Row;
-use ferrosa_storage::TableId;
+use ferrosa_storage::{InlineWrite, StorageEngine, TableId};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
@@ -35,6 +35,82 @@ where
     ferrosa_common::task_pool::TaskPool::current("coordinator-local-write")
         .spawn_blocking(work)
         .await
+}
+
+/// The coordinator's own replica write: finished inline, or running on a
+/// blocking thread.
+enum LocalReplicaWrite {
+    /// Written (or failed) on the calling task; nothing to await.
+    Done(ReplicaResult),
+    /// Finishing the write could wait on the disk, so it was handed to the
+    /// `coordinator-local-write` blocking pool. The handle joins the fan-out.
+    HandedOff(ReplicaWriteJoin),
+}
+
+/// Writes the local replica's copy of a row.
+///
+/// The write runs inline when storage can finish it without waiting on the
+/// disk: periodic commit-log sync, no observers on the table, room in the
+/// active commit-log segment. That is an append to an in-memory segment and a
+/// memtable insert, the same call a replica makes for a forwarded mutation,
+/// and a blocking-thread hand-off costs many times the write itself.
+///
+/// Otherwise (batch or group sync, where the write waits for an fsync; an
+/// observed table; a segment rotation) storage hands the row back untouched
+/// and the write goes to a blocking thread, so a runtime worker never waits
+/// on the disk. Each hand-off is counted by reason.
+///
+/// Inline writes are bounded by the coordinator write semaphore, which every
+/// caller holds; handed-off writes are also bounded by the blocking pool's
+/// admission.
+fn write_local_replica(
+    storage: &Arc<StorageEngine>,
+    table_id: &TableId,
+    key: &DecoratedKey,
+    row: Arc<Row>,
+    timestamp: i64,
+    context: &'static str,
+) -> LocalReplicaWrite {
+    metrics::inc_replica_write_attempt(true);
+    let (row, reason) = match storage.try_write_inline(table_id, key, row, timestamp) {
+        Ok(InlineWrite::Applied) => {
+            metrics::inc_local_write_inline();
+            metrics::inc_replica_write_ack(true);
+            return LocalReplicaWrite::Done(ReplicaResult::Ack { host_id: None });
+        }
+        Ok(InlineWrite::NeedsBlockingThread { row, reason }) => (row, reason),
+        Err(e) => {
+            tracing::warn!(%e, context, "local write failed");
+            metrics::inc_replica_write_failure(true);
+            return LocalReplicaWrite::Done(ReplicaResult::Failure { host_id: None });
+        }
+    };
+
+    metrics::inc_local_write_handoff(reason);
+    let storage = Arc::clone(storage);
+    let table_id = table_id.clone();
+    let key = key.clone();
+    LocalReplicaWrite::HandedOff(tokio::spawn(async move {
+        match spawn_storage_blocking(move || storage.write(&table_id, &key, row, timestamp))
+            .await
+            .await
+        {
+            Ok(Ok(())) => {
+                metrics::inc_replica_write_ack(true);
+                ReplicaResult::Ack { host_id: None }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(%e, context, "local write failed");
+                metrics::inc_replica_write_failure(true);
+                ReplicaResult::Failure { host_id: None }
+            }
+            Err(e) => {
+                tracing::warn!(%e, context, "local storage worker failed");
+                metrics::inc_replica_write_failure(true);
+                ReplicaResult::Failure { host_id: None }
+            }
+        }
+    }))
 }
 
 struct TrackedWritePermit {
@@ -358,10 +434,12 @@ impl ClusterCoordinator {
         } else {
             None
         };
-        // Build concurrent remote writes. StorageEngine::write is synchronous,
-        // so the local replica runs on Tokio's blocking pool instead of holding
-        // a CQL runtime worker during storage or commit-log waits. Remote writes
-        // remain task-backed so post-quorum sends survive coordinator return.
+        // Build concurrent replica writes. The local replica is written inline
+        // when storage can finish without waiting on the disk, and on the
+        // blocking pool otherwise (see `write_local_replica`), so a CQL runtime
+        // worker is never held during an fsync or a commit-log rotation.
+        // Remote writes are task-backed so post-quorum sends survive
+        // coordinator return.
         let mut local_row = Some(row);
         let mut acks = 0usize;
         let mut failed_replicas: Vec<uuid::Uuid> = Vec::new();
@@ -373,33 +451,23 @@ impl ClusterCoordinator {
                         tracing::error!(replica_id, "token ring returned local replica twice");
                         return None;
                     };
-                    metrics::inc_replica_write_attempt(true);
-                    let storage = Arc::clone(&self.storage);
-                    let table_id = table_id.clone();
-                    let key = key.clone();
-                    return Some(tokio::spawn(async move {
-                        match spawn_storage_blocking(move || {
-                            storage.write(&table_id, &key, row, timestamp)
-                        })
-                        .await
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                metrics::inc_replica_write_ack(true);
-                                ReplicaResult::Ack { host_id: None }
-                            }
-                            Ok(Err(e)) => {
-                                tracing::warn!(%e, "local write failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                            Err(e) => {
-                                tracing::warn!(%e, "local storage worker failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
+                    return match write_local_replica(
+                        &self.storage,
+                        table_id,
+                        key,
+                        row,
+                        timestamp,
+                        "replica write",
+                    ) {
+                        LocalReplicaWrite::Done(ReplicaResult::Ack { .. }) => {
+                            acks += 1;
+                            None
                         }
-                    }));
+                        // A failed local write has no peer to hint: it counts
+                        // as no acknowledgment, as the task's result did.
+                        LocalReplicaWrite::Done(ReplicaResult::Failure { .. }) => None,
+                        LocalReplicaWrite::HandedOff(join) => Some(join),
+                    };
                 }
 
                 let work = ReplicaWriteWork::Remote {
@@ -659,6 +727,8 @@ impl ClusterCoordinator {
             encode_single_row_mutation(&table_id.keyspace, &table_id.table, key, &row, timestamp);
 
         let mut local_row = Some(row);
+        let mut acks = 0usize;
+        let mut failed = 0usize;
         // Build the fan-out: local write when self is a target, `MutationForward`
         // for every remote target.
         let mut fan_out: FuturesUnordered<ReplicaWriteJoin> = replica_targets
@@ -669,33 +739,24 @@ impl ClusterCoordinator {
                         tracing::error!(replica_id, "token ring returned local replica twice");
                         return None;
                     };
-                    metrics::inc_replica_write_attempt(true);
-                    let storage = Arc::clone(&self.storage);
-                    let table_id = table_id.clone();
-                    let key = key.clone();
-                    return Some(tokio::spawn(async move {
-                        match spawn_storage_blocking(move || {
-                            storage.write(&table_id, &key, row, timestamp)
-                        })
-                        .await
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                metrics::inc_replica_write_ack(true);
-                                ReplicaResult::Ack { host_id: None }
-                            }
-                            Ok(Err(e)) => {
-                                tracing::warn!(%e, "local all-serving write failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                            Err(e) => {
-                                tracing::warn!(%e, "local storage worker failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
+                    return match write_local_replica(
+                        &self.storage,
+                        table_id,
+                        key,
+                        row,
+                        timestamp,
+                        "all-serving write",
+                    ) {
+                        LocalReplicaWrite::Done(ReplicaResult::Ack { .. }) => {
+                            acks += 1;
+                            None
                         }
-                    }));
+                        LocalReplicaWrite::Done(ReplicaResult::Failure { .. }) => {
+                            failed += 1;
+                            None
+                        }
+                        LocalReplicaWrite::HandedOff(join) => Some(join),
+                    };
                 }
 
                 let peer_manager = self.peer_manager.clone();
@@ -751,8 +812,6 @@ impl ClusterCoordinator {
         // ack would leave a serving node without the marker) and no hint fallback
         // (a hint is a deferred, best-effort write; a table tombstone must be held
         // now, or the truncate is a lie).
-        let mut acks = 0usize;
-        let mut failed = 0usize;
         while let Some(joined) = fan_out.next().await {
             match joined {
                 Ok(ReplicaResult::Ack { .. }) => acks += 1,
@@ -874,9 +933,11 @@ impl ClusterCoordinator {
             .collect();
         drop(ring);
 
-        // Keep local storage off the async worker: a filesystem or commit-log
-        // wait must not consume a CQL runtime thread. Remote writes are
-        // task-backed so post-quorum sends survive coordinator return.
+        // The local replica is written inline when storage can finish without
+        // waiting on the disk, and on the blocking pool otherwise (see
+        // `write_local_replica`): a filesystem or commit-log wait must not
+        // consume a CQL runtime thread. Remote writes are task-backed so
+        // post-quorum sends survive coordinator return.
         let mut local_row = Some(row);
         let mut total_acks = 0usize;
         let mut dc_acks: std::collections::HashMap<String, usize> =
@@ -894,34 +955,32 @@ impl ClusterCoordinator {
                         tracing::error!(replica_id, "token ring returned local replica twice");
                         return None;
                     };
-                    metrics::inc_replica_write_attempt(true);
-                    let storage = Arc::clone(&self.storage);
-                    let table_id = table_id.clone();
-                    let key = key.clone();
-                    return Some(tokio::spawn(async move {
-                        let result = match spawn_storage_blocking(move || {
-                            storage.write(&table_id, &key, row, timestamp)
-                        })
-                        .await
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                metrics::inc_replica_write_ack(true);
-                                ReplicaResult::Ack { host_id: None }
+                    return match write_local_replica(
+                        &self.storage,
+                        table_id,
+                        key,
+                        row,
+                        timestamp,
+                        "NTS replica write",
+                    ) {
+                        LocalReplicaWrite::Done(ReplicaResult::Ack { .. }) => {
+                            total_acks += 1;
+                            *dc_acks.entry(dc).or_insert(0) += 1;
+                            None
+                        }
+                        // No peer to hint: counted as no acknowledgment, as
+                        // the task's result was.
+                        LocalReplicaWrite::Done(ReplicaResult::Failure { .. }) => None,
+                        LocalReplicaWrite::HandedOff(join) => Some(tokio::spawn(async move {
+                            match join.await {
+                                Ok(result) => (result, dc),
+                                Err(e) => {
+                                    tracing::warn!(%e, "local NTS write task failed");
+                                    (ReplicaResult::Failure { host_id: None }, dc)
+                                }
                             }
-                            Ok(Err(e)) => {
-                                tracing::warn!(%e, "local NTS write failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                            Err(e) => {
-                                tracing::warn!(%e, "local NTS storage worker failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                        };
-                        (result, dc)
-                    }));
+                        })),
+                    };
                 } else {
                     NtsReplicaWriteWork::Remote {
                         remote,
@@ -2749,6 +2808,8 @@ mod tests {
         // If result is Ok, both mutations somehow succeeded (unlikely with
         // nonexistent table, but depends on coordinator error handling).
     }
+
+    include!("write_local_replica_tests.rs");
 }
 
 #[cfg(test)]

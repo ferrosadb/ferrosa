@@ -1,5 +1,11 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use ferrosa_storage::InlineWriteRefusal;
+
+static LOCAL_WRITES_INLINE: AtomicU64 = AtomicU64::new(0);
+static LOCAL_WRITE_HANDOFFS_SYNC: AtomicU64 = AtomicU64::new(0);
+static LOCAL_WRITE_HANDOFFS_OBSERVERS: AtomicU64 = AtomicU64::new(0);
+static LOCAL_WRITE_HANDOFFS_SEGMENT_FULL: AtomicU64 = AtomicU64::new(0);
 static LOCAL_WRITE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static REMOTE_WRITE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static LOCAL_WRITE_ACKS: AtomicU64 = AtomicU64::new(0);
@@ -51,6 +57,44 @@ pub fn inc_replica_write_failure(local: bool) {
     }
 }
 
+/// The coordinator's own replica write ran inline on the async task.
+pub fn inc_local_write_inline() {
+    LOCAL_WRITES_INLINE.fetch_add(1, Ordering::Relaxed);
+}
+
+fn local_write_handoff_counter(reason: InlineWriteRefusal) -> &'static AtomicU64 {
+    match reason {
+        InlineWriteRefusal::SyncWaitsForFsync => &LOCAL_WRITE_HANDOFFS_SYNC,
+        InlineWriteRefusal::TableHasObservers => &LOCAL_WRITE_HANDOFFS_OBSERVERS,
+        InlineWriteRefusal::CommitLogSegmentFull => &LOCAL_WRITE_HANDOFFS_SEGMENT_FULL,
+    }
+}
+
+/// The coordinator's own replica write was handed to a blocking thread
+/// because finishing it inline could wait on the disk.
+pub fn inc_local_write_handoff(reason: InlineWriteRefusal) {
+    local_write_handoff_counter(reason).fetch_add(1, Ordering::Relaxed);
+}
+
+fn render_local_write_paths() -> String {
+    let mut out = format!(
+        "# HELP ferrosa_coordinator_local_write_inline_total Local replica writes run inline on the coordinator task.\n\
+         # TYPE ferrosa_coordinator_local_write_inline_total counter\n\
+         ferrosa_coordinator_local_write_inline_total {}\n\
+         # HELP ferrosa_coordinator_local_write_handoffs_total Local replica writes handed to a blocking thread, by reason.\n\
+         # TYPE ferrosa_coordinator_local_write_handoffs_total counter\n",
+        LOCAL_WRITES_INLINE.load(Ordering::Relaxed),
+    );
+    for reason in InlineWriteRefusal::ALL {
+        out.push_str(&format!(
+            "ferrosa_coordinator_local_write_handoffs_total{{reason=\"{}\"}} {}\n",
+            reason.name(),
+            local_write_handoff_counter(reason).load(Ordering::Relaxed),
+        ));
+    }
+    out
+}
+
 pub fn inc_post_quorum_remote_ack() {
     POST_QUORUM_REMOTE_ACKS.fetch_add(1, Ordering::Relaxed);
 }
@@ -100,6 +144,12 @@ pub fn anti_entropy_repairs_requested_total() -> u64 {
 }
 
 pub fn render_prometheus() -> String {
+    let mut out = render_replica_write_counters();
+    out.push_str(&render_local_write_paths());
+    out
+}
+
+fn render_replica_write_counters() -> String {
     format!(
         "# HELP ferrosa_coordinator_replica_write_attempts_total Replica write attempts by this coordinator.\n\
          # TYPE ferrosa_coordinator_replica_write_attempts_total counter\n\

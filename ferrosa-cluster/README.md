@@ -7,6 +7,24 @@ ID for each encoded mutation. `tests/single_row_encode.rs` checks wire bytes,
 cached key tokens and the borrowed input's identity. Hex diagnostics use a
 table-driven encoder while retaining the previous lowercase, padded output.
 
+The coordinator's own replica write runs inline on the async task when it cannot
+wait on the disk (`write_local_replica` in `src/coordinator/write.rs`, over
+`StorageEngine::try_write_inline`): periodic commit-log sync, no write observers
+on the table, room in the active commit-log segment. That is the same call a
+replica makes for a forwarded mutation. It goes to the `coordinator-local-write`
+blocking pool, as every local write did before, when the sync strategy is batch
+or group (the write waits for an fsync), when the table has observers, or when
+the append would rotate the segment. Acknowledgment counting, error handling and
+hints are unchanged: an inline result is counted exactly as the blocking task's
+result was. Inline writes are bounded by the coordinator write semaphore
+(`write_concurrency_limit`), which is acquired before the write; the blocking
+pool's admission still bounds the handed-off ones.
+`ferrosa_coordinator_local_write_inline_total` and
+`ferrosa_coordinator_local_write_handoffs_total{reason}` count the two paths.
+Local reads still always use the `coordinator-local-read` blocking pool: the
+storage read path has no form that stops before file I/O. Tests:
+`src/coordinator/write_local_replica_tests.rs`.
+
 `cargo run --release -p ferrosa-cluster --example replica_scope_probe` checks
 in-place replica eligibility selection for allocations, buffer retention and
 release timing. This measures selection only, not complete query latency.
