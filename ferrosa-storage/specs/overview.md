@@ -117,6 +117,16 @@ SSTables the engine emits a rate-limited ERROR but continues through the fixed
 reader-pool capacity, making degraded tables visible without multiplying log
 volume or changing query results.
 
+A point read still probes every in-range SSTable in the view, so the cost of one
+probe is kept small (2026-12-10). A reader-pool hit allocates nothing: the pool
+is looked up with a borrowed `(table key, generation)` and the owned key and
+component directory are built only when a reader has to be opened. The
+known-missing negative cache reads the clock only while it holds an entry.
+The key is hashed and byte-comparable-encoded at most once per read
+(`ferrosa_sstable::reader::PointKey`), and each admitted SSTable is asked its
+bloom filter once.
+Results, quarantine handling, fast-fail counters and pool recency are unchanged.
+
 ## Key invariants
 
 1. **S3 is authoritative; local disk is a write-behind cache.** Cache eviction

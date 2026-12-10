@@ -57,8 +57,10 @@ enum LocalReplicaWrite {
 ///
 /// Otherwise (batch or group sync, where the write waits for an fsync; an
 /// observed table; a segment rotation) storage hands the row back untouched
-/// and the write goes to a blocking thread, so a runtime worker never waits
-/// on the disk. Each hand-off is counted by reason.
+/// and the write goes to a blocking thread. Each hand-off is counted by reason.
+/// This avoids known fsync/rotation waits, not every synchronous wait: disk-space
+/// refresh, memtable lock contention, and concurrently registered observers can
+/// still delay the runtime worker (see `StorageEngine::try_write_inline`).
 ///
 /// Inline writes are bounded by the coordinator write semaphore, which every
 /// caller holds; handed-off writes are also bounded by the blocking pool's

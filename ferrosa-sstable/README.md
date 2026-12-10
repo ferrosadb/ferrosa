@@ -35,7 +35,9 @@ resolution beyond the serialization header, or cluster routing.
   reopens the finished table and checks the partition count.
 - **BTI read** — `SSTableReader` opens a table from component handles and serves
   point lookups (`get_partition`, `get_partition_limited_rows`,
-  `get_clustering_row`), bloom/bounds pre-checks (`may_contain_key`), and
+  `get_clustering_row`), bloom/bounds pre-checks (`may_contain_key`), the
+  prepared-key forms that hash and encode a key once for a multi-SSTable read
+  (`PointKey`, `may_contain_point_key`, `read_admitted_partition`), and
   streaming iteration in token order (`partitions_iter` → `PartitionIter`) with
   token-seek (`seek_to_token`) and projection variants. `Partition.rows` is
   `Vec<Arc<Row>>`: rows are shared, not copied, between the reader, the
@@ -300,7 +302,9 @@ and (by default) self-verifies.
 **Read path**: `get_partition` checks the bloom filter, walks the partition trie
 to a Data.db offset, then decodes the partition (decompressing chunks through a
 bounded immutable chunk cache when compressed). Streaming reads walk Data.db directly with
-constant per-partition memory.
+constant per-partition memory. Point reads measure the immutable Data.db once per
+reader and measure it again after any failed point read (`specs/overview.md`,
+"Point-read probe cost").
 
 ## Legacy nanosecond timestamps (t_cf637b6e)
 

@@ -147,7 +147,7 @@ impl StorageEngine {
     }
 
     /// [`Self::write`] for a caller on an async runtime worker: the same
-    /// write, done only when it cannot wait on the disk.
+    /// write, refusing known fsync waits and segment rotation.
     ///
     /// Returns [`InlineWrite::NeedsBlockingThread`], with nothing written,
     /// when the commit-log sync strategy holds writes for an fsync, when the
@@ -159,7 +159,9 @@ impl StorageEngine {
     ///
     /// What can still take time here: the disk-reserve check runs `statvfs` at
     /// most once a second (one caller per window), and an observer registered
-    /// between the check and the insert runs for that one write.
+    /// between the check and the insert runs for that one write. Such an observer
+    /// may itself perform blocking work; contended memtable shard locks may also
+    /// wait. This API does not provide an unconditional nonblocking guarantee.
     pub fn try_write_inline(
         &self,
         table_id: &TableId,

@@ -95,6 +95,58 @@ enum SstableMappingOutcome {
 pub(crate) type SharedReaderPool<R> =
     Arc<crate::reader_pool::ReaderPool<(String, u64), SSTableReader<R>>>;
 
+/// Borrowed view of a [`SharedReaderPool`] key, so a point read can look a
+/// reader up as `(&str, u64)` without allocating the owned `(String, u64)`.
+///
+/// Its `Hash` and `Eq` must agree with the owned tuple's: the table key is
+/// hashed as a `str`, then the generation, the order the tuple hashes its
+/// fields in. `reader_pool_key_ref_matches_owned_key` pins that; if the two
+/// ever disagreed a lookup would miss and fall through to the owned-key path,
+/// which is slower but still correct.
+pub(crate) trait ReaderPoolKeyRef {
+    fn table_key(&self) -> &str;
+    fn generation(&self) -> u64;
+}
+
+impl ReaderPoolKeyRef for (String, u64) {
+    fn table_key(&self) -> &str {
+        &self.0
+    }
+    fn generation(&self) -> u64 {
+        self.1
+    }
+}
+
+impl ReaderPoolKeyRef for (&str, u64) {
+    fn table_key(&self) -> &str {
+        self.0
+    }
+    fn generation(&self) -> u64 {
+        self.1
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn ReaderPoolKeyRef + 'a> for (String, u64) {
+    fn borrow(&self) -> &(dyn ReaderPoolKeyRef + 'a) {
+        self
+    }
+}
+
+impl std::hash::Hash for dyn ReaderPoolKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.table_key().hash(state);
+        self.generation().hash(state);
+    }
+}
+
+impl PartialEq for dyn ReaderPoolKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation() == other.generation() && self.table_key() == other.table_key()
+    }
+}
+
+impl Eq for dyn ReaderPoolKeyRef + '_ {}
+
 /// Test-only instrumentation that makes the large-range data-bound contract
 /// observable: it tracks how many `Partition` bodies the streaming read paths
 /// hold materialised *simultaneously* and records the high-water mark.
@@ -3107,7 +3159,9 @@ impl MissingSstableCache {
     /// Run `open` for `gen` unless it recently failed to open, in which case
     /// fail at once without touching storage.
     pub(crate) fn open_through<T>(&self, gen: &str, open: impl FnOnce() -> Result<T>) -> Result<T> {
-        if self.is_known_missing_at(gen, Instant::now()) {
+        // The clock is read only when some generation is in the cache: with
+        // none, `is_known_missing_at` answers `false` whatever the time is.
+        if self.len() != 0 && self.is_known_missing_at(gen, Instant::now()) {
             self.fast_fails
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(ferrosa_common::Error::Io(std::io::Error::new(
@@ -3911,14 +3965,19 @@ impl<F: FlushTarget> TableStore<F> {
     /// Open (or fetch from the pool) the reader for `desc`. The returned `Arc`
     /// keeps the reader resident for the caller's lifetime; once dropped it
     /// becomes evictable.
+    ///
+    /// A pool hit allocates nothing: the lookup borrows the table key, and the
+    /// owned pool key is built only when the reader has to be opened.
     fn open_reader(&self, desc: &SstableDescriptor) -> Result<Arc<SSTableReader<F::Reader>>> {
-        let dir = desc.dir.clone();
         let gen = desc.gen_num();
-        let key = self.pool_key(desc);
-        let flush_target = &self.flush_target;
         self.missing_sstables.open_through(&desc.gen, || {
-            self.reader_pool
-                .get_or_open(key, || flush_target.open_reader(&dir, gen))
+            let resident: &dyn ReaderPoolKeyRef = &(self.pool_table_key.as_str(), gen);
+            if let Some(reader) = self.reader_pool.get(resident) {
+                return Ok(reader);
+            }
+            self.reader_pool.get_or_open(self.pool_key(desc), || {
+                self.flush_target.open_reader(&desc.dir, gen)
+            })
         })
     }
 
@@ -4891,6 +4950,10 @@ impl<F: FlushTarget> TableStore<F> {
         // Tolerate I/O errors from individual SSTables — a corrupt or
         // format-incompatible SSTable should not prevent reading data
         // that exists in other SSTables or the memtable (FRSA-BUG-026).
+        //
+        // The key's filter hash and encoding are the same for every SSTable:
+        // `point_key` computes each at most once for this read.
+        let point_key = ferrosa_sstable::reader::PointKey::new(key);
         for (i, desc) in guard.sstables.iter().enumerate() {
             // A quarantined generation is never skipped (FMEA ST-56): when this
             // key's token lies in its range the read cannot be known complete,
@@ -4924,14 +4987,15 @@ impl<F: FlushTarget> TableStore<F> {
                     continue;
                 }
             };
-            if !sstable.may_contain_key(key) {
+            if !sstable.may_contain_point_key(&point_key) {
                 sstable_pruned += 1;
                 continue;
             }
             sstable_probes += 1;
+            // Admitted just above, so the read does not ask the filter again.
             let source_read = match start_clustering {
-                Some(start) => sstable.get_partition_limited_rows_from(key, start, row_limit),
-                None => sstable.get_partition_limited_rows(key, row_limit),
+                Some(start) => sstable.read_admitted_partition_from(&point_key, start, row_limit),
+                None => sstable.read_admitted_partition(&point_key, row_limit),
             };
             match source_read {
                 Ok(Some(mut p)) => {
@@ -15288,6 +15352,77 @@ mod tests {
             (1, 17),
             "the second read must not re-attempt the open"
         );
+    }
+
+    #[test]
+    fn known_missing_generation_fails_fast_on_point_read_retries() {
+        let store = store_with_unopenable_sstable(&["a", "b"], &["c"]);
+        let err = store
+            .read(&make_key("c"))
+            .expect_err("a point read over an unopenable generation fails loud");
+        assert_names_sstable(&err, "missing-gen");
+        assert_eq!(
+            missing_cache_counters(&store),
+            (1, 8),
+            "one real open failure, then the 8 fresh-view retries fail fast without reopening"
+        );
+        // A healthy generation is unaffected while another one is in the cache.
+        assert!(store.read(&make_key("a")).unwrap().is_some());
+    }
+
+    #[test]
+    fn reader_pool_key_ref_matches_owned_key() {
+        use std::hash::BuildHasher;
+
+        let owned = ("ks.tbl".to_string(), 42u64);
+        let borrowed: &dyn ReaderPoolKeyRef = &("ks.tbl", 42u64);
+        let state = std::collections::hash_map::RandomState::new();
+        assert_eq!(
+            state.hash_one(&owned),
+            state.hash_one(borrowed),
+            "the borrowed key must hash as the owned pool key does"
+        );
+
+        let pool: crate::reader_pool::ReaderPool<(String, u64), u32> =
+            crate::reader_pool::ReaderPool::new(4);
+        pool.get_or_open(owned, || Ok::<_, ()>(7)).unwrap();
+        assert_eq!(pool.get(borrowed).as_deref(), Some(&7));
+        let other_gen: &dyn ReaderPoolKeyRef = &("ks.tbl", 43u64);
+        let other_table: &dyn ReaderPoolKeyRef = &("ks.tbl2", 42u64);
+        assert!(pool.get(other_gen).is_none());
+        assert!(pool.get(other_table).is_none());
+    }
+
+    /// A point read whose readers are all resident opens nothing, and the
+    /// readers stay evictable afterwards (no pin is left behind).
+    #[test]
+    fn point_read_on_resident_readers_opens_nothing_and_leaves_no_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store_full_overlap(dir.path(), 1024, 3, 4);
+        let key = store
+            .read_token_range(i64::MIN, i64::MAX, 1)
+            .unwrap()
+            .remove(0)
+            .key;
+        let first = store.read(&key).unwrap().expect("key is present");
+        let resident = store.resident_reader_count();
+        for _ in 0..3 {
+            assert_eq!(store.read(&key).unwrap().as_ref(), Some(&first));
+        }
+        assert_eq!(
+            store.resident_reader_count(),
+            resident,
+            "repeated point reads reuse the resident readers"
+        );
+        for desc in store.view.load().sstables.iter() {
+            let key = store.pool_key(desc);
+            let reader = store.reader_pool.peek_arc(&key).expect("resident");
+            assert_eq!(
+                Arc::strong_count(&reader),
+                2,
+                "only the pool and this test hold the reader once the read returns"
+            );
+        }
     }
 
     #[test]
