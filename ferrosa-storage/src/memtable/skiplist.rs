@@ -148,6 +148,21 @@ impl Memtable for SkipListMemtable {
     fn get(&self, key: &DecoratedKey) -> Result<Option<Arc<Partition>>> {
         // Clone the `Arc` under a brief read lock, then release it. Cheap (one
         // atomic refcount bump) and never deep-copies the partition.
+        if ferrosa_common::read_scope::active() {
+            // A resident-only read does not wait for a writer's row merge.
+            let Some(entry) = self.map.get(key) else {
+                return Ok(None);
+            };
+            let Some(guard) = entry.value().try_read() else {
+                return Err(ferrosa_common::read_scope::refuse(
+                    ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
+                ));
+            };
+            let partition = Arc::clone(&guard);
+            drop(guard);
+            ferrosa_common::read_scope::check_memtable_rows(partition.rows.len())?;
+            return Ok(Some(partition));
+        }
         Ok(self
             .map
             .get(key)

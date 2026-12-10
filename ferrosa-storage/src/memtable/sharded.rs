@@ -235,6 +235,20 @@ impl Memtable for ShardedBTreeMemtable {
 
     fn get(&self, key: &DecoratedKey) -> Result<Option<Arc<Partition>>> {
         let idx = self.shard_index(key);
+        if ferrosa_common::read_scope::active() {
+            // A resident-only read does not wait for a writer holding the shard.
+            let Some(shard) = self.shards[idx].try_read() else {
+                return Err(ferrosa_common::read_scope::refuse(
+                    ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
+                ));
+            };
+            let partition = shard.get(key).cloned();
+            drop(shard);
+            if let Some(partition) = &partition {
+                ferrosa_common::read_scope::check_memtable_rows(partition.rows.len())?;
+            }
+            return Ok(partition);
+        }
         let shard = self.shards[idx].read();
         Ok(shard.get(key).cloned())
     }

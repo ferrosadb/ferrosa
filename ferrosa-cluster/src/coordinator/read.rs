@@ -406,14 +406,62 @@ fn encode_partition_read_request(
     }
 }
 
+/// Which storage read a local partition read is.
+fn local_point_read<'a>(
+    row_limit: usize,
+    clustering: Option<&'a [u8]>,
+    start_clustering: Option<&'a [u8]>,
+) -> ferrosa_storage::PointRead<'a> {
+    use ferrosa_storage::PointRead;
+    match (clustering, start_clustering) {
+        (Some(clustering), _) => PointRead::Row { clustering },
+        (None, Some(start_clustering)) => PointRead::After {
+            start_clustering,
+            row_limit,
+        },
+        (None, None) => PointRead::Prefix { row_limit },
+    }
+}
+
+/// `FERROSA_READ_INLINE`: anything but `0`, `false` or `off` (or unset) keeps
+/// inline local reads on.
+fn inline_reads_enabled_from(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+/// Whether the coordinator tries its local read inline. Read once.
+fn inline_reads_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled =
+            inline_reads_enabled_from(std::env::var("FERROSA_READ_INLINE").ok().as_deref());
+        if !enabled {
+            tracing::warn!(
+                "FERROSA_READ_INLINE disables inline local reads: every local point read \
+                 goes to the coordinator-local-read blocking pool"
+            );
+        }
+        enabled
+    })
+}
+
 /// Read a partition from the local storage engine.
 ///
-/// The storage read is synchronous and, on an evicted-SSTable miss, performs
-/// blocking I/O (S3 rehydration, `std::fs`, a `std::sync::Mutex` guard). It is
-/// offloaded to a blocking thread via [`TaskPool::spawn_blocking`] — mirroring
-/// the range-scan path in `ferrosa-storage`'s `TableStore` — so it never parks
-/// an async worker thread (raft apply, coordinator, CQL handler). Args are
-/// owned so they can move into the `'static` blocking closure.
+/// The read runs inline on the calling task when storage can finish it from
+/// memory: memtables, pooled SSTable readers, buffered indexes and resident
+/// data chunks, within the inline work budget
+/// ([`ferrosa_storage::StorageEngine::try_read_inline`]). That is the common
+/// case, and a blocking-thread hand-off costs several times the read itself.
+///
+/// Otherwise storage stops before the step that could wait (a file open, a
+/// device read, a held lock, an S3 rehydration) and the same read goes to a
+/// blocking thread via [`TaskPool::spawn_blocking`], so it never parks an
+/// async worker thread (raft apply, coordinator, CQL handler). Each hand-off
+/// is counted by reason. Args are owned so they can move into the `'static`
+/// blocking closure.
 ///
 /// A `JoinError` from the blocking pool is mapped to a loud `Storage` error
 /// rather than swallowed, so a panicked read surfaces instead of masquerading
@@ -426,14 +474,65 @@ async fn read_local_partition(
     clustering: Option<Vec<u8>>,
     start_clustering: Option<Vec<u8>>,
 ) -> ferrosa_common::Result<Option<Partition>> {
+    read_local_partition_with(
+        inline_reads_enabled(),
+        storage,
+        table_id,
+        key,
+        row_limit,
+        clustering,
+        start_clustering,
+    )
+    .await
+}
+
+/// [`read_local_partition`] with the inline switch as an argument.
+async fn read_local_partition_with(
+    inline: bool,
+    storage: &std::sync::Arc<ferrosa_storage::StorageEngine>,
+    table_id: TableId,
+    key: DecoratedKey,
+    row_limit: usize,
+    clustering: Option<Vec<u8>>,
+    start_clustering: Option<Vec<u8>>,
+) -> ferrosa_common::Result<Option<Partition>> {
+    use ferrosa_common::read_scope::ReadRefusal;
+    use ferrosa_storage::InlineRead;
+
+    let reason = if inline {
+        let shape = local_point_read(
+            row_limit,
+            clustering.as_deref(),
+            start_clustering.as_deref(),
+        );
+        let outcome = storage.try_read_inline(&table_id, &key, shape);
+        match outcome {
+            Ok(InlineRead::NeedsBlockingThread { reason }) => reason,
+            // Finished on this task, with a partition or with the error the
+            // blocking read would return.
+            Ok(InlineRead::Done(partition)) => {
+                super::metrics::inc_local_read_inline();
+                return Ok(partition);
+            }
+            Err(e) => {
+                super::metrics::inc_local_read_inline();
+                return Err(e);
+            }
+        }
+    } else {
+        ReadRefusal::Disabled
+    };
+    super::metrics::inc_local_read_handoff(reason);
+
     let storage = std::sync::Arc::clone(storage);
     ferrosa_common::task_pool::TaskPool::current("coordinator-local-read")
-        .spawn_blocking(move || match (clustering, start_clustering) {
-            (Some(clustering), _) => storage.read_clustering_row(&table_id, &key, &clustering),
-            (None, Some(start)) => {
-                storage.read_limited_rows_from(&table_id, &key, &start, row_limit)
-            }
-            (None, None) => storage.read_limited_rows(&table_id, &key, row_limit),
+        .spawn_blocking(move || {
+            let shape = local_point_read(
+                row_limit,
+                clustering.as_deref(),
+                start_clustering.as_deref(),
+            );
+            storage.read_point(&table_id, &key, shape)
         })
         .await
         .await
@@ -4251,6 +4350,8 @@ mod tests {
             "expected a loud replica error, got {error:?}"
         );
     }
+
+    include!("read_local_inline_tests.rs");
 
     // -----------------------------------------------------------------------
     // Task 6 tests

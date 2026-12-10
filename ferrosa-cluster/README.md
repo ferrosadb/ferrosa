@@ -27,9 +27,21 @@ A disk-space refresh or contended memtable shard lock can still delay the async
 worker, so this is not a universal nonblocking guarantee.
 `ferrosa_coordinator_local_write_inline_total` and
 `ferrosa_coordinator_local_write_handoffs_total{reason}` count the two paths.
-Local reads still always use the `coordinator-local-read` blocking pool: the
-storage read path has no form that stops before file I/O. Tests:
-`src/coordinator/write_local_replica_tests.rs`.
+Tests: `src/coordinator/write_local_replica_tests.rs`.
+
+The coordinator's own replica point read also runs inline when storage can
+finish it from memory (`read_local_partition` in `src/coordinator/read.rs`, over
+`StorageEngine::try_read_inline`): memtables, pooled SSTable readers,
+memory-held indexes and cached data chunks, within a work budget. Otherwise
+storage stops before the step that could wait and the same read goes to the
+`coordinator-local-read` blocking pool, as every local read did before.
+`ferrosa_coordinator_local_read_inline_total` and
+`ferrosa_coordinator_local_read_handoffs_total{reason}` count the two paths;
+`ferrosa_read_scope_violations_total` counts blocking work reached inside an
+inline read and must stay zero. `FERROSA_READ_INLINE=0` sends every local read
+to the pool (reason `disabled`). This covers only the coordinator's local point
+read: replica read handlers, range reads and read repair are unchanged. Tests:
+`src/coordinator/read_local_inline_tests.rs`.
 
 `cargo run --release -p ferrosa-cluster --example replica_scope_probe` checks
 in-place replica eligibility selection for allocations, buffer retention and
