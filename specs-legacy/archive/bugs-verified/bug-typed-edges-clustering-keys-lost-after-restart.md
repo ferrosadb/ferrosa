@@ -38,7 +38,7 @@ SELECT ... LIMIT 3 → src_id=None, edge_type=None, dst_id=None
 68,134 typed_edges created by `frg ingest`. All have NULL clustering keys after restart:
 
 ```python
-{'tenant_id': '9a5f8fbf-...', 'session_id': '00000000-...', 
+{'tenant_id': '9a5f8fbf-...', 'session_id': '00000000-...',
  'src_id': None, 'edge_type': None, 'dst_id': None,  # ALL NULL
  'weight': 0.6, 'metadata': '', 'created_at': '2026-04-06T23:13:27'}
 ```

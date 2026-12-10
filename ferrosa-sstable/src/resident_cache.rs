@@ -24,10 +24,15 @@ pub(crate) struct CacheConfig {
 }
 
 impl CacheConfig {
+    /// Parses over bytes, without closures, so the Lean extraction translates it (see
+    /// [`crate::index_memory::parse_decimal_u64`], which accepts what `parse::<u64>` does).
     fn from_value(value: Option<&str>, effective_memory: u64) -> Result<Self, &'static str> {
         let bytes = match value {
             None => effective_memory / 2,
-            Some(value) => value.parse::<u64>().map_err(|_| "expected a byte count")?,
+            Some(value) => match crate::index_memory::parse_decimal_u64(value.as_bytes()) {
+                Some(bytes) => bytes,
+                None => return Err("expected a byte count"),
+            },
         };
         if effective_memory > 0 && bytes > effective_memory {
             return Err("cache budget exceeds effective memory");
@@ -39,29 +44,38 @@ impl CacheConfig {
 static GLOBAL: std::sync::OnceLock<Result<Arc<ResidentCache>, String>> = std::sync::OnceLock::new();
 
 pub(crate) fn global() -> ferrosa_common::Result<&'static Arc<ResidentCache>> {
-    GLOBAL
-        .get_or_init(|| {
-            let value = match std::env::var("FERROSA_STORAGE_CACHE_BYTES") {
-                Ok(value) => Some(value),
-                Err(std::env::VarError::NotPresent) => None,
-                Err(error) => return Err(error.to_string()),
-            };
-            let config = CacheConfig::from_value(
-                value.as_deref(),
-                crate::index_memory::effective_memory_bytes(),
-            )
-            .map_err(str::to_owned)?;
-            let cache = ResidentCache::new(config.bytes).map_err(|error| error.to_string())?;
-            tracing::info!(
-                bytes = config.bytes,
-                "immutable SSTable native data cache initialized"
-            );
-            Ok(cache)
-        })
-        .as_ref()
-        .map_err(|error| {
-            ferrosa_common::Error::InvalidFormat(format!("FERROSA_STORAGE_CACHE_BYTES: {error}"))
-        })
+    // The closure is one call, and the results are matched rather than mapped, so the Lean
+    // extraction translates this function and isolates what it cannot in `init_global`.
+    match GLOBAL.get_or_init(|| init_global(std::env::var("FERROSA_STORAGE_CACHE_BYTES"))) {
+        Ok(cache) => Ok(cache),
+        Err(error) => Err(ferrosa_common::Error::InvalidFormat(format!(
+            "FERROSA_STORAGE_CACHE_BYTES: {error}"
+        ))),
+    }
+}
+
+fn init_global(setting: Result<String, std::env::VarError>) -> Result<Arc<ResidentCache>, String> {
+    let value = match setting {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    let config = match CacheConfig::from_value(
+        value.as_deref(),
+        crate::index_memory::effective_memory_bytes(),
+    ) {
+        Ok(config) => config,
+        Err(error) => return Err(error.to_owned()),
+    };
+    let cache = match ResidentCache::new(config.bytes) {
+        Ok(cache) => cache,
+        Err(error) => return Err(error.to_string()),
+    };
+    tracing::info!(
+        bytes = config.bytes,
+        "immutable SSTable native data cache initialized"
+    );
+    Ok(cache)
 }
 
 /// Append process-wide native data-cache counters to the Prometheus scrape.
@@ -208,6 +222,34 @@ mod tests {
             assert!(
                 CacheConfig::from_value(Some(value), 1024).is_err(),
                 "{value}"
+            );
+        }
+    }
+
+    /// The `str::parse` form `from_value` was rewritten from.
+    fn reference_from_value(
+        value: Option<&str>,
+        effective_memory: u64,
+    ) -> Result<CacheConfig, &'static str> {
+        let bytes = match value {
+            None => effective_memory / 2,
+            Some(value) => value.parse::<u64>().map_err(|_| "expected a byte count")?,
+        };
+        if effective_memory > 0 && bytes > effective_memory {
+            return Err("cache budget exceeds effective memory");
+        }
+        Ok(CacheConfig { bytes })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn resident_cache_override_parse_matches_str_parse(
+            text in "[ +\\-0-9a]{0,22}",
+            effective_memory in proptest::prelude::any::<u64>(),
+        ) {
+            proptest::prop_assert_eq!(
+                CacheConfig::from_value(Some(&text), effective_memory),
+                reference_from_value(Some(&text), effective_memory)
             );
         }
     }

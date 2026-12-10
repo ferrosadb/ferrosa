@@ -20,9 +20,11 @@ impl Mapping {
                 "mapping length and slab alignment must contain complete native pages",
             ));
         }
-        let reserved = bytes
-            .checked_add(SLAB_ALIGNMENT)
-            .ok_or_else(|| io::Error::other("aligned mapping length overflow"))?;
+        // Matched rather than `ok_or_else`, so the Lean extraction translates it.
+        let reserved = match bytes.checked_add(SLAB_ALIGNMENT) {
+            Some(reserved) => reserved,
+            None => return Err(io::Error::other("aligned mapping length overflow")),
+        };
         // SAFETY: anonymous private mapping owns initialized pages, has no fd,
         // and creates no Rust references. Mapping's Drop releases its owned range.
         let raw = unsafe {

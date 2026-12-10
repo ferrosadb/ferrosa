@@ -405,7 +405,7 @@ async fn ucs_load_s3_write_heavy() {
     profile.duration = Duration::from_secs(120);
     profile.target_data_size_bytes = 200 * 1024 * 1024; // 200 MB
     profile.local_cache_max_bytes = 10 * 1024 * 1024;   // 10 MB cache
-    
+
     // RustFS on port 29000 (compaction-test compose)
     let config = s3_config(); // reads FERROSA_COMPACTION_TEST_S3_ENDPOINT
     let stats = run_load_test(&profile, config).await;
@@ -495,9 +495,9 @@ async fn ucs_compaction_reduces_sstable_count() {
     profile.duration = Duration::from_secs(30);
     profile.fan_factor = 2; // aggressive compaction
     profile.flush_threshold_bytes = 32 * 1024; // 32 KB → many small SSTables
-    
+
     let stats = run_load_test(&profile, local_config()).await;
-    
+
     assert!(stats.compaction_tasks_completed > 0);
     // With fan_factor=2 and many flushes, SSTable count should be bounded
     assert!(stats.sstable_count_final < 20,

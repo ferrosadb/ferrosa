@@ -97,9 +97,14 @@ pub trait ReadAt {
     /// Validate a skipped payload without retaining it. Adapters with checksum
     /// chunks may override this to verify chunks without copying their payloads.
     fn validate_range(&self, offset: u64, len: usize) -> Result<()> {
-        let end = offset
-            .checked_add(len as u64)
-            .ok_or_else(|| ferrosa_common::Error::InvalidData("payload extent overflow".into()))?;
+        let end = match offset.checked_add(len as u64) {
+            Some(end) => end,
+            None => {
+                return Err(ferrosa_common::Error::InvalidData(
+                    "payload extent overflow".into(),
+                ))
+            }
+        };
         if end > self.len()? {
             return Err(ferrosa_common::Error::InvalidData(
                 "payload extends beyond data".into(),
@@ -440,10 +445,10 @@ pub fn register_file_read_len_hook(hook: Arc<FileReadLenHook>) {
 /// process blocked behind it until the download finished. Cloning a handful
 /// of `Arc`s happens only on the NotFound path, which goes to object storage.
 fn snapshot_hooks<H: ?Sized>(registry: &RwLock<Vec<Arc<H>>>, name: &str) -> Vec<Arc<H>> {
-    registry
-        .read()
-        .unwrap_or_else(|_| panic!("file read {name} hook registry poisoned"))
-        .clone()
+    match registry.read() {
+        Ok(hooks) => hooks.clone(),
+        Err(_) => panic!("file read {name} hook registry poisoned"),
+    }
 }
 
 fn try_read_file_range(path: &Path, offset: u64, buf: &mut [u8]) -> Result<Option<usize>> {
@@ -540,25 +545,34 @@ pub const INDEX_BUFFER_MAX_BYTES_ENV: &str = "FERROSA_SSTABLE_INDEX_BUFFER_MAX_B
 /// The resolved index-mapping ceiling, read at open time so an operator can
 /// retune it without a rebuild.
 fn index_mmap_max_bytes() -> u64 {
-    index_mmap_limit_from_value(
-        std::env::var(INDEX_MMAP_MAX_BYTES_ENV).ok().as_deref(),
-        crate::index_memory::effective_memory_bytes(),
-    )
+    let effective_memory_bytes = crate::index_memory::effective_memory_bytes();
+    match std::env::var(INDEX_MMAP_MAX_BYTES_ENV) {
+        Ok(value) => index_mmap_limit_from_value(Some(&value), effective_memory_bytes),
+        Err(_) => index_mmap_limit_from_value(None, effective_memory_bytes),
+    }
 }
 
 fn index_mmap_limit_from_value(value: Option<&str>, effective_memory_bytes: u64) -> u64 {
-    value
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(effective_memory_bytes / 2)
+    let parsed = match value {
+        Some(value) => crate::index_memory::parse_u64_trimmed(value),
+        None => None,
+    };
+    match parsed {
+        Some(limit) => limit,
+        None => effective_memory_bytes / 2,
+    }
 }
 
 /// Whether `path` names an index component this crate maps when it is small
 /// enough. The length test is applied by the caller, which knows the file size.
 fn is_index_component(path: &std::path::Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| name.ends_with("-Partitions.db") || name.ends_with("-Rows.db"))
-        .unwrap_or(false)
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name.ends_with("-Partitions.db") || name.ends_with("-Rows.db")
 }
 
 /// Load one bounded immutable component, retaining its byte reservation with
@@ -568,9 +582,10 @@ fn read_buffered_index(
     file: &mut std::fs::File,
     len: u64,
 ) -> Result<Option<crate::index_memory::BufferedIndex>> {
-    let Ok(size) = usize::try_from(len) else {
+    if len > usize::MAX as u64 {
         return Ok(None);
-    };
+    }
+    let size = len as usize;
     let Some(reservation) = crate::index_memory::buffer_budget().reserve(len) else {
         return Ok(None);
     };

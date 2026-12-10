@@ -1,1 +1,1 @@
-DESCRIBE TABLE cycling.cyclist_semi_pro; 
+DESCRIBE TABLE cycling.cyclist_semi_pro;

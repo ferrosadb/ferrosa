@@ -336,13 +336,18 @@ pub(crate) struct NodeView<'a> {
 
 impl<'a> NodeView<'a> {
     pub(crate) fn read(data: &'a [u8]) -> Result<Self> {
-        let first = *data
-            .first()
-            .ok_or_else(|| Error::InvalidData("empty node data".into()))?;
+        // Written with explicit tests rather than `first()`/`ok_or_else` and a `==`
+        // inside an `if` chain: Aeneas (specs/lean/gaps) cannot join the borrow that
+        // `kind == NodeType::PayloadOnly` takes across the chain, so the whole function
+        // was extracted as `sorry`.
+        if data.is_empty() {
+            return Err(Error::InvalidData("empty node data".into()));
+        }
+        let first = data[0];
         let kind = NodeType::from_type_byte(first)?;
         let min = if kind.is_dense() {
             3
-        } else if kind == NodeType::PayloadOnly {
+        } else if matches!(kind, NodeType::PayloadOnly) {
             1
         } else {
             2
@@ -381,12 +386,16 @@ impl<'a> NodeView<'a> {
         let (index, base) = match self.kind {
             NodeType::PayloadOnly => return Ok(None),
             NodeType::SingleNopayload4 => {
-                return Ok((data[1] == target).then_some((data[0] & 15) as u64))
+                if data[1] != target {
+                    return Ok(None);
+                }
+                return Ok(Some((data[0] & 15) as u64));
             }
             NodeType::SingleNopayload12 => {
-                return Ok(
-                    (data[2] == target).then_some(((data[0] as u64 & 15) << 8) | data[1] as u64)
-                )
+                if data[2] != target {
+                    return Ok(None);
+                }
+                return Ok(Some(((data[0] as u64 & 15) << 8) | data[1] as u64));
             }
             NodeType::Single8 | NodeType::Single16 => {
                 if data[1] != target {
@@ -396,7 +405,7 @@ impl<'a> NodeView<'a> {
             }
             kind if kind.is_sparse() => {
                 let count = data[1] as usize;
-                let Some(index) = data[2..2 + count].iter().position(|&b| b == target) else {
+                let Some(index) = sparse_index(&data[2..2 + count], target) else {
                     return Ok(None);
                 };
                 (index, 2 + count)
@@ -427,8 +436,24 @@ impl<'a> NodeView<'a> {
         } else {
             read_unsigned_be(data, base + index * width, width)?
         };
-        Ok((!self.kind.is_dense() || pointer != 0).then_some(pointer))
+        if self.kind.is_dense() && pointer == 0 {
+            return Ok(None);
+        }
+        Ok(Some(pointer))
     }
+}
+
+/// The position of `target` in a sparse node's transition bytes. A plain loop rather
+/// than `Iterator::position`, which Aeneas has no model for.
+fn sparse_index(transitions: &[u8], target: u8) -> Option<usize> {
+    let mut i = 0;
+    while i < transitions.len() {
+        if transitions[i] == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Read and decode a trie node header from raw bytes.

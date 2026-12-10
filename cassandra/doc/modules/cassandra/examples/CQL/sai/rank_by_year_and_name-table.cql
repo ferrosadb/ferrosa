@@ -6,12 +6,12 @@ DROP TABLE IF EXISTS cycling.rank_by_year_and_name;
 
 // tag::use_and_compositepk[]
 USE cycling;
-CREATE TABLE rank_by_year_and_name ( 
-  race_year int, 
-  race_name text, 
-  cyclist_name text, 
-  rank int, 
-  PRIMARY KEY ((race_year, race_name), rank) 
+CREATE TABLE rank_by_year_and_name (
+  race_year int,
+  race_name text,
+  cyclist_name text,
+  rank int,
+  PRIMARY KEY ((race_year, race_name), rank)
 );
 // end::use_and_compositepk[]
 
@@ -80,7 +80,7 @@ SELECT
   rank,
   cyclist_name AS name
 FROM cycling.rank_by_year_and_name
-WHERE "race_name"  = 'Tour of Japan - Stage 4 - Minami > Shinshu' 
+WHERE "race_name"  = 'Tour of Japan - Stage 4 - Minami > Shinshu'
   AND race_year = 2014;
 // end::sepstatementswithand[]
 
@@ -90,7 +90,7 @@ SELECT
   MIN(rank) AS best_rank,
   cyclist_name
 FROM cycling.rank_by_year_and_name
-WHERE "race_name" = 'Tour of Japan - Stage 4 - Minami > Shinshu' 
+WHERE "race_name" = 'Tour of Japan - Stage 4 - Minami > Shinshu'
   AND race_year = 2014;
 // end::columnalias[]
 CAPTURE OFF;
@@ -110,13 +110,13 @@ LIMIT 50000;
 // Query by partition
 CAPTURE 'select_all_from_rank_by_year_and_name_partition_limit.result';
 // tag::partlimit[]
-SELECT * 
-FROM cycling.rank_by_year_and_name 
+SELECT *
+FROM cycling.rank_by_year_and_name
 PER PARTITION LIMIT 2;
 // end::partlimit[]
 CAPTURE OFF;
 
-// Select rank - filter on a clustering column 
+// Select rank - filter on a clustering column
 CAPTURE 'select_all_from_rank_by_year_and_name_rank_1.result';
 // tag::selectrank[]
 SELECT *

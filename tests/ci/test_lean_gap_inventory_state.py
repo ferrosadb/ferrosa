@@ -405,7 +405,7 @@ class ModuleSweepRecording(unittest.TestCase):
         test = self
 
         def fake_measure(crate, crates, sample=False, on_row=None, prior=None,
-                         on_crate_level=None):
+                         on_crate_level=None, module_covered=False):
             test.measure_calls.append(crate)
             if on_crate_level is not None:
                 on_crate_level("killed")
@@ -469,6 +469,120 @@ class ModuleSweepRecording(unittest.TestCase):
         self.assertEqual(inv.main(), 0)
         self.assertEqual(self.state()["crates"][self.CRATE]["measurement"]["stage"], "aeneas",
                          "a measurement newer than this run's start must not be replaced")
+
+
+class StaleModuleRowsAreRemeasured(unittest.TestCase):
+    """Module rows resume an interrupted sweep of the same sources; they never outlive a change.
+
+    Until 2026-12-07 `main()` passed the crate's previous module rows to the sweep whatever its
+    fingerprint, and every concluded module was kept ("already aeneas, keeping it"). The 20
+    `ferrosa-sstable` modules in the baseline were therefore never re-measured, so growth in
+    that crate could not fail the ratchet. These tests run the real `measure` and
+    `measure_modules`; only the extraction itself is faked.
+    """
+
+    CRATE = "ferrosa-demo"
+    TC = {"charon": "c0ffee", "aeneas": "aenea5", "lean": "Lean (version 4.35.0)"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.gaps = root / "gaps"
+        self.gaps.mkdir()
+        crate_dir = root / "crate"
+        (crate_dir / "src").mkdir(parents=True)
+        (crate_dir / "src" / "lib.rs").write_text("pub mod alpha;\npub mod beta;\n")
+        (crate_dir / "src" / "alpha.rs").write_text("pub fn grown() {}\n")
+        (crate_dir / "src" / "beta.rs").write_text("")
+        (crate_dir / "Cargo.toml").write_text("[package]\nname = \"ferrosa-demo\"\n")
+        self.meta = {"packages": [{
+            "name": self.CRATE,
+            "manifest_path": str(crate_dir / "Cargo.toml"),
+            "targets": [{"kind": ["lib"]}],
+            "dependencies": [],
+        }]}
+        self.calls: list = []
+        self.whole_stage = "oom"
+        test = self
+
+        def fake_run_report(crate, prefix, budget, work_log, out=None):
+            test.calls.append(prefix)
+            if prefix is None:
+                return {"stage": test.whole_stage, "seconds": 5}
+            return {"stage": "aeneas", "translation_errors": 0, "lean_errors": 7,
+                    "sorry": 11, "seconds": 1}
+
+        patches = [
+            mock.patch.object(inv, "REPO", root),
+            mock.patch.object(inv, "GAPS", self.gaps),
+            mock.patch.object(inv, "STATE", self.gaps / "state.json"),
+            mock.patch.object(inv, "DAG_JSON", self.gaps / "dag.json"),
+            mock.patch.object(inv, "DAG_MD", self.gaps / "dag.md"),
+            mock.patch.object(inv, "metadata", lambda: self.meta),
+            mock.patch.object(inv, "toolchain", lambda: dict(self.TC)),
+            mock.patch.object(inv, "run_report", fake_run_report),
+            mock.patch.object(sys, "argv", ["lean_gap_inventory.py", "--only", self.CRATE]),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def current_fingerprint(self) -> str:
+        return inv.crate_fingerprint(self.CRATE, inv.lib_crates(self.meta), self.TC)
+
+    def seed(self, fingerprint: str, beta_stage: str = "aeneas") -> None:
+        old = {"stage": "aeneas", "translation_errors": 0, "lean_errors": 3, "sorry": 4,
+               "seconds": 9}
+        modules = {"alpha": dict(old), "beta": dict(old, stage=beta_stage)}
+        state = {"toolchain": self.TC, "crates": {self.CRATE: {
+            "fingerprint": fingerprint,
+            "measured_at": "2026-11-01T00:00:00+00:00",
+            "measurement": inv.coverage_row(modules, "oom"),
+        }}}
+        (self.gaps / "state.json").write_text(json.dumps(state))
+
+    def measurement(self) -> dict:
+        state = json.loads((self.gaps / "state.json").read_text())
+        return state["crates"][self.CRATE]["measurement"]
+
+    def test_rows_measured_under_other_sources_are_measured_again(self):
+        self.seed("fingerprint-of-older-sources")
+        self.assertEqual(inv.main(), 0)
+        self.assertEqual(self.calls, [None, "ferrosa_demo::alpha::*", "ferrosa_demo::beta::*"],
+                         "both modules must be re-extracted after the sources changed")
+        row = self.measurement()
+        self.assertEqual(row["stage"], "modules")
+        self.assertEqual(row["modules"]["alpha"]["lean_errors"], 7,
+                         "the fresh count replaces the stale one, so growth is visible")
+        self.assertEqual(row["modules"]["beta"]["lean_errors"], 7)
+
+    def test_a_crash_with_stale_rows_is_still_covered_module_by_module(self):
+        """A source change resets what may be reused, not how the crate is covered."""
+        self.seed("fingerprint-of-older-sources")
+        self.whole_stage = "aeneas-crash"
+        self.assertEqual(inv.main(), 0)
+        row = self.measurement()
+        self.assertEqual(row["stage"], "modules")
+        self.assertEqual(row["crate_level"], "aeneas-crash")
+        self.assertEqual(row["modules"]["alpha"]["lean_errors"], 7)
+
+    def test_an_interrupted_sweep_of_the_same_sources_resumes(self):
+        self.seed(self.current_fingerprint(), beta_stage="oom")
+        self.assertEqual(inv.main(), 0)
+        self.assertEqual(self.calls, [None, "ferrosa_demo::beta::*"],
+                         "alpha concluded under these exact sources, so only beta is redone")
+        row = self.measurement()
+        self.assertEqual(row["modules"]["alpha"]["lean_errors"], 3, "the resumed row is kept")
+        self.assertEqual(row["modules"]["beta"]["lean_errors"], 7)
+
+    def test_resumable_modules_matches_on_the_fingerprint_only(self):
+        rows = {"alpha": {"stage": "aeneas"}}
+        prev = {"fingerprint": "fp", "measurement": {"modules": rows}}
+        self.assertEqual(inv.resumable_modules(prev, "fp"), rows)
+        self.assertIsNone(inv.resumable_modules(prev, "other"))
+        self.assertIsNone(inv.resumable_modules({}, "fp"))
+        self.assertIsNone(inv.resumable_modules({"fingerprint": "fp", "measurement": {}}, "fp"))
 
 
 class ProjectToolchainIdentity(unittest.TestCase):

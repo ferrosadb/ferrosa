@@ -58,6 +58,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lean_gap_boundary as boundary  # noqa: E402  (a sibling script, not an installed package)
+import lean_gap_tracing_shim as shim  # noqa: E402  (a sibling script, not an installed package)
+
 REPO = Path(__file__).resolve().parent.parent
 CHARON = os.environ.get("CHARON", str(Path.home() / "src/aeneas/charon/bin/charon"))
 AENEAS = os.environ.get("AENEAS", str(Path.home() / "src/aeneas/src/_build/default/main.exe"))
@@ -66,10 +70,34 @@ GAPS = REPO / "specs/lean/gaps"
 # Generated items each crate carries, excluded from extraction (see exclusions()).
 EXCLUDES = Path(os.environ.get("LEAN_GAP_EXCLUDES", str(REPO / "specs/lean/excludes.txt")))
 
-# "Could not find: type name: X" / "unsupported: ..." -- aeneas prefixes each with [Error]
-RE_TRANSLATION = re.compile(r"^\[Error\].*?:\s*(.*)$", re.MULTILINE)
+# aeneas reports each item it could not translate ("Dynamic trait types are not supported yet",
+# "Could not find: type name: X", ...) on a line starting `[Error]`, coloured with ANSI escapes.
+RE_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+RE_TRANSLATION = re.compile(r"^\[Error\s*\]\s*(.*)$")
 RE_ERRORS_TOTAL = re.compile(r"Generated the partial file \(because of (\d+) errors, including (\d+) unique")
-RE_LEAN_ERROR = re.compile(r"^(.*?):(\d+):(\d+): error\(([^)]+)\): (.*)$")
+# The `(lean.kind)` tag is optional: Lean prints some errors untagged (an invalid `mutual`
+# block, for one). Requiring it dropped those errors from every count.
+RE_LEAN_ERROR = re.compile(r"^(.*?):(\d+):(\d+): error(?:\(([^)]+)\))?: (.*)$")
+RE_ANY_LEAN_ERROR = re.compile(r"^\S.*?: error(?:\([^)]*\))?: ")
+UNTAGGED = "lean.untagged"
+# Lean stops at 100 errors unless told otherwise. Ruling 4 (Ben, 2026-12-08): measure uncapped,
+# and treat output that still says the cap was hit as a failed measurement, not a count.
+RE_ERROR_CAP = re.compile(r"maximum number of errors \(\d+; from option `maxErrors`\) reached")
+
+
+def aeneas_command(llbc_path: Path, dest: Path) -> list[str]:
+    """`-filter-trait-methods`: an impl of a standard trait whose Lean model lacks some of its
+    methods (`Iterator` models `next`, `step_by`, `enumerate`, `take`) keeps only the modelled
+    ones as fields. Without it each extra method is a field that cannot exist, one Lean error
+    apiece. The method bodies are still extracted as definitions of their own and elaborated;
+    a trait with no model keeps every method."""
+    return [AENEAS, "-backend", "lean", "-filter-trait-methods", "-dest", str(dest),
+            str(llbc_path)]
+
+
+def lean_command(lean_file: Path) -> list[str]:
+    """The elaboration command: uncapped, so every error in the file is reported."""
+    return ["lake", "env", "lean", "-DmaxErrors=0", str(lean_file.resolve())]
 
 
 # Charon drives its own nightly miri sysroot, so it must not share a target directory with
@@ -142,8 +170,10 @@ def scope_available() -> bool:
 def killed_by_cap(returncode: int, cap: str | None) -> bool:
     """Whether a child was killed for exceeding the ceiling rather than failing on its own.
 
-    An over-cap scope SIGKILLs its whole tree, so the direct child here is the killed
-    `systemd-run` and no error text survives. 137 is the only signal left, and it only means this
+    `bounded()` sets OOMPolicy=kill, so an over-cap scope SIGKILLs its whole tree and the direct
+    child here is the killed `systemd-run`; no error text survives. Without that policy only the
+    largest process dies, and a parent that outlives it (charon over its rustc driver, lake over
+    lean) exits with its own error code, which reads as a translator failure. 137 is the only signal left, and it only means this
     when a ceiling was actually in force.
     """
     return bool(cap) and returncode in (137, -9)
@@ -183,9 +213,17 @@ def bounded(cmd: list[str]) -> list[str]:
                   file=sys.stderr, flush=True)
             _WARNED_UNBOUNDED = True
         return cmd
+    # OOMPolicy=kill: the kernel's cgroup OOM killer takes one process, the largest. For charon
+    # that is the rustc driver two levels down. Under a scope's default policy (`stop`) the
+    # survivors then get SIGTERM, or exit on their own first, so the direct child ends in 143 or
+    # its own error code -- "no .llbc produced", recorded as a charon failure, which concludes the
+    # crate and skips the module sweep an `oom` gets. ferrosa-storage was misread that way on
+    # 2026-12-07. With kill, systemd SIGKILLs the whole scope on the first OOM kill, so the direct
+    # child ends in 137 and `killed_by_cap` attributes it.
     return ["systemd-run", "--user", "--scope", "--quiet",
             "-p", f"MemoryMax={cap}",
             "-p", f"MemorySwapMax={mem_swap_cap()}",
+            "-p", "OOMPolicy=kill",
             "--", *cmd]
 
 
@@ -277,8 +315,11 @@ def crate_dir_for(crate: str) -> Path | None:
     """
     global _CRATE_DIRS
     if _CRATE_DIRS is None:
-        meta = json.loads(run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
-                              cwd=REPO).stdout)
+        proc = run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=REPO)
+        if proc.returncode != 0:
+            raise RuntimeError(f"cargo metadata failed (exit {proc.returncode}): "
+                               f"{proc.stderr.strip()[-400:]}")
+        meta = json.loads(proc.stdout)
         _CRATE_DIRS = {p["name"]: Path(p["manifest_path"]).parent for p in meta["packages"]}
     found = _CRATE_DIRS.get(crate)
     if found is not None and found.is_dir():
@@ -320,6 +361,38 @@ def exclusions(crate: str, path: Path | None = None) -> list[str]:
     return found
 
 
+CHARON_LOG_LIMIT = 4000
+# Lines that say why charon failed. They come before the rustc command line charon prints
+# on failure, and that one line can be longer than the whole limit.
+CHARON_REASON = re.compile(r"error|failed to parse|panicked", re.IGNORECASE)
+
+
+def charon_log(stdout: str, stderr: str) -> str:
+    """What a failed charon run's record keeps: the lines naming the failure, then the tail.
+
+    The last CHARON_LOG_LIMIT characters alone are usually the rustc command line, which
+    names no reason at all.
+    """
+    full = "\n".join(part for part in (stdout.rstrip("\n"), stderr) if part)
+    if len(full) <= CHARON_LOG_LIMIT:
+        return full
+    reasons = "\n".join(line[:500] for line in full.splitlines() if CHARON_REASON.search(line))
+    reasons = reasons[:CHARON_LOG_LIMIT // 2]
+    tail_room = CHARON_LOG_LIMIT - len(reasons) - len("\n...\n")
+    return f"{reasons}\n...\n{full[-tail_room:]}"
+
+
+def check_start_from(prefix: str) -> None:
+    """Reject a `--start-from` pattern charon cannot parse, before running it.
+
+    charon only warns about an unparsable pattern and then fails to compile, which the record
+    would report as a charon failure with no reason. A Rust path separates with `::`.
+    """
+    if re.search(r"(?<!:):(?!:)", prefix):
+        raise ValueError(f"--prefix {prefix!r} is not a Rust path; write "
+                         f"{re.sub(r'(?<!:):(?!:)', '::', prefix)!r}")
+
+
 def charon_cmd(crate: str, prefix: str, exclude: list[str]) -> list[str]:
     cmd = [CHARON, "cargo", "--preset=aeneas", "--start-from", prefix]
     for pattern in exclude:
@@ -337,10 +410,39 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
     # was requested.
     applied, configured = ceiling_in_force(), mem_cap()
 
+    lock = REPO / "Cargo.lock"
+    try:
+        tracing = shim.locked_tracing_version(lock.read_text())
+        real = shim.real_tracing_dir(tracing, work)
+        if real is None:
+            fetched = run(shim.fetch_cmd(), cwd=REPO)
+            if fetched.returncode != 0:
+                return {"stage": "tracing-shim", "error": "cargo fetch failed",
+                        "log": charon_log(fetched.stdout or "", fetched.stderr or "")}
+            real = shim.real_tracing_dir(tracing, work)
+        if real is None:
+            raise shim.ShimError(f"tracing shim: cargo fetch left no source for tracing {tracing}")
+        real = shim.safe_path(real)
+        shim_dir = shim.safe_path(shim.write_shim(work / "tracing-shim", tracing, real))
+    except shim.ShimError as err:
+        return {"stage": "tracing-shim", "error": str(err)}
+
     CHARON_TARGET.mkdir(parents=True, exist_ok=True)
     started = time.time()
-    charon = run(charon_cmd(crate, prefix, exclusions(crate)),
-                 cwd=crate_dir, env={"CARGO_TARGET_DIR": str(CHARON_TARGET)})
+    # The shim is patched in for this one charon run and the lock put back after it, however
+    # the run ends. See scripts/lean_gap_tracing_shim.py.
+    with shim.lock_restored(lock):
+        relock = run(shim.update_cmd(shim_dir, tracing), cwd=REPO)
+        if relock.returncode != 0:
+            return {"stage": "tracing-shim", "error": "cargo could not lock tracing to the shim",
+                    "log": charon_log(relock.stdout or "", relock.stderr or "")}
+        charon = run(charon_cmd(crate, prefix, exclusions(crate)) + shim.cargo_args(shim_dir),
+                     cwd=crate_dir, env={"CARGO_TARGET_DIR": str(CHARON_TARGET)})
+        try:
+            shim.check_applied(lock.read_text(), tracing)
+            unpatched = None
+        except shim.ShimError as err:
+            unpatched = str(err)
     stage, why = death_stage("charon", charon.returncode, applied, configured)
     if stage:
         # charon died of memory. That is not a translator error and not a timeout: it is this
@@ -360,26 +462,28 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
                 llbc_path, newest = cand, m
     if llbc_path is None:
         return {"stage": "charon", "error": "no .llbc produced",
-                "log": ((charon.stdout or "") + (charon.stderr or ""))[-4000:]}
+                "log": charon_log(charon.stdout or "", charon.stderr or "")}
+    if unpatched:
+        # An llbc built against real tracing measures different code. Never record it.
+        return {"stage": "tracing-shim", "error": unpatched,
+                "log": charon_log(charon.stdout or "", charon.stderr or "")}
 
     t_aeneas = time.time() - 1
-    aeneas = run([AENEAS, "-backend", "lean", "-dest", str(work), str(llbc_path)], cwd=crate_dir)
+    aeneas = run(aeneas_command(llbc_path, work), cwd=crate_dir)
     stage, why = death_stage("aeneas", aeneas.returncode, applied, configured)
     if stage:
         return {"stage": stage, "memory_max": configured, "memory_in_force": applied,
                 "llbc": str(llbc_path), "error": why}
     raw = (aeneas.stdout or "") + (aeneas.stderr or "")
-    out = "\n".join(l for l in raw.splitlines() if not l.lstrip().startswith(("Applied", "[", "|")))
-    out = "\n".join(l for l in out.splitlines() if "prepasses" not in l and "\r" not in l)
 
     # A crash is not a translation error: aeneas dies with an uncaught exception and writes
     # nothing, usually a tool bug rather than an unsupported construct. Keep the frames.
     if "Fatal error: exception" in raw:
         lines = raw.splitlines()
-        idx = next(i for i, l in enumerate(lines) if "Fatal error: exception" in l)
+        idx = next(i for i, line in enumerate(lines) if "Fatal error: exception" in line)
         return {"stage": "aeneas-crash",
                 "error": lines[idx].strip(),
-                "trace": [l.strip() for l in lines[idx:idx + 8]][:8],
+                "trace": [line.strip() for line in lines[idx:idx + 8]][:8],
                 "llbc": str(llbc_path),
                 "log": "\n".join(lines[-40:])}
 
@@ -392,39 +496,148 @@ def extract(crate: str, prefix: str, work: Path) -> dict:
                 "log": "\n".join(raw.splitlines()[-40:])}
     lean_files.sort(key=lambda f: f.stat().st_mtime)
 
-    totals = RE_ERRORS_TOTAL.search(out)
-    translation = [m.strip() for m in RE_TRANSLATION.findall(out)]
     return {
         "stage": "aeneas",
         "llbc": str(llbc_path),
         "lean": str(lean_files[0]),
-        "translation_errors": len(translation),
-        "translation_unique_reported": int(totals.group(2)) if totals else None,
-        "translation_messages": translation[:200],
+        **translation_fields(raw),
         "aeneas_exit": aeneas.returncode,
+        "tracing_shim": shim.describe(tracing),
     }
 
 
-def elaborate(lean_file: Path) -> dict:
-    """Compile the generated module against the Aeneas Lean library."""
-    res = run(["lake", "env", "lean", str(lean_file.resolve())], cwd=Path(LEAN_PKG),
+def translation_fields(raw: str) -> dict:
+    """The record's translation-error fields. Every message is kept: a re-pin matches each one's
+    `Source:` against the holes the new pin prints, so a truncated list would turn accounted
+    holes into new ones."""
+    translation, unique = aeneas_errors(raw)
+    return {"translation_errors": len(translation),
+            "translation_unique_reported": unique,
+            "translation_messages": translation}
+
+
+def aeneas_errors(raw: str) -> tuple[list[str], int | None]:
+    """(one message per `[Error]` line, aeneas's own count of unique errors) from its output.
+
+    Each message carries the `Source:` line that follows it, which names the Rust item. Until
+    2026-12-08 every line starting with `[` was filtered out *before* this match, and the
+    lines are ANSI-coloured besides, so the class read 0 on every crate (t_e182afd6).
+    """
+    lines = [RE_ANSI.sub("", line) for line in raw.splitlines()]
+    messages: list[str] = []
+    for i, line in enumerate(lines):
+        m = RE_TRANSLATION.match(line)
+        if not m:
+            continue
+        source = next((nxt.strip() for nxt in lines[i + 1:i + 4]
+                       if nxt.strip().startswith("Source:")), "")
+        messages.append(f"{m.group(1).strip()} | {source}" if source else m.group(1).strip())
+    totals = RE_ERRORS_TOTAL.search("\n".join(lines))
+    return messages, int(totals.group(2)) if totals else None
+
+
+RE_NAMED_DECL = re.compile(r"^declaration `([^`]+)`")
+
+
+def error_owner(message: str, lines: list[str], line: int, crate_lib: str | None) -> str:
+    """The declaration an error belongs to. Lean names it in some messages ("declaration `X`
+    contains universe level metavariables"), and reports those at a position that may already
+    be the next declaration's; the name wins over the position."""
+    m = RE_NAMED_DECL.match(message)
+    if m:
+        name = m.group(1)
+        prefix = f"{crate_lib}." if crate_lib else ""
+        return name[len(prefix):] if prefix and name.startswith(prefix) else name
+    return boundary.owner(lines, line)
+
+
+def lean_errors(out: str, lines: list[str], crate_lib: str | None = None) -> list[dict]:
+    """Every error in Lean's output, tagged or not. `lines` is the Lean source, for `decl`;
+    `crate_lib`, the namespace Lean prefixes to the crate's own names.
+
+    Raises ValueError on an error line this parser cannot read: a format change must not turn
+    into a lower count."""
+    if RE_ERROR_CAP.search(out):
+        raise ValueError("Lean stopped at its error cap; the counts would be truncated")
+    errors = []
+    for line in out.splitlines():
+        m = RE_LEAN_ERROR.match(line)
+        if not m:
+            if RE_ANY_LEAN_ERROR.match(line):
+                raise ValueError(f"unparsed Lean error line: {line[:200]}")
+            continue
+        # `decl` lets a re-pin see that an error became a `sorry` in the same declaration.
+        errors.append({"location": f"{Path(m.group(1)).name}:{m.group(2)}:{m.group(3)}",
+                       "kind": m.group(4) or UNTAGGED, "message": m.group(5)[:300],
+                       "decl": error_owner(m.group(5), lines, int(m.group(2)), crate_lib)})
+    return errors
+
+
+def elaborate(lean_file: Path, crate_lib: str) -> dict:
+    """Compile the generated module against the Aeneas Lean library.
+
+    `crate_lib` is the measured crate's Rust name: a `sorry` stub for any other crate's item is
+    an `external_stubs` entry, not one of the crate's own `sorry_names` (ruling 2, 2026-12-08).
+    """
+    res = run(lean_command(lean_file), cwd=Path(LEAN_PKG),
               timeout=1800)
     stage, why = death_stage("elaboration", res.returncode, ceiling_in_force(), mem_cap())
     if stage:
         return {"stage": stage, "memory_max": mem_cap(), "lean_errors": None,
                 "sorry_declarations": None, "compiled": False, "error": why}
     out = (res.stdout or "") + (res.stderr or "")
-    errors = []
-    for line in out.splitlines():
-        m = RE_LEAN_ERROR.match(line)
-        if m:
-            errors.append({"location": f"{Path(m.group(1)).name}:{m.group(2)}:{m.group(3)}",
-                           "kind": m.group(4), "message": m.group(5)[:300]})
+    lines = lean_file.read_text().splitlines()
+    try:
+        errors = lean_errors(out, lines, crate_lib)
+    except ValueError as err:
+        return {"stage": "elaboration", "lean_errors": None, "sorry_declarations": None,
+                "compiled": False, "error": str(err)}
     warns = out.count("declaration uses `sorry`")
+    text = lean_file.read_text()
+    # Names, not only counts: a re-pin has to show which `sorry` became a boundary model
+    # and which was closed (see scripts/lean_gap_boundary.py).
+    sorry_names, external = boundary.split_sorry_owners(text, out, crate_lib)
+    if len(sorry_names) + len(external) != warns:
+        return {"stage": "elaboration", "lean_errors": None, "sorry_declarations": None,
+                "compiled": False,
+                "error": f"{warns} sorry warnings but {len(sorry_names) + len(external)} were "
+                         f"attributed; "
+                         f"the warning format changed"}
+    try:
+        manifest = boundary.load_manifest(Path(LEAN_PKG))
+    except ValueError as err:
+        return {"stage": "boundary-manifest", "lean_errors": None, "sorry_declarations": None,
+                "compiled": False, "error": str(err)}
     # [lake] exits non-zero on warnings in some configurations; the errors themselves are the
     # verdict, so do not let the exit status override a clean parse.
-    return {"lean_errors": len(errors), "errors": errors[:200], "sorry_declarations": warns,
+    # Every error, not the first 200: the ratchet's classes are counted from this list, so a
+    # truncated list gave every Lean class a ceiling it could grow past unseen.
+    return {"lean_errors": len(errors), "errors": errors,
+            "sorry_declarations": len(sorry_names), "sorry_names": sorry_names,
+            "sorry_sources": boundary.sorry_sources(text, out),
+            "error_dependents": boundary.error_dependents(
+                text, {str(e["decl"]) for e in errors}),
+            "external_stubs": external,
+            "boundary_models": boundary.referenced(text, manifest) if manifest else [],
+            # None says this Aeneas declares no boundary models, so zero is the real count.
+            "boundary_manifest": str(Path(LEAN_PKG) / boundary.MANIFEST) if manifest else None,
             "compiled": not errors}
+
+
+def remove_work(work: Path, keep: bool) -> None:
+    """Remove the work directory, or say where it was kept. A failed removal is reported, not
+    raised: the measurement is already done, and only disk space is lost."""
+    if keep:
+        print(f"kept {work}", file=sys.stderr)
+        return
+
+    def report(path: str, exc: BaseException) -> None:
+        print(f"warning: could not remove {path}: {exc}", file=sys.stderr)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(work, onexc=lambda _f, path, exc: report(path, exc))
+    else:   # onexc is 3.12+; onerror is deprecated there
+        shutil.rmtree(work, onerror=lambda _f, path, info: report(path, info[1]))
 
 
 def main() -> int:
@@ -434,10 +647,16 @@ def main() -> int:
     ap.add_argument("--out", default=None,
                     help="record path (default specs/lean/gaps/<crate>.json); a per-module run "
                          "passes its own path so sibling modules do not overwrite each other")
+    ap.add_argument("--keep", action="store_true",
+                    help="keep the work directory (llbc and Lean output) and print its path")
     args = ap.parse_args()
 
     crate = args.crate
     prefix = args.prefix or crate.replace("-", "_") + "::*"
+    try:
+        check_start_from(prefix)
+    except ValueError as err:
+        ap.error(str(err))
     work = Path(tempfile.mkdtemp(prefix=f"leangap-{crate}-"))
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
@@ -446,11 +665,11 @@ def main() -> int:
         with single_extraction():
             rec = extract(crate, prefix, work)
             if rec.get("lean"):
-                rec.update(elaborate(Path(rec["lean"])))
+                rec.update(elaborate(Path(rec["lean"]), crate.replace("-", "_")))
             elif "error" not in rec:
                 rec["error"] = "no Lean file to elaborate"
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        remove_work(work, args.keep)
 
     rec.update({"crate": crate, "prefix": prefix, "generated_at": started,
                 "memory_max": mem_cap(),
@@ -463,6 +682,7 @@ def main() -> int:
     ok = rec.get("compiled", False)
     print(f"{crate}: translation_errors={rec.get('translation_errors', '?')} "
           f"lean_errors={rec.get('lean_errors', '?')} sorry={rec.get('sorry_declarations', '?')} "
+          f"boundary={len(rec['boundary_models']) if 'boundary_models' in rec else '?'} "
           f"-> {'OK' if ok else 'GAPS'}  ({out})")
     if rec.get("error"):
         print("  " + str(rec["error"])[:400])

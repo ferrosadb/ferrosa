@@ -99,7 +99,10 @@ fn lookup_with<T>(
         let bytes = buf
             .get(header.payload_position..end)
             .ok_or_else(|| Error::InvalidData("payload extends beyond buffer".into()))?;
-        return found(header.payload_bits, bytes).map(Some);
+        return match found(header.payload_bits, bytes) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) => Err(error),
+        };
     }
 }
 
@@ -110,7 +113,11 @@ pub fn lookup_payload(
     root_pos: u64,
     key: &[u8],
 ) -> Result<Option<(Option<u8>, i64)>> {
-    lookup_with(reader, root_pos, key, decode_payload)
+    // A closure, not the bare fn item: Aeneas cannot pass a fn item as an `FnOnce`
+    // value ("Unimplemented"), which left this function extracted as `sorry`.
+    lookup_with(reader, root_pos, key, |payload_pb, bytes| {
+        decode_payload(payload_pb, bytes)
+    })
 }
 
 #[cfg(test)]

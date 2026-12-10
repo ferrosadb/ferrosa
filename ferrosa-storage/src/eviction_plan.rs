@@ -97,6 +97,76 @@ pub(crate) fn order_for_eviction(
     order
 }
 
+/// Filters `cold` (already ordered, first-to-evict first) down to the
+/// candidates whose objects are CONFIRMED present in the object store.
+///
+/// Local disk is a cache over the object store, so a generation may only be
+/// evicted once its objects are durable remotely. The manifest and the
+/// pending-upload log are local and losable: a generation whose upload FAILED
+/// (S3 403/network) is still manifest-listed, still has a local `Data.db`,
+/// is no longer pending, and would otherwise be evicted — deleting its only
+/// durable copy. That is the 2026-10-07 shape, where a node then refused to
+/// start because 19 evicted generations were neither local nor resolvable
+/// from the store.
+///
+/// `confirm(key)` HEADs one object and returns `Ok(())` iff it is present.
+/// It returns `Err(message)` for a missing object OR an unconfirmable HEAD
+/// (permission denied, timeout): both mean "cannot prove durability", so the
+/// candidate is KEPT and named in the returned report. Any error is treated
+/// as a reason not to evict, never as permission to evict.
+pub(crate) fn evictable_confirming_store<F>(
+    cold: &[EvictionCandidate],
+    prefix: &str,
+    mut confirm: F,
+) -> (Vec<EvictionCandidate>, Vec<String>)
+where
+    F: FnMut(&object_store::path::Path) -> Result<(), String>,
+{
+    let mut kept = Vec::with_capacity(cold.len());
+    let mut unconfirmed = Vec::new();
+    for candidate in cold {
+        let hex = crate::upload::manager::hex_prefix_for(&candidate.sstable_id);
+        let dir = if candidate.table_dir.join(&candidate.sstable_id).is_dir() {
+            candidate.table_dir.join(&candidate.sstable_id)
+        } else {
+            candidate.table_dir.clone()
+        };
+        let mut missing = Vec::new();
+        for component in crate::flush::REQUIRED_SSTABLE_COMPONENTS {
+            // The generation holds this component locally, so it must be
+            // confirmed durable remotely; a component it never held is not a
+            // reason to withhold the eviction.
+            if !dir
+                .join(format!("{}-{component}", candidate.sstable_id))
+                .exists()
+            {
+                continue;
+            }
+            let key = crate::upload::manager::sstable_object_key(
+                prefix,
+                &hex,
+                &candidate.table,
+                &candidate.sstable_id,
+                component,
+            );
+            if let Err(e) = confirm(&key) {
+                missing.push(format!("{component}: {e}"));
+            }
+        }
+        if missing.is_empty() {
+            kept.push(candidate.clone());
+        } else {
+            unconfirmed.push(format!(
+                "{} generation {}: {}",
+                candidate.table,
+                candidate.sstable_id,
+                missing.join("; ")
+            ));
+        }
+    }
+    (kept, unconfirmed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +293,109 @@ mod tests {
 
         assert!(order.cold.is_empty());
         assert_eq!(order.hot_bytes, 1);
+    }
+
+    /// Build a candidate whose generation holds the four required components
+    /// locally, in a real tempdir so the local-component check is exercised.
+    fn local_candidate(dir: &std::path::Path, table: &str, id: &str) -> EvictionCandidate {
+        let table_dir = dir.join("sstables").join(table);
+        std::fs::create_dir_all(&table_dir).unwrap();
+        for component in ["Data.db", "Partitions.db", "Rows.db", "Filter.db"] {
+            std::fs::write(table_dir.join(format!("{id}-{component}")), b"x").unwrap();
+        }
+        EvictionCandidate {
+            table: table.to_string(),
+            sstable_id: id.to_string(),
+            table_dir,
+            size: 4,
+            last_modified: at(1),
+        }
+    }
+
+    /// The 2026-10-07 defect: a manifest-listed, no-longer-pending generation
+    /// whose objects are ABSENT from the store must not be evicted — eviction
+    /// would delete its only durable copy.
+    #[test]
+    fn a_generation_absent_from_the_store_is_not_evictable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cold = vec![local_candidate(dir.path(), "ks.t", "1")];
+
+        // The store holds nothing: every HEAD is NotFound.
+        let (evictable, unconfirmed) =
+            evictable_confirming_store(&cold, "pfx", |_key| Err("NotFound".to_string()));
+
+        assert!(
+            evictable.is_empty(),
+            "a generation whose object is absent must never be evicted"
+        );
+        assert_eq!(unconfirmed.len(), 1, "and it is reported as unconfirmed");
+        assert!(
+            unconfirmed[0].contains("ks.t generation 1"),
+            "{}",
+            unconfirmed[0]
+        );
+    }
+
+    /// The same candidate WITH its objects present IS evictable.
+    #[test]
+    fn a_generation_present_in_the_store_is_evictable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cold = vec![local_candidate(dir.path(), "ks.t", "1")];
+
+        let (evictable, unconfirmed) = evictable_confirming_store(&cold, "pfx", |_key| Ok(()));
+
+        assert_eq!(evictable.len(), 1, "a confirmed generation is evictable");
+        assert_eq!(evictable[0].sstable_id, "1");
+        assert!(unconfirmed.is_empty());
+    }
+
+    /// Only the candidates crossing the limit are HEADed, and one unconfirmable
+    /// candidate does not withhold the eviction of a confirmed one.
+    #[test]
+    fn only_the_unconfirmed_candidate_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let cold = vec![
+            local_candidate(dir.path(), "ks.t", "1"),
+            local_candidate(dir.path(), "ks.t", "2"),
+        ];
+
+        // gen 1 present, gen 2 gone.
+        let (evictable, unconfirmed) = evictable_confirming_store(&cold, "pfx", |key| {
+            if key.as_ref().contains("/1/") {
+                Ok(())
+            } else {
+                Err("NotFound".to_string())
+            }
+        });
+
+        assert_eq!(
+            evictable
+                .iter()
+                .map(|c| c.sstable_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1"]
+        );
+        assert_eq!(unconfirmed.len(), 1);
+        assert!(unconfirmed[0].contains("generation 2"));
+    }
+
+    /// A HEAD that errors for a reason other than absence (permission denied,
+    /// timeout) is not proof of durability either: keep the local copy.
+    #[test]
+    fn an_unconfirmable_head_keeps_the_local_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cold = vec![local_candidate(dir.path(), "ks.t", "1")];
+
+        let (evictable, unconfirmed) = evictable_confirming_store(&cold, "pfx", |_key| {
+            Err("Permission denied (os error 13)".to_string())
+        });
+
+        assert!(evictable.is_empty(), "an unconfirmable HEAD must not evict");
+        assert_eq!(unconfirmed.len(), 1);
+        assert!(
+            unconfirmed[0].contains("Permission denied"),
+            "{}",
+            unconfirmed[0]
+        );
     }
 }

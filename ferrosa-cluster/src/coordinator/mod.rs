@@ -325,7 +325,20 @@ impl RpcHandler for MutationForwardHandler {
             Message::MutationForward(b) => b,
             _ => return None,
         };
-        let mutation = decode_mutation(&body).ok()?;
+        let mutation = match decode_mutation(&body) {
+            Ok(mutation) => mutation,
+            Err(e) => {
+                // No ACK: the coordinator counts this replica as failed and
+                // hints it. The decode error used to be discarded.
+                metrics::inc_inbound_mutation_failure();
+                tracing::warn!(
+                    %e,
+                    bytes = body.len(),
+                    "MutationForward body did not decode — not sending ACK"
+                );
+                return None;
+            }
+        };
         let row_count = mutation.rows.len();
         metrics::inc_inbound_mutation_forward(row_count);
         let table_id = TableId::new(&mutation.keyspace, &mutation.table);

@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS cycling.race_starts (
   rnumbers FROZEN<LIST<int>>
 );
 // end::frozenlist[]
-    
+
 // View created table
 DESCRIBE TABLE cycling.race_starts;
 

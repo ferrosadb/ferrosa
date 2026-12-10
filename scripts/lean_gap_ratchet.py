@@ -21,12 +21,38 @@ Three rules, and the reasons they are rules rather than heuristics:
   The check is on the *tree* as well as the commit, so a merge commit whose tree is the
   pinned tree is accepted (a rebase that changed nothing did not change the toolchain).
 
+Classes that are not Lean errors
+  sorry.declaration   a declaration of the measured crate that elaborates only with `sorry`.
+  boundary.model      an item modelled opaquely on purpose (lean_gap_boundary.py); never proven.
+  external.stub       a `sorry` stub aeneas emitted for ANOTHER crate's item that the measured
+                      code calls (core, alloc, a dependency, another Ferrosa crate); never proven.
+  translation.error   an item aeneas could not translate (`[Error]` in its output).
+
+Re-pin rulings (Ben, 2026-12-08, at the re-pin to fork main)
+  1. translation.error is counted (it read 0 until then: the report dropped those lines,
+     t_e182afd6). At a re-pin its ceiling is the count measured under the OLD pin on the
+     same tree, never the baseline's; after the re-pin it ratchets like any other class.
+  2. external.stub is its own class with its own per-crate ceiling, recorded at the re-pin
+     and gated by `check` from then on. The measured crate's own `sorry` names still may not
+     grow across a re-pin.
+  3. A boundary model that replaces a Lean error (its name appears in an old-pin error)
+     counts like an error that became a `sorry`. The boundary class stays separate.
+  4. Lean elaborates uncapped (`-DmaxErrors=0`); it used to stop at 100 errors, so a large
+     crate was measured only up to its hundredth error (ferrosa-graph: line 12,774 of 162,126)
+     and errors Lean prints with no `(kind)` tag were not counted at all (now
+     `lean.untagged`). At a re-pin every class's ceiling is the old pin's uncapped count on
+     the same tree, never the baseline's; growth beyond it fails (t_54993935).
+  A re-pin is `update --old-pin-inventory <the same tree measured under the old pin>`; see
+  repin_gate().
+
 Usage
   lean_gap_ratchet.py check                 # gate: fail on growth, note shrinkage
   lean_gap_ratchet.py update                # rewrite the baseline from the records
   lean_gap_ratchet.py update --accept-growth  # rewrite it even though a class grew
   lean_gap_ratchet.py list-crates           # the crates the baseline gates, space separated
   lean_gap_ratchet.py show                  # what the baseline holds
+  lean_gap_ratchet.py update --old-pin-inventory DIR   # a re-pin (see the rulings above)
+  lean_gap_ratchet.py repin-diff --old-pin-inventory DIR  # the same accounting, no write
 
 Environment
   AENEAS_SRC   checkout the aeneas binary was built from (default ~/src/aeneas)
@@ -69,6 +95,37 @@ CONCLUDED = ("aeneas", "compiled", "aeneas-crash")
 # ---------------------------------------------------------------- inventory -> classes
 
 
+TRANSLATION = "translation.error"
+EXTERNAL = "external.stub"
+# Instance key, not a class: identifiers a Lean error could not resolve (`Unknown identifier `x``).
+ERROR_IDENT = "error.ident"
+RE_ERROR_IDENT = re.compile(r"(?:Unknown (?:identifier|constant)|does not contain) `([^`]+)`")
+
+# Instance key, not a class: the declarations that hold a Lean error.
+ERROR_OWNER = "error.owner"
+
+# Instance keys, not classes: the Rust span (`file:first-last`) of each translation error, and
+# `name@file:first-last` for each `sorry` whose doc comment has one. A re-pin uses them to see a
+# hole standing where the old pin had a translation error.
+TRANSLATION_SPAN = "translation.span"
+SORRY_SOURCE = "sorry.source"
+RE_MESSAGE_SPAN = re.compile(r"Source: '([^']+)', lines (\d+):\d+-(\d+):\d+")
+
+# Instance key, not a class: `name->failed` for each declaration whose text names a declaration
+# that has a Lean error (boundary.error_dependents). A re-pin uses it to see a hole that stood on
+# a failed declaration before.
+ERROR_DEPENDENT = "error.dependent"
+
+
+def parse_span(span: str) -> tuple[str, int, int] | None:
+    """`file:first-last` as (file, first, last), or None."""
+    path, _, lines = span.rpartition(":")
+    first, _, last = lines.partition("-")
+    if not path or not first.isdigit() or not last.isdigit():
+        return None
+    return path, int(first), int(last)
+
+
 def crash_class(record: dict) -> str:
     """The exception a translator crash died of, as a class.
 
@@ -95,16 +152,53 @@ def classes_of(record: dict) -> tuple[dict[str, int], dict[str, list[str]]]:
         counts[kind] = counts.get(kind, 0) + 1
         loc = err.get("location") or "?"
         where.setdefault(kind, []).append(loc)
+        # Not a class (no count): the declarations that hold an error, so a re-pin can tell a
+        # `sorry` that replaced an error from one that is new (unit_moves).
+        if err.get("decl"):
+            where.setdefault(ERROR_OWNER, []).append(str(err["decl"]))
+        # Not a class either: the identifiers an error could not resolve, so a re-pin can tell a
+        # boundary model that replaced an error from one that lowers a proof (ruling 3).
+        for ident in RE_ERROR_IDENT.findall(str(err.get("message") or "")):
+            where.setdefault(ERROR_IDENT, []).append(ident)
+    for name, failed in (record.get("error_dependents") or {}).items():
+        where.setdefault(ERROR_DEPENDENT, []).extend(f"{name}->{dep}" for dep in failed)
 
     transl = record.get("translation_errors") or 0
     if transl:
-        counts["translation.error"] = counts.get("translation.error", 0) + transl
-        where.setdefault("translation.error", []).extend(
+        counts[TRANSLATION] = counts.get(TRANSLATION, 0) + transl
+        where.setdefault(TRANSLATION, []).extend(
             str(m)[:160] for m in (record.get("translation_messages") or [])[:transl])
+        for m in record.get("translation_messages") or []:
+            span = RE_MESSAGE_SPAN.search(str(m))
+            if span:
+                where.setdefault(TRANSLATION_SPAN, []).append(
+                    f"{span.group(1)}:{span.group(2)}-{span.group(3)}")
 
     sorry = record.get("sorry_declarations") or 0
     if sorry:
         counts["sorry.declaration"] = sorry
+        # The declarations' names, so a re-pin can say which `sorry` became a boundary
+        # model and which was closed (repin_diff).
+        if record.get("sorry_names"):
+            where["sorry.declaration"] = [str(n) for n in record["sorry_names"]]
+        for name, span in (record.get("sorry_sources") or {}).items():
+            where.setdefault(SORRY_SOURCE, []).append(f"{name}@{span}")
+
+    # Boundary models are opaque by design: counted, gated, and never a closed `sorry`.
+    models = record.get("boundary_models")
+    boundary = len(models) if models is not None else (record.get("boundary") or 0)
+    if boundary:
+        counts["boundary.model"] = boundary
+        if models:
+            where["boundary.model"] = [str(n) for n in models]
+
+    # Stubs aeneas emits for other crates' items (ruling 2): counted, gated, never proven.
+    stubs = record.get("external_stubs")
+    external = len(stubs) if stubs is not None else (record.get("external") or 0)
+    if external:
+        counts[EXTERNAL] = external
+        if stubs:
+            where[EXTERNAL] = [str(n) for n in stubs]
 
     stage = record.get("stage")
     if stage == "aeneas-crash":
@@ -174,15 +268,16 @@ def merge_record(row: dict, path: Path) -> dict:
         detail = {}
     same_run = bool(detail) and detail.get("lean_errors") == meas.get("lean_errors")
     rec = dict(detail) if same_run else {}
-    for key in ("stage", "translation_errors", "lean_errors", "seconds"):
+    for key in ("stage", "translation_errors", "lean_errors", "boundary", "external", "seconds"):
         if key in meas:
             rec[key] = meas[key]
     # `state.json` names the hole count `sorry`; the record names it `sorry_declarations`.
     if meas.get("sorry") is not None:
         rec["sorry_declarations"] = meas["sorry"]
     if not same_run:
-        rec.pop("errors", None)
-        rec.pop("translation_messages", None)
+        for key in ("errors", "translation_messages", "sorry_names", "sorry_sources",
+                    "error_dependents", "boundary_models", "external_stubs"):
+            rec.pop(key, None)
     return rec
 
 
@@ -213,11 +308,12 @@ def read_records(inventory: Path) -> dict[str, dict]:
             entry = crate_entry(merged)
             # A count with no error list must still be ratcheted: an unclassified total that
             # grew is exactly the silent growth this gate exists to stop.
-            if (merged.get("lean_errors") or 0) > sum(entry["classes"].values()):
-                missing = merged["lean_errors"] - sum(
-                    n for k, n in entry["classes"].items() if k.startswith("lean."))
-                if missing > 0:
-                    entry["classes"]["lean.unclassified"] = missing
+            # Only the Lean classes measure the same thing as `lean_errors`: comparing against
+            # every class let a large sorry or translation count hide hundreds of missing errors.
+            missing = (merged.get("lean_errors") or 0) - sum(
+                n for k, n in entry["classes"].items() if k.startswith("lean."))
+            if missing > 0:
+                entry["classes"]["lean.unclassified"] = missing
         entry["measured_at"] = row.get("measured_at")
         entry["fingerprint"] = row.get("fingerprint")
         out[name] = entry
@@ -522,6 +618,174 @@ def class_diffs(where: str, base: dict, now: dict) -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------- re-pin
+
+
+SORRY = "sorry.declaration"
+BOUNDARY = "boundary.model"
+
+
+def units(entry: dict, crate: str) -> dict[str, dict]:
+    """The measured units of a baseline or record entry: its modules, or the crate itself."""
+    if str(entry.get("scope", "")).startswith("modules"):
+        return {f"{crate}::{m}": e for m, e in sorted((entry.get("modules") or {}).items())}
+    return {crate: entry}
+
+
+def translation_holes(candidates: set[str], old_spans: list[str],
+                      new_sources: list[str]) -> set[str]:
+    """The candidate `sorry` names whose Rust span holds an old-pin translation error.
+
+    Ruling 1 counts a translation error as an error. When the new pin prints the item it failed
+    on as a hole, the error became a `sorry`: the same move as a Lean error that became one. The
+    item is matched by span, because the error names a source location, not a Lean name.
+    """
+    errors = [s for s in (parse_span(x) for x in old_spans) if s]
+    found: set[str] = set()
+    for entry in new_sources:
+        name, _, span = entry.rpartition("@")
+        hole = parse_span(span)
+        if name not in candidates or hole is None:
+            continue
+        # Either span inside the other: an error inside the hole's item (a statement the old
+        # pin could not translate), or a hole inside the item the old pin failed on (the loop
+        # body of a function that failed as a whole). A partial overlap is not the same item.
+        if any(f == hole[0] and ((hole[1] <= a and b <= hole[2]) or (a <= hole[1] and hole[2] <= b))
+               for f, a, b in errors):
+            found.add(name)
+    return found
+
+
+def unit_moves(where: str, base: dict, now: dict) -> tuple[list[str], list[str]]:
+    """(report, failures) for one unit across a re-pin: where each `sorry` went, by name.
+
+    A re-pin may lower `sorry` two ways. A boundary model takes over an item that was a
+    `sorry` stub (a move: the item is still unproven, it is just opaque on purpose now), or a
+    value model or a translator fix makes it elaborate (a close). Both are reported by name.
+    Anything else fails:
+    * a `sorry` name that was not there before (growth), unless that declaration held a Lean
+      error under the old pin: an error that became a `sorry` is reported, and the error class
+      it left is held to the ratchet by compare(),
+    * a boundary model that was not a `sorry` before (a model replacing something that already
+      elaborated would lower the proof, not the gap),
+    * a `sorry` count that dropped while the old side has no names to account for it.
+    """
+    report: list[str] = []
+    fail: list[str] = []
+    b_cls, n_cls = base.get("classes") or {}, now.get("classes") or {}
+    b_inst, n_inst = base.get("instances") or {}, now.get("instances") or {}
+    old_n, new_n = b_cls.get(SORRY, 0), n_cls.get(SORRY, 0)
+    old_names, new_names = set(b_inst.get(SORRY, [])), set(n_inst.get(SORRY, []))
+    old_models, new_models = set(b_inst.get(BOUNDARY, [])), set(n_inst.get(BOUNDARY, []))
+
+    if old_n and not old_names:
+        fail.append(f"FAIL re-pin: {where} has {old_n} sorry in the baseline but no names; "
+                    f"re-record it under the old pin with this report first")
+        return report, fail
+    if new_n and not new_names:
+        fail.append(f"FAIL re-pin: {where} has {new_n} sorry now but no names")
+        return report, fail
+    if n_cls.get(BOUNDARY, 0) and not new_models:
+        fail.append(f"FAIL re-pin: {where} counts {n_cls[BOUNDARY]} boundary models "
+                    f"but names none")
+        return report, fail
+
+    gone = old_names - new_names
+    moved = sorted(gone & (new_models - old_models))
+    closed = sorted(gone - set(moved))
+    # Only where the error left: a declaration that keeps its error and gains a `sorry` grew.
+    was_error = set(b_inst.get(ERROR_OWNER, [])) - set(n_inst.get(ERROR_OWNER, []))
+    from_error = sorted((new_names - old_names) & was_error)
+    from_translation = sorted(translation_holes(new_names - old_names - was_error,
+                                                b_inst.get(TRANSLATION_SPAN, []),
+                                                n_inst.get(SORRY_SOURCE, [])))
+    # A hole whose old-pin text named a declaration that failed, where that failure is gone now:
+    # it stood on the failure before (Lean elaborates past a failed declaration), and the new pin
+    # prints it as the hole it was.
+    on_failed: dict[str, str] = {}
+    for pair in b_inst.get(ERROR_DEPENDENT, []):
+        name, _, dep = pair.partition("->")
+        if dep in was_error:
+            on_failed.setdefault(name, dep)
+    from_dependency = sorted(n for n in new_names - old_names - was_error - set(from_translation)
+                             if n in on_failed)
+    appeared = sorted(new_names - old_names - was_error - set(from_translation)
+                      - set(from_dependency))
+    # Ruling 3: a model named by an old-pin error replaced that error, like an error that
+    # became a `sorry`. It is still a boundary model, never a close.
+    old_idents = set(b_inst.get(ERROR_IDENT, []))
+    error_models = sorted((new_models - old_models - old_names) & old_idents)
+    # An external stub is a `sorry` hole for another crate's item (ruling 2). A model taking it
+    # over is the same move as one taking over an own `sorry`; the external class it left is
+    # held to its old-pin ceiling by compare().
+    old_external = set(b_inst.get(EXTERNAL, []))
+    external_models = sorted((new_models - old_models - old_names - old_idents) & old_external)
+    unearned = sorted((new_models - old_models) - old_names - old_idents - old_external)
+
+    accounted = len(from_error) + len(from_translation) + len(from_dependency)
+    if new_n > old_n + accounted or appeared:
+        fail.append(f"FAIL re-pin: {where} sorry {old_n} -> {new_n}; new: "
+                    + (", ".join(appeared[:20]) or "(same names, more of them)"))
+    if unearned:
+        fail.append(f"FAIL re-pin: {where} boundary models that were not sorry under the old "
+                    f"pin: {', '.join(unearned[:20])}")
+    if (old_n != new_n or moved or closed or from_error or from_translation or from_dependency
+            or error_models or external_models):
+        report.append(f"{where}: sorry {old_n} -> {new_n}: {len(moved)} moved to boundary, "
+                      f"{len(closed)} closed, {len(from_error)} were errors"
+                      + (f", {len(from_translation)} were translation errors"
+                         if from_translation else "")
+                      + (f", {len(from_dependency)} stood on an error"
+                         if from_dependency else ""))
+        report += [f"    -> boundary  {n}" for n in moved]
+        report += [f"    -> closed    {n}" for n in closed]
+        report += [f"    error -> sorry  {n}" for n in from_error]
+        report += [f"    translation error -> sorry  {n}" for n in from_translation]
+        report += [f"    error dependency -> sorry  {n} (on {on_failed[n]})"
+                   for n in from_dependency]
+        report += [f"    error -> boundary  {n}" for n in error_models]
+        report += [f"    external -> boundary  {n}" for n in external_models]
+    return report, fail
+
+
+def repin_diff(baseline: dict, fresh: dict[str, dict],
+               skip: set[str] | None = None) -> tuple[list[str], list[str]]:
+    """(report, failures) between a baseline under the old pin and records under a new one.
+
+    Every class except `sorry` and `boundary` is held to the ordinary ratchet: nothing may
+    grow across the re-pin. `sorry` and `boundary` are accounted for by name, per unit, in
+    unit_moves.
+    """
+    growth, _, _ = compare(baseline, fresh, skip=skip)
+    # `external.stub` is new at this re-pin (ruling 2): it gets its ceiling here, like
+    # `boundary.model`. Every other class, `translation.error` included, may not grow against
+    # the old pin's measurement of the same tree (ruling 1).
+    fail = [g for g in growth
+            if not any(f" {cls} " in g for cls in (BOUNDARY, SORRY, EXTERNAL))]
+    report: list[str] = []
+    for crate, base in sorted((baseline.get("crates") or {}).items()):
+        now = fresh.get(crate)
+        if (skip and crate in skip) or now is None or outcome(base) != outcome(now):
+            continue                    # compare() already failed or noted these
+        now_units = units(now, crate)
+        for where, ubase in units(base, crate).items():
+            unow = now_units.get(where)
+            if unow is None or not (ubase.get("concluded", True) and unow.get("concluded", True)):
+                continue
+            r, f = unit_moves(where, ubase, unow)
+            report += r
+            fail += f
+    return report, fail
+
+
+def pin_changed(old: dict, new: dict) -> bool:
+    """Whether two toolchains differ in any translator commit (aeneas, charon or Lean)."""
+    def commits(tc: dict) -> tuple:
+        pin = as_pin(tc)
+        return tuple((pin.get(k) or {}).get("commit") for k in ("aeneas", "charon", "lean"))
+    return commits(old or {}) != commits(new or {})
+
+
 def load_scope(path: Path) -> dict[str, str]:
     """Crates deliberately outside the CI ceiling, with the reason, from ratchet-scope.txt.
 
@@ -577,9 +841,11 @@ def headline(baseline: dict) -> str:
     thousands of holes and makes neither number mean anything.
     """
     classes = totals(baseline)
-    reds = sum(n for k, n in classes.items() if not k.startswith("sorry."))
+    reds = sum(n for k, n in classes.items() if not k.startswith(("sorry.", "boundary.")))
     holes = sum(n for k, n in classes.items() if k.startswith("sorry."))
-    return f"{reds} reds across {len(baseline.get('crates') or {})} crates, {holes} sorry holes"
+    models = sum(n for k, n in classes.items() if k.startswith("boundary."))
+    return (f"{reds} reds across {len(baseline.get('crates') or {})} crates, {holes} sorry holes, "
+            f"{models} boundary models")
 
 
 def load(path: Path) -> dict:
@@ -737,7 +1003,23 @@ def cmd_update(args) -> int:
     skipped = sorted(c for c in records if (not only or c in only)
                      and not records[c].get("concluded"))
 
-    if old is not None:
+    if old is not None and pin_changed(old.get("toolchain") or {}, toolchain or {}):
+        # A re-pin. The old counts were made by another translator, so the ordinary ratchet
+        # does not apply as is: boundary models are new, and every `sorry` they took over has
+        # to be shown as a move, by name, not as a close.
+        old_pin = Path(args.old_pin_inventory) if args.old_pin_inventory else None
+        report, failures = repin_gate(old, records, old_pin, skip=set(scope), only=only)
+        print(f"re-pin: {describe_toolchain(old.get('toolchain') or {})} -> "
+              f"{describe_toolchain(toolchain or {})}")
+        for line in report:
+            print(line)
+        if failures:
+            for line in failures:
+                print(line)
+            print("lean-gap-ratchet: refusing to record a re-pin baseline that grows a class "
+                  "or cannot account for a sorry by name")
+            return 1
+    elif old is not None:
         growth, shrink, _ = compare(old, records, only, skip=set(scope))
         # A crate leaving the measurable set is not "growth to accept": it is a crate with
         # no ceiling any more, and recording it would silently drop it from the ratchet.
@@ -770,6 +1052,48 @@ def cmd_update(args) -> int:
     return 0
 
 
+def repin_gate(baseline: dict, records: dict[str, dict], old_pin: Path | None,
+               skip: set[str], only: set[str] | None = None) -> tuple[list[str], list[str]]:
+    """(report, failures) for a re-pin, from two measurements of the same code.
+
+    The baseline holds the ceilings, but not necessarily the `sorry` names a move has to be
+    shown by, and its code may be older than the records'. So the moves are accounted between
+    `old_pin` (the records' code measured under the baseline's pin, with names) and the records
+    (the same code under the new pin). Every class's ceiling is the old pin's count on that
+    same code (ruling 4: the baseline was measured under Lean's 100-error cap, so its counts
+    are not ceilings); repin_diff fails any growth over it.
+    """
+    if old_pin is None:
+        return [], ["FAIL re-pin: the pin changed; measure the same code under the old pin and "
+                    "pass that inventory as --old-pin-inventory, so every sorry can be "
+                    "accounted for by name"]
+    old_state = json.loads((old_pin / "state.json").read_text())
+    if pin_changed(baseline.get("toolchain") or {}, old_state.get("toolchain") or {}):
+        return [], [f"FAIL re-pin: {old_pin} was not measured under the baseline's pin "
+                    f"({describe_toolchain(baseline.get('toolchain') or {})})"]
+    old_records = read_records(old_pin)
+    crates = sorted(c for c in old_records if old_records[c].get("concluded"))
+    if only:
+        crates = [c for c in crates if c in only]
+    before = build_baseline(old_records, old_state.get("toolchain") or {}, crates)
+    report, failures = repin_diff(before, records, skip=skip)
+    return report, failures
+
+
+def cmd_repin_diff(args) -> int:
+    """Print the per-unit `sorry` -> boundary moves and closes; fail as `update` would."""
+    baseline = load(Path(args.baseline))
+    records = read_records(Path(args.inventory))
+    old_pin = Path(args.old_pin_inventory) if args.old_pin_inventory else None
+    report, failures = repin_gate(baseline, records, old_pin,
+                                  skip=set(load_scope(Path(args.scope))))
+    for line in report + failures:
+        print(line)
+    if not report and not failures:
+        print("no sorry moved or closed")
+    return 1 if failures else 0
+
+
 def cmd_list(args) -> int:
     baseline = load(Path(args.baseline))
     print(" ".join(sorted(baseline.get("crates") or {})))
@@ -779,7 +1103,6 @@ def cmd_list(args) -> int:
 def cmd_show(args) -> int:
     baseline = load(Path(args.baseline))
     print(f"toolchain: {describe_toolchain(baseline.get('toolchain') or {})}")
-    classes = totals(baseline)
     print(f"total:     {headline(baseline)}")
     for crate, entry in sorted((baseline.get("crates") or {}).items()):
         n = sum((entry.get("classes") or {}).values())
@@ -813,6 +1136,8 @@ def main() -> int:
     b.add_argument("--only", nargs="*", default=None)
     b.add_argument("--accept-growth", action="store_true")
     b.add_argument("--no-verify-build", action="store_true")
+    b.add_argument("--old-pin-inventory", default=None,
+                   help="at a re-pin: the same code measured under the baseline's pin")
     b.set_defaults(func=cmd_update)
 
     c = sub.add_parser("list-crates", help="print the gated crates, space separated")
@@ -820,6 +1145,12 @@ def main() -> int:
 
     d = sub.add_parser("show", help="summarise the baseline")
     d.set_defaults(func=cmd_show)
+
+    e = sub.add_parser("repin-diff",
+                       help="where each sorry went between the baseline's pin and the records'")
+    e.add_argument("--old-pin-inventory", default=None,
+                   help="the same code measured under the baseline's pin")
+    e.set_defaults(func=cmd_repin_diff)
 
     args = ap.parse_args()
     inventory = Path(args.inventory)

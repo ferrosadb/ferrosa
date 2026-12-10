@@ -49,4 +49,3 @@ INSERT INTO indicator_activity (indicator_id, minute, hits) VALUES (1, '2026-05-
 INSERT INTO indicator_activity (indicator_id, minute, hits) VALUES (1, '2026-05-30 14:05:00', 16);
 INSERT INTO indicator_activity (indicator_id, minute, hits) VALUES (1, '2026-05-30 14:10:00', 15);
 INSERT INTO indicator_activity (indicator_id, minute, hits) VALUES (1, '2026-05-30 14:15:00', 14);
-
