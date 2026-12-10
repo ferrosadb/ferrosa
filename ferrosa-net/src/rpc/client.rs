@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::BytesMut;
 use dashmap::DashMap;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::codec::Framed;
@@ -17,6 +17,7 @@ use crate::error::{NetError, Result};
 use crate::handshake::initiate_handshake;
 use crate::message::Message;
 use crate::rpc::error_reply::RpcErrorReply;
+use crate::rpc::write_batch::{split_coalescing, write_ready_frames};
 use crate::task_pool::TaskPool;
 
 /// Process-wide counter of orphan RPC responses — replies that arrived after
@@ -336,11 +337,12 @@ impl RpcClient {
 
         let (alive_tx, _alive_rx_init) = watch::channel(true);
 
-        let (mut sink, mut stream) = framed.split();
+        let (mut sink, mut stream) = split_coalescing(framed);
         let closing = CancellationToken::new();
 
         // Write loop
         let write_closing = closing.clone();
+        let write_loop_peer = peer_addr;
         task_pool.spawn(async move {
             loop {
                 let frame = tokio::select! {
@@ -350,14 +352,30 @@ impl RpcClient {
                         None => break,
                     },
                 };
+                // Requests that are queued together share one socket write; a
+                // request never waits for one that is not queued yet (see
+                // `write_batch`).
+                //
                 // A peer that stops reading blocks this write forever; a
                 // local close (the lane condemning the connection) must still
                 // end the task and release the socket, not leak it.
                 let written = tokio::select! {
                     _ = write_closing.cancelled() => break,
-                    written = sink.send(frame) => written,
+                    written = write_ready_frames(&mut sink, &mut rx, frame, |_| {}) => written,
                 };
-                if written.is_err() {
+                if let Err(error) = written {
+                    // The requests in this batch, and any still waiting for a
+                    // reply, can no longer be served by this connection.
+                    // Closing it makes the read loop fail them now; left
+                    // open, a peer that still reads would hold them until
+                    // their lane timeouts with nothing logged.
+                    tracing::warn!(
+                        peer = %write_loop_peer,
+                        %error,
+                        "RPC request write failed; closing the connection and failing \
+                         the requests pending on it"
+                    );
+                    write_closing.cancel();
                     break;
                 }
             }

@@ -22,6 +22,7 @@ use crate::message::Message;
 use crate::metrics;
 use crate::rpc::error_reply::{RemoteFailureKind, RpcErrorReply};
 use crate::rpc::handler::{HandlerOutcome, HandlerRegistry, PeerId};
+use crate::rpc::write_batch::{split_coalescing, write_ready_frames};
 use crate::task_pool::TaskPool;
 
 /// Callback invoked when the server accepts an inbound peer connection.
@@ -450,7 +451,7 @@ impl RpcServer {
 
         // Concurrent frame handling: split read/write, dispatch handlers
         // to the Data runtime so they don't block frame reading.
-        let (sink, mut stream) = framed.split();
+        let (sink, mut stream) = split_coalescing(framed);
         let registry = self.registry.clone();
         let bandwidth = self.bandwidth.clone();
 
@@ -535,7 +536,7 @@ impl RpcServer {
 }
 
 /// Drain one connection's response frames onto its socket.
-async fn write_responses<S>(
+pub(super) async fn write_responses<S>(
     mut sink: SplitSink<Framed<S, InternodeCodec>, Frame>,
     mut resp_rx: mpsc::Receiver<Frame>,
     bandwidth: Arc<super::client::BandwidthMetrics>,
@@ -543,11 +544,16 @@ async fn write_responses<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    while let Some(frame) = resp_rx.recv().await {
-        bandwidth
-            .bytes_sent
-            .fetch_add(frame.body.len() as u64, Ordering::Relaxed);
-        if let Err(e) = sink.send(frame).await {
+    // Responses that are ready together share one socket write; a response
+    // never waits for one that is not queued yet (see `write_batch`).
+    while let Some(first) = resp_rx.recv().await {
+        let written = write_ready_frames(&mut sink, &mut resp_rx, first, |frame| {
+            bandwidth
+                .bytes_sent
+                .fetch_add(frame.body.len() as u64, Ordering::Relaxed);
+        })
+        .await;
+        if let Err(e) = written {
             // Handlers still running for this connection see their send fail
             // and log it; the requester sees the connection close.
             tracing::warn!(?peer_id, %e, "internode response write failed; closing the writer");
@@ -2329,3 +2335,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "read_buffering_tests.rs"]
+pub(crate) mod read_buffering_tests;

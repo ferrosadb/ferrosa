@@ -49,6 +49,17 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
 - **Frame codec** (`frame.rs`) — `tokio_util::codec` `Framed` decoder/encoder for
   the 9-byte CQL header + body, opcode table, LZ4/Snappy body compression, and a
   custom `STREAMING_FLAG` (bit 0x10) for SUBSCRIBE response frames.
+  **Read buffer refill (2026-12-10, `read_room.rs`).** `Framed` tops its read
+  buffer up to one byte of room only, and every decoded frame takes its bytes
+  out of that room, so over each 8 KiB a request was split across two reads and
+  a burst was taken 8 KiB at a time. The decoder now refills the room to 32 KiB
+  when it needs more bytes and less than 8 KiB is left. Reads that returned
+  bytes on loopback, v4 and v5 alike, before and after: 64 requests of 1 KiB
+  written at once 10 -> 3; the same one at a time 73 -> 64
+  (`read_buffering_tests.rs`, which also decodes every stream in pieces and
+  whole and compares; `benches/read_buffering_bench.rs`). A request that arrives
+  alone never cost a header read plus a body read. A connection that has
+  decoded a frame holds a 32 KiB read buffer where it held 8 KiB.
   On a v5 connection the envelope is additionally wrapped in the modern frame
   format (3-byte length/flag header + CRC24, payload, CRC32).
   Auth-enabled connections switch at the `AUTHENTICATE` response boundary, so

@@ -569,6 +569,48 @@ pub struct Frame {
     pub body: bytes::Bytes,
 }
 
+/// Room the read buffer is refilled to when it runs short.
+///
+/// `Framed` reads into whatever room the buffer has left and tops it up to
+/// one byte only. Each decoded frame takes its bytes out of that room, so
+/// without a refill the room shrinks to nothing: reads get short, a frame is
+/// split across two reads, and a read that fills its room is followed by one
+/// that finds the socket empty. 64 KiB is what the writer puts in one socket
+/// write (`rpc::write_batch::MAX_COALESCED_BYTES`), so a batch a peer wrote
+/// at once is taken in one read.
+///
+/// Memory: the buffer holds at most one incomplete frame plus the bytes read
+/// ahead of it, and `BytesMut` may double an allocation it owns alone when it
+/// grows it. A connection's read buffer therefore never exceeds
+/// `4 * (HEADER_SIZE + max_frame_body_size) + 2 * READ_CHUNK` bytes, whatever
+/// the peer sends (`codec_read_tests::read_buffer_stays_within_its_bound`).
+pub(crate) const READ_CHUNK: usize = 64 * 1024;
+
+/// Least room a socket read is offered once the decoder has run on a
+/// connection. Below this the buffer is refilled to [`READ_CHUNK`].
+pub(crate) const MIN_READ_ROOM: usize = READ_CHUNK / 4;
+
+/// Give the next socket read room for the `frame_remainder` bytes the
+/// current frame still needs, and never less than [`MIN_READ_ROOM`].
+///
+/// Called only when no complete frame is buffered, so it never delays one.
+/// A refill can move the buffered bytes, so it is skipped while more than a
+/// chunk of a large frame is buffered; that frame's own reservation, made
+/// when its header arrived, already covers it.
+fn reserve_read_room(src: &mut BytesMut, frame_remainder: usize) {
+    let room = src.capacity() - src.len();
+    let short_of_frame = room < frame_remainder;
+    let short_of_chunk = room < MIN_READ_ROOM && src.len() <= READ_CHUNK;
+    if short_of_frame || short_of_chunk {
+        src.reserve(
+            frame_remainder
+                .saturating_add(MIN_READ_ROOM)
+                .max(READ_CHUNK),
+        );
+    }
+    debug_assert!(src.capacity() - src.len() >= frame_remainder);
+}
+
 /// Codec for encoding/decoding internode frames on a TCP stream.
 pub struct InternodeCodec {
     max_frame_body_size: u32,
@@ -594,6 +636,7 @@ impl Decoder for InternodeCodec {
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
         if src.len() < HEADER_SIZE {
+            reserve_read_room(src, HEADER_SIZE - src.len());
             return Ok(None);
         }
         let header = FrameHeader::decode(&src[..HEADER_SIZE])?;
@@ -619,7 +662,7 @@ impl Decoder for InternodeCodec {
         }
         let total = HEADER_SIZE + header.length as usize;
         if src.len() < total {
-            src.reserve(total - src.len());
+            reserve_read_room(src, total - src.len());
             return Ok(None);
         }
         src.advance(HEADER_SIZE);
@@ -974,3 +1017,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "codec_read_tests.rs"]
+mod codec_read_tests;
