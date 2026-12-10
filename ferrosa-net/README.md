@@ -202,6 +202,16 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
 - **Metrics** (`metrics`) — lane queue depth, in-flight RPCs, timeouts, dormant
   peer counts, bandwidth, inbound handler panics and unanswerable requests.
 
+### Coalesced socket writes (2026-12-10)
+
+`rpc/write_batch.rs`. The client write loop and the server response writer
+used to flush every frame on its own: one `write` system call per request and
+per response. They now encode every frame that is already queued and flush
+once. A frame never waits for a later one (the batch ends when the queue is
+empty; no timer), and a batch is bounded at 64 frames and 64 KiB. Bytes and
+order on the wire are unchanged. A failed request write now closes the client
+connection and logs at WARN, so requests pending on it fail at once.
+
 ## Public API (key entry points)
 
 | Area | Types / functions |

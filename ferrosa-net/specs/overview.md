@@ -42,6 +42,7 @@ that is wrong — see `Cargo.toml` and `src/task_pool.rs`.)
 | `reconnect` | `LaneState`, backoff constants, `connect_with_retry_cancelable`, alive watcher, dormant counters |
 | `rpc/server` | `RpcServer`: accept loop, acceptor handshake, dispatch (panic-catching `run_handler`; every request answered or failed via `ReplyRoute`), graceful drain, TLS acceptor |
 | `rpc/client` | `RpcClient`: outbound connection, frame reader/writer loops, error-reply decoding, fails pending requests on close, bandwidth metrics |
+| `rpc/write_batch` | `write_ready_frames`: the one writer both ends use. Encodes every frame already queued (at most `MAX_COALESCED_FRAMES` = 64, flushing early at `MAX_COALESCED_BYTES` = 64 KiB) and flushes once; never waits for a frame that is not queued |
 | `rpc/error_reply` | `RpcErrorReply` / `RemoteFailureKind`: the error-reply frame body (`FLAG_RPC_ERROR`), gated on `CAP_RPC_ERROR_REPLY` |
 | `rpc/handler` | `HandlerRegistry` (`MsgType`→handler, dynamic), `RpcHandler` trait, `PingHandler` |
 | `tls` | rustls (ring) `TlsAcceptor`/`TlsConnector` from PEM paths; `require_tls` enforcement |
@@ -101,6 +102,14 @@ and rejects frames whose version does not match. `length` is bounded by
 6. **Reconnect targets a re-resolvable hostname, not a frozen IP.** Lanes prefer
    the peer's advertised internode-broadcast hostname so a peer that restarts on
    a new container IP is reconnected (P3 fix in `pool::pick_reconnect_host`).
+8. **Frames ready together share one socket write, and none waits.** The
+   client write loop and the server response writer encode the frames already
+   queued and flush once (`rpc/write_batch`). The batch ends when the queue is
+   empty, so a lone frame is written at once; there is no timer. Order and
+   bytes are those of per-frame sends. A stalled socket still blocks the
+   writer after one batch, so the bounded channel behind it fills and applies
+   backpressure. A failed request write closes the client connection, which
+   fails the requests pending on it at once instead of at their lane timeouts.
 7. **Fail loud on bad auth / require_tls.** PSK mismatch rejects the handshake;
    `require_tls` with no cert errors at startup rather than silently running
    plaintext.
