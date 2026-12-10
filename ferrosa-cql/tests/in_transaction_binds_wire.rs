@@ -1334,11 +1334,14 @@ async fn pairs_rows(conn: &mut Conn, p: &str) -> Vec<(i32, i32, String)> {
     let int = |cell: &Option<Vec<u8>>| {
         i32::from_be_bytes(cell.as_deref().expect("int").try_into().expect("4 bytes"))
     };
-    select(conn, &format!("SELECT a, b, v FROM tx.pairs WHERE p = '{p}'"))
-        .await
-        .iter()
-        .map(|r| (int(&r[0]), int(&r[1]), as_text(&r[2])))
-        .collect()
+    select(
+        conn,
+        &format!("SELECT a, b, v FROM tx.pairs WHERE p = '{p}'"),
+    )
+    .await
+    .iter()
+    .map(|r| (int(&r[0]), int(&r[1]), as_text(&r[2])))
+    .collect()
 }
 
 /// A DELETE that fixes only a PREFIX of a compound clustering key (`a = 1` on
