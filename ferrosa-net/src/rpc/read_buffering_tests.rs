@@ -223,12 +223,15 @@ async fn counted_server() -> (Framed<TcpStream, InternodeCodec>, ReadProbe) {
     (client, probe)
 }
 
-/// Read `count` replies and check each against the request it answers.
-async fn expect_replies(
-    client: &mut Framed<TcpStream, InternodeCodec>,
+/// Read one reply per stream id and check each against the request it
+/// answers.
+async fn expect_replies<S>(
+    client: &mut Framed<S, InternodeCodec>,
     stream_ids: std::ops::RangeInclusive<u32>,
     body_len: usize,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut seen = std::collections::BTreeSet::new();
     for _ in stream_ids.clone() {
         let frame = tokio::time::timeout(WAIT, client.next())
@@ -447,4 +450,87 @@ async fn server_reads_are_never_offered_less_than_the_minimum_room() {
         "a read was offered {} bytes of room",
         probe.smallest_room()
     );
+}
+
+/// A self-signed certificate for `localhost`, as a server and a client
+/// configuration that trusts it.
+fn tls_pair() -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = rustls::pki_types::CertificateDer::from(generated.cert.der().to_vec());
+    let key =
+        rustls::pki_types::PrivateKeyDer::try_from(generated.key_pair.serialize_der()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (
+        tokio_rustls::TlsAcceptor::from(Arc::new(server)),
+        tokio_rustls::TlsConnector::from(Arc::new(client)),
+    )
+}
+
+/// The same reader over a TLS stream: a burst of small frames, then frames
+/// larger than a chunk, each answered with its length and checksum.
+#[tokio::test]
+async fn tls_stream_decodes_the_same_frames() {
+    let config = NetConfig::default();
+    let registry = Arc::new(HandlerRegistry::new());
+    registry.register(MsgType::RaftAppendEntries, Arc::new(LengthHandler));
+    let server = Arc::new(RpcServer::new(
+        config.clone(),
+        uuid::Uuid::new_v4(),
+        registry,
+    ));
+    let (acceptor, connector) = tls_pair();
+    let (dialed, accepted, peer_addr) = loopback_pair().await;
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let (dialed, accepted) =
+        tokio::join!(connector.connect(name, dialed), acceptor.accept(accepted));
+    let (accepted, probe) = CountingReader::new(accepted.unwrap());
+    tokio::spawn(async move { server.handle_connection(accepted, peer_addr).await });
+    let mut client = Framed::new(
+        dialed.unwrap(),
+        InternodeCodec::new(config.max_frame_body_size),
+    );
+    initiate_handshake(&mut client, &config, uuid::Uuid::new_v4())
+        .await
+        .unwrap();
+
+    let before = probe.counts();
+    let mut wire = BytesMut::new();
+    for stream_id in 1..=64u32 {
+        client
+            .codec_mut()
+            .encode(request(stream_id, 1024), &mut wire)
+            .unwrap();
+    }
+    client.get_mut().write_all(&wire).await.unwrap();
+    client.get_mut().flush().await.unwrap();
+    expect_replies(&mut client, 1..=64, 1024).await;
+    println!(
+        "internode server over TLS, 64 x 1024 B pipelined: {:?}",
+        probe.counts().since(before)
+    );
+
+    const LARGE: usize = 200 * 1024;
+    let mut wire = BytesMut::new();
+    for stream_id in 100..=102u32 {
+        client
+            .codec_mut()
+            .encode(request(stream_id, LARGE), &mut wire)
+            .unwrap();
+    }
+    client.get_mut().write_all(&wire).await.unwrap();
+    client.get_mut().flush().await.unwrap();
+    expect_replies(&mut client, 100..=102, LARGE).await;
 }
