@@ -150,3 +150,13 @@ not observe the new capability fails handoff before withdrawing its writer.
 response carries `(doc_key, BM25 score)` pairs. Senders must check the peer
 capability before using the new types, because an unknown message type byte
 drops the internode connection.
+
+## Dead-peer detection on internode sockets (2026-12-10)
+
+Both ends of an internode connection arm two kernel timers (`rpc::liveness`):
+TCP keepalive (30 s idle, a probe every 10 s, 3 probes) closes an idle
+connection to a peer that vanished without closing, and on Linux
+`TCP_USER_TIMEOUT` (30 s) closes one whose sent data stays unacknowledged. The
+dialing side also has the lane health probe; the accepting side has only these
+timers. A socket that refuses the options still carries traffic and logs a
+WARN. This adds the `socket2` dependency.

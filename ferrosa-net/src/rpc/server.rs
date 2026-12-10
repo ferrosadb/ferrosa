@@ -338,6 +338,17 @@ impl RpcServer {
             if let Err(error) = stream.set_nodelay(true) {
                 tracing::debug!(%peer_addr, %error, "could not set TCP_NODELAY on RPC socket");
             }
+            // The accepting side has no health probe of its own: without these
+            // timers a peer that vanishes without closing leaks this socket
+            // and its tasks (see `liveness`).
+            if let Err(error) = super::liveness::arm_dead_peer_detection(&stream) {
+                tracing::warn!(
+                    %peer_addr,
+                    %error,
+                    "could not arm dead-peer detection on the accepted internode socket; \
+                     if this peer vanishes without closing, the connection is never reclaimed"
+                );
+            }
             if current >= self.config.max_connections {
                 tracing::warn!(%peer_addr, "rejecting: max connections reached");
                 let config = self.config.clone();

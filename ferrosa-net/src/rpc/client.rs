@@ -636,6 +636,14 @@ async fn dial_tcp(
              overlap on this connection will wait for each other's responses"
         );
     }
+    if let Err(error) = super::liveness::arm_dead_peer_detection(&stream) {
+        tracing::warn!(
+            %peer_addr,
+            %error,
+            "could not arm dead-peer detection on the internode socket; a peer \
+             that vanishes without closing is found only by the lane health probe"
+        );
+    }
     Ok(stream)
 }
 
@@ -803,6 +811,35 @@ mod tests {
             stream.nodelay().unwrap(),
             "the dialed internode socket left Nagle on: a second request on the \
              connection waits for the first one's response before it is sent"
+        );
+    }
+
+    /// A peer that vanishes without closing (power loss, partition, a dropped
+    /// NAT entry) never signals its own death. Without keepalive an idle
+    /// socket to it lives forever; without a send deadline a stalled write
+    /// waits out the kernel's retransmission limit (about 15 minutes on
+    /// Linux defaults).
+    #[tokio::test]
+    async fn dialed_peer_sockets_detect_a_silent_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.map(|(s, _)| s) });
+        let stream = dial_tcp(addr, std::time::Duration::from_secs(5))
+            .await
+            .expect("dial the local listener");
+        let _peer = accept.await.unwrap().unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(
+            socket.keepalive().unwrap(),
+            "the dialed internode socket has no keepalive: an idle connection \
+             to a peer that vanished is never closed"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            socket.tcp_user_timeout().unwrap(),
+            Some(crate::rpc::liveness::UNACKED_SEND_DEADLINE),
+            "the dialed internode socket has no send deadline: a write to a \
+             peer that vanished stalls for the kernel's retransmission limit"
         );
     }
 
