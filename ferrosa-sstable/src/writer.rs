@@ -1551,9 +1551,11 @@ impl SSTableWriter {
             self.write_time_bounds,
             bloom_fp_chance,
             (&first_key, &last_key),
-            partition_count,
-            total_rows,
-            total_columns_set,
+            StatisticsCounts {
+                partition_count,
+                total_rows,
+                total_columns_set,
+            },
             legacy_order,
         );
 
@@ -1732,9 +1734,11 @@ impl SSTableWriter {
             self.write_time_bounds,
             bloom_fp_chance,
             (&first_key, &last_key),
-            partition_count,
-            total_rows,
-            total_columns_set,
+            StatisticsCounts {
+                partition_count,
+                total_rows,
+                total_columns_set,
+            },
             legacy_order,
         );
         let statistics_len =
@@ -2473,9 +2477,11 @@ impl SSTableWriter {
         write_time_bounds: crate::statistics::WriteTimeBounds,
         bloom_fp_chance: f64,
         (first_key, last_key): (&[u8], &[u8]),
-        partition_count: u64,
-        total_rows: u64,
-        total_columns_set: u64,
+        StatisticsCounts {
+            partition_count,
+            total_rows,
+            total_columns_set,
+        }: StatisticsCounts,
         legacy_order: bool,
     ) -> Vec<u8> {
         let stats = Statistics {
@@ -2508,7 +2514,16 @@ impl SSTableWriter {
         };
         write_statistics(&stats)
     }
+}
 
+/// The per-file counts recorded in Statistics.db.
+struct StatisticsCounts {
+    partition_count: u64,
+    total_rows: u64,
+    total_columns_set: u64,
+}
+
+impl SSTableWriter {
     /// Build Data.db, optionally compressing chunks, and produce CompressionInfo.db.
     fn build_data_db(
         data_buf: Vec<u8>,
