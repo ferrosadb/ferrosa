@@ -2346,3 +2346,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "read_buffering_tests.rs"]
+pub(crate) mod read_buffering_tests;

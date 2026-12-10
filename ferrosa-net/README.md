@@ -222,6 +222,32 @@ behaviour are unchanged. Cost to know about: a lane's request encoding and
 the response re-encode used for byte accounting now run on the actor task,
 one lane at a time, where they used to run on per-request tasks.
 
+### Read buffer refill (2026-12-10)
+
+`codec.rs` (`reserve_read_room`). `Framed` reads into the room its buffer has
+left and tops that room up to one byte only, while every decoded frame takes
+its bytes out of it. The room therefore shrank towards zero over each 8 KiB:
+a frame was split across two reads about once per 8 KiB, a read that filled
+its room was followed by one that found the socket empty, and a burst was
+taken 8 KiB at a time. The decoder now refills the room to 64 KiB
+(`READ_CHUNK`) whenever it needs more bytes and less than 16 KiB
+(`MIN_READ_ROOM`) is left.
+
+A frame that arrives alone always cost one read (there was never a header
+read and a body read); it now costs exactly one. Measured on loopback, reads
+that returned bytes, before and after: 64 x 1 KiB written at once 10 -> 2;
+the same one at a time 73 -> 64; 512 x 24 B one at a time 516 -> 512; 512
+replies to the client written at once 5 -> 1
+(`rpc/read_buffering_tests.rs`).
+
+Nothing about what is decoded changes: the frames, limits, errors and
+end-of-stream behaviour are those of the decoder without the refill, at any
+split of the bytes (`codec_read_tests.rs` decodes every stream both ways).
+The refill runs only when no complete frame is buffered, so it never delays
+one, and there is no timer. A connection's read buffer never exceeds
+`4 * (HEADER_SIZE + max_frame_body_size) + 2 * READ_CHUNK`; an idle
+connection that has decoded a frame holds 64 KiB where it held 8 KiB.
+
 ## Public API (key entry points)
 
 | Area | Types / functions |

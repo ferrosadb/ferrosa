@@ -117,6 +117,15 @@ and rejects frames whose version does not match. `length` is bounded by
    writer after one batch, so the bounded channel behind it fills and applies
    backpressure. A failed request write closes the client connection, which
    fails the requests pending on it at once instead of at their lane timeouts.
+9. **A frame that arrives alone costs one socket read; frames that arrive
+   together share reads.** `InternodeCodec::decode` refills the read buffer's
+   room to `READ_CHUNK` (64 KiB) when it needs more bytes and less than
+   `MIN_READ_ROOM` (16 KiB) is left; `Framed` alone lets the room shrink to
+   one byte. The refill runs only when no complete frame is buffered (no
+   added wait, no timer) and changes nothing that is decoded: frames, the
+   body limit, format errors and end of stream inside a frame are as before
+   at every split of the bytes. The read buffer of one connection is at most
+   `4 * (HEADER_SIZE + max_frame_body_size) + 2 * READ_CHUNK` bytes.
 7. **Fail loud on bad auth / require_tls.** PSK mismatch rejects the handshake;
    `require_tls` with no cert errors at startup rather than silently running
    plaintext.
