@@ -262,40 +262,296 @@ fn resolve_udf_sandbox_config(config: &toml::Value) -> Result<ferrosa_udf::Sandb
 /// environment, each settable from the TOML file: `(env var, [section], key)`.
 /// The TOML value is pinned into the env before `StorageEngineConfig::from_env`
 /// runs, the same way `[storage].data_dir` and `[s3].local_path` are bridged.
-const STORAGE_TUNABLE_BRIDGES: [(&str, &str, &str); 3] = [
-    ("FERROSA_CACHE_MAX_BYTES", "storage", "cache_max_bytes"),
+const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
+    (
+        "FERROSA_CACHE_MAX_BYTES",
+        "storage",
+        "cache_max_bytes",
+        TunableKind::Count,
+    ),
     (
         "FERROSA_CACHE_HOT_WINDOW_SECS",
         "storage",
         "cache_hot_window_secs",
+        TunableKind::Count,
     ),
     (
         "FERROSA_S3_REQUEST_TIMEOUT_SECS",
         "s3",
         "request_timeout_secs",
+        TunableKind::Count,
+    ),
+    // Inline read budget (ferrosa-common read_scope, ferrosa-cluster coordinator).
+    (
+        "FERROSA_READ_INLINE",
+        "storage",
+        "inline_read_enabled",
+        TunableKind::Flag,
+    ),
+    (
+        "FERROSA_READ_INLINE_MAX_CHUNKS",
+        "storage",
+        "inline_read_max_chunks",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_INLINE_MAX_SSTABLES",
+        "storage",
+        "inline_read_max_sstables",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_INLINE_MAX_MEMTABLE_ROWS",
+        "storage",
+        "inline_read_max_memtable_rows",
+        TunableKind::Count,
+    ),
+    // SSTable index ceilings (ferrosa-sstable io).
+    (
+        "FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES",
+        "storage",
+        "index_buffer_max_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES",
+        "storage",
+        "index_mmap_max_bytes",
+        TunableKind::Count,
+    ),
+    // Flush and compaction (ferrosa-storage).
+    (
+        "FERROSA_FLUSH_THRESHOLD_BYTES",
+        "storage",
+        "flush_threshold_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_FLUSH_MAX_AGE_SECS",
+        "storage",
+        "flush_max_age_secs",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_FLUSH_PARALLELISM",
+        "storage",
+        "flush_parallelism",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMPACTION_MIN_THRESHOLD",
+        "storage",
+        "compaction_min_threshold",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMPACTION_MAX_THRESHOLD",
+        "storage",
+        "compaction_max_threshold",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMPACTION_MAX_BYTES",
+        "storage",
+        "compaction_max_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMPACTION_BUCKET_LOW",
+        "storage",
+        "compaction_bucket_low",
+        TunableKind::Fraction,
+    ),
+    (
+        "FERROSA_COMPACTION_BUCKET_HIGH",
+        "storage",
+        "compaction_bucket_high",
+        TunableKind::Fraction,
+    ),
+    (
+        "FERROSA_COMPACTION_RETRY_BACKOFF_INITIAL_MS",
+        "storage",
+        "compaction_retry_backoff_initial_ms",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMPACTION_RETRY_BACKOFF_MAX_MS",
+        "storage",
+        "compaction_retry_backoff_max_ms",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT",
+        "storage",
+        "compaction_digest_failure_limit",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMPACTION_WORKERS",
+        "storage",
+        "compaction_workers",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMPACTION_TASK_QUEUE_CAPACITY_PER_WORKER",
+        "storage",
+        "compaction_task_queue_capacity_per_worker",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMPACTION_RESULT_QUEUE_CAPACITY_PER_WORKER",
+        "storage",
+        "compaction_result_queue_capacity_per_worker",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMPACTION_BACKPRESSURE_PRESSURE",
+        "storage",
+        "compaction_backpressure_pressure",
+        TunableKind::Fraction,
+    ),
+    (
+        "FERROSA_COMPACTION_READAHEAD_BYTES",
+        "storage",
+        "compaction_readahead_bytes",
+        TunableKind::Count,
+    ),
+    // Internode sockets (ferrosa-net).
+    (
+        "FERROSA_NET_WRITE_BATCH_MAX_FRAMES",
+        "internode",
+        "write_batch_max_frames",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_NET_WRITE_BATCH_MAX_BYTES",
+        "internode",
+        "write_batch_max_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_NET_READ_CHUNK_BYTES",
+        "internode",
+        "read_chunk_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_NET_MIN_READ_ROOM_BYTES",
+        "internode",
+        "min_read_room_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_NET_KEEPALIVE_IDLE_SECS",
+        "internode",
+        "keepalive_idle_secs",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_NET_KEEPALIVE_INTERVAL_SECS",
+        "internode",
+        "keepalive_interval_secs",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_NET_KEEPALIVE_PROBES",
+        "internode",
+        "keepalive_probes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_NET_UNACKED_SEND_DEADLINE_SECS",
+        "internode",
+        "unacked_send_deadline_secs",
+        TunableKind::Count,
+    ),
+    // Client sockets (ferrosa-cql).
+    (
+        "FERROSA_CQL_WRITE_BATCH_MAX_RESPONSES",
+        "cql",
+        "write_batch_max_responses",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_CQL_WRITE_BATCH_MAX_BYTES",
+        "cql",
+        "write_batch_max_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_CQL_READ_CHUNK_BYTES",
+        "cql",
+        "read_chunk_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_CQL_MIN_READ_ROOM_BYTES",
+        "cql",
+        "min_read_room_bytes",
+        TunableKind::Count,
     ),
 ];
 
+/// How a bridged TOML value is read.
+#[derive(Clone, Copy)]
+enum TunableKind {
+    /// A whole non-negative number.
+    Count,
+    /// A finite, non-negative decimal number.
+    Fraction,
+    /// A TOML boolean, pinned as `true` or `false`.
+    Flag,
+}
+
+fn bridged_value(
+    section: &str,
+    key: &str,
+    kind: TunableKind,
+    value: &toml::Value,
+) -> Result<String, String> {
+    let raw = value
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| value.to_string());
+    match kind {
+        TunableKind::Count => raw.parse::<u64>().map(|n| n.to_string()).map_err(|e| {
+            format!("[{section}] {key} = {raw:?} is not a whole non-negative number: {e}")
+        }),
+        TunableKind::Fraction => match raw.parse::<f64>() {
+            Ok(n) if n.is_finite() && n >= 0.0 => Ok(raw),
+            _ => Err(format!(
+                "[{section}] {key} = {raw:?} is not a finite non-negative number"
+            )),
+        },
+        TunableKind::Flag => value
+            .as_bool()
+            .map(|b| b.to_string())
+            .ok_or_else(|| format!("[{section}] {key} = {value} must be true or false")),
+    }
+}
+
 /// The `(env var, value)` pairs the TOML file sets for
 /// [`STORAGE_TUNABLE_BRIDGES`]. Pure: reads no environment. A key that is
-/// present but is not a whole non-negative number is an error, so a typo cannot
-/// leave a tunable silently at its default.
+/// present but malformed for its kind is an error, so a typo cannot leave a
+/// tunable silently at its default.
 fn storage_tunables_from_toml(config: &toml::Value) -> Result<Vec<(&'static str, String)>, String> {
     let mut out = Vec::new();
-    for (env_key, section, key) in STORAGE_TUNABLE_BRIDGES {
+    for &(env_key, section, key, kind) in STORAGE_TUNABLE_BRIDGES {
         let Some(value) = config.get(section).and_then(|s| s.get(key)) else {
             continue;
         };
-        let raw = value
-            .as_str()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| value.to_string());
-        let parsed: u64 = raw.parse().map_err(|e| {
-            format!("[{section}] {key} = {raw:?} is not a whole non-negative number: {e}")
-        })?;
-        out.push((env_key, parsed.to_string()));
+        out.push((env_key, bridged_value(section, key, kind, value)?));
     }
     Ok(out)
+}
+
+/// Check every performance tunable in the environment, one crate at a time.
+fn validate_performance_tunables() -> Result<(), String> {
+    ferrosa_common::read_scope::validate_env()?;
+    ferrosa_sstable::io::validate_index_env()?;
+    ferrosa_storage::validate_tunable_env()?;
+    ferrosa_net::tunables::validate_env()?;
+    ferrosa_cql::tunables::validate_env()
 }
 
 /// Pin the TOML-set storage tunables into the environment. TOML wins over a
@@ -2274,6 +2530,13 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
     if let Err(e) = apply_storage_tunables(&file_config) {
         eprintln!("FATAL: invalid storage configuration: {e}");
         lifecycle::fatal_exit(1, &format!("invalid storage configuration: {e}"));
+    }
+    // Every performance tunable is now in the environment, from the TOML file
+    // or the operator. Refuse a malformed one here, by name, rather than let a
+    // subsystem panic on first use or run with a value nobody chose.
+    if let Err(e) = validate_performance_tunables() {
+        eprintln!("FATAL: invalid performance tunable: {e}");
+        lifecycle::fatal_exit(1, &format!("invalid performance tunable: {e}"));
     }
 
     // 3. Create StorageEngine — use open() on restart to replay commit log
@@ -4956,6 +5219,302 @@ mod tests {
                 toml::from_str(&format!("[storage]\ncache_max_bytes = {bad}\n")).unwrap();
             let err = storage_tunables_from_toml(&cfg).unwrap_err();
             assert!(err.contains("cache_max_bytes"), "{bad}: {err}");
+        }
+    }
+
+    /// `(section, key, TOML literal, env var, value pinned into the env)`.
+    const PERF_KEYS: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "storage",
+            "inline_read_enabled",
+            "false",
+            "FERROSA_READ_INLINE",
+            "false",
+        ),
+        (
+            "storage",
+            "inline_read_max_chunks",
+            "4",
+            "FERROSA_READ_INLINE_MAX_CHUNKS",
+            "4",
+        ),
+        (
+            "storage",
+            "inline_read_max_sstables",
+            "16",
+            "FERROSA_READ_INLINE_MAX_SSTABLES",
+            "16",
+        ),
+        (
+            "storage",
+            "inline_read_max_memtable_rows",
+            "512",
+            "FERROSA_READ_INLINE_MAX_MEMTABLE_ROWS",
+            "512",
+        ),
+        (
+            "storage",
+            "index_buffer_max_bytes",
+            "1048576",
+            "FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES",
+            "1048576",
+        ),
+        (
+            "storage",
+            "index_mmap_max_bytes",
+            "2097152",
+            "FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES",
+            "2097152",
+        ),
+        (
+            "storage",
+            "flush_threshold_bytes",
+            "1000",
+            "FERROSA_FLUSH_THRESHOLD_BYTES",
+            "1000",
+        ),
+        (
+            "storage",
+            "flush_max_age_secs",
+            "15",
+            "FERROSA_FLUSH_MAX_AGE_SECS",
+            "15",
+        ),
+        (
+            "storage",
+            "flush_parallelism",
+            "3",
+            "FERROSA_FLUSH_PARALLELISM",
+            "3",
+        ),
+        (
+            "storage",
+            "compaction_min_threshold",
+            "6",
+            "FERROSA_COMPACTION_MIN_THRESHOLD",
+            "6",
+        ),
+        (
+            "storage",
+            "compaction_max_threshold",
+            "20",
+            "FERROSA_COMPACTION_MAX_THRESHOLD",
+            "20",
+        ),
+        (
+            "storage",
+            "compaction_max_bytes",
+            "4096",
+            "FERROSA_COMPACTION_MAX_BYTES",
+            "4096",
+        ),
+        (
+            "storage",
+            "compaction_bucket_low",
+            "0.25",
+            "FERROSA_COMPACTION_BUCKET_LOW",
+            "0.25",
+        ),
+        (
+            "storage",
+            "compaction_bucket_high",
+            "2.5",
+            "FERROSA_COMPACTION_BUCKET_HIGH",
+            "2.5",
+        ),
+        (
+            "storage",
+            "compaction_retry_backoff_initial_ms",
+            "250",
+            "FERROSA_COMPACTION_RETRY_BACKOFF_INITIAL_MS",
+            "250",
+        ),
+        (
+            "storage",
+            "compaction_retry_backoff_max_ms",
+            "9000",
+            "FERROSA_COMPACTION_RETRY_BACKOFF_MAX_MS",
+            "9000",
+        ),
+        (
+            "storage",
+            "compaction_digest_failure_limit",
+            "5",
+            "FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT",
+            "5",
+        ),
+        (
+            "storage",
+            "compaction_workers",
+            "2",
+            "FERROSA_COMPACTION_WORKERS",
+            "2",
+        ),
+        (
+            "storage",
+            "compaction_task_queue_capacity_per_worker",
+            "2",
+            "FERROSA_COMPACTION_TASK_QUEUE_CAPACITY_PER_WORKER",
+            "2",
+        ),
+        (
+            "storage",
+            "compaction_result_queue_capacity_per_worker",
+            "3",
+            "FERROSA_COMPACTION_RESULT_QUEUE_CAPACITY_PER_WORKER",
+            "3",
+        ),
+        (
+            "storage",
+            "compaction_backpressure_pressure",
+            "0.75",
+            "FERROSA_COMPACTION_BACKPRESSURE_PRESSURE",
+            "0.75",
+        ),
+        (
+            "storage",
+            "compaction_readahead_bytes",
+            "8388608",
+            "FERROSA_COMPACTION_READAHEAD_BYTES",
+            "8388608",
+        ),
+        (
+            "internode",
+            "write_batch_max_frames",
+            "32",
+            "FERROSA_NET_WRITE_BATCH_MAX_FRAMES",
+            "32",
+        ),
+        (
+            "internode",
+            "write_batch_max_bytes",
+            "32768",
+            "FERROSA_NET_WRITE_BATCH_MAX_BYTES",
+            "32768",
+        ),
+        (
+            "internode",
+            "read_chunk_bytes",
+            "131072",
+            "FERROSA_NET_READ_CHUNK_BYTES",
+            "131072",
+        ),
+        (
+            "internode",
+            "min_read_room_bytes",
+            "8192",
+            "FERROSA_NET_MIN_READ_ROOM_BYTES",
+            "8192",
+        ),
+        (
+            "internode",
+            "keepalive_idle_secs",
+            "20",
+            "FERROSA_NET_KEEPALIVE_IDLE_SECS",
+            "20",
+        ),
+        (
+            "internode",
+            "keepalive_interval_secs",
+            "5",
+            "FERROSA_NET_KEEPALIVE_INTERVAL_SECS",
+            "5",
+        ),
+        (
+            "internode",
+            "keepalive_probes",
+            "4",
+            "FERROSA_NET_KEEPALIVE_PROBES",
+            "4",
+        ),
+        (
+            "internode",
+            "unacked_send_deadline_secs",
+            "45",
+            "FERROSA_NET_UNACKED_SEND_DEADLINE_SECS",
+            "45",
+        ),
+        (
+            "cql",
+            "write_batch_max_responses",
+            "32",
+            "FERROSA_CQL_WRITE_BATCH_MAX_RESPONSES",
+            "32",
+        ),
+        (
+            "cql",
+            "write_batch_max_bytes",
+            "32768",
+            "FERROSA_CQL_WRITE_BATCH_MAX_BYTES",
+            "32768",
+        ),
+        (
+            "cql",
+            "read_chunk_bytes",
+            "65536",
+            "FERROSA_CQL_READ_CHUNK_BYTES",
+            "65536",
+        ),
+        (
+            "cql",
+            "min_read_room_bytes",
+            "4096",
+            "FERROSA_CQL_MIN_READ_ROOM_BYTES",
+            "4096",
+        ),
+    ];
+
+    #[test]
+    fn every_performance_tunable_key_is_bridged_to_its_env_var() {
+        for (section, key, literal, env_key, value) in PERF_KEYS {
+            let cfg: toml::Value =
+                toml::from_str(&format!("[{section}]\n{key} = {literal}\n")).unwrap();
+            let pairs = storage_tunables_from_toml(&cfg).unwrap();
+            assert_eq!(
+                pairs,
+                vec![(*env_key, (*value).to_string())],
+                "[{section}] {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_performance_tunable_is_refused_with_its_key_named() {
+        for (section, key, literal, _, _) in PERF_KEYS {
+            let bad = if *literal == "false" {
+                "\"maybe\""
+            } else {
+                "\"lots\""
+            };
+            let cfg: toml::Value =
+                toml::from_str(&format!("[{section}]\n{key} = {bad}\n")).unwrap();
+            let err = storage_tunables_from_toml(&cfg).unwrap_err();
+            assert!(err.contains(key), "[{section}] {key}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_boolean_tunable_takes_only_true_or_false() {
+        let cfg: toml::Value = toml::from_str("[storage]\ninline_read_enabled = true\n").unwrap();
+        assert_eq!(
+            storage_tunables_from_toml(&cfg).unwrap(),
+            vec![("FERROSA_READ_INLINE", "true".to_string())]
+        );
+        for bad in ["1", "0", "\"on\""] {
+            let cfg: toml::Value =
+                toml::from_str(&format!("[storage]\ninline_read_enabled = {bad}\n")).unwrap();
+            let err = storage_tunables_from_toml(&cfg).unwrap_err();
+            assert!(err.contains("inline_read_enabled"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_fractional_tunable_must_be_finite_and_not_negative() {
+        for bad in ["-0.5", "\"nan\"", "\"inf\"", "true"] {
+            let cfg: toml::Value =
+                toml::from_str(&format!("[storage]\ncompaction_bucket_low = {bad}\n")).unwrap();
+            let err = storage_tunables_from_toml(&cfg).unwrap_err();
+            assert!(err.contains("compaction_bucket_low"), "{bad}: {err}");
         }
     }
 
