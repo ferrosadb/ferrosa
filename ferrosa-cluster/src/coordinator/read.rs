@@ -7888,11 +7888,38 @@ mod tests {
     // Additional coverage: empty ring range read
     // -----------------------------------------------------------------------
 
-    /// Range read on an empty ring returns an error (no nodes at all).
+    /// Range read of a table that is not registered on this node is an error,
+    /// not an empty result: table-absent stays distinct from table-empty.
+    #[tokio::test]
+    async fn coordinate_range_read_of_unregistered_table_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(dir.path());
+
+        let coordinator = make_coordinator(
+            TokenRing::new(),
+            noop_peer_manager(),
+            1u64,
+            storage,
+            1,
+            ConsistencyLevel::One,
+        );
+
+        let table_id = TableId::new("test_ks", "test_tbl");
+        let result = coordinator.coordinate_range_read(&table_id).await;
+        let error = result.expect_err("an unregistered table must not read as empty");
+        assert!(
+            error.to_string().contains("table not registered"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Range read of a registered, empty table on an empty ring is `Ok` with no
+    /// rows: there are no nodes to contact and nothing stored locally.
     #[tokio::test]
     async fn coordinate_range_read_empty_ring_returns_empty() {
         let dir = tempfile::tempdir().unwrap();
         let storage = test_storage(dir.path());
+        register_test_table(&storage);
 
         let coordinator = make_coordinator(
             TokenRing::new(),
