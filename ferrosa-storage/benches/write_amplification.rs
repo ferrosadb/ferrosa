@@ -7,15 +7,22 @@
 //! threshold, because the byte counters are process-wide.
 //!
 //! Prints one JSON line: payload bytes, bytes written per purpose (commit
-//! log, flush, compaction output), compaction input bytes read back, counts,
-//! wall and CPU time. Amplification = written bytes / payload bytes.
+//! log, flush, compaction output), bytes read per purpose (flush
+//! verification, compaction input by read mode, compaction output
+//! verification), SSTables per flush, compactions, the memtable's accounted
+//! bytes per flush, wall and CPU time. Amplification = bytes / payload bytes.
+//!
+//! On Linux it also records `/proc/self/io` at start and end: `rchar` and
+//! `wchar` are bytes through read and write system calls (page cache
+//! included), `read_bytes` and `write_bytes` are bytes the process caused to
+//! be fetched from or sent to the block device. `read_bytes` is the number
+//! the per-purpose read counters have to explain.
 //!
 //! Environment: `WA_FLUSH_THRESHOLD_MB` (default 64), `WA_WRITES` (default
 //! 3,000,000), `WA_KEYS` (default 1,000,000), `WA_VERIFY` (default 1).
 //!
-//! Not measured: replication, the filesystem journal, device-level bytes.
-//! Publication verification re-reads are not counted by any engine metric on
-//! this revision; compare runs with `WA_VERIFY=0` for their CPU cost.
+//! Not measured: replication and the filesystem journal. Device-level bytes
+//! are `null` where `/proc/self/io` does not exist.
 use ferrosa_common::cell::CellValue;
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::schema::{ColumnDefinition, TableSchema};
@@ -116,6 +123,59 @@ fn counter(text: &str, metric: &str) -> u64 {
     total as u64
 }
 
+/// One labelled sample of `metric`, e.g. `purpose="flush_verify"`.
+fn labelled(text: &str, metric: &str, label: &str) -> u64 {
+    let prefix = format!("{metric}{{{label}}} ");
+    let raw = text
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("metric {metric}{{{label}}} is not exported"));
+    raw.parse::<f64>()
+        .unwrap_or_else(|e| panic!("metric {metric}{{{label}}} = {raw:?} is not numeric: {e}"))
+        as u64
+}
+
+/// `/proc/self/io` counters, or `None` where the file does not exist (not
+/// Linux). A file that exists but cannot be parsed is a broken measurement.
+#[derive(Clone, Copy, Default)]
+struct ProcIo {
+    rchar: u64,
+    wchar: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+}
+
+fn proc_io() -> Option<ProcIo> {
+    let text = match std::fs::read_to_string("/proc/self/io") {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("/proc/self/io exists but cannot be read: {e}"),
+    };
+    let field = |name: &str| -> u64 {
+        let prefix = format!("{name}: ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("/proc/self/io has no {name} line"))
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("/proc/self/io {name} is not an integer: {e}"))
+    };
+    Some(ProcIo {
+        rchar: field("rchar"),
+        wchar: field("wchar"),
+        read_bytes: field("read_bytes"),
+        write_bytes: field("write_bytes"),
+    })
+}
+
+/// JSON for an optional device-level delta: a number, or `null`.
+fn json_delta(pair: Option<(ProcIo, ProcIo)>, pick: fn(&ProcIo) -> u64) -> String {
+    match pair {
+        Some((before, after)) => (pick(&after) - pick(&before)).to_string(),
+        None => "null".to_string(),
+    }
+}
+
 fn cpu_seconds() -> (f64, f64) {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `usage` is a valid, writable rusage for the duration of the call.
@@ -132,6 +192,15 @@ struct Snapshot {
     flushes: u64,
     compaction_in: u64,
     compaction_out: u64,
+    compactions: u64,
+    read_flush_verify: u64,
+    read_compaction_verify: u64,
+    read_compaction_input_direct: u64,
+    read_compaction_input_cached: u64,
+    passes_flush_verify: u64,
+    passes_compaction_verify: u64,
+    direct_read: u64,
+    direct_write: u64,
 }
 
 fn snapshot() -> Snapshot {
@@ -145,8 +214,28 @@ fn snapshot() -> Snapshot {
         flushes: counter(&storage, "ferrosa_storage_flushes_total"),
         compaction_in: counter(&storage, "ferrosa_storage_compaction_input_bytes_total"),
         compaction_out: counter(&storage, "ferrosa_storage_compaction_output_bytes_total"),
+        compactions: counter(&storage, "ferrosa_storage_compaction_completed_total"),
+        read_flush_verify: labelled(&storage, READ_BYTES, "purpose=\"flush_verify\""),
+        read_compaction_verify: labelled(&storage, READ_BYTES, "purpose=\"compaction_verify\""),
+        read_compaction_input_direct: labelled(
+            &storage,
+            READ_BYTES,
+            "purpose=\"compaction_input_direct\"",
+        ),
+        read_compaction_input_cached: labelled(
+            &storage,
+            READ_BYTES,
+            "purpose=\"compaction_input_cached\"",
+        ),
+        passes_flush_verify: labelled(&storage, READ_PASSES, "purpose=\"flush_verify\""),
+        passes_compaction_verify: labelled(&storage, READ_PASSES, "purpose=\"compaction_verify\""),
+        direct_read: ferrosa_sstable::direct::direct_read_bytes_total(),
+        direct_write: ferrosa_sstable::direct::direct_write_bytes_total(),
     }
 }
+
+const READ_BYTES: &str = "ferrosa_storage_sstable_read_pass_bytes_total";
+const READ_PASSES: &str = "ferrosa_storage_sstable_read_passes_total";
 
 fn main() {
     let threshold_mb = env_u64("WA_FLUSH_THRESHOLD_MB", 64);
@@ -168,11 +257,20 @@ fn main() {
     let tid = TableId::new("ks", "keyvalue");
 
     let before = snapshot();
+    let io_before = proc_io();
     let (user0, sys0) = cpu_seconds();
     let started = Instant::now();
     let mut payload_bytes = 0u64;
     let mut write_secs = 0f64;
     let mut state = 0x2545_F491_4F6C_DD1Du64;
+    // Per flush: SSTables it added (compaction is idle before and after the
+    // flush call, so the difference is the flush's own output), and what the
+    // memtable held when it reached the threshold.
+    let mut flush_sstables = 0u64;
+    let mut flush_sstables_max = 0u64;
+    let mut flushed_accounted_bytes = 0u64;
+    let mut flushed_payload_bytes = 0u64;
+    let mut payload_at_last_flush = 0u64;
     for n in 0..writes {
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -191,13 +289,22 @@ fn main() {
         let t = Instant::now();
         engine.write(&tid, &key, row, ts).expect("write");
         write_secs += t.elapsed().as_secs_f64();
-        if engine.memtable_size(&tid) as u64 >= threshold {
+        let accounted = engine.memtable_size(&tid) as u64;
+        if accounted >= threshold {
+            let sstables_before = engine.sstable_count(&tid) as u64;
             engine.flush(&tid).expect("flush");
+            let added = engine.sstable_count(&tid) as u64 - sstables_before;
+            flush_sstables += added;
+            flush_sstables_max = flush_sstables_max.max(added);
+            flushed_accounted_bytes += accounted;
+            flushed_payload_bytes += payload_bytes - payload_at_last_flush;
+            payload_at_last_flush = payload_bytes;
             rt.block_on(engine.drive_compactions_until_idle(&tid, COMPACTION_HANG_GUARD));
         }
     }
     let wall = started.elapsed().as_secs_f64();
     let (user1, sys1) = cpu_seconds();
+    let io = io_before.map(|before| (before, proc_io().expect("/proc/self/io vanished")));
     let after = snapshot();
 
     let commitlog = after.commitlog_written - before.commitlog_written;
@@ -206,6 +313,59 @@ fn main() {
     let compaction_in = after.compaction_in - before.compaction_in;
     let written = commitlog + flush + compaction_out;
     let ratio = |n: u64| n as f64 / payload_bytes as f64;
+    let flushes = after.flushes - before.flushes;
+    let read_flush_verify = after.read_flush_verify - before.read_flush_verify;
+    let read_compaction_verify = after.read_compaction_verify - before.read_compaction_verify;
+    let read_input_direct =
+        after.read_compaction_input_direct - before.read_compaction_input_direct;
+    let read_input_cached =
+        after.read_compaction_input_cached - before.read_compaction_input_cached;
+    let read_total =
+        read_flush_verify + read_compaction_verify + read_input_direct + read_input_cached;
+    // Zero flushes (a threshold above the whole run) reports zero per flush.
+    let per_flush = |n: u64| n.checked_div(flushes).unwrap_or(0);
+    println!(
+        concat!(
+            "{{\"kind\":\"reads\",\"flush_threshold_mb\":{},\"available_parallelism\":{},",
+            "\"flushes\":{},\"flush_sstables\":{},\"sstables_per_flush_max\":{},",
+            "\"compactions\":{},\"read_flush_verify_bytes\":{},\"flush_verify_passes\":{},",
+            "\"read_compaction_input_direct_bytes\":{},\"read_compaction_input_cached_bytes\":{},",
+            "\"read_compaction_verify_bytes\":{},\"compaction_verify_passes\":{},",
+            "\"read_total_bytes\":{},\"read_amplification\":{:.3},\"ra_flush_verify\":{:.3},",
+            "\"ra_compaction_input\":{:.3},\"ra_compaction_verify\":{:.3},",
+            "\"direct_read_bytes\":{},\"direct_write_bytes\":{},",
+            "\"proc_rchar\":{},\"proc_wchar\":{},\"proc_read_bytes\":{},\"proc_write_bytes\":{},",
+            "\"accounted_bytes_per_flush\":{},\"payload_bytes_per_flush\":{},",
+            "\"size_of_row\":{},\"size_of_cell_slot\":{}}}"
+        ),
+        threshold_mb,
+        std::thread::available_parallelism().map_or(0, |n| n.get()),
+        flushes,
+        flush_sstables,
+        flush_sstables_max,
+        after.compactions - before.compactions,
+        read_flush_verify,
+        after.passes_flush_verify - before.passes_flush_verify,
+        read_input_direct,
+        read_input_cached,
+        read_compaction_verify,
+        after.passes_compaction_verify - before.passes_compaction_verify,
+        read_total,
+        ratio(read_total),
+        ratio(read_flush_verify),
+        ratio(read_input_direct + read_input_cached),
+        ratio(read_compaction_verify),
+        after.direct_read - before.direct_read,
+        after.direct_write - before.direct_write,
+        json_delta(io, |io| io.rchar),
+        json_delta(io, |io| io.wchar),
+        json_delta(io, |io| io.read_bytes),
+        json_delta(io, |io| io.write_bytes),
+        per_flush(flushed_accounted_bytes),
+        per_flush(flushed_payload_bytes),
+        std::mem::size_of::<Row>(),
+        std::mem::size_of::<(u16, CellValue)>(),
+    );
     println!(
         concat!(
             "{{\"flush_threshold_mb\":{},\"verify\":{},\"writes\":{},\"keys\":{},",
@@ -225,7 +385,7 @@ fn main() {
         after.commitlog_append - before.commitlog_append,
         commitlog,
         flush,
-        after.flushes - before.flushes,
+        flushes,
         compaction_out,
         compaction_in,
         written,

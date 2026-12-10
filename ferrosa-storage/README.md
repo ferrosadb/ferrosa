@@ -2034,17 +2034,50 @@ Both mutation-envelope and single-row append paths have replay/value regressions
 ## Overlap-aware size-tier planning (2026-12-04)
 
 Ordinary size-tier planning sorts references within each size bucket into
-connected, inclusive token-overlap runs. A run must meet `min_threshold` before
-it produces work. Disjoint shards from one flush are retained independently;
-subsequent overlapping versions remain eligible. Nested token ranges retain
-the complete connected run, shared boundary tokens count as overlap, and
-invalid/wrapped bounds are conservatively treated as the full ring.
+connected, inclusive token-overlap runs. A run produces work when some token
+in it is covered by `min_threshold` SSTables (2026-12-10: its overlap depth,
+`max_overlap_depth`), not when it merely holds that many files. Disjoint
+shards from one flush are retained independently; subsequent overlapping
+versions remain eligible. Nested token ranges retain the complete connected
+run, shared boundary tokens count as overlap, and invalid/wrapped bounds are
+conservatively treated as the full ring.
+
+Why depth and not length: a flush splits by partition count, so the shards of
+two flushes of one token space have different boundaries and chain into a
+single connected run. Two flushes of four shards are eight files and two
+versions of any token; counting files compacted a sharded table on every
+second flush. A table whose flushes are not sharded behaves as before, since
+each of its files spans the flushed range and depth equals file count.
 
 Existing input-count/byte bounds, legacy rewrites and the engine's bounded
 backlog fallback remain in force. The fallback can still consolidate disjoint
-files when protecting the backlog bound. More physical files can remain live
-under the ordinary policy; foreground reads prune their cached token bounds.
-The change introduces no row materialization or new synchronization on reads.
+files when protecting the backlog bound: it takes the smallest files once a
+table holds more than `max_threshold` (32) of them, whatever their ranges, so
+a host with more than eight flush shards reaches it before four versions
+overlap. More physical files can remain live under the ordinary policy;
+foreground reads prune their cached token bounds. The change introduces no
+row materialization or new synchronization on reads.
+
+## Whole-file read passes are counted (2026-12-10)
+
+Every `Data.db` is read whole three times in its life: once to verify it
+before a flush promotes it, once as compaction input, and once more as the
+verification of the compaction output it is merged into. SSTable output is
+written with direct I/O, so none of those bytes are in the page cache when
+they are first read back, and compaction input is read with direct I/O by
+default. The storage metrics text reports each pass:
+
+- `ferrosa_storage_sstable_read_pass_bytes_total{purpose}`: stored bytes read.
+- `ferrosa_storage_sstable_read_passes_total{purpose}`: passes completed.
+
+`purpose` is `flush_verify`, `compaction_verify`, `compaction_input_direct`
+(always a device read) or `compaction_input_cached`. Only completed passes
+count: a refused publication or a cancelled merge adds nothing, so the totals
+never overstate. `FileFlushTarget::verify_read_passes`/`verify_read_bytes` and
+`ExecutedCompaction::read_passes` give the same figures for one target or one
+task, for callers and tests that share the process with other work.
+`benches/write_amplification.rs` prints them per payload byte beside
+`/proc/self/io`.
 
 ## Seeded automatic maintenance
 

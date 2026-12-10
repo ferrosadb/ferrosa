@@ -315,6 +315,70 @@ const PUBLICATION_REFUSED_REASONS: [PublicationRefusedReason; 4] = [
     PublicationRefusedReason::ReadbackFailed,
 ];
 
+/// Why a whole `Data.db` was read from start to end by flush or compaction.
+///
+/// Every byte an SSTable holds is written once and then read in full by each
+/// of these passes, so their sum against the bytes written is the engine's
+/// background read amplification. Point and range reads are not passes and
+/// are not counted here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SstableReadPass {
+    /// The pre-promotion verification of a flushed SSTable.
+    FlushVerify,
+    /// The pre-promotion verification of a compaction output.
+    CompactionVerify,
+    /// A compaction input scanned with direct I/O: always read from the device.
+    CompactionInputDirect,
+    /// A compaction input scanned through the page cache.
+    CompactionInputCached,
+}
+
+impl SstableReadPass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FlushVerify => "flush_verify",
+            Self::CompactionVerify => "compaction_verify",
+            Self::CompactionInputDirect => "compaction_input_direct",
+            Self::CompactionInputCached => "compaction_input_cached",
+        }
+    }
+
+    fn idx(self) -> usize {
+        match self {
+            Self::FlushVerify => 0,
+            Self::CompactionVerify => 1,
+            Self::CompactionInputDirect => 2,
+            Self::CompactionInputCached => 3,
+        }
+    }
+}
+
+const SSTABLE_READ_PASSES: [SstableReadPass; 4] = [
+    SstableReadPass::FlushVerify,
+    SstableReadPass::CompactionVerify,
+    SstableReadPass::CompactionInputDirect,
+    SstableReadPass::CompactionInputCached,
+];
+
+static SSTABLE_READ_PASS_BYTES_TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SSTABLE_READ_PASSES_TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Record one completed full read of a `Data.db` of `bytes` stored bytes.
+pub fn observe_sstable_read_pass(purpose: SstableReadPass, bytes: u64) {
+    SSTABLE_READ_PASS_BYTES_TOTAL[purpose.idx()].fetch_add(bytes, Ordering::Relaxed);
+    SSTABLE_READ_PASSES_TOTAL[purpose.idx()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Process-wide stored bytes read by full `Data.db` passes for `purpose`.
+pub fn sstable_read_pass_bytes_total(purpose: SstableReadPass) -> u64 {
+    SSTABLE_READ_PASS_BYTES_TOTAL[purpose.idx()].load(Ordering::Relaxed)
+}
+
+/// Process-wide count of full `Data.db` passes for `purpose`.
+pub fn sstable_read_passes_total(purpose: SstableReadPass) -> u64 {
+    SSTABLE_READ_PASSES_TOTAL[purpose.idx()].load(Ordering::Relaxed)
+}
+
 static FLUSH_PHASE_MICROS_TOTAL: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static FLUSH_PHASE_COUNT_TOTAL: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static FLUSHES_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -1350,6 +1414,24 @@ pub fn render_prometheus() -> String {
             "ferrosa_storage_sstable_publication_refused_total{{reason=\"{}\"}} {}\n",
             reason.label(),
             SSTABLE_PUBLICATION_REFUSED_TOTAL[reason.idx()].load(Ordering::Relaxed)
+        ));
+    }
+    out.push_str("# HELP ferrosa_storage_sstable_read_pass_bytes_total Stored Data.db bytes read by whole-file passes of flush and compaction, by purpose. compaction_input_direct always reaches the device; the others go through the page cache.\n");
+    out.push_str("# TYPE ferrosa_storage_sstable_read_pass_bytes_total counter\n");
+    for purpose in SSTABLE_READ_PASSES {
+        out.push_str(&format!(
+            "ferrosa_storage_sstable_read_pass_bytes_total{{purpose=\"{}\"}} {}\n",
+            purpose.label(),
+            SSTABLE_READ_PASS_BYTES_TOTAL[purpose.idx()].load(Ordering::Relaxed)
+        ));
+    }
+    out.push_str("# HELP ferrosa_storage_sstable_read_passes_total Whole-file Data.db read passes completed by flush and compaction, by purpose.\n");
+    out.push_str("# TYPE ferrosa_storage_sstable_read_passes_total counter\n");
+    for purpose in SSTABLE_READ_PASSES {
+        out.push_str(&format!(
+            "ferrosa_storage_sstable_read_passes_total{{purpose=\"{}\"}} {}\n",
+            purpose.label(),
+            SSTABLE_READ_PASSES_TOTAL[purpose.idx()].load(Ordering::Relaxed)
         ));
     }
     for (name, kind, help, value) in [

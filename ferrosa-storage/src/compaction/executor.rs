@@ -834,6 +834,11 @@ impl CompactionExecutor {
                                 tracing::debug!(
                                     inputs = task.inputs.len(),
                                     pool_input_opens = output.pool_input_opens,
+                                    input_passes = output.read_passes.input_passes,
+                                    input_data_bytes = output.read_passes.input_data_bytes,
+                                    input_direct = output.read_passes.input_direct,
+                                    output_verify_passes = output.read_passes.output_verify_passes,
+                                    output_verify_bytes = output.read_passes.output_verify_bytes,
                                     elapsed_ms = task_start.elapsed().as_millis() as u64,
                                     "compaction: task finished"
                                 );
@@ -1347,6 +1352,8 @@ impl CompactionExecutor {
         // This task's own count of inputs opened through the reader pool: a local,
         // so nothing running beside it can change it.
         let mut pool_input_opens = 0usize;
+        // Stored size of each input `Data.db`; the merge reads every one whole.
+        let mut input_data_sizes: Vec<u64> = Vec::with_capacity(task.inputs.len());
         let pool_table_key = task.table_id.to_string();
         for input in &task.inputs {
             cancel_point!(&pool_table_key, CancelPoint::InputOpen);
@@ -1361,6 +1368,7 @@ impl CompactionExecutor {
             let data_file_size = ensure_compaction_component(&data_path, true, true)?
                 .expect("required component returns size");
             input_size_bytes = input_size_bytes.saturating_add(data_file_size);
+            input_data_sizes.push(data_file_size);
             tracing::info!(
                 %gen,
                 data_file_size,
@@ -1560,6 +1568,18 @@ impl CompactionExecutor {
                 "compaction: dropped deletion markers and expired TTL data past gc_grace_seconds"
             );
         }
+        // The merge consumed every input to its end. Counted here, not at open,
+        // so a cancelled or failed merge does not report bytes it never read.
+        let input_pass = match read_mode {
+            InputReadMode::Cached => crate::metrics::SstableReadPass::CompactionInputCached,
+            InputReadMode::DirectScan { .. } => {
+                crate::metrics::SstableReadPass::CompactionInputDirect
+            }
+        };
+        for bytes in &input_data_sizes {
+            crate::metrics::observe_sstable_read_pass(input_pass, *bytes);
+        }
+        let input_data_bytes: u64 = input_data_sizes.iter().sum();
         let merged_partition_count = tally.partitions;
         let merged_row_count = tally.rows;
         let (min_token, max_token) = (tally.min_token, tally.max_token);
@@ -1711,6 +1731,13 @@ impl CompactionExecutor {
             },
             direct_upload,
             pool_input_opens,
+            read_passes: CompactionReadPasses {
+                input_passes: input_data_sizes.len() as u64,
+                input_data_bytes,
+                input_direct: matches!(read_mode, InputReadMode::DirectScan { .. }),
+                output_verify_passes: flush_target.verify_read_passes(),
+                output_verify_bytes: flush_target.verify_read_bytes(),
+            },
         })
     }
 }
@@ -1724,6 +1751,26 @@ pub(crate) struct ExecutedCompaction {
     /// every task in the process, so a test (or anything else) that wants to know
     /// what one task did cannot read it while other tasks run in parallel.
     pub pool_input_opens: usize,
+    /// Whole-file `Data.db` reads THIS task made. Per task for the same reason
+    /// as `pool_input_opens`: the process-wide
+    /// `sstable_read_pass_bytes_total` counts every task in the process.
+    pub read_passes: CompactionReadPasses,
+}
+
+/// The whole-file `Data.db` reads of one compaction task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompactionReadPasses {
+    /// Inputs the merge read to their end: one pass each.
+    pub input_passes: u64,
+    /// Stored bytes of those inputs.
+    pub input_data_bytes: u64,
+    /// Whether the inputs were read with direct I/O (from the device) or
+    /// through the page cache.
+    pub input_direct: bool,
+    /// Verification reads of the staged output before it was promoted.
+    pub output_verify_passes: u64,
+    /// Stored bytes of the output those verification reads took.
+    pub output_verify_bytes: u64,
 }
 
 /// Build an output `SerializationHeader` from the inputs' own headers
@@ -3213,6 +3260,91 @@ mod tests {
         );
         assert_eq!(cached.len(), 225);
         assert_eq!(scanned, cached, "scan-mode output must be identical");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compaction_reads_each_input_once_and_its_output_once() {
+        use crate::metrics::SstableReadPass;
+        use crate::metrics::{sstable_read_pass_bytes_total, sstable_read_passes_total};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = test_schema_with_columns();
+        let inputs = two_inputs_for_scan(tmp.path(), &schema);
+        let input_data_bytes: u64 = inputs
+            .iter()
+            .map(|input| {
+                let dir = crate::flush::generation_files_dir(&input.path, &input.id);
+                std::fs::metadata(dir.join(format!("{}-Data.db", input.id)))
+                    .expect("input Data.db")
+                    .len()
+            })
+            .sum();
+        assert!(input_data_bytes > 0, "fixture inputs hold data");
+
+        for (mode, direct, purpose, name) in [
+            (
+                InputReadMode::Cached,
+                false,
+                SstableReadPass::CompactionInputCached,
+                "out_cached",
+            ),
+            (
+                InputReadMode::DirectScan { window: 4096 },
+                true,
+                SstableReadPass::CompactionInputDirect,
+                "out_direct",
+            ),
+        ] {
+            let output_dir = tmp.path().join(name);
+            std::fs::create_dir_all(&output_dir).unwrap();
+            let task = CompactionTask {
+                inputs: inputs.clone(),
+                output_dir: output_dir.clone(),
+                schema: schema.clone(),
+                table_id: test_table_id(),
+                purge: None,
+            };
+            // Process-wide counters move under other tests too: only a lower
+            // bound holds for them. The exact figures are the task's own.
+            let input_bytes_before = sstable_read_pass_bytes_total(purpose);
+            let input_passes_before = sstable_read_passes_total(purpose);
+            let verify_bytes_before =
+                sstable_read_pass_bytes_total(SstableReadPass::CompactionVerify);
+            let cancel = ferrosa_common::CancelToken::new();
+            let done = CompactionExecutor::execute_task_with_policy(
+                &task,
+                None,
+                mode,
+                true,
+                &cancel,
+                |_| {},
+            )
+            .expect("compaction");
+            let output_data_bytes =
+                std::fs::metadata(output_dir.join(format!("{}-Data.db", done.metadata.id)))
+                    .expect("output Data.db")
+                    .len();
+            assert_eq!(
+                done.read_passes,
+                CompactionReadPasses {
+                    input_passes: 2,
+                    input_data_bytes,
+                    input_direct: direct,
+                    output_verify_passes: 1,
+                    output_verify_bytes: output_data_bytes,
+                },
+                "{name}: each input is read whole once, the output is read back once"
+            );
+            assert!(
+                sstable_read_pass_bytes_total(purpose) >= input_bytes_before + input_data_bytes
+            );
+            assert!(sstable_read_passes_total(purpose) >= input_passes_before + 2);
+            assert!(
+                sstable_read_pass_bytes_total(SstableReadPass::CompactionVerify)
+                    >= verify_bytes_before + output_data_bytes
+            );
+        }
     }
 
     #[cfg(unix)]

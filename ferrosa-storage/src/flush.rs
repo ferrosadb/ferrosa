@@ -898,6 +898,12 @@ pub struct FileFlushTarget {
     base_dir: PathBuf,
     /// Monotonically increasing generation counter.
     generation: AtomicU64,
+    /// Whole-file verification reads this target completed before promoting,
+    /// and the stored `Data.db` bytes they read. Per target, so a caller (or a
+    /// test) can state what its own publications read while other targets in
+    /// the process publish; the process-wide totals are in `crate::metrics`.
+    verify_read_passes: AtomicU64,
+    verify_read_bytes: AtomicU64,
 }
 
 /// Test-only durability observation seam.
@@ -1338,12 +1344,31 @@ impl FileFlushTarget {
         Ok(Self {
             base_dir,
             generation: AtomicU64::new(0),
+            verify_read_passes: AtomicU64::new(0),
+            verify_read_bytes: AtomicU64::new(0),
         })
     }
 
     /// Returns the current generation counter value (the last generation written).
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+
+    /// Whole-file verification reads this target completed before promoting.
+    pub fn verify_read_passes(&self) -> u64 {
+        self.verify_read_passes.load(Ordering::Relaxed)
+    }
+
+    /// Stored `Data.db` bytes those verification reads took from the file.
+    pub fn verify_read_bytes(&self) -> u64 {
+        self.verify_read_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Count one completed verification read, here and process-wide.
+    fn note_verify_read(&self, purpose: crate::metrics::SstableReadPass, bytes: u64) {
+        self.verify_read_passes.fetch_add(1, Ordering::Relaxed);
+        self.verify_read_bytes.fetch_add(bytes, Ordering::Relaxed);
+        crate::metrics::observe_sstable_read_pass(purpose, bytes);
     }
 
     /// Create a file flush target that starts after the highest existing generation.
@@ -1361,6 +1386,8 @@ impl FileFlushTarget {
         Ok(Self {
             base_dir,
             generation: AtomicU64::new(max_gen.max(node_offset)),
+            verify_read_passes: AtomicU64::new(0),
+            verify_read_bytes: AtomicU64::new(0),
         })
     }
 
@@ -2375,6 +2402,7 @@ impl FileFlushTarget {
         &self,
         output: SSTableOutputFiles,
         drop_cache_after_verify: bool,
+        purpose: crate::metrics::SstableReadPass,
         verify: impl for<'a> FnOnce(
             &'a SSTableReader<FileReadAt>,
         ) -> std::result::Result<
@@ -2521,6 +2549,11 @@ impl FileFlushTarget {
             }
             Ok(counts)
         });
+        // A refused publication also read the file, in part or in full; only
+        // completed passes are counted, so the counters never overstate.
+        if let Ok(counts) = &verified {
+            self.note_verify_read(purpose, counts.raw_bytes());
+        }
         if let Err(error) = verified {
             let reason = match &error {
                 VerificationError::Digest(_) => {
@@ -2590,7 +2623,12 @@ impl FileFlushTarget {
             VerificationError,
         >,
     ) -> Result<SSTableReader<FileReadAt>> {
-        self.flush_files_inner(output, true, verify)
+        self.flush_files_inner(
+            output,
+            true,
+            crate::metrics::SstableReadPass::CompactionVerify,
+            verify,
+        )
     }
 }
 
@@ -2787,18 +2825,24 @@ impl FlushTarget for FileFlushTarget {
     }
 
     fn flush_files(&self, output: SSTableOutputFiles) -> Result<SSTableReader<FileReadAt>> {
-        self.flush_files_inner(output, false, |reader| {
-            reader.verify_integrity(VerificationMode::Framing, |_| Ok(()))
-        })
+        self.flush_files_inner(
+            output,
+            false,
+            crate::metrics::SstableReadPass::FlushVerify,
+            |reader| reader.verify_integrity(VerificationMode::Framing, |_| Ok(())),
+        )
     }
 
     fn flush_deferred_files(
         &self,
         output: SSTableOutputFiles,
     ) -> Result<SSTableReader<FileReadAt>> {
-        self.flush_files_inner(output, true, |reader| {
-            reader.verify_integrity(VerificationMode::Framing, |_| Ok(()))
-        })
+        self.flush_files_inner(
+            output,
+            true,
+            crate::metrics::SstableReadPass::FlushVerify,
+            |reader| reader.verify_integrity(VerificationMode::Framing, |_| Ok(())),
+        )
     }
 
     fn last_generation(&self) -> u64 {
@@ -4986,6 +5030,99 @@ mod tests {
         }
         assert_eq!(actual, expected);
         verify_promoted_sstable(&reader).unwrap();
+    }
+
+    fn partitions_for_read_pass_tests() -> Vec<Partition> {
+        let mut partitions: Vec<Partition> = (0..300)
+            .map(|i| {
+                make_partition(
+                    &format!("key-{i:04}"),
+                    format!("value-{i:04}").as_bytes(),
+                    5000,
+                )
+            })
+            .collect();
+        // The writer takes partitions in token order.
+        partitions.sort_by(|a, b| a.key.cmp(&b.key));
+        partitions
+    }
+
+    #[test]
+    fn publication_reads_the_staged_data_once_and_reports_the_bytes() {
+        use crate::metrics::{
+            render_prometheus, sstable_read_pass_bytes_total, sstable_read_passes_total,
+            SstableReadPass,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let partitions = partitions_for_read_pass_tests();
+        let (target, output) = staged_output_for_digest_tests(dir.path(), &partitions);
+        let data_len = output.data_len;
+        assert!(data_len > 0, "fixture writes data");
+        assert_eq!(
+            (target.verify_read_passes(), target.verify_read_bytes()),
+            (0, 0)
+        );
+        // Process-wide counters move under other tests too: lower bounds only.
+        let bytes_before = sstable_read_pass_bytes_total(SstableReadPass::FlushVerify);
+        let passes_before = sstable_read_passes_total(SstableReadPass::FlushVerify);
+
+        let reader = FlushTarget::flush_deferred_files(&target, output).unwrap();
+
+        assert_eq!(
+            (target.verify_read_passes(), target.verify_read_bytes()),
+            (1, data_len),
+            "one forward pass over exactly the stored Data.db bytes"
+        );
+        let live = target.component_paths(target.generation()).data;
+        assert_eq!(std::fs::metadata(&live).unwrap().len(), data_len);
+        let mut published = reader.partitions_iter().unwrap();
+        let mut published_partitions = 0;
+        while published.next_partition_count().unwrap().is_some() {
+            published_partitions += 1;
+        }
+        assert_eq!(published_partitions, partitions.len());
+        assert!(
+            sstable_read_pass_bytes_total(SstableReadPass::FlushVerify) >= bytes_before + data_len
+        );
+        assert!(sstable_read_passes_total(SstableReadPass::FlushVerify) > passes_before);
+        let text = render_prometheus();
+        for series in [
+            "ferrosa_storage_sstable_read_pass_bytes_total{purpose=\"flush_verify\"} ",
+            "ferrosa_storage_sstable_read_pass_bytes_total{purpose=\"compaction_verify\"} ",
+            "ferrosa_storage_sstable_read_pass_bytes_total{purpose=\"compaction_input_direct\"} ",
+            "ferrosa_storage_sstable_read_pass_bytes_total{purpose=\"compaction_input_cached\"} ",
+            "ferrosa_storage_sstable_read_passes_total{purpose=\"flush_verify\"} ",
+        ] {
+            assert!(text.contains(series), "storage metrics text lacks {series}");
+        }
+    }
+
+    #[test]
+    fn refused_publication_fails_loudly_and_counts_no_completed_read_pass() {
+        // Same path as the test above, with one stored byte flipped after the
+        // writer finished: the single pass must still refuse it by digest.
+        let dir = tempfile::tempdir().unwrap();
+        let partitions = partitions_for_read_pass_tests();
+        let (target, output) = staged_output_for_digest_tests(dir.path(), &partitions);
+        let mut data = std::fs::read(&output.data).unwrap();
+        let middle = data.len() / 2;
+        data[middle] ^= 0x01;
+        std::fs::write(&output.data, &data).unwrap();
+
+        let error = match FlushTarget::flush_deferred_files(&target, output) {
+            Ok(_) => panic!("a flipped Data.db byte must not publish"),
+            Err(e) => e.to_string(),
+        };
+        assert!(error.contains("Digest.crc32 mismatch"), "{error}");
+        assert_eq!(
+            (target.verify_read_passes(), target.verify_read_bytes()),
+            (0, 0),
+            "a refused publication is not a completed pass"
+        );
+        assert!(
+            !target.component_paths(target.generation()).data.exists(),
+            "refused output must not take a live name"
+        );
     }
 
     #[test]
