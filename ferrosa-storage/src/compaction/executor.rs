@@ -1574,7 +1574,7 @@ impl CompactionExecutor {
         }
         let finish_start = Instant::now();
         let output = writer
-            .finish_to_directory_deferred_sync(&staging_dir)
+            .finish_for_publication(&staging_dir)
             .map_err(|e| format!("finish: {e}"))?;
         crate::metrics::observe_compaction_phase(
             crate::metrics::CompactionPhase::WriterFinish,
@@ -1601,73 +1601,36 @@ impl CompactionExecutor {
             return Err(c.to_string());
         }
         let local_write_start = Instant::now();
-        let reader = flush_target
-            .flush_deferred_files(output)
+        flush_target
+            .flush_deferred_files_checked(output, |reader| {
+                use ferrosa_sstable::reader::verification::{VerificationError, VerificationEvent, VerificationMode};
+                let verify_start = Instant::now();
+                let mode = if verify_output { VerificationMode::DecodeRows } else { VerificationMode::Framing };
+                let counts = reader.verify_integrity(mode, |event| {
+                    if matches!(event, VerificationEvent::Partition) && verify_output {
+                        cancel_point!(&pool_table_key, CancelPoint::VerifyPartition);
+                    }
+                    cancel.check().map_err(|e| ferrosa_common::Error::InvalidData(e.to_string()))
+                })?;
+                if verify_output {
+                    crate::metrics::observe_compaction_phase(
+                        crate::metrics::CompactionPhase::OutputVerify, verify_start.elapsed());
+                    if counts.partitions() != merged_partition_count || counts.rows() != merged_row_count {
+                        return Err(VerificationError::Readback(ferrosa_common::Error::InvalidData(format!(
+                            "compaction output SSTable is corrupt: expected {} partitions/{} rows, readback got {} partitions/{} rows",
+                            merged_partition_count, merged_row_count, counts.partitions(), counts.rows()))));
+                    }
+                    tracing::info!(partitions = counts.partitions(), rows = counts.rows(),
+                        "compaction: output verified (streaming readback matches merge)");
+                }
+                cancel.check().map_err(|e| VerificationError::Readback(ferrosa_common::Error::InvalidData(e.to_string())))?;
+                Ok(counts)
+            })
             .map_err(|e| format!("flush output: {e}"))?;
         crate::metrics::observe_compaction_phase(
             crate::metrics::CompactionPhase::LocalWriteSstable,
             local_write_start.elapsed(),
         );
-
-        if verify_output {
-            // 5. Streaming readback verification — count partitions and rows
-            //    without materializing the output back into a Vec.  Catches
-            //    Data.db / Partitions.db inconsistencies that would corrupt
-            //    later reads.
-            let mut readback_partitions: u64 = 0;
-            let mut readback_rows: usize = 0;
-            let verify_start = Instant::now();
-            {
-                let mut iter = reader
-                    .scan_iter()
-                    .map_err(|e| format!("CORRUPTION: output partitions_iter failed: {e}"))?;
-                let mut row = ferrosa_sstable::types::Row {
-                    clustering: Vec::new(),
-                    cells: Vec::new(),
-                    deletion: ferrosa_sstable::types::DeletionTime::LIVE,
-                    primary_key_liveness: ferrosa_sstable::types::LivenessInfo::NONE,
-                };
-                while iter
-                    .next_partition_header_only()
-                    .map_err(|e| format!("CORRUPTION: output read failed: {e}"))?
-                    .is_some()
-                {
-                    cancel_point!(&pool_table_key, CancelPoint::VerifyPartition);
-                    cancel.check().map_err(|e| e.to_string())?;
-                    readback_partitions += 1;
-                    while iter
-                        .next_clustered_row_into(&mut row)
-                        .map_err(|e| format!("CORRUPTION: output read failed: {e}"))?
-                    {
-                        cancel.check().map_err(|e| e.to_string())?;
-                        readback_rows += 1;
-                    }
-                }
-            }
-            crate::metrics::observe_compaction_phase(
-                crate::metrics::CompactionPhase::OutputVerify,
-                verify_start.elapsed(),
-            );
-            if readback_partitions != merged_partition_count || readback_rows != merged_row_count {
-                tracing::error!(
-                    written_partitions = merged_partition_count,
-                    written_rows = merged_row_count,
-                    readback_partitions,
-                    readback_rows,
-                    "compaction: CORRUPTION DETECTED in output SSTable"
-                );
-                return Err(format!(
-                    "compaction output SSTable is corrupt: expected {} partitions/{} rows, \
-                     readback got {} partitions/{} rows",
-                    merged_partition_count, merged_row_count, readback_partitions, readback_rows
-                ));
-            }
-            tracing::info!(
-                partitions = readback_partitions,
-                rows = readback_rows,
-                "compaction: output verified (streaming readback matches merge)"
-            );
-        }
 
         let gen = flush_target.generation();
         let output_id = format!("{gen}");

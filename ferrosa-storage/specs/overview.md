@@ -752,3 +752,9 @@ regression guard exercises the production smoke-test entry point.
 doc-key tie-break. `fulltext_search` remains as the key-only compatibility
 wrapper. Cross-source hits are deduplicated by doc key with the maximum score
 before ordering/truncation. The key-only wrapper preserves the new order.
+
+## Publication verification ownership
+
+File-output publication follows staged-length checks, component sync, a combined independent data-verification gate, component identity recheck, promotion and directory sync. Private verification receipts identify the reader that performed the checks; the publisher also validates deferred writer counts before assigning live names. Immutable parsed metadata is moved across the same-object rename rather than loaded by a second reader.
+
+Optional compaction full decoding is integrated into this pre-promotion gate. It preserves clustered-row/partition tally checks and cancellation boundaries while retaining mandatory digest/framing validation when disabled. Corruption or incomplete validation cannot produce a usable publication receipt. Cancellation may still drain raw bytes to preserve digest-first error precedence. Component identity checks assume the staging generation namespace remains exclusively owned; they are not a security boundary against unrelated external filesystem writers.

@@ -16,13 +16,14 @@ use crate::bloom::BloomFilter;
 use crate::checksum::{self, ChunkCrcTable};
 use crate::compression::CompressionInfo;
 use crate::data::DataReader;
-use crate::io::ReadAt;
+use crate::io::{FixedLengthRead, ReadAt};
 use crate::partition_index::{PartitionIndex, PartitionLookup};
 use crate::row_index::{lookup_clustering_in_entry, RowIndex};
 use crate::statistics::{read_statistics, ClusteringRowOrder, SerializationHeader};
 use crate::types::Partition;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+pub mod verification;
 
 const DEFAULT_DECOMPRESSED_CHUNK_CACHE_ENTRIES: usize = 128;
 const CHUNK_CACHE_ENTRY_OVERHEAD_BYTES: usize = 64;
@@ -475,7 +476,12 @@ struct ChunkedCompressedData<'a, R: ReadAt> {
 }
 
 impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
-    fn new(data: &'a R, ci: &'a CompressionInfo, cache: &'a ChunkCache) -> Result<Self> {
+    fn with_length(
+        data: &'a R,
+        ci: &'a CompressionInfo,
+        cache: &'a ChunkCache,
+        compressed_file_len: u64,
+    ) -> Result<Self> {
         if ci.chunk_length == 0 {
             return Err(ferrosa_common::Error::InvalidFormat(
                 "compressed SSTable has zero chunk length".into(),
@@ -484,7 +490,7 @@ impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
         Ok(Self {
             data,
             ci,
-            compressed_file_len: data.len()?,
+            compressed_file_len,
             cache,
             first: std::sync::OnceLock::new(),
         })
@@ -597,8 +603,16 @@ struct ChunkedUncompressedData<'a, R: ReadAt> {
 }
 
 impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
+    #[cfg(test)]
     fn new(data: &'a R, table: &'a ChunkCrcTable, cache: &'a ChunkCache) -> Result<Self> {
-        let data_len = data.len()?;
+        Self::with_length(data, table, cache, data.len()?)
+    }
+    fn with_length(
+        data: &'a R,
+        table: &'a ChunkCrcTable,
+        cache: &'a ChunkCache,
+        data_len: u64,
+    ) -> Result<Self> {
         let expected = table.expected_chunk_count(data_len);
         if expected != table.crcs.len() as u64 {
             return Err(ferrosa_common::Error::InvalidFormat(format!(
@@ -826,7 +840,7 @@ enum ReadSource<'a, R: ReadAt> {
     Scan(ScanData<'a, R>),
     Compressed(ChunkedCompressedData<'a, R>),
     Verified(ChunkedUncompressedData<'a, R>),
-    Raw(&'a R),
+    Raw(FixedLengthRead<'a, R>),
 }
 
 impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
@@ -901,6 +915,8 @@ pub struct SSTableReader<R: ReadAt> {
     /// [`Self::header`] returns.
     header: SerializationHeader,
     data: R,
+    /// Logical extent captured once for this immutable generation.
+    data_len: u64,
     /// Bounded cache of decompressed compressed Data.db chunks. Point reads use
     /// this to avoid decompressing the whole SSTable for one partition/row.
     decompressed_chunks: ChunkCache,
@@ -950,11 +966,42 @@ pub struct SSTableReader<R: ReadAt> {
 }
 
 impl<R: ReadAt> SSTableReader<R> {
+    /// Move component readers without reloading immutable parsed metadata.
+    /// The mapping must preserve the bytes of each component (for example a rename).
+    pub fn map_readers<T: ReadAt>(
+        self,
+        mut map: impl FnMut(R) -> Result<T>,
+    ) -> Result<SSTableReader<T>> {
+        Ok(SSTableReader {
+            partition_index: self.partition_index.map_reader(&mut map)?,
+            index_bounds_are_byte_comparable: self.index_bounds_are_byte_comparable,
+            bloom_filter: self.bloom_filter,
+            compression_info: self.compression_info,
+            stored: self.stored,
+            header: self.header,
+            data: map(self.data)?,
+            data_len: self.data_len,
+            decompressed_chunks: self.decompressed_chunks,
+            crc_table: self.crc_table,
+            verified_uncompressed_chunks: self.verified_uncompressed_chunks,
+            digest: self.digest,
+            crc_missing_warned: self.crc_missing_warned,
+            digest_missing_warned: self.digest_missing_warned,
+            rows: map(self.rows)?,
+            partition_offsets: self.partition_offsets,
+            partition_token_offsets: self.partition_token_offsets,
+            row_order: self.row_order,
+            clustering_cmp: self.clustering_cmp,
+            stored_order: self.stored_order,
+        })
+    }
+
     /// Open an SSTable from its component file handles.
     ///
     /// Parses the bloom filter, compression info, and statistics from their
     /// in-memory byte buffers, and opens the partition index from its reader.
     pub fn open(components: SSTableComponents<R>) -> Result<Self> {
+        let data_len = components.data.len()?;
         let bloom_filter = BloomFilter::read(&components.filter)?;
 
         let compression_info = match components.compression_info {
@@ -998,6 +1045,7 @@ impl<R: ReadAt> SSTableReader<R> {
             stored: header,
             header: normalised_header,
             data: components.data,
+            data_len,
             decompressed_chunks: ChunkCache::for_reader()?,
             crc_table: None,
             verified_uncompressed_chunks: ChunkCache::for_reader()?,
@@ -1044,7 +1092,7 @@ impl<R: ReadAt> SSTableReader<R> {
             ));
         }
         let table = ChunkCrcTable::parse(bytes)?;
-        let data_len = self.data.len()?;
+        let data_len = self.data_len;
         let expected = table.expected_chunk_count(data_len);
         if expected != table.crcs.len() as u64 {
             return Err(ferrosa_common::Error::InvalidFormat(format!(
@@ -1128,16 +1176,18 @@ impl<R: ReadAt> SSTableReader<R> {
     /// Preserve decompression and checksum caches while borrowing a session reader.
     fn data_source_with<'a, T: ReadAt>(&'a self, data: &'a T) -> Result<ReadSource<'a, T>> {
         if let Some(ref ci) = self.compression_info {
-            Ok(ReadSource::Compressed(ChunkedCompressedData::new(
+            Ok(ReadSource::Compressed(ChunkedCompressedData::with_length(
                 data,
                 ci,
                 &self.decompressed_chunks,
+                self.data_len,
             )?))
         } else if let Some(ref table) = self.crc_table {
-            Ok(ReadSource::Verified(ChunkedUncompressedData::new(
+            Ok(ReadSource::Verified(ChunkedUncompressedData::with_length(
                 data,
                 table,
                 &self.verified_uncompressed_chunks,
+                self.data_len,
             )?))
         } else {
             if !self.crc_missing_warned.swap(true, Ordering::Relaxed) {
@@ -1146,7 +1196,10 @@ impl<R: ReadAt> SSTableReader<R> {
                      checksum-verified (old SSTable predating T-011, or CRC.db not loaded)"
                 );
             }
-            Ok(ReadSource::Raw(data))
+            Ok(ReadSource::Raw(FixedLengthRead {
+                data,
+                len: self.data_len,
+            }))
         }
     }
 
@@ -1548,7 +1601,7 @@ impl<R: ReadAt> SSTableReader<R> {
 
     /// Returns the length of the Data.db file (or buffer) in bytes.
     pub fn data_file_length(&self) -> Result<u64> {
-        self.data.len()
+        Ok(self.data_len)
     }
 
     /// Number of partitions reachable by walking `Data.db` from byte 0, using
@@ -1606,7 +1659,7 @@ impl<R: ReadAt> SSTableReader<R> {
     /// in-memory readers (tests), this is the byte count of the `Vec<u8>`
     /// buffers. For file-backed readers, it reflects the actual file sizes.
     pub fn total_size(&self) -> u64 {
-        let data_len = self.data.len().unwrap_or(0);
+        let data_len = self.data_len;
         let partitions_len = self.partition_index.file_size();
         data_len + partitions_len
     }
@@ -1642,7 +1695,7 @@ impl<R: ReadAt> SSTableReader<R> {
     /// Sequential, task-owned scan buffers bypass the shared chunk caches.
     /// The cursor is deliberately not Sync; each worker owns its decode state.
     pub fn scan_iter(&self) -> Result<PartitionIter<'_, R>> {
-        let file_len = self.data.len()?;
+        let file_len = self.data_len;
         if let Some(crc) = &self.crc_table {
             if crc.expected_chunk_count(file_len) != crc.crcs.len() as u64 {
                 return Err(ferrosa_common::Error::InvalidData(
@@ -2363,7 +2416,7 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
         };
         self.pos = match offsets.get(next_idx) {
             Some(&p) => p,
-            None => self.sst.data.len()?, // past last partition → EOF
+            None => self.sst.data_len, // past last partition → EOF
         };
         Ok(())
     }
@@ -2655,6 +2708,427 @@ mod tests {
             .sum();
         assert_eq!(sum, cache.resident_bytes.load(Ordering::Acquire));
         assert!(cache.entry_count() <= 16);
+    }
+
+    #[test]
+    fn publication_handoff_defers_writer_readback_without_dropping_count_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = crate::writer::SSTableWriter::new_file_backed(
+            crate::writer::WriteOptions::default(),
+            test_header(),
+            dir.path().join("Data.db"),
+        )
+        .unwrap();
+        writer
+            .add_partition(&Partition {
+                key: DecoratedKey::new(PartitionKey::from(b"handoff".as_slice())),
+                deletion: crate::types::DeletionTime::LIVE,
+                static_row: None,
+                rows: Vec::new(),
+            })
+            .unwrap();
+        crate::writer::OUTPUT_READBACKS.with(|calls| calls.set(0));
+        let output = writer.finish_for_publication(dir.path()).unwrap();
+        assert_eq!(output.required_partition_count(), Some(1));
+        assert_eq!(
+            crate::writer::OUTPUT_READBACKS.with(|calls| calls.get()),
+            0,
+            "publication must own the only independent file verification pass"
+        );
+    }
+
+    fn verification_fixture(
+        compression: Option<crate::Compression>,
+        chunk_size: usize,
+    ) -> SSTableReader<CountingReadAt> {
+        verification_fixture_rows(compression, chunk_size, 100)
+    }
+    fn verification_fixture_rows(
+        compression: Option<crate::Compression>,
+        chunk_size: usize,
+        row_count: usize,
+    ) -> SSTableReader<CountingReadAt> {
+        use crate::writer::{SSTableWriter, WriteOptions};
+        let mut writer = SSTableWriter::new(
+            WriteOptions {
+                compression,
+                chunk_size,
+                verify_output: false,
+                bloom_fp_chance: 0.01,
+            },
+            test_header(),
+        );
+        let key = DecoratedKey::new(PartitionKey::from(b"verify".as_slice()));
+        let rows = (0..row_count)
+            .map(|i| {
+                Arc::new(crate::types::Row {
+                    clustering: (i as i32).to_be_bytes().to_vec(),
+                    cells: vec![(
+                        0,
+                        ferrosa_common::CellValue::live(vec![b'x'; 600], 1_000_000),
+                    )],
+                    deletion: crate::types::DeletionTime::LIVE,
+                    primary_key_liveness: crate::types::LivenessInfo::with_timestamp(1_000_000),
+                })
+            })
+            .collect();
+        writer
+            .add_partition(&Partition {
+                key,
+                deletion: crate::types::DeletionTime::LIVE,
+                static_row: None,
+                rows,
+            })
+            .unwrap();
+        let output = writer.finish().unwrap();
+        let digest = output.digest.clone();
+        let crc = output.crc.clone();
+        let mut reader = SSTableReader::open(components_from(output)).unwrap();
+        reader.load_digest(&digest).unwrap();
+        if let Some(crc) = crc {
+            reader.load_crc_table(&crc).unwrap();
+        }
+        reader
+    }
+
+    #[test]
+    fn file_backed_verification_io_before_after_report() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        #[derive(Default)]
+        struct Counters {
+            reads: Cell<u64>,
+            metadata: Cell<u64>,
+            ranges: RefCell<Vec<std::ops::Range<u64>>>,
+        }
+        struct FileProbe {
+            file: crate::io::FileReadAt,
+            counters: Rc<Counters>,
+            data: bool,
+        }
+        impl ReadAt for FileProbe {
+            fn len(&self) -> Result<u64> {
+                self.counters.metadata.set(self.counters.metadata.get() + 1);
+                self.file.len()
+            }
+            fn read_at(&self, out: &mut [u8], offset: u64) -> Result<usize> {
+                let n = self.file.read_at(out, offset)?;
+                if self.data && n > 0 {
+                    self.counters
+                        .reads
+                        .set(self.counters.reads.get() + n as u64);
+                    self.counters
+                        .ranges
+                        .borrow_mut()
+                        .push(offset..offset + n as u64);
+                }
+                Ok(n)
+            }
+        }
+        let fixture = verification_fixture_rows(None, 65536, 1000);
+        let dir = tempfile::tempdir().unwrap();
+        let counters = Rc::new(Counters::default());
+        let open = |name: &str, bytes: &[u8], data| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            FileProbe {
+                file: crate::io::FileReadAt::open(path).unwrap(),
+                counters: counters.clone(),
+                data,
+            }
+        };
+        let data_pointer = fixture.data.data.as_ptr();
+        // Move the parsed generation into real file readers, retaining its header,
+        // format version and checksum metadata without cloning row payloads.
+        let reader = fixture
+            .map_readers(|component| {
+                let data = component.data.as_ptr() == data_pointer;
+                let name = if data {
+                    "1-Data.db"
+                } else if component.data.is_empty() {
+                    "1-Rows.db"
+                } else {
+                    "1-Partitions.db"
+                };
+                Ok(open(name, &component.data, data))
+            })
+            .unwrap();
+        counters.reads.set(0);
+        reader.verify_digest().unwrap();
+        let mut legacy = reader.scan_iter().unwrap();
+        while legacy.next_partition_count().unwrap().is_some() {}
+        let legacy_bytes = counters.reads.get();
+        counters.reads.set(0);
+        counters.ranges.borrow_mut().clear();
+        let proof = reader
+            .verify_integrity(verification::VerificationMode::Framing, |_| Ok(()))
+            .unwrap();
+        assert_eq!((proof.partitions(), proof.rows()), (1, 1000));
+        let fused_bytes = counters.reads.get();
+        assert_eq!(legacy_bytes, 2 * reader.data_len);
+        assert_eq!(fused_bytes, reader.data_len);
+        let mut frontier = 0;
+        for range in counters.ranges.borrow().iter() {
+            assert_eq!(range.start, frontier);
+            frontier = range.end;
+        }
+        assert_eq!(frontier, reader.data_len);
+        let key = DecoratedKey::new(PartitionKey::from(b"verify".as_slice()));
+        reader.get_partition_limited_rows(&key, 1).unwrap().unwrap();
+        counters.reads.set(0);
+        counters.metadata.set(0);
+        for _ in 0..1000 {
+            reader.get_partition_limited_rows(&key, 1).unwrap().unwrap();
+        }
+        assert_eq!(counters.reads.get(), 0);
+        assert_eq!(counters.metadata.get(), 0);
+        if let Some(path) = std::env::var_os("FERROSA_VERIFICATION_REPORT") {
+            std::fs::write(path, format!("{{\"rows\":1000,\"value_bytes\":600,\"data_file_bytes\":{},\"legacy_verification_bytes\":{},\"fused_verification_bytes\":{},\"warm_reads\":1000,\"warm_backing_bytes\":0,\"warm_metadata_calls\":0}}\n", reader.data_len, legacy_bytes, fused_bytes)).unwrap();
+        }
+    }
+
+    #[test]
+    fn full_verification_preserves_static_rows_and_tombstone_count_semantics() {
+        use crate::types::{DeletionTime, LivenessInfo, Row};
+        use crate::writer::{SSTableWriter, WriteOptions};
+        use ferrosa_common::CellValue;
+        let mut header = test_header();
+        header.min_local_deletion_time = 100;
+        header.static_columns = vec![(
+            b"s".to_vec(),
+            "org.apache.cassandra.db.marshal.UTF8Type".into(),
+        )];
+        let mut partitions = vec![
+            Partition {
+                key: DecoratedKey::new(PartitionKey::from(b"static".as_slice())),
+                deletion: DeletionTime::LIVE,
+                static_row: Some(Row {
+                    clustering: Vec::new(),
+                    cells: vec![(0, CellValue::live(b"static-value".to_vec(), 1_000_001))],
+                    deletion: DeletionTime::LIVE,
+                    primary_key_liveness: LivenessInfo::with_timestamp(1_000_001),
+                }),
+                rows: vec![Arc::new(Row {
+                    clustering: 1_i32.to_be_bytes().to_vec(),
+                    cells: Vec::new(),
+                    deletion: DeletionTime::new(1_000_002, 101),
+                    primary_key_liveness: LivenessInfo::NONE,
+                })],
+            },
+            Partition {
+                key: DecoratedKey::new(PartitionKey::from(b"partition-delete".as_slice())),
+                deletion: DeletionTime::new(1_000_003, 102),
+                static_row: None,
+                rows: Vec::new(),
+            },
+        ];
+        partitions.sort_by(|a, b| a.key.cmp(&b.key));
+        let mut writer = SSTableWriter::new(
+            WriteOptions {
+                compression: None,
+                verify_output: false,
+                ..WriteOptions::default()
+            },
+            header,
+        );
+        for partition in &partitions {
+            writer.add_partition(partition).unwrap();
+        }
+        let output = writer.finish().unwrap();
+        let digest = output.digest.clone();
+        let crc = output.crc.clone().unwrap();
+        let mut reader = SSTableReader::open(components_from(output)).unwrap();
+        reader.load_digest(&digest).unwrap();
+        reader.load_crc_table(&crc).unwrap();
+        let framing = reader
+            .verify_integrity(verification::VerificationMode::Framing, |_| Ok(()))
+            .unwrap();
+        assert_eq!((framing.partitions(), framing.rows()), (2, 2));
+        let full = reader
+            .verify_integrity(verification::VerificationMode::DecodeRows, |_| Ok(()))
+            .unwrap();
+        assert_eq!((full.partitions(), full.rows()), (2, 1));
+        let actual = reader
+            .get_partition(
+                &partitions
+                    .iter()
+                    .find(|p| p.static_row.is_some())
+                    .unwrap()
+                    .key,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            actual.static_row.unwrap().cells[0]
+                .1
+                .value
+                .as_deref()
+                .unwrap(),
+            b"static-value"
+        );
+        assert!(!actual.rows[0].deletion.is_live());
+        let deleted = reader
+            .get_partition(
+                &partitions
+                    .iter()
+                    .find(|p| !p.deletion.is_live())
+                    .unwrap()
+                    .key,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleted.deletion, DeletionTime::new(1_000_003, 102));
+    }
+
+    #[test]
+    fn independent_verifier_streams_all_codecs_and_cross_chunk_lookback() {
+        use verification::VerificationMode;
+        for compression in [
+            None,
+            Some(crate::Compression::Lz4),
+            Some(crate::Compression::Zstd { level: 1 }),
+        ] {
+            for chunk_size in [1, 16, 65536] {
+                for mode in [VerificationMode::Framing, VerificationMode::DecodeRows] {
+                    let reader = verification_fixture(compression.clone(), chunk_size);
+                    reader.data.bytes_read.store(0, Ordering::Relaxed);
+                    let counts = reader.verify_integrity(mode, |_| Ok(())).unwrap();
+                    assert_eq!((counts.partitions(), counts.rows()), (1, 100));
+                    assert_eq!(reader.data.bytes_read(), reader.data_len);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn independent_verifier_detects_disk_corruption_behind_warm_cache() {
+        for compression in [
+            None,
+            Some(crate::Compression::Lz4),
+            Some(crate::Compression::Zstd { level: 1 }),
+        ] {
+            let mut reader = verification_fixture(compression, 64);
+            let key = DecoratedKey::new(PartitionKey::from(b"verify".as_slice()));
+            assert!(reader.get_partition(&key).unwrap().is_some());
+            let middle = reader.data.data.len() / 2;
+            reader.data.data[middle] ^= 1;
+            let error = reader
+                .verify_integrity(verification::VerificationMode::Framing, |_| Ok(()))
+                .unwrap_err();
+            assert!(
+                matches!(error, verification::VerificationError::Digest(_)),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn independent_verifier_keeps_chunk_crc_check_when_digest_matches() {
+        let mut reader = verification_fixture(Some(crate::Compression::Lz4), 64);
+        reader.data.data[10] ^= 1;
+        reader.digest = Some(crate::checksum::digest_bytes(&reader.data.data));
+        let error = reader
+            .verify_integrity(verification::VerificationMode::Framing, |_| Ok(()))
+            .unwrap_err();
+        assert!(
+            matches!(error, verification::VerificationError::Readback(_)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn independent_verifier_cancellation_does_not_hide_bad_digest() {
+        let mut reader = verification_fixture(None, 64);
+        reader.digest = Some(0);
+        let error = reader
+            .verify_integrity(verification::VerificationMode::DecodeRows, |_| {
+                Err(ferrosa_common::Error::InvalidData("cancelled".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(error, verification::VerificationError::Digest(_)));
+        reader.digest = Some(crate::checksum::digest_bytes(&reader.data.data));
+        let error = reader
+            .verify_integrity(verification::VerificationMode::DecodeRows, |_| {
+                Err(ferrosa_common::Error::InvalidData("cancelled".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            verification::VerificationError::Readback(_)
+        ));
+    }
+
+    #[test]
+    fn integrity_verification_reads_each_data_byte_once() {
+        let (output, _) = build_multi_partition_output(10, 100);
+        let digest = output.digest.clone();
+        let crc = output.crc.clone().unwrap();
+        let len = output.data.len() as u64;
+        let mut reader = SSTableReader::open(components_from(output)).unwrap();
+        reader.load_digest(&digest).unwrap();
+        reader.load_crc_table(&crc).unwrap();
+        reader.data.bytes_read.store(0, Ordering::Relaxed);
+        let counts = reader
+            .verify_integrity(verification::VerificationMode::Framing, |_| Ok(()))
+            .unwrap();
+        assert_eq!(counts.partitions(), 10);
+        assert_eq!(
+            reader.data.bytes_read(),
+            len,
+            "verification must not reread Data.db"
+        );
+    }
+
+    #[test]
+    fn warm_sstable_cache_reads_do_not_rediscover_data_extent() {
+        use std::cell::Cell;
+        struct Counted {
+            bytes: Vec<u8>,
+            calls: std::rc::Rc<Cell<usize>>,
+        }
+        impl ReadAt for Counted {
+            fn read_at(&self, out: &mut [u8], offset: u64) -> Result<usize> {
+                self.bytes.read_at(out, offset)
+            }
+            fn len(&self) -> Result<u64> {
+                self.calls.set(self.calls.get() + 1);
+                Ok(self.bytes.len() as u64)
+            }
+        }
+        let key = DecoratedKey::new(ferrosa_common::PartitionKey::new(b"warm".to_vec()));
+        let bytes = build_data_blob(b"warm");
+        let calls = std::rc::Rc::new(Cell::new(0));
+        let wrap = |bytes| Counted {
+            bytes,
+            calls: calls.clone(),
+        };
+        let filter = build_bloom_filter(&[&key]);
+        let mut sst = SSTableReader::open(SSTableComponents {
+            data: wrap(bytes.clone()),
+            partitions: wrap(build_partition_index(&[(&key, 0)])),
+            rows: wrap(Vec::new()),
+            filter,
+            statistics: build_statistics(test_header()),
+            compression_info: None,
+        })
+        .unwrap();
+        let mut crc = crate::checksum::ChunkCrc::new(4096);
+        crc.update(&bytes);
+        sst.load_crc_table(&crc.into_bytes()).unwrap();
+        assert!(sst.get_partition(&key).unwrap().is_some());
+        assert!(
+            calls.get() > 0,
+            "the metadata counter must observe cold discovery"
+        );
+        calls.set(0);
+        for _ in 0..1000 {
+            assert!(sst.get_partition(&key).unwrap().is_some());
+        }
+        assert_eq!(
+            calls.get(),
+            0,
+            "immutable extent must be established once at open"
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -447,3 +447,11 @@ change or forced 2 MiB point-read/decompression is introduced. Metrics expose
 used_bytes and metadata_bytes alongside mapped_bytes. Local Criterion measures
 directory hits; database throughput and Linux huge-page realization require live
 validation of this candidate.
+
+## Immutable generation extent and verification contracts
+
+Data and partition-index extents are established when opening a sealed SSTable and reused by lookup adapters. File descriptor acquisition and remote rehydration remain the backing reader's responsibility. Growing raw files use the existing dynamic `FileReadAt` contract.
+
+Independent integrity verification uses a forward physical stream and task-private decoding state. Digest calculation covers every raw byte once, including skipped payloads and the final tail; chunk CRC and enabled framing/full-decoding checks operate on the same stream. Bounded logical replay handles legacy parser probes without a physical reread. Digest failures retain precedence over parse or cancellation failures, so a failed parse still drains the raw tail for the digest check.
+
+A successful receipt has private fields, borrows the exact reader and reports verified counts. A publisher must match its owner and discharge any writer-delegated partition count. Full decoding counts clustered rows; framing counts static and clustered rows according to the existing parser. Scratch is per attempt and reused across chunks, never a whole-file materialization or a shared mutable row payload.

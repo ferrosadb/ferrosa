@@ -1607,3 +1607,5 @@ jobs:
         run: cargo doc --no-deps --workspace --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"
+      - name: Check immutable verification ownership contracts
+        run: cargo test -p ferrosa-sstable --doc --all-features

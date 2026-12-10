@@ -1002,9 +1002,16 @@ pub struct SSTableOutputFiles {
     pub crc_len: u64,
     pub toc_len: u64,
     pub staging_dir: PathBuf,
+    /// A publisher must discharge this deferred writer count gate before promotion.
+    required_partition_count: Option<u64>,
 }
 
 impl SSTableOutputFiles {
+    /// Producer count required by an explicitly delegated writer validation gate.
+    pub fn required_partition_count(&self) -> Option<u64> {
+        self.required_partition_count
+    }
+
     pub fn total_size_bytes(&self) -> u64 {
         self.data_len
             + self.partitions_len
@@ -1018,6 +1025,10 @@ impl SSTableOutputFiles {
     }
 
     pub fn read_to_memory(self) -> Result<SSTableOutput> {
+        if let Some(expected) = self.required_partition_count {
+            // A legacy consumer cannot silently discard delegated validation.
+            SSTableWriter::verify_output_files(&self, expected)?;
+        }
         let output = SSTableOutput {
             data: std::fs::read(&self.data)?,
             partitions: std::fs::read(&self.partitions)?,
@@ -1808,12 +1819,25 @@ impl SSTableWriter {
             crc_len,
             toc_len,
             staging_dir,
+            required_partition_count: None,
         };
 
         if verify_output {
-            Self::verify_output_files(&output, &header, partition_count)?;
+            Self::verify_output_files(&output, partition_count)?;
         }
 
+        Ok(output)
+    }
+
+    /// Finish for a publisher that will independently verify before promotion.
+    pub fn finish_for_publication(
+        mut self,
+        staging_dir: impl AsRef<Path>,
+    ) -> Result<SSTableOutputFiles> {
+        let required = self.options.verify_output.then_some(self.partition_count);
+        self.options.verify_output = false;
+        let mut output = self.finish_to_directory_deferred_sync(staging_dir)?;
+        output.required_partition_count = required;
         Ok(output)
     }
 
@@ -1990,9 +2014,10 @@ impl SSTableWriter {
     /// framing errors still propagate before the output is returned.
     fn verify_output_files(
         output: &SSTableOutputFiles,
-        _header: &SerializationHeader,
         expected_partition_count: u64,
     ) -> Result<()> {
+        #[cfg(test)]
+        OUTPUT_READBACKS.with(|calls| calls.set(calls.get() + 1));
         let components = SSTableComponents {
             data: FileReadAt::open(&output.data)?,
             partitions: FileReadAt::open(&output.partitions)?,
@@ -5531,7 +5556,7 @@ mod tests {
             .unwrap()
             .set_len(1)
             .unwrap();
-        let result = SSTableWriter::verify_output_files(&output, &header, 1);
+        let result = SSTableWriter::verify_output_files(&output, 1);
         assert!(
             result.is_err(),
             "truncated partition framing must fail verification"
@@ -5555,7 +5580,7 @@ mod tests {
         let output = writer.finish_to_directory(&staging).unwrap();
 
         std::fs::write(&output.partitions, []).unwrap();
-        let result = SSTableWriter::verify_output_files(&output, &header, 1);
+        let result = SSTableWriter::verify_output_files(&output, 1);
         assert!(
             result.is_err(),
             "malformed partition index must fail verification"
@@ -5609,3 +5634,6 @@ mod tests {
     }
     include!("writer_backpressure_tests.rs");
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static OUTPUT_READBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }

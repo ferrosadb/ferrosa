@@ -136,6 +136,24 @@ pub trait ReadAt {
     }
 }
 
+/// A generation's immutable logical extent survives local file rehydration.
+/// The backing reader still owns descriptor acquisition and remote identity.
+pub(crate) struct FixedLengthRead<'a, R> {
+    pub(crate) data: &'a R,
+    pub(crate) len: u64,
+}
+impl<R: ReadAt> ReadAt for FixedLengthRead<'_, R> {
+    fn read_at(&self, out: &mut [u8], offset: u64) -> Result<usize> {
+        self.data.read_at(out, offset)
+    }
+    fn read_exact_slice<'b>(&'b self, out: &'b mut [u8], offset: u64) -> Result<&'b [u8]> {
+        self.data.read_exact_slice(out, offset)
+    }
+    fn len(&self) -> Result<u64> {
+        Ok(self.len)
+    }
+}
+
 impl<T: ReadAt + ?Sized> ReadAt for &T {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         (**self).read_at(buf, offset)
@@ -687,6 +705,18 @@ impl FileReadAt {
 }
 
 impl FileReadAt {
+    /// Retarget path bookkeeping after the owner renames this exact sealed file.
+    /// Memory-backed indexes already retain their bytes; no component is reloaded.
+    pub fn after_rename(mut self, from: &Path, to: &Path) -> Self {
+        if let FileReadAtInner::CachedFd { path, cache } = &mut self.inner {
+            if path == from {
+                cache.invalidate(path);
+                *path = to.to_path_buf();
+            }
+        }
+        self
+    }
+
     /// Open a component whose local copy is known to be evicted, for ranged
     /// read-through.
     ///

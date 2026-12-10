@@ -2052,3 +2052,9 @@ This removes one allocation per emitted row, not all compaction allocations.
 doc-key tie-break. `fulltext_search` remains as the key-only compatibility
 wrapper. Cross-source hits are deduplicated by doc key with the maximum score
 before ordering/truncation. The key-only wrapper preserves the new order.
+
+## Single-pass file publication validation
+
+File-backed flushes sync staged components, independently validate the stored Data.db digest and enabled framing/decoding checks in one forward pass, then promote and sync the directory. The gate checks any writer-delegated partition count and matches the verification receipt to its reader. Staged component identities are checked again before promotion under the existing exclusive generation-namespace ownership contract. Failed validation is quarantined.
+
+Compaction's optional full row/partition count verification runs inside that pre-promotion pass, with its cancellation checks, rather than rereading the output after promotion. Disabling the optional full decode retains mandatory digest and framing verification. Parsed metadata moves to the returned reader after the controlled rename; independent validation does not warm its shared point-read chunks. WAL synchronization, acknowledgment and cache-budget policies are unchanged.

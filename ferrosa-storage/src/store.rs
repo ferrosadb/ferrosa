@@ -6392,7 +6392,7 @@ impl<F: FlushTarget> TableStore<F> {
             writer.add_partition(p)?;
         }
         let (reader, output_bytes) = if let Some(staging_dir) = staged_output {
-            let output = writer.finish_to_directory_deferred_sync(staging_dir)?;
+            let output = writer.finish_for_publication(staging_dir)?;
             let output_bytes = output.total_size_bytes();
             crate::metrics::observe_flush_phase(
                 crate::metrics::FlushPhase::EncodeSstable,
@@ -6816,7 +6816,7 @@ impl<F: FlushTarget> TableStore<F> {
             writer.add_partition(p)?;
         }
         let (reader, output_bytes) = if let Some(staging_dir) = staged_output {
-            let output = writer.finish_to_directory_deferred_sync(staging_dir)?;
+            let output = writer.finish_for_publication(staging_dir)?;
             let output_bytes = output.total_size_bytes();
             crate::metrics::observe_flush_phase(
                 crate::metrics::FlushPhase::EncodeSstable,
@@ -7106,9 +7106,7 @@ impl<F: FlushTarget> TableStore<F> {
                             writer.add_partition(partition)?;
                         }
                         let output = match &stage.0 {
-                            Some(dir) => writer
-                                .finish_to_directory_deferred_sync(dir)
-                                .map(ShardOutput::Files),
+                            Some(dir) => writer.finish_for_publication(dir).map(ShardOutput::Files),
                             None => writer.finish().map(ShardOutput::Memory),
                         }?;
                         Ok((output, expanded))

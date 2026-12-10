@@ -768,3 +768,11 @@ mapping limit, or bounded positional reads. A reader retained in the recovery
 pool keeps that policy when reused by queries. Ordinary query opens retain the
 small-index buffer policy above. Bloom/compression/checksum metadata retain their
 existing representations; this does not claim constant memory for all metadata.
+
+## Immutable extents and independent verification
+
+SSTable readers capture the generation's data and partition-index lengths once. Point-read adapters reuse those logical extents, including after local-file rehydration; generic `FileReadAt` length queries retain their dynamic behavior.
+
+`SSTableReader::verify_integrity` hashes independently read stored bytes while validating chunk checksums and framing or full row decoding. It bypasses shared chunk caches, traverses skipped bytes, reuses chunk scratch, and retains at most 19 bytes of parser lookbehind in addition to the current decoded chunk. Supported chunk sizes remain bounded by the writer's working-unit limit and codec output bound. Successful validation returns a private-constructor receipt borrowed from the exact reader; it cannot outlive that owner. Explicit legacy digest-only APIs remain available.
+
+File-backed writers can use `finish_for_publication` to delegate their enabled partition-count check to the publisher's mandatory independent pass. The output retains that required count. Standalone finish methods keep their existing immediate check. `map_readers` moves parsed metadata and caches when the caller preserves component bytes, such as a controlled rename; it does not validate different replacement data.

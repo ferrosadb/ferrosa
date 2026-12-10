@@ -44,6 +44,7 @@ pub enum PartitionLookup {
 /// Reader for a Partitions.db file.
 pub struct PartitionIndex<R: ReadAt> {
     reader: R,
+    file_len: u64,
     root_pos: u64,
     key_count: u64,
     smallest_key: Vec<u8>,
@@ -94,10 +95,26 @@ impl<R: ReadAt> PartitionIndex<R> {
 
         Ok(PartitionIndex {
             reader,
+            file_len,
             root_pos: root_pos as u64,
             key_count: key_count as u64,
             smallest_key,
             largest_key,
+        })
+    }
+
+    /// Move the backing reader while retaining the immutable parsed index facts.
+    pub(crate) fn map_reader<T: ReadAt>(
+        self,
+        map: impl FnOnce(R) -> Result<T>,
+    ) -> Result<PartitionIndex<T>> {
+        Ok(PartitionIndex {
+            reader: map(self.reader)?,
+            file_len: self.file_len,
+            root_pos: self.root_pos,
+            key_count: self.key_count,
+            smallest_key: self.smallest_key,
+            largest_key: self.largest_key,
         })
     }
 
@@ -108,10 +125,16 @@ impl<R: ReadAt> PartitionIndex<R> {
     pub fn lookup(&self, key: &DecoratedKey) -> Result<PartitionLookup> {
         let encoded = byte_comparable::encode(key);
 
-        match self
-            .reader
-            .with_read_session(|reader| walker::lookup(reader, self.root_pos, &encoded))?
-        {
+        match self.reader.with_read_session(|reader| {
+            walker::lookup(
+                &crate::io::FixedLengthRead {
+                    data: reader,
+                    len: self.file_len,
+                },
+                self.root_pos,
+                &encoded,
+            )
+        })? {
             LookupResult::Found {
                 payload_pb,
                 payload_bytes,
@@ -149,7 +172,7 @@ impl<R: ReadAt> PartitionIndex<R> {
 
     /// Returns the file size of the partition index in bytes.
     pub fn file_size(&self) -> u64 {
-        self.reader.len().unwrap_or(0)
+        self.file_len
     }
 
     /// Returns the smallest key in the index (raw bytes, short-length-prefixed value).
