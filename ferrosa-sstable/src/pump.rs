@@ -2707,70 +2707,88 @@ mod tests {
 
     #[test]
     fn backpressure_invalid_tunables_log_error_once_and_continue_with_defaults() {
-        #[derive(Clone)]
-        struct Events(Arc<Mutex<Vec<tracing::Level>>>);
-        impl tracing::Subscriber for Events {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
+        // Callsite-interest caching is process-global. The full in-process
+        // suite exercised this callsite on other threads and lost the WARN in
+        // this thread-local capture. Keep every log/default assertion intact,
+        // but give this logging fixture a dedicated process, as nextest does.
+        const CHILD: &str = "FERROSA_TEST_PUMP_TUNABLE_LOG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pump::tests::backpressure_invalid_tunables_log_error_once_and_continue_with_defaults", "--nocapture"])
+                .env(CHILD, "1")
+                .output().expect("run isolated tunable-log assertions");
+            assert!(
+                output.status.success(),
+                "isolated log assertions failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        } else {
+            #[derive(Clone)]
+            struct Events(Arc<Mutex<Vec<tracing::Level>>>);
+            impl tracing::Subscriber for Events {
+                fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                    true
+                }
+                fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                    tracing::span::Id::from_u64(1)
+                }
+                fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+                fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+                fn event(&self, event: &tracing::Event<'_>) {
+                    self.0.lock().unwrap().push(*event.metadata().level());
+                }
+                fn enter(&self, _: &tracing::span::Id) {}
+                fn exit(&self, _: &tracing::span::Id) {}
             }
-            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, event: &tracing::Event<'_>) {
-                self.0.lock().unwrap().push(*event.metadata().level());
-            }
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
+            let events = Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::with_default(Events(Arc::clone(&events)), || {
+                for (name, default, min, max) in [
+                    (
+                        "FERROSA_SSTABLE_WRITE_SEGMENT_BYTES",
+                        DEFAULT_SEGMENT_BYTES,
+                        MIN_SEGMENT_BYTES,
+                        DEFAULT_MAX_SEGMENT_BYTES,
+                    ),
+                    (
+                        "FERROSA_SSTABLE_WRITE_QUEUE_DEPTH",
+                        DEFAULT_QUEUE_DEPTH,
+                        0,
+                        DEFAULT_MAX_QUEUE_DEPTH,
+                    ),
+                ] {
+                    let logged = AtomicBool::new(false);
+                    assert_eq!(resolve_env(name, None, default, min, max, &logged), default);
+                    assert_eq!(
+                        resolve_env(name, Some("invalid"), default, min, max, &logged),
+                        default
+                    );
+                    assert_eq!(
+                        resolve_env(name, Some("-1"), default, min, max, &logged),
+                        default
+                    );
+                    assert_eq!(
+                        resolve_env(name, Some(&max.to_string()), default, min, max, &logged),
+                        max
+                    );
+                    assert_eq!(
+                        resolve_env(name, Some(&min.to_string()), default, min, max, &logged),
+                        min
+                    );
+                }
+                let normalized = AtomicBool::new(false);
+                assert_eq!(effective_segment_with_notice(4097, 4096, &normalized), 8192);
+                assert_eq!(effective_segment_with_notice(1, 4096, &normalized), 4096);
+            });
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    tracing::Level::ERROR,
+                    tracing::Level::ERROR,
+                    tracing::Level::WARN
+                ]
+            );
         }
-        let events = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Events(Arc::clone(&events)), || {
-            for (name, default, min, max) in [
-                (
-                    "FERROSA_SSTABLE_WRITE_SEGMENT_BYTES",
-                    DEFAULT_SEGMENT_BYTES,
-                    MIN_SEGMENT_BYTES,
-                    DEFAULT_MAX_SEGMENT_BYTES,
-                ),
-                (
-                    "FERROSA_SSTABLE_WRITE_QUEUE_DEPTH",
-                    DEFAULT_QUEUE_DEPTH,
-                    0,
-                    DEFAULT_MAX_QUEUE_DEPTH,
-                ),
-            ] {
-                let logged = AtomicBool::new(false);
-                assert_eq!(resolve_env(name, None, default, min, max, &logged), default);
-                assert_eq!(
-                    resolve_env(name, Some("invalid"), default, min, max, &logged),
-                    default
-                );
-                assert_eq!(
-                    resolve_env(name, Some("-1"), default, min, max, &logged),
-                    default
-                );
-                assert_eq!(
-                    resolve_env(name, Some(&max.to_string()), default, min, max, &logged),
-                    max
-                );
-                assert_eq!(
-                    resolve_env(name, Some(&min.to_string()), default, min, max, &logged),
-                    min
-                );
-            }
-            let normalized = AtomicBool::new(false);
-            assert_eq!(effective_segment_with_notice(4097, 4096, &normalized), 8192);
-            assert_eq!(effective_segment_with_notice(1, 4096, &normalized), 4096);
-        });
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                tracing::Level::ERROR,
-                tracing::Level::ERROR,
-                tracing::Level::WARN
-            ]
-        );
     }
 
     use proptest::prelude::*;
