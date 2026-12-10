@@ -2,6 +2,8 @@
 // runs inline when every block it needs is in memory, and on a blocking thread
 // otherwise, with the same result either way.
 
+use ferrosa_common::read_scope::inline_reads_enabled_from;
+
 fn inline_test_table() -> TableId {
     TableId::new("test_ks", "test_tbl")
 }
