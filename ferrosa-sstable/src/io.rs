@@ -30,8 +30,6 @@ impl AppendSink for Vec<u8> {
     }
 }
 
-mod compaction_scan;
-
 use ferrosa_common::Result;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -571,6 +569,8 @@ fn index_mmap_limit_from_value(value: Option<&str>, effective_memory_bytes: u64)
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(effective_memory_bytes / 2)
 }
+
+mod compaction_scan;
 
 /// Whether `path` names an index component this crate maps when it is small
 /// enough. The length test is applied by the caller, which knows the file size.
