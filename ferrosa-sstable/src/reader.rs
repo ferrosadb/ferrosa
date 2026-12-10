@@ -466,12 +466,39 @@ fn pinned_chunk_view(
         .and_then(|(_, bytes)| start.checked_add(len).and_then(|end| bytes.get(start..end))))
 }
 
+/// Bytes of chunk `index` for one piece of a `read_at`.
+///
+/// With `pin_first`, the first chunk a read session touches is resolved once
+/// and kept in `first` for the session, exactly as [`pinned_chunk_view`] keeps
+/// it for `read_exact_slice`; every later small read inside that chunk borrows
+/// it instead of looking the cache up again. Any other chunk is resolved per
+/// call through `load` and held in `unpinned` for the caller's copy.
+fn session_chunk<'a>(
+    first: &'a std::sync::OnceLock<(usize, ChunkBytes)>,
+    pin_first: bool,
+    index: usize,
+    unpinned: &'a mut Option<ChunkBytes>,
+    load: impl Fn() -> Result<ChunkBytes>,
+) -> Result<&'a [u8]> {
+    if pin_first && first.get().is_none() {
+        let bytes = load()?;
+        first.get_or_init(|| (index, bytes));
+    }
+    if let Some((_, bytes)) = first.get().filter(|(key, _)| *key == index) {
+        return Ok(bytes);
+    }
+    let bytes: &'a ChunkBytes = unpinned.insert(load()?);
+    Ok(bytes)
+}
+
 struct ChunkedCompressedData<'a, R: ReadAt> {
     data: &'a R,
     ci: &'a CompressionInfo,
     compressed_file_len: u64,
     cache: &'a ChunkCache,
     first: std::sync::OnceLock<(usize, ChunkBytes)>,
+    /// Point reads only: `read_at` keeps the first chunk it resolves.
+    pin_first_chunk: bool,
 }
 
 impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
@@ -495,7 +522,14 @@ impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
             compressed_file_len,
             cache,
             first: std::sync::OnceLock::new(),
+            pin_first_chunk: false,
         })
+    }
+
+    /// Keep the first chunk `read_at` resolves for this session's lifetime.
+    fn pin_first_chunk(mut self, pin: bool) -> Self {
+        self.pin_first_chunk = pin;
+        self
     }
 
     fn chunk(&self, chunk_index: usize) -> Result<ChunkBytes> {
@@ -575,7 +609,14 @@ impl<R: ReadAt> ReadAt for ChunkedCompressedData<'_, R> {
             let pos = offset + copied as u64;
             let chunk_index = (pos / self.ci.chunk_length as u64) as usize;
             let chunk_offset = (pos % self.ci.chunk_length as u64) as usize;
-            let chunk = self.chunk(chunk_index)?;
+            let mut unpinned = None;
+            let chunk = session_chunk(
+                &self.first,
+                self.pin_first_chunk,
+                chunk_index,
+                &mut unpinned,
+                || self.chunk(chunk_index),
+            )?;
             if chunk_offset >= chunk.len() {
                 break;
             }
@@ -602,6 +643,8 @@ struct ChunkedUncompressedData<'a, R: ReadAt> {
     data_len: u64,
     cache: &'a ChunkCache,
     first: std::sync::OnceLock<(usize, ChunkBytes)>,
+    /// Point reads only: `read_at` keeps the first chunk it resolves.
+    pin_first_chunk: bool,
 }
 
 impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
@@ -633,7 +676,14 @@ impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
             data_len,
             cache,
             first: std::sync::OnceLock::new(),
+            pin_first_chunk: false,
         })
+    }
+
+    /// Keep the first chunk `read_at` resolves for this session's lifetime.
+    fn pin_first_chunk(mut self, pin: bool) -> Self {
+        self.pin_first_chunk = pin;
+        self
     }
 
     fn chunk(&self, chunk_index: usize) -> Result<ChunkBytes> {
@@ -706,7 +756,14 @@ impl<R: ReadAt> ReadAt for ChunkedUncompressedData<'_, R> {
             let pos = offset + copied as u64;
             let chunk_index = (pos / self.table.chunk_size as u64) as usize;
             let chunk_offset = (pos % self.table.chunk_size as u64) as usize;
-            let chunk = self.chunk(chunk_index)?;
+            let mut unpinned = None;
+            let chunk = session_chunk(
+                &self.first,
+                self.pin_first_chunk,
+                chunk_index,
+                &mut unpinned,
+                || self.chunk(chunk_index),
+            )?;
             if chunk_offset >= chunk.len() {
                 break;
             }
@@ -1196,14 +1253,14 @@ impl<R: ReadAt> SSTableReader<R> {
 
     /// Preserve decompression and checksum caches while borrowing a session reader.
     fn data_source_with<'a, T: ReadAt>(&'a self, data: &'a T) -> Result<ReadSource<'a, T>> {
-        self.data_source_sized(data, || data.len())
+        self.data_source_sized(data, || data.len(), false)
     }
 
     /// [`Self::data_source_with`] for a point read: the Data.db length comes
     /// from [`Self::point_read_data_len`]. Call it inside [`Self::point_read`]
     /// so a failed read forgets the length.
     fn point_read_source<'a, T: ReadAt>(&'a self, data: &'a T) -> Result<ReadSource<'a, T>> {
-        self.data_source_sized(data, || self.point_read_data_len(data))
+        self.data_source_sized(data, || self.point_read_data_len(data), true)
     }
 
     /// Data.db length for a point read: the remembered value, or `data`'s
@@ -1232,26 +1289,31 @@ impl<R: ReadAt> SSTableReader<R> {
     }
 
     /// Build the read source; `data_len` is asked only by the variants that
-    /// bounds-check against the Data.db length.
+    /// bounds-check against the Data.db length. `pin_first_chunk` is set for
+    /// point reads, whose decoder makes many small reads inside one chunk: the
+    /// chunk is resolved once and held until the source is dropped. Scans and
+    /// iterators pass `false` and resolve per read, holding nothing.
     fn data_source_sized<'a, T: ReadAt>(
         &'a self,
         data: &'a T,
         data_len: impl FnOnce() -> Result<u64>,
+        pin_first_chunk: bool,
     ) -> Result<ReadSource<'a, T>> {
         if let Some(ref ci) = self.compression_info {
-            Ok(ReadSource::Compressed(ChunkedCompressedData::new(
-                data,
-                ci,
-                data_len()?,
-                &self.decompressed_chunks,
-            )?))
+            Ok(ReadSource::Compressed(
+                ChunkedCompressedData::new(data, ci, data_len()?, &self.decompressed_chunks)?
+                    .pin_first_chunk(pin_first_chunk),
+            ))
         } else if let Some(ref table) = self.crc_table {
-            Ok(ReadSource::Verified(ChunkedUncompressedData::with_len(
-                data,
-                table,
-                data_len()?,
-                &self.verified_uncompressed_chunks,
-            )?))
+            Ok(ReadSource::Verified(
+                ChunkedUncompressedData::with_len(
+                    data,
+                    table,
+                    data_len()?,
+                    &self.verified_uncompressed_chunks,
+                )?
+                .pin_first_chunk(pin_first_chunk),
+            ))
         } else {
             if !self.crc_missing_warned.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
@@ -3578,6 +3640,38 @@ mod tests {
             encoded,
             "the encoding made for the first SSTable serves the second"
         );
+    }
+
+    /// The decoder makes many small reads inside the partition's chunk; a
+    /// point read resolves that chunk in the resident cache once, not once per
+    /// small read.
+    #[test]
+    fn point_read_resolves_its_chunk_once() {
+        let (mut reader, _data, dk) = mutable_compressed_reader();
+        let native = crate::resident_cache::ResidentCache::new(256 * 1024).unwrap();
+        reader.decompressed_chunks.resident = Some(native.handle());
+
+        let first = reader.get_partition(&dk).unwrap().expect("row is present");
+        let loaded = native.stats();
+        assert_eq!(loaded.loads, 1, "the partition lives in one chunk");
+
+        let second = reader.get_partition(&dk).unwrap().expect("row is present");
+        assert_eq!(first, second);
+        let after = native.stats();
+        assert_eq!(after.loads, loaded.loads, "the chunk stays resident");
+        assert_eq!(
+            after.hits - loaded.hits,
+            1,
+            "one cache lookup for the whole partition decode"
+        );
+
+        // A resumed read builds a new session and resolves the chunk once too.
+        let suffix = reader
+            .get_partition_limited_rows_from(&dk, &1_i32.to_be_bytes(), 1)
+            .unwrap()
+            .expect("row is present");
+        assert_eq!(suffix.rows.len(), 1);
+        assert_eq!(native.stats().hits - after.hits, 1);
     }
 
     #[test]

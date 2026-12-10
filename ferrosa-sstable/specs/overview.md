@@ -441,6 +441,15 @@ no second bloom probe). `may_contain_key`, `get_partition*` and
 `PartitionIndex::lookup` keep their behaviour and are now thin wrappers. The
 bloom filter only prunes, so skipping the second probe cannot change a result.
 
+The data decoder reads a partition as many small `read_exact_at` calls (lengths,
+flags, varints). A point read's data source now resolves the first chunk it
+touches once and holds it until the read returns, the same operation-scoped
+hold `read_exact_slice` already used; later small reads inside that chunk borrow
+it with no cache lookup and no extra reference count. A partition that spills
+into further chunks resolves those per read, as before. Scans and iterators do
+not hold a chunk. The hold lasts for one `get_partition*` call, so it does not
+change what the caches admit or evict beyond that call.
+
 ## Native data cache (2026-12-05)
 
 The shared data cache uses lazily mapped reusable arenas, bounded sampled-LRU
