@@ -69,6 +69,7 @@ use crate::upload::{ObjectStoreConfig, UploadManager};
 use crate::write_set_stage::WriteSetSource;
 mod index_read;
 mod write;
+pub use write::{InlineWrite, InlineWriteRefusal};
 
 // T-023 crash injection belongs to the poll future that explicitly opts in.
 // Task-local scope follows Tokio task migration and resets on unwind/drop;
@@ -10050,8 +10051,21 @@ impl StorageEngine {
                     let tables = self.tables.load();
                     if let Some(state) = tables.get(&dtid) {
                         for row in &dm.rows {
-                            let _ = state.store.write(&dm.key, row.clone());
+                            if let Err(e) = state.store.write(&dm.key, row.clone()) {
+                                tracing::error!(
+                                    %e,
+                                    keyspace = %dm.keyspace,
+                                    table = %dm.table,
+                                    "observer: memtable write failed for derived mutation"
+                                );
+                            }
                         }
+                    } else {
+                        tracing::error!(
+                            keyspace = %dm.keyspace,
+                            table = %dm.table,
+                            "observer: target table not registered; derived mutation dropped"
+                        );
                     }
                 }
             }
