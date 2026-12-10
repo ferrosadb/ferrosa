@@ -82,6 +82,10 @@ pub fn render_data_cache_metrics(out: &mut String) {
         ("misses_total", stats.misses),
         ("loads_total", stats.loads),
         ("loaded_bytes_total", stats.loaded_bytes),
+        ("duplicate_loads_total", stats.duplicate_loads),
+        ("duplicate_loaded_bytes_total", stats.duplicate_loaded_bytes),
+        ("used_loaded_bytes_total", stats.used_loaded_bytes),
+        ("unused_dropped_bytes_total", stats.unused_dropped_bytes),
         ("evictions_total", stats.evictions),
         ("admission_refusals_total", stats.admission_refusals),
     ] {
@@ -92,6 +96,12 @@ pub fn render_data_cache_metrics(out: &mut String) {
         };
         let _=writeln!(out,"# TYPE ferrosa_sstable_data_cache_{name} {kind}\nferrosa_sstable_data_cache_{name} {value}");
     }
+    let _ = writeln!(
+        out,
+        "# TYPE ferrosa_sstable_data_cache_load_seconds_total counter\n\
+         ferrosa_sstable_data_cache_load_seconds_total {}",
+        stats.load_nanos_total as f64 / 1e9
+    );
 }
 
 /// Development probe of the process-wide cache implementation using an isolated budget.

@@ -20,6 +20,16 @@ struct Counters {
     misses: AtomicU64,
     loads: AtomicU64,
     loaded_bytes: AtomicU64,
+    /// Loads whose bytes were discarded because another load of the same
+    /// chunk published first: device reads that bought nothing.
+    duplicate_loads: AtomicU64,
+    duplicate_loaded_bytes: AtomicU64,
+    /// Bytes of published chunks that at least one read consumed.
+    used_loaded_bytes: AtomicU64,
+    /// Bytes of chunks removed from the cache without ever being read.
+    unused_dropped_bytes: AtomicU64,
+    /// Time spent inside loaders (device read plus decode), summed.
+    load_nanos: AtomicU64,
     evictions: AtomicU64,
     refusals: AtomicU64,
 }
@@ -34,11 +44,18 @@ pub(crate) struct CacheStats {
     pub misses: u64,
     pub loads: u64,
     pub loaded_bytes: u64,
+    pub duplicate_loads: u64,
+    pub duplicate_loaded_bytes: u64,
+    pub used_loaded_bytes: u64,
+    pub unused_dropped_bytes: u64,
+    pub load_nanos_total: u64,
     pub evictions: u64,
     pub admission_refusals: u64,
 }
 struct Entry {
     bytes: arc_swap::ArcSwapOption<ReadBuffer>,
+    /// Set once a read has consumed these bytes; see `Counters::used_loaded_bytes`.
+    touched: std::sync::atomic::AtomicBool,
     recent: AtomicU64,
     directory: Weak<Directory<Entry>>,
     _charge: Reservation,
@@ -107,6 +124,11 @@ impl ResidentCache {
             misses: c.misses.load(Ordering::Relaxed),
             loads: c.loads.load(Ordering::Relaxed),
             loaded_bytes: c.loaded_bytes.load(Ordering::Relaxed),
+            duplicate_loads: c.duplicate_loads.load(Ordering::Relaxed),
+            duplicate_loaded_bytes: c.duplicate_loaded_bytes.load(Ordering::Relaxed),
+            used_loaded_bytes: c.used_loaded_bytes.load(Ordering::Relaxed),
+            unused_dropped_bytes: c.unused_dropped_bytes.load(Ordering::Relaxed),
+            load_nanos_total: c.load_nanos.load(Ordering::Relaxed),
             evictions: c.evictions.load(Ordering::Relaxed),
             admission_refusals: c.refusals.load(Ordering::Relaxed),
         }
@@ -119,6 +141,12 @@ impl ResidentCache {
             if let Some(bytes) = entry.bytes.swap(None) {
                 self.cached
                     .fetch_sub(bytes.capacity() as u64, Ordering::Relaxed);
+                if !entry.touched.load(Ordering::Relaxed) {
+                    self.counters.unused_dropped_bytes.fetch_add(
+                        AsRef::<[u8]>::as_ref(&*bytes).len() as u64,
+                        Ordering::Relaxed,
+                    );
+                }
             }
         }
     }
@@ -185,6 +213,14 @@ impl CacheHandle {
             .with(chunk, |entry| {
                 let bytes = entry.bytes.load();
                 let read = bytes.as_ref()?.as_ref().clone();
+                if !entry.touched.load(Ordering::Relaxed)
+                    && !entry.touched.swap(true, Ordering::Relaxed)
+                {
+                    self.cache
+                        .counters
+                        .used_loaded_bytes
+                        .fetch_add(read.as_ref().len() as u64, Ordering::Relaxed);
+                }
                 entry.recent.store(
                     self.cache.clock.fetch_add(1, Ordering::Relaxed),
                     Ordering::Relaxed,
@@ -259,27 +295,56 @@ impl CacheHandle {
                 return Ok(None);
             }
         };
-        let loaded = loader(buffer.as_mut())?;
+        let started = std::time::Instant::now();
+        let loaded = loader(buffer.as_mut());
+        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.cache
+            .counters
+            .load_nanos
+            .fetch_add(elapsed, Ordering::Relaxed);
+        let loaded = loaded?;
         if loaded > len {
             return Err(Error::InvalidData(
                 "chunk loader exceeded native lease".into(),
             ));
         }
         let read = buffer.freeze(loaded);
-        self.cache.counters.loads.fetch_add(1, Ordering::Relaxed);
-        self.cache
-            .counters
-            .loaded_bytes
-            .fetch_add(loaded as u64, Ordering::Relaxed);
+        self.publish(chunk, read, charge, true)
+    }
+
+    /// Publish freshly loaded bytes for `chunk`, or return the copy another
+    /// load published first (counting this load as a duplicate). `demand`
+    /// marks bytes a read is about to consume, as opposed to speculative ones.
+    fn publish(
+        &self,
+        chunk: usize,
+        read: ReadBuffer,
+        charge: Reservation,
+        demand: bool,
+    ) -> Result<Option<ReadBuffer>> {
+        let loaded = read.as_ref().len() as u64;
+        let counters = &self.cache.counters;
+        counters.loads.fetch_add(1, Ordering::Relaxed);
+        counters.loaded_bytes.fetch_add(loaded, Ordering::Relaxed);
         let mut policy = self
             .cache
             .policy
             .lock()
             .expect("native cache policy poisoned");
         if let Some(existing) = self.lookup(chunk) {
+            counters.duplicate_loads.fetch_add(1, Ordering::Relaxed);
+            counters
+                .duplicate_loaded_bytes
+                .fetch_add(loaded, Ordering::Relaxed);
             return Ok(Some(existing));
         }
+        if demand {
+            counters
+                .used_loaded_bytes
+                .fetch_add(loaded, Ordering::Relaxed);
+        }
         let entry = Arc::new(Entry {
+            touched: std::sync::atomic::AtomicBool::new(demand),
             bytes: arc_swap::ArcSwapOption::from(Some(Arc::new(read.clone()))),
             recent: AtomicU64::new(self.cache.clock.fetch_add(1, Ordering::Relaxed)),
             directory: Arc::downgrade(&self.owner.directory),
@@ -565,6 +630,65 @@ mod tests {
         assert_eq!(held.as_ref().as_ptr(), next.as_ref().as_ptr());
         assert_eq!(cache.policy.lock().unwrap().entries.len(), 1);
         assert_eq!(cache.stats().cached_bytes, 4096);
+    }
+
+    /// t_2aa63e9e: loads that lose a race are wasted device reads; count them
+    /// apart from the load that was kept, with their bytes.
+    #[test]
+    fn resident_chunks_duplicate_loads_are_counted_as_waste() {
+        let cache = ResidentCache::new(512 * 1024).unwrap();
+        let reader = Arc::new(cache.handle());
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let reader = Arc::clone(&reader);
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    reader
+                        .load(3, 4096, |b| {
+                            barrier.wait();
+                            b.fill(9);
+                            Ok(b.len())
+                        })
+                        .unwrap()
+                        .unwrap();
+                });
+            }
+        });
+        let stats = cache.stats();
+        // Without single-flight every racer reads; with it, one does. Either
+        // way the counters must add up: kept + wasted = loaded.
+        assert_eq!(
+            stats.loaded_bytes,
+            4096 + stats.duplicate_loaded_bytes,
+            "{stats:?}"
+        );
+        assert_eq!(stats.loads, 1 + stats.duplicate_loads, "{stats:?}");
+    }
+
+    /// A demand load is used by the read that asked for it; bytes dropped from
+    /// the cache without ever being read are counted as unused.
+    #[test]
+    fn resident_chunks_count_bytes_used_and_dropped_unused() {
+        let cache = ResidentCache::new(512 * 1024).unwrap();
+        let reader = cache.handle();
+        drop(
+            reader
+                .load(0, 4096, |b| {
+                    b.fill(1);
+                    Ok(b.len())
+                })
+                .unwrap(),
+        );
+        let stats = cache.stats();
+        assert_eq!(stats.used_loaded_bytes, 4096, "{stats:?}");
+        assert_eq!(stats.unused_dropped_bytes, 0, "{stats:?}");
+        // A hit on an already-used chunk does not count its bytes again.
+        reader.get(0).expect("hit");
+        assert_eq!(cache.stats().used_loaded_bytes, 4096);
+        assert!(cache.stats().load_nanos_total > 0);
+        drop(reader);
+        assert_eq!(cache.stats().unused_dropped_bytes, 0);
     }
 
     #[test]

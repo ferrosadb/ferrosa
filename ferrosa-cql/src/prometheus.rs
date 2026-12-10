@@ -61,7 +61,7 @@ pub fn render_admission_pools() -> String {
         &'static str,
         fn(&ferrosa_common::task_pool::BlockingPoolStats) -> f64,
     );
-    let gauges: [PoolSeries; 5] = [
+    let gauges: [PoolSeries; 7] = [
         (
             "ferrosa_blocking_pool_capacity",
             "gauge",
@@ -85,6 +85,18 @@ pub fn render_admission_pools() -> String {
             "counter",
             "Callers that had to wait for admission.",
             |s| s.waits_total as f64,
+        ),
+        (
+            "ferrosa_blocking_pool_wait_seconds_total",
+            "counter",
+            "Seconds callers spent waiting for admission, summed.",
+            |s| s.wait_nanos_total as f64 / 1e9,
+        ),
+        (
+            "ferrosa_blocking_pool_wait_seconds_max",
+            "gauge",
+            "Longest single wait for admission since start, in seconds.",
+            |s| s.wait_nanos_max as f64 / 1e9,
         ),
         (
             "ferrosa_blocking_pool_saturated",
@@ -891,6 +903,8 @@ mod tests {
             "ferrosa_blocking_pool_in_flight",
             "ferrosa_blocking_pool_waiting",
             "ferrosa_blocking_pool_waits_total",
+            "ferrosa_blocking_pool_wait_seconds_total",
+            "ferrosa_blocking_pool_wait_seconds_max",
             "ferrosa_blocking_pool_saturated",
             "ferrosa_spill_pool_limit_bytes",
             "ferrosa_spill_pool_used_bytes",
