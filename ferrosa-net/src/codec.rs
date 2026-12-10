@@ -569,6 +569,11 @@ pub struct Frame {
     pub body: bytes::Bytes,
 }
 
+/// Least room a socket read should be offered. Not applied yet: the tests
+/// in `rpc/read_buffering_tests.rs` fail until the decoder keeps it.
+#[cfg(test)]
+pub(crate) const MIN_READ_ROOM: usize = 16 * 1024;
+
 /// Codec for encoding/decoding internode frames on a TCP stream.
 pub struct InternodeCodec {
     max_frame_body_size: u32,
