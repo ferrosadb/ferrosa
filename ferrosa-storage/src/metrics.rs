@@ -575,6 +575,9 @@ static READ_LIMITED_ROWS_SSTABLE_PRUNED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static READ_LIMITED_ROWS_SSTABLE_PROBES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static READ_LIMITED_ROWS_SSTABLE_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static READ_LIMITED_ROWS_SSTABLE_ERRORS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static READ_LIMITED_ROWS_SSTABLE_SKIPPED_BY_TIMESTAMP_TOTAL: AtomicU64 = AtomicU64::new(0);
+static READ_LIMITED_ROWS_SSTABLE_UNBOUNDED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static READ_LIMITED_ROWS_EARLY_EXIT_INELIGIBLE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static READ_SSTABLE_FANOUT_MAX: AtomicU64 = AtomicU64::new(0);
 static READ_SSTABLE_HIGH_FANOUT_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SSTABLE_REHYDRATION_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -1253,6 +1256,24 @@ pub fn observe_read_limited_rows(
     READ_LIMITED_ROWS_SSTABLE_PROBES_TOTAL.fetch_add(sstable_probes, Ordering::Relaxed);
     READ_LIMITED_ROWS_SSTABLE_HITS_TOTAL.fetch_add(sstable_hits, Ordering::Relaxed);
     READ_LIMITED_ROWS_SSTABLE_ERRORS_TOTAL.fetch_add(sstable_errors, Ordering::Relaxed);
+}
+
+/// Record what the point-read early exit did on one read attempt
+/// (`specs/point-read-early-exit.md`): SSTables skipped because the sources
+/// already read dominated their write-time bounds, SSTables an eligible read
+/// had to consider because they carry no usable bounds, and whether the read
+/// was not eligible at all.
+pub fn observe_read_early_exit(skipped_by_timestamp: u64, unbounded: u64, ineligible: bool) {
+    if skipped_by_timestamp > 0 {
+        READ_LIMITED_ROWS_SSTABLE_SKIPPED_BY_TIMESTAMP_TOTAL
+            .fetch_add(skipped_by_timestamp, Ordering::Relaxed);
+    }
+    if unbounded > 0 {
+        READ_LIMITED_ROWS_SSTABLE_UNBOUNDED_TOTAL.fetch_add(unbounded, Ordering::Relaxed);
+    }
+    if ineligible {
+        READ_LIMITED_ROWS_EARLY_EXIT_INELIGIBLE_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Record the number of immutable SSTable descriptors examined by one read
@@ -2083,6 +2104,26 @@ queues (sum over registered observers); depth / capacity is the saturation ratio
     out.push_str(&format!(
         "ferrosa_storage_read_limited_rows_sstable_errors_total {}\n",
         READ_LIMITED_ROWS_SSTABLE_ERRORS_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total SSTables read_limited_rows did not open because the sources already read were newer than everything in them.\n");
+    out.push_str(
+        "# TYPE ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total counter\n",
+    );
+    out.push_str(&format!(
+        "ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total {}\n",
+        READ_LIMITED_ROWS_SSTABLE_SKIPPED_BY_TIMESTAMP_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP ferrosa_storage_read_limited_rows_sstable_unbounded_total SSTables an early-exit-eligible read_limited_rows had to consider because they carry no usable write-time bounds.\n");
+    out.push_str("# TYPE ferrosa_storage_read_limited_rows_sstable_unbounded_total counter\n");
+    out.push_str(&format!(
+        "ferrosa_storage_read_limited_rows_sstable_unbounded_total {}\n",
+        READ_LIMITED_ROWS_SSTABLE_UNBOUNDED_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP ferrosa_storage_read_limited_rows_early_exit_ineligible_total read_limited_rows calls over at least one SSTable for which the early exit was not attempted (table shape, read shape, or switched off).\n");
+    out.push_str("# TYPE ferrosa_storage_read_limited_rows_early_exit_ineligible_total counter\n");
+    out.push_str(&format!(
+        "ferrosa_storage_read_limited_rows_early_exit_ineligible_total {}\n",
+        READ_LIMITED_ROWS_EARLY_EXIT_INELIGIBLE_TOTAL.load(Ordering::Relaxed)
     ));
     out.push_str("# HELP ferrosa_storage_read_sstable_fanout_max Maximum SSTable descriptor fanout observed for one partition-read attempt.\n");
     out.push_str("# TYPE ferrosa_storage_read_sstable_fanout_max gauge\n");

@@ -11,6 +11,12 @@
 //! requests in flight (throughput when every worker is busy, the saturated
 //! case). Reads hit either the active memtable or one flushed SSTable.
 //!
+//! `PATH_HANDOFF_CPU=1` prints CPU per operation instead of running
+//! criterion, followed by the overwrite-depth table: CPU per point read of a
+//! key present in 1, 4, 8 and 16 SSTables with the point-read early exit off
+//! and on (`specs/point-read-early-exit.md`). `PATH_HANDOFF_OVERWRITE_DEPTH=1`
+//! prints only that table.
+//!
 //! Not measured here: CQL decode, replication, commit log, real files.
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use ferrosa_common::schema::{ColumnDefinition, TableSchema};
@@ -206,6 +212,69 @@ fn cpu_ledger(
     }
 }
 
+/// A store where every key was fully overwritten `depth` times, each round
+/// flushed, so every key is present in `depth` SSTables (one per flush; a
+/// flush is split by token range, and a key falls in one of its SSTables).
+fn overwritten(depth: usize) -> (Store, Arc<Vec<DecoratedKey>>) {
+    let store = Arc::new(TableStore::new(
+        schema("overwritten"),
+        InMemoryFlushTarget::new(),
+        WriteOptions::default(),
+    ));
+    let keys: Vec<DecoratedKey> = (0..KEYS).map(key).collect();
+    for round in 0..depth {
+        for k in &keys {
+            store.write(k, row(1_000 + round as i64)).unwrap();
+        }
+        store.flush().unwrap();
+    }
+    assert_eq!(store.memtable_size(), 0, "flush left rows in the memtable");
+    (store, Arc::new(keys))
+}
+
+/// CPU per point read of a key present in 1, 4, 8 and 16 SSTables, with the
+/// point-read early exit off (every SSTable holding the key is read and
+/// merged: the behaviour before the exit) and on. Inline, 64 in flight. One
+/// JSON line per round; `sstables_read_per_op` is the store's own count of
+/// SSTable partitions decoded.
+fn overwrite_depth_ledger(rt: &tokio::runtime::Runtime) {
+    const OPS: u64 = 200_000;
+    const ROUNDS: usize = 3;
+    for depth in [1usize, 4, 8, 16] {
+        let (store, keys) = overwritten(depth);
+        for (mode, early_exit) in [("full_merge", false), ("early_exit", true)] {
+            store.set_point_read_early_exit(early_exit);
+            drive(rt, &store, &keys, Op::Read, false, IN_FLIGHT, OPS / 4);
+            for round in 0..ROUNDS {
+                let read0 = store.point_read_sstable_partitions_read();
+                let (u0, s0, _, _) = usage();
+                let wall = drive(rt, &store, &keys, Op::Read, false, IN_FLIGHT, OPS);
+                let (u1, s1, _, _) = usage();
+                let read1 = store.point_read_sstable_partitions_read();
+                let per = |x: f64| x * 1e6 / OPS as f64;
+                println!(
+                    concat!(
+                        "{{\"case\":\"read_overwritten\",\"sstables_holding_key\":{},",
+                        "\"sstables_in_view\":{},\"mode\":\"{}\",\"round\":{},\"ops\":{},",
+                        "\"cpu_us_per_op\":{:.3},\"wall_us_per_op\":{:.3},",
+                        "\"sstables_read_per_op\":{:.3}}}"
+                    ),
+                    depth,
+                    store.sstable_count(),
+                    mode,
+                    round,
+                    OPS,
+                    per((u1 - u0) + (s1 - s0)),
+                    per(wall.as_secs_f64()),
+                    // `drive` rounds the operation count up to a multiple of
+                    // the task count, so this can read slightly above depth.
+                    (read1 - read0) as f64 / OPS as f64,
+                );
+            }
+        }
+    }
+}
+
 fn bench(c: &mut Criterion) {
     configure_blocking_capacity(POOL, NonZeroUsize::new(16).unwrap()).unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -214,6 +283,11 @@ fn bench(c: &mut Criterion) {
         .enable_all()
         .build()
         .unwrap();
+    // Only the overwrite-depth table (point-read early exit, before/after).
+    if std::env::var_os("PATH_HANDOFF_OVERWRITE_DEPTH").is_some() {
+        overwrite_depth_ledger(&rt);
+        return;
+    }
     let (mem, mem_keys) = populated("memtable_hit", false);
     let (sst, sst_keys) = populated("sstable_hit", true);
     let (wr, wr_keys) = populated("write", false);
@@ -224,6 +298,7 @@ fn bench(c: &mut Criterion) {
     ];
     if std::env::var_os("PATH_HANDOFF_CPU").is_some() {
         cpu_ledger(&rt, &cases);
+        overwrite_depth_ledger(&rt);
         return;
     }
     let mut group = c.benchmark_group("path_handoff");

@@ -117,8 +117,23 @@ SSTables the engine emits a rate-limited ERROR but continues through the fixed
 reader-pool capacity, making degraded tables visible without multiplying log
 volume or changing query results.
 
-A point read still probes every in-range SSTable in the view, so the cost of one
-probe is kept small (2026-12-10). A reader-pool hit allocates nothing: the pool
+A point read on a table with no clustering and no static columns stops reading
+SSTables once the sources already read prove that no older SSTable can change
+the answer (2026-12-10, [point-read-early-exit.md](point-read-early-exit.md)).
+SSTables that carry writer-recorded write-time bounds are visited newest-first
+by their recorded maximum timestamp; one is skipped, unopened, when the newest
+primary-key liveness and a simple cell for every column already read are
+strictly newer than everything in it, and it holds no row or partition
+deletion that the sources read do not already supersede. SSTables without
+bounds (written before the bounds existed, or imported) are always read, and a
+quarantined generation over the key still fails the read. A key overwritten in
+N SSTables is then decoded from one. Counters:
+`ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total`,
+`..._sstable_unbounded_total`, `..._early_exit_ineligible_total`.
+`FERROSA_POINT_READ_EARLY_EXIT=0` turns it off.
+
+Every other point read still probes every in-range SSTable in the view, so the
+cost of one probe is kept small (2026-12-10). A reader-pool hit allocates nothing: the pool
 is looked up with a borrowed `(table key, generation)` and the owned key and
 component directory are built only when a reader has to be opened. The
 known-missing negative cache reads the clock only while it holds an entry.
