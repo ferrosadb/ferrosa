@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-/// How long a node may take to boot or to exit.
-const DEADLINE: Duration = Duration::from_secs(120);
+/// How long a node may take to boot or to exit. Longer than the exit path's own
+/// log-drain cap (`lifecycle::LOG_DRAIN_DEADLINE`, 120 s): a drain allowed to
+/// run to its cap must not read as a hung exit here.
+const DEADLINE: Duration = Duration::from_secs(180);
 
 struct Node {
     child: Child,

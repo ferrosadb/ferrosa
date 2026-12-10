@@ -193,9 +193,18 @@ pub fn exit_process(code: i32, reason: &str) -> ! {
     std::process::exit(code)
 }
 
-/// How long an exit waits for the log queue to drain before it gives up and
-/// says how much was lost.
-const LOG_DRAIN_DEADLINE: Duration = Duration::from_secs(30);
+/// The longest an exit waits for the log queue to drain, however steadily the
+/// writer is progressing, before it gives up and says how much was lost. Kept
+/// under a supervisor's usual stop timeout (systemd's default is 90 s plus the
+/// time before the exit began; launchd's is 20 s for a stop, but a fatal exit is
+/// not a stop) while far above a healthy drain (20,000 lines take about 2 s).
+const LOG_DRAIN_DEADLINE: Duration = Duration::from_secs(120);
+
+/// How long the writer may finish no line at all before the drain is given up
+/// as stuck. Until 2026-11 the drain stopped at a fixed 30 s instead, which cut
+/// off a writer that was still draining at a few hundred lines a second under
+/// load and lost the tail of the log it exists to keep.
+const LOG_DRAIN_STALL: Duration = Duration::from_secs(5);
 
 /// Drain the non-blocking writer COMPLETELY, then stop it. Later `tracing`
 /// events are discarded, so call this only on the way out.
@@ -205,7 +214,8 @@ const LOG_DRAIN_DEADLINE: Duration = Duration::from_secs(30);
 /// then returns silently. Under load (the full workspace test run) that kept
 /// ~209 of 20,000 queued lines. So this waits, up to [`LOG_DRAIN_DEADLINE`],
 /// until the writer thread has finished every line queued before the call,
-/// and reports any shortfall and any lines the buffer dropped.
+/// and reports any shortfall and any lines the buffer dropped. It gives up
+/// early only when the writer has stopped finishing lines ([`LOG_DRAIN_STALL`]).
 fn flush_log_buffer() {
     let Some(sink) = SINK.get() else {
         return; // before tracing started: nothing is buffered
@@ -271,10 +281,22 @@ impl Drain {
     }
 }
 
-/// Wait until the writer has finished every line queued so far, or `deadline`.
+/// Whether a drain that is not yet complete should keep waiting: while the
+/// writer is still finishing lines, up to the hard cap `deadline`.
+///
+/// `waited` is the time since the drain started; `since_progress` the time since
+/// the writer last finished a line (or since the start, if it has finished none).
+fn keep_waiting(deadline: Duration, waited: Duration, since_progress: Duration) -> bool {
+    waited < deadline && since_progress < LOG_DRAIN_STALL
+}
+
+/// Wait until the writer has finished every line queued so far, until it stops
+/// making progress for [`LOG_DRAIN_STALL`], or until `deadline`.
 fn wait_for_drain(deadline: Duration) -> Drain {
     let queued = LINES_QUEUED.load(Ordering::Acquire);
     let started = Instant::now();
+    let mut last_done = LINES_DONE.load(Ordering::Acquire);
+    let mut last_progress = started;
     loop {
         let drain = Drain {
             queued,
@@ -283,7 +305,11 @@ fn wait_for_drain(deadline: Duration) -> Drain {
             write_errors: LINE_WRITE_ERRORS.load(Ordering::Relaxed),
             waited: started.elapsed(),
         };
-        if drain.complete() || drain.waited >= deadline {
+        if drain.done != last_done {
+            last_done = drain.done;
+            last_progress = Instant::now();
+        }
+        if drain.complete() || !keep_waiting(deadline, drain.waited, last_progress.elapsed()) {
             return drain;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -394,6 +420,26 @@ mod tests {
                  log drain: 1 lines failed to write"
             )
         );
+    }
+
+    /// A writer that is still finishing lines is not abandoned because a fixed
+    /// wall-clock budget ran out. Under load the writer drains at a few hundred
+    /// lines a second; a 30 s cutoff then dropped ~1,200 of 20,000 lines while
+    /// it was still writing (`tests/last_line.rs`, reproduced with every core
+    /// busy). Only a writer that has STOPPED making progress is given up on.
+    #[test]
+    fn a_drain_that_is_still_progressing_keeps_waiting_past_the_old_deadline() {
+        let secs = Duration::from_secs;
+        // 45 s in, last line finished 2 ms ago: keep going.
+        assert!(keep_waiting(LOG_DRAIN_DEADLINE, secs(45), Duration::from_millis(2)));
+        // A writer that finished nothing for the stall window is stuck: stop.
+        assert!(!keep_waiting(LOG_DRAIN_DEADLINE, secs(12), LOG_DRAIN_STALL));
+        // However steady, the hard cap ends the wait.
+        assert!(!keep_waiting(
+            LOG_DRAIN_DEADLINE,
+            LOG_DRAIN_DEADLINE,
+            Duration::from_millis(2)
+        ));
     }
 
     #[test]
