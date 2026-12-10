@@ -375,5 +375,19 @@ bound. Exhaustion returns an error without changing the original sequence. Its
 zero-allocation guarantee requires payload handles whose Clone does not allocate.
 This is a memtable prerequisite, not an integrated memtable replacement.
 
+`read_scope` marks a read that must not wait. `resident_only(budget, read)`
+runs a synchronous read on the calling thread with a thread-local scope set.
+Code that would open a file, read a device, wait on a held lock or fetch from
+object storage calls `gate(reason)` (or `refuse(reason)`) first: inside a scope
+that records the first `ReadRefusal` and returns a `WouldBlock` I/O error that
+unwinds the read; outside a scope it is a no-op. `charge_chunk`,
+`charge_sstable` and `check_memtable_rows` bound the work (`ReadBudget`,
+default 8 chunks, 32 SSTables, 1,024 memtable rows). The caller decides from
+the scope's refusal, not from the returned error. `assert_may_block(site)` sits
+at blocking primitives: reached inside a scope it counts
+(`violations_total()`), logs once, and panics in debug and test builds, because
+it means a gate is missing. A refusal is not an SSTable fault; callers that
+blame SSTables for read errors must check `refused()` first.
+
 Allocation-probe unit tests serialize their process-global counter fixtures;
 production allocation recording remains atomic and gains no mutex.

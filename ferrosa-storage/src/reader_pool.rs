@@ -195,6 +195,7 @@ impl<K: Eq + Hash + Clone, V> ReaderPool<K, V> {
         }
 
         // Open outside the lock (may do file IO).
+        ferrosa_common::read_scope::assert_may_block("SSTable reader open");
         let value = Arc::new(open()?);
 
         // Re-check under the lock: another thread may have opened it meanwhile.

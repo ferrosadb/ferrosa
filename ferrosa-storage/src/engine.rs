@@ -70,6 +70,8 @@ use crate::write_set_stage::WriteSetSource;
 mod index_read;
 mod write;
 pub use write::{InlineWrite, InlineWriteRefusal, PendingObserverDispatch};
+mod inline_read;
+pub use inline_read::{InlineRead, PointRead};
 
 // T-023 crash injection belongs to the poll future that explicitly opts in.
 // Task-local scope follows Tokio task migration and resets on unwind/drop;
@@ -3042,6 +3044,7 @@ impl StorageEngine {
     where
         F: Future<Output = T>,
     {
+        ferrosa_common::read_scope::assert_may_block("object-store rehydration");
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if matches!(
                 handle.runtime_flavor(),

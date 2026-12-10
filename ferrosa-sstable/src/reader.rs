@@ -537,6 +537,11 @@ impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
         if let Some((_, bytes)) = self.first.get().filter(|(key, _)| *key == chunk_index) {
             return Ok(bytes.clone());
         }
+        // A resident-only read may resolve only so many chunks before it is
+        // handed to a blocking thread. Free outside such a read.
+        ferrosa_common::read_scope::charge_chunk(
+            (self.cache as *const ChunkCache as usize).wrapping_add(chunk_index),
+        )?;
         if let Some(cache) = &self.cache.resident {
             if let Some(bytes) = cache.load(chunk_index, self.ci.chunk_length, |output| {
                 let (_, size) =
@@ -688,6 +693,11 @@ impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
         if let Some((_, bytes)) = self.first.get().filter(|(key, _)| *key == chunk_index) {
             return Ok(bytes.clone());
         }
+        // A resident-only read may resolve only so many chunks before it is
+        // handed to a blocking thread. Free outside such a read.
+        ferrosa_common::read_scope::charge_chunk(
+            (self.cache as *const ChunkCache as usize).wrapping_add(chunk_index),
+        )?;
         if let Some(chunk) = self.cache.get(&chunk_index) {
             return Ok(ChunkBytes::Legacy(chunk));
         }

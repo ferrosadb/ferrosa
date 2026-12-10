@@ -96,8 +96,8 @@ pub use compaction::{
 };
 pub use data_store::{DataStore, LocalDataStore};
 pub use engine::{
-    BatchOp, BatchTxn, IncrementalCompactionSchedule, IndexReloadOutcome, InlineWrite,
-    InlineWriteRefusal, PendingObserverDispatch, PersistedIndexRow, StorageEngine,
+    BatchOp, BatchTxn, IncrementalCompactionSchedule, IndexReloadOutcome, InlineRead, InlineWrite,
+    InlineWriteRefusal, PendingObserverDispatch, PersistedIndexRow, PointRead, StorageEngine,
     StorageEngineConfig, TempSortTableReservation, TimeSeriesWasmAggregateExecutor,
     TimeSeriesWasmAggregateInvocation, FILTER_PREDICATE_OPTION_KEY,
 };

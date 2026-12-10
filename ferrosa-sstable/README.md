@@ -94,6 +94,15 @@ resolution beyond the serialization header, or cluster routing.
 - **Trie index** — on-disk trie walker + builder (`trie/`) backing the partition
   index (Partitions.db) and the row index (Rows.db) for wide clustered
   partitions.
+- **Resident-only reads** — under `ferrosa_common::read_scope`, `FileReadAt`
+  serves memory-held index buffers and refuses file-backed reads (`file_io`)
+  and mapped indexes (`index_mapped`); a data chunk absent from the resident
+  cache refuses (`chunk_not_resident`) before any device read, and each
+  distinct chunk resolved is charged to the read's budget. Index components
+  opened under their staged name (`{gen}-Partitions.db.{pid}.tmp`, the reader
+  flush and compaction publish) are memory-held like any other; before this
+  they were opened as plain files, so lookups through a freshly flushed reader
+  did positional file reads until the reader was reopened.
 - **Compression** — `Compression::{None, Lz4, Zstd { level }}` with per-chunk
   CRC32 validation on read. `compress_bound(len)` / `compress_into(src, dst)`
   (T-036) compress into a caller-owned buffer instead of returning a fresh
