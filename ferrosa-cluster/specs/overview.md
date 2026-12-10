@@ -96,8 +96,8 @@ repair or prove legacy/mixed-version peer receipts.
 The coordinator acquires a `write_semaphore` permit (cap 128, backpressure),
 resolves replicas from the `TokenRing`, computes the ack threshold
 `cl.block_for(rf)`, writes locally and fans out to remotes, and returns once the
-threshold is met. The local write runs inline on the async task when it cannot
-wait on the disk (periodic commit-log sync, no observers on the table, room in
+threshold is met. The local write runs inline on the async task when it avoids
+known fsync and rotation waits (periodic commit-log sync, no observers, room in
 the commit-log segment) and on the `coordinator-local-write` blocking pool
 otherwise; both are counted as the same local acknowledgment. Failed replicas get hints; post-quorum stragglers are drained in
 a detached task. See [data-flow.md](data-flow.md).
