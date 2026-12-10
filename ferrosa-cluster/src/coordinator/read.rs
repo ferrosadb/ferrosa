@@ -423,13 +423,10 @@ fn local_point_read<'a>(
     }
 }
 
-/// `FERROSA_READ_INLINE`: anything but `0`, `false` or `off` (or unset) keeps
-/// inline local reads on.
-fn inline_reads_enabled_from(value: Option<&str>) -> bool {
-    !matches!(
-        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "false" | "off")
-    )
+/// `FERROSA_READ_INLINE`: unset or blank keeps inline local reads on; the
+/// off spellings turn them off; anything else is an error.
+fn inline_reads_enabled_from(value: Option<&str>) -> Result<bool, String> {
+    ferrosa_common::read_scope::inline_reads_enabled_from(value)
 }
 
 /// Whether the coordinator tries its local read inline. Read once.
@@ -437,7 +434,7 @@ fn inline_reads_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         let enabled =
-            inline_reads_enabled_from(std::env::var("FERROSA_READ_INLINE").ok().as_deref());
+            ferrosa_common::tunable::or_die(ferrosa_common::read_scope::inline_reads_from_env());
         if !enabled {
             tracing::warn!(
                 "FERROSA_READ_INLINE disables inline local reads: every local point read \

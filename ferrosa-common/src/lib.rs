@@ -43,6 +43,7 @@ pub mod task_pool;
 pub mod temporal;
 pub mod timeuuid;
 pub mod token;
+pub mod tunable;
 
 #[cfg(feature = "test-generators")]
 pub mod test_generators;

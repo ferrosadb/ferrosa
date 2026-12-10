@@ -125,12 +125,13 @@ fn non_resident_local_read_is_handed_off_with_its_reason() {
 fn disabled_inline_reads_always_hand_off_and_say_so() {
     use ferrosa_common::read_scope::ReadRefusal;
 
-    assert!(inline_reads_enabled_from(None));
-    assert!(inline_reads_enabled_from(Some("1")));
-    assert!(inline_reads_enabled_from(Some("")));
+    assert_eq!(inline_reads_enabled_from(None), Ok(true));
+    assert_eq!(inline_reads_enabled_from(Some("1")), Ok(true));
+    assert_eq!(inline_reads_enabled_from(Some("")), Ok(true));
     for off in ["0", "false", "OFF", " off "] {
-        assert!(!inline_reads_enabled_from(Some(off)), "{off:?}");
+        assert_eq!(inline_reads_enabled_from(Some(off)), Ok(false), "{off:?}");
     }
+    assert!(inline_reads_enabled_from(Some("flase")).is_err());
 
     let dir = tempfile::tempdir().unwrap();
     let storage = test_storage(dir.path());

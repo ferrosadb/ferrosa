@@ -82,7 +82,7 @@ impl StorageEngine {
         key: &DecoratedKey,
         shape: PointRead<'_>,
     ) -> ferrosa_common::Result<InlineRead> {
-        self.try_read_inline_within(ReadBudget::default(), table_id, key, shape)
+        self.try_read_inline_within(ReadBudget::configured(), table_id, key, shape)
     }
 
     /// [`Self::try_read_inline`] with an explicit budget.

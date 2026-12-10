@@ -391,3 +391,16 @@ blame SSTables for read errors must check `refused()` first.
 
 Allocation-probe unit tests serialize their process-global counter fixtures;
 production allocation recording remains atomic and gains no mutex.
+
+## Tunables
+
+`tunable.rs` is the strict parser every operator tunable uses: `parse_num`,
+`parse_num_in`, `parse_bool`, the pure `resolve_*` forms and the `read_*` forms
+that read the environment. Unset or blank takes the default; a value that is
+set but malformed or out of range is an `Err` naming the variable, and `or_die`
+turns it into a panic for code with no `Result`. `ReadBudget::configured()`
+reads the inline-read budget once (`FERROSA_READ_INLINE_MAX_CHUNKS`,
+`_MAX_SSTABLES`, `_MAX_MEMTABLE_ROWS`; TOML `[storage] inline_read_max_chunks`,
+`inline_read_max_sstables`, `inline_read_max_memtable_rows`; defaults 8, 32,
+1024) and `read_scope::validate_env` checks them with `FERROSA_READ_INLINE`
+(TOML `[storage] inline_read_enabled`, default true) at startup.
