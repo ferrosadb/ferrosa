@@ -254,6 +254,7 @@ impl CqlCodec {
         src: &mut BytesMut,
     ) -> std::result::Result<Option<CqlFrame>, CqlError> {
         if src.len() < HEADER_SIZE {
+            crate::read_room::reserve_read_room(src, HEADER_SIZE - src.len());
             return Ok(None);
         }
         let header = FrameHeader::decode(&src[..HEADER_SIZE])?;
@@ -265,7 +266,7 @@ impl CqlCodec {
         }
         let total = HEADER_SIZE + header.length as usize;
         if src.len() < total {
-            src.reserve(total - src.len());
+            crate::read_room::reserve_read_room(src, total - src.len());
             return Ok(None);
         }
         src.advance(HEADER_SIZE);
@@ -316,6 +317,7 @@ impl CqlCodec {
             };
 
             if src.len() < header_len + V5_CRC24_SIZE {
+                crate::read_room::reserve_read_room(src, header_len + V5_CRC24_SIZE - src.len());
                 return Ok(None);
             }
 
@@ -348,7 +350,7 @@ impl CqlCodec {
 
             let total = crc24_end + payload_len + V5_CRC32_SIZE;
             if src.len() < total {
-                src.reserve(total - src.len());
+                crate::read_room::reserve_read_room(src, total - src.len());
                 return Ok(None);
             }
 

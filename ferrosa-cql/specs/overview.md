@@ -62,6 +62,14 @@ same encode/decode without depending on this large crate.
 ## Concurrency model
 
 Each TCP connection gets its own Tokio task owning a `Framed<TcpStream, CqlCodec>`.
+The decoder keeps room in that `Framed`'s read buffer (`read_room.rs`): when it
+needs more bytes and less than `MIN_READ_ROOM` (8 KiB) is left it refills the
+room to `READ_CHUNK` (32 KiB). A request that arrives alone costs one socket
+read, and a pipelined burst is taken a chunk per read. The refill runs only when
+no complete frame is buffered, has no timer, and changes nothing that is
+decoded; the read buffer of one connection is at most `4 * F + 2 * READ_CHUNK`
+bytes, `F` being the largest frame the limits admit on the wire. Reading ahead
+admits nothing: a frame is decoded only when the connection polls for one.
 Hot paths are lock-free: schema reads via `ArcSwap::load()`, prepared-statement
 lookups via `moka` (W-TinyLFU), storage via `Arc<StorageEngine>`. `SharedState`
 holds the shared engine state (`Arc<SessionCore>` via `Deref`) plus the trackers,
