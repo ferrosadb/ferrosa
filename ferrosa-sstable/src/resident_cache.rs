@@ -79,6 +79,12 @@ pub fn render_data_cache_metrics(out: &mut String) {
         ("metadata_bytes", stats.metadata_bytes),
         ("cached_bytes", stats.cached_bytes),
         ("hits_total", stats.hits),
+        ("compaction_hits_total", stats.compaction_hits),
+        ("compaction_misses_total", stats.compaction_misses),
+        (
+            "compaction_hit_logical_bytes_total",
+            stats.compaction_hit_bytes,
+        ),
         ("misses_total", stats.misses),
         ("loads_total", stats.loads),
         ("loaded_bytes_total", stats.loaded_bytes),

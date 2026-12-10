@@ -508,3 +508,7 @@ Independent integrity verification uses a forward physical stream and task-priva
 A successful receipt has private fields, borrows the exact reader and reports verified counts. A publisher must match its owner and discharge any writer-delegated partition count. Full decoding counts clustered rows; framing counts static and clustered rows according to the existing parser. Scratch is per attempt and reused across chunks, never a whole-file materialization or a shared mutable row payload.
 
 The receipt also reports `raw_bytes()`, the stored bytes the forward stream read from the backing file, which equals the file length for a completed pass. The storage engine exports it as read I/O per purpose.
+
+Compaction cache peeks export separate relaxed-atomic hit/miss counters and
+logical resident bytes. They do not inflate foreground cache-hit totals. These
+are logical chunk observations, not physical device reads or compressed bytes.

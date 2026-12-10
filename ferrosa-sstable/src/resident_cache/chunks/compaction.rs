@@ -11,10 +11,14 @@ impl CacheHandle {
                 Some(bytes.as_ref()?.as_ref().clone())
             })
             .flatten();
-        let counter = if value.is_some() {
-            &self.cache.counters.hits
+        let counter = if let Some(bytes) = &value {
+            self.cache
+                .counters
+                .compaction_hit_bytes
+                .fetch_add(bytes.as_ref().len() as u64, Ordering::Relaxed);
+            &self.cache.counters.compaction_hits
         } else {
-            &self.cache.counters.misses
+            &self.cache.counters.compaction_misses
         };
         counter.fetch_add(1, Ordering::Relaxed);
         value
@@ -38,6 +42,13 @@ mod tests {
         let used = cache.stats().used_bytes;
         let before = cache.clock.load(Ordering::Relaxed);
         let lease = handle.peek_for_compaction(0).unwrap();
+        assert_eq!(cache.stats().compaction_hits, 1);
+        assert_eq!(cache.stats().compaction_hit_bytes, 16);
+        assert_eq!(
+            cache.stats().hits,
+            0,
+            "background scans must not inflate foreground cache hits"
+        );
         assert_eq!(
             lease.as_ref().as_ptr(),
             admitted.as_ref().as_ptr(),
@@ -47,6 +58,7 @@ mod tests {
         assert_eq!(cache.stats().used_bytes, used);
         cache.remove(&mut cache.policy.lock().unwrap(), (handle.id, 0));
         assert!(handle.peek_for_compaction(0).is_none());
+        assert_eq!(cache.stats().compaction_misses, 1);
         assert_eq!(
             lease.as_ref(),
             &[7; 16],
