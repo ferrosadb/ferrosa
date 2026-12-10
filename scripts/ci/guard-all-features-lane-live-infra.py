@@ -36,7 +36,8 @@ from pathlib import Path
 # file whose `cargo test` / `cargo nextest run` command runs the live-infra
 # tests. Keep this list explicit: a new lane is a new obligation.
 LANE_FILES = [
-    ".github/workflows/ci.yml",
+    # ci.yml's PR test shards run SELECTION with MAIN_FILTER and SKIPS.
+    "scripts/ci/pr-test-suite.sh",
     ".github/workflows/nightly-fuzz.yml",
     "scripts/pre-push-mirror-ci.sh",
 ]
@@ -105,13 +106,29 @@ def _gated_test_names(text: str, *, whole_file: bool) -> list[str]:
     return names
 
 
+def expand_variables(text: str) -> str:
+    """Inline shell arrays and single-quoted scalars at their uses.
+
+    `NAME=( ... )` replaces `"${NAME[@]}"` and `NAME='...'` replaces `"$NAME"`,
+    so a script that keeps its selection and filters in variables
+    (scripts/ci/pr-test-suite.sh) yields the same flat commands as a workflow
+    that spells them out. Comments inside an array go with it, as they did
+    when array_skips read the array whole.
+    """
+    for name, body in re.findall(r"(?ms)^([A-Z_]+)=\((.*?)\)$", text):
+        text = text.replace(f'"${{{name}[@]}}"', " ".join(body.split()))
+    for name, value in re.findall(r"(?m)^([A-Z_]+)='([^']*)'$", text):
+        text = text.replace(f'"${name}"', f"'{value}'")
+    return text
+
+
 def lane_commands(text: str) -> list[str]:
     """The `--all-features --workspace` test commands in one lane file.
 
-    Joins POSIX line continuations first, so a YAML block scalar and a shell
-    script both yield single-line commands.
+    Joins POSIX line continuations and inlines shell variables first, so a
+    YAML block scalar and a shell script both yield single-line commands.
     """
-    joined = text.replace("\\\n", " ")
+    joined = expand_variables(text).replace("\\\n", " ")
     commands = []
     for line in joined.splitlines():
         if not re.search(r"cargo\s+(?:test|nextest\s+run)\b", line):

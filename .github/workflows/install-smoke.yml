@@ -261,3 +261,15 @@ jobs:
           TB="$(ls prebuilt/ferrosa-"$SMOKE_VERSION"-*.tar.gz)"
           bash tests/install_smoke.sh --with-memory --ferrosa-tarball "$TB" \
             --memory-repo "$GITHUB_WORKSPACE/ferrosa-memory"
+
+  # A failed or cancelled scheduled run opens (or comments on) this workflow's
+  # `scheduled-failure` issue. See scheduled-failure-alert.yml.
+  alert:
+    needs: [build, smoke, memory-smoke]
+    if: (failure() || cancelled()) && github.event_name == 'schedule'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/scheduled-failure-alert.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}

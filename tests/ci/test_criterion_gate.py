@@ -73,31 +73,44 @@ class CriterionGateTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertEqual(json.loads(result.stdout)["reproduced_regressions"], [names[0]])
 
-    def test_required_check_fails_when_benchmark_dependency_fails(self):
-        # A skipped dependent job can satisfy required-check policy, so the
-        # existing required Clippy check must actually report failure.
+    def test_the_old_required_check_still_carries_the_benchmark_verdict(self):
+        # The benchmarks are their own check now (D9), so Clippy no longer
+        # waits for them. Until the ruleset requires the benchmark check by
+        # name, the required "Clippy" name is an alias that needs BOTH jobs and
+        # fails unless both succeeded. `if: always()` matters: a skipped
+        # required job counts as passing.
         caller = (ROOT / ".github/workflows/ci.yml").read_text()
-        # Preserve lines at the job's indentation, including its first keys.
-        lines = caller.split("  clippy:\n", 1)[1].splitlines()
-        selected = []
-        for line in lines:
-            if line.startswith("  ") and not line.startswith("    ") and line.strip():
-                break
-            selected.append(line)
-        block = "\n".join(selected)
+        block = _job_block(caller, "clippy-required-check")
+        self.assertIn("    name: Clippy\n", block)
+        self.assertIn("needs: [clippy, criterion-regression]", block)
         self.assertIn("if: always()", block)
-        self.assertIn("needs.criterion-regression.result != 'success'", block)
-        self.assertIn("exit 1", block)
+        self.assertIn('if v["result"]!="success"', block)
+        self.assertIn("sys.exit(1 if bad else 0)", block)
+        clippy = [l for l in _job_block(caller, "clippy").splitlines() if not l.strip().startswith("#")]
+        self.assertFalse([l for l in clippy if "criterion" in l], "Clippy must not wait for the benchmarks")
 
     def test_workflow_runs_measurement_and_gate_in_merge_queue(self):
         source = (ROOT / ".github/workflows/criterion.yml").read_text()
         for text in ("workflow_call:", "scripts/run-criterion-ab.sh", "if: always()", "contents: read"):
             self.assertIn(text, source)
         caller = (ROOT / ".github/workflows/ci.yml").read_text()
-        for text in ("merge_group:", "pull_request:", "uses: ./.github/workflows/criterion.yml",
-                     "needs: criterion-regression"):
+        for text in ("merge_group:", "pull_request:", "uses: ./.github/workflows/criterion.yml"):
             self.assertIn(text, caller)
+        block = _job_block(caller, "criterion-regression")
+        self.assertIn("    name: Benchmarks\n", block)
+        self.assertNotIn("if:", block, "the benchmark check must run on every event ci.yml takes")
         self.assertNotIn("continue-on-error: true", source)
+
+
+def _job_block(workflow: str, job: str) -> str:
+    """The lines of one job, from its key to the next job key."""
+    lines = workflow.split(f"\n  {job}:\n", 1)[1].splitlines()
+    selected = []
+    for line in lines:
+        if line.startswith("  ") and not line.startswith("    ") and line.strip() and not line.strip().startswith("#"):
+            break
+        selected.append(line)
+    return "\n".join(selected)
 
 if __name__ == "__main__":
     unittest.main()

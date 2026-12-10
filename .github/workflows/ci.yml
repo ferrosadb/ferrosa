@@ -29,7 +29,9 @@ env:
 jobs:
   # ── Stage 1: Format + Lint (fast feedback) ──────────────────────────
   fmt:
-    name: Format
+    # Was "Format". The old name still reports through `format-required-check`
+    # below until the ruleset requires this one (specs/ci-speed D13).
+    name: Format and source guards
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -41,11 +43,12 @@ jobs:
       # enumerated and reviewed by hand. This fails when the enumeration and the source disagree.
       - name: Check the unsafe ledger matches the source
         run: python3 -m unittest -q tests.ci.test_unsafe_ledger
-      # The allowlist gate also runs as its own job (`unsafe is only where the platform forces it`),
-      # but that job is not a required status check on `main`, so on its own it cannot block a merge.
-      # Running it here — inside `Format`, which is required — is what makes the invariant enforced
-      # rather than advisory. The cost is about a second.
-      - name: Enforce the unsafe allowlist (required-check belt and braces)
+      # The rule: `unsafe` is permitted only where the platform forces it (ffi, syscall, ioctl, mmap,
+      # allocator, layout, a named sync primitive), never for performance. The guard fails on a site
+      # with no allowlist entry, on a `perf` or `unknown` kind, on an entry whose site is gone, and on
+      # a permitted site whose SAFETY comment names no mechanism (docs/unsafe-policy.md). It runs here,
+      # inside a required check; the standalone job that ran it a second time is gone (D3).
+      - name: Every production unsafe site is allowlisted with a mechanism
         run: |
           python3 scripts/ci-gates/guard-unsafe.py
           python3 -m unittest -q tests.ci.test_guard_unsafe
@@ -69,11 +72,12 @@ jobs:
         run: python3 -m unittest tests.ci.test_install_smoke_workflow
       - name: Check Driver Smoke workflow contract
         run: python3 -m unittest -q tests.ci.test_driver_smoke_workflow
-      # `pull_request_target` is blocked by default in a public repository, and a
-      # blocked run reports startup_failure with no jobs and no log, so the
-      # mistake is invisible from `gh run view`. Belt and braces: the guard also
-      # runs as its own job (`no workflow triggers pull_request_target`), but
-      # this one is the required check.
+      # GitHub refuses to START a `pull_request_target` run in a public repository
+      # (default event policy, enforced from 2026-12-02): the run ends as
+      # `startup_failure` with zero jobs and no log, so the mistake is invisible
+      # from `gh run view`. Driver Smoke took a day of red pull requests before
+      # anyone read the run page (47230297095, 2026-12-03). It runs here, inside
+      # a required check; the standalone job that ran it a second time is gone.
       - name: No workflow triggers pull_request_target
         run: |
           python3 scripts/ci/guard-no-pr-target-trigger.py
@@ -157,21 +161,25 @@ jobs:
       # down until someone notices (node3, 35 h on 2026-10-06).
       - name: Check the LaunchAgent restarts a failed node
         run: python3 -m unittest tests.ci.test_launchd_template
+      - name: Check every scheduled workflow alerts on failure and on silence
+        run: python3 -m unittest -q tests.ci.test_scheduled_failure_alert
+      - name: Check the PR test shards add up to the whole suite
+        run: python3 -m unittest -q tests.ci.test_pr_test_shards
 
-  # `unsafe` is the one part of the codebase no model or proof covers, so it is held to the operator's
-  # rule: permitted only where the platform forces it (ffi, syscall, ioctl, mmap, allocator, layout, a
-  # named sync primitive), never for performance. The guard fails on a site with no allowlist entry,
-  # on a `perf` or `unknown` kind, on an entry whose site is gone, and on a permitted site whose
-  # SAFETY comment names no mechanism. The rule is docs/unsafe-policy.md.
-  unsafe-allowlist:
-    name: unsafe is only where the platform forces it
+  # The required check "Format" was renamed "Format and source guards" (D13).
+  # Until the ruleset requires the new name, this reports the old one with the
+  # same verdict. Remove it once the ruleset swap is done.
+  format-required-check:
+    name: Format
+    needs: [fmt]
+    if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Every production unsafe site is allowlisted with a mechanism
-        run: python3 scripts/ci-gates/guard-unsafe.py
-      - name: Guard tests (each failure class must go red)
-        run: python3 -m unittest -q tests.ci.test_guard_unsafe
+      - name: Pass only if every renamed job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -c 'import json,os,sys; bad={k:v["result"] for k,v in json.loads(os.environ["NEEDS"]).items() if v["result"]!="success"}; print(bad or "all succeeded"); sys.exit(1 if bad else 0)'
 
   no-memory-public:
     name: memory-public is NOT TO BE USED
@@ -195,22 +203,6 @@ jobs:
         run: python3 scripts/guard-no-python-data-writes.py
       - name: Guard tests
         run: python3 -m unittest -q tests/ci/test_guard_no_python_data_writes.py
-
-  # GitHub refuses to START a `pull_request_target` run in a public repository
-  # (default event policy, enforced from 2026-12-02): the run is created, ends as
-  # `startup_failure` with zero jobs and zero check runs, and `gh run view` calls
-  # it a "workflow file issue". The API shows nothing else, so a workflow that
-  # opts into the trigger fails invisibly. Driver Smoke took a day of red pull
-  # requests before anyone read the run page (47230297095, 2026-12-03).
-  no-pr-target-trigger:
-    name: no workflow triggers pull_request_target
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: No blocked trigger
-        run: python3 scripts/ci/guard-no-pr-target-trigger.py
-      - name: Guard tests
-        run: python3 -m unittest -q tests/ci/test_guard_no_pr_target_trigger.py
 
   # Charon and Aeneas' Lean backend are what exhaust this host: charon reached
   # 21.5 GB and 24.4 GB resident on ferrosa-common, and on 2026-10-30 three
@@ -307,22 +299,20 @@ jobs:
       - name: Tests
         run: cargo test --manifest-path ferrosa-jsonb-conformance/Cargo.toml --all-features --locked
 
+  # Its own check (D9). It used to gate Clippy: Clippy waited on it and failed
+  # when it failed, so the Clippy result arrived only after the benchmarks.
   criterion-regression:
+    name: Benchmarks
     uses: ./.github/workflows/criterion.yml
     permissions:
       contents: read
 
   clippy:
-    name: Clippy
-    # Clippy is an existing required check. Run even after a benchmark failure:
-    # a merely skipped required job must not make a regression mergeable.
-    needs: criterion-regression
-    if: always()
+    # Was "Clippy". The old name still reports through `clippy-required-check`
+    # below until the ruleset requires this one and the benchmark check.
+    name: Clippy, unbounded-read and OOM audits
     runs-on: ubuntu-24.04
     steps:
-      - name: Require the Criterion gate to succeed
-        if: needs.criterion-regression.result != 'success'
-        run: exit 1
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
         with:
@@ -353,196 +343,188 @@ jobs:
           git fetch --no-tags origin "$base"
           python3 scripts/check-no-new-waivers.py "origin/$base"
 
-  # ── Stage 2: Tests ──────────────────────────────────────────────────
-  test:
-    name: Test + Coverage
+  # The required check "Clippy" carried the benchmark verdict as well as its own
+  # (criterion-regression used to be its `needs`). Until the ruleset requires
+  # "Clippy, unbounded-read and OOM audits" and the benchmark check by name, the
+  # old name keeps BOTH verdicts, so a benchmark regression stays unmergeable
+  # through the swap. `if: always()`: a skipped required job would count as
+  # passing. Remove it once the ruleset swap is done.
+  clippy-required-check:
+    name: Clippy
+    needs: [clippy, criterion-regression]
+    if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Pass only if every renamed job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -c 'import json,os,sys; bad={k:v["result"] for k,v in json.loads(os.environ["NEEDS"]).items() if v["result"]!="success"}; print(bad or "all succeeded"); sys.exit(1 if bad else 0)'
+
+  # ── Stage 2: Tests ──────────────────────────────────────────────────
+  # Three shards (specs/ci-speed in ferrosa-suite, F2). The single test job
+  # compiled for ~16 min and then ran 11,753 tests for ~17 min on 4 vCPU,
+  # CPU-bound: 4,167 test-seconds. Each shard compiles the same selection from
+  # the shared dependency cache and runs a third of it; `Tests` proves the
+  # thirds add up to the whole. scripts/ci/pr-test-suite.sh holds the
+  # selection and every filter, once, and says why the shards do not share
+  # one build.
+  test:
+    name: Tests (shard ${{ matrix.shard }}/3)
+    runs-on: ubuntu-24.04
+    strategy:
+      # Every shard reports; one red shard must not hide another's failures.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
       # Line-tables-only debuginfo for test binaries: the dominant disk cost
       # in this job. Keeps usable panic backtraces; halves target size.
-      # Job-level (not step-level) so rust-cache hashes it into the cache key:
-      # the jobs sharing `workspace-test-all-features-debug1` all set it.
+      # Job-level (not step-level) so rust-cache hashes it into the cache key.
       CARGO_PROFILE_DEV_DEBUG: "1"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space (in the background)
+        # The --all-features debug test build fills most of the runner's disk
+        # (t_9291a8dd: ENOSPC and SIGBUS-in-ld before this reclaim existed).
+        # The reclaim takes ~2m40s, almost all of it deleting files, so it runs
+        # alongside the setup and the compile instead of ahead of them. The
+        # compile writes for many minutes; the reclaim is done long before the
+        # disk could fill. "Report the disk reclaim" below waits for it and
+        # fails the job if it failed.
+        run: |
+          df -h /
+          nohup bash -c 'set -e
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+              /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost /usr/share/swift
+            sudo docker system prune -af >/dev/null
+            echo reclaimed' > /tmp/disk-reclaim.log 2>&1 &
+          echo $! > /tmp/disk-reclaim.pid
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
       - name: Install capnproto
         run: sudo apt-get update && sudo apt-get install -y capnproto libunwind-dev
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: false
-          # Same workspace, features, profile and debug level as `integration`
-          # and nightly-fuzz `fuzz`, so they restore one dependency cache.
+          # Only these shards compile the PR test selection, and only shard 1
+          # saves the key (three saves of one key race, and two fail). When
+          # `integration` shared it, it finished first on main, so the saved
+          # cache held integration's narrow `-p` graph (1 GB) and this build
+          # recompiled 358 of its 387 crates on every PR (main run
+          # 48361901331: integration saved; the test job's save failed with
+          # "another job may be creating this cache").
           shared-key: workspace-test-all-features-debug1
-          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' && matrix.shard == 1 }}
       - name: Install cargo-nextest
-        # nextest runs one process per test and schedules across every core,
-        # where libtest runs each test *binary* serially. Combined with the
-        # `slow-tests` gating below, this is where the 36-minute job's time
-        # went: one 836s test in a two-test binary held 43% of it.
-        #
         # `tool:` is required: this action normally picks the tool from its
         # `@<tool>` tag, so a version-SHA pin alone selects nothing. It warns
         # "no tool specified" and installs nothing, and the run then dies at
-        # the test step — which is exactly how this first failed (cargo-nextest
-        # absent, exit 101). Pin the SHA AND name the tool.
+        # the test step (cargo-nextest absent, exit 101). Pin the SHA AND name
+        # the tool.
         uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
         with:
           tool: nextest
-      - name: Free disk space
-        # The --all-features debug test build alone exceeds 30GB of target
-        # artifacts; the old reclaim (dotnet/android/ghc ≈ 11GB) still left
-        # runners hitting ENOSPC and SIGBUS-in-ld (t_9291a8dd — 4 flakes in
-        # 2 days). Reclaim the tool cache too and report before/after so any
-        # recurrence is diagnosable from the log.
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost \
-            /usr/share/swift || true
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          df -h /
       - name: Build AssemblyScript UDF toolchain bundle
         # `--all-features` enables `asc-udf` + `live-infra-tests`, which run the
         # inline-AssemblyScript UDF tests for real against this bundle. Build it
         # (pinned asc version) so those tests run and pass rather than being skipped.
         run: bash ferrosa-udf/examples/asc-poc/build-bundle.sh /tmp/asc-host/asc-bundle.mjs
+      - name: List the whole selection (shard 1)
+        # Compiles the selection (the run below then builds nothing) and writes
+        # the unpartitioned list `Tests` checks the shards against.
+        if: matrix.shard == 1
+        run: |
+          mkdir -p shard-report
+          scripts/ci/pr-test-suite.sh list-main shard-report/expected-main.json
+          scripts/ci/pr-test-suite.sh list-harness shard-report/expected-harness.json
       - name: Run tests
         env:
           FERROSA_ASC_BUNDLE: /tmp/asc-host/asc-bundle.mjs
-        run: |
-          # The trailing `--skip <fuzz prop>` flags exclude the file-IO-heavy
-          # repair fuzz harness (ferrosa-storage `fuzz-fileio` feature, on under
-          # --all-features) from the per-PR gate; it runs deeply in
-          # nightly-fuzz.yml. Add new tests/repair_fuzz.rs properties to both.
-          # `accord::perf` and `accord::perf_regression` (the `perf-tests` feature,
-          # on under --all-features) assert ABSOLUTE wall-clock bounds (e.g.
-          # a 1000-message ReorderBuffer drain under 10 ms). On a contended
-          # shared runner — especially a merge-group build running several jobs
-          # at once — that measures the runner, not the code: it was observed at
-          # 52.8 ms and ejected a DOCS-ONLY PR from the merge queue
-          # (forge t_430e21f7). The thresholds are UNCHANGED and still enforced,
-          # nightly, in nightly-fuzz.yml's `perf-regression` job where the
-          # machine is not competing with the rest of the PR gate. Keep the two
-          # in sync: a new perf assertion added here must run there.
-          # `conflict_index_residency_projection_absolute` asserts an ABSOLUTE
-          # byte bound on the projected ConflictIndex residency saving. Like the
-          # accord perf bounds above, an absolute bound measures the runner, so it
-          # is skipped here and enforced nightly in nightly-fuzz.yml's
-          # `perf-regression` job. Keep the two in sync. Its per-PR sibling,
-          # `conflict_index_does_not_over_reserve_or_store_key_bytes_twice`, is a
-          # same-run RATIO and DOES run here.
-          # `accord_apply_decode_residency` (tests/) is the same class with a
-          # resident-byte bound instead of a wall-clock one: a counting allocator
-          # compares the apply path's peak live bytes against a multiple of the
-          # input size, so it measures the runner's allocator watermarks and the
-          # engine's own buffers as much as the decode — it failed this job on an
-          # unchanged tree. It is excluded here and runs in the SAME
-          # `perf-regression` job. Its load-independent replacement — the live
-          # entry-sized buffer budget in tests/accord_apply_decode_streaming_budget.rs
-          # — stays HERE, on every PR.
-          #
-          # Excluding it takes BOTH forms below, because the runners differ. A
-          # positional `--skip` matches the TEST name, never the binary name, so
-          # the old skip written as the bare binary name filtered NOTHING (the
-          # gate ran 4 tests, 0 skipped, and kept measuring the host). The `-E
-          # 'not binary(...)'` filterset is nextest's whole-binary exclusion. The
-          # `--skip` list still carries that binary's four test NAMES so the
-          # cargo-test lists that cannot express a binary filter
-          # (scripts/pre-push-mirror-ci.sh, nightly-fuzz.yml's fuzz session,
-          # bench-test-runners.sh's libtest arm) exclude the SAME tests — and
-          # tests/ci/test_cluster_data_loss_workflow.py's enforced ci-⇔-mirror
-          # `--skip` set equality holds.
-          # `--skip ::slow::` excludes the tests under the `slow-tests` feature
-          # (compiled here under --all-features, but too slow for per-PR CI);
-          # they run nightly in nightly-slow-tests.yml.
-          # LazyFS crash harness is unimplemented (T-070); in-process durability
-          # probes cover ordering until the crash harness exists.
-          # nextest, not libtest: it runs one process per test and schedules
-          # across every core. libtest runs each test *binary* serially, so the
-          # suite's wall clock was the sum of every binary's slowest test and
-          # one ~840s test held 43% of this job.
-          #
-          # `--` matters. Every `--skip` below is a libtest test-name filter, not
-          # a nextest flag (`nextest run --skip` takes a pattern and rejects
-          # several of these). Putting them before `--` makes nextest exit 2 with
-          # "unexpected argument '--skip' found" and run NOTHING — which is how
-          # this first failed. They are positional filters and belong after `--`,
-          # exactly as they were in the `cargo test` form.
-          #
-          # `--exclude` / `--lib` / `--tests` / `--all-features` take the same
-          # values in both runners. The `--` separator is the only difference.
-          # NOTE: EVERY exclusion must live in ONE `-E` expression.
-          #
-          # nextest does NOT AND repeated `-E` flags: pass two and filtering is
-          # silently disabled altogether. Measured on a two-binary probe crate --
-          # `-E 'not binary(alpha_process)' -E 'not binary(beta)'` listed BOTH
-          # tests, while the same two clauses joined by `and` in a single `-E`
-          # listed neither. This step carried two `-E` flags for a long time, so
-          # NO exclusion here ever took effect: the real-process cluster harnesses
-          # (six binaries, each spawning three real node processes) ran inside the
-          # ~9,700-test suite and were starved for their whole readiness budget,
-          # which is exactly the ~96 s failure the isolated step below exists to
-          # prevent. Keep one expression; never split it into a second flag.
-          # Keep shell comments ABOVE this command, never between its backslash
-          # continuations: a `#` line ends the logical line, silently dropping
-          # every flag after it -- including the whole `--skip` list below, which
-          # is how this step once ran 9,740 tests and failed six of them.
-          cargo nextest run --all-features --workspace --lib --tests \
-            --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
-            -E 'not binary(accord_apply_decode_residency) and not binary(commit_guarantee_replica_process) and not binary(data_center_process) and not binary(data_dir_lock_process) and not binary(drop_table_replica_process) and not binary(formation_late_node_first_ddl_process) and not binary(jsonb_first_class_cluster_process) and not binary(pg_advisory_cluster_process) and not binary(pg_public_keyspace_rf_process) and not binary(pg_select_cluster_read_process) and not binary(pg_txn_value_process) and not binary(raft_repair_process) and not binary(role_replay_failure_process) and not binary(sentry_dsn_startup_process)' \
-            -- --skip ::slow:: --skip accord::perf --skip conflict_index_residency_projection_absolute \
-               --skip apply_writeset_peak_stays_within_the_input_size \
-               --skip apply_writeset_borrowed_does_not_hold_the_decoded_batch_resident \
-               --skip a_materialized_decoded_batch_trips_the_residency_guard \
-               --skip a_retained_input_payload_trips_the_residency_guard \
-               --skip batch_atomicity --skip pause_resume --skip recovery_coordinator \
-               --skip cassandra_reads_compacted --skip compaction_end_to_end_pipeline \
-               --skip dep_wait_ordering \
-               --skip lwt_batch_atomicity_all \
-               --skip clock_skew_large_preaccept \
-               --skip binary_ \
-               --skip concurrent_write --skip many_flushes \
-               --skip flush_2000 --skip single_writer --skip write_flush_compact \
-               --skip reads_never_panic_on_arbitrary_content \
-               --skip corrupt_sstable_bytes_never_panic_never_oom \
-               --skip peak_resident_readers_within_cap --skip streaming_equals_single_pass \
-               --skip bounded_fetch_reassembles_to_single_pass \
-               --skip read_merge_is_lww_no_data_loss --skip digest_walk_is_deterministic \
-               --skip differential_oracle \
-               --skip fly_multi_node_streaming_scan \
-               --skip replicated_jsonb_index_builds_on_every_node \
-               --skip strict_pair_live_s3_ack_replays_exact_mutation \
-               --skip real_typed_edges_paged_scan_delivers_every_distinct_row \
-               --skip count_range_metadata_merger_dedups_real_typed_edges_sstables \
-               --skip promote_dir_fsync_lazyfs_crash_loses_neither_copy \
-               --skip first_ddl_after_formation_with_a_late_node_succeeds_and_is_visible \
-
+        # The selection, the filter expression and every `--skip` live in
+        # scripts/ci/pr-test-suite.sh, with the reasons for each.
+        run: scripts/ci/pr-test-suite.sh run-main ${{ matrix.shard }}
       - name: Run the real-process cluster harnesses (isolated)
-        # Every `ferrosa/tests/*_process.rs` binary: each spawns real `ferrosa`
-        # node processes (up to three) and asserts on leader election, snapshot
-        # barriers, restart repair, data-center stamping or the data-dir lock.
-        # tests/ci/test_ci_build_once.py derives the set from the tree, so a new
-        # harness cannot silently land in the parallel run above. Measured 5/5 green
-        # locally in 13-23 s each, but inside the ~9,650-test run above a node can be
-        # starved for its entire 90 s readiness budget and never bind its listener --
-        # indistinguishable from a hang from the outside, so no harness-side budget
-        # rule can tell the two apart, and lengthening the budget would only mask it.
-        # The step above excludes these binaries; this one gives them the machine.
-        # The SAME package selection as the step above (`--workspace`, the same
-        # excludes, `--lib --tests`), narrowed by a filterset. `-p ferrosa`
-        # resolved features differently and rebuilt the workspace: 2m55s of
-        # compile for 24s of tests. tests/ci/test_ci_build_once.py pins both.
-        # This step carries no `--skip` list, so anything it selects by
-        # accident RUNS, and the file-IO-heavy tests (differential_oracle,
-        # cassandra_reads_compacted, compaction_end_to_end_pipeline, lazyfs
-        # promote, the typed-edge count merger) fail in ~0.1s without their
-        # infrastructure. `binary()` matches a binary name exactly, so the
-        # filterset selects these binaries and nothing else.
+        # Every `ferrosa/tests/*_process.rs` binary spawns real `ferrosa` node
+        # processes. Inside the parallel run a node can be starved for its
+        # whole readiness budget, so the main filter excludes these binaries
+        # and this step runs them on their own, after the shard's run. Shard 1
+        # only: they run once per PR. tests/ci/test_ci_build_once.py derives
+        # the set from the tree.
+        if: matrix.shard == 1
+        env:
+          FERROSA_ASC_BUNDLE: /tmp/asc-host/asc-bundle.mjs
+        run: scripts/ci/pr-test-suite.sh run-harness
+      - name: Report the disk reclaim
+        if: always()
         run: |
-          cargo nextest run --all-features --workspace --lib --tests \
-            --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
-            -E 'package(ferrosa) and (binary(commit_guarantee_replica_process) or binary(data_center_process) or binary(data_dir_lock_process) or binary(drop_table_replica_process) or binary(formation_late_node_first_ddl_process) or binary(jsonb_first_class_cluster_process) or binary(pg_advisory_cluster_process) or binary(pg_public_keyspace_rf_process) or binary(pg_select_cluster_read_process) or binary(pg_txn_value_process) or binary(raft_repair_process) or binary(role_replay_failure_process) or binary(sentry_dsn_startup_process))'
+          pid=$(cat /tmp/disk-reclaim.pid)
+          while kill -0 "$pid" 2>/dev/null; do sleep 2; done
+          cat /tmp/disk-reclaim.log
+          df -h /
+          grep -qx reclaimed /tmp/disk-reclaim.log || { echo "::error::the background disk reclaim failed"; exit 1; }
+      - name: Collect the JUnit reports
+        if: always()
+        run: |
+          mkdir -p shard-report
+          cp target/nextest/ci/junit.xml "shard-report/junit-main-${{ matrix.shard }}.xml"
+          if [ "${{ matrix.shard }}" = 1 ]; then
+            cp target/nextest/ci-harness/junit.xml shard-report/junit-harness.xml
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: shard-report-${{ matrix.shard }}
+          path: shard-report/
+          retention-days: 7
+          if-no-files-found: error
+
+  # The three shards add up to the whole selection. Each shard job going green
+  # says its third passed; this says the thirds are the whole: every test of
+  # the unpartitioned selection ran in exactly one shard, and nothing else ran.
+  tests:
+    # Was "Test + Coverage" (it never computed coverage). The old name still
+    # reports through `test-coverage-required-check` below until the ruleset
+    # requires this one.
+    name: Tests
+    needs: test
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every shard succeeded
+        if: needs.test.result != 'success'
+        run: |
+          echo "::error::a test shard did not succeed (result: ${{ needs.test.result }})"
+          exit 1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          pattern: shard-report-*
+          path: shard-report
+          merge-multiple: true
+      - name: The shards ran the whole selection, each test once
+        run: |
+          python3 scripts/ci/check-test-shards.py \
+            --expected shard-report/expected-main.json \
+            --junit shard-report/junit-main-1.xml shard-report/junit-main-2.xml shard-report/junit-main-3.xml
+          python3 scripts/ci/check-test-shards.py \
+            --expected shard-report/expected-harness.json \
+            --junit shard-report/junit-harness.xml
+
+  # The required check "Test + Coverage" was renamed "Tests" (D13). Until the
+  # ruleset requires the new name, this reports the old one with the same
+  # verdict. Remove it once the ruleset swap is done.
+  test-coverage-required-check:
+    name: Test + Coverage
+    needs: [tests]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Pass only if every renamed job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -c 'import json,os,sys; bad={k:v["result"] for k,v in json.loads(os.environ["NEEDS"]).items() if v["result"]!="success"}; print(bad or "all succeeded"); sys.exit(1 if bad else 0)'
 
   # ── Stage 2a': Differential oracle vs real PostgreSQL ──────────────
   # The `test` job above skips `differential_oracle` because it has no
@@ -1409,7 +1391,9 @@ jobs:
 
   # ── Stage 2d: Cluster integration tests (--ignored, Docker) ────────
   integration:
-    name: Cluster integration tests
+    # Was "Cluster integration tests". The old name still reports through
+    # `integration-required-check` below until the ruleset requires this one.
+    name: Live-cluster tests (Docker)
     runs-on: ubuntu-24.04
     needs: build-node-image
     # Run on PRs, on main, AND in the merge queue (`merge_group`). Without the
@@ -1419,8 +1403,7 @@ jobs:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref == 'refs/heads/main'
     timeout-minutes: 45
     env:
-      # Matches `test`, so both restore the same dependency cache; line tables
-      # still give panic backtraces file:line.
+      # Line tables still give panic backtraces file:line.
       CARGO_PROFILE_DEV_DEBUG: "1"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -1428,7 +1411,7 @@ jobs:
       - name: Free disk space
         # Node image + containers + cluster-gated test builds exhaust the
         # runner (SIGBUS-in-ld / ENOSPC, t_9291a8dd). Same reclaim as
-        # Test + Coverage; df before/after for diagnosability.
+        # the test shards; df before/after for diagnosability.
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
@@ -1447,7 +1430,10 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: false
-          shared-key: workspace-test-all-features-debug1
+          # Its own key. It shared the shards' key until F3, and because it
+          # finished first on main its narrow `-p` graph won the key, so every
+          # PR test build recompiled 358 of 387 crates (main run 48361901331).
+          shared-key: live-cluster-tests
           save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
       - name: Free disk space
         run: |
@@ -1497,6 +1483,23 @@ jobs:
       - name: Tear down cluster
         if: always()
         run: ./scripts/test-cluster-down.sh --ci
+
+  # The required check "Cluster integration tests" was renamed "Live-cluster
+  # tests (Docker)" (D13). Until the ruleset requires the new name, this
+  # reports the old one with the same verdict. Remove it once the ruleset swap
+  # is done. `integration` runs on every event this workflow takes, so a skip
+  # here is a failure, never a pass.
+  integration-required-check:
+    name: Cluster integration tests
+    needs: [integration]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Pass only if every renamed job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -c 'import json,os,sys; bad={k:v["result"] for k,v in json.loads(os.environ["NEEDS"]).items() if v["result"]!="success"}; print(bad or "all succeeded"); sys.exit(1 if bad else 0)'
 
   # ── Stage 3: Documentation ─────────────────────────────────────────
   docs:
