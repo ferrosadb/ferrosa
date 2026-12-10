@@ -661,6 +661,16 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   default (the precedence every bridged key follows); a TOML value that is not a
   whole number aborts startup. Size the cache well below the data so eviction
   stays exercised: dev and test clusters use 1 GiB.
+- **Flush, compaction, inline-read and index tunables** — the flush
+  (`flush_threshold_bytes`, `flush_max_age_secs`, `flush_parallelism`) and
+  compaction (`compaction_*`) knobs, the inline read budget
+  (`inline_read_*`) and the index ceilings (`index_buffer_max_bytes`,
+  `index_mmap_max_bytes`) are settable under `[storage]` in the `ferrosa` TOML
+  (full list with env names and defaults in `PROFILE.md`). A set-but-malformed
+  value is an error naming the variable: `CompactionConfig::try_from_env`,
+  `runtime_tuning::validate_env` (re-exported as `validate_tunable_env`) and the
+  flush reads return it, and startup refuses to run. The compaction read-ahead
+  window and the compression selectors keep their logged default.
 - **NVMe pinning** (`pin_config.rs`) — `PinMode::NvMe` keeps a table local and
   skips S3 upload; pin/unpin transitions reconcile the S3 lifecycle.
   `storage.pin_max_bytes` takes the same size literals as `rrd.block_bytes`

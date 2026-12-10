@@ -128,9 +128,12 @@ fn parse_page_cache_value(value: Option<&str>) -> Result<bool, &'static str> {
 }
 
 impl StorageRuntimeTuning {
-    fn from_env() -> Self {
+    /// The settings from the environment. A flush or compaction knob that is
+    /// set but malformed is an error naming the variable; the page-cache and
+    /// compression selectors keep their documented log-and-default handling.
+    fn try_from_env() -> Result<Self, String> {
         let defaults = Self::default();
-        Self {
+        Ok(Self {
             page_cache_enabled: match env::var("FERROSA_STORAGE_PAGE_CACHE") {
                 Ok(value) => parse_page_cache_value(Some(&value)),
                 Err(env::VarError::NotPresent) => parse_page_cache_value(None),
@@ -145,62 +148,62 @@ impl StorageRuntimeTuning {
                 defaults.max_automatic_flushes_per_poll,
                 1,
                 MAX_AUTOMATIC_FLUSHES_PER_POLL,
-            ),
+            )?,
             max_compaction_inputs_per_task: read_usize(
                 "FERROSA_MAX_COMPACTION_INPUTS_PER_TASK",
                 defaults.max_compaction_inputs_per_task,
                 2,
                 MAX_COMPACTION_INPUTS_PER_TASK,
-            ),
+            )?,
             max_scheduled_tables_per_poll: read_usize(
                 "FERROSA_MAX_SCHEDULED_TABLES_PER_POLL",
                 defaults.max_scheduled_tables_per_poll,
                 1,
                 MAX_SCHEDULED_TABLES_PER_POLL,
-            ),
+            )?,
             max_results_per_maintenance_poll: read_usize(
                 "FERROSA_MAX_RESULTS_PER_MAINTENANCE_POLL",
                 defaults.max_results_per_maintenance_poll,
                 1,
                 MAX_MAINTENANCE_DRAIN_BATCH,
-            ),
+            )?,
             max_age_flush_floor_bytes: read_u64(
                 "FERROSA_MAX_AGE_FLUSH_FLOOR_BYTES",
                 defaults.max_age_flush_floor_bytes,
                 1,
                 MAX_AGE_FLUSH_FLOOR_BYTES,
-            ),
+            )?,
             per_compaction_mem_budget_bytes: read_u64(
                 "FERROSA_PER_COMPACTION_MEM_BUDGET_BYTES",
                 defaults.per_compaction_mem_budget_bytes,
                 1,
                 MAX_PER_COMPACTION_MEM_BUDGET_BYTES,
-            ),
+            )?,
             max_auto_compaction_parallelism: read_usize(
                 "FERROSA_MAX_AUTO_COMPACTION_PARALLELISM",
                 defaults.max_auto_compaction_parallelism,
                 1,
                 MAX_AUTO_COMPACTION_PARALLELISM,
-            ),
+            )?,
             max_flush_parallelism: read_usize(
                 "FERROSA_MAX_FLUSH_PARALLELISM",
                 defaults.max_flush_parallelism,
                 1,
                 MAX_FLUSH_PARALLELISM,
-            ),
+            )?,
             digest_read_chunk_bytes: read_usize(
                 "FERROSA_DIGEST_READ_CHUNK_BYTES",
                 defaults.digest_read_chunk_bytes,
                 1,
                 MAX_DIGEST_READ_CHUNK_BYTES,
-            ),
+            )?,
             compaction_pipeline: CompactionPipelineTuning {
                 task_queue_capacity_per_worker: read_usize(
                     "FERROSA_COMPACTION_TASK_QUEUE_CAPACITY_PER_WORKER",
                     defaults.compaction_pipeline.task_queue_capacity_per_worker,
                     1,
                     MAX_TASK_QUEUE_CAPACITY_PER_WORKER,
-                ),
+                )?,
                 result_queue_capacity_per_worker: read_usize(
                     "FERROSA_COMPACTION_RESULT_QUEUE_CAPACITY_PER_WORKER",
                     defaults
@@ -208,13 +211,13 @@ impl StorageRuntimeTuning {
                         .result_queue_capacity_per_worker,
                     1,
                     MAX_RESULT_QUEUE_CAPACITY_PER_WORKER,
-                ),
+                )?,
                 backpressure_pressure: read_f64(
                     "FERROSA_COMPACTION_BACKPRESSURE_PRESSURE",
                     defaults.compaction_pipeline.backpressure_pressure,
                     0.0,
                     MAX_COMPACTION_BACKPRESSURE_PRESSURE,
-                ),
+                )?,
             },
             sstable_compression: SstableCompressionTuning {
                 kind: parse_sstable_compression_env(
@@ -230,7 +233,7 @@ impl StorageRuntimeTuning {
                     MAX_SSTABLE_ZSTD_LEVEL,
                 ),
             },
-        }
+        })
     }
 }
 
@@ -262,15 +265,70 @@ impl Default for StorageRuntimeTuning {
 
 /// Return the process-wide settings, parsing the environment only once.
 pub(crate) fn storage_runtime_tuning() -> &'static StorageRuntimeTuning {
-    TUNING.get_or_init(StorageRuntimeTuning::from_env)
+    TUNING.get_or_init(|| ferrosa_common::tunable::or_die(StorageRuntimeTuning::try_from_env()))
 }
 
-pub(crate) fn read_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
+/// Check every flush and compaction setting in the environment. Called once at
+/// startup so a typo is a clean error rather than a panic on first use.
+///
+/// # Errors
+/// A variable is malformed or out of range; the message names it.
+pub fn validate_env() -> Result<(), String> {
+    let tuning = StorageRuntimeTuning::try_from_env()?;
+    let cap = tuning.max_auto_compaction_parallelism;
+    for name in [
+        "FERROSA_COMPACTION_WORKERS",
+        "FERROSA_MAX_CONCURRENT_COMPACTIONS",
+    ] {
+        read_usize(name, 1, 1, cap)?;
+    }
+    crate::compaction::strategy::CompactionConfig::try_from_env(std::path::PathBuf::new())
+        .map(|_| ())?;
+    ferrosa_common::tunable::read_num_in("FERROSA_FLUSH_THRESHOLD_BYTES", 0u64, 0, u64::MAX)?;
+    ferrosa_common::tunable::read_num_in("FERROSA_FLUSH_MAX_AGE_SECS", 0u64, 0, u64::MAX)?;
+    let host = std::thread::available_parallelism().map_or(4, |n| n.get());
+    parse_usize_env(
+        "FERROSA_FLUSH_PARALLELISM",
+        env::var("FERROSA_FLUSH_PARALLELISM"),
+        host,
+        1,
+        MAX_FLUSH_PARALLELISM,
+    )?;
+    Ok(())
+}
+
+/// Read a bounded count. A set-but-malformed or out-of-range value is an
+/// error naming the variable, never the default; unset or blank is the default.
+pub(crate) fn read_usize(
+    name: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, String> {
     parse_usize_env(name, env::var(name), default, min, max)
 }
 
-fn read_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
+fn read_u64(name: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
     parse_u64_env(name, env::var(name), default, min, max)
+}
+
+/// Resolve one environment read into a number in `min..=max`.
+fn parse_bounded_env<T>(
+    name: &str,
+    value: Result<String, env::VarError>,
+    default: T,
+    min: T,
+    max: T,
+) -> Result<T, String>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display + Copy,
+    T::Err: std::fmt::Display,
+{
+    match value {
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid Unicode")),
+        Ok(raw) => ferrosa_common::tunable::resolve_num_in(name, Some(&raw), default, min, max),
+    }
 }
 
 pub(crate) fn parse_usize_env(
@@ -279,21 +337,8 @@ pub(crate) fn parse_usize_env(
     default: usize,
     min: usize,
     max: usize,
-) -> usize {
-    match value {
-        Err(env::VarError::NotPresent) => default,
-        Err(error @ env::VarError::NotUnicode(_)) => {
-            tracing::error!(setting = name, %error, default, "invalid storage runtime setting; using default");
-            default
-        }
-        Ok(raw) => match raw.trim().parse::<usize>() {
-            Ok(parsed) if (min..=max).contains(&parsed) => parsed,
-            _ => {
-                tracing::error!(setting = name, value = %raw, min, max, default, "invalid storage runtime setting; using default");
-                default
-            }
-        },
-    }
+) -> Result<usize, String> {
+    parse_bounded_env(name, value, default, min, max)
 }
 
 fn parse_u64_env(
@@ -302,24 +347,11 @@ fn parse_u64_env(
     default: u64,
     min: u64,
     max: u64,
-) -> u64 {
-    match value {
-        Err(env::VarError::NotPresent) => default,
-        Err(error @ env::VarError::NotUnicode(_)) => {
-            tracing::error!(setting = name, %error, default, "invalid storage runtime setting; using default");
-            default
-        }
-        Ok(raw) => match raw.trim().parse::<u64>() {
-            Ok(parsed) if (min..=max).contains(&parsed) => parsed,
-            _ => {
-                tracing::error!(setting = name, value = %raw, min, max, default, "invalid storage runtime setting; using default");
-                default
-            }
-        },
-    }
+) -> Result<u64, String> {
+    parse_bounded_env(name, value, default, min, max)
 }
 
-fn read_f64(name: &str, default: f64, min: f64, max: f64) -> f64 {
+fn read_f64(name: &str, default: f64, min: f64, max: f64) -> Result<f64, String> {
     parse_f64_env(name, env::var(name), default, min, max)
 }
 
@@ -329,22 +361,14 @@ fn parse_f64_env(
     default: f64,
     min: f64,
     max: f64,
-) -> f64 {
-    match value {
-        Err(env::VarError::NotPresent) => default,
-        Err(error @ env::VarError::NotUnicode(_)) => {
-            tracing::error!(setting = name, %error, default, "invalid storage runtime setting; using default");
-            default
-        }
-        // `parse::<f64>` accepts `NaN`, which would compare false against every
-        // threshold and silently disable the gate; reject non-finite values.
-        Ok(raw) => match raw.trim().parse::<f64>() {
-            Ok(parsed) if parsed.is_finite() && (min..=max).contains(&parsed) => parsed,
-            _ => {
-                tracing::error!(setting = name, value = %raw, min, max, default, "invalid storage runtime setting; using default");
-                default
-            }
-        },
+) -> Result<f64, String> {
+    let parsed = parse_bounded_env(name, value, default, min, max)?;
+    // `parse::<f64>` accepts `NaN`, which would compare false against every
+    // threshold and silently disable the gate; reject non-finite values.
+    if parsed.is_finite() {
+        Ok(parsed)
+    } else {
+        Err(format!("{name} = {parsed} is not a finite number"))
     }
 }
 
@@ -435,35 +459,47 @@ mod tests {
     fn usize_settings_use_defaults_when_absent_and_accept_bounded_overrides() {
         assert_eq!(
             parse_usize_env("TEST", Err(env::VarError::NotPresent), 8, 1, 64),
-            8
+            Ok(8)
         );
-        assert_eq!(parse_usize_env("TEST", Ok(" 32 ".into()), 8, 1, 64), 32);
+        assert_eq!(parse_usize_env("TEST", Ok(" 32 ".into()), 8, 1, 64), Ok(32));
+        assert_eq!(parse_usize_env("TEST", Ok("".into()), 8, 1, 64), Ok(8));
     }
 
     #[test]
-    fn usize_settings_reject_invalid_and_too_low_values() {
+    fn usize_settings_reject_invalid_and_too_low_values_naming_the_variable() {
         for raw in ["nope", "0", "18446744073709551616"] {
-            assert_eq!(parse_usize_env("TEST", Ok(raw.into()), 8, 1, usize::MAX), 8);
+            let err =
+                parse_usize_env("FERROSA_TEST", Ok(raw.into()), 8, 1, usize::MAX).unwrap_err();
+            assert!(err.contains("FERROSA_TEST"), "{raw}: {err}");
         }
     }
 
     #[test]
-    fn integer_settings_fall_back_when_environment_value_is_unreadable() {
+    fn integer_settings_refuse_an_unreadable_environment_value() {
         let error = env::VarError::NotUnicode(OsString::from("unreadable"));
-        assert_eq!(parse_u64_env("TEST", Err(error), 16, 1, 100), 16);
+        let err = parse_u64_env("FERROSA_TEST", Err(error), 16, 1, 100).unwrap_err();
+        assert!(err.contains("FERROSA_TEST"), "{err}");
     }
 
     #[test]
     fn byte_settings_accept_valid_overrides_and_reject_too_low_values() {
         assert_eq!(
             parse_u64_env("TEST", Ok("67108864".into()), 16, 1, u64::MAX,),
-            64 * 1024 * 1024
+            Ok(64 * 1024 * 1024)
         );
-        assert_eq!(parse_u64_env("TEST", Ok("0".into()), 16, 1, u64::MAX), 16);
-        assert_eq!(
-            parse_u64_env("TEST", Ok("18446744073709551616".into()), 16, 1, u64::MAX,),
-            16
+        assert!(parse_u64_env("TEST", Ok("0".into()), 16, 1, u64::MAX).is_err());
+        assert!(
+            parse_u64_env("TEST", Ok("18446744073709551616".into()), 16, 1, u64::MAX,).is_err()
         );
+    }
+
+    #[test]
+    fn fractional_settings_refuse_nan_and_out_of_range_values() {
+        assert_eq!(parse_f64_env("T", Ok("0.5".into()), 1.0, 0.0, 1.0), Ok(0.5));
+        for raw in ["NaN", "inf", "1.5", "-0.1", "x"] {
+            let err = parse_f64_env("FERROSA_TEST", Ok(raw.into()), 1.0, 0.0, 1.0).unwrap_err();
+            assert!(err.contains("FERROSA_TEST"), "{raw}: {err}");
+        }
     }
 
     #[test]
@@ -597,12 +633,14 @@ mod tests {
             (MAX_TASK_QUEUE_CAPACITY_PER_WORKER, "33"),
             (MAX_RESULT_QUEUE_CAPACITY_PER_WORKER, "33"),
         ] {
-            assert_eq!(
-                parse_usize_env("TEST", Ok(raw.into()), 1, 1, max),
-                1,
+            assert!(
+                parse_usize_env("TEST", Ok(raw.into()), 1, 1, max).is_err(),
                 "{raw} must be rejected above {max}"
             );
-            assert_eq!(parse_usize_env("TEST", Ok(max.to_string()), 1, 1, max), max);
+            assert_eq!(
+                parse_usize_env("TEST", Ok(max.to_string()), 1, 1, max),
+                Ok(max)
+            );
         }
     }
 
@@ -612,11 +650,11 @@ mod tests {
             MAX_AGE_FLUSH_FLOOR_BYTES,
             MAX_PER_COMPACTION_MEM_BUDGET_BYTES,
         ] {
+            assert!(parse_u64_env("TEST", Ok((max + 1).to_string()), 1, 1, max).is_err());
             assert_eq!(
-                parse_u64_env("TEST", Ok((max + 1).to_string()), 1, 1, max),
-                1
+                parse_u64_env("TEST", Ok(max.to_string()), 1, 1, max),
+                Ok(max)
             );
-            assert_eq!(parse_u64_env("TEST", Ok(max.to_string()), 1, 1, max), max);
         }
     }
 }

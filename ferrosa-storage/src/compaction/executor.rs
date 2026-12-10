@@ -147,12 +147,12 @@ fn configured_max_concurrent_compactions() -> usize {
         tuning.max_auto_compaction_parallelism,
         tuning.per_compaction_mem_budget_bytes,
     );
-    crate::runtime_tuning::read_usize(
+    ferrosa_common::tunable::or_die(crate::runtime_tuning::read_usize(
         "FERROSA_MAX_CONCURRENT_COMPACTIONS",
         default,
         1,
         tuning.max_auto_compaction_parallelism,
-    )
+    ))
 }
 
 /// Resolve the compaction worker-thread count: explicit env override, else
@@ -160,12 +160,12 @@ fn configured_max_concurrent_compactions() -> usize {
 fn configured_compaction_workers() -> usize {
     let tuning = crate::runtime_tuning::storage_runtime_tuning();
     let default = auto_tuned_workers(available_cpus(), tuning.max_auto_compaction_parallelism);
-    crate::runtime_tuning::read_usize(
+    ferrosa_common::tunable::or_die(crate::runtime_tuning::read_usize(
         "FERROSA_COMPACTION_WORKERS",
         default,
         1,
         tuning.max_auto_compaction_parallelism,
-    )
+    ))
 }
 
 /// A counting semaphore that caps the number of compaction merges running at

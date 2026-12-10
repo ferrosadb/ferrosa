@@ -902,7 +902,8 @@ impl StorageEngineConfig {
         commit_log.batch.sync_mode = crate::commitlog::config::CommitLogSyncMode::from_env()
             .map_err(ferrosa_common::Error::InvalidFormat)?;
 
-        let compaction = CompactionConfig::from_env(data_dir.join("compaction"));
+        let compaction = CompactionConfig::try_from_env(data_dir.join("compaction"))
+            .map_err(ferrosa_common::Error::InvalidFormat)?;
 
         // A missing S3 configuration used to become `None` (local-only storage)
         // with no message. It is now logged, and an error when FERROSA_S3_REQUIRED
@@ -946,10 +947,16 @@ impl StorageEngineConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(512 * 1024 * 1024); // 512 MB default
 
-        let flush_threshold_bytes: u64 = std::env::var("FERROSA_FLUSH_THRESHOLD_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(64 * 1024 * 1024); // 64 MB default
+        // A set-but-malformed value is an error naming the variable, never the
+        // default: a typo must not leave a node flushing at a size the
+        // operator believes they changed.
+        let flush_threshold_bytes: u64 = ferrosa_common::tunable::read_num_in(
+            "FERROSA_FLUSH_THRESHOLD_BYTES",
+            64 * 1024 * 1024, // 64 MB default
+            0,
+            u64::MAX,
+        )
+        .map_err(ferrosa_common::Error::InvalidFormat)?;
 
         let memtable_backpressure_bytes: u64 = std::env::var("FERROSA_MEMTABLE_BACKPRESSURE_BYTES")
             .ok()
@@ -963,10 +970,13 @@ impl StorageEngineConfig {
                 std::cmp::max(flush_threshold_bytes.saturating_mul(4), 64 * 1024 * 1024)
             });
 
-        let flush_max_age_secs = std::env::var("FERROSA_FLUSH_MAX_AGE_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(30); // 30 seconds default
+        let flush_max_age_secs: u64 = ferrosa_common::tunable::read_num_in(
+            "FERROSA_FLUSH_MAX_AGE_SECS",
+            30, // 30 seconds default
+            0,
+            u64::MAX,
+        )
+        .map_err(ferrosa_common::Error::InvalidFormat)?;
 
         // FERROSA_AUTH_WARN=true|false (default false). When auth is
         // enabled and warn mode is on, CQL permission denials are logged
