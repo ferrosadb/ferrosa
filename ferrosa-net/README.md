@@ -212,6 +212,16 @@ empty; no timer), and a batch is bounded at 64 frames and 64 KiB. Bytes and
 order on the wire are unchanged. A failed request write now closes the client
 connection and logs at WARN, so requests pending on it fail at once.
 
+### Lane requests polled by the actor (2026-12-10)
+
+`lane_actor.rs`. The actor used to spawn a task per dispatched request, and
+the task reported back through the actor's mailbox. The actor now polls each
+dispatched request itself (`StreamWindow.rpcs`), which removes two task
+hand-offs per request. Window, cap, queue-budget, health and reconnect
+behaviour are unchanged. Cost to know about: a lane's request encoding and
+the response re-encode used for byte accounting now run on the actor task,
+one lane at a time, where they used to run on per-request tasks.
+
 ## Public API (key entry points)
 
 | Area | Types / functions |

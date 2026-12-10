@@ -77,6 +77,13 @@ and rejects frames whose version does not match. `length` is bounded by
 - **Send**: a caller calls `pool.send(msg, lane)`; the `LaneHandle` reserves an
   mpsc slot (cancel-safe), the actor enforces the per-lane stream window and the
   process-wide Data-lane in-flight cap, then dispatches on the `RpcClient`.
+  A dispatched request is a future the actor polls beside its mailbox
+  (`StreamWindow`), not a task: a request crosses caller -> actor -> write
+  loop, and its reply read loop -> actor -> caller (four hand-offs; six when
+  each request had its own task and reported back through the mailbox). The
+  actor stays the only owner of the window, health and connection state.
+  Requests still in flight when the actor stops are finished on a task, and a
+  panic in one request is answered as that request's error.
 - **Receive**: `RpcServer` accepts, runs `accept_handshake`, then reads frames
   and routes each through `HandlerRegistry::dispatch`; streaming responses are
   fanned out by `StreamRouter` keyed on `request_id`.

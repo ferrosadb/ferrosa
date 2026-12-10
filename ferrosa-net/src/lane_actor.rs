@@ -36,10 +36,15 @@
 //! attempts are counted in `reconnect::total_reconnect_attempts`.
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::stream::{FuturesUnordered, StreamExt};
+use futures::FutureExt;
 use tokio::sync::{mpsc, oneshot, Notify};
 use uuid::Uuid;
 
@@ -148,6 +153,61 @@ pub(crate) enum LaneCommand {
     /// Gracefully shut down the actor loop.
     #[allow(dead_code)] // used in tests; part of actor API
     Shutdown,
+}
+
+/// One dispatched request: resolves to the `SendComplete` / `FireComplete`
+/// command the actor handles when the request ends.
+type InFlightRpc = Pin<Box<dyn Future<Output = LaneCommand> + Send>>;
+
+/// The lane's stream window: how many requests are dispatched, and the
+/// requests themselves.
+///
+/// A dispatched request is a future polled by the actor loop, not a task of
+/// its own. The task used to give three things, kept here:
+///
+/// - **The actor is never blocked by a request.** The loop polls `rpcs`
+///   beside its mailbox, so every request and every command makes progress.
+/// - **A dispatched request runs to its end.** `RpcClient::send_with_timeout`
+///   is not cancel-safe. When the loop exits, [`finish_in_flight`] moves the
+///   requests still running to a task.
+/// - **A panic stays in its request.** [`rpc_outcome`] answers a panicking
+///   request with an error, so the actor survives and the stream slot and the
+///   process-wide in-flight count are released (a panicking task leaked both).
+struct StreamWindow {
+    in_flight_streams: usize,
+    rpcs: FuturesUnordered<InFlightRpc>,
+}
+
+/// The result of one request future, with a panic turned into an error.
+async fn rpc_outcome<T>(lane: Lane, request: impl Future<Output = Result<T>>) -> Result<T> {
+    match AssertUnwindSafe(request).catch_unwind().await {
+        Ok(result) => result,
+        Err(_panic) => {
+            tracing::error!(?lane, "lane request panicked; answered as a failed request");
+            Err(NetError::Protocol(format!(
+                "{lane:?} lane request panicked"
+            )))
+        }
+    }
+}
+
+/// Drive the requests still in flight when the actor loop exits. Their
+/// callers are answered `LaneShutdown` as each request ends: the reply
+/// sender is dropped with the finished command, exactly as when a request
+/// task could no longer reach the stopped actor.
+fn finish_in_flight(lane: Lane, ctx: &ActorReconnectContext, window: StreamWindow) {
+    let mut rpcs = window.rpcs;
+    if rpcs.is_empty() {
+        return;
+    }
+    tracing::debug!(
+        ?lane,
+        peer = %ctx.peer_host,
+        in_flight = rpcs.len(),
+        "lane actor stopped with requests in flight; finishing them on a task"
+    );
+    ctx.task_pool
+        .spawn(async move { while rpcs.next().await.is_some() {} });
 }
 
 enum PendingLaneCommand {
@@ -677,7 +737,10 @@ async fn lane_actor_loop(
 ) {
     let stream_limit = ctx.config.max_streams_per_lane.max(1);
     let pending_stream_capacity = lane_pending_stream_capacity();
-    let mut in_flight_streams = 0usize;
+    let mut window = StreamWindow {
+        in_flight_streams: 0,
+        rpcs: FuturesUnordered::new(),
+    };
     let mut pending_streams = VecDeque::new();
     let mut dispatch_retry_scheduled = false;
     // Per-RPC outcomes fed back into connection health. A half-open socket has
@@ -713,6 +776,8 @@ async fn lane_actor_loop(
                 // is the pooled/plain actors' exit path, unchanged.
                 None => break,
             },
+            // A dispatched request ended: handled like any other command.
+            Some(done) = window.rpcs.next(), if !window.rpcs.is_empty() => done,
             _ = async {
                 match &reaper {
                     Some(reaper) => loop {
@@ -754,7 +819,7 @@ async fn lane_actor_loop(
                     lane,
                     &ctx,
                     stream_limit,
-                    &mut in_flight_streams,
+                    &mut window,
                     &mut pending_streams,
                     dispatch_retry_scheduled,
                 );
@@ -787,13 +852,13 @@ async fn lane_actor_loop(
                     lane,
                     &ctx,
                     stream_limit,
-                    &mut in_flight_streams,
+                    &mut window,
                     &mut pending_streams,
                     dispatch_retry_scheduled,
                 );
             }
             LaneCommand::SendComplete { result, reply } => {
-                in_flight_streams = in_flight_streams.saturating_sub(1);
+                window.in_flight_streams = window.in_flight_streams.saturating_sub(1);
                 let action = note_lane_outcome(&mut health, &result, lane, &ctx.peer_host);
                 let _ = reply.send(result);
                 match action {
@@ -808,13 +873,13 @@ async fn lane_actor_loop(
                     lane,
                     &ctx,
                     stream_limit,
-                    &mut in_flight_streams,
+                    &mut window,
                     &mut pending_streams,
                     dispatch_retry_scheduled,
                 );
             }
             LaneCommand::FireComplete { result, reply } => {
-                in_flight_streams = in_flight_streams.saturating_sub(1);
+                window.in_flight_streams = window.in_flight_streams.saturating_sub(1);
                 let action = note_lane_outcome(&mut health, &result, lane, &ctx.peer_host);
                 let _ = reply.send(result);
                 match action {
@@ -829,7 +894,7 @@ async fn lane_actor_loop(
                     lane,
                     &ctx,
                     stream_limit,
-                    &mut in_flight_streams,
+                    &mut window,
                     &mut pending_streams,
                     dispatch_retry_scheduled,
                 );
@@ -841,7 +906,7 @@ async fn lane_actor_loop(
                     lane,
                     &ctx,
                     stream_limit,
-                    &mut in_flight_streams,
+                    &mut window,
                     &mut pending_streams,
                     dispatch_retry_scheduled,
                 );
@@ -894,7 +959,7 @@ async fn lane_actor_loop(
                     lane,
                     &ctx,
                     stream_limit,
-                    &mut in_flight_streams,
+                    &mut window,
                     &mut pending_streams,
                     dispatch_retry_scheduled,
                 );
@@ -1040,6 +1105,7 @@ async fn lane_actor_loop(
     if matches!(state, LaneState::Dormant) {
         dec_dormant_peer_count();
     }
+    finish_in_flight(lane, &ctx, window);
 }
 
 /// Dispatch queued lane commands while the per-peer/per-lane stream window has
@@ -1050,7 +1116,7 @@ fn dispatch_stream_window(
     lane: Lane,
     ctx: &ActorReconnectContext,
     stream_limit: usize,
-    in_flight_streams: &mut usize,
+    window: &mut StreamWindow,
     pending_streams: &mut VecDeque<PendingLaneCommand>,
     retry_already_scheduled: bool,
 ) -> bool {
@@ -1064,7 +1130,7 @@ fn dispatch_stream_window(
     };
     let mut retry_scheduled = false;
 
-    while *in_flight_streams < stream_limit {
+    while window.in_flight_streams < stream_limit {
         let Some(pending) = pending_streams.pop_front() else {
             break;
         };
@@ -1110,19 +1176,17 @@ fn dispatch_stream_window(
                     break;
                 }
 
-                *in_flight_streams += 1;
+                window.in_flight_streams += 1;
                 let client = client.clone();
-                let complete_tx = ctx.handle.tx.clone();
-                ctx.task_pool.spawn(async move {
-                    let result = client.send_with_timeout(msg, lane, remaining).await;
+                window.rpcs.push(Box::pin(async move {
+                    let result =
+                        rpc_outcome(lane, client.send_with_timeout(msg, lane, remaining)).await;
                     if matches!(result, Err(NetError::Timeout(_))) {
                         metrics::record_rpc_timeout(lane);
                     }
                     metrics::finish_rpc(lane);
-                    let _ = complete_tx
-                        .send(LaneCommand::SendComplete { result, reply })
-                        .await;
-                });
+                    LaneCommand::SendComplete { result, reply }
+                }));
             }
             PendingLaneCommand::Fire {
                 msg,
@@ -1160,26 +1224,25 @@ fn dispatch_stream_window(
                     break;
                 }
 
-                *in_flight_streams += 1;
+                window.in_flight_streams += 1;
                 let client = client.clone();
-                let complete_tx = ctx.handle.tx.clone();
-                ctx.task_pool.spawn(async move {
-                    let result = match tokio::time::timeout(remaining, client.fire(msg, lane)).await
-                    {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(e)) => Err(e),
-                        Err(_elapsed) => {
-                            Err(NetError::Timeout(format!("{lane:?} lane fire timeout")))
+                window.rpcs.push(Box::pin(async move {
+                    let fire = async {
+                        match tokio::time::timeout(remaining, client.fire(msg, lane)).await {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(e)) => Err(e),
+                            Err(_elapsed) => {
+                                Err(NetError::Timeout(format!("{lane:?} lane fire timeout")))
+                            }
                         }
                     };
+                    let result = rpc_outcome(lane, fire).await;
                     if matches!(result, Err(NetError::Timeout(_))) {
                         metrics::record_rpc_timeout(lane);
                     }
                     metrics::finish_rpc(lane);
-                    let _ = complete_tx
-                        .send(LaneCommand::FireComplete { result, reply })
-                        .await;
-                });
+                    LaneCommand::FireComplete { result, reply }
+                }));
             }
         }
     }
@@ -1470,8 +1533,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handshakes = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicUsize::new(0));
+        let frames = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&handshakes);
         let closed_counter = Arc::clone(&closed);
+        let frame_counter = Arc::clone(&frames);
         tokio::spawn(async move {
             let config = NetConfig::default();
             loop {
@@ -1491,9 +1556,12 @@ mod tests {
                 // Hold the connection open and never answer; count it when the
                 // client closes its end.
                 let closed_counter = Arc::clone(&closed_counter);
+                let frame_counter = Arc::clone(&frame_counter);
                 tokio::spawn(async move {
                     use futures::StreamExt;
-                    while let Some(Ok(_ignored)) = framed.next().await {}
+                    while let Some(Ok(_ignored)) = framed.next().await {
+                        frame_counter.fetch_add(1, Ordering::SeqCst);
+                    }
                     closed_counter.fetch_add(1, Ordering::SeqCst);
                 });
             }
@@ -1502,6 +1570,7 @@ mod tests {
             addr,
             handshakes,
             closed,
+            frames,
         }
     }
 
@@ -1509,6 +1578,123 @@ mod tests {
         addr: std::net::SocketAddr,
         handshakes: Arc<AtomicUsize>,
         closed: Arc<AtomicUsize>,
+        /// Request frames the peer has read (and not answered).
+        frames: Arc<AtomicUsize>,
+    }
+
+    fn alive_tasks() -> usize {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    }
+
+    /// Poll `sends` (none may finish) until the silent peer has read `want`
+    /// request frames. Bounded.
+    async fn drive_until_peer_read<F>(
+        sends: &mut futures::stream::FuturesUnordered<F>,
+        peer: &SilentPeer,
+        want: usize,
+    ) where
+        F: std::future::Future<Output = Result<Message>>,
+    {
+        use futures::StreamExt;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while peer.frames.load(Ordering::SeqCst) < want {
+            assert!(Instant::now() < deadline, "requests never reached the peer");
+            let early = tokio::time::timeout(Duration::from_millis(10), sends.next()).await;
+            assert!(early.is_err(), "the silent peer never answers: {early:?}");
+        }
+    }
+
+    /// A request in flight on a lane is a future the lane actor polls, not a
+    /// task of its own: sending costs caller -> actor -> write loop, and the
+    /// reply comes back read loop -> actor -> caller. With a task per request
+    /// each direction had one more hand-off, and this count was 5.
+    #[tokio::test]
+    async fn requests_in_flight_are_polled_by_the_actor_without_a_task_each() {
+        let peer = spawn_silent_peer(Uuid::new_v4()).await;
+        let handle = connected_raft_lane(&peer).await;
+        // Let the actor start and attach its connection watcher first.
+        assert_eq!(
+            handle.query_status().await.unwrap(),
+            LaneStatusReport::Connected
+        );
+        let before = alive_tasks();
+
+        let mut sends: futures::stream::FuturesUnordered<_> = (0..5u64)
+            .map(|nonce| {
+                handle.send(
+                    Message::Ping { nonce, sent_at: 0 },
+                    Some(Duration::from_secs(60)),
+                )
+            })
+            .collect();
+        drive_until_peer_read(&mut sends, &peer, 5).await;
+
+        assert_eq!(
+            alive_tasks() - before,
+            0,
+            "five requests in flight must not hold five tasks"
+        );
+    }
+
+    /// A panic inside one request is that request's failure: the actor that
+    /// polls it keeps running and the caller gets an error. The task that
+    /// used to run each request isolated the actor the same way (but left the
+    /// caller with `LaneShutdown` and leaked the stream slot).
+    ///
+    /// Written with the change: `rpc_outcome` did not exist before it, so
+    /// this could only fail to compile. Its negative control (awaiting the
+    /// request without `catch_unwind`) lets the panic escape into the test.
+    #[tokio::test]
+    async fn a_panicking_request_is_answered_as_a_failed_request() {
+        let outcome: Result<Message> =
+            rpc_outcome(Lane::Data, async { panic!("request blew up") }).await;
+        assert!(
+            matches!(&outcome, Err(NetError::Protocol(reason)) if reason.contains("panicked")),
+            "got {outcome:?}"
+        );
+        let passed_through = rpc_outcome(Lane::Data, async { Ok(7u8) }).await;
+        assert!(matches!(passed_through, Ok(7)));
+    }
+
+    /// A request already dispatched must run to its end even when the actor
+    /// shuts down: `RpcClient::send_with_timeout` is not cancel-safe, and a
+    /// spawned task used to guarantee it. The caller therefore hears
+    /// `LaneShutdown` when the request ends (here, at its timeout against a
+    /// silent peer), not the instant the actor stops.
+    #[tokio::test]
+    async fn a_dispatched_request_runs_to_its_end_after_the_actor_shuts_down() {
+        use futures::StreamExt;
+        let peer = spawn_silent_peer(Uuid::new_v4()).await;
+        let handle = connected_raft_lane(&peer).await;
+        let timeout = Duration::from_millis(600);
+
+        let started = Instant::now();
+        let mut sends: futures::stream::FuturesUnordered<_> = std::iter::once(handle.send(
+            Message::Ping {
+                nonce: 1,
+                sent_at: 0,
+            },
+            Some(timeout),
+        ))
+        .collect();
+        drive_until_peer_read(&mut sends, &peer, 1).await;
+        handle.shutdown().await;
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), sends.next())
+            .await
+            .expect("the caller must be answered")
+            .expect("one send");
+        assert!(
+            matches!(outcome, Err(NetError::LaneShutdown)),
+            "got {outcome:?}"
+        );
+        assert!(
+            started.elapsed() >= timeout,
+            "the request was dropped at shutdown after {:?}, before its {timeout:?} end",
+            started.elapsed()
+        );
     }
 
     /// Open a Raft lane, already `Connected`, to `peer`.
