@@ -276,4 +276,3 @@ operator time, not test runtime; CI does not gate on it.
   exhaustiveness.
 - Gate: 710/710 cluster lib tests pass. `cargo clippy --all-targets -- -D
   warnings` clean. `cargo fmt --check` clean.
-

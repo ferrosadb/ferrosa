@@ -6,17 +6,17 @@ DROP INDEX IF EXISTS cycling.country_sai_idx;
 DROP INDEX IF EXISTS cycling.registration_sai_idx;
 
 // tag::createQuickStartIndices[]
-CREATE INDEX lastname_sai_idx ON cycling.cyclist_semi_pro (lastname) 
-USING 'sai' 
-WITH OPTIONS = {'case_sensitive': 'false', 'normalize': 'true', 'ascii': 'true'}; 
+CREATE INDEX lastname_sai_idx ON cycling.cyclist_semi_pro (lastname)
+USING 'sai'
+WITH OPTIONS = {'case_sensitive': 'false', 'normalize': 'true', 'ascii': 'true'};
 
-CREATE INDEX age_sai_idx ON cycling.cyclist_semi_pro (age) 
+CREATE INDEX age_sai_idx ON cycling.cyclist_semi_pro (age)
 USING 'sai';
 
-CREATE INDEX country_sai_idx ON cycling.cyclist_semi_pro (country) 
+CREATE INDEX country_sai_idx ON cycling.cyclist_semi_pro (country)
 USING 'sai'
-WITH OPTIONS = {'case_sensitive': 'false', 'normalize': 'true', 'ascii': 'true'}; 
+WITH OPTIONS = {'case_sensitive': 'false', 'normalize': 'true', 'ascii': 'true'};
 
-CREATE INDEX registration_sai_idx ON cycling.cyclist_semi_pro (registration) 
-USING 'sai'; 
+CREATE INDEX registration_sai_idx ON cycling.cyclist_semi_pro (registration)
+USING 'sai';
 // end::createQuickStartIndices[]

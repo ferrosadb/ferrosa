@@ -54,55 +54,55 @@ FROM cycling.upcoming_calendar;
 CAPTURE OFF;
 
 // tag::insert[]
-UPDATE cycling.upcoming_calendar 
+UPDATE cycling.upcoming_calendar
 SET events = [ 'Criterium du Dauphine', 'Tour de Suisse' ]
 WHERE year = 2015
   AND month = 06;
 // end::insert[]
 
 // tag::prepend[]
-UPDATE cycling.upcoming_calendar 
-SET events = [ 'Tour de France' ] + events 
+UPDATE cycling.upcoming_calendar
+SET events = [ 'Tour de France' ] + events
 WHERE year = 2015
   AND month = 06;
 // end::prepend[]
 
 // tag::append[]
-UPDATE cycling.upcoming_calendar 
-SET events = events + [ 'Tour de France' ] 
+UPDATE cycling.upcoming_calendar
+SET events = events + [ 'Tour de France' ]
 WHERE year = 2017
   AND month = 05;
 // end::append[]
 
 // tag::position[]
-UPDATE cycling.upcoming_calendar 
-SET events[2] = 'Tour de France' 
+UPDATE cycling.upcoming_calendar
+SET events[2] = 'Tour de France'
 WHERE year = 2015
   AND month = 06;
 // end::position[]
 
 // tag::set[]
-UPDATE cycling.upcoming_calendar 
-SET events[2] = 'Vuelta Ciclista a Venezuela' 
+UPDATE cycling.upcoming_calendar
+SET events[2] = 'Vuelta Ciclista a Venezuela'
 WHERE year = 2015
   AND month = 06;
 // end::set[]
 
 // tag::ttl[]
-UPDATE cycling.upcoming_calendar 
+UPDATE cycling.upcoming_calendar
 USING TTL 10000000
-SET events[2] = 'Vuelta Ciclista a Venezuela' 
+SET events[2] = 'Vuelta Ciclista a Venezuela'
 WHERE year = 2015
   AND month = 06;
 // end::ttl[]
 
 // tag::addcolumn[]
-ALTER TABLE cycling.upcoming_calendar 
+ALTER TABLE cycling.upcoming_calendar
 ADD description map<text,text>;
 // end::addcolumn[]
 
 // tag::example[]
-UPDATE cycling.upcoming_calendar 
+UPDATE cycling.upcoming_calendar
 SET description = description + {
   'Criterium du Dauphine' : 'Easy race', 'Tour du Suisse' : 'Hard uphill race'
 }
@@ -111,10 +111,10 @@ WHERE year = 2015
 // end::example[]
 
 // tag::newrow[]
-UPDATE cycling.upcoming_calendar 
+UPDATE cycling.upcoming_calendar
 SET description = {
   'Criterium du Dauphine' : 'Easy race', 'Tour du Suisse' : 'Hard uphill race'
-} 
+}
 WHERE year = 2015
   AND month = 6;
 // end::newrow[]
@@ -129,17 +129,17 @@ WHERE year = 2015
 CAPTURE OFF;
 
 // tag::value[]
-UPDATE cycling.upcoming_calendar 
-SET events = events - [ 'Tour de France' ] 
+UPDATE cycling.upcoming_calendar
+SET events = events - [ 'Tour de France' ]
 WHERE year = 2015
   AND month = 06;
 // end::value[]
 
 // tag::map[]
-UPDATE cycling.upcoming_calendar 
+UPDATE cycling.upcoming_calendar
 SET description = description + {
   'Criterium du Dauphine' : 'Easy race'
-} 
+}
 WHERE year = 2015
   AND month = 06;
 // end::map[]

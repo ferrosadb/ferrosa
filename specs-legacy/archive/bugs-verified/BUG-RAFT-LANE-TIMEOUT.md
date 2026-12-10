@@ -16,7 +16,7 @@ CQL returns `unpack requires a buffer of 2 bytes` — the port is open but CQL i
 ## Environment
 
 - ferrosa branch: `fix/standalone-progressive-join` (ba7599a)
-- Also reproduced on merged `main` (d79d74b) 
+- Also reproduced on merged `main` (d79d74b)
 - docker-compose.yml in ferrosa-memory
 - `FERROSA_MODE=dev` set on all nodes
 - `FERROSA_CLUSTER_MODE` removed (auto-detect)

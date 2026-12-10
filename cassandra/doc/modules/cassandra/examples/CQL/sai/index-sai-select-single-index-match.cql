@@ -1,2 +1,2 @@
-    SELECT * FROM cycling.comments_vs 
+    SELECT * FROM cycling.comments_vs
         WHERE commenter = 'Alex';

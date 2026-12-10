@@ -28,7 +28,7 @@ This is the root cause of the persistent data loss bug (specs/todo/bug-large-wri
 All `state.engine.read()` calls in router.rs:
 - Line 1031: FTS query result fetch
 - Line 1823: IF NOT EXISTS check
-- Line 2024: SELECT partition read  
+- Line 2024: SELECT partition read
 - Line 4256: helper function
 
 ## Fix

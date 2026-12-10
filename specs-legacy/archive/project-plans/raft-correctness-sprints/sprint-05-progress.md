@@ -143,4 +143,3 @@ delivers a *protocol-level* in-house simulator that runs at
       run on every sim seed)
 - [x] `every_sim_transition_is_tla_permitted` for 1000 seeds (W5.10)
 - [x] Nightly workflow `sim-100k` (W5.11)
-

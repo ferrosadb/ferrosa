@@ -1,8 +1,8 @@
 ======== O_DIRECT A/B COMPARISON (odirect-ab-cc3dee00) ========
 
 ── Node metrics (summed across nodes, post-workload) ──
-buffered   | fallbacks=0      files=0      bytes=0            | stall_events=0      stall_max_us=0         stall_total_us=0         
-direct     | fallbacks=0      files=113    bytes=5063326441   | stall_events=0      stall_max_us=0         stall_total_us=0         
+buffered   | fallbacks=0      files=0      bytes=0            | stall_events=0      stall_max_us=0         stall_total_us=0
+direct     | fallbacks=0      files=113    bytes=5063326441   | stall_events=0      stall_max_us=0         stall_total_us=0
 
 Validity gate: the DIRECT arm must show fallbacks=0 AND files>0.
   fallbacks>0 ⇒ the volume fs rejected O_DIRECT (arm INVALID, fell back to buffered).

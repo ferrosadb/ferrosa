@@ -93,4 +93,3 @@ decomposition can land without conflict.
 
 10 commits on `sprint-06-multi-dc-scaffolding` (off `feature/raft-gap-close`):
 W6.1 → W6.9 (one each) plus `decaa875` (clippy hygiene).
-
