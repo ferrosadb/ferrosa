@@ -288,65 +288,53 @@ class OomAuditDailyWorkflowTests(unittest.TestCase):
 
     def test_the_nightly_fuzz_workflow_surfaces_a_red_run_as_an_issue(self):
         # DEFECT 3: nightly-fuzz went red on 2026-09-30 and nobody noticed for a
-        # day. Same mechanism the other nightlies already use (nightly-sim,
-        # elle): a failed run files a tracking issue. No new secret — the repo
-        # token, and `issues: write` as the entire added permission surface.
+        # day. A red scheduled run now files through the workflow's `alert` job
+        # (scheduled-failure-alert.yml): one open issue per workflow, a comment
+        # per later failure, and a failure to file fails the alert. The fuzz job
+        # used to file its own issue too, which made two per red night.
         fuzz = workflow(WORKFLOWS / "nightly-fuzz.yml")
-        fuzz_job = jobs(fuzz)["fuzz"]
-        steps = fuzz_job["steps"]
+        all_jobs = jobs(fuzz)
+        steps = all_jobs["fuzz"]["steps"]
 
-        filers = [
-            (i, s)
-            for i, s in enumerate(steps)
-            if "gh issue create" in str(s.get("run", ""))
-            or "issues.create" in str(s.get("run", ""))
+        own_filers = [
+            s for s in steps
+            if "gh issue" in str(s.get("run", ""))
+            or "issues.create" in str(s.get("with", {}))
             or "github-script" in str(s.get("uses", ""))
         ]
-        self.assertEqual(
-            len(filers),
-            1,
-            "nightly-fuzz must file exactly one tracking issue when it goes red",
-        )
-        filer_index, filer = filers[0]
-        self.assertEqual(filer.get("if"), "failure()", "only on failure")
-        self.assertIn("GITHUB_TOKEN", str(filer.get("env", {})))
-        # The red verdict must still be what fails the run, and it must come
-        # first: the issue is a signal, never a replacement for a failing job.
-        # The fuzz steps also write `cargo-test-status` but end in `exit 0`; the
-        # verdict is the one that propagates the status with `exit "$status"`.
+        self.assertEqual(own_filers, [], "the alert job is the one filer")
+        alert = all_jobs["alert"]
+        self.assertEqual(alert["uses"], "./.github/workflows/scheduled-failure-alert.yml")
+        self.assertIn("fuzz", alert["needs"])
+        self.assertIn("failure()", alert["if"])
+        self.assertIn("proptest-regressions", alert["with"]["details"],
+                      "the issue still names the run's artifacts")
+        # The red verdict is still what fails the run: the issue is a signal,
+        # never a replacement for a failing job. The fuzz steps also write
+        # `cargo-test-status` but end in `exit 0`; the verdict is the one that
+        # propagates the status with `exit "$status"`.
         verdicts = [
-            (i, s)
-            for i, s in enumerate(steps)
+            s for s in steps
             if "cargo-test-status" in str(s.get("run", ""))
             and 'exit "$status"' in str(s.get("run", ""))
         ]
-        self.assertEqual(
-            len(verdicts), 1, f"the fail-if-tests-failed verdict must remain: {steps}"
-        )
-        verdict_index, verdict = verdicts[0]
-        self.assertLess(
-            verdict_index,
-            filer_index,
-            "the verdict must run before the issue filer, so the run is red first",
-        )
-        self.assertNotIn(
-            "continue-on-error",
-            verdict,
-            "the verdict must not be softened",
-        )
-        # The permission surface: exactly the pre-existing two plus issues:write.
+        self.assertEqual(len(verdicts), 1, f"the fail-if-tests-failed verdict must remain: {steps}")
+        self.assertNotIn("continue-on-error", verdicts[0], "the verdict must not be softened")
+        # The permission surface: the workflow keeps its two; issues:write is
+        # the alert job's alone.
         self.assertEqual(
             fuzz.get("permissions"),
-            {"contents": "write", "pull-requests": "write", "issues": "write"},
-            "filing an issue needs issues:write and nothing more",
+            {"contents": "write", "pull-requests": "write"},
+            "issues:write belongs to the alert job, not the whole workflow",
         )
-        # No new credential: the repo's own token, nothing else.
+        self.assertEqual(alert["permissions"], {"contents": "read", "issues": "write"})
+        # No new credential: the repo's own token at most.
         fuzz_code = "\n".join(
             l for l in text(WORKFLOWS / "nightly-fuzz.yml").splitlines()
             if not l.lstrip().startswith("#")
         )
         secrets = set(re.findall(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)", fuzz_code))
-        self.assertEqual(
+        self.assertLessEqual(
             secrets,
             {"GITHUB_TOKEN"},
             f"the nightly must not introduce a new secret: {secrets}",
