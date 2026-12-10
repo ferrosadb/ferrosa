@@ -431,6 +431,16 @@ the same error a freshly opened reader reports from the second failing read on
 (the first reports a short read). Scans, iterators and `get_clustering_row`
 still ask the file each time they build a data source.
 
+A read that probes several SSTables prepares its key once as a
+`reader::PointKey`. The key's Murmur3 filter hash and its byte-comparable
+encoding depend only on the key, so each is computed at most once per read, on
+first use, and shared by every SSTable: `may_contain_point_key` (bloom filter,
+then key bounds) and `read_admitted_partition` /
+`read_admitted_partition_from` (partition index walk and hash-byte check, with
+no second bloom probe). `may_contain_key`, `get_partition*` and
+`PartitionIndex::lookup` keep their behaviour and are now thin wrappers. The
+bloom filter only prunes, so skipping the second probe cannot change a result.
+
 ## Native data cache (2026-12-05)
 
 The shared data cache uses lazily mapped reusable arenas, bounded sampled-LRU

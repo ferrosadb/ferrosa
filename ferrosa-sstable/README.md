@@ -35,7 +35,9 @@ resolution beyond the serialization header, or cluster routing.
   reopens the finished table and checks the partition count.
 - **BTI read** — `SSTableReader` opens a table from component handles and serves
   point lookups (`get_partition`, `get_partition_limited_rows`,
-  `get_clustering_row`), bloom/bounds pre-checks (`may_contain_key`), and
+  `get_clustering_row`), bloom/bounds pre-checks (`may_contain_key`), the
+  prepared-key forms that hash and encode a key once for a multi-SSTable read
+  (`PointKey`, `may_contain_point_key`, `read_admitted_partition`), and
   streaming iteration in token order (`partitions_iter` → `PartitionIter`) with
   token-seek (`seek_to_token`) and projection variants. `Partition.rows` is
   `Vec<Arc<Row>>`: rows are shared, not copied, between the reader, the

@@ -908,6 +908,44 @@ pub struct SSTableComponents<R> {
 /// full (stride-1) index. See `build_token_summary`.
 const PARTITION_TOKEN_SUMMARY_MAX_ENTRIES: usize = 65_536;
 
+/// One partition key prepared for a point read that probes many SSTables.
+///
+/// The key's filter hash (Murmur3) and its byte-comparable encoding depend on
+/// the key alone, not on the SSTable, so a read computes each at most once and
+/// every [`SSTableReader`] it probes reuses them. Both are computed on first
+/// use: a read that prunes every SSTable by token never hashes, and one that
+/// every bloom filter rejects never encodes.
+pub struct PointKey<'a> {
+    key: &'a DecoratedKey,
+    filter_hash: std::cell::OnceCell<(i64, i64)>,
+    encoded: std::cell::OnceCell<Vec<u8>>,
+}
+
+impl<'a> PointKey<'a> {
+    /// Prepare `key`. Nothing is computed yet.
+    pub fn new(key: &'a DecoratedKey) -> Self {
+        Self {
+            key,
+            filter_hash: std::cell::OnceCell::new(),
+            encoded: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The key this was prepared from.
+    pub fn key(&self) -> &'a DecoratedKey {
+        self.key
+    }
+
+    fn filter_hash(&self) -> (i64, i64) {
+        *self.filter_hash.get_or_init(|| self.key.filter_hash())
+    }
+
+    fn encoded(&self) -> &[u8] {
+        self.encoded
+            .get_or_init(|| crate::byte_comparable::encode(self.key))
+    }
+}
+
 /// "Not measured yet" for [`SSTableReader::point_read_data_len`]. No Data.db
 /// is this long, so it cannot collide with a real length.
 const DATA_LEN_UNKNOWN: u64 = u64::MAX;
@@ -1360,14 +1398,40 @@ impl<R: ReadAt> SSTableReader<R> {
         key: &DecoratedKey,
         row_limit: usize,
     ) -> Result<Option<Partition>> {
+        let key = PointKey::new(key);
         // Step 1: bloom filter check
-        let (h1, h2) = key.filter_hash();
-        if !self.bloom_filter.is_present(h1, h2) {
+        if !self.bloom_admits(&key) {
             return Ok(None);
         }
+        self.read_admitted_partition(&key, row_limit)
+    }
 
+    fn bloom_admits(&self, key: &PointKey<'_>) -> bool {
+        let (h1, h2) = key.filter_hash();
+        self.bloom_filter.is_present(h1, h2)
+    }
+
+    /// Partition-index lookup for a prepared key, reusing its encoding and
+    /// filter hash.
+    fn lookup_point_key(&self, key: &PointKey<'_>) -> Result<PartitionLookup> {
+        self.partition_index
+            .lookup_encoded(key.encoded(), || key.filter_hash().1)
+    }
+
+    /// [`Self::get_partition_limited_rows`] without the bloom filter check,
+    /// for a caller that has already asked [`Self::may_contain_point_key`]
+    /// about this key and was told `true`.
+    ///
+    /// The bloom filter only prunes: the partition index decides whether the
+    /// key is present, so calling this for a key the filter would reject
+    /// returns `Ok(None)` as well, after an index walk.
+    pub fn read_admitted_partition(
+        &self,
+        key: &PointKey<'_>,
+        row_limit: usize,
+    ) -> Result<Option<Partition>> {
         // Step 2: partition index lookup
-        let lookup = self.partition_index.lookup(key)?;
+        let lookup = self.lookup_point_key(key)?;
 
         let data_position = match lookup {
             PartitionLookup::RowIndex { position } => {
@@ -1445,11 +1509,22 @@ impl<R: ReadAt> SSTableReader<R> {
         start_clustering: &[u8],
         row_limit: usize,
     ) -> Result<Option<Partition>> {
-        let (h1, h2) = key.filter_hash();
-        if !self.bloom_filter.is_present(h1, h2) {
+        let key = PointKey::new(key);
+        if !self.bloom_admits(&key) {
             return Ok(None);
         }
-        let data_position = match self.partition_index.lookup(key)? {
+        self.read_admitted_partition_from(&key, start_clustering, row_limit)
+    }
+
+    /// [`Self::get_partition_limited_rows_from`] without the bloom filter
+    /// check; see [`Self::read_admitted_partition`].
+    pub fn read_admitted_partition_from(
+        &self,
+        key: &PointKey<'_>,
+        start_clustering: &[u8],
+        row_limit: usize,
+    ) -> Result<Option<Partition>> {
+        let data_position = match self.lookup_point_key(key)? {
             PartitionLookup::RowIndex { position } => {
                 RowIndex::read_entry(&self.rows, position)?.data_position
             }
@@ -1479,14 +1554,19 @@ impl<R: ReadAt> SSTableReader<R> {
     /// work. Older fixtures stored raw key bytes in that slot, so range pruning
     /// is enabled only when both bounds decode as byte-comparable keys.
     pub fn may_contain_key(&self, key: &DecoratedKey) -> bool {
-        let (h1, h2) = key.filter_hash();
-        if !self.bloom_filter.is_present(h1, h2) {
+        self.may_contain_point_key(&PointKey::new(key))
+    }
+
+    /// [`Self::may_contain_key`] for a key prepared once for the whole read,
+    /// so its hash and encoding are shared by every SSTable the read probes
+    /// and by the [`Self::read_admitted_partition`] that follows a `true`.
+    pub fn may_contain_point_key(&self, key: &PointKey<'_>) -> bool {
+        if !self.bloom_admits(key) {
             return false;
         }
 
         if self.index_bounds_are_byte_comparable {
-            let encoded = crate::byte_comparable::encode(key);
-            let encoded = encoded.as_slice();
+            let encoded = key.encoded();
             if encoded < self.partition_index.smallest_key()
                 || encoded > self.partition_index.largest_key()
             {
@@ -3368,6 +3448,136 @@ mod tests {
             max_bytes: 0,
         });
         (reader, data, dk)
+    }
+
+    /// An uncompressed SSTable holding one two-row partition per key.
+    fn written_reader(keys: &[&[u8]]) -> SSTableReader<Vec<u8>> {
+        use crate::types::{DeletionTime, LivenessInfo, Row};
+        use crate::writer::{SSTableWriter, WriteOptions};
+        use ferrosa_common::CellValue;
+
+        let mut keys: Vec<DecoratedKey> = keys
+            .iter()
+            .map(|key| DecoratedKey::new(PartitionKey::from(*key)))
+            .collect();
+        keys.sort();
+        let mut writer = SSTableWriter::new(
+            WriteOptions {
+                compression: None,
+                bloom_fp_chance: 0.01,
+                chunk_size: 65_536,
+                verify_output: false,
+            },
+            test_header(),
+        );
+        for key in keys {
+            let rows = (0_i32..2)
+                .map(|idx| {
+                    Arc::new(Row {
+                        clustering: (idx + 1).to_be_bytes().to_vec(),
+                        cells: vec![(0, CellValue::live(key.key.as_bytes().to_vec(), 1_000_000))],
+                        deletion: DeletionTime::LIVE,
+                        primary_key_liveness: LivenessInfo::with_timestamp(1_000_000),
+                    })
+                })
+                .collect();
+            writer
+                .add_partition(&Partition {
+                    key,
+                    deletion: DeletionTime::LIVE,
+                    static_row: None,
+                    rows,
+                })
+                .unwrap();
+        }
+        let output = writer.finish().unwrap();
+        SSTableReader::open(SSTableComponents {
+            data: output.data,
+            partitions: output.partitions,
+            rows: output.rows,
+            filter: output.filter,
+            compression_info: output.compression_info,
+            statistics: output.statistics,
+        })
+        .unwrap()
+    }
+
+    /// A key prepared once gives, on every SSTable, exactly what the per-call
+    /// lookups give: present, absent, and present in only one of the two.
+    #[test]
+    fn prepared_point_key_reads_match_per_sstable_lookups() {
+        let older = written_reader(&[b"k1", b"k2", b"k4"]);
+        let newer = written_reader(&[b"k2", b"k3", b"k4"]);
+        let mut admitted = 0;
+        for raw in [
+            b"k1".as_slice(),
+            b"k2",
+            b"k3",
+            b"k4",
+            b"absent",
+            b"",
+            b"k0",
+            b"zz",
+        ] {
+            let dk = DecoratedKey::new(PartitionKey::from(raw));
+            let point = PointKey::new(&dk);
+            for reader in [&older, &newer] {
+                let may = reader.may_contain_key(&dk);
+                assert_eq!(reader.may_contain_point_key(&point), may, "key {raw:?}");
+                admitted += usize::from(may);
+                // Also for a key the filter rejects: skipping the filter must
+                // not change the answer, only the work.
+                assert_eq!(
+                    reader.read_admitted_partition(&point, 0).unwrap(),
+                    reader.get_partition(&dk).unwrap(),
+                    "key {raw:?}"
+                );
+                assert_eq!(
+                    reader.read_admitted_partition(&point, 1).unwrap(),
+                    reader.get_partition_limited_rows(&dk, 1).unwrap(),
+                    "key {raw:?}"
+                );
+                assert_eq!(
+                    reader
+                        .read_admitted_partition_from(&point, &1_i32.to_be_bytes(), 1)
+                        .unwrap(),
+                    reader
+                        .get_partition_limited_rows_from(&dk, &1_i32.to_be_bytes(), 1)
+                        .unwrap(),
+                    "key {raw:?}"
+                );
+            }
+        }
+        assert!(
+            admitted >= 6,
+            "the six present (key, SSTable) pairs are admitted"
+        );
+        let k1 = DecoratedKey::new(PartitionKey::from(b"k1".as_slice()));
+        assert!(older.get_partition(&k1).unwrap().is_some());
+        assert!(newer.get_partition(&k1).unwrap().is_none());
+    }
+
+    #[test]
+    fn prepared_point_key_hashes_and_encodes_once_for_all_sstables() {
+        let first = written_reader(&[b"k1", b"k2"]);
+        let second = written_reader(&[b"k2", b"k3"]);
+        let dk = DecoratedKey::new(PartitionKey::from(b"k2".as_slice()));
+        let point = PointKey::new(&dk);
+        assert!(point.filter_hash.get().is_none() && point.encoded.get().is_none());
+
+        assert!(first.may_contain_point_key(&point));
+        assert_eq!(point.filter_hash.get(), Some(&dk.filter_hash()));
+        let encoded = point.encoded.get().expect("bounds check encodes").as_ptr();
+        assert_eq!(point.encoded(), byte_comparable::encode(&dk).as_slice());
+
+        assert!(first.read_admitted_partition(&point, 0).unwrap().is_some());
+        assert!(second.may_contain_point_key(&point));
+        assert!(second.read_admitted_partition(&point, 0).unwrap().is_some());
+        assert_eq!(
+            point.encoded.get().unwrap().as_ptr(),
+            encoded,
+            "the encoding made for the first SSTable serves the second"
+        );
     }
 
     #[test]

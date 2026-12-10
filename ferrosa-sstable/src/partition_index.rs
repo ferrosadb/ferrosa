@@ -107,10 +107,22 @@ impl<R: ReadAt> PartitionIndex<R> {
     /// the hash byte, and interprets the idxpos.
     pub fn lookup(&self, key: &DecoratedKey) -> Result<PartitionLookup> {
         let encoded = byte_comparable::encode(key);
+        self.lookup_encoded(&encoded, || key.filter_hash().1)
+    }
 
+    /// [`Self::lookup`] for a caller that already holds the key's
+    /// byte-comparable encoding. `filter_h2` yields the second word of the
+    /// key's filter hash; it is asked only when the trie entry carries a hash
+    /// byte to verify, so a caller that has the hash pays nothing more and one
+    /// that does not never computes it for a key the trie rejects.
+    pub fn lookup_encoded(
+        &self,
+        encoded: &[u8],
+        filter_h2: impl FnOnce() -> i64,
+    ) -> Result<PartitionLookup> {
         match self
             .reader
-            .with_read_session(|reader| walker::lookup(reader, self.root_pos, &encoded))?
+            .with_read_session(|reader| walker::lookup(reader, self.root_pos, encoded))?
         {
             LookupResult::Found {
                 payload_pb,
@@ -120,8 +132,7 @@ impl<R: ReadAt> PartitionIndex<R> {
 
                 // Verify hash if present
                 if let Some(hash) = hash_opt {
-                    let (_h1, h2) = key.filter_hash();
-                    let expected_hash = (h2 & 0xFF) as u8;
+                    let expected_hash = (filter_h2() & 0xFF) as u8;
                     if hash != expected_hash {
                         return Ok(PartitionLookup::NotFound);
                     }

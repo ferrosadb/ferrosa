@@ -4950,6 +4950,10 @@ impl<F: FlushTarget> TableStore<F> {
         // Tolerate I/O errors from individual SSTables — a corrupt or
         // format-incompatible SSTable should not prevent reading data
         // that exists in other SSTables or the memtable (FRSA-BUG-026).
+        //
+        // The key's filter hash and encoding are the same for every SSTable:
+        // `point_key` computes each at most once for this read.
+        let point_key = ferrosa_sstable::reader::PointKey::new(key);
         for (i, desc) in guard.sstables.iter().enumerate() {
             // A quarantined generation is never skipped (FMEA ST-56): when this
             // key's token lies in its range the read cannot be known complete,
@@ -4983,14 +4987,15 @@ impl<F: FlushTarget> TableStore<F> {
                     continue;
                 }
             };
-            if !sstable.may_contain_key(key) {
+            if !sstable.may_contain_point_key(&point_key) {
                 sstable_pruned += 1;
                 continue;
             }
             sstable_probes += 1;
+            // Admitted just above, so the read does not ask the filter again.
             let source_read = match start_clustering {
-                Some(start) => sstable.get_partition_limited_rows_from(key, start, row_limit),
-                None => sstable.get_partition_limited_rows(key, row_limit),
+                Some(start) => sstable.read_admitted_partition_from(&point_key, start, row_limit),
+                None => sstable.read_admitted_partition(&point_key, row_limit),
             };
             match source_read {
                 Ok(Some(mut p)) => {
