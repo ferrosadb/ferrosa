@@ -82,10 +82,11 @@ pub(super) fn native_page_size() -> std::io::Result<usize> {
         // SAFETY: sysconf has a scalar-only ABI: no allocation or Rust reference
         // crosses the FFI boundary, and checked conversion rejects invalid sizes.
         let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        usize::try_from(raw)
-            .ok()
-            .filter(|n| n.is_power_of_two())
-            .ok_or_else(|| std::io::Error::other("invalid native page size"))
+        // Matched rather than mapped through closures, so the Lean extraction translates it.
+        match usize::try_from(raw) {
+            Ok(page) if page.is_power_of_two() => Ok(page),
+            _ => Err(std::io::Error::other("invalid native page size")),
+        }
     }
     #[cfg(all(windows, not(miri)))]
     {

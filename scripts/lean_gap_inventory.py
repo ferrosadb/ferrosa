@@ -455,6 +455,12 @@ def run_report(crate: str, prefix: str | None, budget: int, work_log: Path,
         "translation_errors": data.get("translation_errors") if measured else None,
         "lean_errors": data.get("lean_errors") if measured else None,
         "sorry": data.get("sorry_declarations") if measured else None,
+        # Boundary models: opaque by design, counted apart from `sorry` (lean_gap_boundary.py).
+        "boundary": (len(data["boundary_models"])
+                     if measured and data.get("boundary_models") is not None else None),
+        # Stubs for other crates' items: their own class, never proven (ruling 2, 2026-12-08).
+        "external": (len(data["external_stubs"])
+                     if measured and data.get("external_stubs") is not None else None),
         "seconds": secs,
     }
     work_log.write_text(json.dumps(row))
@@ -482,6 +488,8 @@ def coverage_row(rows: dict[str, dict], crate_level: str) -> dict:
         "translation_errors": None,
         "lean_errors": None,
         "sorry": None,
+        "boundary": None,
+        "external": None,
         "seconds": sum(r.get("seconds") or 0 for r in rows.values()),
         "crate_level": crate_level,
         "modules": rows,
@@ -575,7 +583,8 @@ def measure_modules(crate: str, crates: dict[str, dict], whole: dict,
         on_crate_level(whole.get("stage"))
     if not mods:
         return {"scope": "none", "stage": "no_module", "translation_errors": None,
-                "lean_errors": None, "sorry": None, "seconds": whole.get("seconds", 0),
+                "lean_errors": None, "sorry": None, "boundary": None,
+                "seconds": whole.get("seconds", 0),
                 "crate_level": whole["stage"]}
     rows: dict[str, dict] = dict(prior or {})
     for i, mod in enumerate(mods, 1):
@@ -590,14 +599,32 @@ def measure_modules(crate: str, crates: dict[str, dict], whole: dict,
         row["scope"] = f"module {mod}"
         rows[mod] = row
         print(f"      -> {row['stage']} transl={row.get('translation_errors')} "
-              f"lean={row.get('lean_errors')} sorry={row.get('sorry')} {row.get('seconds')}s",
+              f"lean={row.get('lean_errors')} sorry={row.get('sorry')} "
+                  f"boundary={row.get('boundary')} {row.get('seconds')}s",
               flush=True)
         if on_row is not None:
             on_row(mod, row)
     return coverage_row(rows, whole["stage"])
 
 
-def crash_hides_module_coverage(whole: dict, prior: dict | None) -> bool:
+def resumable_modules(prev: dict, fingerprint: str) -> dict | None:
+    """The module rows a sweep may keep instead of re-measuring, or None.
+
+    Module rows are a resume point for an interrupted sweep, nothing more. They are reusable
+    only when the crate's fingerprint (its sources, its workspace dependencies' sources and the
+    toolchain) is the one they were measured under. Reusing them across a source change is how
+    the ratchet went blind: until 2026-12-07 every concluded `ferrosa-sstable` module was kept
+    forever ("already aeneas, keeping it"), so growth in that crate's code could never fail the
+    gate. The fingerprint is crate-wide on purpose: a `--start-from crate::module::*` run
+    translates whatever that module reaches, which crosses module boundaries, so no narrower
+    hash is sound.
+    """
+    if prev.get("fingerprint") != fingerprint:
+        return None
+    return (prev.get("measurement") or {}).get("modules") or None
+
+
+def crash_hides_module_coverage(whole: dict, module_covered: bool) -> bool:
     """Whether a whole-crate `aeneas-crash` would throw away coverage the crate already has.
 
     A crate too big to extract whole races two endings: the memory ceiling, or the first function
@@ -611,12 +638,15 @@ def crash_hides_module_coverage(whole: dict, prior: dict | None) -> bool:
     The crash is a fact about one function, not a measurement of the crate. When the crate already
     has per-module rows, keep covering it that way, so the outcome no longer depends on the race.
     A crate with no module rows keeps its crate-level `aeneas-crash`, exactly as before.
+    `module_covered` is that history, whether or not its rows may be resumed: stale rows are
+    re-measured, but they still say how the crate has to be covered.
     """
-    return whole.get("stage") == "aeneas-crash" and bool(prior)
+    return whole.get("stage") == "aeneas-crash" and module_covered
 
 
 def measure(crate: str, crates: dict[str, dict], sample: bool = False,
-            on_row=None, prior: dict | None = None, on_crate_level=None) -> dict:
+            on_row=None, prior: dict | None = None, on_crate_level=None,
+            module_covered: bool = False) -> dict:
     """Measure the whole crate. A module sample is opt-in, because a sample is not coverage.
 
     The two units answer different questions: ferrosa-jsonb's `reader` module elaborated with no
@@ -630,7 +660,10 @@ def measure(crate: str, crates: dict[str, dict], sample: bool = False,
         # would claim a measurement this run never made.
         whole["scope"] = "crate"
         return whole
-    if whole["stage"] in ("oom", "killed") or crash_hides_module_coverage(whole, prior):
+    # `prior` is only what may be resumed; whether the crate was covered module by module
+    # before is a separate fact, and a source change must not reset it (the crash-or-oom race).
+    if (whole["stage"] in ("oom", "killed")
+            or crash_hides_module_coverage(whole, bool(prior) or module_covered)):
         # A crate that cannot be extracted whole still has to be covered whole: fall back to every
         # module, not to one. `killed` is the same fact recorded honestly: the child died of
         # memory, but at the host's limit rather than at a ceiling this script applied.
@@ -642,7 +675,8 @@ def measure(crate: str, crates: dict[str, dict], sample: bool = False,
     mod = sample_module(crates[crate]["dir"])
     if mod is None:
         return {"scope": "none", "stage": "no_module", "translation_errors": None,
-                "lean_errors": None, "sorry": None, "seconds": whole["seconds"]}
+                "lean_errors": None, "sorry": None, "boundary": None,
+                "seconds": whole["seconds"]}
     row = run_report(crate, f"{ident}::{mod}::*", MODULE_BUDGET,
                      Path(tempfile.gettempdir()) / f"mod-{crate}.json")
     row["scope"] = f"module {mod}"
@@ -673,7 +707,8 @@ def render(crates: dict[str, dict], order: list[str], state: dict) -> None:
         scope = m.get("scope", "-")
         rows.append(
             f"| {name} | {mark} | {scope} | {stage} | {m.get('translation_errors', '-')} "
-            f"| {m.get('lean_errors', '-')} | {m.get('sorry', '-')} | {m.get('seconds', '-')} "
+            f"| {m.get('lean_errors', '-')} | {m.get('sorry', '-')} | {m.get('boundary', '-')} "
+            f"| {m.get('seconds', '-')} "
             f"| {rec.get('measured_at', '-')} |")
         lines.append("")  # placeholder, mermaid already emitted
 
@@ -692,8 +727,8 @@ def render(crates: dict[str, dict], order: list[str], state: dict) -> None:
           "toolchain -- and whenever its last row did not measure the crate end to end. `scope` says",
           "which unit the numbers describe, so a module row is never read as a crate row.", "",
           "## Checklist", ""] + checklist + ["", "## Results", "",
-          "| crate | ok | scope | stage | transl | lean | sorry | s | measured |",
-          "|---|---|---|---|---|---|---|---|---|"] + rows + ["", "## Dependency order", ""] + lines
+          "| crate | ok | scope | stage | transl | lean | sorry | boundary | s | measured |",
+          "|---|---|---|---|---|---|---|---|---|---|"] + rows + ["", "## Dependency order", ""] + lines
     DAG_MD.write_text("\n".join(md) + "\n")
     DAG_JSON.write_text(json.dumps(
         {"order": order, "edges": {n: [d for d in crates[n]["deps"] if d in crates] for n in order},
@@ -839,8 +874,15 @@ def main() -> int:
             state["updated_at"] = on_disk["updated_at"]
 
         # A module sweep runs for tens of minutes; keep every finished module on disk so an
-        # interrupted run resumes instead of starting the crate over.
-        prior = ((state["crates"].get(name) or {}).get("measurement") or {}).get("modules")
+        # interrupted run resumes instead of starting the crate over -- but only an interrupted
+        # run of the SAME sources (see resumable_modules). `had_modules` is the separate,
+        # fingerprint-independent fact that the crate is covered module by module at all.
+        prev_row = state["crates"].get(name) or {}
+        prior = resumable_modules(prev_row, fp)
+        had_modules = bool((prev_row.get("measurement") or {}).get("modules"))
+        if had_modules and prior is None:
+            print(f"    {name}: sources or toolchain changed since its module rows were "
+                  f"measured; re-measuring every module", flush=True)
         partial: dict[str, dict] = dict(prior or {})
         crate_level = {"stage": "unknown"}
 
@@ -862,7 +904,7 @@ def main() -> int:
             persist(_name)
 
         row = measure(name, crates, args.sample, on_row=progress, prior=prior,
-                      on_crate_level=note_crate_level)
+                      on_crate_level=note_crate_level, module_covered=had_modules)
         if stale_writer():
             print(f"    -> discarded: state.json already holds a newer measurement of {name}",
                   flush=True)
@@ -873,7 +915,8 @@ def main() -> int:
             "measurement": row,
         }
         print(f"    -> {row.get('scope')} {row['stage']} transl={row.get('translation_errors')} "
-              f"lean={row.get('lean_errors')} sorry={row.get('sorry')} {row.get('seconds')}s", flush=True)
+              f"lean={row.get('lean_errors')} sorry={row.get('sorry')} "
+                  f"boundary={row.get('boundary')} {row.get('seconds')}s", flush=True)
         state["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         persist(name)
         render(crates, order, state)

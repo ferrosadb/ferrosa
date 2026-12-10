@@ -86,13 +86,20 @@ fn configured_cache_value(name: &'static str, default: usize, warned: &AtomicBoo
     }
 }
 
+/// Parses over bytes, without closures, so the Lean extraction translates it (see
+/// [`crate::index_memory::parse_decimal_u64`]). `max` fits in a `u64`, so a value
+/// past `usize::MAX` is rejected by the bound, as `parse::<usize>` rejects it.
 fn resolve_cache_value(value: Option<&str>, default: usize, max: usize) -> (usize, bool) {
-    match value.map(str::trim).filter(|value| !value.is_empty()) {
-        None => (default, false),
-        Some(value) => match value.parse::<usize>() {
-            Ok(parsed) if parsed > 0 && parsed <= max => (parsed, false),
-            _ => (default, true),
-        },
+    let text = match value {
+        Some(text) => text.trim(),
+        None => return (default, false),
+    };
+    if text.is_empty() {
+        return (default, false);
+    }
+    match crate::index_memory::parse_decimal_u64(text.as_bytes()) {
+        Some(parsed) if parsed > 0 && parsed <= max as u64 => (parsed as usize, false),
+        _ => (default, true),
     }
 }
 
@@ -458,12 +465,24 @@ fn pinned_chunk_view(
     load: impl FnOnce() -> Result<ChunkBytes>,
 ) -> Result<Option<&[u8]>> {
     if first.get().is_none() {
-        let _ = first.set((index, load()?));
+        // A concurrent caller can fill the slot between the check and the set. Its
+        // chunk is as valid as ours, and the read below takes whichever won, so
+        // losing the race is not a failure.
+        let _lost_race = first.set((index, load()?)).is_err();
     }
-    Ok(first
-        .get()
-        .filter(|(key, _)| *key == index)
-        .and_then(|(_, bytes)| start.checked_add(len).and_then(|end| bytes.get(start..end))))
+    // Matches rather than closures, so the Lean extraction translates it.
+    let (key, bytes) = match first.get() {
+        Some(entry) => entry,
+        None => return Ok(None),
+    };
+    if *key != index {
+        return Ok(None);
+    }
+    let end = match start.checked_add(len) {
+        Some(end) => end,
+        None => return Ok(None),
+    };
+    Ok(bytes.get(start..end))
 }
 
 struct ChunkedCompressedData<'a, R: ReadAt> {
@@ -1797,22 +1816,33 @@ impl<R: ReadAt> SSTableReader<R> {
 /// of opting in ad hoc (T-012). Pass `crc_path: None` for compressed tables:
 /// `CRC.db` never applies to them, and [`SSTableReader::load_crc_table`]
 /// would otherwise report a spurious parse failure.
+// The reader parameter is `table`, not `reader`: the Lean extraction names this module
+// `reader`, and a local of that name shadows it.
 pub fn load_checksums_if_present<R: ReadAt>(
-    reader: &mut SSTableReader<R>,
+    table: &mut SSTableReader<R>,
     gen: &str,
     digest_path: Option<&std::path::Path>,
     crc_path: Option<&std::path::Path>,
 ) {
-    if let Some(digest) = digest_path.and_then(|path| read_checksum_component(gen, path)) {
-        if let Err(e) = reader.load_digest(&digest) {
+    // Matches rather than `and_then` closures, so the Lean extraction translates it.
+    let digest = match digest_path {
+        Some(path) => read_checksum_component(gen, path),
+        None => None,
+    };
+    if let Some(digest) = digest {
+        if let Err(e) = table.load_digest(&digest) {
             tracing::warn!(
                 gen, error = %e, path = ?digest_path,
                 "failed to parse Digest.crc32; digest verification disabled for this generation"
             );
         }
     }
-    if let Some(crc) = crc_path.and_then(|path| read_checksum_component(gen, path)) {
-        if let Err(e) = reader.load_crc_table(&crc) {
+    let crc = match crc_path {
+        Some(path) => read_checksum_component(gen, path),
+        None => None,
+    };
+    if let Some(crc) = crc {
+        if let Err(e) = table.load_crc_table(&crc) {
             tracing::warn!(
                 gen, error = %e, path = ?crc_path,
                 "failed to parse CRC.db; chunk verification disabled for this generation"
@@ -1854,7 +1884,7 @@ fn classify_checksum_read(read: std::io::Result<Vec<u8>>) -> std::io::Result<Opt
 /// quarantine, `.tmp` staging names) resolve their own paths and call
 /// [`load_checksums_if_present`] directly instead.
 pub fn load_checksums_for_generation<R: ReadAt>(
-    reader: &mut SSTableReader<R>,
+    table: &mut SSTableReader<R>,
     dir: &std::path::Path,
     gen: &str,
     is_compressed: bool,
@@ -1862,7 +1892,7 @@ pub fn load_checksums_for_generation<R: ReadAt>(
     let digest_path = dir.join(format!("{gen}-Digest.crc32"));
     let crc_path = dir.join(format!("{gen}-CRC.db"));
     load_checksums_if_present(
-        reader,
+        table,
         gen,
         Some(&digest_path),
         if is_compressed { None } else { Some(&crc_path) },
@@ -2478,6 +2508,63 @@ mod tests {
             ),
             (DEFAULT_CHUNK_CACHE_BUDGET_BYTES, true)
         );
+    }
+
+    /// The `str::parse` form `resolve_cache_value` was rewritten from.
+    fn reference_resolve_cache_value(
+        value: Option<&str>,
+        default: usize,
+        max: usize,
+    ) -> (usize, bool) {
+        match value.map(str::trim).filter(|value| !value.is_empty()) {
+            None => (default, false),
+            Some(value) => match value.parse::<usize>() {
+                Ok(parsed) if parsed > 0 && parsed <= max => (parsed, false),
+                _ => (default, true),
+            },
+        }
+    }
+
+    #[test]
+    fn chunk_cache_setting_parse_matches_str_parse_on_edge_cases() {
+        let cases = [
+            "+",
+            "+0",
+            "+7",
+            "++7",
+            " 42 ",
+            "\t9\n",
+            "\u{a0}12\u{3000}",
+            "1_000",
+            "0x10",
+            "18446744073709551615",
+            "18446744073709551616",
+            "007",
+            "4 2",
+            "٣",
+        ];
+        for case in cases {
+            for max in [1, 1_000, MAX_CHUNK_CACHE_BUDGET_BYTES, usize::MAX] {
+                assert_eq!(
+                    resolve_cache_value(Some(case), 5, max),
+                    reference_resolve_cache_value(Some(case), 5, max),
+                    "{case:?} max={max}"
+                );
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn chunk_cache_setting_parse_matches_str_parse(
+            text in "[ \\t+\\-0-9a\u{a0}]{0,24}",
+            max in proptest::prelude::any::<usize>(),
+        ) {
+            proptest::prop_assert_eq!(
+                resolve_cache_value(Some(&text), 5, max),
+                reference_resolve_cache_value(Some(&text), 5, max)
+            );
+        }
     }
 
     #[test]

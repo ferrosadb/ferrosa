@@ -742,8 +742,10 @@ fn has_streaming_aggregate_abi_marker(wasm_bytes: &[u8]) -> bool {
         .any(|window| window == STREAMING_AGGREGATE_ABI_MARKER)
 }
 
-fn map_instantiate_error(error: wasmtime::Error) -> UdfError {
-    match map_component_call_error(error) {
+// The parameters below are `err`, not `error`: the Lean extraction names this crate's error
+// module `error`, and a local of that name shadows it, so `error.UdfError` stopped resolving.
+fn map_instantiate_error(err: wasmtime::Error) -> UdfError {
+    match map_component_call_error(err) {
         UdfError::ExecutionFailed(msg) => {
             UdfError::ExecutionFailed(format!("instantiation failed: {msg}"))
         }
@@ -751,8 +753,8 @@ fn map_instantiate_error(error: wasmtime::Error) -> UdfError {
     }
 }
 
-fn map_component_call_error(error: wasmtime::Error) -> UdfError {
-    if let Some(trap) = error.downcast_ref::<MemoryLimitTrap>() {
+fn map_component_call_error(err: wasmtime::Error) -> UdfError {
+    if let Some(trap) = err.downcast_ref::<MemoryLimitTrap>() {
         return UdfError::MemoryLimitExceeded {
             config_key: MEMORY_CONFIG_KEY,
             configured_bytes: trap.configured_bytes,
@@ -760,7 +762,7 @@ fn map_component_call_error(error: wasmtime::Error) -> UdfError {
             what: "linear memory",
         };
     }
-    let msg = error.to_string();
+    let msg = err.to_string();
     if msg.contains("fuel") {
         UdfError::ResourceExhausted(format!("out of fuel: {msg}"))
     } else if msg.contains("epoch") {
