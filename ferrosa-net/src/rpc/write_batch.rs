@@ -49,7 +49,7 @@ pub(crate) fn split_coalescing<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite,
 {
-    framed.set_backpressure_boundary(MAX_COALESCED_BYTES);
+    framed.set_backpressure_boundary(crate::tunables::net_tunables().write_batch_max_bytes);
     framed.split()
 }
 
@@ -73,6 +73,7 @@ pub(crate) async fn write_ready_frames<Si>(
 where
     Si: Sink<Frame> + Unpin,
 {
+    let max_frames = crate::tunables::net_tunables().write_batch_max_frames;
     let mut frames = 0usize;
     let mut fed = Ok(());
     let mut next = Some(first);
@@ -83,7 +84,7 @@ where
             break;
         }
         frames += 1;
-        if frames >= MAX_COALESCED_FRAMES {
+        if frames >= max_frames {
             break;
         }
         // `Err` is not a failure here: `Empty` means nothing else is ready,

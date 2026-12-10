@@ -337,3 +337,21 @@ not observe the new capability fails handoff before withdrawing its writer.
 response carries `(doc_key, BM25 score)` pairs. Senders must check the peer
 capability before using the new types, because an unknown message type byte
 drops the internode connection.
+
+## Socket tunables
+
+`tunables.rs` resolves the socket numbers once from the environment. The
+server TOML sets them under `[internode]`, and a value that is set but
+malformed aborts startup naming the variable (`tunables::validate_env`). A
+blank value counts as unset.
+
+| TOML key | Environment variable | Default | Controls |
+|---|---|---|---|
+| `write_batch_max_frames` | `FERROSA_NET_WRITE_BATCH_MAX_FRAMES` | 64 | frames per socket write (`1..=4096`) |
+| `write_batch_max_bytes` | `FERROSA_NET_WRITE_BATCH_MAX_BYTES` | 65536 | bytes buffered before a write (`1024..=67108864`) |
+| `read_chunk_bytes` | `FERROSA_NET_READ_CHUNK_BYTES` | 65536 | room a read buffer is refilled to (`1024..=16777216`) |
+| `min_read_room_bytes` | `FERROSA_NET_MIN_READ_ROOM_BYTES` | a quarter of the chunk | least room offered to a read (at most the chunk) |
+| `keepalive_idle_secs` | `FERROSA_NET_KEEPALIVE_IDLE_SECS` | 30 | idle time before the first probe |
+| `keepalive_interval_secs` | `FERROSA_NET_KEEPALIVE_INTERVAL_SECS` | 10 | gap between probes |
+| `keepalive_probes` | `FERROSA_NET_KEEPALIVE_PROBES` | 3 | unanswered probes before close |
+| `unacked_send_deadline_secs` | `FERROSA_NET_UNACKED_SEND_DEADLINE_SECS` | 30 | unacknowledged-send deadline (Linux `TCP_USER_TIMEOUT`) |

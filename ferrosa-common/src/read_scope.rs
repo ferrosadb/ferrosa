@@ -95,6 +95,154 @@ impl Default for ReadBudget {
     }
 }
 
+/// Environment variable naming [`ReadBudget::chunks`].
+pub const READ_INLINE_MAX_CHUNKS_ENV: &str = "FERROSA_READ_INLINE_MAX_CHUNKS";
+/// Environment variable naming [`ReadBudget::sstables`].
+pub const READ_INLINE_MAX_SSTABLES_ENV: &str = "FERROSA_READ_INLINE_MAX_SSTABLES";
+/// Environment variable naming [`ReadBudget::memtable_rows`].
+pub const READ_INLINE_MAX_MEMTABLE_ROWS_ENV: &str = "FERROSA_READ_INLINE_MAX_MEMTABLE_ROWS";
+/// Environment variable that switches inline local reads on or off.
+pub const READ_INLINE_ENV: &str = "FERROSA_READ_INLINE";
+
+impl ReadBudget {
+    /// The budget from the three optional settings (`None` or blank keeps the
+    /// default). Pure; each limit is `1..=` a ceiling that keeps one inline
+    /// read short enough to run on an async worker.
+    ///
+    /// # Errors
+    /// A setting is set but is not a whole number in range; the message names
+    /// the variable.
+    pub fn resolve(
+        chunks: Option<&str>,
+        sstables: Option<&str>,
+        memtable_rows: Option<&str>,
+    ) -> Result<Self, String> {
+        use crate::tunable::resolve_num_in;
+        let d = Self::default();
+        Ok(Self {
+            chunks: resolve_num_in(READ_INLINE_MAX_CHUNKS_ENV, chunks, d.chunks, 1, 4096)?,
+            sstables: resolve_num_in(READ_INLINE_MAX_SSTABLES_ENV, sstables, d.sstables, 1, 4096)?,
+            memtable_rows: resolve_num_in(
+                READ_INLINE_MAX_MEMTABLE_ROWS_ENV,
+                memtable_rows,
+                d.memtable_rows,
+                1,
+                1_000_000,
+            )?,
+        })
+    }
+
+    /// The budget from the process environment.
+    ///
+    /// # Errors
+    /// See [`Self::resolve`].
+    pub fn try_from_env() -> Result<Self, String> {
+        use crate::tunable::env_text;
+        Self::resolve(
+            env_text(READ_INLINE_MAX_CHUNKS_ENV)?.as_deref(),
+            env_text(READ_INLINE_MAX_SSTABLES_ENV)?.as_deref(),
+            env_text(READ_INLINE_MAX_MEMTABLE_ROWS_ENV)?.as_deref(),
+        )
+    }
+
+    /// The process-wide configured budget, read from the environment once.
+    ///
+    /// # Panics
+    /// A setting is malformed and [`Self::try_from_env`] was not checked at
+    /// startup; the message names the variable.
+    pub fn configured() -> Self {
+        static BUDGET: std::sync::OnceLock<ReadBudget> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| crate::tunable::or_die(Self::try_from_env()))
+    }
+}
+
+/// `FERROSA_READ_INLINE`: unset or blank keeps inline reads on; `0/false/off/no`
+/// turn them off; `1/true/on/yes` keep them on; anything else is an error.
+///
+/// # Errors
+/// The value is set but is not a boolean; the message names the variable.
+pub fn inline_reads_enabled_from(value: Option<&str>) -> Result<bool, String> {
+    crate::tunable::resolve_bool(READ_INLINE_ENV, value, true)
+}
+
+/// [`inline_reads_enabled_from`] on the process environment.
+///
+/// # Errors
+/// See [`inline_reads_enabled_from`].
+pub fn inline_reads_from_env() -> Result<bool, String> {
+    inline_reads_enabled_from(crate::tunable::env_text(READ_INLINE_ENV)?.as_deref())
+}
+
+/// Check every inline-read setting in the environment. Called once at startup
+/// so a typo is a clean error, not a panic on the first read.
+///
+/// # Errors
+/// A setting is malformed; the message names the variable.
+pub fn validate_env() -> Result<(), String> {
+    inline_reads_from_env()?;
+    ReadBudget::try_from_env().map(|_| ())
+}
+
+#[cfg(test)]
+mod budget_tunable_tests {
+    use super::*;
+
+    #[test]
+    fn the_inline_switch_takes_booleans_and_refuses_typos() {
+        assert_eq!(inline_reads_enabled_from(None), Ok(true));
+        assert_eq!(inline_reads_enabled_from(Some("")), Ok(true));
+        assert_eq!(inline_reads_enabled_from(Some("1")), Ok(true));
+        for off in ["0", "false", "OFF", " off "] {
+            assert_eq!(inline_reads_enabled_from(Some(off)), Ok(false), "{off:?}");
+        }
+        let err = inline_reads_enabled_from(Some("flase")).unwrap_err();
+        assert!(err.contains(READ_INLINE_ENV), "{err}");
+    }
+
+    #[test]
+    fn unset_settings_keep_the_default_budget() {
+        assert_eq!(
+            ReadBudget::resolve(None, None, None),
+            Ok(ReadBudget::default())
+        );
+        assert_eq!(
+            ReadBudget::resolve(Some(""), Some(" "), None),
+            Ok(ReadBudget::default())
+        );
+    }
+
+    #[test]
+    fn each_setting_overrides_only_its_own_limit() {
+        let budget = ReadBudget::resolve(Some("4"), Some("16"), Some("512")).unwrap();
+        assert_eq!(
+            budget,
+            ReadBudget {
+                chunks: 4,
+                sstables: 16,
+                memtable_rows: 512
+            }
+        );
+        let only_rows = ReadBudget::resolve(None, None, Some("7")).unwrap();
+        assert_eq!(only_rows.memtable_rows, 7);
+        assert_eq!(only_rows.chunks, ReadBudget::default().chunks);
+    }
+
+    #[test]
+    fn a_malformed_setting_is_an_error_naming_the_variable() {
+        for bad in ["lots", "0", "-1", "1.5", "99999999"] {
+            let err = ReadBudget::resolve(Some(bad), None, None).unwrap_err();
+            assert!(err.contains(READ_INLINE_MAX_CHUNKS_ENV), "{bad}: {err}");
+            let err = ReadBudget::resolve(None, Some(bad), None).unwrap_err();
+            assert!(err.contains(READ_INLINE_MAX_SSTABLES_ENV), "{bad}: {err}");
+            let err = ReadBudget::resolve(None, None, Some(bad)).unwrap_err();
+            assert!(
+                err.contains(READ_INLINE_MAX_MEMTABLE_ROWS_ENV),
+                "{bad}: {err}"
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Scope {
     budget: ReadBudget,

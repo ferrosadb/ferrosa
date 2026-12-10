@@ -430,7 +430,7 @@ pub(crate) async fn handle_connection<S>(
     let mut framed = Framed::new(stream, codec);
     // See `MAX_COALESCED_RESPONSE_BYTES`: the write buffer is flushed by the
     // response batch below, or by `Framed` itself at this size.
-    framed.set_backpressure_boundary(MAX_COALESCED_RESPONSE_BYTES);
+    framed.set_backpressure_boundary(crate::tunables::cql_tunables().write_batch_max_bytes);
     let mut phase = ConnectionPhase::AwaitingStartup;
     let mut auth_context: Option<AuthContext> = None;
     let mut current_keyspace: Option<String> = None;
@@ -576,7 +576,9 @@ pub(crate) async fn handle_connection<S>(
                     )
                     .await;
                     batched += 1;
-                    if !keep_open || batched >= MAX_COALESCED_RESPONSES {
+                    if !keep_open
+                        || batched >= crate::tunables::cql_tunables().write_batch_max_responses
+                    {
                         break;
                     }
                     // `Err` is not a failure: `Empty` means nothing else is

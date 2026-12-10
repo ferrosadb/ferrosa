@@ -57,39 +57,76 @@ pub struct CompactionConfig {
 
 impl CompactionConfig {
     /// Reads compaction config from `FERROSA_COMPACTION_*` environment variables.
+    ///
+    /// # Panics
+    /// A variable is set but malformed (the message names it). Startup calls
+    /// [`Self::try_from_env`] first, so a server reports it as a clean error.
     pub fn from_env(output_dir: PathBuf) -> Self {
-        let min_threshold = std::env::var("FERROSA_COMPACTION_MIN_THRESHOLD")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
-        let max_threshold = std::env::var("FERROSA_COMPACTION_MAX_THRESHOLD")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(32);
-        let max_compaction_bytes = std::env::var("FERROSA_COMPACTION_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(512 * 1024 * 1024);
-        let bucket_low = std::env::var("FERROSA_COMPACTION_BUCKET_LOW")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.5);
-        let bucket_high = std::env::var("FERROSA_COMPACTION_BUCKET_HIGH")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1.5);
-        let retry_backoff_initial = duration_from_env(
+        ferrosa_common::tunable::or_die(Self::try_from_env(output_dir))
+    }
+
+    /// [`Self::from_env`] that returns a malformed variable as an error.
+    ///
+    /// # Errors
+    /// A variable is set but is not a number in range; the message names it.
+    pub fn try_from_env(output_dir: PathBuf) -> Result<Self, String> {
+        Self::resolve(output_dir, &ferrosa_common::tunable::env_text)
+    }
+
+    /// Resolve from a lookup of variable name to its text. Pure.
+    ///
+    /// # Errors
+    /// See [`Self::try_from_env`].
+    pub fn resolve(
+        output_dir: PathBuf,
+        get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<Self, String> {
+        use ferrosa_common::tunable::resolve_num_in;
+        let min_threshold = resolve_num_in(
+            "FERROSA_COMPACTION_MIN_THRESHOLD",
+            get("FERROSA_COMPACTION_MIN_THRESHOLD")?.as_deref(),
+            4,
+            1,
+            1024,
+        )?;
+        let max_threshold = resolve_num_in(
+            "FERROSA_COMPACTION_MAX_THRESHOLD",
+            get("FERROSA_COMPACTION_MAX_THRESHOLD")?.as_deref(),
+            32,
+            1,
+            1024,
+        )?;
+        let max_compaction_bytes = resolve_num_in(
+            "FERROSA_COMPACTION_MAX_BYTES",
+            get("FERROSA_COMPACTION_MAX_BYTES")?.as_deref(),
+            512 * 1024 * 1024,
+            1,
+            u64::MAX,
+        )?;
+        let bucket_low = finite_ratio(
+            "FERROSA_COMPACTION_BUCKET_LOW",
+            get("FERROSA_COMPACTION_BUCKET_LOW")?.as_deref(),
+            0.5,
+        )?;
+        let bucket_high = finite_ratio(
+            "FERROSA_COMPACTION_BUCKET_HIGH",
+            get("FERROSA_COMPACTION_BUCKET_HIGH")?.as_deref(),
+            1.5,
+        )?;
+        let retry_backoff_initial = duration_from_value(
             "FERROSA_COMPACTION_RETRY_BACKOFF_INITIAL_MS",
+            get("FERROSA_COMPACTION_RETRY_BACKOFF_INITIAL_MS")?.as_deref(),
             1_000,
             1,
             60_000,
-        );
-        let retry_backoff_max = duration_from_env(
+        )?;
+        let retry_backoff_max = duration_from_value(
             "FERROSA_COMPACTION_RETRY_BACKOFF_MAX_MS",
+            get("FERROSA_COMPACTION_RETRY_BACKOFF_MAX_MS")?.as_deref(),
             60_000,
             1,
             600_000,
-        );
+        )?;
         let retry_backoff_max = if retry_backoff_max < retry_backoff_initial {
             tracing::warn!(
                 initial_ms = retry_backoff_initial.as_millis(),
@@ -100,10 +137,15 @@ impl CompactionConfig {
         } else {
             retry_backoff_max
         };
-        let retry_digest_failure_limit =
-            positive_u32_from_env("FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT", 3, 1, 100);
+        let retry_digest_failure_limit = positive_u32_from_value(
+            "FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT",
+            get("FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT")?.as_deref(),
+            3,
+            1,
+            100,
+        )?;
 
-        Self {
+        Ok(Self {
             min_threshold,
             max_threshold,
             max_compaction_bytes,
@@ -113,35 +155,30 @@ impl CompactionConfig {
             retry_backoff_initial,
             retry_backoff_max,
             retry_digest_failure_limit,
-        }
+        })
     }
 }
 
-fn duration_from_env(name: &str, default_ms: u64, min_ms: u64, max_ms: u64) -> std::time::Duration {
-    match std::env::var(name) {
-        Ok(value) => duration_from_value(name, &value, default_ms, min_ms, max_ms),
-        Err(std::env::VarError::NotPresent) => std::time::Duration::from_millis(default_ms),
-        Err(error) => {
-            tracing::error!(%error, variable = name, default_ms, "invalid compaction retry configuration; using default");
-            std::time::Duration::from_millis(default_ms)
-        }
+/// A finite, non-negative ratio; `default` when unset or blank.
+fn finite_ratio(name: &str, value: Option<&str>, default: f64) -> Result<f64, String> {
+    let parsed = ferrosa_common::tunable::resolve_num_in(name, value, default, 0.0, f64::MAX)?;
+    if parsed.is_finite() {
+        Ok(parsed)
+    } else {
+        Err(format!("{name} = {parsed} is not a finite number"))
     }
 }
 
+/// A millisecond count clamped into `min_ms..=max_ms` (the clamp is logged);
+/// `default_ms` when unset or blank. A malformed value is an error.
 fn duration_from_value(
     name: &str,
-    value: &str,
+    value: Option<&str>,
     default_ms: u64,
     min_ms: u64,
     max_ms: u64,
-) -> std::time::Duration {
-    let parsed = match value.parse::<u64>() {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            tracing::error!(%error, variable = name, value, default_ms, "invalid compaction retry configuration; using default");
-            return std::time::Duration::from_millis(default_ms);
-        }
-    };
+) -> Result<std::time::Duration, String> {
+    let parsed = ferrosa_common::tunable::resolve_num_in(name, value, default_ms, 0, u64::MAX)?;
     let normalized = parsed.clamp(min_ms, max_ms);
     if normalized != parsed {
         tracing::warn!(
@@ -151,28 +188,19 @@ fn duration_from_value(
             "compaction retry configuration was outside its supported range"
         );
     }
-    std::time::Duration::from_millis(normalized)
+    Ok(std::time::Duration::from_millis(normalized))
 }
 
-fn positive_u32_from_env(name: &str, default: u32, min: u32, max: u32) -> u32 {
-    match std::env::var(name) {
-        Ok(value) => positive_u32_from_value(name, &value, default, min, max),
-        Err(std::env::VarError::NotPresent) => default,
-        Err(error) => {
-            tracing::error!(%error, variable = name, default, "invalid compaction retry configuration; using default");
-            default
-        }
-    }
-}
-
-fn positive_u32_from_value(name: &str, value: &str, default: u32, min: u32, max: u32) -> u32 {
-    let parsed = match value.parse::<u32>() {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            tracing::error!(%error, variable = name, value, default, "invalid compaction retry configuration; using default");
-            return default;
-        }
-    };
+/// A count clamped into `min..=max` (the clamp is logged); `default` when
+/// unset or blank. A malformed value is an error.
+fn positive_u32_from_value(
+    name: &str,
+    value: Option<&str>,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> Result<u32, String> {
+    let parsed = ferrosa_common::tunable::resolve_num_in(name, value, default, 0, u32::MAX)?;
     let normalized = parsed.clamp(min, max);
     if normalized != parsed {
         tracing::warn!(
@@ -182,7 +210,7 @@ fn positive_u32_from_value(name: &str, value: &str, default: u32, min: u32, max:
             "compaction retry configuration was outside its supported range"
         );
     }
-    normalized
+    Ok(normalized)
 }
 
 /// A strategy for a table whose storage is already ordered.
@@ -1187,21 +1215,82 @@ mod tests {
     }
 
     #[test]
-    fn compaction_backoff_config_invalid_values_use_defaults() {
+    fn compaction_backoff_config_invalid_values_are_errors_naming_the_variable() {
+        let err =
+            duration_from_value("FERROSA_X_MS", Some("broken"), 1_000, 1, 60_000).unwrap_err();
+        assert!(err.contains("FERROSA_X_MS"), "{err}");
+        let err = positive_u32_from_value("FERROSA_X_N", Some("broken"), 3, 1, 100).unwrap_err();
+        assert!(err.contains("FERROSA_X_N"), "{err}");
         assert_eq!(
-            duration_from_value("test", "broken", 1_000, 1, 60_000),
-            std::time::Duration::from_millis(1_000)
+            duration_from_value("X", None, 1_000, 1, 60_000),
+            Ok(std::time::Duration::from_millis(1_000))
         );
-        assert_eq!(positive_u32_from_value("test", "broken", 3, 1, 100), 3);
+        assert_eq!(positive_u32_from_value("X", Some(""), 3, 1, 100), Ok(3));
     }
 
     #[test]
     fn compaction_backoff_config_normalizes_out_of_range_values() {
         assert_eq!(
-            duration_from_value("test", "0", 1_000, 10, 60_000),
-            std::time::Duration::from_millis(10)
+            duration_from_value("test", Some("0"), 1_000, 10, 60_000),
+            Ok(std::time::Duration::from_millis(10))
         );
-        assert_eq!(positive_u32_from_value("test", "0", 3, 1, 100), 1);
-        assert_eq!(positive_u32_from_value("test", "200", 3, 1, 100), 100);
+        assert_eq!(positive_u32_from_value("test", Some("0"), 3, 1, 100), Ok(1));
+        assert_eq!(
+            positive_u32_from_value("test", Some("200"), 3, 1, 100),
+            Ok(100)
+        );
+    }
+
+    fn resolve_compaction(pairs: &[(&str, &str)]) -> Result<CompactionConfig, String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        CompactionConfig::resolve(PathBuf::from("/tmp/x"), &|name| Ok(map.get(name).cloned()))
+    }
+
+    #[test]
+    fn compaction_config_keeps_its_defaults_when_nothing_is_set() {
+        let c = resolve_compaction(&[]).unwrap();
+        assert_eq!((c.min_threshold, c.max_threshold), (4, 32));
+        assert_eq!(c.max_compaction_bytes, 512 * 1024 * 1024);
+        assert_eq!((c.bucket_low, c.bucket_high), (0.5, 1.5));
+        assert_eq!(c.retry_backoff_initial, std::time::Duration::from_secs(1));
+        assert_eq!(c.retry_backoff_max, std::time::Duration::from_secs(60));
+        assert_eq!(c.retry_digest_failure_limit, 3);
+    }
+
+    #[test]
+    fn compaction_config_takes_each_variable() {
+        let c = resolve_compaction(&[
+            ("FERROSA_COMPACTION_MIN_THRESHOLD", "6"),
+            ("FERROSA_COMPACTION_MAX_THRESHOLD", "20"),
+            ("FERROSA_COMPACTION_MAX_BYTES", "4096"),
+            ("FERROSA_COMPACTION_BUCKET_LOW", "0.25"),
+            ("FERROSA_COMPACTION_BUCKET_HIGH", "2.5"),
+        ])
+        .unwrap();
+        assert_eq!((c.min_threshold, c.max_threshold), (6, 20));
+        assert_eq!(c.max_compaction_bytes, 4096);
+        assert_eq!((c.bucket_low, c.bucket_high), (0.25, 2.5));
+    }
+
+    #[test]
+    fn a_malformed_compaction_variable_is_an_error_not_the_default() {
+        for name in [
+            "FERROSA_COMPACTION_MIN_THRESHOLD",
+            "FERROSA_COMPACTION_MAX_THRESHOLD",
+            "FERROSA_COMPACTION_MAX_BYTES",
+            "FERROSA_COMPACTION_BUCKET_LOW",
+            "FERROSA_COMPACTION_BUCKET_HIGH",
+            "FERROSA_COMPACTION_RETRY_BACKOFF_INITIAL_MS",
+            "FERROSA_COMPACTION_RETRY_BACKOFF_MAX_MS",
+            "FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT",
+        ] {
+            for bad in ["lots", "-1", "NaN"] {
+                let err = resolve_compaction(&[(name, bad)]).unwrap_err();
+                assert!(err.contains(name), "{name}={bad}: {err}");
+            }
+        }
     }
 }

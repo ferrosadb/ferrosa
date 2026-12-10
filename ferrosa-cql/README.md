@@ -599,3 +599,16 @@ A no-LIMIT `fts_score()` query materializes the complete scored match set;
 key-only no-LIMIT queries keep the bounded streaming path. `fts_score()` is
 rejected without an `fts_match` predicate. The parser does not accept
 `SELECT *, fts_score(...)`; project columns explicitly.
+
+## Socket tunables
+
+`tunables.rs` resolves the client-socket numbers once from the environment.
+The server TOML sets them under `[cql]`, and a value that is set but malformed
+aborts startup naming the variable (`tunables::validate_env`).
+
+| TOML key | Environment variable | Default | Controls |
+|---|---|---|---|
+| `write_batch_max_responses` | `FERROSA_CQL_WRITE_BATCH_MAX_RESPONSES` | 64 | responses per socket write (`1..=4096`) |
+| `write_batch_max_bytes` | `FERROSA_CQL_WRITE_BATCH_MAX_BYTES` | 65536 | bytes buffered before a write (`1024..=67108864`) |
+| `read_chunk_bytes` | `FERROSA_CQL_READ_CHUNK_BYTES` | 32768 | room a read buffer is refilled to (`1024..=16777216`) |
+| `min_read_room_bytes` | `FERROSA_CQL_MIN_READ_ROOM_BYTES` | a quarter of the chunk | least room offered to a read (at most the chunk) |

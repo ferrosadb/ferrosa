@@ -562,17 +562,56 @@ pub const INDEX_BUFFER_MAX_BYTES_ENV: &str = "FERROSA_SSTABLE_INDEX_BUFFER_MAX_B
 
 /// The resolved index-mapping ceiling, read at open time so an operator can
 /// retune it without a rebuild.
-fn index_mmap_max_bytes() -> u64 {
+///
+/// A malformed value is an error naming the variable, not the default: a typo
+/// must not leave an index ceiling the operator believes they changed.
+fn index_mmap_max_bytes() -> Result<u64> {
+    let raw = ferrosa_common::tunable::env_text(INDEX_MMAP_MAX_BYTES_ENV)
+        .map_err(ferrosa_common::Error::InvalidData)?;
     index_mmap_limit_from_value(
-        std::env::var(INDEX_MMAP_MAX_BYTES_ENV).ok().as_deref(),
+        raw.as_deref(),
         crate::index_memory::effective_memory_bytes(),
+    )
+    .map_err(ferrosa_common::Error::InvalidData)
+}
+
+fn index_mmap_limit_from_value(
+    value: Option<&str>,
+    effective_memory_bytes: u64,
+) -> std::result::Result<u64, String> {
+    ferrosa_common::tunable::resolve_num_in(
+        INDEX_MMAP_MAX_BYTES_ENV,
+        value,
+        effective_memory_bytes / 2,
+        0,
+        u64::MAX,
     )
 }
 
-fn index_mmap_limit_from_value(value: Option<&str>, effective_memory_bytes: u64) -> u64 {
-    value
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(effective_memory_bytes / 2)
+fn index_buffer_limit_from_value(value: Option<&str>) -> std::result::Result<u64, String> {
+    ferrosa_common::tunable::resolve_num_in(
+        INDEX_BUFFER_MAX_BYTES_ENV,
+        value,
+        DEFAULT_INDEX_BUFFER_MAX_BYTES,
+        0,
+        u64::MAX,
+    )
+}
+
+/// Check both index ceilings in the environment. Called once at startup so a
+/// typo is a clean error rather than a failed index open.
+///
+/// # Errors
+/// A variable is set but malformed; the message names it.
+pub fn validate_index_env() -> std::result::Result<(), String> {
+    let mmap = ferrosa_common::tunable::env_text(INDEX_MMAP_MAX_BYTES_ENV)?;
+    index_mmap_limit_from_value(
+        mmap.as_deref(),
+        crate::index_memory::effective_memory_bytes(),
+    )?;
+    let buffer = ferrosa_common::tunable::env_text(INDEX_BUFFER_MAX_BYTES_ENV)?;
+    index_buffer_limit_from_value(buffer.as_deref())?;
+    Ok(())
 }
 
 /// Whether `path` names an index component this crate maps when it is small
@@ -640,21 +679,21 @@ impl FileReadAt {
             return Self::open_with_cache(path, global_fd_cache());
         }
 
-        Self::open_index_with_max_bytes(&path, index_mmap_max_bytes())
+        Self::open_index_with_max_bytes(&path, index_mmap_max_bytes()?)
     }
 
     /// Open an immutable index for recovery or integrity validation without
     /// copying the entire component into a heap buffer. Mapping still honors
     /// the configured limit and falls back to bounded positional reads.
     pub fn open_index_for_validation(path: &Path) -> Result<Self> {
-        Self::open_index_with_policy(path, index_mmap_max_bytes(), 0)
+        Self::open_index_with_policy(path, index_mmap_max_bytes()?, 0)
     }
 
     fn open_index_with_max_bytes(path: &Path, max_bytes: u64) -> Result<Self> {
-        let buffer_max_bytes = std::env::var(INDEX_BUFFER_MAX_BYTES_ENV)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(DEFAULT_INDEX_BUFFER_MAX_BYTES);
+        let raw = ferrosa_common::tunable::env_text(INDEX_BUFFER_MAX_BYTES_ENV)
+            .map_err(ferrosa_common::Error::InvalidData)?;
+        let buffer_max_bytes = index_buffer_limit_from_value(raw.as_deref())
+            .map_err(ferrosa_common::Error::InvalidData)?;
         Self::open_index_with_policy(path, max_bytes, buffer_max_bytes)
     }
 
@@ -2037,13 +2076,29 @@ mod index_policy_tests {
     #[test]
     fn index_policy_default_is_half_effective_memory_and_override_is_exact() {
         let memory = 128 * 1024 * 1024;
-        assert_eq!(index_mmap_limit_from_value(None, memory), memory / 2);
+        assert_eq!(index_mmap_limit_from_value(None, memory), Ok(memory / 2));
         assert_eq!(
-            index_mmap_limit_from_value(Some("invalid"), memory),
-            memory / 2
+            index_mmap_limit_from_value(Some(""), memory),
+            Ok(memory / 2)
         );
-        assert_eq!(index_mmap_limit_from_value(Some("4096"), memory), 4096);
-        assert_eq!(index_mmap_limit_from_value(Some("0"), memory), 0);
+        assert_eq!(index_mmap_limit_from_value(Some("4096"), memory), Ok(4096));
+        assert_eq!(index_mmap_limit_from_value(Some("0"), memory), Ok(0));
+    }
+
+    #[test]
+    fn a_malformed_index_ceiling_is_an_error_naming_the_variable() {
+        for bad in ["invalid", "-1", "1.5", "16MiB"] {
+            let err = index_mmap_limit_from_value(Some(bad), 1 << 27).unwrap_err();
+            assert!(err.contains(INDEX_MMAP_MAX_BYTES_ENV), "{bad}: {err}");
+            let err = index_buffer_limit_from_value(Some(bad)).unwrap_err();
+            assert!(err.contains(INDEX_BUFFER_MAX_BYTES_ENV), "{bad}: {err}");
+        }
+        assert_eq!(index_buffer_limit_from_value(None), Ok(16 * 1024 * 1024));
+        assert_eq!(index_buffer_limit_from_value(Some("0")), Ok(0));
+        assert_eq!(
+            index_buffer_limit_from_value(Some("1048576")),
+            Ok(1_048_576)
+        );
     }
 
     #[test]
@@ -2051,7 +2106,7 @@ mod index_policy_tests {
         let directory = tempfile::tempdir().unwrap();
         let length = 32 * 1024 * 1024;
         let path = sparse_index(directory.path(), length);
-        let limit = index_mmap_limit_from_value(None, 128 * 1024 * 1024);
+        let limit = index_mmap_limit_from_value(None, 128 * 1024 * 1024).unwrap();
         let reader = FileReadAt::open_index_with_max_bytes(&path, limit).unwrap();
         let mut first_scratch = [0; 8];
         let mut second_scratch = [0; 8];

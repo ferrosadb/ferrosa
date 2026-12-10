@@ -61,6 +61,7 @@ pub mod restore;
 pub mod row_watermark;
 pub mod rrd;
 pub(crate) mod runtime_tuning;
+pub use runtime_tuning::validate_env as validate_tunable_env;
 pub mod schema_snapshot;
 pub mod self_heal;
 pub mod size_units;

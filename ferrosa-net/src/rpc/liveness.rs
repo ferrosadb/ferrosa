@@ -41,13 +41,14 @@ pub const UNACKED_SEND_DEADLINE: Duration = Duration::from_secs(30);
 /// caller logs it, because without the option a silent peer is not detected.
 pub(crate) fn arm_dead_peer_detection(stream: &TcpStream) -> io::Result<()> {
     let socket = SockRef::from(stream);
+    let tunables = crate::tunables::net_tunables();
     let keepalive = TcpKeepalive::new()
-        .with_time(KEEPALIVE_IDLE)
-        .with_interval(KEEPALIVE_INTERVAL)
-        .with_retries(KEEPALIVE_PROBES);
+        .with_time(tunables.keepalive_idle)
+        .with_interval(tunables.keepalive_interval)
+        .with_retries(tunables.keepalive_probes);
     socket.set_tcp_keepalive(&keepalive)?;
     #[cfg(target_os = "linux")]
-    socket.set_tcp_user_timeout(Some(UNACKED_SEND_DEADLINE))?;
+    socket.set_tcp_user_timeout(Some(tunables.unacked_send_deadline))?;
     Ok(())
 }
 
