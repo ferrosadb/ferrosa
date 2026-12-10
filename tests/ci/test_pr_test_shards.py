@@ -28,7 +28,7 @@ NEXTEST_CONFIG = (REPO_ROOT / ".config" / "nextest.toml").read_text(encoding="ut
 ALIASES = {
     "Format": ("format-required-check", {"fmt"}),
     "Clippy": ("clippy-required-check", {"clippy", "criterion-regression"}),
-    "Test + Coverage": ("test-coverage-required-check", {"tests"}),
+    "Test + Coverage": ("test-coverage-required-check", {"tests", "coverage"}),
     "Cluster integration tests": ("integration-required-check", {"integration"}),
 }
 

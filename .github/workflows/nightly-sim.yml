@@ -15,9 +15,9 @@ env:
   RUST_BACKTRACE: 1
   CARGO_INCREMENTAL: "0"
 
+# `issues: write` belongs to the `alert` job alone (scheduled-failure-alert.yml).
 permissions:
   contents: read
-  issues: write
 
 jobs:
   sim-100k:
@@ -61,29 +61,6 @@ jobs:
             bootstrap.log
           retention-days: 30
 
-      - name: File issue on failure
-        if: failure()
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const fs = require('fs');
-            let body = '## Nightly sim sweep failed\n\n';
-            for (const f of ['sim-output.log', 'refinement.log', 'bootstrap.log']) {
-              if (fs.existsSync(f)) {
-                const txt = fs.readFileSync(f, 'utf8').slice(-2000);
-                body += '### ' + f + '\n```\n' + txt + '\n```\n';
-              }
-            }
-            body += '\n[Workflow run](' + context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ')\n';
-            await github.rest.issues.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              title: 'Nightly sim sweep failed (' + new Date().toISOString().slice(0, 10) + ')',
-              body,
-              labels: ['bug', 'testing', 'sprint-5']
-            });
-
   # A failed or cancelled scheduled run opens (or comments on) this workflow's
   # `scheduled-failure` issue. See scheduled-failure-alert.yml.
   alert:
@@ -95,3 +72,6 @@ jobs:
     uses: ./.github/workflows/scheduled-failure-alert.yml
     with:
       needs-json: ${{ toJSON(needs) }}
+      labels: bug,testing
+      log-artifact: sim-logs
+      details: The ferrosa-sim 100K-seed sweep failed. The logs below are from the run's `sim-logs` artifact.
