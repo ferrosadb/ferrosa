@@ -418,6 +418,19 @@ exclusive ownership. Payloads remain shared immutable Arcs; no whole-map clone
 or cache-writer mutex participates in admission. Direct mapping changes collision
 behavior relative to LRU; measure workload hit rates before throughput claims.
 
+## Point-read probe cost (2026-12-10)
+
+A point read (`get_partition`, `get_partition_limited_rows`,
+`get_partition_limited_rows_from`) asks Data.db for its length once per reader,
+on the first point read, and reuses it: a published Data.db is immutable, so
+one `fstat` per read bought nothing. Every chunk extent is still bounds-checked
+against that length. A point read that fails forgets the length, so the next
+one measures the file again; a Data.db that was cut short and then restored in
+place is therefore read correctly again, and a persistently cut file reports
+the same error a freshly opened reader reports from the second failing read on
+(the first reports a short read). Scans, iterators and `get_clustering_row`
+still ask the file each time they build a data source.
+
 ## Native data cache (2026-12-05)
 
 The shared data cache uses lazily mapped reusable arenas, bounded sampled-LRU
