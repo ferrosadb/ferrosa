@@ -40,7 +40,7 @@ pub mod marshal;
 pub mod partition_index;
 pub mod pump;
 pub mod reader;
-mod resident_cache;
+pub mod resident_cache;
 pub use resident_cache::render_data_cache_metrics;
 #[cfg(feature = "test-support")]
 pub use resident_cache::ResidentCacheProbe;

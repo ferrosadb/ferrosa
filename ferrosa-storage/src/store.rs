@@ -1175,6 +1175,10 @@ pub struct TableStore<F: FlushTarget> {
     /// Disable all immutable deletion memos permanently before quarantine or
     /// recovery; old and current views then use the original uncached probe.
     table_deletion_memo_enabled: std::sync::atomic::AtomicBool,
+    /// Per-table switch for pre-publication warming, on by default; the
+    /// process-wide `FERROSA_SSTABLE_WARM*` settings still apply. Off lets a
+    /// caller (tests of cold reads) keep new generations cold.
+    sstable_warm_enabled: std::sync::atomic::AtomicBool,
     /// Partitions a flush found changed in its frozen memtable after the
     /// snapshot. The sealed write gate makes this impossible; non-zero means
     /// admission is broken (see `TableStore::write`).
@@ -4098,6 +4102,7 @@ impl<F: FlushTarget> TableStore<F> {
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
             point_read: PointReadStats::new(),
             table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
+            sstable_warm_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool: Arc::new(crate::reader_pool::ReaderPool::new(
@@ -4207,6 +4212,52 @@ impl<F: FlushTarget> TableStore<F> {
         self.reader_pool.insert_arc(self.pool_key(desc), reader);
         // The generation's object exists now: stop failing it fast.
         self.missing_sstables.forget(&desc.gen);
+    }
+
+    /// Turn pre-publication warming of this table's new generations on or off
+    /// (on by default). Tests of cold reads turn it off.
+    pub fn set_sstable_warm_enabled(&self, enabled: bool) {
+        self.sstable_warm_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// [`Self::seed_reader`] for a generation this node just wrote (flush or
+    /// compaction), first warming its data chunks into the resident cache
+    /// (t_2aa63e9e step 4). It runs before the caller's view install, so the
+    /// generation is warm before any read can reach it: its files were
+    /// written with O_DIRECT and are in no cache. Rate-capped, pausing for
+    /// foreground misses, skipped when the file does not fit
+    /// (`FERROSA_SSTABLE_WARM*`). This delays the install by the warm time
+    /// (bounded by `FERROSA_SSTABLE_WARM_MAX_MILLIS`); the generations it
+    /// replaces keep serving meanwhile.
+    fn seed_new_reader(&self, desc: &SstableDescriptor, reader: Arc<SSTableReader<F::Reader>>) {
+        use ferrosa_sstable::resident_cache::{warm_config, WarmOutcome};
+        let config = warm_config();
+        let table_on = self
+            .sstable_warm_enabled
+            .load(std::sync::atomic::Ordering::Acquire);
+        if config.enabled && table_on {
+            let report = reader.warm_resident_cache(&config);
+            match &report.outcome {
+                WarmOutcome::Complete => tracing::debug!(
+                    gen = %desc.gen,
+                    chunks = report.chunks,
+                    elapsed_ms = report.elapsed.as_millis() as u64,
+                    "new SSTable warmed before publication"
+                ),
+                WarmOutcome::Disabled | WarmOutcome::NotCacheable => {}
+                outcome => tracing::warn!(
+                    gen = %desc.gen,
+                    ?outcome,
+                    warmed = report.warmed_chunks,
+                    chunks = report.chunks,
+                    elapsed_ms = report.elapsed.as_millis() as u64,
+                    "new SSTable published without being fully warmed \
+                     (ferrosa_sstable_data_cache_warm_skipped_total / warm_incomplete_total)"
+                ),
+            }
+        }
+        self.seed_reader(desc, reader);
     }
 
     /// Create a `TableStore` with an initial set of SSTable readers already loaded.
@@ -4344,6 +4395,7 @@ impl<F: FlushTarget> TableStore<F> {
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
             point_read: PointReadStats::new(),
             table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
+            sstable_warm_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool,
@@ -4442,6 +4494,7 @@ impl<F: FlushTarget> TableStore<F> {
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
             point_read: PointReadStats::new(),
             table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
+            sstable_warm_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool,
@@ -7153,7 +7206,7 @@ impl<F: FlushTarget> TableStore<F> {
         // cache hit, then store only the descriptor in the view.
         let new_desc =
             SstableDescriptor::from_reader(format!("{gen}"), flush_dir.clone(), &new_reader);
-        self.seed_reader(&new_desc, new_reader);
+        self.seed_new_reader(&new_desc, new_reader);
         let new_sidecar_map = Arc::new(sidecar_map);
 
         // Once the SSTable reader is installed, the flushed memtable must leave
@@ -7263,7 +7316,7 @@ impl<F: FlushTarget> TableStore<F> {
             partitions.len() as u64,
         );
         let reader = Arc::new(reader);
-        self.seed_reader(&desc, Arc::clone(&reader));
+        self.seed_new_reader(&desc, Arc::clone(&reader));
 
         // Publish this generation before the next one is written, so a crash
         // between two leaves the completed ones in the view AND on disk, and a
@@ -7615,7 +7668,7 @@ impl<F: FlushTarget> TableStore<F> {
         let mut shard_ids = Vec::with_capacity(published.len());
         for (gen, reader) in &published {
             let desc = SstableDescriptor::from_reader(format!("{gen}"), flush_dir.clone(), reader);
-            self.seed_reader(&desc, Arc::clone(reader));
+            self.seed_new_reader(&desc, Arc::clone(reader));
             shard_sstables.push(desc);
             shard_ids.push((format!("{gen}"), flush_dir.clone()));
         }
@@ -11827,7 +11880,7 @@ impl<F: FlushTarget> TableStore<F> {
         // Build the descriptor for the compacted output and seed its reader
         // into the pool once; the view swap below may derive more than once.
         let out_desc = SstableDescriptor::from_reader(output_id.clone(), output_path.clone(), &add);
-        self.seed_reader(&out_desc, add);
+        self.seed_new_reader(&out_desc, add);
         let output_sidecars = Arc::new(output_sidecars);
         let input_id_set: std::collections::HashSet<&str> =
             input_ids.iter().map(|(id, _)| id.as_str()).collect();
@@ -18881,6 +18934,102 @@ mod tests {
             let path = entry.unwrap().path();
             assert_eq!(path, dir.path().join(".sstable-staging"));
             assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+        }
+    }
+
+    /// t_2aa63e9e step 4: a flushed generation's data chunks are in the
+    /// resident cache before the view install makes it readable, so its first
+    /// reads do not each miss to the device (its files were written O_DIRECT).
+    #[test]
+    fn a_flushed_generation_is_warm_before_it_serves_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TableStore::new(
+            test_schema(),
+            crate::flush::FileFlushTarget::new_starting_at(dir.path().to_path_buf()).unwrap(),
+            WriteOptions::default(),
+        );
+        let value = vec![0x5a_u8; 512];
+        for i in 0..2_000 {
+            store
+                .write(
+                    &make_key(&format!("warm{i:05}")),
+                    Arc::new(make_row(&value, 10)),
+                )
+                .unwrap();
+        }
+        store.flush().unwrap();
+        let view = store.view.load();
+        assert!(!view.sstables.is_empty());
+        let mut all = 0;
+        for desc in view.sstables.iter() {
+            let reader = store.open_reader(desc).unwrap();
+            let (resident, total) = reader.resident_data_chunks();
+            assert_eq!(
+                resident, total,
+                "generation {} was published cold",
+                desc.gen
+            );
+            all += total;
+        }
+        assert!(
+            all >= 4,
+            "the test needs multi-chunk SSTables, got {all} chunks"
+        );
+    }
+
+    /// Stricter: a reader watching the view during the flush finds every new
+    /// generation fully resident the moment it first appears, so warming
+    /// happened before the install, not after.
+    #[test]
+    fn a_new_generation_is_already_warm_when_it_first_appears_in_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TableStore::new(
+            test_schema(),
+            crate::flush::FileFlushTarget::new_starting_at(dir.path().to_path_buf()).unwrap(),
+            WriteOptions::default(),
+        );
+        let value = vec![0x33_u8; 512];
+        for i in 0..2_000 {
+            store
+                .write(
+                    &make_key(&format!("seen{i:05}")),
+                    Arc::new(make_row(&value, 10)),
+                )
+                .unwrap();
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let seen = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut seen: Vec<(String, usize, usize)> = Vec::new();
+                let deadline = Instant::now() + std::time::Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    let finished = done.load(std::sync::atomic::Ordering::Acquire);
+                    for desc in store.view.load().sstables.iter() {
+                        if seen.iter().any(|(gen, _, _)| *gen == desc.gen) {
+                            continue;
+                        }
+                        let (resident, total) =
+                            store.open_reader(desc).unwrap().resident_data_chunks();
+                        seen.push((desc.gen.clone(), resident, total));
+                    }
+                    if finished {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                seen
+            });
+            store.flush().unwrap();
+            done.store(true, std::sync::atomic::Ordering::Release);
+            watcher.join().unwrap()
+        });
+        assert!(!seen.is_empty(), "the watcher saw no generation");
+        for (gen, resident, total) in &seen {
+            assert!(*total > 0, "generation {gen} has no cacheable chunks");
+            assert_eq!(
+                resident, total,
+                "generation {gen} appeared in the view cold"
+            );
         }
     }
 

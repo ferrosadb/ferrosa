@@ -218,6 +218,8 @@ fn warm_sstable_reads_complete_inline_and_equal_the_blocking_read() {
 fn a_cold_chunk_refuses_then_completes_once_the_blocking_read_loaded_it() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine(dir.path());
+    // The subject is a cold chunk: keep the new generation out of the cache.
+    engine.set_sstable_warm_enabled(&table(), false).unwrap();
     write(&engine, 1, b"value", 1000);
     engine.flush(&table()).expect("flush");
     let before = blame(&engine);

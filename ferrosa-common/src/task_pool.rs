@@ -51,8 +51,10 @@
 //!
 //! # Observability
 //!
-//! Each pool counts the callers that had to wait (`waits_total`), the callers
-//! waiting now (`waiting`) and the jobs holding a permit (`in_flight`); see
+//! Each pool counts the callers that had to wait (`waits_total`), the time
+//! they waited (`wait_nanos_total`, and the worst single wait
+//! `wait_nanos_max`), the callers waiting now (`waiting`) and the jobs holding
+//! a permit (`in_flight`); see
 //! [`TaskPool::blocking_stats`] and [`blocking_pool_stats`]. Saturation is
 //! logged on its EDGES: one `warn!` when a caller first has to wait, one
 //! `info!` when the last waiter is admitted — not a line per wait.
@@ -242,6 +244,11 @@ pub struct BlockingPoolStats {
     pub waiting: usize,
     /// Callers that ever had to wait for a permit.
     pub waits_total: u64,
+    /// Nanoseconds callers spent waiting for a permit, summed. With
+    /// `waits_total` this attributes latency to admission (t_2aa63e9e).
+    pub wait_nanos_total: u64,
+    /// The longest single wait for a permit since start, in nanoseconds.
+    pub wait_nanos_max: u64,
     /// True between a saturation edge and the matching recovery edge.
     pub saturated: bool,
 }
@@ -495,6 +502,8 @@ struct Admission {
     capacity: usize,
     semaphore: Arc<Semaphore>,
     waits_total: AtomicU64,
+    wait_nanos_total: AtomicU64,
+    wait_nanos_max: AtomicU64,
     waiting: AtomicUsize,
     saturated: AtomicBool,
 }
@@ -506,6 +515,8 @@ impl Admission {
             capacity: capacity.get(),
             semaphore: Arc::new(Semaphore::new(capacity.get())),
             waits_total: AtomicU64::new(0),
+            wait_nanos_total: AtomicU64::new(0),
+            wait_nanos_max: AtomicU64::new(0),
             waiting: AtomicUsize::new(0),
             saturated: AtomicBool::new(false),
         }
@@ -542,6 +553,8 @@ impl Admission {
                 .saturating_sub(self.semaphore.available_permits()),
             waiting: self.waiting.load(Ordering::Acquire),
             waits_total: self.waits_total.load(Ordering::Relaxed),
+            wait_nanos_total: self.wait_nanos_total.load(Ordering::Relaxed),
+            wait_nanos_max: self.wait_nanos_max.load(Ordering::Relaxed),
             saturated: self.saturated.load(Ordering::Acquire),
         }
     }
@@ -550,6 +563,7 @@ impl Admission {
 /// A caller waiting for a permit. Records the saturation and recovery edges.
 struct Waiter<'a> {
     admission: &'a Admission,
+    started: std::time::Instant,
 }
 
 impl<'a> Waiter<'a> {
@@ -563,13 +577,24 @@ impl<'a> Waiter<'a> {
                 "blocking pool saturated; callers now wait for admission"
             );
         }
-        Self { admission }
+        Self {
+            admission,
+            started: std::time::Instant::now(),
+        }
     }
 }
 
 impl Drop for Waiter<'_> {
     fn drop(&mut self) {
         let admission = self.admission;
+        // A cancelled wait is counted too: it was time the caller spent here.
+        let waited = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        admission
+            .wait_nanos_total
+            .fetch_add(waited, Ordering::Relaxed);
+        admission
+            .wait_nanos_max
+            .fetch_max(waited, Ordering::Relaxed);
         let was = admission.waiting.fetch_sub(1, Ordering::AcqRel);
         if was == 1 && admission.saturated.swap(false, Ordering::AcqRel) {
             tracing::info!(
@@ -653,6 +678,58 @@ mod tests {
         let stats = pool.blocking_stats();
         assert_eq!((stats.in_flight, stats.waiting), (0, 0), "{stats:?}");
         assert!(!stats.saturated, "recovery edge not recorded: {stats:?}");
+    }
+
+    /// t_2aa63e9e: a wait COUNT cannot attribute p99. The time callers spent
+    /// waiting for admission, total and worst single wait, is kept per pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admission_wait_time_is_measured_total_and_max() {
+        const POOL: &str = "test-wait-seconds";
+        configure_blocking_capacity(POOL, nz(1)).expect("fresh pool");
+        let pool = TaskPool::current(POOL);
+        let (release_tx, release_rx) = crossbeam_channel::unbounded::<()>();
+        let holder = pool
+            .spawn_blocking(move || release_rx.recv().expect("release sender alive"))
+            .await;
+        let waiter = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.spawn_blocking(|| ()).await.await })
+        };
+        wait_for("one caller to wait", || pool.blocking_stats().waiting == 1).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        release_tx.send(()).expect("holder alive");
+        holder.await.expect("holder job");
+        waiter.await.expect("waiter task").expect("waiter job");
+
+        let stats = pool.blocking_stats();
+        assert_eq!(stats.waits_total, 1, "{stats:?}");
+        assert!(
+            stats.wait_nanos_total >= 150_000_000,
+            "the 150 ms wait must be counted: {stats:?}"
+        );
+        assert!(stats.wait_nanos_max >= 150_000_000, "{stats:?}");
+        assert!(stats.wait_nanos_max <= stats.wait_nanos_total, "{stats:?}");
+    }
+
+    /// Negative control: a caller admitted at once adds no wait time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_immediate_admission_adds_no_wait_time() {
+        const POOL: &str = "test-wait-seconds-none";
+        configure_blocking_capacity(POOL, nz(4)).expect("fresh pool");
+        let pool = TaskPool::current(POOL);
+        for _ in 0..8 {
+            pool.spawn_blocking(|| ()).await.await.expect("job");
+        }
+        let stats = pool.blocking_stats();
+        assert_eq!(
+            (
+                stats.waits_total,
+                stats.wait_nanos_total,
+                stats.wait_nanos_max
+            ),
+            (0, 0, 0),
+            "{stats:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

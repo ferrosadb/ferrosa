@@ -189,6 +189,26 @@ skips the opt-in) keeps working.
    trailers for a compressed table, raw bytes for an uncompressed one —
    matching Cassandra's contract. `CRC.db`'s chunk size is the table's
    `WriteOptions.chunk_size`, independent of any compression chunking.
+7. **One device read per chunk at a time (t_2aa63e9e).** A resident-cache
+   miss joins the reader's flight table (`resident_cache/flight.rs`): the
+   first caller leads the load, the rest wait and get its bytes or its error.
+   A leader that unwinds abandons the flight and one follower takes over. No
+   lock spans the device read. Optional merging of adjacent misses
+   (`read_coalesce_max_span_bytes`, `_max_gap_bytes`, `_window_micros`) and
+   read-ahead (`read_ahead_chunks`) read one span and decode and publish each
+   chunk on its own; both are off by default (see the README for the
+   measurement). Waiters per load are capped (`read_coalesce_max_waiters`);
+   overflow reads uncached and is counted.
+8. **A new SSTable is warm before it serves (t_2aa63e9e step 4).**
+   `SSTableReader::warm_resident_cache` loads every data chunk into the
+   resident cache in 1 MiB reads through the same flight table, published
+   speculative. It is rate-capped (`FERROSA_SSTABLE_WARM_RATE_MB_S`), waits
+   while any foreground miss is loading, skips a file larger than
+   `FERROSA_SSTABLE_WARM_MAX_BYTES` or than the cache's free room (never
+   evicts to warm), and stops at `FERROSA_SSTABLE_WARM_MAX_MILLIS`, a refused
+   admission or a failed read. Every skip and stop is returned and counted;
+   `ferrosa-storage` calls it before the view install of a flushed or
+   compacted generation.
 
 ## Compression into caller-owned buffers (T-036)
 

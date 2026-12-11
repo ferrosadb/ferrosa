@@ -12339,6 +12339,23 @@ impl StorageEngine {
     /// After flushing, checks if compaction is needed and submits tasks
     /// to the compaction executor. For pinned tables, S3 upload is skipped
     /// and max_bytes eviction is enforced if configured.
+    /// Turn pre-publication warming of `table_id`'s new SSTables on or off
+    /// (on by default, subject to `FERROSA_SSTABLE_WARM*`). Tests that need a
+    /// just-flushed generation to be cold turn it off.
+    ///
+    /// # Errors
+    /// The table is not registered.
+    pub fn set_sstable_warm_enabled(
+        &self,
+        table_id: &TableId,
+        enabled: bool,
+    ) -> ferrosa_common::Result<()> {
+        self.require_table(table_id)?
+            .store
+            .set_sstable_warm_enabled(enabled);
+        Ok(())
+    }
+
     pub fn flush(&self, table_id: &TableId) -> ferrosa_common::Result<()> {
         #[cfg(test)]
         RECOVERY_FLUSH_HOOK.with(|hook| {
@@ -26074,6 +26091,9 @@ mod tests {
         let engine = StorageEngine::new(config, None).unwrap();
         engine.register_table(test_schema()).unwrap();
         let tid = table_id();
+        // The subject is a scan that must re-open a retired Data.db; a warm
+        // resident cache would serve it without touching the file.
+        engine.set_sstable_warm_enabled(&tid, false).unwrap();
 
         // Two SSTables big enough that each Data.db spans many read chunks.
         let value = vec![b'v'; 200];
@@ -31770,6 +31790,9 @@ mod tests {
         };
         engine.register_table(schema).unwrap();
         let tid = TableId::new("test_ks", "resilience");
+        // The subject is on-disk corruption; a warm cache would serve the
+        // bytes as written without reading the damaged file.
+        engine.set_sstable_warm_enabled(&tid, false).unwrap();
 
         // Write and flush to SSTable
         let key = DecoratedKey::new(PartitionKey::new(1i32.to_be_bytes().to_vec()));
@@ -31836,6 +31859,9 @@ mod tests {
         };
         engine.register_table(schema).unwrap();
         let tid = TableId::new("test_ks", "zero_data");
+        // The subject is on-disk corruption; a warm cache would serve the
+        // bytes as written without reading the damaged file.
+        engine.set_sstable_warm_enabled(&tid, false).unwrap();
 
         let key = DecoratedKey::new(PartitionKey::new(1i32.to_be_bytes().to_vec()));
         let row = Row {
@@ -32087,6 +32113,9 @@ mod tests {
         };
         engine.register_table(schema).unwrap();
         let tid = TableId::new("test_ks", "survive");
+        // The subject is on-disk corruption; a warm cache would serve the
+        // bytes as written without reading the damaged file.
+        engine.set_sstable_warm_enabled(&tid, false).unwrap();
 
         // Write old data and flush
         let key_old = DecoratedKey::new(PartitionKey::new(1i32.to_be_bytes().to_vec()));

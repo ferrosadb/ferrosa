@@ -33,8 +33,24 @@ The coordinator's own replica point read also runs inline when storage can
 finish it from memory (`read_local_partition` in `src/coordinator/read.rs`, over
 `StorageEngine::try_read_inline`): memtables, pooled SSTable readers,
 memory-held indexes and cached data chunks, within a work budget. Otherwise
-storage stops before the step that could wait and the same read goes to the
-`coordinator-local-read` blocking pool, as every local read did before.
+storage stops before the step that could wait and the read is handed off to
+one of two blocking pools, so a read that needs the disk blocks only itself
+(t_2aa63e9e):
+
+- refusals that need I/O (chunk not resident, file not open, index not
+  mapped, ...) go to `coordinator-local-read-io`
+  (`storage.read_io_pool_threads`, default 32), which runs the full read;
+- refusals that need only CPU (busy memtable partition, inline budget used
+  up) go to `coordinator-local-read-cpu` (`storage.read_cpu_pool_threads`,
+  default cores, at least 2). There the read runs resident-only with no budget
+  and waits for memtable locks (`try_read_off_worker`), so it never queues
+  behind disk reads. If it then finds it needs the disk, it moves to the I/O
+  pool, counted in `ferrosa_coordinator_local_read_cpu_to_io_total{reason}`.
+
+Pool waits are exported as `ferrosa_blocking_pool_wait_seconds_total` and
+`_max` per pool. Regression: `reads_stalled_on_io_do_not_delay_cpu_refused_or_resident_reads`
+(256 reads stalled on a hooked data file; a CPU-refused read and a resident
+read still finish in time; RED with one shared pool).
 `ferrosa_coordinator_local_read_inline_total` and
 `ferrosa_coordinator_local_read_handoffs_total{reason}` count the two paths;
 `ferrosa_read_scope_violations_total` counts blocking work reached inside an

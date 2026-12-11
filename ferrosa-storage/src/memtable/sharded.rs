@@ -237,10 +237,16 @@ impl Memtable for ShardedBTreeMemtable {
         let idx = self.shard_index(key);
         if ferrosa_common::read_scope::active() {
             // A resident-only read does not wait for a writer holding the shard.
-            let Some(shard) = self.shards[idx].try_read() else {
-                return Err(ferrosa_common::read_scope::refuse(
-                    ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
-                ));
+            // Off the runtime worker (CPU hand-off pool) the read waits for
+            // the writer instead of refusing again.
+            let shard = match self.shards[idx].try_read() {
+                Some(shard) => shard,
+                None if ferrosa_common::read_scope::waits_for_locks() => self.shards[idx].read(),
+                None => {
+                    return Err(ferrosa_common::read_scope::refuse(
+                        ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
+                    ))
+                }
             };
             let partition = shard.get(key).cloned();
             drop(shard);

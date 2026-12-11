@@ -180,6 +180,29 @@ pub fn local_read_handoffs_total(reason: ReadRefusal) -> u64 {
     local_read_handoff_counter(reason).load(Ordering::Relaxed)
 }
 
+/// One counter per [`ReadRefusal`]: CPU-pool reads that then needed I/O.
+static LOCAL_READ_CPU_TO_IO: [AtomicU64; ReadRefusal::ALL.len()] =
+    [const { AtomicU64::new(0) }; ReadRefusal::ALL.len()];
+
+/// A read handed to the CPU pool refused again for `reason` (an I/O reason)
+/// and moved to the I/O pool.
+pub fn inc_local_read_cpu_to_io(reason: ReadRefusal) {
+    let index = ReadRefusal::ALL
+        .iter()
+        .position(|candidate| *candidate == reason)
+        .expect("ReadRefusal::ALL lists every reason");
+    LOCAL_READ_CPU_TO_IO[index].fetch_add(1, Ordering::Relaxed);
+}
+
+/// CPU-pool reads moved to the I/O pool for `reason` so far.
+pub fn local_read_cpu_to_io_total(reason: ReadRefusal) -> u64 {
+    let index = ReadRefusal::ALL
+        .iter()
+        .position(|candidate| *candidate == reason)
+        .expect("ReadRefusal::ALL lists every reason");
+    LOCAL_READ_CPU_TO_IO[index].load(Ordering::Relaxed)
+}
+
 fn render_local_read_paths() -> String {
     let mut out = format!(
         "# HELP ferrosa_coordinator_local_read_inline_total Local replica point reads run inline on the coordinator task.\n\
@@ -194,6 +217,17 @@ fn render_local_read_paths() -> String {
             "ferrosa_coordinator_local_read_handoffs_total{{reason=\"{}\"}} {}\n",
             reason.name(),
             local_read_handoffs_total(reason),
+        ));
+    }
+    out.push_str(
+        "# HELP ferrosa_coordinator_local_read_cpu_to_io_total Reads handed to the CPU pool that then needed I/O and moved to the I/O pool, by reason.\n\
+         # TYPE ferrosa_coordinator_local_read_cpu_to_io_total counter\n",
+    );
+    for reason in ReadRefusal::ALL.into_iter().filter(|r| r.needs_io()) {
+        out.push_str(&format!(
+            "ferrosa_coordinator_local_read_cpu_to_io_total{{reason=\"{}\"}} {}\n",
+            reason.name(),
+            local_read_cpu_to_io_total(reason),
         ));
     }
     out.push_str(&format!(

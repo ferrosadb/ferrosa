@@ -404,3 +404,15 @@ reads the inline-read budget once (`FERROSA_READ_INLINE_MAX_CHUNKS`,
 `inline_read_max_sstables`, `inline_read_max_memtable_rows`; defaults 8, 32,
 1024) and `read_scope::validate_env` checks them with `FERROSA_READ_INLINE`
 (TOML `[storage] inline_read_enabled`, default true) at startup.
+
+`ReadRefusal::needs_io()` splits refusals into I/O (chunk not resident, file
+not open, index not mapped, ...) and CPU (`MemtableBusy`, `BudgetExceeded`)
+so the coordinator can hand them to separate pools. `ReadPools::configured()`
+reads their sizes (`FERROSA_READ_IO_POOL_THREADS`, default 32;
+`FERROSA_READ_CPU_POOL_THREADS`, default cores and at least 2; `1..=1024`;
+TOML `[storage] read_io_pool_threads`, `read_cpu_pool_threads`), checked by
+`validate_env`. `resident_only_off_worker()` is the scope a CPU-pool read runs
+under: still resident-only, but with no budget and allowed to wait for
+memtable locks (`waits_for_locks()`). `TaskPool` blocking stats now include
+`wait_nanos_total` and `wait_nanos_max` (cancelled waits included), exported as
+`ferrosa_blocking_pool_wait_seconds_total` / `_max`.

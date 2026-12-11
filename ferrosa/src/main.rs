@@ -306,6 +306,75 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "inline_read_max_memtable_rows",
         TunableKind::Count,
     ),
+    // Local point-read hand-off pools (t_2aa63e9e): I/O vs CPU refusals.
+    (
+        "FERROSA_READ_IO_POOL_THREADS",
+        "storage",
+        "read_io_pool_threads",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_CPU_POOL_THREADS",
+        "storage",
+        "read_cpu_pool_threads",
+        TunableKind::Count,
+    ),
+    // Chunk-load coalescing and read-ahead (ferrosa-sstable resident cache).
+    (
+        "FERROSA_READ_COALESCE_WINDOW_MICROS",
+        "storage",
+        "read_coalesce_window_micros",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_COALESCE_MAX_SPAN_BYTES",
+        "storage",
+        "read_coalesce_max_span_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_COALESCE_MAX_GAP_BYTES",
+        "storage",
+        "read_coalesce_max_gap_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_COALESCE_MAX_WAITERS",
+        "storage",
+        "read_coalesce_max_waiters",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_AHEAD_CHUNKS",
+        "storage",
+        "read_ahead_chunks",
+        TunableKind::Count,
+    ),
+    // Pre-publication warming of new SSTables (ferrosa-sstable resident cache).
+    (
+        "FERROSA_SSTABLE_WARM",
+        "storage",
+        "sstable_warm_enabled",
+        TunableKind::Flag,
+    ),
+    (
+        "FERROSA_SSTABLE_WARM_RATE_MB_S",
+        "storage",
+        "sstable_warm_rate_mb_s",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_SSTABLE_WARM_MAX_BYTES",
+        "storage",
+        "sstable_warm_max_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_SSTABLE_WARM_MAX_MILLIS",
+        "storage",
+        "sstable_warm_max_millis",
+        TunableKind::Count,
+    ),
     // SSTable index ceilings (ferrosa-sstable io).
     (
         "FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES",
@@ -549,6 +618,8 @@ fn storage_tunables_from_toml(config: &toml::Value) -> Result<Vec<(&'static str,
 fn validate_performance_tunables() -> Result<(), String> {
     ferrosa_common::read_scope::validate_env()?;
     ferrosa_sstable::io::validate_index_env()?;
+    ferrosa_sstable::resident_cache::validate_coalesce_env()?;
+    ferrosa_sstable::resident_cache::validate_warm_env()?;
     ferrosa_storage::validate_tunable_env()?;
     ferrosa_net::tunables::validate_env()?;
     ferrosa_cql::tunables::validate_env()
@@ -5251,6 +5322,83 @@ mod tests {
             "512",
             "FERROSA_READ_INLINE_MAX_MEMTABLE_ROWS",
             "512",
+        ),
+        (
+            "storage",
+            "read_io_pool_threads",
+            "48",
+            "FERROSA_READ_IO_POOL_THREADS",
+            "48",
+        ),
+        (
+            "storage",
+            "read_cpu_pool_threads",
+            "6",
+            "FERROSA_READ_CPU_POOL_THREADS",
+            "6",
+        ),
+        (
+            "storage",
+            "read_coalesce_window_micros",
+            "50",
+            "FERROSA_READ_COALESCE_WINDOW_MICROS",
+            "50",
+        ),
+        (
+            "storage",
+            "read_coalesce_max_span_bytes",
+            "131072",
+            "FERROSA_READ_COALESCE_MAX_SPAN_BYTES",
+            "131072",
+        ),
+        (
+            "storage",
+            "read_coalesce_max_gap_bytes",
+            "16384",
+            "FERROSA_READ_COALESCE_MAX_GAP_BYTES",
+            "16384",
+        ),
+        (
+            "storage",
+            "read_coalesce_max_waiters",
+            "64",
+            "FERROSA_READ_COALESCE_MAX_WAITERS",
+            "64",
+        ),
+        (
+            "storage",
+            "read_ahead_chunks",
+            "4",
+            "FERROSA_READ_AHEAD_CHUNKS",
+            "4",
+        ),
+        (
+            "storage",
+            "sstable_warm_enabled",
+            "false",
+            "FERROSA_SSTABLE_WARM",
+            "false",
+        ),
+        (
+            "storage",
+            "sstable_warm_rate_mb_s",
+            "800",
+            "FERROSA_SSTABLE_WARM_RATE_MB_S",
+            "800",
+        ),
+        (
+            "storage",
+            "sstable_warm_max_bytes",
+            "1073741824",
+            "FERROSA_SSTABLE_WARM_MAX_BYTES",
+            "1073741824",
+        ),
+        (
+            "storage",
+            "sstable_warm_max_millis",
+            "5000",
+            "FERROSA_SSTABLE_WARM_MAX_MILLIS",
+            "5000",
         ),
         (
             "storage",

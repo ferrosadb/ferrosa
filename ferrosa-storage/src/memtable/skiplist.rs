@@ -153,10 +153,16 @@ impl Memtable for SkipListMemtable {
             let Some(entry) = self.map.get(key) else {
                 return Ok(None);
             };
-            let Some(guard) = entry.value().try_read() else {
-                return Err(ferrosa_common::read_scope::refuse(
-                    ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
-                ));
+            // Off the runtime worker (CPU hand-off pool) the read waits for
+            // the writer's single row merge instead of refusing again.
+            let guard = match entry.value().try_read() {
+                Some(guard) => guard,
+                None if ferrosa_common::read_scope::waits_for_locks() => entry.value().read(),
+                None => {
+                    return Err(ferrosa_common::read_scope::refuse(
+                        ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
+                    ))
+                }
             };
             let partition = Arc::clone(&guard);
             drop(guard);
@@ -379,6 +385,38 @@ mod tests {
             partition.rows[0].cells[0].1.value.as_deref(),
             Some(b"hello".as_slice())
         );
+    }
+
+    /// t_2aa63e9e: inline, a writer-held partition lock refuses
+    /// (`memtable_busy`); on the CPU hand-off pool the same read waits for the
+    /// writer and finishes instead of refusing forever.
+    #[test]
+    fn a_busy_partition_refuses_inline_and_is_waited_for_off_the_worker() {
+        use ferrosa_common::read_scope::{self, ReadBudget, ReadRefusal};
+        let mem = Arc::new(SkipListMemtable::new());
+        let key = make_key("busy");
+        mem.put(&key, Arc::new(make_row(0, b"v", 1)), &test_schema())
+            .unwrap();
+        let entry = mem.map.get(&key).expect("written");
+        let writer = entry.value().write();
+
+        let (_, refused) = read_scope::resident_only(ReadBudget::default(), || mem.get(&key));
+        assert_eq!(refused, Some(ReadRefusal::MemtableBusy));
+
+        let reader = {
+            let mem = Arc::clone(&mem);
+            let key = key.clone();
+            std::thread::spawn(move || read_scope::resident_only_off_worker(|| mem.get(&key)))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !reader.is_finished(),
+            "the off-worker read must wait for the writer"
+        );
+        drop(writer);
+        let (result, refused) = reader.join().unwrap();
+        assert_eq!(refused, None);
+        assert!(result.unwrap().is_some());
     }
 
     #[test]
