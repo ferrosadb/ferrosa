@@ -1,7 +1,7 @@
 //! Module: Count the socket writes one CQL connection makes for its responses.
 //! Correctness: Responses ready together share a write; a lone response is not delayed; bytes, order, errors and backpressure are unchanged.
-//! Last revised: 2026-12-10
-//! Last changed: Add wire tests for coalesced response writes.
+//! Last revised: 2026-12-11
+//! Last changed: Count writes for pipelined responses when the loop and its handlers share one worker.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -336,6 +336,100 @@ fn responses_one_at_a_time(count: i16) -> Observed {
             streams,
         }
     })
+}
+
+/// Production layout: the connection loop and its request handlers run on
+/// the same worker (`TaskPool::runtime("cql", runtimes.cql)`). Send `count`
+/// pipelined PREPAREs in one client write and let the runtime schedule
+/// freely; nothing holds a worker. A handler that finishes wakes the loop
+/// into the worker's LIFO slot, so the loop runs before the handlers still
+/// queued behind it.
+fn pipelined_on_one_shared_worker(count: i16) -> Observed {
+    let workers = one_worker();
+    let pool = workers.clone();
+    workers.block_on(async move {
+        let task = pool.clone().spawn(async move {
+            let mut wire = ready_connection(&pool, count as usize, 1 << 20).await;
+            let writes_before = wire.probe.writes();
+            let bytes_before = wire.probe.bytes().len();
+            let mut pipeline = BytesMut::new();
+            for stream in 1..=count {
+                pipeline.extend_from_slice(&prepare(stream));
+            }
+            wire.client.write_all(&pipeline).await.unwrap();
+            let mut streams = Vec::new();
+            for _ in 0..count {
+                let reply =
+                    response_within(&mut wire.client, "a pipelined response was lost").await;
+                assert_eq!(reply.1, OP_RESULT, "stream {} got {reply:?}", reply.0);
+                streams.push(reply.0);
+            }
+            let observed = Observed {
+                writes: wire.probe.writes() - writes_before,
+                bytes: wire.probe.bytes()[bytes_before..].to_vec(),
+                streams,
+            };
+            drop(wire.client);
+            tokio::time::timeout(Duration::from_secs(10), wire.connection)
+                .await
+                .expect("connection must close after its client")
+                .unwrap();
+            observed
+        });
+        task.await.unwrap()
+    })
+}
+
+#[test]
+fn pipelined_responses_on_the_loops_own_worker_share_one_socket_write() {
+    let count = 16;
+    let observed = pipelined_on_one_shared_worker(count);
+    let mut streams = observed.streams.clone();
+    streams.sort_unstable();
+    assert_eq!(streams, (1..=count).collect::<Vec<i16>>(), "none lost");
+    eprintln!(
+        "{count} pipelined responses on a shared worker took {} socket writes ({:.2} responses/write)",
+        observed.writes,
+        f64::from(count) / observed.writes as f64
+    );
+    assert!(
+        observed.writes <= 2,
+        "{count} pipelined responses took {} socket writes; responses whose \
+         handlers were already queued on the loop's worker must share a write",
+        observed.writes
+    );
+}
+
+/// A request alone on its connection is answered by its own write, without
+/// stepping aside, on the same shared-worker layout.
+#[test]
+fn lone_request_on_the_loops_own_worker_is_written_at_once() {
+    let workers = one_worker();
+    let pool = workers.clone();
+    workers.block_on(async move {
+        pool.clone()
+            .spawn(async move {
+                let mut wire = ready_connection(&pool, 8, 1 << 20).await;
+                let writes_before = wire.probe.writes();
+                for stream in 1..=4i16 {
+                    wire.client.write_all(&prepare(stream)).await.unwrap();
+                    let reply = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        response(&mut wire.client),
+                    )
+                    .await
+                    .expect("a lone response must be written without waiting for another");
+                    assert_eq!((reply.0, reply.1), (stream, OP_RESULT));
+                    assert_eq!(
+                        wire.probe.writes() - writes_before,
+                        stream as usize,
+                        "a lone response takes exactly one socket write"
+                    );
+                }
+            })
+            .await
+            .unwrap();
+    });
 }
 
 #[test]

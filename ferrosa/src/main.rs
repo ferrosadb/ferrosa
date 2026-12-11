@@ -548,6 +548,12 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         TunableKind::Count,
     ),
     (
+        "FERROSA_CQL_WRITE_BATCH_YIELDS",
+        "cql",
+        "write_batch_yields",
+        TunableKind::Count,
+    ),
+    (
         "FERROSA_CQL_READ_CHUNK_BYTES",
         "cql",
         "read_chunk_bytes",
@@ -5595,6 +5601,13 @@ mod tests {
             "32768",
             "FERROSA_CQL_WRITE_BATCH_MAX_BYTES",
             "32768",
+        ),
+        (
+            "cql",
+            "write_batch_yields",
+            "0",
+            "FERROSA_CQL_WRITE_BATCH_YIELDS",
+            "0",
         ),
         (
             "cql",
