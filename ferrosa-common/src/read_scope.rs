@@ -180,6 +180,7 @@ pub fn inline_reads_from_env() -> Result<bool, String> {
 /// A setting is malformed; the message names the variable.
 pub fn validate_env() -> Result<(), String> {
     inline_reads_from_env()?;
+    ReadPools::try_from_env()?;
     ReadBudget::try_from_env().map(|_| ())
 }
 
@@ -243,9 +244,109 @@ mod budget_tunable_tests {
     }
 }
 
+impl ReadRefusal {
+    /// Whether the read stopped because it needs the device (or object
+    /// storage), as opposed to CPU work or a briefly held memory lock.
+    ///
+    /// The two go to different hand-off pools (t_2aa63e9e): a read waiting on
+    /// I/O must never make a read that only needs CPU wait for its slot.
+    /// `Disabled` and `KnownMissingSstable` count as I/O: a disabled read may
+    /// touch anything, and a known-missing generation is a file-system state.
+    pub fn needs_io(self) -> bool {
+        match self {
+            Self::MemtableBusy | Self::BudgetExceeded => false,
+            Self::Disabled
+            | Self::KnownMissingSstable
+            | Self::ReaderNotResident
+            | Self::ChunkNotResident
+            | Self::IndexMapped
+            | Self::FileIo => true,
+        }
+    }
+}
+
+impl ReadBudget {
+    /// No limit: for a read already off the runtime worker, where CPU work
+    /// blocks nobody else.
+    pub const UNLIMITED: Self = Self {
+        chunks: u32::MAX,
+        sstables: u32::MAX,
+        memtable_rows: usize::MAX,
+    };
+}
+
+/// Environment variable naming the I/O hand-off pool's size.
+pub const READ_IO_POOL_THREADS_ENV: &str = "FERROSA_READ_IO_POOL_THREADS";
+/// Environment variable naming the CPU hand-off pool's size.
+pub const READ_CPU_POOL_THREADS_ENV: &str = "FERROSA_READ_CPU_POOL_THREADS";
+
+/// Sizes of the two pools a refused point read is handed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadPools {
+    /// Reads that need the device. Sized to device concurrency: each slot is
+    /// a read parked in `pread` or a page fault, not a busy core.
+    pub io_threads: usize,
+    /// Reads refused for CPU reasons (budget, a writer holding a memtable
+    /// lock). Sized to cores: these reads never wait on the device.
+    pub cpu_threads: usize,
+}
+
+/// Default I/O pool size: enough outstanding reads to keep an NVMe or EBS
+/// queue busy (the lab peaked at ~5k read IOPS on 4 vCPU).
+pub const DEFAULT_READ_IO_POOL_THREADS: usize = 32;
+
+impl ReadPools {
+    /// I/O: 32. CPU: one per core, at least 2.
+    pub fn defaults() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        Self {
+            io_threads: DEFAULT_READ_IO_POOL_THREADS,
+            cpu_threads: cores.max(2),
+        }
+    }
+
+    /// The sizes from the two optional settings (`None` or blank keeps the
+    /// default). Pure.
+    ///
+    /// # Errors
+    /// A setting is set but is not a whole number in `1..=1024`.
+    pub fn resolve(io: Option<&str>, cpu: Option<&str>) -> Result<Self, String> {
+        use crate::tunable::resolve_num_in;
+        let d = Self::defaults();
+        Ok(Self {
+            io_threads: resolve_num_in(READ_IO_POOL_THREADS_ENV, io, d.io_threads, 1, 1024)?,
+            cpu_threads: resolve_num_in(READ_CPU_POOL_THREADS_ENV, cpu, d.cpu_threads, 1, 1024)?,
+        })
+    }
+
+    /// The sizes from the process environment.
+    ///
+    /// # Errors
+    /// See [`Self::resolve`].
+    pub fn try_from_env() -> Result<Self, String> {
+        use crate::tunable::env_text;
+        Self::resolve(
+            env_text(READ_IO_POOL_THREADS_ENV)?.as_deref(),
+            env_text(READ_CPU_POOL_THREADS_ENV)?.as_deref(),
+        )
+    }
+
+    /// The process-wide sizes, read from the environment once.
+    ///
+    /// # Panics
+    /// A setting is malformed and [`validate_env`] was not checked at startup.
+    pub fn configured() -> Self {
+        static POOLS: std::sync::OnceLock<ReadPools> = std::sync::OnceLock::new();
+        *POOLS.get_or_init(|| crate::tunable::or_die(Self::try_from_env()))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Scope {
     budget: ReadBudget,
+    /// Off the runtime worker on the CPU pool: a memtable lock held by a
+    /// writer is waited for (one row merge) instead of refusing.
+    waits_for_locks: bool,
     chunks: u32,
     /// The chunk charged last, so a decoder that asks for the same chunk
     /// once per field is charged for it once.
@@ -279,9 +380,32 @@ impl Drop for Restore {
 ///
 /// `read` is a plain closure so the scope cannot be held across an `.await`.
 pub fn resident_only<T>(budget: ReadBudget, read: impl FnOnce() -> T) -> (T, Option<ReadRefusal>) {
+    enter(budget, false, read)
+}
+
+/// [`resident_only`] for a read already on a blocking thread of the CPU
+/// hand-off pool: no budget, and a memtable lock held by a writer is waited
+/// for. Device I/O is still refused, so the read moves to the I/O pool
+/// instead of holding a CPU slot while it waits on the disk.
+pub fn resident_only_off_worker<T>(read: impl FnOnce() -> T) -> (T, Option<ReadRefusal>) {
+    enter(ReadBudget::UNLIMITED, true, read)
+}
+
+/// Whether the read on this thread may wait for a briefly held memory lock.
+/// False outside a scope is irrelevant: there, nothing refuses.
+pub fn waits_for_locks() -> bool {
+    SCOPE.with(|scope| scope.get().is_some_and(|s| s.waits_for_locks))
+}
+
+fn enter<T>(
+    budget: ReadBudget,
+    waits_for_locks: bool,
+    read: impl FnOnce() -> T,
+) -> (T, Option<ReadRefusal>) {
     let previous = SCOPE.with(|scope| {
         scope.replace(Some(Scope {
             budget,
+            waits_for_locks,
             chunks: 0,
             last_chunk: None,
             sstables: 0,
@@ -529,6 +653,55 @@ mod tests {
         );
         assert!(violations_total() > before);
         assert!(!active());
+    }
+
+    #[test]
+    fn only_budget_and_memtable_refusals_are_cpu_bound() {
+        let cpu: Vec<_> = ReadRefusal::ALL
+            .iter()
+            .filter(|r| !r.needs_io())
+            .copied()
+            .collect();
+        assert_eq!(
+            cpu,
+            [ReadRefusal::MemtableBusy, ReadRefusal::BudgetExceeded]
+        );
+    }
+
+    #[test]
+    fn the_off_worker_scope_has_no_budget_and_still_refuses_io() {
+        let (result, refusal) = resident_only_off_worker(|| {
+            assert!(waits_for_locks());
+            for chunk in 0..10_000 {
+                charge_chunk(chunk).unwrap();
+            }
+            check_memtable_rows(usize::MAX - 1).unwrap();
+            gate(ReadRefusal::ChunkNotResident)
+        });
+        assert!(is_refusal(&result.unwrap_err()));
+        assert_eq!(refusal, Some(ReadRefusal::ChunkNotResident));
+        let ((), _) = resident_only(ReadBudget::default(), || assert!(!waits_for_locks()));
+    }
+
+    #[test]
+    fn read_pool_sizes_resolve_and_refuse_typos() {
+        let d = ReadPools::defaults();
+        assert_eq!(d.io_threads, DEFAULT_READ_IO_POOL_THREADS);
+        assert!(d.cpu_threads >= 2);
+        assert_eq!(ReadPools::resolve(None, Some(" ")), Ok(d));
+        assert_eq!(
+            ReadPools::resolve(Some("64"), Some("3")),
+            Ok(ReadPools {
+                io_threads: 64,
+                cpu_threads: 3
+            })
+        );
+        for bad in ["0", "many", "-2", "4096"] {
+            let err = ReadPools::resolve(Some(bad), None).unwrap_err();
+            assert!(err.contains(READ_IO_POOL_THREADS_ENV), "{bad}: {err}");
+            let err = ReadPools::resolve(None, Some(bad)).unwrap_err();
+            assert!(err.contains(READ_CPU_POOL_THREADS_ENV), "{bad}: {err}");
+        }
     }
 
     #[test]

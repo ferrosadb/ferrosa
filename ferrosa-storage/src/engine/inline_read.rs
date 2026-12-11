@@ -95,11 +95,38 @@ impl StorageEngine {
     ) -> ferrosa_common::Result<InlineRead> {
         let (result, refused) =
             read_scope::resident_only(budget, || self.read_point(table_id, key, shape));
-        // The scope decides, not the result: a refusal that some layer
-        // swallowed must not surface as a completed read.
-        match refused {
-            Some(reason) => Ok(InlineRead::NeedsBlockingThread { reason }),
-            None => result.map(InlineRead::Done),
-        }
+        decide(result, refused)
+    }
+
+    /// [`Self::read_point`] for a read on a blocking thread of the CPU
+    /// hand-off pool, after an inline attempt refused for a CPU reason
+    /// (budget, a memtable lock).
+    ///
+    /// No budget applies and a memtable lock held by a writer is waited for,
+    /// but device I/O still refuses: the read returns
+    /// [`InlineRead::NeedsBlockingThread`] with an I/O reason, and the caller
+    /// moves it to the I/O pool rather than parking a CPU slot on the disk
+    /// (RN-01, t_2aa63e9e).
+    pub fn try_read_off_worker(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        shape: PointRead<'_>,
+    ) -> ferrosa_common::Result<InlineRead> {
+        let (result, refused) =
+            read_scope::resident_only_off_worker(|| self.read_point(table_id, key, shape));
+        decide(result, refused)
+    }
+}
+
+/// The scope decides, not the result: a refusal that some layer swallowed must
+/// not surface as a completed read.
+fn decide(
+    result: ferrosa_common::Result<Option<Partition>>,
+    refused: Option<ReadRefusal>,
+) -> ferrosa_common::Result<InlineRead> {
+    match refused {
+        Some(reason) => Ok(InlineRead::NeedsBlockingThread { reason }),
+        None => result.map(InlineRead::Done),
     }
 }

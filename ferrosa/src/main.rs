@@ -306,6 +306,19 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "inline_read_max_memtable_rows",
         TunableKind::Count,
     ),
+    // Local point-read hand-off pools (t_2aa63e9e): I/O vs CPU refusals.
+    (
+        "FERROSA_READ_IO_POOL_THREADS",
+        "storage",
+        "read_io_pool_threads",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_CPU_POOL_THREADS",
+        "storage",
+        "read_cpu_pool_threads",
+        TunableKind::Count,
+    ),
     // SSTable index ceilings (ferrosa-sstable io).
     (
         "FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES",
@@ -5251,6 +5264,20 @@ mod tests {
             "512",
             "FERROSA_READ_INLINE_MAX_MEMTABLE_ROWS",
             "512",
+        ),
+        (
+            "storage",
+            "read_io_pool_threads",
+            "48",
+            "FERROSA_READ_IO_POOL_THREADS",
+            "48",
+        ),
+        (
+            "storage",
+            "read_cpu_pool_threads",
+            "6",
+            "FERROSA_READ_CPU_POOL_THREADS",
+            "6",
         ),
         (
             "storage",

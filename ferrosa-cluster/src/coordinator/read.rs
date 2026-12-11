@@ -432,7 +432,7 @@ fn inline_reads_enabled() -> bool {
         if !enabled {
             tracing::warn!(
                 "FERROSA_READ_INLINE disables inline local reads: every local point read \
-                 goes to the coordinator-local-read blocking pool"
+                 goes to the coordinator-local-read-io blocking pool"
             );
         }
         enabled
@@ -467,6 +467,7 @@ async fn read_local_partition(
 ) -> ferrosa_common::Result<Option<Partition>> {
     read_local_partition_with(
         inline_reads_enabled(),
+        ferrosa_common::read_scope::ReadBudget::configured(),
         storage,
         table_id,
         key,
@@ -477,9 +478,10 @@ async fn read_local_partition(
     .await
 }
 
-/// [`read_local_partition`] with the inline switch as an argument.
+/// [`read_local_partition`] with the inline switch and budget as arguments.
 async fn read_local_partition_with(
     inline: bool,
+    budget: ferrosa_common::read_scope::ReadBudget,
     storage: &std::sync::Arc<ferrosa_storage::StorageEngine>,
     table_id: TableId,
     key: DecoratedKey,
@@ -496,7 +498,7 @@ async fn read_local_partition_with(
             clustering.as_deref(),
             start_clustering.as_deref(),
         );
-        let outcome = storage.try_read_inline(&table_id, &key, shape);
+        let outcome = storage.try_read_inline_within(budget, &table_id, &key, shape);
         match outcome {
             Ok(InlineRead::NeedsBlockingThread { reason }) => reason,
             // Finished on this task, with a partition or with the error the
@@ -515,8 +517,32 @@ async fn read_local_partition_with(
     };
     super::metrics::inc_local_read_handoff(reason);
 
+    if !reason.needs_io() {
+        // CPU refusal: rerun off the worker with no budget, on a pool no
+        // I/O-stalled read can occupy. If it then needs the device it moves
+        // to the I/O pool instead of waiting there with a CPU slot.
+        let storage_cpu = std::sync::Arc::clone(storage);
+        let (table_cpu, key_cpu) = (table_id.clone(), key.clone());
+        let (clustering_cpu, start_cpu) = (clustering.clone(), start_clustering.clone());
+        let outcome = local_read_pool(LOCAL_READ_CPU_POOL)
+            .spawn_blocking(move || {
+                let shape =
+                    local_point_read(row_limit, clustering_cpu.as_deref(), start_cpu.as_deref());
+                storage_cpu.try_read_off_worker(&table_cpu, &key_cpu, shape)
+            })
+            .await
+            .await
+            .map_err(local_read_join_error)?;
+        match outcome? {
+            InlineRead::Done(partition) => return Ok(partition),
+            InlineRead::NeedsBlockingThread { reason } => {
+                super::metrics::inc_local_read_cpu_to_io(reason);
+            }
+        }
+    }
+
     let storage = std::sync::Arc::clone(storage);
-    ferrosa_common::task_pool::TaskPool::current("coordinator-local-read")
+    local_read_pool(LOCAL_READ_IO_POOL)
         .spawn_blocking(move || {
             let shape = local_point_read(
                 row_limit,
@@ -527,11 +553,46 @@ async fn read_local_partition_with(
         })
         .await
         .await
-        .map_err(|e| {
-            ferrosa_common::Error::Io(std::io::Error::other(format!(
-                "local partition read task failed: {e}"
-            )))
-        })?
+        .map_err(local_read_join_error)?
+}
+
+/// Hand-off pool for local point reads that need the device (t_2aa63e9e).
+const LOCAL_READ_IO_POOL: &str = "coordinator-local-read-io";
+/// Hand-off pool for local point reads refused for CPU reasons.
+const LOCAL_READ_CPU_POOL: &str = "coordinator-local-read-cpu";
+
+/// One of the two local-read pools, sized from
+/// [`ferrosa_common::read_scope::ReadPools`] before its first use.
+fn local_read_pool(name: &'static str) -> ferrosa_common::task_pool::TaskPool {
+    static SIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    SIZED.get_or_init(|| {
+        let pools = ferrosa_common::read_scope::ReadPools::configured();
+        for (pool, size) in [
+            (LOCAL_READ_IO_POOL, pools.io_threads),
+            (LOCAL_READ_CPU_POOL, pools.cpu_threads),
+        ] {
+            let size = std::num::NonZeroUsize::new(size).expect("ReadPools sizes are >= 1");
+            if let Err(error) = ferrosa_common::task_pool::configure_blocking_capacity(pool, size) {
+                // Only possible if something used the pool name before this
+                // ran; the pool keeps its earlier size, which is a bug.
+                panic!("local read pool sizing: {error}");
+            }
+        }
+        tracing::info!(
+            io_threads = pools.io_threads,
+            cpu_threads = pools.cpu_threads,
+            "local point-read hand-off pools sized"
+        );
+    });
+    ferrosa_common::task_pool::TaskPool::current(name)
+}
+
+/// A panicked or cancelled read surfaces as a loud storage error, never as a
+/// missing partition.
+fn local_read_join_error(e: tokio::task::JoinError) -> ferrosa_common::Error {
+    ferrosa_common::Error::Io(std::io::Error::other(format!(
+        "local partition read task failed: {e}"
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
