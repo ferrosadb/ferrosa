@@ -1433,7 +1433,9 @@ impl<R: ReadAt> SSTableReader<R> {
                 Some(cache) => cache.warm(&UncompressedSource { data: d }, config),
                 None => WarmReport::skipped(WarmOutcome::NotCacheable),
             },
-            ReadSource::Raw(_) | ReadSource::Scan(_) => {
+            // A compaction source peeks the cache and reads the rest once; it
+            // is built only by the compaction scan, never by `data_source`.
+            ReadSource::Raw(_) | ReadSource::Scan(_) | ReadSource::Compaction(_) => {
                 WarmReport::skipped(WarmOutcome::NotCacheable)
             }
         }
