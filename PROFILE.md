@@ -369,24 +369,27 @@ runs.
 
 The binary ships a compile-time `malloc_conf` of `dirty_decay_ms:0,
 muzzy_decay_ms:0`, which returns freed pages to the OS as soon as they are
-released — the right default under a memory cap, but a trade against allocation
-throughput. `malloc_conf` is consumed by jemalloc **before `main` runs**, so it
-cannot be overridden from TOML or from ferrosa's own environment plumbing.
-These two knobs are applied through jemalloc's runtime control API (`mallctl`)
-as the first thing `main` does, before any tokio runtime is built.
+released — the right default under a memory cap, but a trade against
+allocation throughput: in the 2026-12-11 lab profile (KeyValue 50/50, RF3) 2.9%
+of node CPU was `madvise` from the decay purge, run inline on request threads.
+`malloc_conf` is consumed by jemalloc **before `main` runs**, so the config file
+cannot reach it. These knobs are applied through jemalloc's runtime control API
+(`mallctl`) once the config file has been read and validated, to the default
+for new arenas and to every arena already initialized.
 
-| Setting | What it changes | Default |
-|---|---|---|
-| `FERROSA_JEMALLOC_DIRTY_DECAY_MS` | `arenas.dirty_decay_ms`: how long a freed dirty page is retained for reuse before being purged | unset — leaves jemalloc's `malloc_conf` value (`0`, purge immediately) |
-| `FERROSA_JEMALLOC_MUZZY_DECAY_MS` | `arenas.muzzy_decay_ms`: the same for muzzy (already returned to the OS, still mapped) pages | unset — leaves `malloc_conf` (`0`) |
+| Config file | Env var | What it changes | Default |
+|---|---|---|---|
+| `[memory] jemalloc_dirty_decay_ms` | `FERROSA_JEMALLOC_DIRTY_DECAY_MS` | how long a freed dirty page is retained for reuse before being purged | unset — keeps the `malloc_conf` value (`0` on Linux) |
+| `[memory] jemalloc_muzzy_decay_ms` | `FERROSA_JEMALLOC_MUZZY_DECAY_MS` | the same for muzzy pages | unset — keeps the `malloc_conf` value (`0` on Linux) |
 
-A negative value means **never purge** (favours throughput and retains RSS); `0`
-purges immediately. Unset or empty leaves jemalloc untouched, so these are no-ops
-until set. Each write is read back and the effective value is logged; the root
-`opt.*` mallctl names look like the obvious targets but are read-only and return
-`EPERM`, which is the silent-no-op failure mode these knobs guard against.
-`background_thread` is deliberately **not** exposed: this jemalloc build lacks
-background-thread runtime support, so the mallctl node does not exist at all.
+The config file wins over the env var. `-1` means **never purge** (favours
+throughput and retains RSS); `0` purges immediately. A value that is not a
+whole number of `-1` or more refuses startup, by name. Each write is read back
+per arena and logged; a mismatch refuses startup. The root `opt.*` mallctl
+names are read-only and return `EPERM`. On macOS jemalloc is built prefixed,
+so `malloc_conf` is not read there and the arenas start at jemalloc's own
+default (10 s). `background_thread` (purging off request threads) is not
+exposed yet.
 
 ### PostgreSQL MVCC and SQL
 
