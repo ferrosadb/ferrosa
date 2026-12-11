@@ -565,6 +565,20 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "min_read_room_bytes",
         TunableKind::Count,
     ),
+    // Allocator page decay (jemalloc_tuning.rs), applied to every arena once
+    // the config file is read.
+    (
+        "FERROSA_JEMALLOC_DIRTY_DECAY_MS",
+        "memory",
+        "jemalloc_dirty_decay_ms",
+        TunableKind::DecayMillis,
+    ),
+    (
+        "FERROSA_JEMALLOC_MUZZY_DECAY_MS",
+        "memory",
+        "jemalloc_muzzy_decay_ms",
+        TunableKind::DecayMillis,
+    ),
 ];
 
 /// How a bridged TOML value is read.
@@ -576,6 +590,8 @@ enum TunableKind {
     Fraction,
     /// A TOML boolean, pinned as `true` or `false`.
     Flag,
+    /// A whole number of milliseconds, `-1` (never) or more.
+    DecayMillis,
 }
 
 fn bridged_value(
@@ -602,6 +618,13 @@ fn bridged_value(
             .as_bool()
             .map(|b| b.to_string())
             .ok_or_else(|| format!("[{section}] {key} = {value} must be true or false")),
+        TunableKind::DecayMillis => match raw.parse::<i64>() {
+            Ok(ms) if ms >= -1 => Ok(ms.to_string()),
+            _ => Err(format!(
+                "[{section}] {key} = {raw:?} is not a decay in milliseconds \
+                 (a whole number, -1 or more)"
+            )),
+        },
     }
 }
 
@@ -628,6 +651,8 @@ fn validate_performance_tunables() -> Result<(), String> {
     ferrosa_sstable::resident_cache::validate_warm_env()?;
     ferrosa_storage::validate_tunable_env()?;
     ferrosa_net::tunables::validate_env()?;
+    #[cfg(not(target_env = "msvc"))]
+    jemalloc_tuning::validate_env()?;
     ferrosa_cql::tunables::validate_env()
 }
 
@@ -2366,13 +2391,8 @@ async fn main() {
     // `install_crypto_provider` for why the SDK cannot get one for itself.
     install_crypto_provider();
 
-    // Apply jemalloc runtime knobs before any allocation-heavy setup (the tokio
-    // runtimes below are built right after this). No-op when the FERROSA_JEMALLOC_*
-    // vars are unset; see jemalloc_tuning.rs for why this cannot go through the
-    // compile-time `malloc_conf`. Gated like the allocator itself: jemalloc is not
-    // the global allocator on MSVC.
-    #[cfg(not(target_env = "msvc"))]
-    jemalloc_tuning::apply_from_env();
+    // The jemalloc decay knobs are applied in `run`, once the config file has
+    // been read and validated (see jemalloc_tuning.rs).
 
     // Every way out of the node ends in `lifecycle`, which flushes the buffered
     // log and writes `ferrosa exiting code=N reason=...` synchronously as the
@@ -2614,6 +2634,14 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
     if let Err(e) = validate_performance_tunables() {
         eprintln!("FATAL: invalid performance tunable: {e}");
         lifecycle::fatal_exit(1, &format!("invalid performance tunable: {e}"));
+    }
+    // Allocator page decay, from `[memory]` or FERROSA_JEMALLOC_*, applied to
+    // every arena (including those the runtimes already use) and read back.
+    // Gated like the allocator itself: jemalloc is not the global allocator on MSVC.
+    #[cfg(not(target_env = "msvc"))]
+    if let Err(e) = jemalloc_tuning::apply_from_env() {
+        eprintln!("FATAL: {e}");
+        lifecycle::fatal_exit(1, &e);
     }
 
     // 3. Create StorageEngine — use open() on restart to replay commit log
@@ -5623,7 +5651,31 @@ mod tests {
             "FERROSA_CQL_MIN_READ_ROOM_BYTES",
             "4096",
         ),
+        (
+            "memory",
+            "jemalloc_dirty_decay_ms",
+            "1000",
+            "FERROSA_JEMALLOC_DIRTY_DECAY_MS",
+            "1000",
+        ),
+        (
+            "memory",
+            "jemalloc_muzzy_decay_ms",
+            "-1",
+            "FERROSA_JEMALLOC_MUZZY_DECAY_MS",
+            "-1",
+        ),
     ];
+
+    #[test]
+    fn a_decay_tunable_takes_minus_one_or_more_whole_milliseconds() {
+        for bad in ["-2", "1.5", "\"soon\"", "true"] {
+            let cfg: toml::Value =
+                toml::from_str(&format!("[memory]\njemalloc_dirty_decay_ms = {bad}\n")).unwrap();
+            let err = storage_tunables_from_toml(&cfg).unwrap_err();
+            assert!(err.contains("jemalloc_dirty_decay_ms"), "{bad}: {err}");
+        }
+    }
 
     #[test]
     fn every_performance_tunable_key_is_bridged_to_its_env_var() {

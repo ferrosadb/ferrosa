@@ -42,7 +42,7 @@
 //! See `ferrosa-storage/tests/memtable_write_alloc_bound.rs` for the regression
 //! guard: writes to an existing partition must not allocate per write.
 
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crossbeam_skiplist::SkipMap;
@@ -66,6 +66,16 @@ pub struct SkipListMemtable {
     /// Every accepted `put`, so a reader can tell in O(1) whether anything was
     /// written since it looked (see [`Memtable::write_epoch`]).
     write_epoch: AtomicUsize,
+    /// Set (before the insert) by the first `put` under the reserved
+    /// table-tombstone key. Every partition read also probes that key
+    /// (`TableStore::table_deletion`), and a skiplist search costs a cache miss
+    /// per level whether or not the key is present, so `get` answers the probe
+    /// from this flag while no truncate has reached this memtable.
+    table_tombstone_written: AtomicBool,
+    /// Skiplist searches made (`get` and the insert path), so tests can count
+    /// the index walks an operation costs.
+    #[cfg(test)]
+    searches: AtomicUsize,
 }
 
 impl SkipListMemtable {
@@ -76,7 +86,28 @@ impl SkipListMemtable {
             count: AtomicUsize::new(0),
             min_ts: AtomicI64::new(i64::MAX),
             write_epoch: AtomicUsize::new(0),
+            table_tombstone_written: AtomicBool::new(false),
+            #[cfg(test)]
+            searches: AtomicUsize::new(0),
         }
+    }
+
+    /// Count one skiplist search (tests only).
+    #[inline]
+    fn note_search(&self) {
+        #[cfg(test)]
+        self.searches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `true` when `key` is the reserved table-tombstone key and no `put` has
+    /// ever written it here, so a lookup is known to miss without a search.
+    /// The token is compared first: it is inline and almost always differs.
+    #[inline]
+    fn is_unwritten_table_tombstone(&self, key: &DecoratedKey) -> bool {
+        let tombstone = crate::table_tombstone::table_tombstone_key_ref();
+        key.token == tombstone.token
+            && crate::table_tombstone::is_table_tombstone_key(key)
+            && !self.table_tombstone_written.load(Ordering::Acquire)
     }
 }
 
@@ -105,16 +136,25 @@ impl Memtable for SkipListMemtable {
         // `get_or_insert_with` still resolves a concurrent first-insert race
         // atomically (its closure runs at most once per key). No side effects in
         // the closure.
+        // Raise the table-tombstone flag before the key can become visible, so
+        // a reader that sees the entry has also seen the flag (see `get`).
+        if crate::table_tombstone::is_table_tombstone_key(key) {
+            self.table_tombstone_written.store(true, Ordering::Release);
+        }
+        self.note_search();
         let entry = match self.map.get(key) {
             Some(existing) => existing,
-            None => self.map.get_or_insert_with(key.clone(), || {
-                RwLock::new(Arc::new(Partition {
-                    key: key.clone(),
-                    deletion: DeletionTime::LIVE,
-                    static_row: None,
-                    rows: vec![],
-                }))
-            }),
+            None => {
+                self.note_search();
+                self.map.get_or_insert_with(key.clone(), || {
+                    RwLock::new(Arc::new(Partition {
+                        key: key.clone(),
+                        deletion: DeletionTime::LIVE,
+                        static_row: None,
+                        rows: vec![],
+                    }))
+                })
+            }
         };
 
         // Merge the row IN PLACE under the per-partition write lock. `Arc::make_mut`
@@ -148,6 +188,15 @@ impl Memtable for SkipListMemtable {
     fn get(&self, key: &DecoratedKey) -> Result<Option<Arc<Partition>>> {
         // Clone the `Arc` under a brief read lock, then release it. Cheap (one
         // atomic refcount bump) and never deep-copies the partition.
+        //
+        // The per-read table-tombstone probe misses without a search until a
+        // truncate writes the reserved key here. A `put` of that key raises the
+        // flag before inserting, so a reader that finds it clear is ordered
+        // before that write, exactly as if its search had missed.
+        if self.is_unwritten_table_tombstone(key) {
+            return Ok(None);
+        }
+        self.note_search();
         if ferrosa_common::read_scope::active() {
             // A resident-only read does not wait for a writer's row merge.
             let Some(entry) = self.map.get(key) else {
@@ -417,6 +466,69 @@ mod tests {
         let (result, refused) = reader.join().unwrap();
         assert_eq!(refused, None);
         assert!(result.unwrap().is_some());
+    }
+
+    /// Every partition read probes the reserved table-tombstone key
+    /// (`TableStore::table_deletion`). On a memtable no truncate has reached,
+    /// that probe must not walk the skiplist: the lab profile of 2026-12-11 put
+    /// the walk at 0.3% of node CPU, a cache miss per level for a key that is
+    /// never there.
+    #[test]
+    fn the_table_tombstone_probe_does_not_search_a_memtable_without_one() {
+        let mem = SkipListMemtable::new();
+        let schema = test_schema();
+        for i in 0..1000 {
+            mem.put(
+                &make_key(&format!("k{i}")),
+                Arc::new(make_row(0, b"v", 1)),
+                &schema,
+            )
+            .unwrap();
+        }
+        let tombstone = crate::table_tombstone::table_tombstone_key_ref();
+        let before = mem.searches.load(Ordering::Relaxed);
+        assert!(mem.get(tombstone).unwrap().is_none());
+        let walked = mem.searches.load(Ordering::Relaxed) - before;
+        assert_eq!(
+            walked, 0,
+            "the table-tombstone probe searched the skiplist {walked} time(s) on a \
+             memtable that never held the key"
+        );
+
+        // An ordinary key still searches, once.
+        let before = mem.searches.load(Ordering::Relaxed);
+        assert!(mem.get(&make_key("k7")).unwrap().is_some());
+        assert_eq!(mem.searches.load(Ordering::Relaxed) - before, 1);
+    }
+
+    /// Once a truncate writes the table tombstone, the probe finds it, in this
+    /// memtable and through the resident-only read path.
+    #[test]
+    fn a_written_table_tombstone_is_found_by_the_probe() {
+        let mem = SkipListMemtable::new();
+        let schema = test_schema();
+        mem.put(&make_key("k"), Arc::new(make_row(0, b"v", 1)), &schema)
+            .unwrap();
+        let tombstone = crate::table_tombstone::table_tombstone_key();
+        mem.put(
+            &tombstone,
+            Arc::new(crate::table_tombstone::table_tombstone_row(500, 1)),
+            &schema,
+        )
+        .unwrap();
+
+        let found = mem
+            .get(crate::table_tombstone::table_tombstone_key_ref())
+            .unwrap()
+            .expect("the written table tombstone must be found");
+        assert_eq!(found.deletion.marked_for_delete_at, 500);
+
+        use ferrosa_common::read_scope::{self, ReadBudget};
+        let (inline, refused) = read_scope::resident_only(ReadBudget::default(), || {
+            mem.get(crate::table_tombstone::table_tombstone_key_ref())
+        });
+        assert_eq!(refused, None);
+        assert!(inline.unwrap().is_some());
     }
 
     #[test]

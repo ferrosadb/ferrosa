@@ -853,6 +853,11 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   lands.
 - `ring/` — `TokenRing` (BTreeMap), SimpleStrategy + NetworkTopologyStrategy
   replica selection with rack diversity, learner `owns_tokens` handling.
+  `nts_replicas` runs per request and keeps its scratch state on the stack
+  (`smallvec`): for up to 4 DCs, 8 racks per DC and 32 nodes the returned
+  `Vec` is its only allocation (`tests/nts_replicas_alloc.rs`; bench
+  `benches/nts_replicas.rs`: 545 ns to 128 ns per call on the 3-node RF3
+  256-vnode shape). Larger clusters spill to the heap and stay correct.
 - `controller/membership.rs` — `MembershipChanger` mutates the four membership
   stores atomically (state machine, openraft voters, network node-map, peers);
   add/remove voter, learner-only join, promote/demote, DC swap drain.

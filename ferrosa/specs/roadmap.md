@@ -11,6 +11,13 @@ Sourced from the FMEA gaps ([fmea.md](fmea.md)), the in-code `TODO`
 
 ## Recently addressed
 
+- **jemalloc decay windows are config-file tunables (2026-12-11).** `[memory]
+  jemalloc_dirty_decay_ms` / `jemalloc_muzzy_decay_ms`, applied to every
+  initialized arena and read back; malformed values refuse startup. Open: the
+  shipped default (`0`, purge immediately) has not been re-chosen from a
+  measured CPU/RSS trade on Linux, and `background_thread` (purging off request
+  threads) is not exposed.
+
 - **Cluster-wide PostgreSQL advisory locks (t_b2d244ba).** `advisory_store.rs` keeps the
   lock table in the `ferrosa_pg_advisory` keyspace via Accord LWTs; checked on three real
   processes (`tests/pg_advisory_cluster_process.rs`).

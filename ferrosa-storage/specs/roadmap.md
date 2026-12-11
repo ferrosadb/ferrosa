@@ -13,6 +13,15 @@ open work lives in specs and the items below.
 
 ## Done (recent)
 
+- **Table-tombstone probe without a skiplist search (2026-12-11).** Every
+  partition read probed the reserved table-tombstone key in each memtable, a
+  full skiplist search (0.3% of node CPU in the lab profile). The skiplist
+  memtable now answers it from a flag until a truncate writes the key.
+  Open: a write to a key new to the memtable still searches twice (`get` miss,
+  then `get_or_insert_with`), because the insert needs an owned key and
+  `StorageEngine::write_row` passes a borrowed one. Passing the owned key down
+  removes one search per new-key write.
+
 - **Narrow-partition fragment allocation.** `RangeMerger` grows the output row
   vector on demand rather than reserving the full fragment bound per partition.
   The per-fragment row bound and continuation are retained; one-row capacity

@@ -41,19 +41,51 @@ since  = "2026-11-04"
 
 [[allow]]
 file   = "ferrosa/src/jemalloc_tuning.rs"
+item   = "mallctl_read"
+kind   = "ffi"
+reason = "jemalloc's mallctl read wrapper, generic over the option's C type; the contract requires T to be that type."
+owner  = "storage"
+since  = "2026-12-11"
+
+[[allow]]
+file   = "ferrosa/src/jemalloc_tuning.rs"
+item   = "mallctl_read"
+kind   = "ffi"
+reason = "mallctl writes the option through oldp; value and len are live locals sized for T, and len is checked by jemalloc before it writes."
+owner  = "storage"
+since  = "2026-12-11"
+
+[[allow]]
+file   = "ferrosa/src/jemalloc_tuning.rs"
 item   = "mallctl_read_ssize"
 kind   = "ffi"
-reason = "mallctl writes an ssize_t through oldp; value and len are live locals sized for exactly that, and len is checked by jemalloc before it writes."
+reason = "calls mallctl_read::<i64>; only called with ssize_t decay option names."
 owner  = "storage"
 since  = "2026-11-04"
 
 [[allow]]
 file   = "ferrosa/src/jemalloc_tuning.rs"
-item   = "set_decay"
+item   = "write_and_verify"
 kind   = "ffi"
-reason = "calls the mallctl wrapper above; the unsafe is only the call to an unsafe fn whose contract bounds it to ssize_t options, which every name passed here is."
+reason = "calls the mallctl write wrapper above; the unsafe is only the call to an unsafe fn whose contract bounds it to ssize_t options, which every name passed here is."
 owner  = "storage"
 since  = "2026-11-04"
+
+[[allow]]
+file   = "ferrosa/src/jemalloc_tuning.rs"
+item   = "set_decay_everywhere"
+kind   = "ffi"
+reason = "reads arenas.narenas (unsigned) through mallctl_read::<u32>."
+owner  = "storage"
+since  = "2026-12-11"
+
+[[allow]]
+file   = "ferrosa/src/jemalloc_tuning.rs"
+item   = "set_decay_everywhere"
+kind   = "ffi"
+reason = "reads arena.<i>.initialized (bool) through mallctl_read::<bool>."
+owner  = "storage"
+since  = "2026-12-11"
 
 [[allow]]
 file   = "ferrosa/src/main.rs"

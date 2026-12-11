@@ -161,6 +161,11 @@ cluster view, the `SharedState` before the CQL/Flight servers). See
 Allocator: on non-MSVC targets the binary links **jemalloc** with
 `dirty_decay_ms:0,muzzy_decay_ms:0` (immediate page return to the OS — keeps RSS
 flat under tight cgroups; override at process startup with `_RJEM_MALLOC_CONF`.
+The decay windows are also config-file tunables, `[memory]
+jemalloc_dirty_decay_ms` / `jemalloc_muzzy_decay_ms` (env
+`FERROSA_JEMALLOC_DIRTY_DECAY_MS` / `FERROSA_JEMALLOC_MUZZY_DECAY_MS`), applied
+to every arena after the config is validated; a malformed value refuses
+startup (see `PROFILE.md`, "jemalloc page decay").
 
 ## Key environment variables
 

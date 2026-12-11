@@ -87,6 +87,9 @@ replication uniform.
    for internode/graph/auth. `[internode].broadcast` updates the resolved socket
    and preserves the exact configured host/port in `NetConfig::internode_broadcast`
    so the internode handshake does not lose a peer's distinct listening port.
+   The jemalloc decay windows (`[memory] jemalloc_dirty_decay_ms` /
+   `jemalloc_muzzy_decay_ms`) follow the same bridge and are applied to every
+   arena right after `validate_performance_tunables`.
 4. **Auth is driven from one switch.** `FERROSA_AUTH_ENABLED` (or
    `[cql].auth_enabled`) is the source of truth; `resolve_auth_disabled` derives
    the CQL/web/graph/Bolt `auth_disabled` flag. `FERROSA_AUTH_DISABLED` is a

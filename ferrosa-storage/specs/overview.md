@@ -51,7 +51,7 @@ without changing the process environment. Digest verification is unconditional.
 |--------|----------------|
 | `engine` (`src/engine.rs`, ~18.8k LoC) | `StorageEngine` + `StorageEngineConfig`: composition root; write/read/range/batch API, registration, snapshot/PITR orchestration, maintenance |
 | `store` (`src/store.rs`, ~9.2k LoC) | `TableStore`: lock-free `ArcSwap<StoreView>` per table; flush serialization; reader-pool wiring; index/FTI sidecar flush; callback/async streaming global secondary-index reads; fail-loud bounded partition-keyed and geo index consults; secondary indexes on regular cells AND clustering-key components (`add_clustering_index`), live index removal (`remove_index`), incl. the partition-keyed consult `read_by_index_in_partition` (t_430c4188) |
-| `memtable/` | `Memtable` trait; `SkipListMemtable` (default), `ShardedBTreeMemtable`; eager-index + vector-index hooks |
+| `memtable/` | `Memtable` trait; `SkipListMemtable` (default; answers the table-tombstone probe from a flag until a truncate lands), `ShardedBTreeMemtable`; eager-index + vector-index hooks |
 | `commitlog/` | Segmented WAL: `segment` (CAS alloc), `sync` (Batch/Periodic/Group), `reader` (replay), `archiver` (S3/PITR), `cdc`, `checkpoint`, `manifest` |
 | `flush` | `FlushTarget` trait + `FileFlushTarget`/`InMemoryFlushTarget`; serialization-header construction |
 | `merge`, `range_merger` | Read-path cell-level LWW merge; streaming range/token-range merge |

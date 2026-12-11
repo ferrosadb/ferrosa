@@ -69,7 +69,9 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
 - **Memtable** — sharded write buffer behind the `Memtable` trait. Default build
   uses `SkipListMemtable` (crossbeam skiplist, feature `skiplist-memtable`);
   `ShardedBTreeMemtable` (64 `parking_lot::RwLock` shards) is the alternative.
-  Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
+  `SkipListMemtable::get` answers the per-read table-tombstone probe from a
+  flag, without a skiplist search, until a truncate writes the reserved key
+  into that memtable. Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
   size accounting comes from the rows the merge touched, never a walk of the
   whole partition, so a write costs the same at any partition size
   (`tests/memtable_write_cost_scale.rs`, t_32b6670b). Two

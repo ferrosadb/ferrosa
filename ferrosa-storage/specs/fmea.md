@@ -321,6 +321,17 @@ same-generation recovery through held views and mid-probe invalidation.
 Matched end-to-end performance verification remains outstanding; Criterion
 component results are not a Cassandra throughput/latency comparison.
 
+Skiplist memtable probe (2026-12-11): `SkipListMemtable::get` returns `None`
+for the reserved table-tombstone key without searching while
+`table_tombstone_written` is clear. Failure mode: a truncate's tombstone is
+written but the flag is not raised, so reads resurrect truncated rows. `put`
+raises the flag (Release) before the key can become visible; a reader that
+sees it clear is ordered before that write. Detection:
+`memtable::skiplist::tests::a_written_table_tombstone_is_found_by_the_probe`
+(red when `put` stops raising the flag) and
+`the_table_tombstone_probe_does_not_search_a_memtable_without_one` (counts
+searches; red when the short-circuit is removed).
+
 ## Seeded maintenance dispersion
 
 Server startup attaches a host-ID-derived immutable policy after new/replay/
