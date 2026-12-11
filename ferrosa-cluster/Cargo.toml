@@ -32,6 +32,8 @@ openraft = { version = "0.9", features = ["serde", "storage-v2", "loosen-followe
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sled = "0.34"
+# Stack-resident scratch state for `TokenRing::nts_replicas` (per request).
+smallvec = "1"
 tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util"] }
 tokio-util = "0.7"
 tracing = "0.1"
@@ -39,6 +41,7 @@ tracing-subscriber = { version = "0.3", features = ["registry"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [dev-dependencies]
+criterion = "0.5"
 object_store = "0.11"
 # `test-support` exposes `compaction::cancel_harness`, used to hold a compaction
 # in flight deterministically (ddl_path drop-during-compaction test).
@@ -116,3 +119,8 @@ required-features = ["perf-tests"]
 [[test]]
 name = "pg_commit_path_key_attribution"
 required-features = ["alloc-probe"]
+
+# CPU per `TokenRing::nts_replicas` call (the per-request replica lookup).
+[[bench]]
+name = "nts_replicas"
+harness = false

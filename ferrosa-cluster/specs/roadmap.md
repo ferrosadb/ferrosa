@@ -11,6 +11,13 @@ reference/decision specs, and the dependency/usage review. Ordered by value.
 
 ## Recently addressed
 
+- **Per-request replica lookup allocated and SipHashed (2026-12-11).** The lab
+  profile put `TokenRing::nts_replicas` at 2.2% of node CPU (9 allocations per
+  call on the 3-node RF3 ring, 13 on a two-DC ring). Its scratch state moved to
+  inline vectors; the result `Vec` is the only allocation. Pinned by
+  `tests/nts_replicas_alloc.rs`, equivalence to the old algorithm by the
+  `nts_replicas_matches_the_hashmap_reference` proptest.
+
 - **A caller that stopped waiting stranded its Accord transaction (CL-93,
   t_7f4b2649).** `run_transaction` now runs the protocol on its own task, so a
   dropped caller future (timeout, closed connection, advisory-lock renewal at its

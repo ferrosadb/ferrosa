@@ -124,6 +124,16 @@ cluster-wide and severities run high. Several entries are *evidence* gaps
    (`a_configured_data_center_is_used_and_stays_set`), and the DC travels the
    handshake and is recorded by the receiving node.
 
+## Replica selection cost (2026-12-11)
+
+`nts_replicas` runs on every coordinated read and write. Failure mode: per-call
+scratch allocation and hashing grows CPU per request (it reached 2.2% of node
+CPU). Detection: `tests/nts_replicas_alloc.rs` counts allocations per call and
+fails above one. A rewrite that changes which replicas are chosen is caught by
+the `nts_replicas_matches_the_hashmap_reference` proptest, which compares
+against the previous implementation, including clusters past the inline
+bounds.
+
 ## Detection assets
 - `ELECTION_STORM_TERM_JUMPS_TOTAL`, `INSTALLSNAPSHOT_PUSHES_TOTAL` (Raft health).
 - `LEADER_ELECTION_TIMEOUTS`, `FORMATION_REDUCED_DURABILITY_WRITES`,

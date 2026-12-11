@@ -6,6 +6,7 @@
 pub mod strategy;
 
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashSet};
 
 use crate::raft::{NodeInfo, Token};
@@ -216,45 +217,43 @@ impl TokenRing {
     /// with rack diversity: prefers nodes from unrepresented racks before
     /// accepting duplicate racks. Matches Cassandra's
     /// `NetworkTopologyStrategy.calculateNaturalReplicas`.
+    ///
+    /// Runs once per coordinated read and write, so its scratch state lives on
+    /// the stack: per-DC quotas, racks and skipped nodes are small inline
+    /// vectors searched linearly, and the visited-node set stays inline up to
+    /// [`NTS_INLINE_NODES`] distinct nodes. For a cluster within those bounds
+    /// the returned `Vec` is the only allocation (pinned by
+    /// `tests/nts_replicas_alloc.rs`). A larger cluster spills to the heap and
+    /// stays correct.
     pub fn nts_replicas(
         &self,
         token: Token,
         dc_rf: &std::collections::HashMap<String, usize>,
     ) -> Vec<u64> {
-        use std::collections::HashMap as Map;
+        // Per-DC state, one entry per DC named in `dc_rf`.
+        let mut dcs: SmallVec<[NtsDc<'_>; NTS_INLINE_DCS]> = dc_rf
+            .iter()
+            .map(|(dc, &rf)| NtsDc::new(dc.as_str(), rf))
+            .collect();
 
-        // Pre-compute: distinct racks per DC
-        let mut dc_racks: Map<&str, HashSet<&str>> = Map::new();
+        // Pre-compute: distinct racks per DC, over every member of the DC.
         for info in self.nodes.values() {
-            if dc_rf.contains_key(&info.data_center) {
-                dc_racks
-                    .entry(&info.data_center)
-                    .or_default()
-                    .insert(&info.rack);
+            if let Some(dc) = dcs.iter_mut().find(|d| d.name == info.data_center) {
+                if !dc.racks.contains(&info.rack.as_str()) {
+                    dc.racks.push(info.rack.as_str());
+                }
             }
         }
-        let rack_count: Map<&str, usize> = dc_racks
-            .iter()
-            .map(|(&dc, racks)| (dc, racks.len()))
-            .collect();
 
         let total_rf: usize = dc_rf.values().sum();
         let mut result = Vec::with_capacity(total_rf);
-        let mut seen = HashSet::new();
-
-        // Per-DC state
-        let mut needed: Map<&str, usize> =
-            dc_rf.iter().map(|(dc, &rf)| (dc.as_str(), rf)).collect();
-        let mut seen_racks: Map<&str, HashSet<&str>> = Map::new();
-        let mut skipped: Map<&str, Vec<u64>> = Map::new();
-
-        let all_filled = |needed: &Map<&str, usize>| needed.values().all(|&n| n == 0);
+        let mut seen = SeenNodes::default();
 
         // Clockwise iterator: range [token..] then wrap to [..token)
         let clockwise = self.ring.range(token..).chain(self.ring.range(..token));
 
         for (_, &node_id) in clockwise {
-            if all_filled(&needed) {
+            if dcs.iter().all(|d| d.needed == 0) {
                 break;
             }
             if !seen.insert(node_id) {
@@ -277,57 +276,122 @@ impl TokenRing {
             if !eligible {
                 continue;
             }
-            let dc = info.data_center.as_str();
             let rack = info.rack.as_str();
 
-            let dc_needed = match needed.get_mut(dc) {
-                Some(n) if *n > 0 => n,
+            let dc = match dcs.iter_mut().find(|d| d.name == info.data_center) {
+                Some(dc) if dc.needed > 0 => dc,
                 _ => continue, // DC not in dc_rf or already filled
             };
 
-            let dc_rack_count = rack_count.get(dc).copied().unwrap_or(0);
-            let dc_seen_racks = seen_racks.entry(dc).or_default();
-
-            if dc_seen_racks.len() < dc_rack_count {
+            if dc.seen_racks.len() < dc.racks.len() {
                 // Not all racks represented yet for this DC
-                if dc_seen_racks.contains(rack) {
+                if dc.seen_racks.contains(&rack) {
                     // This rack already represented; skip for now
-                    skipped.entry(dc).or_default().push(node_id);
+                    dc.skipped.push(node_id);
                     continue;
                 }
-                dc_seen_racks.insert(rack);
+                dc.seen_racks.push(rack);
             }
 
             result.push(node_id);
-            *dc_needed -= 1;
+            dc.needed -= 1;
 
             // If all racks now covered for this DC, drain skipped nodes
-            if dc_seen_racks.len() == dc_rack_count {
-                let dc_skipped = skipped.entry(dc).or_default();
-                while *dc_needed > 0 && !dc_skipped.is_empty() {
-                    let skipped_node = dc_skipped.remove(0);
-                    result.push(skipped_node);
-                    *dc_needed -= 1;
-                }
+            if dc.seen_racks.len() == dc.racks.len() {
+                dc.drain_skipped_into(&mut result);
             }
         }
 
         // Final drain: if we went around the whole ring and some DCs still
         // have skipped nodes that weren't drained (e.g., more racks in dc_rf
         // than exist), drain them now.
-        for (dc, dc_skipped) in &mut skipped {
-            let dc_needed = match needed.get_mut(dc) {
-                Some(n) if *n > 0 => n,
-                _ => continue,
-            };
-            while *dc_needed > 0 && !dc_skipped.is_empty() {
-                let node = dc_skipped.remove(0);
-                result.push(node);
-                *dc_needed -= 1;
-            }
+        for dc in &mut dcs {
+            dc.drain_skipped_into(&mut result);
         }
 
         result
+    }
+}
+
+/// DCs a keyspace names before [`TokenRing::nts_replicas`]'s per-DC state
+/// spills to the heap.
+const NTS_INLINE_DCS: usize = 4;
+/// Racks per DC before the rack lists spill to the heap.
+const NTS_INLINE_RACKS: usize = 8;
+/// Distinct nodes visited before the visited set spills to a `HashSet`.
+const NTS_INLINE_NODES: usize = 32;
+
+/// One DC's quota and rack-diversity state for [`TokenRing::nts_replicas`].
+struct NtsDc<'a> {
+    name: &'a str,
+    /// Replicas this DC still needs.
+    needed: usize,
+    /// Every distinct rack among the DC's members.
+    racks: SmallVec<[&'a str; NTS_INLINE_RACKS]>,
+    /// Racks already holding a chosen replica.
+    seen_racks: SmallVec<[&'a str; NTS_INLINE_RACKS]>,
+    /// Eligible nodes passed over because their rack was already represented,
+    /// in ring order; `skipped_taken` of them have been used.
+    skipped: SmallVec<[u64; NTS_INLINE_RACKS]>,
+    skipped_taken: usize,
+}
+
+impl<'a> NtsDc<'a> {
+    fn new(name: &'a str, rf: usize) -> Self {
+        Self {
+            name,
+            needed: rf,
+            racks: SmallVec::new(),
+            seen_racks: SmallVec::new(),
+            skipped: SmallVec::new(),
+            skipped_taken: 0,
+        }
+    }
+
+    /// Fill this DC's remaining quota from its skipped nodes, oldest first.
+    fn drain_skipped_into(&mut self, result: &mut Vec<u64>) {
+        while self.needed > 0 && self.skipped_taken < self.skipped.len() {
+            result.push(self.skipped[self.skipped_taken]);
+            self.skipped_taken += 1;
+            self.needed -= 1;
+        }
+    }
+}
+
+/// The set of node ids [`TokenRing::nts_replicas`] has visited: inline and
+/// searched linearly while small, a `HashSet` once it outgrows
+/// [`NTS_INLINE_NODES`], so a large cluster's walk stays linear in the ring.
+// The inline variant is large on purpose: this value lives on one stack frame
+// for one call, and keeping it inline is what makes the call allocation-free.
+#[allow(clippy::large_enum_variant)]
+enum SeenNodes {
+    Inline(SmallVec<[u64; NTS_INLINE_NODES]>),
+    Spilled(HashSet<u64>),
+}
+
+impl Default for SeenNodes {
+    fn default() -> Self {
+        Self::Inline(SmallVec::new())
+    }
+}
+
+impl SeenNodes {
+    /// `true` when `node_id` was not seen before (and is now).
+    fn insert(&mut self, node_id: u64) -> bool {
+        match self {
+            Self::Inline(nodes) if nodes.contains(&node_id) => false,
+            Self::Inline(nodes) if nodes.len() < NTS_INLINE_NODES => {
+                nodes.push(node_id);
+                true
+            }
+            Self::Inline(nodes) => {
+                let mut set: HashSet<u64> = nodes.iter().copied().collect();
+                set.insert(node_id);
+                *self = Self::Spilled(set);
+                true
+            }
+            Self::Spilled(set) => set.insert(node_id),
+        }
     }
 }
 
@@ -951,6 +1015,150 @@ mod tests {
                     "dc2 should fill to rf={} with {} nodes", dc2_rf, num_dc2_nodes);
             }
         }
+
+        /// The stack-resident `nts_replicas` chooses exactly what the
+        /// HashMap-based implementation it replaced chose: the same replicas,
+        /// in the same order within each DC. Covers vnodes, rack skipping,
+        /// ineligible members, a DC with no members, and clusters past the
+        /// inline bounds (more than `NTS_INLINE_NODES` nodes, more racks than
+        /// `NTS_INLINE_RACKS`).
+        #[test]
+        fn nts_replicas_matches_the_hashmap_reference(
+            nodes in prop::collection::vec((0u8..3, 0u8..10, 0u8..5), 1..48),
+            vnodes in 1usize..6,
+            rfs in (0usize..5, 0usize..5, 0usize..3),
+            token_seed in any::<u64>(),
+            query_token in prop::num::i64::ANY,
+        ) {
+            let mut ring = TokenRing::new();
+            let mut tokens = token_seed;
+            for (i, &(dc, rack, state)) in nodes.iter().enumerate() {
+                let id = i as u64 + 1;
+                let mut info = make_node_dc("n:7000", &format!("dc{dc}"), &format!("r{rack}"));
+                info.state = match state {
+                    0 => NodeState::Joining,
+                    1 => NodeState::Learner { owns_tokens: false },
+                    2 => NodeState::Learner { owns_tokens: true },
+                    _ => NodeState::Normal,
+                };
+                ring.add_node(id, info);
+                let owned: Vec<i64> = (0..vnodes)
+                    .map(|_| {
+                        tokens = tokens.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        tokens as i64
+                    })
+                    .collect();
+                ring.assign_tokens(id, &owned);
+            }
+            // dc3 never has members: its quota can never fill.
+            let dc_rf = HashMap::from([
+                ("dc0".to_string(), rfs.0),
+                ("dc1".to_string(), rfs.1),
+                ("dc3".to_string(), rfs.2),
+            ]);
+            let got = ring.nts_replicas(query_token, &dc_rf);
+            let want = reference_nts_replicas(&ring, query_token, &dc_rf);
+            for dc in ["dc0", "dc1", "dc3"] {
+                let in_dc = |ids: &[u64]| -> Vec<u64> {
+                    ids.iter()
+                        .copied()
+                        .filter(|&id| ring.get_node(id).unwrap().data_center == dc)
+                        .collect()
+                };
+                prop_assert_eq!(in_dc(&got), in_dc(&want), "replicas of {} differ", dc);
+            }
+            prop_assert_eq!(got.len(), want.len());
+        }
+    }
+
+    /// The implementation `nts_replicas` had before its scratch state moved to
+    /// the stack, kept verbatim as the oracle for
+    /// `nts_replicas_matches_the_hashmap_reference`.
+    fn reference_nts_replicas(
+        ring: &TokenRing,
+        token: Token,
+        dc_rf: &HashMap<String, usize>,
+    ) -> Vec<u64> {
+        use std::collections::HashMap as Map;
+
+        let mut dc_racks: Map<&str, HashSet<&str>> = Map::new();
+        for info in ring.nodes.values() {
+            if dc_rf.contains_key(&info.data_center) {
+                dc_racks
+                    .entry(&info.data_center)
+                    .or_default()
+                    .insert(&info.rack);
+            }
+        }
+        let rack_count: Map<&str, usize> = dc_racks
+            .iter()
+            .map(|(&dc, racks)| (dc, racks.len()))
+            .collect();
+
+        let total_rf: usize = dc_rf.values().sum();
+        let mut result = Vec::with_capacity(total_rf);
+        let mut seen = HashSet::new();
+        let mut needed: Map<&str, usize> =
+            dc_rf.iter().map(|(dc, &rf)| (dc.as_str(), rf)).collect();
+        let mut seen_racks: Map<&str, HashSet<&str>> = Map::new();
+        let mut skipped: Map<&str, Vec<u64>> = Map::new();
+        let all_filled = |needed: &Map<&str, usize>| needed.values().all(|&n| n == 0);
+        let clockwise = ring.ring.range(token..).chain(ring.ring.range(..token));
+
+        for (_, &node_id) in clockwise {
+            if all_filled(&needed) {
+                break;
+            }
+            if !seen.insert(node_id) {
+                continue;
+            }
+            let info = match ring.nodes.get(&node_id) {
+                Some(i) => i,
+                None => continue,
+            };
+            let eligible = matches!(
+                info.state,
+                NodeState::Normal | NodeState::Learner { owns_tokens: true }
+            );
+            if !eligible {
+                continue;
+            }
+            let dc = info.data_center.as_str();
+            let rack = info.rack.as_str();
+            let dc_needed = match needed.get_mut(dc) {
+                Some(n) if *n > 0 => n,
+                _ => continue,
+            };
+            let dc_rack_count = rack_count.get(dc).copied().unwrap_or(0);
+            let dc_seen_racks = seen_racks.entry(dc).or_default();
+            if dc_seen_racks.len() < dc_rack_count {
+                if dc_seen_racks.contains(rack) {
+                    skipped.entry(dc).or_default().push(node_id);
+                    continue;
+                }
+                dc_seen_racks.insert(rack);
+            }
+            result.push(node_id);
+            *dc_needed -= 1;
+            if dc_seen_racks.len() == dc_rack_count {
+                let dc_skipped = skipped.entry(dc).or_default();
+                while *dc_needed > 0 && !dc_skipped.is_empty() {
+                    result.push(dc_skipped.remove(0));
+                    *dc_needed -= 1;
+                }
+            }
+        }
+        for (dc, dc_skipped) in &mut skipped {
+            let dc_needed = match needed.get_mut(dc) {
+                Some(n) if *n > 0 => n,
+                _ => continue,
+            };
+            while *dc_needed > 0 && !dc_skipped.is_empty() {
+                result.push(dc_skipped.remove(0));
+                *dc_needed -= 1;
+            }
+        }
+        result
     }
 }
 

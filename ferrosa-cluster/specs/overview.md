@@ -81,7 +81,7 @@ repair or prove legacy/mixed-version peer receipts.
 | `consistency.rs` | `ConsistencyLevel` enum, `block_for`/`block_for_dc`, wire + string codecs |
 | `controller/` | `ModeController`, `ClusterStateHolder`, `bootstrap/` 8-phase pipeline, `membership` (`MembershipChanger`), `cluster_rejoin`, `invite`, `operator`, `peer_*` |
 | `mode.rs` | `DeploymentMode` enum + transition rules |
-| `ring/` | `TokenRing`, SimpleStrategy + NetworkTopologyStrategy replica selection |
+| `ring/` | `TokenRing`, SimpleStrategy + NetworkTopologyStrategy replica selection (per-request NTS lookup allocates only its result) |
 | `pair/` | two-node primary/secondary coordination, switchover, catch-up |
 | `rebalance.rs` | token-skew rebalancing with data streaming |
 | `repair/` | Merkle trees, repair coordinator/executor, scheduler, quarantine→refill trigger, RPC, cluster view |
