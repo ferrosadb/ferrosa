@@ -2164,7 +2164,7 @@ impl ClusterCoordinator {
         &self,
         table_id: &TableId,
     ) -> crate::error::Result<Vec<ferrosa_sstable::types::Partition>> {
-        // Uncapped: a range read's result is bounded by the query's own LIMIT,
+        // Uncapped: a read's result is bounded by the query's own LIMIT,
         // never by a server-side cap. Route through the streaming path so this
         // does not materialize a capped window.
         self.coordinate_range_read_limited_rows(table_id, usize::MAX, 0)
@@ -7503,11 +7503,13 @@ mod tests {
     // Additional coverage: empty ring range read
     // -----------------------------------------------------------------------
 
-    /// Range read on an empty ring returns an error (no nodes at all).
+    /// Range read on an empty ring with a registered empty table returns no partitions.
     #[tokio::test]
     async fn coordinate_range_read_empty_ring_returns_empty() {
         let dir = tempfile::tempdir().unwrap();
         let storage = test_storage(dir.path());
+
+        register_test_table(&storage);
 
         let coordinator = make_coordinator(
             TokenRing::new(),
@@ -7521,8 +7523,9 @@ mod tests {
         let table_id = TableId::new("test_ks", "test_tbl");
         let result = coordinator.coordinate_range_read(&table_id).await;
         // Empty ring means no nodes to contact at all, should return Ok([])
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_empty());
+
+        let partitions = result.expect("empty ring range read must succeed");
+        assert!(partitions.is_empty());
     }
 
     // -----------------------------------------------------------------------
