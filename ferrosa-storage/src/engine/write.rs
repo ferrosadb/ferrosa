@@ -466,7 +466,7 @@ impl StorageEngine {
                 );
                 return Err(e);
             }
-            state.last_commit_log_position.store(Arc::new(Some(cl_pos)));
+            state.last_commit_log_position.record(cl_pos);
             // Set the first-unflushed timestamp via CAS — succeeds at most once
             // per memtable epoch, no contention after the first write.
             if state

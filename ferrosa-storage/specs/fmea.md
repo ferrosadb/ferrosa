@@ -342,3 +342,12 @@ owned row and returns it by move, retaining row/cell capacity. The allocation
 budget guard covers this regression and validates values, tombstones and BTI
 lookups. Legacy collection expansion may still allocate when transforming a
 whole-value legacy blob into elements; ordinary scalar/expanded rows bypass it.
+
+## Per-write commit-log position recording (2026-12-11, t_5362eafe)
+
+| ID | Failure mode | Effect | S | O | D | RPN | Mitigation |
+|---|---|---|---|---|---|---|---|
+| ST-115 | **Every write allocated to record the table's commit-log position.** `write_row` stored `Arc::new(Some(position))` into an `ArcSwap`, and each store scanned every thread's debt slots | 4.7% of node CPU at the lab peak (c68a001d7) went to `arc_swap` `Debt::pay_all`; one allocation per write. A late, lower store could also move the position backwards (that direction only made the checkpoint cover less) | 4 | 8 | 6 | 192 → 16 | **Fixed:** `PositionHighWater`, a `parking_lot::Mutex<Option<CommitLogPosition>>` that keeps the maximum. Tests: `tests/write_position_alloc.rs` (200 steady-state writes made 200 allocations of layout (40, 8) before, none after), `engine::position_high_water_tests` (a late lower position does not lower it; concurrent writers keep the maximum; both fail with last-writer-wins). |
+
+Open, not fixed here: flush reads this position before rotating the memtable, and a writer records its position only after its memtable insert. A writer that has appended to the commit log but not yet inserted can land in the next memtable while the checkpoint already covers its position, so a crash before the next flush could skip it at replay (t_0feb070f).
+

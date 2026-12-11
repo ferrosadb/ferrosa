@@ -1869,10 +1869,94 @@ impl PinState {
     }
 }
 
+/// The highest commit-log position recorded for a table.
+///
+/// Every write records its position here and flush reads it, so recording must
+/// cost no allocation. An `ArcSwap<Option<_>>` once held it: each write built a
+/// new `Arc` and its store scanned every thread's debt slots, 4.7% of node CPU
+/// at the lab peak (c68a001d7, 2026-12-11). A position is two `u64`s, too wide
+/// for one atomic, so an uncontended mutex holds it; the critical section is
+/// one comparison and one copy.
+///
+/// Recording keeps the maximum, so a writer that records late cannot move the
+/// position backwards. (Last-writer-wins could; that only made the checkpoint
+/// cover less.)
+#[derive(Debug, Default)]
+struct PositionHighWater(parking_lot::Mutex<Option<CommitLogPosition>>);
+
+impl PositionHighWater {
+    /// Raise the recorded position to `position` if it is higher.
+    fn record(&self, position: CommitLogPosition) {
+        let mut current = self.0.lock();
+        if current.is_none_or(|recorded| position > recorded) {
+            *current = Some(position);
+        }
+    }
+
+    /// The highest position recorded so far, if any.
+    fn get(&self) -> Option<CommitLogPosition> {
+        *self.0.lock()
+    }
+}
+
+#[cfg(test)]
+mod position_high_water_tests {
+    use super::{CommitLogPosition, PositionHighWater};
+
+    fn at(segment_id: u64, offset: u64) -> CommitLogPosition {
+        CommitLogPosition { segment_id, offset }
+    }
+
+    #[test]
+    fn nothing_recorded_reads_as_none() {
+        assert_eq!(PositionHighWater::default().get(), None);
+    }
+
+    /// Two writers can record out of order: the one with the later position
+    /// may finish first. The earlier position arriving last must not lower
+    /// the recorded one, within a segment or across segments.
+    #[test]
+    fn a_late_lower_position_does_not_move_it_backwards() {
+        let high = PositionHighWater::default();
+        high.record(at(3, 200));
+        high.record(at(3, 150));
+        assert_eq!(high.get(), Some(at(3, 200)));
+        high.record(at(2, 9_000));
+        assert_eq!(high.get(), Some(at(3, 200)));
+        high.record(at(4, 0));
+        assert_eq!(high.get(), Some(at(4, 0)));
+    }
+
+    /// Concurrent writers each record their own positions; the result is the
+    /// maximum of all of them, whatever the interleaving.
+    #[test]
+    fn concurrent_records_keep_the_maximum() {
+        let high = std::sync::Arc::new(PositionHighWater::default());
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                let high = std::sync::Arc::clone(&high);
+                std::thread::spawn(move || {
+                    for i in 0..1_000u64 {
+                        // Interleave segments so threads race across them.
+                        high.record(at(i % 7, t * 1_000 + i));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        // Segment 6 is the highest any thread wrote; within it the largest
+        // offset is thread 7's last i with i % 7 == 6, which is i = 993.
+        assert_eq!(high.get(), Some(at(6, 7_000 + 993)));
+    }
+}
+
 /// Per-table state: store (which owns the schema) + optional NVMe pin.
 ///
 /// Shared as `Arc<TableState>` and never mutated through `&mut`: every field
-/// that changes after registration is atomic or `ArcSwap`-published.
+/// that changes after registration is atomic, `ArcSwap`-published or behind
+/// its own lock.
 struct TableState {
     /// Soft scheduling threshold derived once from node seed and table identity.
     /// Stored as a scalar so request tasks never hash, allocate, sleep or wait.
@@ -1887,14 +1971,10 @@ struct TableState {
     /// `compare_exchange(0, now)` that succeeds at most once per memtable
     /// epoch, no contention thereafter.
     first_unflushed_write_at_nanos: std::sync::atomic::AtomicI64,
-    /// Latest commit-log position written for this table. Updated on every
+    /// Highest commit-log position written for this table. Advanced on every
     /// write; passed to `commit_log.discard_completed()` after flush so that
-    /// fully-flushed segments can be GC'd.
-    ///
-    /// `ArcSwap` keeps the hot-path update lock-free — one `Arc::new` (~30ns)
-    /// plus an atomic pointer swap, with no mutex contention even when
-    /// many threads write to the same table concurrently.
-    last_commit_log_position: ArcSwap<Option<CommitLogPosition>>,
+    /// fully-flushed segments can be GC'd. See [`PositionHighWater`].
+    last_commit_log_position: PositionHighWater,
     /// Set before recording rejected replay. Also protects the WAL if the
     /// durable status write itself fails. Never reset by successful replay.
     recovery_incomplete: AtomicBool,
@@ -5398,9 +5478,7 @@ impl StorageEngine {
         let applied = Self::apply_replay_mutation_strict(data_dir, tables, mutation)?;
         debug_assert!(applied, "table {table_id} vanished during open-time replay");
         if !state.recovery_incomplete.load(Ordering::Acquire) {
-            state
-                .last_commit_log_position
-                .store(Arc::new(Some(position)));
+            state.last_commit_log_position.record(position);
         }
         Ok(true)
     }
@@ -5700,7 +5778,7 @@ impl StorageEngine {
         let _recovery = self.recovery_checkpoint_gate.read();
         // Read before the rotation: the checkpoint may cover only mutations
         // already in the memtable the rotation flushes.
-        let cl_position = **state.last_commit_log_position.load();
+        let cl_position = state.last_commit_log_position.get();
         let (result, outcome) = ddl(&state.store)?;
         // A rotation of an empty memtable flushed nothing, so there is nothing
         // to account for. An index DDL changes no table schema, so the local
@@ -5933,7 +6011,7 @@ impl StorageEngine {
             store,
             pin: ArcSwap::from_pointee(PinState::default()),
             first_unflushed_write_at_nanos: std::sync::atomic::AtomicI64::new(0),
-            last_commit_log_position: ArcSwap::from_pointee(None),
+            last_commit_log_position: PositionHighWater::default(),
             recovery_incomplete: AtomicBool::new(recovery_incomplete),
             write_pressure_notify: Arc::new(tokio::sync::Notify::new()),
             write_pressure_percent: Arc::new(AtomicU64::new(0)),
@@ -6156,7 +6234,7 @@ impl StorageEngine {
         // window (t_237efb08), unchanged by this: the write path appends to
         // the commit log BEFORE its memtable put, so a row appended under the
         // old ordinals can still be put after the swap.
-        let cl_position = **state.last_commit_log_position.load();
+        let cl_position = state.last_commit_log_position.get();
         let pressure_notify = Arc::clone(&state.write_pressure_notify);
         // CREATE TABLE runs this as its durability barrier with the schema it
         // just registered; that changes nothing on disk and must not cost a
@@ -10560,7 +10638,7 @@ impl StorageEngine {
                     ))
                 })?;
                 state.store.write(&mutation.key, row)?;
-                state.last_commit_log_position.store(Arc::new(Some(cl_pos)));
+                state.last_commit_log_position.record(cl_pos);
                 if state
                     .first_unflushed_write_at_nanos
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -10754,7 +10832,7 @@ impl StorageEngine {
                 state.store.write(&m.key, row.clone())?;
             }
             if let Some(&cl_pos) = positions.get(&table_id) {
-                state.last_commit_log_position.store(Arc::new(Some(cl_pos)));
+                state.last_commit_log_position.record(cl_pos);
                 if state
                     .first_unflushed_write_at_nanos
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -12379,7 +12457,7 @@ impl StorageEngine {
 
         // Snapshot the commit log position before flushing. All mutations
         // up to this position are in the memtable we're about to flush.
-        let cl_position = **state.last_commit_log_position.load();
+        let cl_position = state.last_commit_log_position.get();
 
         // DURABILITY BARRIER (do not reorder): `store.flush()` only returns
         // Ok after the SSTable's component files AND their directory entries
