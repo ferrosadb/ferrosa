@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-cql
 doc: roadmap
-last_updated: 2026-10-10
+last_updated: 2026-12-11
 ---
 
 # ferrosa-cql — Roadmap
@@ -12,6 +12,16 @@ real backlog is structural and security-shaped.
 
 ## Recently addressed
 
+- **Pipelined responses share a socket write (2026-12-11).** Coalescing took
+  only responses already queued, and on the shared `cql` runtime the loop ran
+  before the handlers queued behind it, so a pipelined burst still went out
+  one response per write (lab 2026-12-11: `writev` 5.7% of node CPU, half of
+  it from `handle_connection`). The loop now steps aside once while other
+  requests are in flight (`[cql] write_batch_yields`, default 1): 16 pipelined
+  responses went from 16 writes to 1. `ferrosa_cql_responses_flushed_total /
+  ferrosa_cql_response_flushes_total` gives the ratio a lab run achieves.
+  **Next:** read that ratio and the `writev` share from the next lab profile;
+  a handler stolen by another worker is not covered by one step aside.
 - **Connection backpressure (2026-12-04).** At the per-connection dispatch
   limit, stop reading input and keep draining responses. Immediate overload
   rejection is opt-in through STARTUP `THROW_ON_OVERLOAD=1` or `true`.

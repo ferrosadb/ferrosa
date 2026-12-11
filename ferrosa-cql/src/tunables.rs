@@ -1,7 +1,7 @@
 //! Module: Operator-tunable CQL socket numbers (response write batching, read room).
 //! Correctness: Every value is read once, strictly; a malformed value is an error naming its variable, never a default. Defaults equal the former constants.
-//! Last revised: 2026-12-10
-//! Last changed: Added so the numbers can be set from `[cql]` in the server TOML without a rebuild.
+//! Last revised: 2026-12-11
+//! Last changed: Add `write_batch_yields`, the steps aside a response batch takes before its flush.
 
 use std::sync::OnceLock;
 
@@ -11,6 +11,8 @@ use ferrosa_common::tunable::{env_text, or_die, resolve_num_in};
 pub const WRITE_BATCH_MAX_RESPONSES_ENV: &str = "FERROSA_CQL_WRITE_BATCH_MAX_RESPONSES";
 /// Response bytes buffered before a socket write.
 pub const WRITE_BATCH_MAX_BYTES_ENV: &str = "FERROSA_CQL_WRITE_BATCH_MAX_BYTES";
+/// Times a response batch lets its worker's queued tasks run before flushing.
+pub const WRITE_BATCH_YIELDS_ENV: &str = "FERROSA_CQL_WRITE_BATCH_YIELDS";
 /// Room a client connection's read buffer is refilled to.
 pub const READ_CHUNK_BYTES_ENV: &str = "FERROSA_CQL_READ_CHUNK_BYTES";
 /// Least room offered to a socket read; defaults to a quarter of the chunk.
@@ -21,6 +23,7 @@ pub const MIN_READ_ROOM_BYTES_ENV: &str = "FERROSA_CQL_MIN_READ_ROOM_BYTES";
 pub struct CqlTunables {
     pub write_batch_max_responses: usize,
     pub write_batch_max_bytes: usize,
+    pub write_batch_yields: usize,
     pub read_chunk: usize,
     pub min_read_room: usize,
 }
@@ -30,6 +33,7 @@ impl Default for CqlTunables {
         Self {
             write_batch_max_responses: crate::connection::MAX_COALESCED_RESPONSES,
             write_batch_max_bytes: crate::connection::MAX_COALESCED_RESPONSE_BYTES,
+            write_batch_yields: crate::connection::COALESCE_YIELDS,
             read_chunk: crate::read_room::READ_CHUNK,
             min_read_room: crate::read_room::MIN_READ_ROOM,
         }
@@ -69,6 +73,8 @@ impl CqlTunables {
                 1024,
                 1 << 26,
             )? as usize,
+            write_batch_yields: num(WRITE_BATCH_YIELDS_ENV, d.write_batch_yields as u64, 0, 64)?
+                as usize,
             read_chunk,
             min_read_room: min_read_room as usize,
         })
@@ -119,6 +125,7 @@ mod tests {
         let t = resolve(&[]).unwrap();
         assert_eq!(t.write_batch_max_responses, 64);
         assert_eq!(t.write_batch_max_bytes, 64 * 1024);
+        assert_eq!(t.write_batch_yields, 1);
         assert_eq!(t.read_chunk, 32 * 1024);
         assert_eq!(t.min_read_room, 8 * 1024);
     }
@@ -128,12 +135,14 @@ mod tests {
         let t = resolve(&[
             (WRITE_BATCH_MAX_RESPONSES_ENV, "32"),
             (WRITE_BATCH_MAX_BYTES_ENV, "32768"),
+            (WRITE_BATCH_YIELDS_ENV, "0"),
             (READ_CHUNK_BYTES_ENV, "65536"),
             (MIN_READ_ROOM_BYTES_ENV, "4096"),
         ])
         .unwrap();
         assert_eq!(t.write_batch_max_responses, 32);
         assert_eq!(t.write_batch_max_bytes, 32768);
+        assert_eq!(t.write_batch_yields, 0);
         assert_eq!(t.read_chunk, 65536);
         assert_eq!(t.min_read_room, 4096);
         let t = resolve(&[(READ_CHUNK_BYTES_ENV, "65536")]).unwrap();
@@ -154,5 +163,9 @@ mod tests {
             }
         }
         assert!(resolve(&[(MIN_READ_ROOM_BYTES_ENV, "999999")]).is_err());
+        for bad in ["lots", "-1", "1.5", "65"] {
+            let err = resolve(&[(WRITE_BATCH_YIELDS_ENV, bad)]).unwrap_err();
+            assert!(err.contains(WRITE_BATCH_YIELDS_ENV), "{bad}: {err}");
+        }
     }
 }

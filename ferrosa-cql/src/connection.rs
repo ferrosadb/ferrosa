@@ -1,8 +1,8 @@
 //! Module: Per-connection CQL native-protocol handler.
 //! Correctness: Correct when protocol state transitions, prepared metadata, and bound-value
 //! substitution preserve the CQL wire contract, and bounded admission can pause input while responses drain.
-//! Last revised: 2026-12-04
-//! Last changed: Default to connection backpressure with STARTUP overload rejection as an opt-in.
+//! Last revised: 2026-12-11
+//! Last changed: A response batch steps aside once for its worker's queued handlers before flushing, while other requests are in flight.
 //!
 //! Per-connection CQL protocol handler.
 //!
@@ -78,6 +78,43 @@ pub(crate) const MAX_COALESCED_RESPONSES: usize = 64;
 /// then waits for the flush. `Framed` enforces it as its backpressure
 /// boundary (its default, 8 KiB, would split a batch of small responses).
 pub(crate) const MAX_COALESCED_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Times one response batch steps aside for the tasks queued on its worker
+/// before it is flushed, while other requests on the connection are in
+/// flight.
+///
+/// The loop and its request handlers share the `cql` runtime. A handler that
+/// finishes wakes the loop into its worker's LIFO slot, so the loop runs
+/// before the handlers queued behind it and, with only `try_recv`, writes one
+/// response per socket write (16 pipelined requests took 16 writes; see
+/// `connection_write_coalescing_tests`). One step aside requeues the loop at
+/// the back of the worker's run queue: the handlers already queued run, their
+/// responses join the batch, and the batch is written once. No timer is
+/// involved, and a connection with no other request in flight flushes at
+/// once. `0` restores the previous behaviour.
+pub(crate) const COALESCE_YIELDS: usize = 1;
+
+/// Requeue the current task at the back of its worker's run queue, once.
+///
+/// Unlike `tokio::task::yield_now`, which defers the wake-up until the worker
+/// next parks or does maintenance (up to a whole scheduler tick under load),
+/// a task that wakes itself is rescheduled behind the tasks already queued.
+struct StepAside(bool);
+
+impl std::future::Future for StepAside {
+    type Output = ();
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0 {
+            return std::task::Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
+}
 
 const CONSENSUS_UNAVAILABLE_MESSAGE: &str =
     "node unavailable: consensus runtime failed; retry another node";
@@ -547,45 +584,70 @@ pub(crate) async fn handle_connection<S>(
                 // behind it, then flush once: responses that are ready
                 // together share one socket write. `try_recv` never waits, so
                 // a lone response is flushed at once. Responses keep their
-                // queue order. See `MAX_COALESCED_RESPONSES`.
+                // queue order. See `MAX_COALESCED_RESPONSES` and
+                // `COALESCE_YIELDS`.
+                let tunables = crate::tunables::cql_tunables();
                 let mut keep_open = true;
                 let mut batched = 0usize;
+                let mut steps_left = tunables.write_batch_yields;
+                let mut steps_taken = 0usize;
                 let mut next = Some(first);
-                while let Some(resp) = next.take() {
-                    // Apply any keyspace mutation that the spawned handler
-                    // observed (e.g. a `USE` statement). Mutations land here in
-                    // spawn-completion order, not request-arrival order — same
-                    // semantics as Cassandra under concurrent USE issuance.
-                    if let Some(ks) = resp.keyspace_after {
-                        current_keyspace = ks;
+                loop {
+                    while let Some(resp) = next.take() {
+                        // Apply any keyspace mutation that the spawned handler
+                        // observed (e.g. a `USE` statement). Mutations land here in
+                        // spawn-completion order, not request-arrival order — same
+                        // semantics as Cassandra under concurrent USE issuance.
+                        if let Some(ks) = resp.keyspace_after {
+                            current_keyspace = ks;
+                        }
+                        if resp.bump_request_counter {
+                            state.connection_tracker.increment_requests(&peer);
+                        }
+                        keep_open = apply_handle_result(
+                            resp.result,
+                            resp.stream_id,
+                            resp.response_version,
+                            &mut framed,
+                            &state,
+                            peer,
+                            &auth_context,
+                            &current_keyspace,
+                            &sub_tx,
+                            &mut subscription_state,
+                        )
+                        .await;
+                        batched += 1;
+                        if !keep_open || batched >= tunables.write_batch_max_responses {
+                            break;
+                        }
+                        // `Err` is not a failure: `Empty` means nothing else is
+                        // ready. The channel cannot disconnect while this loop
+                        // holds `resp_tx`.
+                        next = resp_rx.try_recv().ok();
                     }
-                    if resp.bump_request_counter {
-                        state.connection_tracker.increment_requests(&peer);
-                    }
-                    keep_open = apply_handle_result(
-                        resp.result,
-                        resp.stream_id,
-                        resp.response_version,
-                        &mut framed,
-                        &state,
-                        peer,
-                        &auth_context,
-                        &current_keyspace,
-                        &sub_tx,
-                        &mut subscription_state,
-                    )
-                    .await;
-                    batched += 1;
+                    // Nothing else is queued. If other requests on this
+                    // connection are still in flight, let the tasks queued on
+                    // this worker run once and take what they produced; see
+                    // `COALESCE_YIELDS`. Consumed responses have released their
+                    // permits, so a lone request never steps aside.
+                    let others_in_flight = in_flight.available_permits() < max_in_flight;
                     if !keep_open
-                        || batched >= crate::tunables::cql_tunables().write_batch_max_responses
+                        || batched >= tunables.write_batch_max_responses
+                        || steps_left == 0
+                        || !others_in_flight
                     {
                         break;
                     }
-                    // `Err` is not a failure: `Empty` means nothing else is
-                    // ready. The channel cannot disconnect while this loop
-                    // holds `resp_tx`.
+                    steps_left -= 1;
+                    steps_taken += 1;
+                    StepAside(false).await;
                     next = resp_rx.try_recv().ok();
+                    if next.is_none() {
+                        break;
+                    }
                 }
+                crate::request_metrics::record_response_flush(batched, steps_taken);
                 // The loop does not read another request until this returns,
                 // so a client that stops reading still stops the reader.
                 if let Err(e) = framed.flush().await {

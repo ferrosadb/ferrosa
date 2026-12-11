@@ -93,6 +93,22 @@ order on the wire are those of separate sends. The loop reads no further
 request until the flush returns, so a client that stops reading still stops
 the reader. Pinned by `connection_write_coalescing_tests.rs`.
 
+The loop and its request handlers run on the same `cql` runtime. A handler
+that finishes wakes the loop into its worker's LIFO slot, so the loop used to
+run before the handlers queued behind it and wrote one response per socket
+write even for a pipelined burst (16 pipelined PREPAREs: 16 writes). When the
+channel is empty but other requests on the connection are still in flight, the
+loop now steps aside once (`COALESCE_YIELDS`, `[cql] write_batch_yields`,
+default 1): it requeues itself at the back of the worker's run queue, the
+queued handlers run, and their responses join the batch (the same burst: 1
+write). It is a requeue, not a timer. A request alone on its connection never
+steps aside. `0` restores the previous behaviour.
+
+`/metrics` exposes `ferrosa_cql_response_flushes_total`,
+`ferrosa_cql_responses_flushed_total` and
+`ferrosa_cql_response_steps_aside_total`; responses over flushes is the
+responses per socket write a run achieved.
+
 ## Data flow
 
 **Optional metadata discovery.** After registered virtual-table lookup, a

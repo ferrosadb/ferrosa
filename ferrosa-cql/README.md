@@ -610,5 +610,6 @@ aborts startup naming the variable (`tunables::validate_env`).
 |---|---|---|---|
 | `write_batch_max_responses` | `FERROSA_CQL_WRITE_BATCH_MAX_RESPONSES` | 64 | responses per socket write (`1..=4096`) |
 | `write_batch_max_bytes` | `FERROSA_CQL_WRITE_BATCH_MAX_BYTES` | 65536 | bytes buffered before a write (`1024..=67108864`) |
+| `write_batch_yields` | `FERROSA_CQL_WRITE_BATCH_YIELDS` | 1 | times a response batch lets its worker's queued handlers run before flushing, while other requests on the connection are in flight; `0` flushes as soon as the channel is empty (`0..=64`) |
 | `read_chunk_bytes` | `FERROSA_CQL_READ_CHUNK_BYTES` | 32768 | room a read buffer is refilled to (`1024..=16777216`) |
 | `min_read_room_bytes` | `FERROSA_CQL_MIN_READ_ROOM_BYTES` | a quarter of the chunk | least room offered to a read (at most the chunk) |
