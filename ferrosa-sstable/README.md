@@ -281,6 +281,33 @@ New counters: `device_reads`, `coalesced_waits`, `merged_reads`,
 `reader::tests::merged_chunk_reads_decode_each_chunk_exactly_and_isolate_a_corrupt_one`.
 Bench: `benches/chunk_cache.rs` (`concurrent_misses`, allocations per op).
 
+#### Warming new SSTables (t_2aa63e9e step 4)
+
+`SSTableReader::warm_resident_cache(&WarmConfig)` loads a new file's data
+chunks into the resident cache before it serves reads. Flush and compaction
+write with `O_DIRECT`, so a new file is in no cache and, without warming,
+every first read of it misses to the device. Warming reads 1 MiB runs through
+the flight table (a concurrent read of the same chunk waits for it, never
+reads twice), publishes them speculative, caps its rate, and pauses whenever a
+foreground miss is loading anywhere in the process.
+
+| Key (TOML `[storage]`) | Env | Meaning | Default |
+|---|---|---|---|
+| `sstable_warm_enabled` | `FERROSA_SSTABLE_WARM` | warm new flushed/compacted SSTables before publication | `true` |
+| `sstable_warm_rate_mb_s` | `FERROSA_SSTABLE_WARM_RATE_MB_S` | decoded MB/s cap, `1..=100000` | `400` |
+| `sstable_warm_max_bytes` | `FERROSA_SSTABLE_WARM_MAX_BYTES` | larger SSTables are not warmed (counted) | `4294967296` |
+| `sstable_warm_max_millis` | `FERROSA_SSTABLE_WARM_MAX_MILLIS` | longest one warm may delay publication, `1..=600000` | `10000` |
+
+A file larger than the cache's free room is skipped, so warming never evicts.
+Counters: `warmed_chunks_total`, `warm_skipped_total`, `warm_incomplete_total`
+(`ferrosa_sstable_data_cache_*`). Why warming and not read-ahead: on the
+Linux lab host (NVMe, page cache bypassed, 14 × 128 MiB files, uniform 16 KiB
+reads at 20k/s), point reads left the set 92.6% resident after 15 s with miss
+p99 418 µs; read-ahead of 1–15 chunks raised miss p99 to 1.3–2.5 ms and read
+0.4–2.1 GiB that was never used; background warming at 200 MB/s reached 100%
+in 9.4 s with miss p99 466 µs. Harness: `examples/read_ahead_eval.rs`. Tests:
+`coalesce_tests::warming_*`.
+
 Explicit legacy `FERROSA_SSTABLE_CHUNK_CACHE_ENTRIES` or
 `FERROSA_SSTABLE_CHUNK_CACHE_BYTES` retain the per-reader direct-mapped policy
 unless `FERROSA_STORAGE_CACHE_BYTES` is also set. Legacy defaults are 128 entries

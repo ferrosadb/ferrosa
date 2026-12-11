@@ -43,8 +43,31 @@ struct Counters {
     read_ahead_chunks: AtomicU64,
     /// Callers sent to an uncached read because a load's waiters were full.
     waiter_overflows: AtomicU64,
+    /// Chunks loaded by pre-publication warming of new SSTables.
+    warmed_chunks: AtomicU64,
+    /// SSTables not warmed (too large, no room in the cache).
+    warm_skipped: AtomicU64,
+    /// SSTables published partly warm (deadline, cache full, read error).
+    warm_incomplete: AtomicU64,
     evictions: AtomicU64,
     refusals: AtomicU64,
+}
+
+/// Foreground misses loading now, process-wide; warming pauses while > 0.
+static FOREGROUND_LOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one foreground miss for its lifetime (panic-safe).
+struct ForegroundLoad;
+impl ForegroundLoad {
+    fn begin() -> Self {
+        FOREGROUND_LOADS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ForegroundLoad {
+    fn drop(&mut self) {
+        FOREGROUND_LOADS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CacheStats {
@@ -68,6 +91,9 @@ pub(crate) struct CacheStats {
     pub merged_chunks: u64,
     pub read_ahead_chunks: u64,
     pub waiter_overflows: u64,
+    pub warmed_chunks: u64,
+    pub warm_skipped: u64,
+    pub warm_incomplete: u64,
     pub evictions: u64,
     pub admission_refusals: u64,
 }
@@ -137,6 +163,9 @@ pub(crate) struct Coalesce {
     pub max_gap_bytes: usize,
     /// Chunks after a missed one loaded with it (0: none).
     pub read_ahead_chunks: usize,
+    /// A warming load, not a read: every chunk it publishes is speculative,
+    /// and it does not count as a foreground miss.
+    pub warm: bool,
 }
 
 impl Coalesce {
@@ -147,6 +176,7 @@ impl Coalesce {
         max_span_bytes: 0,
         max_gap_bytes: 0,
         read_ahead_chunks: 0,
+        warm: false,
     };
 
     #[cfg(test)]
@@ -224,6 +254,9 @@ impl ResidentCache {
             merged_chunks: c.merged_chunks.load(Ordering::Relaxed),
             read_ahead_chunks: c.read_ahead_chunks.load(Ordering::Relaxed),
             waiter_overflows: c.waiter_overflows.load(Ordering::Relaxed),
+            warmed_chunks: c.warmed_chunks.load(Ordering::Relaxed),
+            warm_skipped: c.warm_skipped.load(Ordering::Relaxed),
+            warm_incomplete: c.warm_incomplete.load(Ordering::Relaxed),
             evictions: c.evictions.load(Ordering::Relaxed),
             admission_refusals: c.refusals.load(Ordering::Relaxed),
         }
@@ -424,12 +457,18 @@ impl CacheHandle {
         if self.cache.capacity == 0 {
             return Ok(None);
         }
-        if let Some(cached) = self.get(chunk) {
+        if config.warm {
+            // Warming is not a read: no hit or miss counted, no recency.
+            if self.peek(chunk) {
+                return Ok(None);
+            }
+        } else if let Some(cached) = self.get(chunk) {
             return Ok(Some(cached));
         }
         ferrosa_common::read_scope::gate(
             ferrosa_common::read_scope::ReadRefusal::ChunkNotResident,
         )?;
+        let _foreground = (!config.warm).then(ForegroundLoad::begin);
         let limits = config.limits(source.decoded_len(chunk));
         for _ in 0..MAX_TAKEOVERS {
             match self.owner.flights.join(chunk, limits, true) {
@@ -495,13 +534,18 @@ impl CacheHandle {
         }
         // Nobody joined and no read-ahead: today's single-chunk path, with
         // no allocation beyond the chunk's own lease.
+        let one = [chunk];
         if lead.close() && config.read_ahead_chunks == 0 {
+            let speculative: &[usize] = if config.warm { &one } else { &[] };
             return self
-                .load_run(&mut lead, &[chunk], source, &[], chunk)
+                .load_run(&mut lead, &one, source, speculative, chunk)
                 .unwrap_or_else(|| Err(abandoned(chunk)));
         }
         let mut chunks = lead.close_gather();
         let mut speculative = Vec::new();
+        if config.warm {
+            speculative.push(chunk);
+        }
         for next in chunk + 1..=chunk.saturating_add(config.read_ahead_chunks) {
             if next >= source.chunk_count() {
                 break;
@@ -562,6 +606,101 @@ impl CacheHandle {
             let _ = self.load_run(lead, run, source, &[], mine);
         }
         result
+    }
+
+    /// How many of chunks `0..chunks` are cached (no hit counted, no recency).
+    pub(crate) fn resident_count(&self, chunks: usize) -> usize {
+        (0..chunks).filter(|&c| self.peek(c)).count()
+    }
+
+    /// Load every chunk of `source` into the cache ahead of any read: one
+    /// device read per `config.span_bytes` run, at most
+    /// `config.rate_bytes_per_sec` decoded bytes per second, pausing while
+    /// any foreground miss is loading. Chunks are published speculative (their
+    /// bytes count as used only once a read takes them). Skips a file too big
+    /// for `max_bytes` or for the cache's free room, so it never evicts to
+    /// warm. Stops at `max_duration`, a refused admission or a failed read.
+    /// Never fails the caller; every skip and stop is counted and returned.
+    pub(crate) fn warm(
+        &self,
+        source: &dyn ChunkSource,
+        config: &super::WarmConfig,
+    ) -> super::WarmReport {
+        use super::{WarmOutcome, WarmReport};
+        let started = std::time::Instant::now();
+        let chunks = source.chunk_count();
+        let chunk_len = if chunks == 0 {
+            0
+        } else {
+            source.decoded_len(0)
+        };
+        let total = (chunks as u64).saturating_mul(chunk_len as u64);
+        let counters = &self.cache.counters;
+        let end = |warmed: usize, bytes: u64, outcome: WarmOutcome| {
+            match outcome {
+                WarmOutcome::Complete | WarmOutcome::Disabled | WarmOutcome::NotCacheable => {}
+                WarmOutcome::TooLarge | WarmOutcome::NoRoom => {
+                    counters.warm_skipped.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    counters.warm_incomplete.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            counters
+                .warmed_chunks
+                .fetch_add(warmed as u64, Ordering::Relaxed);
+            WarmReport {
+                chunks,
+                warmed_chunks: warmed,
+                bytes,
+                elapsed: started.elapsed(),
+                outcome,
+            }
+        };
+        if !config.enabled || self.cache.capacity == 0 {
+            return end(0, 0, WarmOutcome::Disabled);
+        }
+        if total > config.max_bytes {
+            return end(0, 0, WarmOutcome::TooLarge);
+        }
+        let used = self.cache.pool.budget.used.load(Ordering::Acquire);
+        if total > self.cache.capacity.saturating_sub(used) {
+            return end(0, 0, WarmOutcome::NoRoom);
+        }
+        let per_run = (config.span_bytes / chunk_len.max(1)).max(1);
+        let deadline = started + config.max_duration;
+        let (mut warmed, mut bytes, mut first) = (0usize, 0u64, 0usize);
+        // Bounded: `first` advances by `per_run` every iteration.
+        while first < chunks {
+            let run_end = (first + per_run).min(chunks);
+            let Some(start) = (first..run_end).find(|&c| !self.peek(c)) else {
+                first = run_end;
+                continue;
+            };
+            if warm_pause(config, started, deadline, bytes).is_err() {
+                return end(warmed, bytes, WarmOutcome::Deadline);
+            }
+            let coalesce = Coalesce {
+                window: std::time::Duration::ZERO,
+                max_span_bytes: per_run * chunk_len,
+                max_gap_bytes: 0,
+                read_ahead_chunks: run_end - start - 1,
+                warm: true,
+            };
+            match self.load_from(start, source, coalesce) {
+                Ok(Some(_)) => {}
+                Ok(None) if self.peek(start) => {}
+                Ok(None) => return end(warmed, bytes, WarmOutcome::CacheFull),
+                Err(error) => {
+                    tracing::warn!(%error, chunk = start, "SSTable warming read failed; publishing partly warm");
+                    return end(warmed, bytes, WarmOutcome::Failed(error.to_string()));
+                }
+            }
+            warmed += run_end - start;
+            bytes += ((run_end - start) * chunk_len) as u64;
+            first = run_end;
+        }
+        end(warmed, bytes, WarmOutcome::Complete)
     }
 
     /// Whether `chunk` is cached, without touching hit counters or recency.
@@ -820,6 +959,30 @@ impl Drop for Owner {
             }
             cache.pool.trim_idle();
         }
+    }
+}
+
+/// Wait until no foreground miss is loading and `sent` decoded bytes fit the
+/// rate cap. `Err` once `deadline` passes. Bounded by the deadline.
+fn warm_pause(
+    config: &super::WarmConfig,
+    started: std::time::Instant,
+    deadline: std::time::Instant,
+    sent: u64,
+) -> std::result::Result<(), ()> {
+    loop {
+        let allowed =
+            u128::from(config.rate_bytes_per_sec) * started.elapsed().as_micros() / 1_000_000;
+        if FOREGROUND_LOADS.load(Ordering::Acquire) == 0 && u128::from(sent) <= allowed {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(());
+        }
+        // A rate cap and a yield to foreground reads, bounded by `deadline`:
+        // not a poll on a pump wait (the reason clippy.toml bans sleeps).
+        #[allow(clippy::disallowed_methods)]
+        std::thread::sleep(std::time::Duration::from_micros(200));
     }
 }
 

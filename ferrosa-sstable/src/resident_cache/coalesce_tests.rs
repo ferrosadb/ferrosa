@@ -107,6 +107,7 @@ fn merging(window_ms: u64, span_chunks: usize, gap_chunks: usize) -> Coalesce {
         max_span_bytes: span_chunks * CHUNK,
         max_gap_bytes: gap_chunks * CHUNK,
         read_ahead_chunks: 0,
+        warm: false,
     }
 }
 
@@ -574,6 +575,128 @@ fn a_waiter_keeps_correct_bytes_when_the_entry_is_evicted() {
         cache.stats().evictions > 0,
         "the test must evict to mean anything"
     );
+}
+
+fn warm_config(span_chunks: usize) -> crate::resident_cache::WarmConfig {
+    crate::resident_cache::WarmConfig {
+        enabled: true,
+        rate_bytes_per_sec: 1 << 40,
+        max_bytes: 1 << 40,
+        max_duration: Duration::from_secs(10),
+        span_bytes: span_chunks * CHUNK,
+    }
+}
+
+/// Warming loads every chunk, one device read per span, with each chunk's
+/// own bytes; the chunks are speculative until read.
+#[test]
+fn warming_loads_every_chunk_in_span_reads() {
+    use crate::resident_cache::WarmOutcome;
+    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let reader = cache.handle();
+    let source = TestSource::new(20);
+    let report = reader.warm(&source, &warm_config(8));
+    assert_eq!(report.outcome, WarmOutcome::Complete);
+    assert_eq!((report.chunks, report.warmed_chunks), (20, 20));
+    assert_eq!(source.reads(), 3, "20 chunks in runs of 8: three reads");
+    assert_eq!(reader.resident_count(20), 20);
+    for c in 0..20 {
+        assert_eq!(reader.get(c).unwrap().as_ref(), expected(c).as_slice());
+    }
+    let stats = cache.stats();
+    assert_eq!(stats.warmed_chunks, 20);
+    assert_eq!(stats.used_loaded_bytes, 20 * CHUNK as u64, "used once read");
+    // A second warm finds everything resident and reads nothing.
+    assert_eq!(
+        reader.warm(&source, &warm_config(8)).outcome,
+        WarmOutcome::Complete
+    );
+    assert_eq!(source.reads(), 3);
+}
+
+/// A file over `max_bytes`, or over the cache's free room, is not warmed:
+/// counted, nothing read, nothing evicted.
+#[test]
+fn warming_skips_files_too_big_for_the_cap_or_the_cache() {
+    use crate::resident_cache::WarmOutcome;
+    let cache = ResidentCache::new(256 * 1024).unwrap();
+    let reader = cache.handle();
+    let source = TestSource::new(80); // 320 KiB of chunks in a 256 KiB cache
+    let capped = crate::resident_cache::WarmConfig {
+        max_bytes: 4 * CHUNK as u64,
+        ..warm_config(8)
+    };
+    assert_eq!(reader.warm(&source, &capped).outcome, WarmOutcome::TooLarge);
+    assert_eq!(
+        reader.warm(&source, &warm_config(8)).outcome,
+        WarmOutcome::NoRoom
+    );
+    assert_eq!(source.reads(), 0);
+    assert_eq!(cache.stats().warm_skipped, 2);
+    let off = crate::resident_cache::WarmConfig {
+        enabled: false,
+        ..warm_config(8)
+    };
+    assert_eq!(reader.warm(&source, &off).outcome, WarmOutcome::Disabled);
+}
+
+/// Warming never competes with a foreground miss: while one is loading,
+/// warming waits (here until its deadline) and reads nothing.
+#[test]
+fn warming_waits_while_a_foreground_miss_is_loading() {
+    use crate::resident_cache::WarmOutcome;
+    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let reader = Arc::new(cache.handle());
+    let fg_source = Arc::new(TestSource::new(4));
+    fg_source.stall.store(true, Ordering::SeqCst);
+    let fg = {
+        let (reader, source) = (Arc::clone(&reader), Arc::clone(&fg_source));
+        std::thread::spawn(move || {
+            reader
+                .load_from(0, &*source, Coalesce::SINGLE_FLIGHT)
+                .unwrap()
+        })
+    };
+    wait_until("the foreground miss to stall", || {
+        fg_source.stalled.load(Ordering::SeqCst) == 1
+    });
+    let other = cache.handle();
+    let warm_source = TestSource::new(8);
+    let short = crate::resident_cache::WarmConfig {
+        max_duration: Duration::from_millis(150),
+        ..warm_config(4)
+    };
+    let report = other.warm(&warm_source, &short);
+    assert_eq!(report.outcome, WarmOutcome::Deadline);
+    assert_eq!(
+        warm_source.reads(),
+        0,
+        "warming read while a foreground miss was loading"
+    );
+    assert_eq!(cache.stats().warm_incomplete, 1);
+    fg_source.stall.store(false, Ordering::SeqCst);
+    fg.join().unwrap();
+    assert_eq!(
+        other.warm(&warm_source, &warm_config(4)).outcome,
+        WarmOutcome::Complete
+    );
+}
+
+/// A failed read stops warming with the error; nothing wrong is cached.
+#[test]
+fn warming_stops_on_a_failed_read_and_caches_nothing_from_it() {
+    use crate::resident_cache::WarmOutcome;
+    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let reader = cache.handle();
+    let source = TestSource::new(8);
+    source.fail.store(true, Ordering::SeqCst);
+    let report = reader.warm(&source, &warm_config(4));
+    assert!(
+        matches!(report.outcome, WarmOutcome::Failed(ref m) if m.contains("injected")),
+        "{report:?}"
+    );
+    assert_eq!(reader.resident_count(8), 0);
+    assert_eq!(cache.stats().warm_incomplete, 1);
 }
 
 #[test]

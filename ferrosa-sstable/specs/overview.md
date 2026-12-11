@@ -199,6 +199,16 @@ skips the opt-in) keeps working.
    chunk on its own; both are off by default (see the README for the
    measurement). Waiters per load are capped (`read_coalesce_max_waiters`);
    overflow reads uncached and is counted.
+8. **A new SSTable is warm before it serves (t_2aa63e9e step 4).**
+   `SSTableReader::warm_resident_cache` loads every data chunk into the
+   resident cache in 1 MiB reads through the same flight table, published
+   speculative. It is rate-capped (`FERROSA_SSTABLE_WARM_RATE_MB_S`), waits
+   while any foreground miss is loading, skips a file larger than
+   `FERROSA_SSTABLE_WARM_MAX_BYTES` or than the cache's free room (never
+   evicts to warm), and stops at `FERROSA_SSTABLE_WARM_MAX_MILLIS`, a refused
+   admission or a failed read. Every skip and stop is returned and counted;
+   `ferrosa-storage` calls it before the view install of a flushed or
+   compacted generation.
 
 ## Compression into caller-owned buffers (T-036)
 

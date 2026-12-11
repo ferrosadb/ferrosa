@@ -140,6 +140,7 @@ impl CoalesceConfig {
             max_span_bytes: self.max_span_bytes,
             max_gap_bytes: self.max_gap_bytes,
             read_ahead_chunks: self.read_ahead_chunks,
+            warm: false,
         }
     }
 }
@@ -160,6 +161,168 @@ pub(crate) fn coalesce_config() -> CoalesceConfig {
 /// A setting is malformed; the message names it.
 pub fn validate_coalesce_env() -> std::result::Result<(), String> {
     CoalesceConfig::try_from_env().map(|_| ())
+}
+
+/// Warm a newly written SSTable's data chunks before it serves reads.
+pub const SSTABLE_WARM_ENV: &str = "FERROSA_SSTABLE_WARM";
+/// Warming I/O cap, decoded MB/s.
+pub const SSTABLE_WARM_RATE_MB_S_ENV: &str = "FERROSA_SSTABLE_WARM_RATE_MB_S";
+/// Largest SSTable (decoded data bytes) that is warmed.
+pub const SSTABLE_WARM_MAX_BYTES_ENV: &str = "FERROSA_SSTABLE_WARM_MAX_BYTES";
+/// Longest one SSTable's warming may delay its publication.
+pub const SSTABLE_WARM_MAX_MILLIS_ENV: &str = "FERROSA_SSTABLE_WARM_MAX_MILLIS";
+
+/// Pre-publication warming of new SSTables (t_2aa63e9e step 4).
+///
+/// Chosen by measurement (`examples/read_ahead_eval.rs`, lab shape: 14 x
+/// 128 MiB files, uniform 16 KiB chunk reads at 20k/s, page cache bypassed):
+/// on the Linux lab host, warming at an 800 MB/s cap made a cold data set
+/// fully resident in 3.4 s with miss p99 569 us, where point reads alone left
+/// it 92.6% resident after 15 s and K-chunk read-ahead raised miss p99 to
+/// 1.0-2.5 ms. Warming before publication goes further: the new file takes
+/// no foreground misses at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarmConfig {
+    /// Default true.
+    pub enabled: bool,
+    /// Default 400 MB/s of decoded bytes; warming also pauses whenever a
+    /// foreground miss is loading, so it never competes with reads.
+    pub rate_bytes_per_sec: u64,
+    /// Default 4 GiB. A bigger SSTable, or one bigger than the cache's free
+    /// room, is not warmed (counted and logged), so warming never evicts.
+    pub max_bytes: u64,
+    /// Default 10 s: past it the SSTable is published partly warm (counted
+    /// and logged).
+    pub max_duration: std::time::Duration,
+    /// One device read per run of this many bytes (1 MiB).
+    pub span_bytes: usize,
+}
+
+impl WarmConfig {
+    pub const DEFAULT: Self = Self {
+        enabled: true,
+        rate_bytes_per_sec: 400 * 1_000_000,
+        max_bytes: 4 << 30,
+        max_duration: std::time::Duration::from_secs(10),
+        span_bytes: 1 << 20,
+    };
+
+    /// The settings from four optional values (`None` or blank: default).
+    ///
+    /// # Errors
+    /// A value is set but malformed or out of range; the message names it.
+    pub fn resolve(
+        enabled: Option<&str>,
+        rate_mb_s: Option<&str>,
+        max_bytes: Option<&str>,
+        max_millis: Option<&str>,
+    ) -> std::result::Result<Self, String> {
+        use ferrosa_common::tunable::{resolve_bool, resolve_num_in};
+        let d = Self::DEFAULT;
+        let rate_mb_s: u64 = resolve_num_in(
+            SSTABLE_WARM_RATE_MB_S_ENV,
+            rate_mb_s,
+            d.rate_bytes_per_sec / 1_000_000,
+            1,
+            100_000,
+        )?;
+        let max_millis: u64 = resolve_num_in(
+            SSTABLE_WARM_MAX_MILLIS_ENV,
+            max_millis,
+            d.max_duration.as_millis() as u64,
+            1,
+            600_000,
+        )?;
+        Ok(Self {
+            enabled: resolve_bool(SSTABLE_WARM_ENV, enabled, d.enabled)?,
+            rate_bytes_per_sec: rate_mb_s * 1_000_000,
+            max_bytes: resolve_num_in(
+                SSTABLE_WARM_MAX_BYTES_ENV,
+                max_bytes,
+                d.max_bytes,
+                0,
+                1 << 50,
+            )?,
+            max_duration: std::time::Duration::from_millis(max_millis),
+            span_bytes: d.span_bytes,
+        })
+    }
+
+    /// The settings from the process environment.
+    ///
+    /// # Errors
+    /// See [`Self::resolve`].
+    pub fn try_from_env() -> std::result::Result<Self, String> {
+        use ferrosa_common::tunable::env_text;
+        Self::resolve(
+            env_text(SSTABLE_WARM_ENV)?.as_deref(),
+            env_text(SSTABLE_WARM_RATE_MB_S_ENV)?.as_deref(),
+            env_text(SSTABLE_WARM_MAX_BYTES_ENV)?.as_deref(),
+            env_text(SSTABLE_WARM_MAX_MILLIS_ENV)?.as_deref(),
+        )
+    }
+}
+
+/// The process-wide warming settings, read once.
+///
+/// # Panics
+/// A setting is malformed and [`validate_warm_env`] was not checked at
+/// startup; the message names it.
+pub fn warm_config() -> WarmConfig {
+    static CONFIG: std::sync::OnceLock<WarmConfig> = std::sync::OnceLock::new();
+    *CONFIG.get_or_init(|| ferrosa_common::tunable::or_die(WarmConfig::try_from_env()))
+}
+
+/// Check the warming settings in the environment, once at startup.
+///
+/// # Errors
+/// A setting is malformed; the message names it.
+pub fn validate_warm_env() -> std::result::Result<(), String> {
+    WarmConfig::try_from_env().map(|_| ())
+}
+
+/// How one SSTable's warming ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WarmOutcome {
+    /// Every chunk is resident.
+    Complete,
+    /// Warming is off, or the cache has no budget.
+    Disabled,
+    /// This file's chunks are not cached (no `CRC.db`, legacy cache mode).
+    NotCacheable,
+    /// Bigger than `max_bytes`: not warmed.
+    TooLarge,
+    /// Bigger than the cache's free room: not warmed, so nothing is evicted.
+    NoRoom,
+    /// `max_duration` passed: published partly warm.
+    Deadline,
+    /// The cache refused an admission mid-way.
+    CacheFull,
+    /// A read failed (the read path will report it again on use).
+    Failed(String),
+}
+
+/// What one SSTable's warming did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmReport {
+    pub chunks: usize,
+    pub warmed_chunks: usize,
+    pub bytes: u64,
+    pub elapsed: std::time::Duration,
+    pub outcome: WarmOutcome,
+}
+
+impl WarmReport {
+    /// A report for warming that did not start.
+    pub fn skipped(outcome: WarmOutcome) -> Self {
+        Self {
+            chunks: 0,
+            warmed_chunks: 0,
+            bytes: 0,
+            elapsed: std::time::Duration::ZERO,
+            outcome,
+        }
+    }
 }
 
 /// One process-wide payload budget, resolved against effective host/cgroup RAM.
@@ -237,6 +400,9 @@ pub fn render_data_cache_metrics(out: &mut String) {
         ("merged_chunks_total", stats.merged_chunks),
         ("read_ahead_chunks_total", stats.read_ahead_chunks),
         ("waiter_overflows_total", stats.waiter_overflows),
+        ("warmed_chunks_total", stats.warmed_chunks),
+        ("warm_skipped_total", stats.warm_skipped),
+        ("warm_incomplete_total", stats.warm_incomplete),
         ("evictions_total", stats.evictions),
         ("admission_refusals_total", stats.admission_refusals),
     ] {
@@ -363,6 +529,7 @@ impl ResidentCacheProbe {
             max_span_bytes: 16 * len,
             max_gap_bytes: 2 * len,
             read_ahead_chunks: 0,
+            warm: false,
         };
         let barrier = std::sync::Barrier::new(keys.len());
         let latencies = std::thread::scope(|scope| {

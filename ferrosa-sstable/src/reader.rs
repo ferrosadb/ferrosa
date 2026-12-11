@@ -1394,6 +1394,65 @@ impl<R: ReadAt> SSTableReader<R> {
         Ok(())
     }
 
+    /// `(resident, total)` data chunks of this SSTable in the process-wide
+    /// resident cache. `(0, 0)` when its chunks are not cacheable (no
+    /// resident cache, or an uncompressed file without `CRC.db`).
+    pub fn resident_data_chunks(&self) -> (usize, usize) {
+        let (Some(cache), total) = (self.resident_handle(), self.data_chunk_count()) else {
+            return (0, 0);
+        };
+        (cache.resident_count(total), total)
+    }
+
+    /// Load this SSTable's data chunks into the resident cache before it
+    /// serves reads (t_2aa63e9e step 4): a file written with `O_DIRECT` is in
+    /// no cache, so without this its first reads each miss to the device.
+    /// Best effort and observable: the report says how far it got and why it
+    /// stopped; the cache counts warmed chunks, skips and incomplete warms.
+    pub fn warm_resident_cache(
+        &self,
+        config: &crate::resident_cache::WarmConfig,
+    ) -> crate::resident_cache::WarmReport {
+        use crate::resident_cache::{WarmOutcome, WarmReport};
+        let source = match self.data_source() {
+            Ok(source) => source,
+            Err(error) => return WarmReport::skipped(WarmOutcome::Failed(error.to_string())),
+        };
+        match &source {
+            ReadSource::Compressed(d) => match &d.cache.resident {
+                Some(cache) => cache.warm(&CompressedSource { data: d, cache }, config),
+                None => WarmReport::skipped(WarmOutcome::NotCacheable),
+            },
+            ReadSource::Verified(d) => match &d.cache.resident {
+                Some(cache) => cache.warm(&UncompressedSource { data: d }, config),
+                None => WarmReport::skipped(WarmOutcome::NotCacheable),
+            },
+            ReadSource::Raw(_) | ReadSource::Scan(_) => {
+                WarmReport::skipped(WarmOutcome::NotCacheable)
+            }
+        }
+    }
+
+    fn resident_handle(&self) -> Option<&crate::resident_cache::chunks::CacheHandle> {
+        if self.compression_info.is_some() {
+            self.decompressed_chunks.resident.as_ref()
+        } else if self.crc_table.is_some() {
+            self.verified_uncompressed_chunks.resident.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn data_chunk_count(&self) -> usize {
+        if let Some(ci) = &self.compression_info {
+            ci.chunk_offsets.len()
+        } else if let Some(table) = &self.crc_table {
+            table.crcs.len()
+        } else {
+            0
+        }
+    }
+
     /// Select how to read Data.db for this call: chunked decompression for
     /// compressed tables, chunked `CRC.db` verification for uncompressed
     /// tables that have one loaded, or a direct (unchecked) read otherwise.
@@ -4413,6 +4472,7 @@ mod tests {
             max_span_bytes: 64 * 1024,
             max_gap_bytes: 0,
             read_ahead_chunks: N - 1,
+            warm: false,
         };
         for compressed in [false, true] {
             let mut bytes = Vec::new();
