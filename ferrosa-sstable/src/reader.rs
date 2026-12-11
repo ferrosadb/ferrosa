@@ -374,6 +374,25 @@ fn read_compressed_chunk_to<R: ReadAt>(
         ));
     }
     data.read_exact_at(compressed, chunk_offset)?;
+    decode_compressed_chunk(ci, chunk_index, chunk_offset, compressed, chunk)
+}
+
+/// Verify and decompress one chunk's stored bytes (`compressed`, read from
+/// `chunk_offset`) into `chunk`. Shared by the single-chunk read and by
+/// merged reads that fetched several chunks at once.
+fn decode_compressed_chunk(
+    ci: &CompressionInfo,
+    chunk_index: usize,
+    chunk_offset: u64,
+    compressed: &[u8],
+    chunk: &mut [u8],
+) -> Result<usize> {
+    let chunk_size = compressed.len();
+    if chunk_size < std::mem::size_of::<u32>() || chunk.len() != ci.chunk_length {
+        return Err(ferrosa_common::Error::InvalidData(
+            "chunk buffer length mismatch".into(),
+        ));
+    }
     let payload_len = chunk_size - std::mem::size_of::<u32>();
     let payload = &compressed[..payload_len];
     if matches!(ci.compression, crate::compression::Compression::Lz4) {
@@ -542,31 +561,9 @@ impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
             (self.cache as *const ChunkCache as usize).wrapping_add(chunk_index),
         )?;
         if let Some(cache) = &self.cache.resident {
-            if let Some(bytes) = cache.load(chunk_index, self.ci.chunk_length, |output| {
-                let (_, size) =
-                    compressed_chunk_extent(self.ci, self.compressed_file_len, chunk_index)?;
-                if let Ok(Some(mut input)) = cache.scratch(size) {
-                    read_compressed_chunk_to(
-                        self.data,
-                        self.ci,
-                        self.compressed_file_len,
-                        chunk_index,
-                        input.as_mut(),
-                        output,
-                    )
-                } else {
-                    // A pinned/full pool still permits a bounded uncached read.
-                    let mut input = vec![0; size];
-                    read_compressed_chunk_to(
-                        self.data,
-                        self.ci,
-                        self.compressed_file_len,
-                        chunk_index,
-                        &mut input,
-                        output,
-                    )
-                }
-            })? {
+            let source = CompressedSource { data: self, cache };
+            let config = crate::resident_cache::coalesce_config().per_reader();
+            if let Some(bytes) = cache.load_from(chunk_index, &source, config)? {
                 return Ok(ChunkBytes::Native(bytes));
             }
         }
@@ -582,6 +579,56 @@ impl<'a, R: ReadAt> ChunkedCompressedData<'a, R> {
         )?);
 
         Ok(ChunkBytes::Legacy(self.cache.insert(chunk_index, chunk)))
+    }
+}
+
+/// A compressed `Data.db` as the coalescing chunk loader sees it.
+struct CompressedSource<'a, 'b, R: ReadAt> {
+    data: &'a ChunkedCompressedData<'b, R>,
+    cache: &'a crate::resident_cache::chunks::CacheHandle,
+}
+
+impl<R: ReadAt> crate::resident_cache::chunks::ChunkSource for CompressedSource<'_, '_, R> {
+    fn chunk_count(&self) -> usize {
+        self.data.ci.chunk_offsets.len()
+    }
+    fn decoded_len(&self, _chunk: usize) -> usize {
+        self.data.ci.chunk_length
+    }
+    fn extent(&self, chunk: usize) -> Result<(u64, usize)> {
+        compressed_chunk_extent(self.data.ci, self.data.compressed_file_len, chunk)
+    }
+    fn read_span(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.data.data.read_exact_at(buf, offset)
+    }
+    fn decode(&self, chunk: usize, raw: &[u8], out: &mut [u8]) -> Result<usize> {
+        let (offset, _) = self.extent(chunk)?;
+        decode_compressed_chunk(self.data.ci, chunk, offset, raw, out)
+    }
+    fn load_one(&self, chunk: usize, output: &mut [u8]) -> Result<usize> {
+        let (_, size) = self.extent(chunk)?;
+        let d = self.data;
+        if let Ok(Some(mut input)) = self.cache.scratch(size) {
+            read_compressed_chunk_to(
+                d.data,
+                d.ci,
+                d.compressed_file_len,
+                chunk,
+                input.as_mut(),
+                output,
+            )
+        } else {
+            // A pinned/full pool still permits a bounded uncached read.
+            let mut input = vec![0; size];
+            read_compressed_chunk_to(
+                d.data,
+                d.ci,
+                d.compressed_file_len,
+                chunk,
+                &mut input,
+                output,
+            )
+        }
     }
 }
 
@@ -710,16 +757,11 @@ impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
         let chunk_offset = chunk_index as u64 * chunk_size;
         let this_chunk_len = (self.data_len - chunk_offset).min(chunk_size) as usize;
         if let Some(cache) = &self.cache.resident {
-            if let Some(bytes)=cache.load(chunk_index,this_chunk_len,|output| {
-                self.data.read_exact_at(output,chunk_offset)?;
-                let actual_crc=crc32fast::hash(output);
-                if actual_crc!=expected_crc {
-                    return Err(ferrosa_common::Error::InvalidData(format!(
-                        "CRC.db mismatch at Data.db chunk offset {chunk_offset}: expected {expected_crc:#010x}, got {actual_crc:#010x}"
-                    )));
-                }
-                Ok(output.len())
-            })? { return Ok(ChunkBytes::Native(bytes)); }
+            let source = UncompressedSource { data: self };
+            let config = crate::resident_cache::coalesce_config().per_reader();
+            if let Some(bytes) = cache.load_from(chunk_index, &source, config)? {
+                return Ok(ChunkBytes::Native(bytes));
+            }
         }
         let mut bytes = vec![0u8; this_chunk_len];
         self.data.read_exact_at(&mut bytes, chunk_offset)?;
@@ -732,6 +774,68 @@ impl<'a, R: ReadAt> ChunkedUncompressedData<'a, R> {
 
         let chunk = Arc::new(bytes);
         Ok(ChunkBytes::Legacy(self.cache.insert(chunk_index, chunk)))
+    }
+}
+
+/// An uncompressed, CRC-checked `Data.db` as the coalescing loader sees it.
+struct UncompressedSource<'a, 'b, R: ReadAt> {
+    data: &'a ChunkedUncompressedData<'b, R>,
+}
+
+impl<R: ReadAt> UncompressedSource<'_, '_, R> {
+    fn verify(&self, chunk: usize, bytes: &[u8]) -> Result<()> {
+        let Some(&expected_crc) = self.data.table.crcs.get(chunk) else {
+            return Err(ferrosa_common::Error::InvalidData(format!(
+                "uncompressed chunk index {chunk} out of bounds"
+            )));
+        };
+        let actual_crc = crc32fast::hash(bytes);
+        if actual_crc != expected_crc {
+            let chunk_offset = chunk as u64 * self.data.table.chunk_size as u64;
+            return Err(ferrosa_common::Error::InvalidData(format!(
+                "CRC.db mismatch at Data.db chunk offset {chunk_offset}: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl<R: ReadAt> crate::resident_cache::chunks::ChunkSource for UncompressedSource<'_, '_, R> {
+    fn chunk_count(&self) -> usize {
+        self.data.table.crcs.len()
+    }
+    fn decoded_len(&self, chunk: usize) -> usize {
+        let size = self.data.table.chunk_size as u64;
+        let offset = chunk as u64 * size;
+        self.data.data_len.saturating_sub(offset).min(size) as usize
+    }
+    fn extent(&self, chunk: usize) -> Result<(u64, usize)> {
+        if chunk >= self.chunk_count() {
+            return Err(ferrosa_common::Error::InvalidData(format!(
+                "uncompressed chunk index {chunk} out of bounds"
+            )));
+        }
+        Ok((
+            chunk as u64 * self.data.table.chunk_size as u64,
+            self.decoded_len(chunk),
+        ))
+    }
+    fn read_span(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.data.data.read_exact_at(buf, offset)
+    }
+    fn decode(&self, chunk: usize, raw: &[u8], out: &mut [u8]) -> Result<usize> {
+        self.verify(chunk, raw)?;
+        let out = out.get_mut(..raw.len()).ok_or_else(|| {
+            ferrosa_common::Error::InvalidData("uncompressed chunk exceeds its lease".into())
+        })?;
+        out.copy_from_slice(raw);
+        Ok(raw.len())
+    }
+    fn load_one(&self, chunk: usize, output: &mut [u8]) -> Result<usize> {
+        let (offset, _) = self.extent(chunk)?;
+        self.data.data.read_exact_at(output, offset)?;
+        self.verify(chunk, output)?;
+        Ok(output.len())
     }
 }
 
@@ -4290,6 +4394,102 @@ mod tests {
         assert_eq!(data.bytes_read(), before);
         source.read_exact_at(&mut scratch, 4092).unwrap();
         assert_eq!(scratch, [0x52; 8], "cross-chunk fallback remains correct");
+    }
+
+    /// t_2aa63e9e: a merged chunk read (here: a miss plus read-ahead) over
+    /// real compressed and CRC-checked chunks yields each chunk's own bytes,
+    /// and a corrupt chunk inside the run fails alone: it is not cached and
+    /// reading it errors, while its neighbours stay correct.
+    #[test]
+    fn merged_chunk_reads_decode_each_chunk_exactly_and_isolate_a_corrupt_one() {
+        use crate::compression::{Compression, CompressionInfo};
+        use crate::resident_cache::chunks::Coalesce;
+        const N: usize = 8;
+        let raw: Vec<Vec<u8>> = (0..N)
+            .map(|c| (0..4096).map(|i| ((c * 37 + i * 11) % 253) as u8).collect())
+            .collect();
+        let read_ahead = Coalesce {
+            window: std::time::Duration::ZERO,
+            max_span_bytes: 64 * 1024,
+            max_gap_bytes: 0,
+            read_ahead_chunks: N - 1,
+        };
+        for compressed in [false, true] {
+            let mut bytes = Vec::new();
+            let mut offsets = Vec::new();
+            for chunk in &raw {
+                offsets.push(bytes.len() as u64);
+                if compressed {
+                    let payload = Compression::Lz4.compress(chunk).unwrap();
+                    bytes.extend_from_slice(&payload);
+                    bytes.extend_from_slice(&crc32fast::hash(&payload).to_be_bytes());
+                } else {
+                    bytes.extend_from_slice(chunk);
+                }
+            }
+            // Corrupt chunk 5's stored bytes.
+            let corrupt_at = offsets[5] as usize + 1;
+            bytes[corrupt_at] ^= 0x40;
+            let length = bytes.len() as u64;
+            let data = CountingReadAt::new(bytes);
+            let native = crate::resident_cache::ResidentCache::new(4 * 1024 * 1024).unwrap();
+            let mut cache = ChunkCache::new(ChunkCacheConfig {
+                max_entries: 0,
+                max_bytes: 0,
+            });
+            cache.resident = Some(native.handle());
+            let handle = cache.resident.as_ref().unwrap();
+            let ci = CompressionInfo {
+                compression: Compression::Lz4,
+                chunk_length: 4096,
+                max_compressed_size: usize::MAX,
+                data_length: (N * 4096) as u64,
+                chunk_offsets: offsets,
+            };
+            let crc = ChunkCrcTable {
+                chunk_size: 4096,
+                crcs: raw.iter().map(|c| crc32fast::hash(c)).collect(),
+            };
+            let compressed_data = compressed
+                .then(|| ChunkedCompressedData::with_length(&data, &ci, &cache, length).unwrap());
+            let verified = (!compressed).then(|| {
+                ChunkedUncompressedData::with_length(&data, &crc, &cache, length).unwrap()
+            });
+            let first = match (&compressed_data, &verified) {
+                (Some(d), _) => handle.load_from(
+                    0,
+                    &CompressedSource {
+                        data: d,
+                        cache: handle,
+                    },
+                    read_ahead,
+                ),
+                (_, Some(d)) => handle.load_from(0, &UncompressedSource { data: d }, read_ahead),
+                _ => unreachable!(),
+            };
+            let first = first.unwrap().expect("admitted");
+            assert_eq!(first.as_ref(), raw[0].as_slice(), "compressed={compressed}");
+            assert_eq!(
+                data.bytes_read(),
+                length,
+                "one merged read of the whole run (compressed={compressed})"
+            );
+            for (c, expected) in raw.iter().enumerate().skip(1) {
+                match handle.get(c) {
+                    Some(bytes) => {
+                        assert_ne!(c, 5, "a corrupt chunk was cached");
+                        assert_eq!(bytes.as_ref(), expected.as_slice(), "chunk {c}");
+                    }
+                    None => assert_eq!(c, 5, "chunk {c} not read ahead"),
+                }
+            }
+            let error = match (&compressed_data, &verified) {
+                (Some(d), _) => d.chunk(5).err(),
+                (_, Some(d)) => d.chunk(5).err(),
+                _ => unreachable!(),
+            };
+            assert!(error.is_some(), "reading the corrupt chunk must fail");
+        }
     }
 
     #[test]

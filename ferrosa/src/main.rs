@@ -319,6 +319,37 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "read_cpu_pool_threads",
         TunableKind::Count,
     ),
+    // Chunk-load coalescing and read-ahead (ferrosa-sstable resident cache).
+    (
+        "FERROSA_READ_COALESCE_WINDOW_MICROS",
+        "storage",
+        "read_coalesce_window_micros",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_COALESCE_MAX_SPAN_BYTES",
+        "storage",
+        "read_coalesce_max_span_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_COALESCE_MAX_GAP_BYTES",
+        "storage",
+        "read_coalesce_max_gap_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_COALESCE_MAX_WAITERS",
+        "storage",
+        "read_coalesce_max_waiters",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_READ_AHEAD_CHUNKS",
+        "storage",
+        "read_ahead_chunks",
+        TunableKind::Count,
+    ),
     // SSTable index ceilings (ferrosa-sstable io).
     (
         "FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES",
@@ -562,6 +593,7 @@ fn storage_tunables_from_toml(config: &toml::Value) -> Result<Vec<(&'static str,
 fn validate_performance_tunables() -> Result<(), String> {
     ferrosa_common::read_scope::validate_env()?;
     ferrosa_sstable::io::validate_index_env()?;
+    ferrosa_sstable::resident_cache::validate_coalesce_env()?;
     ferrosa_storage::validate_tunable_env()?;
     ferrosa_net::tunables::validate_env()?;
     ferrosa_cql::tunables::validate_env()
@@ -5278,6 +5310,41 @@ mod tests {
             "6",
             "FERROSA_READ_CPU_POOL_THREADS",
             "6",
+        ),
+        (
+            "storage",
+            "read_coalesce_window_micros",
+            "50",
+            "FERROSA_READ_COALESCE_WINDOW_MICROS",
+            "50",
+        ),
+        (
+            "storage",
+            "read_coalesce_max_span_bytes",
+            "131072",
+            "FERROSA_READ_COALESCE_MAX_SPAN_BYTES",
+            "131072",
+        ),
+        (
+            "storage",
+            "read_coalesce_max_gap_bytes",
+            "16384",
+            "FERROSA_READ_COALESCE_MAX_GAP_BYTES",
+            "16384",
+        ),
+        (
+            "storage",
+            "read_coalesce_max_waiters",
+            "64",
+            "FERROSA_READ_COALESCE_MAX_WAITERS",
+            "64",
+        ),
+        (
+            "storage",
+            "read_ahead_chunks",
+            "4",
+            "FERROSA_READ_AHEAD_CHUNKS",
+            "4",
         ),
         (
             "storage",

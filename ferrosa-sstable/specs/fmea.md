@@ -231,3 +231,16 @@ Local tests and Miri are not a measured lab speedup or a lock-free cache claim.
 - Linux huge-page promotion introduces pauses or fails to materialize: advice is
   opportunistic. Verify actual backing and fault/tail behavior in live runs; local
   alignment/Miri results do not prove physical huge-page allocation.
+
+### Chunk-load coalescing (t_2aa63e9e, 2026-12-11)
+
+| Failure mode | Effect | Guard / detection |
+|---|---|---|
+| Concurrent misses on one chunk each read the device | duplicate device reads, wasted cache churn (lab: 6.4 GB loaded for 1.35 GB cached) | single-flight flight table; `duplicate_loads_total` must stay 0; `concurrent_misses_on_one_chunk_cause_one_device_read` (RED on the old code: loader ran more than once) |
+| A failed load hands waiters empty or stale bytes | wrong query result | a failed load resolves every covered waiter with an error, nothing is published; `a_failed_load_fails_every_waiter_and_is_not_cached`, loom `a_failed_load_reaches_every_waiter_as_an_error` |
+| Leader unwinds (panic) and followers hang | stuck reads | `Lead` drop abandons owned flights; followers retry (≤ 8 takeovers, then error); `a_leader_that_panics_is_taken_over_by_a_follower`; loom model deadlocks when abandonment is removed (negative control) |
+| A lock held across the device read | one slow read stalls others | flight/table mutexes never span the read; `a_stalled_device_read_holds_no_lock_other_reads_need` stalls a single and a merged read (negative control: holding the policy mutex across the merged read fails it) |
+| Unbounded waiters per load | memory and wake storms | `read_coalesce_max_waiters`; overflow reads uncached, counted (`waiter_overflows_total`), logged at edges |
+| Unbounded merged buffer | memory spike | `read_coalesce_max_span_bytes` caps a merged read (off by default); proptest asserts no read exceeds span |
+| Merged read hands a reader another chunk's bytes | silent corruption | per-chunk extent slicing, per-chunk CRC/decompress before publish; proptest compares each reader against a reference; reader test with a corrupt chunk in the run |
+| Merging raises tail latency | p99 regression | measured (p99 409 → 978 µs at 16 adjacent misses), so merging defaults off; leader-serial decode is the cause to fix before turning it on |

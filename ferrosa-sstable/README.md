@@ -246,6 +246,41 @@ cache or a counter cache, and does not add a BTI key cache or index summary.
 native mapped bytes, resident payload capacity, hits/misses, loads/bytes loaded, evictions and
 admission refusals. These differ from the local S3 disk-cache metrics.
 
+#### Chunk-load coalescing (t_2aa63e9e)
+
+A miss goes through a per-reader flight table (`resident_cache/flight.rs`):
+one load per chunk at a time (**single-flight**, always on). Concurrent misses
+on the same chunk wait for the leader's load and get its bytes, or its error,
+never empty data. A leader that unwinds abandons its flight, and one follower
+takes over. The table mutex covers only the map; a flight's mutex and condvar
+exist only once a follower arrives, so an uncontended miss allocates nothing
+extra. No lock is held across the device read.
+
+Optional, configured once per process (TOML `[storage]`, bridged to env):
+
+| Key | Meaning | Default |
+|---|---|---|
+| `read_coalesce_max_waiters` | callers per in-flight load; more read uncached, counted (`waiter_overflows_total`) and logged at the edges | `1024` |
+| `read_coalesce_max_span_bytes` | largest merged read of adjacent misses (`0`: merging off) | `0` |
+| `read_coalesce_max_gap_bytes` | unrequested bytes a merged read may cover; they are published, not refetched; ≤ span | `0` |
+| `read_coalesce_window_micros` | how long a leading miss waits for neighbours to join (≤ 10 ms) | `0` |
+| `read_ahead_chunks` | chunks after a miss loaded in the same read, published unread | `0` |
+
+Merging is off by default because it measured slower: with 16 concurrent
+misses on adjacent 16 KiB chunks and a 200 µs device on the Mac, a 256 KiB span
+cut device reads per burst from 16 to 13.2 but raised p99 from 409 µs to
+978 µs, because one leader decodes and publishes the whole run while unmerged
+readers fill in parallel.
+
+New counters: `device_reads`, `coalesced_waits`, `merged_reads`,
+`merged_chunks`, `read_ahead_chunks`, `waiter_overflows`, `duplicate_loads`
+(and bytes), `used_loaded_bytes`, `unused_dropped_bytes`, `load_seconds`, all
+`ferrosa_sstable_data_cache_*_total`. Tests: `resident_cache::chunks::coalesce_tests`
+(including a proptest against a reference read), the `loom` model
+`tests/coalesce_loom.rs` (`--release --features test-support,loom`), and
+`reader::tests::merged_chunk_reads_decode_each_chunk_exactly_and_isolate_a_corrupt_one`.
+Bench: `benches/chunk_cache.rs` (`concurrent_misses`, allocations per op).
+
 Explicit legacy `FERROSA_SSTABLE_CHUNK_CACHE_ENTRIES` or
 `FERROSA_SSTABLE_CHUNK_CACHE_BYTES` retain the per-reader direct-mapped policy
 unless `FERROSA_STORAGE_CACHE_BYTES` is also set. Legacy defaults are 128 entries

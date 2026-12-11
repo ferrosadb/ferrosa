@@ -189,6 +189,16 @@ skips the opt-in) keeps working.
    trailers for a compressed table, raw bytes for an uncompressed one —
    matching Cassandra's contract. `CRC.db`'s chunk size is the table's
    `WriteOptions.chunk_size`, independent of any compression chunking.
+7. **One device read per chunk at a time (t_2aa63e9e).** A resident-cache
+   miss joins the reader's flight table (`resident_cache/flight.rs`): the
+   first caller leads the load, the rest wait and get its bytes or its error.
+   A leader that unwinds abandons the flight and one follower takes over. No
+   lock spans the device read. Optional merging of adjacent misses
+   (`read_coalesce_max_span_bytes`, `_max_gap_bytes`, `_window_micros`) and
+   read-ahead (`read_ahead_chunks`) read one span and decode and publish each
+   chunk on its own; both are off by default (see the README for the
+   measurement). Waiters per load are capped (`read_coalesce_max_waiters`);
+   overflow reads uncached and is counted.
 
 ## Compression into caller-owned buffers (T-036)
 
