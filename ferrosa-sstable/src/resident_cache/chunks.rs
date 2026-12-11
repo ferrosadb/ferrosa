@@ -358,6 +358,9 @@ impl CacheHandle {
         }
         None
     }
+    /// Single-flight load through a closure (tests and the bench probe;
+    /// readers use [`Self::load_from`]).
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn load(
         &self,
         chunk: usize,
