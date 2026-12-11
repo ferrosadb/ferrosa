@@ -445,9 +445,9 @@ since  = "2026-11-06"
 
 [[allow]]
 file   = "ferrosa-storage/src/commitlog/segment.rs"
-item   = "write_through"
+item   = "flush_claimed"
 kind   = "sync-primitive"
-reason = "Reads the published prefix below `end` under file_handle after wait_for_writers drained the append path; `prefix` asserts the bytes were published, so the view cannot cover a reservation whose writer has not written it yet."
+reason = "Reads the published prefix below `end` after wait_for_writers drained the append path; `prefix` asserts the bytes were published, so the view cannot cover a reservation whose writer has not written it yet. The view outlives the flush lock: no writer reaches below `position`, and release_buffer waits for every claimed range before freeing the allocation."
 owner  = "storage"
 since  = "2026-11-06"
 
