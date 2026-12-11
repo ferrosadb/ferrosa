@@ -40,6 +40,9 @@ pub mod loom_model {
         };
     }
 
+    // Loading flight.rs a second time is the point: the same source, built
+    // on loom primitives, so the model checks the code the cache runs.
+    #[allow(clippy::duplicate_mod)]
     #[path = "flight.rs"]
     pub mod flight;
 }
