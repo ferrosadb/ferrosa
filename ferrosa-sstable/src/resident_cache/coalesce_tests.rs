@@ -20,6 +20,11 @@ fn expected(c: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Room for several concurrent arena maps (each up to 2 MiB) beside the
+/// directory, so a test of coalescing never sees an admission refusal.
+/// 4 MiB refused one of three concurrent first loads under load.
+const TEST_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// An in-memory "file" of `chunks` uncompressed chunks with device hooks:
 /// counts reads, records each read's extent, can stall or fail reads.
 struct TestSource {
@@ -123,7 +128,7 @@ fn wait_until(what: &str, cond: impl Fn() -> bool) {
 /// reader gets the chunk's own bytes.
 #[test]
 fn concurrent_misses_on_one_chunk_cause_one_device_read() {
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = Arc::new(cache.handle());
     let source = Arc::new(TestSource::new(16));
     source.stall.store(true, Ordering::SeqCst);
@@ -162,7 +167,7 @@ fn concurrent_misses_on_one_chunk_cause_one_device_read() {
 /// The same through the closure API every older caller uses.
 #[test]
 fn concurrent_closure_loads_of_one_chunk_run_the_loader_once() {
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = Arc::new(cache.handle());
     let calls = Arc::new(AtomicUsize::new(0));
     let barrier = Arc::new(std::sync::Barrier::new(6));
@@ -203,10 +208,12 @@ fn concurrent_closure_loads_of_one_chunk_run_the_loader_once() {
 /// one device read; every reader gets exactly its own chunk.
 #[test]
 fn adjacent_misses_in_the_window_merge_into_one_read() {
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = Arc::new(cache.handle());
     let source = Arc::new(TestSource::new(16));
-    let config = merging(300, 8, 1);
+    // A long window: the joiners must arrive inside it even when the host is
+    // loaded (300 ms missed about one run in ten beside a parallel suite).
+    let config = merging(1500, 8, 1);
     let leader = {
         let (reader, source) = (Arc::clone(&reader), Arc::clone(&source));
         std::thread::spawn(move || {
@@ -267,7 +274,7 @@ fn adjacent_misses_in_the_window_merge_into_one_read() {
 /// Span and gap caps bound a merged read: a chunk outside them leads its own.
 #[test]
 fn a_miss_beyond_the_span_or_gap_cap_reads_separately() {
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = Arc::new(cache.handle());
     let source = Arc::new(TestSource::new(32));
     let config = merging(300, 2, 0);
@@ -323,7 +330,7 @@ fn a_miss_beyond_the_span_or_gap_cap_reads_separately() {
 /// empty data, and is not cached: the next read loads again.
 #[test]
 fn a_failed_load_fails_every_waiter_and_is_not_cached() {
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = Arc::new(cache.handle());
     let source = Arc::new(TestSource::new(16));
     source.fail.store(true, Ordering::SeqCst);
@@ -360,7 +367,7 @@ fn a_failed_load_fails_every_waiter_and_is_not_cached() {
 /// hang, one of them takes over, and all get the right bytes.
 #[test]
 fn a_leader_that_panics_is_taken_over_by_a_follower() {
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = Arc::new(cache.handle());
     let source = Arc::new(TestSource::new(16));
     source.stall.store(true, Ordering::SeqCst);
@@ -405,7 +412,7 @@ fn a_leader_that_panics_is_taken_over_by_a_follower() {
 /// counted, and the capped waiters still get the bytes.
 #[test]
 fn waiters_over_the_cap_read_uncached_and_are_counted() {
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = Arc::new(cache.handle_with_waiters(1));
     let source = Arc::new(TestSource::new(16));
     source.stall.store(true, Ordering::SeqCst);
@@ -440,7 +447,7 @@ fn waiters_over_the_cap_read_uncached_and_are_counted() {
 /// reader, and a load on another reader all complete.
 #[test]
 fn a_stalled_device_read_holds_no_lock_other_reads_need() {
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = Arc::new(cache.handle());
     let other = Arc::new(cache.handle());
     let source = Arc::new(TestSource::new(64));
@@ -497,7 +504,7 @@ fn a_stalled_device_read_holds_no_lock_other_reads_need() {
 /// prefetched chunks are hits later, and bytes never read are counted unused.
 #[test]
 fn read_ahead_loads_following_chunks_in_the_same_read() {
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = cache.handle();
     let source = TestSource::new(16);
     let config = Coalesce {
@@ -592,7 +599,7 @@ fn warm_config(span_chunks: usize) -> crate::resident_cache::WarmConfig {
 #[test]
 fn warming_loads_every_chunk_in_span_reads() {
     use crate::resident_cache::WarmOutcome;
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = cache.handle();
     let source = TestSource::new(20);
     let report = reader.warm(&source, &warm_config(8));
@@ -645,7 +652,7 @@ fn warming_skips_files_too_big_for_the_cap_or_the_cache() {
 #[test]
 fn warming_waits_while_a_foreground_miss_is_loading() {
     use crate::resident_cache::WarmOutcome;
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = Arc::new(cache.handle());
     let fg_source = Arc::new(TestSource::new(4));
     fg_source.stall.store(true, Ordering::SeqCst);
@@ -686,7 +693,7 @@ fn warming_waits_while_a_foreground_miss_is_loading() {
 #[test]
 fn warming_stops_on_a_failed_read_and_caches_nothing_from_it() {
     use crate::resident_cache::WarmOutcome;
-    let cache = ResidentCache::new(4 * 1024 * 1024).unwrap();
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
     let reader = cache.handle();
     let source = TestSource::new(8);
     source.fail.store(true, Ordering::SeqCst);
