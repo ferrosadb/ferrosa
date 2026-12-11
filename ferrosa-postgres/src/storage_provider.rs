@@ -64,12 +64,10 @@
 //!
 //! ## R15 guard: missing table is NOT an empty table
 //!
-//! `StorageEngine::range_iter` returns an *empty stream* for an unregistered
-//! table (`None => stream::empty()`). That is indistinguishable from a registered
-//! but empty table at the stream level. To avoid silently scanning "nothing" for
-//! a name that does not exist, [`load_table`] checks the **schema metadata** first
-//! and fails loud with [`LoadError::NoSuchTable`] when the table is absent — a
-//! distinct outcome from `Ok` with zero rows for an existing empty table.
+//! `StorageEngine::range_iter` yields a typed `NoSuchTable` error
+//! for an unregistered table. A registered empty table yields zero rows.
+//! The loader checks catalog metadata, and the local scan path preserves
+//! the missing-table error classification for PostgreSQL error reporting.
 //!
 //! ## Column ordering (mirrors the CQL SELECT read path)
 //!
@@ -113,7 +111,7 @@ use futures::{FutureExt, StreamExt};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
-use crate::cluster_read::{read_consistency, PartitionStream, RangeRead};
+use crate::cluster_read::{read_consistency, RangeRead};
 
 mod count;
 use count::metadata_count;
@@ -484,6 +482,31 @@ struct ScanCause {
     message: String,
 }
 
+impl ScanCause {
+    fn system(message: String) -> Self {
+        Self {
+            code: "58000",
+            message,
+        }
+    }
+
+    fn from_storage(error: ferrosa_common::Error) -> Self {
+        let code = match &error {
+            ferrosa_common::Error::NoSuchTable { .. } => "42P01",
+            _ => "58000",
+        };
+
+        Self {
+            code,
+            message: error.to_string(),
+        }
+    }
+}
+
+type ScanPartitionStream = std::pin::Pin<
+    Box<dyn futures::Stream<Item = Result<ferrosa_sstable::types::Partition, ScanCause>> + Send>,
+>;
+
 impl ScanFailure {
     /// Record `message` unless a failure is already recorded.
     ///
@@ -571,15 +594,16 @@ pub(crate) struct PointLookup {
 /// A failure here is an `Err` that the caller records into [`ScanFailure`]; it is
 /// **never** downgraded to a local-only scan, because the whole point is that an
 /// under-return must not look like a small table.
-async fn open_partition_stream(ctx: &Arc<ScanContext>) -> Result<PartitionStream, String> {
+async fn open_partition_stream(ctx: &Arc<ScanContext>) -> Result<ScanPartitionStream, ScanCause> {
     match &ctx.cluster_read {
         Some(reader) => {
             let cl = read_consistency().map_err(|error| {
-                format!(
+                ScanCause::system(format!(
                     "cluster range read of {}.{} refused: {error}",
                     ctx.table_id.keyspace, ctx.table_id.table
-                )
+                ))
             })?;
+
             let stream = match &ctx.point {
                 Some(point) => {
                     reader
@@ -588,25 +612,34 @@ async fn open_partition_stream(ctx: &Arc<ScanContext>) -> Result<PartitionStream
                 }
                 None => reader.stream_all(&ctx.table_id, cl, &ctx.replication).await,
             };
-            stream.map_err(|error| {
-                format!(
+
+            let stream = stream.map_err(|error| {
+                ScanCause::system(format!(
                     "cluster range read of {}.{} failed: {error}",
                     ctx.table_id.keyspace, ctx.table_id.table
-                )
-            })
+                ))
+            })?;
+
+            Ok(Box::pin(stream.map(|item| item.map_err(ScanCause::system))))
         }
         None => {
             if let Some(point) = &ctx.point {
                 let partition = ctx
                     .engine
                     .read(&ctx.table_id, &point.storage_key)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(ScanCause::from_storage)?;
+
                 return Ok(Box::pin(futures::stream::iter(partition.map(Ok))));
             }
+
             let stream = ctx
                 .engine
                 .range_iter(&ctx.table_id, None, None)
-                .map(|item| item.map_err(|e| e.to_string()).map(Arc::unwrap_or_clone));
+                .map(|item| {
+                    item.map_err(ScanCause::from_storage)
+                        .map(Arc::unwrap_or_clone)
+                });
+
             Ok(Box::pin(stream))
         }
     }
@@ -711,7 +744,7 @@ async fn produce_scan(
             // Fail loud: a cluster read that cannot be served at the consistency
             // level MUST NOT fall back to a local-only scan, which would return a
             // short result set that looks like the whole answer.
-            failure.record(message);
+            failure.record_cause(message.code, message.message);
             return;
         }
     };
@@ -723,10 +756,13 @@ async fn produce_scan(
                 // Fail loud. The consumer only sees the channel close, so this
                 // slot is the ONLY thing standing between a storage error and a
                 // silently-truncated result set.
-                failure.record(format!(
-                    "scan of {}.{} failed: {e}",
-                    ctx.table_id.keyspace, ctx.table_id.table
-                ));
+                failure.record_cause(
+                    e.code,
+                    format!(
+                        "scan of {}.{} failed: {}",
+                        ctx.table_id.keyspace, ctx.table_id.table, e.message
+                    ),
+                );
                 return;
             }
         };
@@ -2565,11 +2601,9 @@ mod tests {
         engine.shutdown().unwrap();
     }
 
-    /// A scan of a table the engine does not have registered yields zero rows
-    /// and records NO failure — the empty stream is the storage layer's answer
-    /// for an unregistered table, and the R15 guard above is what distinguishes
-    /// that from a missing table. This pins the failure slot to real storage
-    /// errors so it cannot quietly become a second existence check.
+    /// A scan of a registered empty table yields zero rows and records
+    /// no failure. A successful empty scan must remain distinguishable
+    /// from a storage error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn scan_records_no_failure_when_storage_is_healthy() {
         let dir = tempfile::tempdir().unwrap();
