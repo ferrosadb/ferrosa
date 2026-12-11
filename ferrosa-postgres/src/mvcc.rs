@@ -332,6 +332,13 @@ struct State {
     table_epochs: PersistentMap<RelationId, u64>,
     /// Allocated once with the manager, so implicit absence reads never allocate.
     absent: SharedRow,
+    /// The newest Accord timestamp applied locally (synthetic 0 before any).
+    max_applied_cluster_ts: Option<Timestamp>,
+    /// Floors of cluster snapshots whose Accord barrier is in flight
+    /// ([`MvccManager::reserve_cluster_snapshot_floor`]): head compaction keeps, per
+    /// key, the newest version at or before the lowest floor.
+    snapshot_floors: PersistentMap<u64, Timestamp>,
+    next_floor_id: u64,
 }
 
 /// Atomic persistent metadata publication. Physical storage/WAL work remains
@@ -414,6 +421,28 @@ impl MvccSnapshot {
 struct SnapshotLease {
     id: u64,
     state: Weak<ArcSwap<State>>,
+}
+
+/// A cluster snapshot whose Accord barrier is in flight. Its barrier timestamp will be
+/// newer than every commit applied locally BEFORE the barrier started (the barrier
+/// conflicts with every PostgreSQL commit on the shared barrier key), but commits newer
+/// than the barrier may be applied locally before the snapshot is registered. While
+/// this floor is held, head compaction keeps the version such a snapshot needs: the
+/// newest one at or before the floor. Dropped once the snapshot is registered (it
+/// then owns its own root) or the barrier failed.
+pub(crate) struct SnapshotFloor {
+    id: u64,
+    state: Weak<ArcSwap<State>>,
+}
+
+impl Drop for SnapshotFloor {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade() {
+            update(&state, |state| {
+                state.snapshot_floors.remove(&self.id);
+            });
+        }
+    }
 }
 
 impl Drop for SnapshotLease {
@@ -642,6 +671,24 @@ impl MvccManager {
 
     pub(crate) fn snapshot(&self) -> MvccSnapshot {
         self.snapshot_at(None)
+    }
+
+    /// Hold the history a cluster snapshot about to be established will need. Take it
+    /// BEFORE driving the snapshot barrier; drop it after
+    /// [`Self::snapshot_with_cluster_ts`] registered the snapshot.
+    pub(crate) fn reserve_cluster_snapshot_floor(&self) -> SnapshotFloor {
+        let id = update(&self.state, |state| {
+            state.next_floor_id = state.next_floor_id.wrapping_add(1).max(1);
+            let floor = state
+                .max_applied_cluster_ts
+                .unwrap_or_else(|| Timestamp::synthetic(0));
+            state.snapshot_floors.insert(state.next_floor_id, floor);
+            state.next_floor_id
+        });
+        SnapshotFloor {
+            id,
+            state: Arc::downgrade(&self.state),
+        }
     }
 
     pub(crate) fn snapshot_with_cluster_ts(&self, cluster_ts: Timestamp) -> MvccSnapshot {
@@ -971,6 +1018,12 @@ impl MvccManager {
             }
             publish_cluster_images(state, timestamp, &images);
             state.applied_accord_txns.insert((txn_id, timestamp));
+            state.max_applied_cluster_ts = Some(
+                state
+                    .max_applied_cluster_ts
+                    .map_or(timestamp, |current| current.max(timestamp)),
+            );
+            let floor = state.snapshot_floors.values().min().copied();
             state.commit_seq = state.commit_seq.saturating_add(1);
             for (table, key, _, _) in &images {
                 state.table_epochs.insert(table.clone(), state.commit_seq);
@@ -982,10 +1035,20 @@ impl MvccManager {
                     .or_insert(timestamp);
                 *applied = (*applied).max(timestamp);
                 let latest = *applied;
-                // Compact this head only; active roots own older versions.
+                // Compact this head only; active roots own older versions. A snapshot
+                // still being established needs the newest version at or before its
+                // floor, so that one (and everything newer) survives.
                 let versions = state.cluster.get_mut(table).unwrap().get_mut(key).unwrap();
+                let keep_from = floor
+                    .and_then(|floor| {
+                        versions
+                            .range(..=floor.min(latest))
+                            .next_back()
+                            .map(|(ts, _)| *ts)
+                    })
+                    .unwrap_or(latest);
                 *versions = versions
-                    .range(latest..)
+                    .range(keep_from..)
                     .map(|(ts, row)| (*ts, row.clone()))
                     .collect();
             }
@@ -1366,7 +1429,8 @@ pub(crate) fn value_heap_bytes(value: &Value) -> usize {
         | Value::Timestamp(_)
         | Value::Date(_)
         | Value::Time(_)
-        | Value::Inet(_) => 0,
+        | Value::Inet(_)
+        | Value::Interval(_) => 0,
         Value::Bytea(bytes) => bytes.len(),
         Value::Text(text) => text.len(),
         Value::JsonPath(text) => text.len(),
@@ -2199,6 +2263,51 @@ mod tests {
             view.rows().unwrap().next().unwrap(),
             Err(MvccCommitError::SnapshotExpired)
         ));
+    }
+
+    /// A snapshot whose Accord barrier was STARTED before a commit applied locally may
+    /// still be registered after it (the barrier's timestamp precedes the commit's, the
+    /// local apply races the registration). The pending floor taken before the barrier
+    /// keeps the history that snapshot needs, so it reads the row as of its timestamp
+    /// instead of failing "snapshot expired".
+    #[test]
+    fn a_floor_taken_before_the_barrier_keeps_the_history_its_snapshot_needs() {
+        use ferrosa_storage::accord::PostgresMvccApplyObserver;
+        let manager = MvccManager::default();
+        let floor = manager.reserve_cluster_snapshot_floor();
+        let ts = Timestamp::synthetic(30);
+        let metadata = crate::row_change_codec::encode_partition(&[change(
+            Some(row("old")),
+            Some(row("latest")),
+        )])
+        .unwrap();
+        manager
+            .on_postgres_apply(TxnId::new(1, ts), ts, &[metadata])
+            .unwrap();
+        let snapshot = manager.snapshot_with_cluster_ts(Timestamp::synthetic(25));
+        drop(floor);
+        let view = manager.table_view(&snapshot, "public.items", uuid::Uuid::nil());
+        let seen = view
+            .row(&[Value::Int(1)])
+            .expect("the history is retained, not expired");
+        assert_eq!(
+            seen.as_deref(),
+            Some(&Some(row("old"))),
+            "the snapshot reads the row as of its own timestamp"
+        );
+        // Without a floor, a later snapshot needs only the head: history is reclaimed.
+        let next = Timestamp::synthetic(40);
+        let metadata = crate::row_change_codec::encode_partition(&[change(
+            Some(row("latest")),
+            Some(row("newest")),
+        )])
+        .unwrap();
+        drop(view);
+        drop(snapshot);
+        manager
+            .on_postgres_apply(TxnId::new(2, next), next, &[metadata])
+            .unwrap();
+        assert_eq!(manager.history_stats().distributed_versions, 1);
     }
 
     /// Fresh rows require one commit's metadata, not a row image per held reader.

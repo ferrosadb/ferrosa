@@ -261,8 +261,9 @@ use crate::ddl_path::{execute_via_raft, DdlPath};
 use crate::mode::DeploymentMode;
 use crate::pair::ddl::{DdlOperation, PairSchemaSyncHandler};
 use crate::raft::handlers::{
-    FulltextSearchHandler, IndexReadInPartitionHandler, RaftAppendHandler, RaftPreVoteHandler,
-    RaftSnapshotHandler, RaftVoteHandler, RangeReadHandler, ReadRequestHandler,
+    FulltextSearchHandler, FulltextSearchScoredHandler, IndexReadInPartitionHandler,
+    RaftAppendHandler, RaftPreVoteHandler, RaftSnapshotHandler, RaftVoteHandler, RangeReadHandler,
+    ReadRequestHandler,
 };
 use crate::raft::log_store::SledLogStore;
 use crate::raft::network::FerrosRaftNetworkFactory;
@@ -1522,6 +1523,10 @@ impl ModeController {
             }
         };
 
+        // A persisted snapshot that predates a committed table replacement
+        // can only be ordered against the on-disk incarnation through the
+        // committed entries after it (t_0a6633c5).
+        state_machine.set_committed_log(log_store.committed_reader());
         let recovered_persisted_snapshot = match state_machine.recover_from_persisted_snapshot() {
             Ok(recovered) => recovered,
             Err(e) => {
@@ -2258,6 +2263,12 @@ impl ModeController {
         let fulltext_search_handler = Arc::new(FulltextSearchHandler::new(self.storage.clone()));
         self.registry
             .register(MsgType::FulltextSearchRequest, fulltext_search_handler);
+        let fulltext_scored_handler =
+            Arc::new(FulltextSearchScoredHandler::new(self.storage.clone()));
+        self.registry.register(
+            MsgType::FulltextSearchScoredRequest,
+            fulltext_scored_handler,
+        );
 
         let read_handler = Arc::new(ReadRequestHandler::new(self.storage.clone()));
         self.registry

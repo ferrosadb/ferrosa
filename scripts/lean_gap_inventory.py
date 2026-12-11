@@ -597,6 +597,24 @@ def measure_modules(crate: str, crates: dict[str, dict], whole: dict,
     return coverage_row(rows, whole["stage"])
 
 
+def crash_hides_module_coverage(whole: dict, prior: dict | None) -> bool:
+    """Whether a whole-crate `aeneas-crash` would throw away coverage the crate already has.
+
+    A crate too big to extract whole races two endings: the memory ceiling, or the first function
+    aeneas cannot translate. Aeneas translates functions in parallel, so which one comes first
+    changes from run to run on identical sources. `ferrosa-sstable` showed both on the same commit
+    in November 2026: one run hit `oom` and was covered module by module (20/20 concluded), the
+    next reached a `Failure("Expected a primitive constant")` first and recorded only
+    `aeneas-crash`, which reports no reds at all. The ratchet rightly called that a coverage
+    regression.
+
+    The crash is a fact about one function, not a measurement of the crate. When the crate already
+    has per-module rows, keep covering it that way, so the outcome no longer depends on the race.
+    A crate with no module rows keeps its crate-level `aeneas-crash`, exactly as before.
+    """
+    return whole.get("stage") == "aeneas-crash" and bool(prior)
+
+
 def measure(crate: str, crates: dict[str, dict], sample: bool = False,
             on_row=None, prior: dict | None = None, on_crate_level=None) -> dict:
     """Measure the whole crate. A module sample is opt-in, because a sample is not coverage.
@@ -612,7 +630,7 @@ def measure(crate: str, crates: dict[str, dict], sample: bool = False,
         # would claim a measurement this run never made.
         whole["scope"] = "crate"
         return whole
-    if whole["stage"] in ("oom", "killed"):
+    if whole["stage"] in ("oom", "killed") or crash_hides_module_coverage(whole, prior):
         # A crate that cannot be extracted whole still has to be covered whole: fall back to every
         # module, not to one. `killed` is the same fact recorded honestly: the child died of
         # memory, but at the host's limit rather than at a ceiling this script applied.

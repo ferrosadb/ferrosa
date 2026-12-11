@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-postgres
 status: developer-preview
-last_updated: 2026-10-26
+last_updated: 2026-12-05
 executive_summary: >
   The PostgreSQL v3 wire-protocol front-end for ferrosa. Implements the
   frontend/backend protocol (startup, SCRAM-SHA-256, simple + extended query),
@@ -24,7 +24,10 @@ executive_summary: >
   register, predicate/phantom, and write-skew histories, including a single
   replica pause. That schedule checks the history and final-state convergence
   on the active quorum; it does not assert catch-up of the resumed replica or
-  mixed CQL/PostgreSQL serializability. `ON CONFLICT` remains unsupported.
+  mixed CQL/PostgreSQL serializability. `INSERT … ON CONFLICT DO NOTHING / DO UPDATE` is
+  supported on the primary key; `DO UPDATE SET` values are general scalar expressions
+  evaluated by ferrosa-sql's general evaluator (`compile_conflict_update`) over the
+  existing row and `excluded`, the same evaluator a general `UPDATE … SET` uses.
 ---
 
 # ferrosa-postgres — Architecture Overview
@@ -140,13 +143,15 @@ and CQL decode) → `Mutation`. An `UPDATE` whose SET right-hand side reads a co
 (`read_current_row_for_update`: committed point read + the transaction's own buffered
 writes overlaid), evaluates each side with `eval_set_expr`/`apply_arith` and writes the
 result (`42883` for an operand without an operator, `22003` on integer overflow, NULL
-propagating); a constant SET keeps the blind-upsert path and reads nothing. An `INSERT`
+propagating). Every keyed UPDATE/DELETE reads its row first (`matching_keyed_row`) and
+writes only when the row exists and matches the whole `WHERE`; otherwise it reports
+`UPDATE 0` / `DELETE 0` and writes nothing (PostgreSQL semantics, never an upsert). An `INSERT`
 of N rows builds and validates EVERY
 row first, then applies the whole set as ONE atomic batch (`apply_batch_or_buffer`):
 **autocommit** → `engine.write_atomic_batch` (or one MVCC commit), **in a
 transaction** → buffer the rows into the write-set for one commit at `COMMIT`.
 The statement announces its count only when every row landed → `CommandComplete
-"INSERT 0 N"` / `"UPDATE 1"` / `"DELETE 1"`.
+"INSERT 0 N"` / `"UPDATE N"` / `"DELETE N"`, N the rows actually written.
 
 See [data-flow.md](data-flow.md) for the sequence diagrams.
 
@@ -198,7 +203,7 @@ composites are rejected explicitly: the server does not send text bytes under a
 binary numeric OID or turn stored collection/duration values into SQL NULL.
 Bound parameters decode through `decode_param_checked` and fail loud: `22P02`
 (text value does not parse), `22P03` (malformed binary), `42704` (non-zero OID
-with no mapping, e.g. jsonpath/timestamptz; jsonb 3802 and json 114 are mapped since T-161a), `0A000` (binary numeric). Only
+with no mapping, e.g. jsonpath; timestamptz 1184 decodes like timestamp; jsonb 3802 and json 114 are mapped since T-161a), `0A000` (binary numeric). Only
 OID 0 (unspecified) is taken as UTF-8 text; nothing becomes NULL on error.
 The storage value bridge (`cql_to_value`) maps supported CQL scalars onto this
 model and reports a scan error for values without a representation.
@@ -350,6 +355,17 @@ T-301 acceptance: `tests/jsonb_slice.rs` (no infrastructure) and the `differenti
 
 Extended protocol: each implicit pipeline owns one snapshot and staged write-set until `Sync`. `handle_frontend` commits or rolls it back at that boundary; each `Execute` does not independently publish its write. Explicit transactions retain their existing COMMIT/ROLLBACK boundary.
 
+Exception: a pipeline that is ONE row-writing `Execute` with its `Sync` already buffered
+(`sync_is_next`) is committed before its replies are encoded (`execute_portal_autocommit`),
+so it can be re-executed when that commit loses a serialization race. The simple-query
+equivalent is `execute_simple_autocommit`. Both use `autocommit_retry::AutocommitRetry`
+(20 executions, full-jitter backoff, WARN plus the last `40001` on exhaustion) and mark
+the transaction `autocommit_statement`, which skips read-set recording
+(`track_select_reads`): the statement is validated only by the rows it writes, which is
+PostgreSQL's READ COMMITTED contract. Nothing is applied by a refused commit (MVCC
+validates before its storage effect; an Accord `SnapshotStale` abort precedes Apply), so
+re-execution cannot double-apply.
+
 
 Scalar primary-key SELECTs now request exactly one physical partition for
 literal and bound-parameter equality, using the canonical write-side key codec.
@@ -401,9 +417,22 @@ Clock SELECT results advertise `timestamptz` (OID 1184), with UTC text (`+00`) a
 PostgreSQL-epoch binary microseconds. Assignment to a `timestamp` column uses UTC
 and RETURNING retains OID 1114. The SQL column type distinguishes the two temporal
 types; both use the existing microsecond value representation. Persisted CQL
-`timestamp` cells still have millisecond precision. `timestamptz` table DDL,
-non-UTC session timezone conversion, precision arguments, and other clock
-functions remain unsupported. Unknown functions fail loudly.
+`timestamp` cells still have millisecond precision. Non-UTC session timezone
+conversion, precision arguments, and other clock functions remain unsupported.
+Unknown functions fail loudly.
+
+### `timestamptz` columns (t_59df79e5)
+
+A `timestamptz` column is a CQL `timestamp` cell plus the table extension
+`pg.column_type.<col> = timestamptz`. `pg_types::table_column_type` is the one place
+that applies the marker; the scan schema (`storage_provider::with_column_type_markers`),
+RETURNING, DML parameter inference, `pg_attribute`, CHECK relations and trigger records
+all call it, so the column is `TimestampTz` (OID 1184, `+00` text) wherever it is
+typed. A marker on a non-timestamp column is an error, never ignored. Text written to
+the column goes through `query::column_value_to_cql`, which applies the zone offset;
+text written to a `timestamp` column is UTC, and an offset there is refused `0A000`.
+`INSERT ... VALUES` items take `::type` casts (`ScalarValue::TypeCast`), applied by
+`ferrosa_sql::cast_value`; a cast `$n` is typed by its cast.
 
 
 ### PostgreSQL table incarnation isolation (2026-10-26)

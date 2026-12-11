@@ -108,45 +108,174 @@ pub(crate) type SharedReaderPool<R> =
 /// partition(s) for the *current* key in flight (`O(open sources)`), so peak
 /// in-flight is bounded regardless of table size. This gauge proves the
 /// difference: it is `O(total)` on the old code and `O(sources)` on the new.
+///
+/// The gauge is per measurement, not process-wide (t_9b872556). Lib tests run
+/// in parallel threads of one binary, so a global counter let one test's
+/// partitions raise another test's peak, and a reset under live guards let a
+/// later release wrap the count. Now [`measure`] installs a fresh counter on
+/// the calling thread; a [`Guard`] built on that thread counts against it and
+/// releases into that same counter wherever it is dropped. No reset exists, so
+/// nothing can zero a counter that guards still hold.
 #[cfg(test)]
 pub(crate) mod inflight {
+    use std::cell::RefCell;
+    use std::marker::PhantomData;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
-    static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-    /// Reset both counters; call at the start of a measured region.
-    pub(crate) fn reset() {
-        LIVE.store(0, Ordering::SeqCst);
-        PEAK.store(0, Ordering::SeqCst);
+    #[derive(Default)]
+    struct Counters {
+        live: AtomicUsize,
+        peak: AtomicUsize,
     }
 
-    /// High-water mark of simultaneously-materialised partitions since `reset`.
-    pub(crate) fn peak() -> usize {
-        PEAK.load(Ordering::SeqCst)
+    impl Counters {
+        fn add(&self, n: usize) {
+            let before = self.live.fetch_add(n, Ordering::SeqCst);
+            let live = before
+                .checked_add(n)
+                .expect("inflight gauge overflowed usize");
+            self.peak.fetch_max(live, Ordering::SeqCst);
+        }
+
+        /// Release `n`. Each guard releases exactly what it added to the same
+        /// counter, so going below zero means the bookkeeping is broken: panic
+        /// rather than wrap.
+        fn sub(&self, n: usize) {
+            let released = self
+                .live
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
+                    live.checked_sub(n)
+                });
+            if let Err(live) = released {
+                panic!("inflight gauge released {n} with only {live} live");
+            }
+        }
     }
 
-    fn add(n: usize) {
-        let live = LIVE.fetch_add(n, Ordering::SeqCst) + n;
-        PEAK.fetch_max(live, Ordering::SeqCst);
+    thread_local! {
+        static CURRENT: RefCell<Option<Arc<Counters>>> = const { RefCell::new(None) };
     }
 
-    fn sub(n: usize) {
-        LIVE.fetch_sub(n, Ordering::SeqCst);
+    /// One measured region on the current thread. Partitions materialised on
+    /// this thread while it is alive count toward its [`peak`](Self::peak).
+    /// Dropping it restores whatever measurement was installed before. It is
+    /// `!Send`, so it is always dropped on the thread that installed it.
+    pub(crate) struct Measurement {
+        counters: Arc<Counters>,
+        previous: Option<Arc<Counters>>,
+        _not_send: PhantomData<*const ()>,
     }
 
-    /// RAII token: `count` partitions are live for as long as it is held.
-    pub(crate) struct Guard(usize);
+    /// Start a measurement on the calling thread.
+    pub(crate) fn measure() -> Measurement {
+        let counters = Arc::new(Counters::default());
+        let previous = CURRENT.with(|c| c.replace(Some(Arc::clone(&counters))));
+        Measurement {
+            counters,
+            previous,
+            _not_send: PhantomData,
+        }
+    }
+
+    impl Measurement {
+        /// High-water mark of simultaneously-materialised partitions.
+        pub(crate) fn peak(&self) -> usize {
+            self.counters.peak.load(Ordering::SeqCst)
+        }
+
+        /// Partitions currently materialised under this measurement.
+        pub(crate) fn live(&self) -> usize {
+            self.counters.live.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Measurement {
+        fn drop(&mut self) {
+            let previous = self.previous.take();
+            CURRENT.with(|c| c.replace(previous));
+        }
+    }
+
+    /// RAII token: `count` partitions are live for as long as it is held. It
+    /// counts against the measurement installed on the thread that built it,
+    /// or nothing when no measurement is running there.
+    pub(crate) struct Guard(Option<(Arc<Counters>, usize)>);
     impl Guard {
         pub(crate) fn new(count: usize) -> Self {
-            add(count);
-            Guard(count)
+            let counters = CURRENT.with(|c| c.borrow().clone());
+            Guard(counters.map(|counters| {
+                counters.add(count);
+                (counters, count)
+            }))
         }
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            sub(self.0);
+            if let Some((counters, count)) = self.0.take() {
+                counters.sub(count);
+            }
         }
+    }
+
+    // Isolation cases from #716, on the `measure()` API.
+
+    #[test]
+    fn inflight_tracking_isolated_between_threads() {
+        let measured = measure();
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                let _foreign = Guard::new(10_000);
+                ready_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            ready_rx.recv().unwrap();
+            let _local = Guard::new(2);
+            let observed = measured.peak();
+            release_tx.send(()).unwrap();
+            assert_eq!(
+                observed, 2,
+                "another test's partitions polluted this measurement"
+            );
+        });
+    }
+
+    #[test]
+    fn inflight_a_new_measurement_keeps_old_guards_in_their_own() {
+        let outer = measure();
+        let old = Guard::new(10_000);
+        let inner = measure();
+        let _first = Guard::new(1);
+        assert_eq!(inner.peak(), 1);
+        drop(old);
+        assert_eq!(
+            outer.live(),
+            0,
+            "the old guard released its own measurement"
+        );
+        let _second = Guard::new(1);
+        assert_eq!(
+            inner.peak(),
+            2,
+            "dropping an old guard corrupted the new measurement"
+        );
+    }
+
+    #[test]
+    fn inflight_guard_moved_to_another_thread_releases_its_original_counter() {
+        let measured = measure();
+        let guard = Guard::new(3);
+        std::thread::spawn(move || drop(guard)).join().unwrap();
+        assert_eq!(measured.peak(), 3);
+        assert_eq!(measured.live(), 0);
+        let _next = Guard::new(4);
+        assert_eq!(
+            measured.peak(),
+            4,
+            "cross-thread drop must release the original counter"
+        );
     }
 }
 
@@ -294,6 +423,10 @@ pub(crate) struct SstableDescriptor {
     /// does not reset it. Planning runs over every SSTable on every pass, so
     /// it reports a change of state, never the state itself (t_c14245f9).
     planning_report: Arc<std::sync::atomic::AtomicU8>,
+    /// Successful immutable-generation tombstone probe, including known absence.
+    /// Shared by view clones; a new descriptor starts unresolved. Failures are
+    /// never memoized, and callers must check quarantine before consulting it.
+    cached_table_deletion: Arc<std::sync::OnceLock<DeletionTime>>,
 }
 
 /// Compaction planning's view of one generation's local components, as stored
@@ -375,6 +508,30 @@ static LEGACY_NS_WRITE_SEEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 impl SstableDescriptor {
+    /// Resolve an immutable generation's table deletion, including known absence.
+    fn table_deletion_with(
+        &self,
+        enabled: &std::sync::atomic::AtomicBool,
+        read: impl FnOnce() -> Result<DeletionTime>,
+    ) -> Result<DeletionTime> {
+        use std::sync::atomic::Ordering;
+        let may_cache = enabled.load(Ordering::Acquire);
+        if !may_cache {
+            return read();
+        }
+        let deletion = match self.cached_table_deletion.get() {
+            Some(&deletion) => deletion,
+            None => read()?,
+        };
+        if !enabled.load(Ordering::Acquire) {
+            return Err(ferrosa_common::Error::InvalidData(
+                "table-deletion memo invalidated during probe; retry view".into(),
+            ));
+        }
+        let _ = self.cached_table_deletion.set(deletion);
+        Ok(deletion)
+    }
+
     /// Build a descriptor from a live reader, capturing key/token bounds from
     /// the index footer. The bounds use the same decode precedent as compaction
     /// metadata: byte-comparable decode of the smallest/largest key bytes, with
@@ -389,7 +546,20 @@ impl SstableDescriptor {
         let max_key = reader.largest_key_bytes().to_vec();
         let decoded_min = ferrosa_sstable::byte_comparable::decode(&min_key);
         let decoded_max = ferrosa_sstable::byte_comparable::decode(&max_key);
-        let legacy_format = decoded_min.is_err() || decoded_max.is_err();
+        // A clustering-order version 1 file (rows stored by raw bytes, before
+        // t_8f93be9a) whose key types order differently by type is a legacy
+        // file too: the same rewrite re-sorts it into comparator order.
+        let clustering_legacy = reader.rows_need_resort();
+        if clustering_legacy {
+            tracing::warn!(
+                generation = %gen,
+                dir = %dir.display(),
+                clustering_types = ?reader.header().clustering_types,
+                "SSTable stores rows in raw-byte clustering order (clustering-order version 1); \
+                 reads re-sort each partition and compaction rewrites it in type order (t_8f93be9a)"
+            );
+        }
+        let legacy_format = decoded_min.is_err() || decoded_max.is_err() || clustering_legacy;
         let min_token = decoded_min
             .map(|key| key.token.0)
             .unwrap_or_else(|_| Token::from_key(&min_key).0);
@@ -424,6 +594,7 @@ impl SstableDescriptor {
             max_timestamp: header.max_timestamp,
             partition_count: reader.key_count(),
             legacy_format,
+            cached_table_deletion: Arc::new(std::sync::OnceLock::new()),
             planning_report: Arc::new(std::sync::atomic::AtomicU8::new(
                 PlanningComponents::Local as u8,
             )),
@@ -777,6 +948,10 @@ pub struct TableStore<F: FlushTarget> {
     last_flush_indexes: ArcSwap<Vec<String>>,
     /// Counter of SSTable read errors during get_partition.
     pub sstable_read_errors: std::sync::atomic::AtomicU64,
+    /// Same-generation recovery can replace contents held by old StoreViews.
+    /// Disable all immutable deletion memos permanently before quarantine or
+    /// recovery; old and current views then use the original uncached probe.
+    table_deletion_memo_enabled: std::sync::atomic::AtomicBool,
     /// Partitions a flush found changed in its frozen memtable after the
     /// snapshot. The sealed write gate makes this impossible; non-zero means
     /// admission is broken (see `TableStore::write`).
@@ -1523,6 +1698,82 @@ fn apply_rotation_changes(
     )
 }
 
+/// Whether every cell ordinal in `partitions` fits `schema`, and the smallest
+/// offending ordinal if not.
+///
+/// A flush builds its SSTable `SerializationHeader` from the schema a sealed
+/// memtable was BOUND to and encodes the memtable's rows against it. If the
+/// rows carry a cell ordinal past that schema's columns (a column added by an
+/// `ALTER TABLE ADD` after the memtable was bound, or a memtable replayed from
+/// the commit log onto a STALE persisted schema), the writer refuses the
+/// partition: `cell col_idx N is out of range (num_columns=M)`.
+///
+/// See `specs/implemented/bug-flush-cell-col-idx-out-of-range-audit-log.md`.
+///
+/// Memtable cells are in the FLAT ordinal space: statics at
+/// `0..static_columns.len()`, regulars after them (see
+/// `crate::ordinal_space`). So a clustered row's regular cells are valid up to
+/// `static_columns.len() + regular_columns.len()`, and a static row's cells up
+/// to `static_columns.len()`. This mirrors exactly what the writer refuses
+/// after `flat_into_sstable_space`. Returns the first offending
+/// `(col_idx, flat_column_count)` so the caller can name the mismatch loudly.
+fn first_ordinal_outside_schema(
+    partitions: &[Partition],
+    schema: &TableSchema,
+) -> Option<(u16, usize)> {
+    let num_static = schema.static_columns.len();
+    let flat_columns = num_static + schema.regular_columns.len();
+    let over = |cells: &[(u16, ferrosa_common::CellValue)], cap: usize| {
+        cells
+            .iter()
+            .map(|(idx, _)| *idx)
+            .find(|idx| usize::from(*idx) >= cap)
+    };
+    for partition in partitions {
+        if let Some(static_row) = &partition.static_row {
+            if let Some(idx) = over(&static_row.cells, num_static) {
+                return Some((idx, num_static));
+            }
+        }
+        for row in &partition.rows {
+            if let Some(idx) = over(&row.cells, flat_columns) {
+                return Some((idx, flat_columns));
+            }
+        }
+    }
+    None
+}
+
+/// Whether every flat ordinal of `bound` names the SAME column in `target`.
+///
+/// True only when the two schemas have identical static columns and
+/// `bound`'s regular columns are a name-and-type prefix of `target`'s, i.e.
+/// `target` only appended regular columns. A memtable replayed onto a stale
+/// bound schema can hold rows from BOTH sides of an `ALTER TABLE ADD`; only
+/// when the layouts agree on every shared ordinal can one schema encode all of
+/// them. A column that sorts before existing ones shifts their ordinals (see
+/// `specs/implemented/pre-alter-rows-stale-cell-ordinals.md`), and encoding the
+/// pre-ALTER rows under the shifted target would file their values under the
+/// wrong columns.
+fn target_preserves_bound_ordinals(bound: &TableSchema, target: &TableSchema) -> bool {
+    let same = |a: &ferrosa_common::schema::ColumnDefinition,
+                b: &ferrosa_common::schema::ColumnDefinition| {
+        a.name == b.name && a.type_name == b.type_name
+    };
+    bound.static_columns.len() == target.static_columns.len()
+        && bound
+            .static_columns
+            .iter()
+            .zip(&target.static_columns)
+            .all(|(a, b)| same(a, b))
+        && bound.regular_columns.len() <= target.regular_columns.len()
+        && bound
+            .regular_columns
+            .iter()
+            .zip(&target.regular_columns)
+            .all(|(a, b)| same(a, b))
+}
+
 /// One queued rotation and where to send its result.
 struct RotationRequest {
     kind: RotationKind,
@@ -1602,9 +1853,10 @@ fn scalar_index_from_rows(
     index_name: &str,
     partitions: &[Partition],
     key_component_counts: (usize, usize),
+    order: crate::index::PostingOrder,
 ) -> Arc<MemtableIndex> {
     let (pk_total, ck_total) = key_component_counts;
-    let index = Arc::new(MemtableIndex::new());
+    let index = Arc::new(MemtableIndex::new(order));
     let index_type = catalog.index_type_for(index_name);
     let find = |list: &[(String, usize)]| {
         list.iter()
@@ -1721,7 +1973,14 @@ fn new_indexes(catalog: Arc<IndexCatalog>, schema: Arc<TableSchema>) -> Arc<Memt
         .iter()
         .chain(catalog.indexed_clustering_columns.iter())
         .chain(catalog.indexed_partition_key_columns.iter())
-        .map(|(name, _)| (name.clone(), Arc::new(MemtableIndex::new())))
+        .map(|(name, _)| {
+            (
+                name.clone(),
+                Arc::new(MemtableIndex::new(crate::index::PostingOrder::for_schema(
+                    &schema,
+                ))),
+            )
+        })
         .collect();
     Arc::new(MemtableIndexes {
         catalog,
@@ -2173,8 +2432,8 @@ impl<R: ReadAt + Send + Sync + 'static> OwnedMerger<R> {
                 readers_ref,
                 mappings_ref,
                 wanted,
-                start,
-                end,
+                (start, end),
+                ferrosa_common::ClusteringComparator::for_schema(schema),
             )?,
             None => crate::range_merger::merger_for_sources_with_mappings(
                 active_iter,
@@ -2183,6 +2442,7 @@ impl<R: ReadAt + Send + Sync + 'static> OwnedMerger<R> {
                 mappings_ref,
                 start,
                 end,
+                ferrosa_common::ClusteringComparator::for_schema(schema),
             )?,
         };
         Ok(Self {
@@ -2284,7 +2544,11 @@ impl Delivered {
     /// What of `partition` has not been delivered yet. A key already passed
     /// whole is dropped; the rest of a key stopped mid-way keeps only rows
     /// past `last_clustering`, without the header the first fragment carried.
-    fn remainder(&self, partition: Arc<Partition>) -> Option<Arc<Partition>> {
+    fn remainder(
+        &self,
+        partition: Arc<Partition>,
+        order: &ferrosa_common::ClusteringComparator,
+    ) -> Option<Arc<Partition>> {
         if partition.key != self.key {
             return Some(partition);
         }
@@ -2297,7 +2561,7 @@ impl Delivered {
         if let Some(last) = &self.last_clustering {
             owned
                 .rows
-                .retain(|row| row.clustering.as_slice() > last.as_slice());
+                .retain(|row| order.compare(&row.clustering, last).is_gt());
         }
         owned.deletion = ferrosa_sstable::types::DeletionTime::LIVE;
         owned.static_row = None;
@@ -2440,7 +2704,10 @@ where
                 partition
             };
             let partition = match &self.skip {
-                Some(skip) if skip.key == partition.key => match skip.remainder(partition) {
+                Some(skip) if skip.key == partition.key => match skip.remainder(
+                    partition,
+                    &ferrosa_common::ClusteringComparator::for_schema(&self.schema),
+                ) {
                     Some(rest) => rest,
                     None => continue,
                 },
@@ -2940,6 +3207,7 @@ impl<F: FlushTarget> Drop for MergeReader<F> {
 fn merge_sstable_iters<R, Emit, Fail>(
     iters: &mut [ferrosa_sstable::reader::PartitionIter<'_, R>],
     mappings: &[ColumnOrdinalMapping],
+    order: &ferrosa_common::ClusteringComparator,
     end_token: i64,
     fail: Fail,
     mut emit: Emit,
@@ -2984,7 +3252,7 @@ where
         let merged = if group.len() == 1 {
             group.into_iter().next().expect("len 1")
         } else {
-            let mut m = merge::merge_partitions(group);
+            let mut m = merge::merge_partitions(group, order);
             merge::apply_deletions(&mut m);
             m
         };
@@ -3047,6 +3315,7 @@ fn clone_partition_limited(
     partition: &Partition,
     start_clustering: Option<&[u8]>,
     row_limit: usize,
+    order: &ferrosa_common::ClusteringComparator,
 ) -> Partition {
     if row_limit == 0 {
         return partition.clone();
@@ -3059,7 +3328,9 @@ fn clone_partition_limited(
         rows: partition
             .rows
             .iter()
-            .filter(|row| start_clustering.is_none_or(|start| row.clustering.as_slice() > start))
+            .filter(|row| {
+                start_clustering.is_none_or(|start| order.compare(&row.clustering, start).is_gt())
+            })
             .take(row_limit)
             .cloned()
             .collect(),
@@ -3263,16 +3534,24 @@ fn index_posting_sources<'a>(
     index_name: &str,
     key: &'a IndexKey,
     from: Option<&RowPosition>,
+    order: &crate::index::PostingOrder,
 ) -> Vec<PostingSource<'a>> {
     let mut sources: Vec<PostingSource<'a>> =
         Vec::with_capacity(view.sidecar_indexes.len() + memtables.len());
     for list in memtables {
         let postings = list.as_slice();
-        let start = postings.partition_point(|p| from.is_some_and(|start| p < start));
+        let start = postings.partition_point(|p| {
+            from.is_some_and(|start| order.owned_rows(p, start) == std::cmp::Ordering::Less)
+        });
         sources.push(Box::new(postings[start..].iter().map(RowPositionRef::from)));
     }
     for sidecar in view.sidecar_indexes.iter() {
         if let Some(reader) = sidecar.get(index_name) {
+            debug_assert_eq!(
+                reader.order(),
+                order,
+                "sidecar opened in another posting order"
+            );
             sources.push(Box::new(reader.postings_from(key, from)));
         }
     }
@@ -3345,29 +3624,134 @@ type SidecarEntryRef<'a> = (&'a [u8], RowPositionRef<'a>);
 /// One whole sidecar's entries, in `(key, row)` order.
 type SidecarEntrySource<'a> = Box<dyn Iterator<Item = SidecarEntryRef<'a>> + 'a>;
 
-struct MergedSidecarEntries<'a> {
-    sources: Vec<SidecarEntrySource<'a>>,
-    heads: std::collections::BinaryHeap<std::cmp::Reverse<(SidecarEntryRef<'a>, usize)>>,
-    previous: Option<SidecarEntryRef<'a>>,
+/// Something a k-way merge of index postings orders by a [`PostingOrder`]:
+/// a row position, or a whole `(index key, row)` sidecar entry. Postings are
+/// not `Ord` themselves, because their order needs the table's clustering
+/// types (t_81752c74).
+trait PostingMergeItem: Copy {
+    fn merge_cmp(&self, other: &Self, order: &crate::index::PostingOrder) -> std::cmp::Ordering;
 }
 
-impl<'a> MergedSidecarEntries<'a> {
-    fn new(readers: &[&'a SidecarReader]) -> Self {
-        let mut sources: Vec<SidecarEntrySource<'a>> = readers
-            .iter()
-            .map(|reader| Box::new(reader.entries_in_order()) as SidecarEntrySource<'a>)
-            .collect();
+impl PostingMergeItem for RowPositionRef<'_> {
+    fn merge_cmp(&self, other: &Self, order: &crate::index::PostingOrder) -> std::cmp::Ordering {
+        order.rows(*self, *other)
+    }
+}
+
+impl PostingMergeItem for SidecarEntryRef<'_> {
+    fn merge_cmp(&self, other: &Self, order: &crate::index::PostingOrder) -> std::cmp::Ordering {
+        order.entries(*self, *other)
+    }
+}
+
+/// One source's head in a posting merge heap. `BinaryHeap` is a max-heap, so
+/// the comparison is reversed: the smallest posting (then the lowest source)
+/// is popped first.
+struct MergeHead<'o, T> {
+    item: T,
+    source: usize,
+    order: &'o crate::index::PostingOrder,
+}
+
+impl<T: PostingMergeItem> Ord for MergeHead<'_, T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .item
+            .merge_cmp(&self.item, self.order)
+            .then_with(|| other.source.cmp(&self.source))
+    }
+}
+
+impl<T: PostingMergeItem> PartialOrd for MergeHead<'_, T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: PostingMergeItem> PartialEq for MergeHead<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl<T: PostingMergeItem> Eq for MergeHead<'_, T> {}
+
+/// The k-way merge both [`MergedSidecarEntries`] and [`OrderedPostings`]
+/// run: one head per source, each item yielded once. An item present in two
+/// sources surfaces from both consecutively and the second is dropped by
+/// comparison with the previous one, so no set of seen items is kept. Each
+/// `next` consumes at least one item, so the walk is bounded by the items
+/// present.
+struct PostingMerge<'a, T> {
+    sources: Vec<Box<dyn Iterator<Item = T> + 'a>>,
+    heads: std::collections::BinaryHeap<MergeHead<'a, T>>,
+    previous: Option<T>,
+    order: &'a crate::index::PostingOrder,
+}
+
+impl<'a, T: PostingMergeItem> PostingMerge<'a, T> {
+    fn new(
+        mut sources: Vec<Box<dyn Iterator<Item = T> + 'a>>,
+        order: &'a crate::index::PostingOrder,
+    ) -> Self {
         let mut heads = std::collections::BinaryHeap::with_capacity(sources.len());
-        for (index, source) in sources.iter_mut().enumerate() {
-            if let Some(first) = source.next() {
-                heads.push(std::cmp::Reverse((first, index)));
+        for (source, items) in sources.iter_mut().enumerate() {
+            if let Some(item) = items.next() {
+                heads.push(MergeHead {
+                    item,
+                    source,
+                    order,
+                });
             }
         }
         Self {
             sources,
             heads,
             previous: None,
+            order,
         }
+    }
+}
+
+impl<T: PostingMergeItem> Iterator for PostingMerge<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        loop {
+            let MergeHead { item, source, .. } = self.heads.pop()?;
+            if let Some(following) = self.sources[source].next() {
+                debug_assert!(
+                    following.merge_cmp(&item, self.order) != std::cmp::Ordering::Less,
+                    "index posting source out of posting order"
+                );
+                self.heads.push(MergeHead {
+                    item: following,
+                    source,
+                    order: self.order,
+                });
+            }
+            let repeat = self
+                .previous
+                .is_some_and(|previous| previous.merge_cmp(&item, self.order).is_eq());
+            if repeat {
+                continue;
+            }
+            self.previous = Some(item);
+            return Some(item);
+        }
+    }
+}
+
+/// K-way merge of whole sidecars in `(key, row)` posting order.
+struct MergedSidecarEntries<'a>(PostingMerge<'a, SidecarEntryRef<'a>>);
+
+impl<'a> MergedSidecarEntries<'a> {
+    fn new(readers: &[&'a SidecarReader], order: &'a crate::index::PostingOrder) -> Self {
+        let sources: Vec<SidecarEntrySource<'a>> = readers
+            .iter()
+            .map(|reader| Box::new(reader.entries_in_order()) as SidecarEntrySource<'a>)
+            .collect();
+        Self(PostingMerge::new(sources, order))
     }
 }
 
@@ -3375,46 +3759,20 @@ impl<'a> Iterator for MergedSidecarEntries<'a> {
     type Item = SidecarEntryRef<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let std::cmp::Reverse((entry, index)) = self.heads.pop()?;
-            if let Some(following) = self.sources[index].next() {
-                self.heads.push(std::cmp::Reverse((following, index)));
-            }
-            if self.previous == Some(entry) {
-                continue;
-            }
-            self.previous = Some(entry);
-            return Some(entry);
-        }
+        self.0.next()
     }
 }
 
-/// K-way merge of row-ordered posting sources, yielding each row once.
+/// K-way merge of posting sources in the table's [`PostingOrder`]
+/// (partition key bytes, then typed clustering), yielding each row once.
+/// See [`PostingMerge`] for the memory bound.
 ///
-/// Holds one head per source and the previous row: a row present in two
-/// sources surfaces from both consecutively and the second is dropped by
-/// comparison with the previous one, so no set of seen rows is kept. Each
-/// `next` consumes at least one posting, so the walk is bounded by the
-/// postings present.
-struct OrderedPostings<'a> {
-    sources: Vec<PostingSource<'a>>,
-    heads: std::collections::BinaryHeap<std::cmp::Reverse<(RowPositionRef<'a>, usize)>>,
-    previous: Option<RowPositionRef<'a>>,
-}
+/// [`PostingOrder`]: crate::index::PostingOrder
+struct OrderedPostings<'a>(PostingMerge<'a, RowPositionRef<'a>>);
 
 impl<'a> OrderedPostings<'a> {
-    fn new(mut sources: Vec<PostingSource<'a>>) -> Self {
-        let mut heads = std::collections::BinaryHeap::with_capacity(sources.len());
-        for (index, source) in sources.iter_mut().enumerate() {
-            if let Some(first) = source.next() {
-                heads.push(std::cmp::Reverse((first, index)));
-            }
-        }
-        Self {
-            sources,
-            heads,
-            previous: None,
-        }
+    fn new(sources: Vec<PostingSource<'a>>, order: &'a crate::index::PostingOrder) -> Self {
+        Self(PostingMerge::new(sources, order))
     }
 }
 
@@ -3422,25 +3780,35 @@ impl<'a> Iterator for OrderedPostings<'a> {
     type Item = RowPositionRef<'a>;
 
     fn next(&mut self) -> Option<RowPositionRef<'a>> {
-        loop {
-            let std::cmp::Reverse((position, index)) = self.heads.pop()?;
-            if let Some(following) = self.sources[index].next() {
-                debug_assert!(
-                    following >= position,
-                    "index posting source out of row order"
-                );
-                self.heads.push(std::cmp::Reverse((following, index)));
-            }
-            if self.previous == Some(position) {
-                continue;
-            }
-            self.previous = Some(position);
-            return Some(position);
-        }
+        self.0.next()
     }
 }
 
 impl<F: FlushTarget> TableStore<F> {
+    /// The table's clustering order (t_8f93be9a): how this store orders a
+    /// partition's rows everywhere. Built from the current schema; building
+    /// it parses the column types without allocating.
+    pub fn clustering_order(&self) -> ferrosa_common::ClusteringComparator {
+        ferrosa_common::ClusteringComparator::for_schema(&self.schema.load())
+    }
+
+    /// The order this table's index postings are filed, merged and resumed
+    /// in (t_81752c74): partition key bytes, then [`Self::clustering_order`].
+    pub fn posting_order(&self) -> crate::index::PostingOrder {
+        crate::index::PostingOrder::for_schema(&self.schema.load())
+    }
+
+    /// The clustering column types, in key order: what an index build job
+    /// carries so its sidecar is sorted in [`Self::posting_order`].
+    pub fn clustering_types(&self) -> Vec<String> {
+        self.schema
+            .load()
+            .clustering_columns
+            .iter()
+            .map(|column| column.type_name.clone())
+            .collect()
+    }
+
     /// Create a new `TableStore` with an empty memtable and no SSTables.
     pub fn new(schema: TableSchema, flush_target: F, options: WriteOptions) -> Self {
         Self::new_with_indexes(schema, flush_target, options, vec![])
@@ -3503,6 +3871,7 @@ impl<F: FlushTarget> TableStore<F> {
                 "vector sidecar builds in flight",
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
+            table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool: Arc::new(crate::reader_pool::ReaderPool::new(
@@ -3720,6 +4089,7 @@ impl<F: FlushTarget> TableStore<F> {
                 "vector sidecar builds in flight",
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
+            table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool,
@@ -3816,6 +4186,7 @@ impl<F: FlushTarget> TableStore<F> {
                 "vector sidecar builds in flight",
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
+            table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool,
@@ -4171,6 +4542,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// generation leaves the view (FMEA ST-56). What it buys is that those
     /// reads fail fast instead of re-opening the file on each attempt.
     fn quarantine_sstable(&self, corrupt: &CorruptSstableId) -> bool {
+        self.table_deletion_memo_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
         let inserted = match self.quarantined_sstables.insert(&corrupt.gen) {
             Ok(inserted) => inserted,
             Err(e) => {
@@ -4241,6 +4614,8 @@ impl<F: FlushTarget> TableStore<F> {
         reader: Arc<SSTableReader<F::Reader>>,
         sidecars: HashMap<String, SidecarReader>,
     ) -> bool {
+        self.table_deletion_memo_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
         let desc = SstableDescriptor::from_reader(gen.to_string(), generation_dir.clone(), &reader);
         self.seed_reader(&desc, reader);
         let sidecars = Arc::new(sidecars);
@@ -4295,6 +4670,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// leaves the quarantine set and the negative open cache, so the next read
     /// probes it for real. Returns whether it was quarantined.
     pub fn resolve_sstable_quarantine(&self, gen: &str) -> bool {
+        self.table_deletion_memo_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
         self.missing_sstables.forget(gen);
         match self.quarantined_sstables.remove(gen) {
             Ok(removed) => removed,
@@ -4362,14 +4739,14 @@ impl<F: FlushTarget> TableStore<F> {
         &self,
         guard: &StoreView,
     ) -> Result<(DeletionTime, Option<CorruptSstableId>)> {
-        let key = crate::table_tombstone::table_tombstone_key();
+        let key = crate::table_tombstone::table_tombstone_key_ref();
         let mut best = DeletionTime::LIVE;
         let mut corrupt: Option<CorruptSstableId> = None;
-        if let Some(p) = guard.active.get(&key)? {
+        if let Some(p) = guard.active.get(key)? {
             best = crate::table_tombstone::newest_deletion(best, p.deletion);
         }
         for sealed in guard.flushing.iter() {
-            if let Some(p) = sealed.memtable.get(&key)? {
+            if let Some(p) = sealed.memtable.get(key)? {
                 best = crate::table_tombstone::newest_deletion(best, p.deletion);
             }
         }
@@ -4385,26 +4762,28 @@ impl<F: FlushTarget> TableStore<F> {
                 corrupt.get_or_insert_with(|| CorruptSstableId::from_descriptor(desc));
                 continue;
             }
-            let reader = match self.open_reader(desc) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.unreadable_sstable("table_tombstone", "open", desc, &e);
-                    corrupt.get_or_insert_with(|| CorruptSstableId::from_descriptor(desc));
-                    continue;
+            let deletion = desc.table_deletion_with(&self.table_deletion_memo_enabled, || {
+                let reader = self.open_reader(desc).inspect_err(|e| {
+                    self.unreadable_sstable("table_tombstone", "open", desc, e);
+                })?;
+                if !reader.may_contain_key(key) {
+                    return Ok(DeletionTime::LIVE);
                 }
-            };
-            if !reader.may_contain_key(&key) {
-                continue;
-            }
-            match reader.get_partition(&key) {
-                Ok(Some(p)) => best = crate::table_tombstone::newest_deletion(best, p.deletion),
-                Ok(None) => {}
-                Err(e) => {
-                    self.unreadable_sstable("table_tombstone", "read", desc, &e);
+                reader
+                    .get_partition(key)
+                    .map(|partition| partition.map_or(DeletionTime::LIVE, |p| p.deletion))
+                    .inspect_err(|e| {
+                        self.unreadable_sstable("table_tombstone", "read", desc, e);
+                    })
+            });
+            match deletion {
+                Ok(deletion) => best = crate::table_tombstone::newest_deletion(best, deletion),
+                Err(_) => {
                     corrupt.get_or_insert_with(|| CorruptSstableId::from_descriptor(desc));
                 }
             }
         }
+
         Ok((best, corrupt))
     }
 
@@ -4487,14 +4866,24 @@ impl<F: FlushTarget> TableStore<F> {
         // Active memtable
         if let Some(p) = guard.active.get(key)? {
             memtable_hits += 1;
-            sources.push(clone_partition_limited(&p, start_clustering, row_limit));
+            sources.push(clone_partition_limited(
+                &p,
+                start_clustering,
+                row_limit,
+                &self.clustering_order(),
+            ));
         }
 
         // Flushing memtable
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
             if let Some(p) = flushing.get(key)? {
                 flushing_hits += 1;
-                sources.push(clone_partition_limited(&p, start_clustering, row_limit));
+                sources.push(clone_partition_limited(
+                    &p,
+                    start_clustering,
+                    row_limit,
+                    &self.clustering_order(),
+                ));
             }
         }
 
@@ -4607,9 +4996,9 @@ impl<F: FlushTarget> TableStore<F> {
         }
 
         let mut merged = if retain_projection_metadata {
-            merge::merge_projection_metadata(sources)
+            merge::merge_projection_metadata(sources, &self.clustering_order())
         } else {
-            merge::merge_partitions(sources)
+            merge::merge_partitions(sources, &self.clustering_order())
         };
         // Resolving the reserved-key tombstone can meet an SSTable the sources
         // above never opened; an unconsultable one drives the same fresh-view
@@ -4777,7 +5166,7 @@ impl<F: FlushTarget> TableStore<F> {
             return Ok((None, corrupt));
         }
 
-        let mut merged = merge::merge_partitions(sources);
+        let mut merged = merge::merge_partitions(sources, &self.clustering_order());
         // Resolve the table tombstone at most once per view: a batch of probes
         // against one view shares it (see `read_clustering_rows_batch`), and a
         // single-row probe caches it for nothing.
@@ -4907,6 +5296,7 @@ impl<F: FlushTarget> TableStore<F> {
     {
         let guard = self.view.load();
         let schema = self.schema.load();
+        let order = ferrosa_common::ClusteringComparator::for_schema(&schema);
         let mut partition_delete_at = ferrosa_sstable::types::DeletionTime::LIVE;
         let mut mem_row_iters: Vec<std::vec::IntoIter<Arc<Row>>> = Vec::new();
 
@@ -4915,7 +5305,7 @@ impl<F: FlushTarget> TableStore<F> {
                 partition_delete_at = partition.deletion;
             }
             let mut rows = partition.rows.clone();
-            rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+            rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
             mem_row_iters.push(rows.into_iter());
         }
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
@@ -4926,7 +5316,7 @@ impl<F: FlushTarget> TableStore<F> {
                     partition_delete_at = partition.deletion;
                 }
                 let mut rows = partition.rows.clone();
-                rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+                rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
                 mem_row_iters.push(rows.into_iter());
             }
         }
@@ -4996,7 +5386,7 @@ impl<F: FlushTarget> TableStore<F> {
             for row in mem_heads.iter().chain(sst_heads.iter()).flatten() {
                 if smallest
                     .as_ref()
-                    .map(|clustering| row.clustering < *clustering)
+                    .map(|clustering| order.compare(&row.clustering, clustering).is_lt())
                     .unwrap_or(true)
                 {
                     smallest = Some(row.clustering.clone());
@@ -5363,7 +5753,13 @@ impl<F: FlushTarget> TableStore<F> {
                     frozen.catalog.scalar_definition(name) == target.scalar_definition(name);
                 let index = match frozen.get(name) {
                     Some(index) if same_definition => Arc::clone(index),
-                    _ => scalar_index_from_rows(target, name, partitions, key_component_counts),
+                    _ => scalar_index_from_rows(
+                        target,
+                        name,
+                        partitions,
+                        key_component_counts,
+                        crate::index::PostingOrder::for_schema(&frozen.schema),
+                    ),
                 };
                 (name.clone(), index)
             })
@@ -5549,9 +5945,32 @@ impl<F: FlushTarget> TableStore<F> {
         }
         let mut outcome = FlushOutcome::NothingToFlush;
         for memtable in &sealed {
-            if self.flush_sealed(memtable, &target_catalog, &target_schema, total_start)?
-                == FlushOutcome::Published
-            {
+            let published = self
+                .flush_sealed(memtable, &target_catalog, &target_schema, total_start)
+                .map_err(|e| {
+                    // Name the table and both column counts on the error the
+                    // caller logs. On its own the writer's message is a bare
+                    // `cell col_idx N is out of range (num_columns=M)` with no
+                    // table, which made the field failure hard to place. Each
+                    // retry re-derives a message that must agree with the prior
+                    // one, so the reader can confirm the same memtable is
+                    // stuck rather than a new one.
+                    let bound = Arc::clone(&memtable.bound.schema);
+                    ferrosa_common::Error::InvalidData(format!(
+                        "flush {}.{}: memtable bound to schema with {} column(s) \
+                         ({} static + {} regular); rotation target schema has {} column(s) \
+                         ({} static + {} regular): {e}",
+                        bound.keyspace,
+                        bound.table,
+                        bound.static_columns.len() + bound.regular_columns.len(),
+                        bound.static_columns.len(),
+                        bound.regular_columns.len(),
+                        target_schema.static_columns.len() + target_schema.regular_columns.len(),
+                        target_schema.static_columns.len(),
+                        target_schema.regular_columns.len(),
+                    ))
+                })?;
+            if published == FlushOutcome::Published {
                 outcome = FlushOutcome::Published;
             }
         }
@@ -5571,11 +5990,11 @@ impl<F: FlushTarget> TableStore<F> {
         let old_active = Arc::clone(&sealed.memtable);
         let old_indexes = Arc::clone(&sealed.bound);
         let old_vector_indexes = Arc::clone(&sealed.vector_indexes);
-        // The schema and catalog the memtable's rows were written under. The
-        // flush serializes with these even if an ALTER has replaced them: the
-        // rows still carry the old ordinals.
-        let flush_schema = Arc::clone(&sealed.bound.schema);
-        let flush_catalog = Arc::clone(&sealed.bound.catalog);
+        // The schema and catalog the memtable was BOUND to when it took
+        // writes. The flush normally serializes with these even if an ALTER has
+        // replaced them, because the rows carry the bound schema's ordinals.
+        let bound_schema = Arc::clone(&sealed.bound.schema);
+        let bound_catalog = Arc::clone(&sealed.bound.catalog);
 
         // Snapshot the sealed memtable.
         let phase_start = Instant::now();
@@ -5590,6 +6009,79 @@ impl<F: FlushTarget> TableStore<F> {
             crate::metrics::FlushPhase::SnapshotMemtable,
             phase_start.elapsed(),
         );
+
+        // The rows must encode against the schema this flush writes their
+        // SSTable under. A memtable can be bound to a STALE schema while its
+        // rows carry newer ordinals: recovery replays a post-`ALTER TABLE ADD`
+        // commit log into a table registered from an out-of-date persisted
+        // schema file, so the memtable is bound to the pre-ALTER layout while
+        // the rows were encoded with the post-ALTER one. Encoding against the
+        // bound schema makes the writer refuse every such partition
+        // (`cell col_idx N is out of range`), wedging the table's flushes for
+        // good. When the bound schema cannot hold the rows but the rotation's
+        // TARGET schema (the committed one a recovering state machine hands to
+        // `update_table_schema`) can, encode under the target: that is the
+        // schema the rows were actually written with.
+        //
+        // The target is used ONLY when it keeps every bound ordinal meaning the
+        // same column (`target_preserves_bound_ordinals`): a replayed memtable
+        // can hold pre-ALTER rows too, and a column that sorts before existing
+        // ones shifts their ordinals, so encoding those rows under the target
+        // would file their values under the wrong columns. That case keeps the
+        // bound schema and the writer refuses loudly; nothing is dropped.
+        //
+        // The scan only runs when the rotation actually changed the schema
+        // (`flush_schema != target_schema`): an ordinary flush, or one whose
+        // rotation changed only the catalog or nothing at all, is bound to the
+        // target and cannot mismatch.
+        // See specs/implemented/bug-flush-cell-col-idx-out-of-range-audit-log.md.
+        let (flush_schema, flush_catalog) = if Arc::ptr_eq(&bound_schema, target_schema) {
+            (Arc::clone(&bound_schema), Arc::clone(&bound_catalog))
+        } else {
+            match first_ordinal_outside_schema(&partitions, &bound_schema) {
+                None => (Arc::clone(&bound_schema), Arc::clone(&bound_catalog)),
+                Some((idx, num_columns)) => {
+                    if first_ordinal_outside_schema(&partitions, target_schema).is_none()
+                        && target_preserves_bound_ordinals(&bound_schema, target_schema)
+                    {
+                        tracing::warn!(
+                            keyspace = %bound_schema.keyspace,
+                            table = %bound_schema.table,
+                            col_idx = idx,
+                            stale_columns = num_columns,
+                            target_columns = target_schema.static_columns.len()
+                                + target_schema.regular_columns.len(),
+                            "flush: the memtable's bound schema cannot hold its rows (a column \
+                             added after it was bound, e.g. a post-ALTER commit log replayed onto \
+                             a stale persisted schema); encoding under the target schema the rows \
+                             were written with"
+                        );
+                        (Arc::clone(target_schema), Arc::clone(target_catalog))
+                    } else {
+                        // No schema encodes every row correctly: either the
+                        // target cannot hold them either, or it shifts the bound
+                        // schema's ordinals. Keep the bound schema so the
+                        // writer's bounds check refuses loudly and names the
+                        // partition, and report the mismatch here with both
+                        // sides so the failure is not a bare col_idx number.
+                        tracing::error!(
+                            keyspace = %bound_schema.keyspace,
+                            table = %bound_schema.table,
+                            col_idx = idx,
+                            bound_columns = num_columns,
+                            target_columns = target_schema.static_columns.len()
+                                + target_schema.regular_columns.len(),
+                            target_preserves_ordinals =
+                                target_preserves_bound_ordinals(&bound_schema, target_schema),
+                            "flush: a row carries a cell ordinal past the memtable's bound schema, \
+                             and the target schema either cannot hold it or shifts the bound \
+                             schema's ordinals; no schema encodes every row correctly"
+                        );
+                        (Arc::clone(&bound_schema), Arc::clone(&bound_catalog))
+                    }
+                }
+            }
+        };
 
         let total_rows: usize = partitions.iter().map(|p| p.rows.len()).sum();
         tracing::debug!(
@@ -6000,8 +6492,14 @@ impl<F: FlushTarget> TableStore<F> {
                     )
                 })
                 .collect();
+        // The memtable indexes kept their postings in this same order, so the
+        // sources stream to the writer already sorted.
+        let posting_order = self.posting_order();
         let sidecar_map: HashMap<String, SidecarReader> =
-            match self.flush_target.write_sidecars(gen, &sidecar_sources) {
+            match self
+                .flush_target
+                .write_sidecars(gen, &sidecar_sources, &posting_order)
+            {
                 Ok(readers) => readers,
                 Err(e) => {
                     // Fail loud and degrade visibly: this generation's indexes
@@ -6032,7 +6530,7 @@ impl<F: FlushTarget> TableStore<F> {
                             (!entries.is_empty()).then(|| {
                                 (
                                     (*index_name).to_string(),
-                                    SidecarReader::from_entries(entries),
+                                    SidecarReader::from_entries(entries, &posting_order),
                                 )
                             })
                         })
@@ -6466,9 +6964,10 @@ impl<F: FlushTarget> TableStore<F> {
                 map
             };
             let mut replay_ctx = None;
+            let order = self.clustering_order();
             old_active.for_each_partition(None, None, &mut |p| {
                 let images = by_key.get(&p.key).map(Vec::as_slice).unwrap_or(&[]);
-                if !segmented_partition_needs_replay(images, p) {
+                if !segmented_partition_needs_replay(images, p, &order) {
                     return true;
                 }
                 let (current_view, schema_now) =
@@ -6887,6 +7386,7 @@ impl<F: FlushTarget> TableStore<F> {
                 sstables_slice,
                 start_owned,
                 end_owned,
+                ferrosa_common::ClusteringComparator::for_schema(&schema),
             )?
         };
         let now_secs = std::time::SystemTime::now()
@@ -7265,7 +7765,8 @@ impl<F: FlushTarget> TableStore<F> {
         for p in matched {
             if let Some(last) = merged.last_mut() {
                 if last.key == p.key {
-                    *last = merge::merge_partitions(vec![last.clone(), p]);
+                    *last =
+                        merge::merge_partitions(vec![last.clone(), p], &self.clustering_order());
                     continue;
                 }
             }
@@ -7541,7 +8042,7 @@ impl<F: FlushTarget> TableStore<F> {
                 }
             } else {
                 let owned: Vec<Partition> = sources.into_iter().map(Arc::unwrap_or_clone).collect();
-                let mut merged = merge::merge_partitions(owned);
+                let mut merged = merge::merge_partitions(owned, &self.clustering_order());
                 merge::apply_table_deletion(&mut merged, table_delete);
                 Arc::new(merged)
             };
@@ -7746,6 +8247,7 @@ impl<F: FlushTarget> TableStore<F> {
         merge_sstable_iters(
             &mut iters,
             &mappings,
+            &ferrosa_common::ClusteringComparator::for_schema(schema),
             end_token,
             |idx, cause| {
                 self.merge_reader_failure("bounded_merge", "merge", &batch_readers[idx], cause)
@@ -7870,6 +8372,7 @@ impl<F: FlushTarget> TableStore<F> {
     {
         let guard = self.view.load();
         let schema = self.schema.load();
+        let order = ferrosa_common::ClusteringComparator::for_schema(&schema);
 
         // Vec-style partition sources, each pre-sorted by key: the active and
         // flushing memtables only (range-filtered, so bounded by matches). The
@@ -8067,7 +8570,7 @@ impl<F: FlushTarget> TableStore<F> {
                     let deletion = p.deletion;
                     let static_row = p.static_row;
                     let mut rows = p.rows;
-                    rows.sort_by(|a, b| a.clustering.cmp(&b.clustering));
+                    rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
                     headers.push((key_p, deletion, static_row));
                     mem_row_iters.push(rows.into_iter());
                 }
@@ -8125,12 +8628,20 @@ impl<F: FlushTarget> TableStore<F> {
                         // across all live heads.
                         let mut smallest: Option<Vec<u8>> = None;
                         for r in mem_heads.iter().flatten() {
-                            if smallest.as_ref().map(|c| r.clustering < *c).unwrap_or(true) {
+                            if smallest
+                                .as_ref()
+                                .map(|c| order.compare(&r.clustering, c).is_lt())
+                                .unwrap_or(true)
+                            {
                                 smallest = Some(r.clustering.clone());
                             }
                         }
                         for r in sst_heads.iter().flatten() {
-                            if smallest.as_ref().map(|c| r.clustering < *c).unwrap_or(true) {
+                            if smallest
+                                .as_ref()
+                                .map(|c| order.compare(&r.clustering, c).is_lt())
+                                .unwrap_or(true)
+                            {
                                 smallest = Some(r.clustering.clone());
                             }
                         }
@@ -8386,7 +8897,7 @@ impl<F: FlushTarget> TableStore<F> {
             let mut merged = if group.len() == 1 {
                 group.into_iter().next().expect("len 1")
             } else {
-                crate::merge::merge_partitions(group)
+                crate::merge::merge_partitions(group, &self.clustering_order())
             };
             // A partition from ONE source needs suppression too: the
             // memtable's merge-on-write sets deletion markers without
@@ -10886,16 +11397,18 @@ impl<F: FlushTarget> TableStore<F> {
                     .push(reader);
             }
         }
+        let order = self.posting_order();
         let mut merged = HashMap::with_capacity(inputs_by_index.len());
         for (index_name, readers) in inputs_by_index {
             let path = output_dir.join(format!("{output_gen}-{index_name}.sidecar"));
             let written = crate::index::sidecar::SidecarWriter::write_sorted(
                 &path,
-                MergedSidecarEntries::new(&readers).map(|(key, position)| {
+                MergedSidecarEntries::new(&readers, &order).map(|(key, position)| {
                     Ok((IndexKey(key.to_vec()), position.to_owned_position()))
                 }),
+                &order,
             )
-            .and_then(|_| SidecarReader::open(&path))
+            .and_then(|_| SidecarReader::open(&path, &order))
             .map_err(|e| {
                 ferrosa_common::Error::InvalidFormat(format!(
                     "compaction: could not build the output sidecar for index '{index_name}' \
@@ -11471,7 +11984,11 @@ fn same_row_image(a: &Row, b: &Row) -> bool {
 /// generation holds the image to compare against; the union of the partition's
 /// generations is that image. Order is not compared — the union is assembled
 /// from several files, so it is compared in clustering order.
-fn segmented_partition_needs_replay(images: &[&Partition], late: &Partition) -> bool {
+fn segmented_partition_needs_replay(
+    images: &[&Partition],
+    late: &Partition,
+    order: &ferrosa_common::ClusteringComparator,
+) -> bool {
     if images.is_empty() {
         return true;
     }
@@ -11496,8 +12013,10 @@ fn segmented_partition_needs_replay(images: &[&Partition], late: &Partition) -> 
     }
     let mut flushed_rows: Vec<&Row> = union.rows.iter().map(|row| &**row).collect();
     let mut late_rows: Vec<&Row> = late.rows.iter().map(|row| &**row).collect();
-    flushed_rows.sort_by(|x, y| x.clustering.cmp(&y.clustering));
-    late_rows.sort_by(|x, y| x.clustering.cmp(&y.clustering));
+    // Sorted to pair rows with equal keys, in the table's clustering order:
+    // the order every other row comparison in storage uses.
+    flushed_rows.sort_by(|x, y| order.compare(&x.clustering, &y.clustering));
+    late_rows.sort_by(|x, y| order.compare(&x.clustering, &y.clustering));
     flushed_rows
         .iter()
         .zip(&late_rows)
@@ -12004,6 +12523,168 @@ mod tests {
             .expect("read")
             .map(|partition| partition.rows)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn immutable_table_deletion_probe_is_reused_and_failures_are_not_cached() {
+        let store = test_store();
+        write_table_tombstone(&store, 200);
+        store.flush().unwrap();
+        let view = store.view.load_full();
+        let desc = &view.sstables[0];
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        assert!(desc
+            .table_deletion_with(&enabled, || Err(ferrosa_common::Error::InvalidData(
+                "transient read failure".into()
+            )))
+            .is_err());
+        let calls = std::cell::Cell::new(0);
+        let marker = DeletionTime::new(200, 1_700_000_000);
+        let read = || {
+            calls.set(calls.get() + 1);
+            Ok(marker)
+        };
+        assert_eq!(desc.table_deletion_with(&enabled, read).unwrap(), marker);
+        assert_eq!(
+            desc.clone().table_deletion_with(&enabled, read).unwrap(),
+            marker
+        );
+        assert_eq!(
+            calls.get(),
+            1,
+            "immutable generation must probe only once across cloned views"
+        );
+    }
+
+    #[test]
+    fn table_deletion_memo_does_not_hide_new_memtable_markers_or_quarantine() {
+        let store = test_store();
+        write_table_tombstone(&store, 200);
+        store.flush().unwrap();
+        let view = store.view.load_full();
+        assert_eq!(
+            store.table_deletion(&view).unwrap().0.marked_for_delete_at,
+            200
+        );
+        let desc = &view.sstables[0];
+        assert_eq!(
+            desc.cached_table_deletion
+                .get()
+                .unwrap()
+                .marked_for_delete_at,
+            200
+        );
+        write_table_tombstone(&store, 300);
+        assert_eq!(
+            store.table_deletion(&view).unwrap().0.marked_for_delete_at,
+            300,
+            "live memtable must be consulted even with a primed immutable cache"
+        );
+        assert!(store.quarantine_sstable(&CorruptSstableId::from_descriptor(desc)));
+        assert!(
+            store.table_deletion(&view).unwrap().1.is_some(),
+            "memo must never bypass quarantine"
+        );
+    }
+
+    #[test]
+    fn new_generation_gets_a_fresh_table_deletion_memo() {
+        let store = test_store();
+        write_table_tombstone(&store, 200);
+        store.flush().unwrap();
+        let old = store.view.load_full();
+        store.table_deletion(&old).unwrap();
+        write_table_tombstone(&store, 300);
+        store.flush().unwrap();
+        let current = store.view.load_full();
+        assert_eq!(
+            store
+                .table_deletion(&current)
+                .unwrap()
+                .0
+                .marked_for_delete_at,
+            300
+        );
+        assert_eq!(
+            old.sstables[0]
+                .cached_table_deletion
+                .get()
+                .unwrap()
+                .marked_for_delete_at,
+            200
+        );
+        assert!(current.sstables.iter().any(|desc| desc
+            .cached_table_deletion
+            .get()
+            .is_some_and(|d| d.marked_for_delete_at == 300)));
+    }
+
+    #[test]
+    fn invalidation_during_a_cold_probe_never_publishes_a_result() {
+        let store = test_store();
+        write_table_tombstone(&store, 200);
+        store.flush().unwrap();
+        let view = store.view.load_full();
+        let desc = &view.sstables[0];
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        let result = desc.table_deletion_with(&enabled, || {
+            enabled.store(false, std::sync::atomic::Ordering::Release);
+            Ok(DeletionTime::new(200, 1))
+        });
+        assert!(result.is_err());
+        assert!(desc.cached_table_deletion.get().is_none());
+        assert_eq!(
+            desc.table_deletion_with(&enabled, || Ok(DeletionTime::new(300, 1)))
+                .unwrap()
+                .marked_for_delete_at,
+            300
+        );
+        assert!(desc.cached_table_deletion.get().is_none());
+    }
+
+    #[test]
+    fn same_generation_recovery_bypasses_memo_in_held_and_current_views() {
+        let store = test_store();
+        write_table_tombstone(&store, 200);
+        store.flush().unwrap();
+        let held = store.view.load_full();
+        assert_eq!(
+            store.table_deletion(&held).unwrap().0.marked_for_delete_at,
+            200
+        );
+        let desc = &held.sstables[0];
+        let replacement = Partition {
+            key: crate::table_tombstone::table_tombstone_key(),
+            deletion: DeletionTime::new(300, 1_700_000_000),
+            static_row: None,
+            rows: vec![],
+        };
+        let reader = Arc::new(sstable_reader_from_partitions(
+            &test_schema(),
+            &[replacement],
+            None,
+        ));
+        assert!(store.install_recovered_generation(
+            &desc.gen,
+            desc.dir.clone(),
+            reader,
+            HashMap::new()
+        ));
+        assert!(!store
+            .table_deletion_memo_enabled
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            store.table_deletion(&held).unwrap().0.marked_for_delete_at,
+            300
+        );
+        assert_eq!(
+            store
+                .table_deletion(&store.view.load())
+                .unwrap()
+                .0
+                .marked_for_delete_at,
+            300
+        );
     }
 
     /// I. IMMEDIATE LOGICAL EFFECT: a row written before the truncate is invisible
@@ -13725,6 +14406,7 @@ mod tests {
                 &sst_readers[..],
                 None,
                 None,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
             )
             .unwrap();
             let mut total = 0u64;
@@ -13812,6 +14494,7 @@ mod tests {
                     &readers[..],
                     None,
                     None,
+                    ferrosa_common::ClusteringComparator::from_types(["blob"]),
                 )
                 .unwrap()
             } else {
@@ -13821,6 +14504,7 @@ mod tests {
                     &readers[..],
                     None,
                     None,
+                    ferrosa_common::ClusteringComparator::from_types(["blob"]),
                 )
                 .unwrap()
             };
@@ -13931,6 +14615,7 @@ mod tests {
                 &readers[..],
                 None,
                 None,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
             )
             .unwrap();
             let mut total = 0u64;
@@ -13955,6 +14640,7 @@ mod tests {
                 &readers[..],
                 None,
                 None,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
             )
             .unwrap();
             let mut total = 0u64;
@@ -15846,10 +16532,10 @@ mod tests {
 
         let result = store.read(&key).unwrap().expect("partition must exist");
         assert_eq!(result.rows.len(), 150);
-        assert!(result
-            .rows
-            .windows(2)
-            .all(|pair| pair[0].clustering < pair[1].clustering));
+        let order = store.clustering_order();
+        assert!(result.rows.windows(2).all(|pair| order
+            .compare(&pair[0].clustering, &pair[1].clustering)
+            .is_lt()));
     }
 
     #[test]
@@ -16381,7 +17067,9 @@ mod tests {
             "only the keyed partition"
         );
         assert!(
-            delivered.windows(2).all(|w| w[0] < w[1]),
+            delivered
+                .windows(2)
+                .all(|w| store.posting_order().owned_rows(&w[0], &w[1]).is_lt()),
             "in clustering order, no duplicates"
         );
 
@@ -19014,7 +19702,7 @@ mod tests {
                 file_store_full_overlap(dir.path(), cap, n_sstables, distinct_keys);
             reset_pool(&mut store, cap);
 
-            inflight::reset();
+            let measured = inflight::measure();
             let mut visited = 0usize;
             store
                 .walk_token_range_for_digest(i64::MIN, i64::MAX, |_k, _d, _s, emit| {
@@ -19027,7 +19715,8 @@ mod tests {
                 visited, distinct_keys,
                 "digest must visit every merged key (data loss)"
             );
-            let mat_peak = inflight::peak();
+            let mat_peak = measured.peak();
+            drop(measured);
             proptest::prop_assert!(
                 mat_peak <= distinct_keys,
                 "materialised-partition peak {} scaled with table size under full \
@@ -19242,7 +19931,7 @@ mod tests {
         // streaming digest path materialises NO full SSTable partition (it uses
         // header-only + row streaming), so peak in-flight must be ~0 — and in any
         // case must NOT scale toward the total in-range partition count.
-        inflight::reset();
+        let measured = inflight::measure();
         let mut visited = 0usize;
         store
             .walk_token_range_for_digest(i64::MIN, i64::MAX, |_k, _d, _s, emit| {
@@ -19251,7 +19940,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(visited, distinct_keys, "digest must visit every merged key");
-        let digest_peak = inflight::peak();
+        let digest_peak = measured.peak();
+        drop(measured);
         assert!(
             digest_peak <= distinct_keys,
             "digest peak in-flight partitions {digest_peak} scaled with table size \
@@ -19263,7 +19953,7 @@ mod tests {
         // current key only — bounded by the open-source count, never the whole
         // table. Peak must stay well under the total partition copies on disk
         // (n_sstables * distinct_keys = 480).
-        inflight::reset();
+        let measured = inflight::measure();
         let mut walked = 0usize;
         store
             .walk_token_range(i64::MIN, i64::MAX, |_p| {
@@ -19272,7 +19962,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(walked, distinct_keys, "walk must visit every merged key");
-        let walk_peak = inflight::peak();
+        let walk_peak = measured.peak();
         assert!(
             walk_peak <= distinct_keys,
             "walk_token_range peak in-flight partitions {walk_peak} scaled with \
@@ -19363,7 +20053,7 @@ mod tests {
         let store = file_store_full_overlap(dir.path(), 1024, n_sstables, distinct_keys);
 
         // Tight count budget: at most 2 partitions per chunk.
-        inflight::reset();
+        let measured = inflight::measure();
         let mut total = 0usize;
         let mut cursor = i64::MIN;
         let large_byte_budget = 1_000_000usize;
@@ -19378,7 +20068,7 @@ mod tests {
             }
         }
         assert_eq!(total, distinct_keys, "bounded fetch must visit every key");
-        let peak = inflight::peak();
+        let peak = measured.peak();
         // Everything is flushed → memtable sources are empty, so the gauge
         // (which tracks materialised `Vec<Partition>` sources) must be ~0 and in
         // no case scale toward the 300 partition copies on disk.
@@ -19389,6 +20079,119 @@ mod tests {
              O(total partitions {})",
             n_sstables * distinct_keys
         );
+    }
+
+    /// t_9b872556: a measurement must see only the partitions materialised
+    /// under it. Another thread materialising 10 000 partitions while this one
+    /// measures must not raise this measurement's peak.
+    #[test]
+    fn inflight_gauge_ignores_a_concurrent_measurement() {
+        let (to_main, from_other) = std::sync::mpsc::channel::<()>();
+        let (to_other, from_main) = std::sync::mpsc::channel::<()>();
+        let measured = inflight::measure();
+        let other = std::thread::spawn(move || {
+            from_main.recv().unwrap();
+            let theirs = inflight::measure();
+            let held = inflight::Guard::new(10_000);
+            to_main.send(()).unwrap();
+            from_main.recv().unwrap();
+            drop(held);
+            (theirs.peak(), theirs.live())
+        });
+        to_other.send(()).unwrap();
+        from_other.recv().unwrap();
+        drop(inflight::Guard::new(3));
+        let peak = measured.peak();
+        to_other.send(()).unwrap();
+        let (their_peak, their_live) = other.join().unwrap();
+        assert_eq!(
+            peak, 3,
+            "another thread's partitions leaked into this measurement"
+        );
+        assert_eq!(
+            their_peak, 10_000,
+            "the other measurement lost its own partitions"
+        );
+        assert_eq!(their_live, 0, "the other measurement did not drain");
+    }
+
+    /// t_9b872556: starting a measurement while another thread holds live
+    /// partitions must not let that thread's later release wrap the count.
+    #[test]
+    fn inflight_gauge_release_after_a_new_measurement_does_not_wrap() {
+        let (to_main, from_other) = std::sync::mpsc::channel::<()>();
+        let (to_other, from_main) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let theirs = inflight::measure();
+            let held = inflight::Guard::new(10_000);
+            to_main.send(()).unwrap();
+            from_main.recv().unwrap();
+            drop(held);
+            to_main.send(()).unwrap();
+            theirs.live()
+        });
+        from_other.recv().unwrap();
+        let measured = inflight::measure();
+        to_other.send(()).unwrap();
+        from_other.recv().unwrap();
+        let their_live = other.join().unwrap();
+        drop(inflight::Guard::new(3));
+        assert_eq!(
+            measured.peak(),
+            3,
+            "a release after a new measurement wrapped the live count"
+        );
+        assert_eq!(measured.live(), 0);
+        assert_eq!(
+            their_live, 0,
+            "the release did not reach the measurement it was taken under"
+        );
+    }
+
+    /// A guard dropped on another thread releases into the measurement it was
+    /// built under, and a guard built with no measurement running counts
+    /// nowhere.
+    #[test]
+    fn inflight_guard_releases_into_its_own_measurement_on_any_thread() {
+        let unmeasured = inflight::Guard::new(7);
+        let measured = inflight::measure();
+        let held = inflight::Guard::new(5);
+        std::thread::spawn(move || drop(held)).join().unwrap();
+        drop(unmeasured);
+        assert_eq!(measured.peak(), 5);
+        assert_eq!(measured.live(), 0);
+    }
+
+    /// Guards against a vacuous pass: the bound tests above only mean something
+    /// if a walk on the measuring thread is seen by the gauge. Unflushed
+    /// memtable partitions are materialised sources, so the peak must be
+    /// non-zero and drain back to zero.
+    #[test]
+    fn inflight_gauge_sees_a_walk_on_the_measuring_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_backed_test_store(dir.path());
+        for k in 0..4 {
+            store
+                .write(
+                    &make_key(&format!("pk-{k}")),
+                    Arc::new(make_row(b"v", 1000)),
+                )
+                .unwrap();
+        }
+        let measured = inflight::measure();
+        let mut walked = 0usize;
+        store
+            .walk_token_range(i64::MIN, i64::MAX, |_p| {
+                walked += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(walked, 4);
+        assert!(
+            measured.peak() >= 1,
+            "the gauge saw none of the walk's memtable sources"
+        );
+        assert_eq!(measured.live(), 0, "the walk leaked live partitions");
     }
 
     // -------------------------------------------------------------------------
@@ -19825,7 +20628,8 @@ mod tests {
                 });
             }
         }
-        expected.sort();
+        let order = store.posting_order();
+        expected.sort_by(|a, b| order.owned_rows(a, b));
         assert_eq!(delivered, expected, "every tenant row, in row order, once");
         assert_eq!(
             INDEX_POINT_READS.with(|count| count.get()),
@@ -20580,14 +21384,22 @@ mod scan_resume_tests {
     #[test]
     fn a_partition_delivered_whole_is_not_delivered_again() {
         let done = Delivered::advance(None, &partition("a", &[1, 2]), true);
-        assert!(done.remainder(Arc::new(partition("a", &[1, 2]))).is_none());
+        assert!(done
+            .remainder(
+                Arc::new(partition("a", &[1, 2])),
+                &ferrosa_common::ClusteringComparator::from_types(["blob"])
+            )
+            .is_none());
     }
 
     #[test]
     fn a_partition_stopped_mid_way_resumes_after_its_last_row_without_its_header() {
         let mid = Delivered::advance(None, &partition("a", &[1, 2, 3]), false);
         let rest = mid
-            .remainder(Arc::new(partition("a", &[1, 2, 3, 4, 5])))
+            .remainder(
+                Arc::new(partition("a", &[1, 2, 3, 4, 5])),
+                &ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
             .expect("rows 4 and 5 are still owed");
         let clustering: Vec<u8> = rest.rows.iter().map(|r| r.clustering[0]).collect();
         assert_eq!(clustering, vec![4, 5]);
@@ -20598,7 +21410,11 @@ mod scan_resume_tests {
         );
         assert!(rest.static_row.is_none());
         assert!(
-            mid.remainder(Arc::new(partition("a", &[2, 3]))).is_none(),
+            mid.remainder(
+                Arc::new(partition("a", &[2, 3])),
+                &ferrosa_common::ClusteringComparator::from_types(["blob"])
+            )
+            .is_none(),
             "a re-read fragment holding only delivered rows is dropped"
         );
     }
@@ -20607,7 +21423,10 @@ mod scan_resume_tests {
     fn a_later_partition_passes_through_unchanged() {
         let mid = Delivered::advance(None, &partition("a", &[1]), false);
         assert_eq!(
-            mid.remainder(Arc::new(partition("b", &[1]))),
+            mid.remainder(
+                Arc::new(partition("b", &[1])),
+                &ferrosa_common::ClusteringComparator::from_types(["blob"])
+            ),
             Some(Arc::new(partition("b", &[1])))
         );
     }

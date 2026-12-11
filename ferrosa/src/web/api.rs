@@ -98,6 +98,7 @@ pub async fn get_metrics(
     // `_fallbacks_total` MUST stay 0 when FERROSA_SSTABLE_DIRECT_IO=1 — non-zero
     // means the fs rejected O_DIRECT and Data.db is page-cached (mitigation inert).
     ferrosa_sstable::direct::render_prometheus(&mut body);
+    ferrosa_sstable::render_data_cache_metrics(&mut body);
     // Graph adjacency reconcile + first-use heal (ferrosa_graph_adjacency_*).
     // `_entries_repaired_total` > 0 after a deploy is the heal of an index the
     // pre-330a0c29 reconcile damaged; `_heals_failed_total` > 0 means graph
@@ -110,6 +111,9 @@ pub async fn get_metrics(
     // refused at the per-connection/per-node limit (SQLSTATE 53000), and
     // closed by the idle timeout.
     ferrosa_postgres::portal_limits::render_prometheus(&mut body);
+    // Autocommit statements re-executed after a lost serialization race
+    // (ferrosa_pg_autocommit_*). `_retry_exhausted_total` counts 40001s clients saw.
+    ferrosa_postgres::autocommit_retry::render_prometheus(&mut body);
     // Supervised background tasks (flusher, maintenance loop): `_up` 0 means the
     // task is failing, stalled or restarting, and `/readyz` reports not ready.
     supervision.render_prometheus(&mut body);

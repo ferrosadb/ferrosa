@@ -185,3 +185,49 @@ existing two-buffer contract; sparse reads reuse the caller's chunk buffer.
 `tests/scan_cursor_io.rs` bounds physical bytes on the public pending-value
 API with synchronous and background-prefetched inputs, in addition to exact
 payload checks. This prevents metadata seeks from multiplying full-window I/O.
+
+## Index memory ownership (2026-12-04)
+
+Resident index allocations use atomic byte reservations; a reservation outlives every shared buffer clone. On reservation/allocation failure the reader uses a mapping, and mapping failure uses positional I/O. This is a bound on owned index bytes, not a hard process-RSS guarantee. Tests cover concurrent reservations, final-owner release, nested cgroup limits and both buffered/mapped slice lifetimes.
+
+## Borrowed point reads and immutable cache slots
+
+Malformed node headers are validated in full before selecting a transition;
+owned/borrowed differential and truncation tests cover every node type. Cache
+headers must never be mutated while held by a reader: exclusive ownership is
+checked with `Arc::get_mut`, otherwise admission is bypassed. Atomic reservations
+include unpublished admissions and cap resident byte charges. Concurrent tests
+check key/byte integrity and exact quiescent accounting. Direct-mapped collisions
+and contention bypass can lower hit rates; local microbenchmarks do not establish
+end-to-end speedup or cache-policy equivalence.
+
+## Native immutable data cache (2026-12-05)
+
+Native capacity is charged until the final mapping owner drops, including pinned
+readers after eviction; tests include native page rounding and concurrent leases.
+Publish only after CRC/decompression/length validation. Bounded pressure eviction
+prevents permanent exclusion of larger size classes. Owner-close invalidation
+visits only that reader’s resident directory range rather than retaining historical keys. Optional
+scratch mapping failure uses bounded heap scratch; failed data verification never
+publishes. Heap metadata, result cells and separately budgeted index buffers can
+raise total RSS beyond the native payload budget. Same-path replacement through
+path-keyed file-descriptor caching needs separate identity validation; unique
+cache-reader identities alone do not fix that existing descriptor limitation.
+Local tests and Miri are not a measured lab speedup or a lock-free cache claim.
+
+### Radix/aligned-cache risks and guards
+
+- Stale generation or recycled slab bytes: reader-local directories, slot clearing
+  before reclamation and immutable read pins retain mapping ownership. Concurrent
+  eviction/retirement tests verify held bytes and unrelated owners.
+- Sparse directory growth bypasses memory bounds: every radix node reserves from
+  the payload budget before allocation; conservative entry/index charges also
+  apply. Empty nodes remain budgeted until reader retirement. Admission can refuse
+  when metadata fills the budget; bounded uncached reads remain available.
+- Alignment padding silently consumes RAM or leaks mappings: Unix trims prefix/
+  suffix mappings, validates native-page lengths, and owns the exact retained
+  range. Small-budget and 2 MiB alignment tests cover the mapping boundary; Miri
+  exercises lease aliases/reuse with an initialized substitute mapping.
+- Linux huge-page promotion introduces pauses or fails to materialize: advice is
+  opportunistic. Verify actual backing and fault/tail behavior in live runs; local
+  alignment/Miri results do not prove physical huge-page allocation.

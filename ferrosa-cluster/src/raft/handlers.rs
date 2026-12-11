@@ -2023,6 +2023,14 @@ pub struct FulltextSearchResponsePayload {
     pub matching_keys: Vec<Vec<u8>>,
 }
 
+/// Scored variant of [`FulltextSearchResponsePayload`]. Each entry is a
+/// `(doc_key, BM25 score)` pair; the producer orders by score descending and
+/// doc key ascending, and the coordinator merges/sorts globally.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FulltextSearchScoredResponsePayload {
+    pub matches: Vec<(Vec<u8>, f64)>,
+}
+
 /// Handles inbound `FulltextSearchRequest` RPCs from remote coordinators.
 ///
 /// Runs `fulltext_search` on local storage and returns the matching partition
@@ -2136,6 +2144,56 @@ impl RpcHandler for FulltextSearchHandler {
 
         let payload = FulltextSearchResponsePayload { matching_keys };
         reply_outcome(HANDLER, &payload, Message::FulltextSearchResponse)
+    }
+}
+
+/// Scored counterpart of [`FulltextSearchHandler`]. Serves
+/// `FulltextSearchScoredRequest` with `(doc_key, BM25 score)` pairs so the
+/// coordinator can merge relevance order across replicas.
+pub struct FulltextSearchScoredHandler {
+    storage: Arc<StorageEngine>,
+}
+
+impl FulltextSearchScoredHandler {
+    pub fn new(storage: Arc<StorageEngine>) -> Self {
+        Self { storage }
+    }
+}
+
+#[async_trait]
+impl RpcHandler for FulltextSearchScoredHandler {
+    async fn handle(&self, from: PeerId, msg: Message) -> Option<Message> {
+        self.handle_outcome(from, msg).await.into_reply()
+    }
+
+    async fn handle_outcome(&self, _from: PeerId, msg: Message) -> HandlerOutcome {
+        const HANDLER: &str = "FulltextSearchScoredHandler";
+        let bytes = match msg {
+            Message::FulltextSearchScoredRequest(b) => b,
+            other => return unexpected_message(HANDLER, &other),
+        };
+        let req: FulltextSearchRequestPayload = match decode_request(HANDLER, &bytes) {
+            Ok(req) => req,
+            Err(failed) => return *failed,
+        };
+        let table_id = ferrosa_storage::TableId::new(&req.keyspace, &req.table);
+        let storage = self.storage.clone();
+        let index_name = req.index_name;
+        let query = req.query;
+        let limit = req.limit.map(|k| k as usize);
+        let outcome = tokio::task::spawn_blocking(move || {
+            storage.fulltext_search_scored(&table_id, &index_name, &query, limit)
+        })
+        .await;
+        let matches = match outcome {
+            Ok(Ok(matches)) => matches,
+            Ok(Err(e)) => return storage_failure(HANDLER, "scored fulltext search", e),
+            Err(join_err) => {
+                return storage_failure(HANDLER, "scored fulltext search task", join_err)
+            }
+        };
+        let payload = FulltextSearchScoredResponsePayload { matches };
+        reply_outcome(HANDLER, &payload, Message::FulltextSearchScoredResponse)
     }
 }
 

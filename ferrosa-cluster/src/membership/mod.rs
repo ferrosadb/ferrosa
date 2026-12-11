@@ -299,6 +299,164 @@ pub(crate) fn must_hand_off_leadership_first(
     metrics.id == node_id || metrics.current_leader == Some(node_id)
 }
 
+/// How one hand-off attempt failed, by whether its TimeoutNow went out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AttemptError {
+    /// The target was never tried: refused before dispatch because this node
+    /// was not leader (its Leader metric was stale), or the target refused the
+    /// TimeoutNow because it had seen a newer term, so it did not campaign.
+    BeforeDispatch(String),
+    /// Refused before dispatch because the target had not caught up.
+    Lagging(String),
+    /// The TimeoutNow was dispatched (or the attempt ran out of budget) and no
+    /// other voter took leadership.
+    Failed(String),
+}
+
+impl From<openraft::error::TransferError<u64>> for AttemptError {
+    fn from(e: openraft::error::TransferError<u64>) -> Self {
+        use openraft::error::TransferError;
+        match e {
+            // NotLeader: refused before dispatch on a stale Leader metric.
+            // TargetRefused: the target saw a newer term and did not campaign.
+            // Either way the target was never tried.
+            TransferError::NotLeader | TransferError::TargetRefused(_) => {
+                Self::BeforeDispatch(e.to_string())
+            }
+            TransferError::TargetTooFarBehind { .. } => Self::Lagging(e.to_string()),
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for AttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeDispatch(e) | Self::Lagging(e) | Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// When a leadership hand-off campaigns to take leadership back after a
+/// dispatched attempt ended with no other leader (t_3789d25d).
+///
+/// The attempt silenced this node's heartbeats for the target's window, so
+/// every voter's lease lapsed. Voters that cannot win keep campaigning, each
+/// bumping its term; this node learns their terms and is deposed. openraft
+/// draws each node's election timeout once, so when a voter that cannot win
+/// has a shorter timer than this node, every campaign this node's own timer
+/// starts reaches that voter after it has bumped again; its rejection carries
+/// the higher term and cancels the candidacy before the other voters' grants
+/// count. That repeats until the budget runs out: a livelock, not slowness.
+///
+/// The way out is to campaign the moment a newer term is learned, at that
+/// term + 1, before the fast voter's next bump. So a reclaim is due when:
+/// an attempt ended without a new leader, tick elections are on (a node whose
+/// elections were turned off must never campaign, and `trigger().elect()`
+/// would ignore that switch), this node is not already campaigning, and
+/// either it has not reclaimed yet, it has learned a term above the one its
+/// last reclaim campaigned in, or `interval` has passed since that reclaim.
+#[derive(Debug)]
+pub(crate) struct Reclaim {
+    interval: Duration,
+    pending: bool,
+    /// When the last reclaim campaigned, and the term it campaigned in.
+    last: Option<(tokio::time::Instant, u64)>,
+}
+
+/// Why [`Reclaim::decide`] did or did not campaign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReclaimDecision {
+    /// Campaign now.
+    Campaign,
+    /// No attempt has failed since this node last led, or it is campaigning.
+    Idle,
+    /// A reclaim is due, but tick elections are off on this node.
+    ElectionsOff,
+    /// The last reclaim's candidacy may still win: no newer term learned and
+    /// `interval` not yet passed.
+    Resting,
+}
+
+impl Reclaim {
+    pub(crate) fn new(interval: Duration) -> Self {
+        assert!(
+            !interval.is_zero(),
+            "a zero reclaim interval would campaign in a loop"
+        );
+        Self {
+            interval,
+            pending: false,
+            last: None,
+        }
+    }
+
+    /// A dispatched attempt ended and no other voter was seen taking over.
+    pub(crate) fn attempt_ended(&mut self) {
+        self.pending = true;
+    }
+
+    /// This node leads again: nothing left to reclaim.
+    pub(crate) fn led(&mut self) {
+        self.pending = false;
+        self.last = None;
+    }
+
+    /// Whether to campaign at `now`, given this node's `term`, `state` and
+    /// runtime election switch. Records the campaign when it says so.
+    pub(crate) fn decide(
+        &mut self,
+        now: tokio::time::Instant,
+        term: u64,
+        state: openraft::ServerState,
+        elect_enabled: bool,
+    ) -> ReclaimDecision {
+        if !self.pending || state == openraft::ServerState::Candidate {
+            return ReclaimDecision::Idle;
+        }
+        if !elect_enabled {
+            return ReclaimDecision::ElectionsOff;
+        }
+        let due = match self.last {
+            None => true,
+            Some((at, campaigned_in)) => term > campaigned_in || now >= at + self.interval,
+        };
+        if !due {
+            return ReclaimDecision::Resting;
+        }
+        // The campaign moves this node to `term + 1`; only a term above that,
+        // learned from a voter that out-bumped it, re-arms an early reclaim.
+        self.last = Some((now, term.saturating_add(1)));
+        ReclaimDecision::Campaign
+    }
+}
+
+/// Target of hand-off attempt `attempt` (0-based): `first` on the first
+/// attempt, then each other voter in turn, so a target that cannot win its
+/// election is not retried forever while another voter could.
+pub(crate) fn transfer_target_for_attempt(
+    metrics: &openraft::RaftMetrics<u64, openraft::BasicNode>,
+    self_node_id: u64,
+    first: u64,
+    attempt: usize,
+) -> u64 {
+    let mut others: Vec<u64> = metrics
+        .membership_config
+        .membership()
+        .voter_ids()
+        .filter(|&id| id != self_node_id)
+        .collect();
+    others.sort_unstable();
+    let Some(start) = others.iter().position(|&id| id == first) else {
+        // `first` left the voter set; the attempt order starts from the lowest.
+        return others
+            .get(attempt % others.len().max(1))
+            .copied()
+            .unwrap_or(first);
+    };
+    others[(start + attempt) % others.len()]
+}
+
 pub(crate) fn pick_transfer_target(
     metrics: &openraft::RaftMetrics<u64, openraft::BasicNode>,
     self_node_id: u64,
@@ -432,52 +590,311 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
         Duration::from_secs(10),
     ];
 
+    /// Most transfer attempts one hand-off makes. Each attempt targets the next
+    /// other voter, so an attempt whose target cannot win does not doom the next.
+    const LEADERSHIP_TRANSFER_ATTEMPTS: usize = 3;
+
+    /// Hand leadership from `node_id` (this node) to another voter, starting
+    /// with `target`, and return the leader that took it.
+    ///
+    /// Completes ONLY once a leader other than `node_id` is observed. Leaving
+    /// the Leader state is not enough: when the target's election fails, the
+    /// cluster is leaderless for a while and `node_id` can win the next election
+    /// again. Returning on step-down (the old behaviour) reported a hand-off
+    /// that never happened, and the caller's next step ran against the same
+    /// leader (`demote_voter_to_learner_transfers_leader_first_if_needed`,
+    /// t_79b85264). So while no other leader is seen this waits, and each time
+    /// `node_id` holds leadership again it re-triggers the transfer to the next
+    /// voter, at most [`Self::LEADERSHIP_TRANSFER_ATTEMPTS`] times. The budget is
+    /// [`Self::LEADERSHIP_TRANSFER_OBSERVE_MS`] or, per attempt, openraft's
+    /// transfer window (`5 × election_timeout_max`) plus a lease lapse and an
+    /// election, whichever is longer; exhausting it fails with a RaftError
+    /// naming the context, the attempts and the last transfer error.
+    ///
+    /// After a dispatched attempt ends with no other leader, it RECLAIMS
+    /// leadership instead of waiting for its own election timer, which can
+    /// livelock against a voter that cannot win but has a shorter timer (see
+    /// [`Reclaim`]). It campaigns only between attempts, never while one is in
+    /// flight, so it cannot pre-empt a target still inside its window. It never
+    /// campaigns on a node whose tick elections are off: openraft's
+    /// `trigger().elect()` ignores that switch, so the hand-off reads it through
+    /// the fork's `runtime_config().elect_enabled()` first. With elections off
+    /// it waits passively (logged once) and fails by name if nobody leads.
+    ///
+    /// Only an attempt whose TimeoutNow went out spends one of the
+    /// [`Self::LEADERSHIP_TRANSFER_ATTEMPTS`] and moves on to the next voter.
+    /// One refused before dispatch because this node's Leader metric was stale,
+    /// or whose target refused the TimeoutNow as stale, confirms leadership and
+    /// retries the same voter (it never campaigned); a voter that fails catch-up
+    /// twice running is passed over without spending an attempt. The quorum
+    /// round that confirms leadership before a re-trigger is bounded by two
+    /// election timeouts, so one round that cannot finish no longer consumes
+    /// the rest of the budget.
+    ///
+    /// `must_hand_off_leadership_first` is deliberately permissive (a node
+    /// removing itself hands off first even when its metrics lag, ferrosa#526),
+    /// so this can run on a node that is not the leader. It then reports the
+    /// leader it observes, as every other path does.
     async fn transfer_leadership_away_from(
         &self,
         node_id: u64,
         target: u64,
         context: &str,
     ) -> Result<Option<u64>, MembershipError> {
-        let transfer_result = self.raft.trigger().transfer_to(target).await;
-        let deadline =
-            std::time::Instant::now() + Duration::from_millis(Self::LEADERSHIP_TRANSFER_OBSERVE_MS);
+        let election_max_ms = self.raft.config().election_timeout_max;
+        // Per attempt: openraft's transfer window (5 x election_timeout_max),
+        // plus one lease lapse and one election for the cluster to settle on a
+        // leader again before the next attempt.
+        let budget_ms = Self::LEADERSHIP_TRANSFER_OBSERVE_MS.max(
+            election_max_ms
+                .saturating_mul(5 + 2)
+                .saturating_mul(Self::LEADERSHIP_TRANSFER_ATTEMPTS as u64),
+        );
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(budget_ms);
+        // `attempts` counts TimeoutNow dispatches; `voter` indexes the voter
+        // the next one goes to. An attempt that fails BEFORE dispatch (a stale
+        // Leader metric, a target still catching up) spends neither.
+        let mut attempts = 0usize;
+        let mut voter = 0usize;
+        let mut lagging = 0usize;
+        let mut warned_retrigger = false;
+        // Set when the target refused as stale: confirm leadership (which
+        // exposes the newer term) before trying it again.
+        let mut reconfirm = false;
+        let mut last_error: Option<String> = None;
+        let election_max = Duration::from_millis(election_max_ms);
+        let mut reclaim = Reclaim::new(election_max);
+        let mut reclaims = 0usize;
+        let mut warned_elections_off = false;
         loop {
             let m = self.raft.metrics().borrow().clone();
-            if m.current_leader.is_some() && m.current_leader != Some(node_id) {
-                return Ok(m.current_leader);
+            if let Some(leader) = m.current_leader.filter(|&l| l != node_id) {
+                if attempts > 1 {
+                    tracing::info!(
+                        context,
+                        node_id,
+                        new_leader = leader,
+                        attempts,
+                        reclaims,
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "leadership hand-off recovered: another voter now leads"
+                    );
+                }
+                return Ok(Some(leader));
             }
-            // A node that does not hold leadership cannot give it away, and the
-            // answer for that condition is the one every other path already gives:
-            // NotLeader, carrying the leader we know of (possibly none yet).
-            //
-            // Reporting it as a RaftError instead made ONE condition -- "I am not
-            // the leader" -- return two different variants, decided by nothing but
-            // the timing between reading `metrics` and calling `transfer_to`. That
-            // is why `demote_voter_to_learner_transfers_leader_first_if_needed`
-            // failed on a loaded CI runner while passing 5/5 locally: the node had
-            // handed leadership away between the two, so `transfer_to` refused with
-            // "local node is not leader" and the caller was handed a RaftError it
-            // did not expect. `must_hand_off_leadership_first` is deliberately
-            // permissive here (a node removing itself must hand off first, even
-            // when its own metrics lag -- ferrosa#526), so the report is what has
-            // to be right, not the decision to try.
-            if m.state != openraft::ServerState::Leader {
-                return Err(MembershipError::NotLeader {
-                    leader_node_id: m.current_leader,
-                });
+            let now = tokio::time::Instant::now();
+            let leads = m.state == openraft::ServerState::Leader;
+            let out_of_attempts = attempts >= Self::LEADERSHIP_TRANSFER_ATTEMPTS;
+            if now >= deadline || (leads && out_of_attempts) {
+                tracing::error!(
+                    context,
+                    node_id,
+                    attempts,
+                    reclaims,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    last_error = last_error.as_deref().unwrap_or("none"),
+                    "leadership hand-off failed: no other voter took leadership"
+                );
+                return Err(MembershipError::RaftError(format!(
+                    "{context}: leadership transfer away from node {node_id} did not complete: no \
+                     other leader observed after {attempts} transfer attempt(s) and {reclaims} \
+                     reclaim campaign(s) in {}ms (budget {budget_ms}ms); node {node_id} is {:?} \
+                     with leader {:?}; last transfer error: {}",
+                    started.elapsed().as_millis(),
+                    m.state,
+                    m.current_leader,
+                    last_error.as_deref().unwrap_or("none"),
+                )));
             }
-            if std::time::Instant::now() >= deadline {
-                return match transfer_result {
-                    Ok(()) => Err(MembershipError::RaftError(format!(
-                        "{context}: leadership transfer dispatched but new leader not observed"
-                    ))),
-                    Err(e) => Err(MembershipError::RaftError(format!(
-                        "{context}: transfer_to({target}) failed and no replacement leader was observed: {e}"
-                    ))),
-                };
+            if !leads {
+                // Not leader and nobody else observed yet. After a failed
+                // attempt, take leadership back (see `Reclaim`); otherwise an
+                // election is in progress, so wait for its outcome.
+                let elect_enabled = self.raft.runtime_config().elect_enabled();
+                match reclaim.decide(now, m.current_term, m.state, elect_enabled) {
+                    ReclaimDecision::Campaign => {
+                        reclaims += 1;
+                        self.reclaim_leadership(context, node_id, m.current_term, reclaims)
+                            .await?;
+                    }
+                    ReclaimDecision::ElectionsOff if !warned_elections_off => {
+                        warned_elections_off = true;
+                        tracing::warn!(
+                            context,
+                            node_id,
+                            attempts,
+                            "leadership hand-off attempt failed and no leader is observed, but \
+                             tick elections are off on node {node_id}: not campaigning, waiting \
+                             for another voter to win"
+                        );
+                    }
+                    ReclaimDecision::ElectionsOff
+                    | ReclaimDecision::Idle
+                    | ReclaimDecision::Resting => {}
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Not `reclaim.led()` yet: right after an attempt this node's Leader
+            // metric is often stale (the voters moved on while it was silent).
+            // Clearing the reclaim on that metric left the hand-off waiting
+            // passively once the quorum round below deposed it, which is the
+            // livelock again. Only a confirmed leadership clears it.
+            let remaining = deadline.saturating_duration_since(now);
+            if attempts > 0 || reconfirm {
+                // A failed attempt can leave this node "Leader" in a term the
+                // voters already left (the target and others campaigned while it
+                // was silent); a TimeoutNow from it is then refused as stale.
+                // Confirm leadership with a quorum round first: a stale leader
+                // learns the newer term and steps down, and the loop waits for
+                // the election instead of spending an attempt. The round gets
+                // two election timeouts, never the whole remaining budget: a
+                // round that cannot complete must not starve the next voter.
+                let confirm_within = remaining.min(election_max.saturating_mul(2));
+                let confirmed =
+                    tokio::time::timeout(confirm_within, self.raft.ensure_linearizable()).await;
+                if let Err(e) = confirmed
+                    .map_err(|_| "timed out".to_string())
+                    .and_then(|r| r.map(|_| ()).map_err(|e| e.to_string()))
+                {
+                    last_error = Some(format!("leadership not confirmed before re-trigger: {e}"));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+            }
+            reclaim.led();
+            let to = transfer_target_for_attempt(&m, node_id, target, voter);
+            if attempts == 1 && !warned_retrigger {
+                warned_retrigger = true;
+                tracing::warn!(
+                    context,
+                    node_id,
+                    target = to,
+                    last_error = last_error.as_deref().unwrap_or("none"),
+                    "leadership hand-off did not complete; node {node_id} leads again, \
+                     re-triggering the transfer (logged again only on recovery or failure)"
+                );
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self
+                .transfer_until_resolved(node_id, to, m.current_term, remaining)
+                .await
+            {
+                Ok(()) => {
+                    attempts += 1;
+                    voter += 1;
+                    // Resolved: another node leads (the loop returns) or this
+                    // node leads again (`led` clears it). Either way, if no
+                    // leader is seen next, the attempt failed.
+                    reclaim.attempt_ended();
+                }
+                Err(AttemptError::Failed(e)) => {
+                    attempts += 1;
+                    voter += 1;
+                    lagging = 0;
+                    last_error = Some(format!("transfer_to({to}): {e}"));
+                    reclaim.attempt_ended();
+                }
+                Err(AttemptError::BeforeDispatch(e)) => {
+                    reconfirm = true;
+                    last_error = Some(format!("transfer_to({to}) before dispatch: {e}"));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(AttemptError::Lagging(e)) => {
+                    // A voter that cannot catch up twice running is passed over
+                    // for the next one, without spending an attempt.
+                    lagging += 1;
+                    if lagging >= 2 {
+                        voter += 1;
+                        lagging = 0;
+                    }
+                    last_error = Some(format!("transfer_to({to}) before dispatch: {e}"));
+                }
+            }
         }
+    }
+
+    /// Campaign now, after a failed hand-off attempt left no leader. The first
+    /// reclaim of a hand-off logs at info, later ones at debug; the hand-off's
+    /// recovery or failure line carries the total.
+    async fn reclaim_leadership(
+        &self,
+        context: &str,
+        node_id: u64,
+        term: u64,
+        reclaims: usize,
+    ) -> Result<(), MembershipError> {
+        if reclaims == 1 {
+            tracing::info!(
+                context,
+                node_id,
+                term,
+                "leadership hand-off attempt failed and no leader is observed: campaigning \
+                 now to take leadership back and re-trigger the transfer to the next voter"
+            );
+        } else {
+            tracing::debug!(
+                context,
+                node_id,
+                term,
+                reclaims,
+                "hand-off reclaim campaign"
+            );
+        }
+        self.raft.trigger().elect().await.map_err(|e| {
+            MembershipError::RaftError(format!(
+                "{context}: reclaiming leadership on node {node_id} after a failed hand-off \
+                 attempt: {e}"
+            ))
+        })
+    }
+
+    /// Run one `transfer_to(target)`, but stop waiting on it as soon as the
+    /// outcome is known from metrics: another node leads, or this node leads
+    /// again in a later term than `term` (the target's election failed and this
+    /// node won the next one). openraft's own wait for the target alone would
+    /// hold the hand-off for its full window after that.
+    async fn transfer_until_resolved(
+        &self,
+        node_id: u64,
+        target: u64,
+        term: u64,
+        within: Duration,
+    ) -> Result<(), AttemptError> {
+        let mut rx = self.raft.metrics();
+        let resolved = async move {
+            loop {
+                {
+                    let m = rx.borrow_and_update();
+                    let other = m.current_leader.is_some_and(|l| l != node_id);
+                    let led_again =
+                        m.state == openraft::ServerState::Leader && m.current_term > term;
+                    if other || led_again {
+                        return;
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        let trigger = self.raft.trigger();
+        let outcome = tokio::select! {
+            r = trigger.transfer_to(target) => r.map_err(AttemptError::from),
+            () = resolved => Ok(()),
+            () = tokio::time::sleep(within) => {
+                Err(AttemptError::Failed("hand-off budget exhausted".into()))
+            }
+        };
+        // The ferrosa openraft fork silences this leader's heartbeats once the
+        // target accepts TimeoutNow (so voters' leases lapse and the target can
+        // win) and never turns them back on. The attempt is over now: if this
+        // node leads again, a silent leader would let every follower time out
+        // and churn elections; if it follows, it must heartbeat the next time
+        // it wins. Either way heartbeats belong on.
+        self.raft.runtime_config().heartbeat(true);
+        outcome
     }
 
     /// W7.8 / I-30 — Drain in-flight Accord transactions for a DC swap.
@@ -1044,6 +1461,100 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// Only a dispatched attempt spends an attempt: a stale-Leader refusal and
+    /// a lagging target are told apart from a TimeoutNow that went out.
+    #[test]
+    fn attempt_errors_are_classified_by_whether_the_timeout_now_went_out() {
+        use openraft::error::TransferError;
+        assert!(matches!(
+            AttemptError::from(TransferError::<u64>::NotLeader),
+            AttemptError::BeforeDispatch(_)
+        ));
+        assert!(
+            matches!(
+                AttemptError::from(TransferError::<u64>::TargetRefused(2)),
+                AttemptError::BeforeDispatch(_)
+            ),
+            "a target that refused as stale never campaigned: it was not tried"
+        );
+        assert!(matches!(
+            AttemptError::from(TransferError::<u64>::TargetTooFarBehind {
+                target: 2,
+                matched: None,
+                leader_last: None,
+            }),
+            AttemptError::Lagging(_)
+        ));
+        let dispatched = [
+            TransferError::<u64>::Timeout,
+            TransferError::Network("lost".into()),
+        ];
+        assert!(dispatched
+            .into_iter()
+            .all(|e| matches!(AttemptError::from(e), AttemptError::Failed(_))));
+    }
+
+    /// t_3789d25d: after a failed attempt the hand-off campaigns at once, and
+    /// again the moment it learns a term above the one it campaigned in (a
+    /// voter that cannot win out-bumped it), but never while it is a
+    /// candidate, never before an attempt failed, and never with tick
+    /// elections off.
+    #[test]
+    fn reclaim_campaigns_after_a_failed_attempt_and_on_every_out_bump() {
+        use openraft::ServerState::{Candidate, Follower};
+        let interval = Duration::from_millis(400);
+        let t0 = tokio::time::Instant::now();
+        let mut r = Reclaim::new(interval);
+
+        assert_eq!(
+            r.decide(t0, 10, Follower, true),
+            ReclaimDecision::Idle,
+            "no attempt failed yet: an election in progress is not ours to contest"
+        );
+        r.attempt_ended();
+        assert_eq!(r.decide(t0, 10, Candidate, true), ReclaimDecision::Idle);
+        assert_eq!(r.decide(t0, 10, Follower, true), ReclaimDecision::Campaign);
+
+        // Campaigned in term 11. Losing at 11 (no newer term) rests until the
+        // interval passes; a rejection carrying term 12 re-arms at once.
+        let t1 = t0 + Duration::from_millis(30);
+        assert_eq!(r.decide(t1, 11, Follower, true), ReclaimDecision::Resting);
+        assert_eq!(r.decide(t1, 12, Follower, true), ReclaimDecision::Campaign);
+        let t2 = t1 + Duration::from_millis(30);
+        assert_eq!(r.decide(t2, 13, Follower, true), ReclaimDecision::Resting);
+        assert_eq!(
+            r.decide(t1 + interval, 13, Follower, true),
+            ReclaimDecision::Campaign,
+            "after a full interval it campaigns again even without a newer term"
+        );
+
+        r.led();
+        assert_eq!(r.decide(t2, 20, Follower, true), ReclaimDecision::Idle);
+    }
+
+    #[test]
+    fn reclaim_never_campaigns_with_tick_elections_off() {
+        let t0 = tokio::time::Instant::now();
+        let mut r = Reclaim::new(Duration::from_millis(400));
+        r.attempt_ended();
+        for (dt, term) in [(0, 10), (30, 12), (900, 40)] {
+            assert_eq!(
+                r.decide(
+                    t0 + Duration::from_millis(dt),
+                    term,
+                    openraft::ServerState::Follower,
+                    false
+                ),
+                ReclaimDecision::ElectionsOff
+            );
+        }
+        // Turned back on: it campaigns, because nothing was recorded while off.
+        assert_eq!(
+            r.decide(t0, 40, openraft::ServerState::Follower, true),
+            ReclaimDecision::Campaign
+        );
+    }
 
     /// Stub MembershipNetwork that only records calls — for unit-level
     /// coverage of the trait wiring (the integration tests in

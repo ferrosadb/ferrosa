@@ -499,6 +499,10 @@ build; the codec's own cost is its delta against `none`.
   that would orphan local rows), purges its log, records `SnapshotSynced`, lifts
   the fence, releases admission and restarts the group. Peers refuse while their
   own admission is closed. A partially applied `DROP TABLE` stays refused.
+  A persisted startup snapshot that the committed log cannot order against the
+  engine's table incarnations (the log never creates them) enters the same
+  quarantine and repair instead of refusing Raft forever (t_264c39f1); the
+  committed peer cut decides which incarnation survives.
 - `multi_dc_apply.rs` / `group_id.rs` — per-DC Raft groups (UUID-v5 group ids),
   HLC reorder buffer + applied-txn ledger for cross-DC Accord apply (ADR-015).
 - `raft_forward.rs` — forward client writes / membership updates to the leader.
@@ -956,6 +960,20 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   the writer's and the check cannot silently miss. Test (red first):
   `quorum_availability::an_insert_into_a_table_a_scanner_read_is_refused`; the negative control — a
   writer that registers no watermark — leaves the stale scan committing (`got Committed`).
+- **Writers of DIFFERENT rows of ONE partition do not conflict.** Accord orders a PostgreSQL commit
+  by partition key, so a table whose partition holds many rows (`PRIMARY KEY (ns, h, sz)`) made
+  every two writers of a namespace collide. The front end now records each written row's ROW
+  conflict key (`postgres_row_key(partition, clustering)`, `POSTGRES_ROW_KEY_PREFIX`; at most
+  `PostgresRowConflictKeys::MAX_ROWS` per commit, past which the commit is judged by whole
+  partitions exactly as before) and `commit_postgres` drives them beside the partition keys. A
+  row key is ROUTED by its partition (`postgres_routing_key`), so it reaches the replicas that
+  judge the partition. The PreAccept staleness check skips a partition key the transaction wrote
+  row by row (`postgres_row_granular_partitions`) and judges those rows by their own keys: disjoint
+  rows commit concurrently, the same row is still refused (40001). A write not confined to
+  clustered rows (no clustering columns, partition deletion, static row) registers the
+  partition's WIDE key (empty clustering) and keeps the partition-key check; every row writer
+  READS the wide key, so the two still see each other in either order. The partition keys still
+  carry routing, dependencies and apply ordering. FMEA: `ferrosa-postgres` PG-ROWCONFLICT-01.
 - **The read set `commit_postgres` receives is HYBRID and STREAMED, not a table list.** The
   argument is a `ferrosa_storage::accord::PgReadSet`: `scan_tables` (the wide scans that could not be
   resolved to keys, each driving the synthetic `POSTGRES_READ_TABLE_KEY_PREFIX` key above) PLUS the
@@ -974,6 +992,16 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   after PreAccept and return that effective set in AcceptOK; the coordinator
   unions the accepted quorum's dependencies before Commit. This prevents a
   delayed Accept from dropping a conflict discovered during the first round.
+  **The protocol runs detached from its caller (CL-93, t_7f4b2649).**
+  `run_transaction` spawns the protocol on its own task and only awaits its
+  outcome, so a caller that stops waiting (a timeout, a dropped connection, the
+  PostgreSQL advisory-lock renewal at its fence deadline) loses only the reply.
+  Before, dropping the caller's future cancelled the in-flight Commit/Apply sends
+  after the coordinator had committed locally, stranding the transaction
+  `Committed` here and `Accepted` on its peers with nothing left to finish it.
+  A coordinator *crash* mid-protocol still strands it: peer-driven recovery is
+  not wired (`recovery.rs` is unused in production) because only the coordinator
+  holds the write set before Apply.
   **The conflict index is UNBOUNDED — it grows to hold any write-set.**
   A PreAccept registers the transaction under EVERY key in its write-set and is
   all-or-nothing, so a bound here was a hard floor on the largest decidable
@@ -1125,6 +1153,8 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   to pin the criterion: a live quorum commits while one replica is paused, and a
   lost quorum fails promptly naming the quorum.
 - `recovery.rs` — Paxos-style recovery selecting by highest `accepted_ballot`.
+  Exercised by the deterministic scenarios only; no production path drives it yet
+  (see CL-93's residual in `specs/fmea.md`).
 - `transaction_commit.rs` — `AccordTransactionCommitter`: the cluster-side
   implementation of `ferrosa_storage`'s `TransactionCommitter` seam (ADR-021). CQL/
   Postgres `BEGIN`/`COMMIT` buffer DML and call it; it resolves replicas per key
@@ -1501,3 +1531,13 @@ log readers share the controller's recovery admission.
 
 
 Recovery sessions retain a durable pre-effect guard beside each Raft group directory. The guard is armed before an apply group's physical effects and settles once they all complete, so a restart after completed applies replays the un-snapshotted log tail as normal. Only a group interrupted mid-effect, or one whose apply failed or panicked, is an unsafe restart. After an unsafe restart, native startup keeps admission closed, drains that group’s actual state-machine owner, and records the retirement scope plus committed and purged bounds for repair preparation. Repeated peer discovery retains that session rather than reopening its files. Preparation does not authorize data installation, Core replacement, or healthy admission; verified physical-data installation and the corresponding release path remain unfinished.
+
+## Scored full-text search (2026-12-06)
+
+Cluster full-text search has a scored path gated by `CAP_FULLTEXT_SCORED`
+(handshake bit 12). `FulltextSearchScoredRequest`/`Response` (wire types
+`0x6C`/`0x6D`) carry `(doc_key, score)` pairs; the coordinator merges replicas
+by maximum score per doc key, sorts score descending with a doc-key tie-break,
+and applies the global LIMIT. Peers that do not advertise the capability fail
+cleanly instead of receiving an unknown message type. The legacy key-only
+`fulltext_search` API and streaming path remain available.

@@ -25,6 +25,10 @@ pub use functions::FunctionBackend;
 /// functions run on this node, and the compiled functions by source hash.
 pub struct Procedural {
     pub(crate) hub: Arc<NotifyHub>,
+    /// The node's session-level advisory lock table (`crate::advisory`).
+    pub(crate) advisory: Arc<crate::advisory::AdvisoryHub>,
+    /// The cluster-wide lock table, on a node that has one (`crate::advisory_cluster`).
+    pub(crate) cluster_advisory: Option<Arc<crate::advisory_cluster::ClusterLocks>>,
     pub(crate) backend: FunctionBackend,
     pub(crate) functions: functions::FunctionCache,
 }
@@ -43,9 +47,39 @@ impl Procedural {
         }
         Self {
             hub: Arc::new(NotifyHub::default()),
+            advisory: Arc::new(crate::advisory::AdvisoryHub::default()),
+            cluster_advisory: None,
             backend,
             functions: functions::FunctionCache::default(),
         }
+    }
+
+    /// Let each session hold `limit` distinct advisory keys
+    /// (`FERROSA_PG_ADVISORY_LOCKS_PER_SESSION`, resolved by
+    /// [`crate::advisory::locks_per_session_from`]). Call before
+    /// [`Self::with_cluster_advisory`], which takes the limit from here.
+    pub fn with_advisory_limit(mut self, limit: usize) -> Self {
+        assert!(
+            self.cluster_advisory.is_none(),
+            "with_advisory_limit must come before with_cluster_advisory"
+        );
+        self.advisory = Arc::new(crate::advisory::AdvisoryHub::with_limit(limit));
+        self
+    }
+
+    /// Serve advisory locks cluster-wide through `store` as node `node_id`. Without
+    /// this, a cluster node refuses `pg_advisory_lock`/`pg_try_advisory_lock` (`0A000`).
+    pub fn with_cluster_advisory(
+        mut self,
+        node_id: u64,
+        store: Arc<dyn crate::advisory_cluster::AdvisoryLockStore>,
+        timing: crate::advisory_cluster::ClusterTiming,
+    ) -> Self {
+        self.cluster_advisory = Some(Arc::new(
+            crate::advisory_cluster::ClusterLocks::new(node_id, store, timing)
+                .with_limit(self.advisory.limit()),
+        ));
+        self
     }
 
     /// The interpreter backend, for tests.

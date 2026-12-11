@@ -8,6 +8,7 @@ CLUSTER_COMPOSE = ROOT / "tests" / "docker-compose.cluster.yml"
 WORKFLOW = ROOT / ".github" / "workflows" / "cluster-data-loss.yml"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 PRE_PUSH_MIRROR = ROOT / "scripts" / "pre-push-mirror-ci.sh"
+PR_TEST_SUITE = ROOT / "scripts" / "ci" / "pr-test-suite.sh"
 
 
 def start_cluster_step() -> str:
@@ -72,9 +73,10 @@ class ClusterDataLossWorkflowTest(unittest.TestCase):
         )
 
     def test_pre_push_mirror_uses_the_same_test_exclusions_as_ci(self):
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        run_tests = workflow.split("- name: Run tests", 1)[1]
-        run_tests = run_tests.split("# ── Stage 2a", 1)[0]
+        # CI's PR test filters live in scripts/ci/pr-test-suite.sh (ci.yml's
+        # shards call it), in its SKIPS array.
+        suite = PR_TEST_SUITE.read_text(encoding="utf-8")
+        run_tests = suite.split("\nSKIPS=(", 1)[1].split("\n)", 1)[0]
         pre_push = PRE_PUSH_MIRROR.read_text(encoding="utf-8")
         # NON_LINUX_SKIPS is mirror-only by design: tests that are real on Linux
         # (where CI runs them) and compile to a panic on any other host. Compare

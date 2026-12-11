@@ -66,7 +66,13 @@ Hot paths are lock-free: schema reads via `ArcSwap::load()`, prepared-statement
 lookups via `moka` (W-TinyLFU), storage via `Arc<StorageEngine>`. `SharedState`
 holds the shared engine state (`Arc<SessionCore>` via `Deref`) plus the trackers,
 metrics, event broadcast channel, and prepared cache. A per-connection in-flight
-semaphore (default 128) returns `Overloaded` rather than unbounded queueing.
+semaphore (default 128, positive values required) pauses socket decoding at
+capacity. The connection keeps draining responses and events, and resumes input
+when a response releases its permit. Cancellation can also return capacity;
+a borrowed semaphore waiter wakes the connection in that case. There is no
+additional decoded-request queue. STARTUP `THROW_ON_OVERLOAD=1` (or `true`)
+opts into the previous immediate `Overloaded` response. The limit bounds
+concurrent dispatched requests, not total process memory or inline queries.
 
 ## Data flow
 
@@ -87,6 +93,17 @@ row, evaluate with `accord_router::eval_if_conditions`, and write only if it hol
 replying `[applied]` (+ current values). A conditional inside a transaction block
 or any BATCH is rejected with `CqlError::ConditionalUnsupported`. A void/applied
 RESULT frame is encoded back.
+
+**One `route_batch`, two spellings.** Both `BEGIN BATCH … APPLY BATCH` and the
+protocol BATCH (opcode 0x0D) build an `ast::BatchStatement` and route it as
+`Statement::Batch`. `connection::handle_batch` decodes the members (and maps the
+type byte through `batch_type_from_wire`, refusing an unknown one), then hands the
+whole batch to `router::route_batch`; it does NOT route members one by one. That is
+what makes the conditional refusal, the size cap, the per-member authorization and
+LOGGED atomicity identical for a text client and a driver — before this, the opcode
+path applied a conditional batch's unconditional members and answered void, and
+dropped the batch type (CQL-32, t_70b83093). The contract is formalised in
+`specs/lean4/Ferrosa/Cql/Batch.lean`.
 
 **Read (SELECT).** Same front half; `router::route_select` resolves the table,
 plans the scan (`planner`, ORDER BY classification), reads `Partition`s from
@@ -312,3 +329,39 @@ actually changed; index removal resolves and authorizes its current owner there.
 Index creation validates the current parent/target columns and rebuilds filtered
 predicates from current types and storage ordinals before persistence. Existing
 aggregate IF NOT EXISTS returns before irrelevant proposed dependency validation.
+
+### Synchronization and verification update (2026-12-03)
+
+A BATCH at SERIAL is refused as one sentence without source indentation; conditional members at regular consistency are refused by route_batch. Batch flags/default timestamps remain the separately tracked follow-up t_c6b8ff58.
+
+Declared DESC and mixed clustering orders are honored by SELECT as introduced
+in prerequisite PR #699. Non-ascending partitions currently materialize the
+whole partition to reorder rows, and resumed pages re-read their partition.
+Reverse storage reads and index-path ordering remain follow-ups; this candidate
+does not claim zero-allocation or bounded-memory DESC scans.
+
+
+### Prepared SELECT storage-layout reuse
+
+Prepared EXECUTE shares immutable partition/clustering column indices, storage-to-table
+mappings and full column-name arrays through `Arc`. Entries require the same schema
+snapshot identity and resolved keyspace/table; a schema publication makes old entries
+ineligible. Old borrowers can finish using their immutable arrays. Authorization,
+bind values and partition reads still run for every execution. No row results are
+memoized. Result type resolution and projection-vector construction still occur per
+request; this is not an allocation-free query path.
+
+The configured prepared-cache approximate byte weight is divided 75% for AST plans
+and 25% for storage layouts. Layout weights include vector/string capacity. These
+Moka eviction limits are cache weights, not a hard process RSS limit; active Arc
+borrowers can outlive eviction. A controlled mixed-CQL A/B test found no adaptive throughput improvement; this cache is not a validated throughput optimization.
+
+## Scored full-text search (2026-12-06)
+
+`SELECT id, fts_score(body) FROM t WHERE body = fts_match('query') LIMIT k`
+projects the engine BM25 score as a `double`. LIMIT queries return rows in
+BM25 order (score desc, doc key asc) and apply the LIMIT after post-filtering.
+A no-LIMIT `fts_score()` query materializes the complete scored match set;
+key-only no-LIMIT queries keep the bounded streaming path. `fts_score()` is
+rejected without an `fts_match` predicate. The parser does not accept
+`SELECT *, fts_score(...)`; project columns explicitly.

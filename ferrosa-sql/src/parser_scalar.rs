@@ -168,11 +168,20 @@ impl Parser {
     fn scalar_concat(&mut self) -> Result<ScalarExpr, ParseError> {
         let mut left = self.scalar_additive()?;
         let base = self.depth;
-        while matches!(self.peek(), Some(Tok::Concat)) {
+        // PostgreSQL's "any other operator" level: `||`, `->`, `->>`, `?`, all
+        // left-associative, between additive and comparison.
+        loop {
+            let op = match self.peek() {
+                Some(Tok::Concat) => BinOp::Concat,
+                Some(Tok::Arrow) => BinOp::JsonGet,
+                Some(Tok::ArrowText) => BinOp::JsonGetText,
+                Some(Tok::Question) => BinOp::JsonHasKey,
+                _ => break,
+            };
             self.deepen()?;
             self.next();
             let right = self.scalar_additive()?;
-            left = binary(BinOp::Concat, left, right);
+            left = binary(op, left, right);
         }
         self.depth = base;
         Ok(left)
@@ -335,12 +344,38 @@ impl Parser {
                 "CAST" if matches!(self.toks.get(self.pos + 1), Some(Tok::LParen)) => {
                     return self.scalar_cast_call()
                 }
+                "EXTRACT"
+                    if matches!(self.toks.get(self.pos + 1), Some(Tok::LParen))
+                        && matches!(self.toks.get(self.pos + 3), Some(Tok::From)) =>
+                {
+                    return self.scalar_extract()
+                }
                 _ => {}
             }
             if crate::parser::typed_literal_kind(word).is_some()
                 && matches!(self.toks.get(self.pos + 1), Some(Tok::Str(_)))
             {
                 return Ok(ScalarExpr::Literal(self.parse_value()?));
+            }
+            // `INTERVAL '3 days'`: PostgreSQL's typed literal is the cast
+            // `'3 days'::interval`, so it reuses the cast's text input (and its 22007
+            // on a malformed body). Only the general grammar knows it: the legacy
+            // SET grammar has no interval arithmetic, so there it stays a parse
+            // failure and the statement falls through to this grammar.
+            if upper == "INTERVAL" {
+                if let Some(Tok::Str(body)) = self.toks.get(self.pos + 1) {
+                    let body = body.clone();
+                    self.next(); // INTERVAL
+                    self.next(); // the string
+                    return Ok(ScalarExpr::Cast {
+                        expr: Box::new(ScalarExpr::Literal(Value::Text(body.into()))),
+                        ty: TypeName {
+                            schema: None,
+                            name: "interval".to_string(),
+                            array: false,
+                        },
+                    });
+                }
             }
         }
         let first = self.ident()?;
@@ -371,6 +406,31 @@ impl Parser {
                 name: first,
             },
         }))
+    }
+
+    /// `EXTRACT(field FROM source)`: the call `extract('field', source)`, so it shares
+    /// `date_part`'s field table (an unknown field is refused at evaluation, 22023).
+    fn scalar_extract(&mut self) -> Result<ScalarExpr, ParseError> {
+        self.next(); // EXTRACT
+        self.expect(&Tok::LParen, "(")?;
+        let field = match self.next() {
+            Some(Tok::Ident(word) | Tok::Str(word) | Tok::QuotedIdent(word)) => {
+                word.to_ascii_lowercase()
+            }
+            other => {
+                return Err(ParseError::Unexpected {
+                    expected: "an EXTRACT field",
+                    found: format!("{other:?}"),
+                })
+            }
+        };
+        self.expect(&Tok::From, "FROM")?;
+        let source = self.parse_scalar_expr()?;
+        self.expect(&Tok::RParen, ")")?;
+        Ok(ScalarExpr::Func {
+            name: "extract".to_string(),
+            args: vec![ScalarExpr::Literal(Value::Text(field.into())), source],
+        })
     }
 
     /// `name(args)` after the name; aggregates become [`ScalarExpr::Aggregate`].

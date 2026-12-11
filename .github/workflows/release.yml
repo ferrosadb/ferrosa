@@ -27,7 +27,7 @@ jobs:
   # ── Linux x86_64 (musl static) ───────────────────────────────────────
   build-linux-x86_64:
     name: Build Linux x86_64 (musl)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
@@ -216,7 +216,7 @@ jobs:
     needs:
       - build-linux-x86_64
       - build-linux-aarch64
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: read
@@ -463,7 +463,7 @@ jobs:
     name: Build & push glibc images (GHCR)
     needs:
       - build-linux-gnu
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: read
@@ -575,7 +575,7 @@ jobs:
         include:
           - arch: amd64
             platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             image: ferrosa-minimal
           - arch: arm64
             platform: linux/arm64
@@ -583,7 +583,7 @@ jobs:
             image: ferrosa-minimal
           - arch: amd64
             platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             image: ferrosa-profiling
           - arch: arm64
             platform: linux/arm64
@@ -688,7 +688,7 @@ jobs:
       - build-linux-aarch64
       - build-linux-gnu
       - build-macos-aarch64
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: write
@@ -890,7 +890,7 @@ jobs:
       - release
     # Only for runs that were meant to release; PR / merge-queue checks report on the PR.
     if: failure() && github.event_name != 'pull_request' && github.event_name != 'merge_group'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:

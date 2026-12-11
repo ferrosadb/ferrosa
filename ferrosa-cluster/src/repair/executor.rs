@@ -588,7 +588,10 @@ impl InMemoryRepairStore {
                 None => dst.rows.push(row),
             }
         }
-        dst.rows.sort_by(|x, y| x.clustering.cmp(&y.clustering));
+        // A test double over opaque byte keys: a `blob` clustering column.
+        let blob = ferrosa_common::ClusteringComparator::from_types(["blob"]);
+        dst.rows
+            .sort_by(|x, y| blob.compare(&x.clustering, &y.clustering));
     }
 
     /// Snapshot the current contents — used in test assertions.

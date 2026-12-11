@@ -287,6 +287,17 @@ pub struct TransactionRegistry {
     default_timeout: Duration,
     max_timeout: Duration,
     reaper_sweep_interval: Duration,
+    /// Standalone commit history; see [`Self::local_commit_state`].
+    local_commit: Arc<ferrosa_cluster::accord::local_commit::LocalCommitState>,
+}
+
+/// The node's standalone commit history, keeping marks for as long as the
+/// longest transaction this registry admits may stay open (ADR-025). A mark
+/// older than that can concern no live transaction: the reaper ended it.
+fn local_commit_history(
+    max_timeout: Duration,
+) -> Arc<ferrosa_cluster::accord::local_commit::LocalCommitState> {
+    Arc::new(ferrosa_cluster::accord::local_commit::LocalCommitState::new(0, max_timeout))
 }
 
 impl Default for TransactionRegistry {
@@ -306,6 +317,7 @@ impl TransactionRegistry {
             default_timeout,
             max_timeout,
             reaper_sweep_interval: REAPER_SWEEP_INTERVAL,
+            local_commit: local_commit_history(max_timeout),
         }
     }
 
@@ -318,7 +330,17 @@ impl TransactionRegistry {
             default_timeout: config.default_timeout,
             max_timeout: config.max_timeout,
             reaper_sweep_interval: config.reaper_sweep_interval,
+            local_commit: local_commit_history(config.max_timeout),
         }
+    }
+
+    /// This node's ONE standalone commit history (ADR-025). The registry is
+    /// already the node-wide home of CQL transaction state, so every standalone
+    /// COMMIT on this node validates against the same marks.
+    pub fn local_commit_state(
+        &self,
+    ) -> Arc<ferrosa_cluster::accord::local_commit::LocalCommitState> {
+        Arc::clone(&self.local_commit)
     }
 
     /// Build a shared (Arc + Mutex) registry with the production defaults —
@@ -395,6 +417,44 @@ impl TransactionRegistry {
         Ok(id)
     }
 
+    /// Record the snapshot an owned, open transaction's reads are taken at.
+    ///
+    /// # Errors
+    /// FAILS LOUD on an unknown id, or one owned by a different connection (F1).
+    pub fn take_snapshot(
+        &mut self,
+        id: CqlTxnId,
+        owner: &str,
+        snapshot: ferrosa_common::accord::Timestamp,
+        origin: crate::session::SnapshotOrigin,
+    ) -> Result<(), CqlError> {
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .ok_or_else(|| CqlError::Invalid(format!("unknown transaction {id}")))?;
+        if entry.owner != owner {
+            return Err(CqlError::Invalid(format!(
+                "transaction {id} belongs to another connection"
+            )));
+        }
+        entry.txn.take_snapshot(snapshot, origin);
+        Ok(())
+    }
+
+    /// The snapshot an owned transaction took at BEGIN, and the history it
+    /// belongs to. `None` for an unknown id, another owner, or no snapshot.
+    pub fn snapshot_of(
+        &self,
+        id: CqlTxnId,
+        owner: &str,
+    ) -> Option<(
+        ferrosa_common::accord::Timestamp,
+        crate::session::SnapshotOrigin,
+    )> {
+        let entry = self.entries.get(&id).filter(|entry| entry.owner == owner)?;
+        Some((entry.txn.snapshot()?, entry.txn.snapshot_origin()?))
+    }
+
     /// Stage one DML write under an owned, open, not-yet-expired transaction.
     ///
     /// FAILS LOUD on unknown id, wrong owner (F1), or an elapsed deadline (the
@@ -456,6 +516,40 @@ impl TransactionRegistry {
         now: Instant,
     ) -> Result<(), CqlError> {
         self.authorize(id, owner, now)
+    }
+
+    /// Record that the transaction read something whose key set cannot be
+    /// expressed (a scan, `ALLOW FILTERING`, a system table). Refused at COMMIT
+    /// only when the transaction also wrote.
+    pub fn mark_unvalidated_read(&mut self, id: CqlTxnId, owner: &str) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            if entry.owner == owner {
+                entry.txn.mark_unvalidated_read();
+            }
+        }
+    }
+
+    /// Stage one `SELECT` read under an owned, open, not-yet-expired
+    /// transaction, so `COMMIT` can validate that the row it read is unchanged.
+    ///
+    /// This is the missing half of `t_362e2e8b`: the CQL front end read rows
+    /// inside a block without recording them, so the committer's refusal never
+    /// fired and a concurrent write was lost silently. FAILS LOUD on an unknown
+    /// id, a wrong owner, or an elapsed deadline, exactly like [`Self::stage`],
+    /// and POISONS the transaction if the read cannot be buffered.
+    pub fn stage_read(
+        &mut self,
+        id: CqlTxnId,
+        owner: &str,
+        now: Instant,
+        read: ferrosa_storage::accord::TransactionRead,
+    ) -> Result<(), CqlError> {
+        self.authorize(id, owner, now)?;
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .expect("entry present after a successful authorize");
+        entry.txn.stage_read(read)
     }
 
     /// `ROLLBACK TRANSACTION <id>`: drop an owned transaction, discarding its
@@ -786,6 +880,38 @@ mod tests {
         assert_eq!(config.reaper_sweep_interval, REAPER_SWEEP_INTERVAL);
     }
 
+    /// ADR-025: the standalone commit history keeps marks for exactly the
+    /// CONFIGURED maximum transaction lifetime, not a duplicated constant, on
+    /// both construction paths.
+    #[tokio::test]
+    async fn local_commit_history_retains_marks_for_the_configured_max_timeout() {
+        let config = TransactionRegistryConfig::from_overrides(
+            None,
+            None,
+            Some("20000"),
+            Some("90000"),
+            None,
+        )
+        .unwrap();
+        let configured = TransactionRegistry::with_config(config);
+        assert_eq!(
+            configured.local_commit_state().retention().await,
+            Duration::from_millis(90_000)
+        );
+        let explicit = TransactionRegistry::new(4, DEFAULT_OPEN_TIMEOUT, Duration::from_secs(42));
+        assert_eq!(
+            explicit.local_commit_state().retention().await,
+            Duration::from_secs(42)
+        );
+        assert_eq!(
+            TransactionRegistry::default()
+                .local_commit_state()
+                .retention()
+                .await,
+            MAX_OPEN_TIMEOUT
+        );
+    }
+
     #[test]
     fn transaction_registry_config_accepts_runtime_overrides() {
         let config = TransactionRegistryConfig::from_overrides(
@@ -858,5 +984,64 @@ mod tests {
                 "invalid transaction registry settings must fail loudly"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod read_set_tests {
+    //! `t_362e2e8b`: the front end must stage what an in-transaction SELECT
+    //! read, so COMMIT can validate it, and must refuse a read it cannot
+    //! validate rather than commit a lost update.
+
+    use super::*;
+    use std::time::Instant;
+
+    fn registry() -> TransactionRegistry {
+        TransactionRegistry::default()
+    }
+
+    #[test]
+    fn a_staged_read_reaches_the_transactions_read_set() {
+        let mut r = registry();
+        let now = Instant::now();
+        let id = r.begin("owner", now, None).unwrap();
+        r.stage_read(
+            id,
+            "owner",
+            now,
+            ferrosa_storage::accord::TransactionRead {
+                keyspace: "ks".into(),
+                table: "t".into(),
+                key: b"a".to_vec(),
+            },
+        )
+        .unwrap();
+        let txn = r.take_for_commit(id, "owner", now).unwrap();
+        assert_eq!(
+            txn.staged_reads_len(),
+            1,
+            "the read is on the transaction, so COMMIT can validate it"
+        );
+    }
+
+    #[test]
+    fn staging_a_read_for_another_owner_is_refused() {
+        let mut r = registry();
+        let now = Instant::now();
+        let id = r.begin("owner", now, None).unwrap();
+        let refused = r.stage_read(
+            id,
+            "someone-else",
+            now,
+            ferrosa_storage::accord::TransactionRead {
+                keyspace: "ks".into(),
+                table: "t".into(),
+                key: b"a".to_vec(),
+            },
+        );
+        assert!(
+            refused.is_err(),
+            "a read staged by a non-owner must fail loud"
+        );
     }
 }

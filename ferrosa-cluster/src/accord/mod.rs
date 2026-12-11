@@ -33,6 +33,7 @@ mod jepsen_bank;
 pub mod jepsen_nemesis;
 pub mod leaseholder;
 pub mod linearizable_read;
+pub mod local_commit;
 pub mod metrics;
 // Wall-clock benchmarks: opt-in via `perf-tests` (see the feature's note in Cargo.toml).
 #[cfg(feature = "perf-tests")]
@@ -95,6 +96,8 @@ pub use recovery::{
 pub use reorder_buffer::ReorderBuffer;
 pub use state_machine::{AccordStateMachine, SmResponse};
 pub use test_cluster::{TestCluster, TestMessage, TestMessagePayload, TestReplica};
-pub use transaction_commit::{AccordTransactionCommitter, AllServingMarkerWriter, ReplicaResolver};
+pub use transaction_commit::{
+    AccordTransactionCommitter, AllServingMarkerWriter, ReplicaResolver, ReplicaRowReader,
+};
 pub use two_phase_ddl::{DdlMarker, DdlOperation, DdlPhase, TwoPhaseDdlError, TwoPhaseDdlManager};
 pub use wire::{ReadPredicate, RowRead};

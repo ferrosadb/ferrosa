@@ -72,6 +72,13 @@ pub fn table_tombstone_key() -> DecoratedKey {
     DecoratedKey::new(PartitionKey::new(TABLE_TOMBSTONE_MAGIC.to_vec()))
 }
 
+/// Borrow the one process-wide reserved key on hot reads. The value is immutable;
+/// construction/hash allocation happens once, outside subsequent point lookups.
+pub fn table_tombstone_key_ref() -> &'static DecoratedKey {
+    static KEY: std::sync::OnceLock<DecoratedKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(table_tombstone_key)
+}
+
 /// True when `key` is the reserved table-tombstone partition key.
 pub fn is_table_tombstone_key(key: &DecoratedKey) -> bool {
     key.key.as_bytes() == TABLE_TOMBSTONE_MAGIC

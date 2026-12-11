@@ -366,6 +366,17 @@ about what a readiness failure must say:
   fix: 3.07 s idle, 27.84/31.74/31.74 s at 72 spinners, 70.60/70.60/72.05 s at 200, all
   three nodes ready every time and no node log carrying a log-store give-up.
 
+### Cluster-wide PostgreSQL advisory locks (real-process)
+
+On a cluster node, `pg_advisory_lock` and friends exclude sessions on every node
+(t_b2d244ba). `src/advisory_store.rs` keeps the lock and liveness rows in the
+`ferrosa_pg_advisory` keyspace (RF 3, created on first use) and changes them only with
+CQL lightweight transactions through this node's router, i.e. Accord conditional writes.
+`main.rs` installs it with `Procedural::with_cluster_advisory` and
+`ClusterTiming::production()` (renew 1 s, fence 5 s, takeover 20 s). The protocol and
+its Lean model are described in `ferrosa-postgres/README.md`.
+`tests/pg_advisory_cluster_process.rs` checks it on three real node processes.
+
 ### PostgreSQL default-keyspace replication (real-process)
 
 `tests/pg_public_keyspace_rf_process.rs` is the process-level red for the
@@ -436,3 +447,34 @@ SPARQL receives the same live write-path source as the session core. Role transi
 CQL routing and `system_views.table_access` share one `Arc<TableAccessTracker>`
 created by the binary. The counters describe routed CQL reads/writes, including
 prepared statements; they do not represent every protocol or physical disk I/O.
+
+Directory-lock ownership explicitly unlocks on `DirLock` drop before closing its
+file. A duplicated or transiently fork-inherited descriptor cannot prolong a
+released owner's lock. Process-lifetime node locks remain retained until exit.
+A deterministic duplicate-descriptor regression covers immediate reacquisition
+and verifies that closing the old duplicate cannot release the new owner's lock.
+
+The shutdown-log regression queues all 20,000 lines behind one initial writer
+pause. It retains the 30-second production drain deadline and exact line/ordering
+assertions, avoiding accumulated scheduler rounding from per-line test sleeps.
+The hidden delay environment variable applies once before the first log write.
+
+## Seeded automatic maintenance
+
+The server attaches a scheduling policy using its validated persisted host ID,
+including new, WAL-replay and restore startup paths. Set
+`FERROSA_MAINTENANCE_JITTER_PERCENT` (0–100, default 10) to bound positive soft
+flush-threshold offsets and routine timer phases. Optional
+`FERROSA_MAINTENANCE_JITTER_SEED` is a run seed mixed with each node identity;
+resolved seeds, timer offsets and per-table byte thresholds are logged. Zero
+percent disables dispersion for controlled comparisons. Programmatic engine
+users opt in through `with_maintenance_jitter`; existing config literals remain
+compatible.
+
+Thresholds are computed per table before writes and add no per-row hashing,
+RNG, allocation or sleep. Jitter adds only available headroom below the hard
+memory limit; hard memory/WAL pressure and explicit flush/durability APIs bypass
+soft scheduling. Routine flush, compaction polling and schema-sync timers skip
+missed ticks to avoid catch-up bursts; urgent polling keeps its cadence.
+Compactions submitted immediately after a flush inherit its spread. This reduces
+synchronized triggers, but does not guarantee nonoverlapping background work.

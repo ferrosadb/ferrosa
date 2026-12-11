@@ -97,12 +97,12 @@ impl Compiler<'_> {
         target: &TableRef,
         ctes: &Ctes,
     ) -> Result<(SourceTable, RelSchema), ExecError> {
-        match self.source(target, ctes)? {
-            (SourceTable::Cte(_), _) => Err(ExecError::Unsupported(format!(
-                "UPDATE/DELETE of the CTE \"{}\"",
+        match self.source(target, None, ctes)? {
+            (SourceTable::Table(t), schema) => Ok((SourceTable::Table(t), schema)),
+            _ => Err(ExecError::Unsupported(format!(
+                "UPDATE/DELETE of \"{}\", which is not a table",
                 target.table
             ))),
-            table => Ok(table),
         }
     }
 
@@ -116,7 +116,7 @@ impl Compiler<'_> {
         sources.push(cross_source(table, &schema));
         self.bind(&mut scope, &d.target, schema)?;
         for item in &d.from {
-            let (table, schema) = self.source(item, ctes)?;
+            let (table, schema) = self.source(item, None, ctes)?;
             sources.push(cross_source(table, &schema));
             self.bind(&mut scope, item, schema)?;
         }
@@ -357,7 +357,7 @@ fn stage_b_scope<'p>(
 /// PostgreSQL's assignment conversion: a value of another type is cast to the
 /// column's (an untyped NULL or parameter already takes the column's type). The
 /// cast range-checks and fails loudly on input it cannot convert.
-fn assign(c: CExpr, ty_of: Ty, column: ColumnType) -> CExpr {
+pub(super) fn assign(c: CExpr, ty_of: Ty, column: ColumnType) -> CExpr {
     match ty_of {
         Some(t) if t != column => CExpr::Cast(Box::new(c), column),
         _ => c,

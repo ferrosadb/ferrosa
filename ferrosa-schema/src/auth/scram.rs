@@ -13,7 +13,6 @@
 //! identical fields so the conversion is a field-for-field copy.
 
 use hmac::{Hmac, Mac};
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -76,9 +75,15 @@ pub fn derive(password: &str, salt: &[u8], iterations: u32) -> ScramCredential {
 /// Derive a [`ScramCredential`] using a freshly-generated 16-byte random salt
 /// and the default iteration count (4096). Called on the plaintext-password
 /// path of `CREATE ROLE` / `ALTER ROLE` at password-set time.
+///
+/// The salt comes straight from the OS source through `getrandom`, which is all
+/// it needs; see `random_server_nonce` in ferrosa-postgres for why not `rand`.
+/// An OS source that cannot produce entropy panics loudly rather than store a
+/// predictable salt.
 pub fn derive_with_random_salt(password: &str) -> ScramCredential {
     let mut salt = [0u8; SALT_LEN];
-    rand::rng().fill_bytes(&mut salt);
+    getrandom::fill(&mut salt)
+        .unwrap_or_else(|e| panic!("OS random source failed while generating a SCRAM salt: {e}"));
     derive(password, &salt, DEFAULT_ITERATIONS)
 }
 

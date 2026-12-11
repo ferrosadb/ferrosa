@@ -191,7 +191,10 @@ barriers rely on their committed slow quorum and the serving replica's local
 dependency/apply check, without remote read-vote fanout. That check decides on
 evidence of progress - the dependency set, each dependency's phase, and the
 engine's completion watermark - with its bound a no-progress backstop rather
-than a total wait budget (CL-63). See
+than a total wait budget (CL-63). The coordinator protocol runs on its own
+task, detached from the caller's future, so a caller that times out or
+disconnects after the local commit cannot strand the transaction half-committed
+(CL-93); a coordinator crash still can, because recovery is not wired. See
 [data-flow.md](data-flow.md).
 
 ## Key invariants
@@ -492,9 +495,32 @@ is `specs/lean4/Ferrosa/Raft/Quarantine.lean`.
    admission fault is released at the prepared epoch, and the cluster transition
    is re-driven, starting Raft from the installed snapshot.
 
+**Second entry: an unordered startup snapshot (t_264c39f1).** When the
+persisted snapshot names a table incarnation the engine does not hold, and the
+committed log read contiguously through the committed index never creates the
+engine's incarnation, verified committed-log recovery cannot order the two.
+Startup used to refuse Raft forever. It now journals the group `Quarantined`
+(`RecoverySession::quarantine_unordered_startup`, no failed index), closes the
+`local-raft` admission fault, adopts nothing from the stale snapshot, and takes
+the repair above. The peer cut is authoritative: a table it names with the
+local incarnation keeps its rows; one it names with another incarnation
+retires the local one. The orphaned-rows guard is unchanged (absence carries no
+identity). A hole, an unreadable entry, no committed log, or no recovery
+journal still refuses loudly. See `specs/bug-node3-unordered-snapshot-refusal.md`.
+
 A crash before the journal write restarts quarantined and prepares again from
 the larger purge point; a crash after it starts healthy. A refusal that retrying
 cannot fix (orphaned local rows) moves the preparation to `Failed` and the group
 stays quarantined, loudly. **Known limit:** a partially applied `DROP TABLE` is
 always refused this way, because snapshots carry no drop markers; that node
 needs an operator decision.
+
+## Scored full-text search (2026-12-06)
+
+Cluster full-text search has a scored path gated by `CAP_FULLTEXT_SCORED`
+(handshake bit 12). `FulltextSearchScoredRequest`/`Response` (wire types
+`0x6C`/`0x6D`) carry `(doc_key, score)` pairs; the coordinator merges replicas
+by maximum score per doc key, sorts score descending with a doc-key tie-break,
+and applies the global LIMIT. Peers that do not advertise the capability fail
+cleanly instead of receiving an unknown message type. The legacy key-only
+`fulltext_search` API and streaming path remain available.

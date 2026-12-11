@@ -125,3 +125,12 @@ and validates the versioned prepare/challenge/grant payload and persists pair
 identity, generation and owner. Existing `RoleSwap` wire layout is unchanged;
 current cluster handlers refuse its unversioned assignments. A sender that does
 not observe the new capability fails handoff before withdrawing its writer.
+
+## Scored full-text message pair (2026-12-06)
+
+`CAP_FULLTEXT_SCORED` (bit 12) advertises support for
+`FulltextSearchScoredRequest`/`FulltextSearchScoredResponse` (wire types
+`0x6C`/`0x6D`). The request reuses the existing full-text request payload; the
+response carries `(doc_key, BM25 score)` pairs. Senders must check the peer
+capability before using the new types, because an unknown message type byte
+drops the internode connection.

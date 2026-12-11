@@ -127,14 +127,14 @@ impl SpillRow for OrderedRow {
         self.row.retained_bytes() + 8
     }
 }
+/// Spill order for re-sorting a legacy input's partition: the table's
+/// clustering order (t_8f93be9a), then input position.
 #[derive(Clone)]
-struct ClusteringOrder;
+struct ClusteringOrder(ferrosa_common::ClusteringComparator);
 impl SpillOrder<OrderedRow> for ClusteringOrder {
     fn compare(&self, a: &OrderedRow, b: &OrderedRow) -> std::cmp::Ordering {
-        a.row
-            .0
-            .clustering
-            .cmp(&b.row.0.clustering)
+        self.0
+            .compare(&a.row.0.clustering, &b.row.0.clustering)
             .then(a.ordinal.cmp(&b.ordinal))
     }
 }
@@ -152,6 +152,8 @@ struct Source<'a> {
     previous_key: Option<(i64, Vec<u8>)>,
     mapping: &'a ColumnOrdinalMapping,
     legacy: bool,
+    /// The table's clustering order.
+    order: ferrosa_common::ClusteringComparator,
 }
 impl Source<'_> {
     fn next_row(&mut self) -> Result<()> {
@@ -191,7 +193,11 @@ impl Source<'_> {
             }
         };
         if let Some(row) = &mut self.head {
-            if row.clustering < self.previous_ck {
+            if self
+                .order
+                .compare(&row.clustering, &self.previous_ck)
+                .is_lt()
+            {
                 return Err(Error::InvalidData(
                     "compaction input rows out of clustering order; requires legacy rewrite".into(),
                 ));
@@ -238,7 +244,8 @@ impl Source<'_> {
         self.previous_ck.clear();
         if self.legacy {
             std::fs::create_dir_all(dir)?;
-            let mut sorter = ExternalSorter::new(dir, ClusteringOrder, 4 * 1024 * 1024);
+            let mut sorter =
+                ExternalSorter::new(dir, ClusteringOrder(self.order.clone()), 4 * 1024 * 1024);
             let mut ordinal = 0;
             while let Some(row) = self.iter.next_clustered_row()? {
                 cancel
@@ -477,25 +484,19 @@ fn write_row(
     writer: &mut SSTableWriter,
     header: &SerializationHeader,
     table: &str,
-    p: &mut Partition,
-    scratch: &mut Vec<Arc<Row>>,
-    row: Row,
+    p: &Partition,
+    mut row: Row,
 ) -> std::result::Result<Row, String> {
-    // Legacy whole-value collections can expand into several cells in this ONE row.
-    p.rows = std::mem::take(scratch);
-    p.rows.push(Arc::new(row));
-    crate::memtable::expand_collection_blobs_in_place(p, header, table)
+    crate::memtable::expand_owned_regular_row_collection_blobs_in_place(&mut row, p, header, table)
         .map_err(|e| e.to_string())?;
-    let row = &p.rows[0];
-    validate_row_writable(row, false, p, header)?;
-    writer.write_partition_row(row).map_err(|e| e.to_string())?;
-    // The row was moved in above and nothing else took a reference, so it
-    // comes back by move for the next merge to reuse its buffers.
-    let row = Arc::try_unwrap(p.rows.pop().expect("one output row"))
-        .map_err(|_| "compaction output row is unexpectedly shared".to_string())?;
-    *scratch = std::mem::take(&mut p.rows);
+    validate_row_writable(&row, false, p, header)?;
+    writer
+        .write_partition_row(&row)
+        .map_err(|e| e.to_string())?;
+    // Return ownership directly so the next merge reuses the row/cell buffers.
     Ok(row)
 }
+
 fn begin(
     writer: &mut SSTableWriter,
     header: &SerializationHeader,
@@ -523,6 +524,7 @@ pub(super) struct Inputs<'a> {
 /// Only the head row of each source and the reusable output row are resident.
 fn next_merged_row(
     sources: &mut [Source<'_>],
+    order: &ferrosa_common::ClusteringComparator,
     group: &[usize],
     ck: &mut Vec<u8>,
     out: &mut Row,
@@ -532,7 +534,7 @@ fn next_merged_row(
     let Some(smallest) = group
         .iter()
         .filter_map(|&i| sources[i].head.as_ref())
-        .min_by(|a, b| a.clustering.cmp(&b.clustering))
+        .min_by(|a, b| order.compare(&a.clustering, &b.clustering))
     else {
         return Ok(None);
     };
@@ -582,10 +584,22 @@ pub(super) fn compact<F: FnMut(usize)>(
         mappings,
     } = inputs;
     let table = task.table_id.to_string();
+    let order = ferrosa_common::ClusteringComparator::for_schema(&task.schema);
+    // Task-owned paths are invariant across partitions, including modern inputs
+    // that never need a legacy spill. Do not format/allocate them in the loop.
+    let sort_dirs: Vec<_> = (0..readers.len())
+        .map(|i| staging.join(format!("sort-{i}")))
+        .collect();
+    let fallback_path = staging.join("purge-fallback.json");
     let mut sources = Vec::with_capacity(readers.len());
     for (i, reader) in readers.iter().enumerate() {
         let mut source = Source {
-            iter: reader.scan_iter().map_err(|e| e.to_string())?,
+            // Stored order: a legacy input is re-sorted below by the bounded
+            // external sorter, not buffered whole by the iterator.
+            iter: reader
+                .scan_iter()
+                .map_err(|e| e.to_string())?
+                .in_stored_order(),
             header: None,
             head: None,
             spare: None,
@@ -597,10 +611,13 @@ pub(super) fn compact<F: FnMut(usize)>(
             previous_ck: Vec::new(),
             previous_key: None,
             mapping: &mappings[i],
-            legacy: task.inputs[i].legacy_format,
+            // The reader is the authority on clustering order: a version 1
+            // file is re-sorted even if its descriptor predates the flag.
+            legacy: task.inputs[i].legacy_format || reader.rows_need_resort(),
+            order: order.clone(),
         };
         source
-            .next_partition(&staging.join(format!("sort-{i}")), cancel)
+            .next_partition(&sort_dirs[i], cancel)
             .map_err(|e| e.to_string())?;
         sources.push(source);
     }
@@ -612,7 +629,6 @@ pub(super) fn compact<F: FnMut(usize)>(
     let mut merged_row = empty_row();
     let mut scratch = MergeScratch::default();
     let mut held: Option<Fallback> = None;
-    let mut shell_rows = Vec::with_capacity(1);
     #[cfg(any(test, feature = "test-support"))]
     let mut iteration = 0;
     loop {
@@ -669,7 +685,6 @@ pub(super) fn compact<F: FnMut(usize)>(
             .purge
             .filter(|_| !crate::table_tombstone::is_table_tombstone_key(&p.key));
         let capture = policy.is_some() && tally.partitions == 0 && held.is_none();
-        let fallback_path = staging.join("purge-fallback.json");
         let mut fallback = if capture {
             Some(BufWriter::new(
                 std::fs::File::create(&fallback_path).map_err(|e| e.to_string())?,
@@ -690,6 +705,7 @@ pub(super) fn compact<F: FnMut(usize)>(
         }
         while let Some(consumed) = next_merged_row(
             &mut sources,
+            &order,
             &group,
             &mut ck,
             &mut merged_row,
@@ -731,7 +747,7 @@ pub(super) fn compact<F: FnMut(usize)>(
                 fallback = None;
             }
             let owned = std::mem::replace(&mut merged_row, empty_row());
-            merged_row = write_row(writer, header, &table, &mut p, &mut shell_rows, owned)?;
+            merged_row = write_row(writer, header, &table, &p, owned)?;
             tally.rows += 1;
         }
         if !begun && part_purged == 0 {
@@ -750,7 +766,7 @@ pub(super) fn compact<F: FnMut(usize)>(
             w.flush().map_err(|e| e.to_string())?;
             held = Some(Fallback {
                 header: original.expect("captured header"),
-                path: fallback_path,
+                path: fallback_path.clone(),
             });
         }
         if !begun {
@@ -759,7 +775,7 @@ pub(super) fn compact<F: FnMut(usize)>(
         purged += part_purged;
         for &i in &group {
             sources[i]
-                .next_partition(&staging.join(format!("sort-{i}")), cancel)
+                .next_partition(&sort_dirs[i], cancel)
                 .map_err(|e| e.to_string())?;
         }
     }
@@ -777,8 +793,7 @@ pub(super) fn compact<F: FnMut(usize)>(
                 writer,
                 header,
                 &table,
-                &mut held.header,
-                &mut shell_rows,
+                &held.header,
                 row.map_err(|e| e.to_string())?.0,
             )?;
             tally.rows += 1;

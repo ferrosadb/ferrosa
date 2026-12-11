@@ -124,8 +124,8 @@ impl Parser {
         self.parse_table_ref()
     }
 
-    /// `col = <expr>`.
-    fn parse_dml_assignment(&mut self) -> Result<(String, ScalarExpr), ParseError> {
+    /// `col = <expr>`: a general `UPDATE`'s, and `ON CONFLICT DO UPDATE`'s, SET item.
+    pub(crate) fn parse_dml_assignment(&mut self) -> Result<(String, ScalarExpr), ParseError> {
         if matches!(self.peek(), Some(Tok::LParen)) {
             return Err(ParseError::UnsupportedDml("SET (column list)"));
         }
@@ -141,7 +141,7 @@ impl Parser {
     fn parse_dml_from(&mut self) -> Result<Vec<TableRef>, ParseError> {
         let mut from = Vec::new();
         loop {
-            from.push(self.parse_table_ref()?);
+            from.push(self.parse_from_item()?);
             let joins = matches!(self.peek(), Some(Tok::Join | Tok::Inner))
                 || ["LEFT", "RIGHT", "FULL", "CROSS", "NATURAL"]
                     .iter()

@@ -5318,6 +5318,7 @@ async fn primary_paired_with(
     assert_eq!(controller.role(), Some(PairRole::Primary));
     for _ in 0..100 {
         if pm.has_peer(peer_id) {
+            settle_pending_catch_up(&controller).await;
             return controller;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -5901,12 +5902,28 @@ struct HeldReplicaWrite {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     storage: Arc<StorageEngine>,
+    /// The rejoin catch-up replays the primary's log through this same handler.
+    /// Only forwards sent after the test arms the hold are the ones it means to
+    /// block; catch-up runs to completion first.
+    armed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct HeldPairDdl {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     inner: Arc<dyn RpcHandler>,
+}
+
+/// Declines the log digest, so the rejoining primary replays its whole log.
+struct DigestDeclines;
+
+#[async_trait::async_trait]
+impl RpcHandler for DigestDeclines {
+    async fn handle(&self, _from: PeerId, _message: Message) -> Option<Message> {
+        Some(Message::PairLogDigestResponse(bytes::Bytes::from(vec![
+            1u8,
+        ])))
+    }
 }
 
 #[async_trait::async_trait]
@@ -5936,7 +5953,24 @@ async fn switchover_drains_admitted_ddl_before_schema_confirmation_and_grant() {
         peer_role.clone(),
     ));
     let peer = start_switchover_peer(peer_id, sync, peer_role).await;
+    // The rejoin replays the log into the peer before anything else. Give the
+    // fixture a replica that applies and acks, and a digest that declines, so
+    // that replay runs in full instead of stalling on an unanswered message.
+    peer.registry.register(
+        MsgType::PairWriteForward,
+        Arc::new(HeldReplicaWrite {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            storage: peer_storage.clone(),
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }),
+    );
+    peer.registry
+        .register(MsgType::PairLogDigest, Arc::new(DigestDeclines));
     let controller = primary_paired_with(peer_id, &peer, storage, schema).await;
+    // The rejoin replays the log before anything else; a switchover attempted
+    // during that replay is refused, which is not what this test is about.
+    wait_for_pair_catch_up(&controller).await;
     let pm = match &**controller.peer_manager.load() {
         Some(pm) => pm.clone(),
         None => panic!("peer fixture"),
@@ -6037,8 +6071,10 @@ impl RpcHandler for HeldReplicaWrite {
             panic!("write fixture")
         };
         let mutation = crate::pair::coordinator::decode_mutation(&body).unwrap();
-        self.started.notify_one();
-        self.release.notified().await;
+        if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
         for row in mutation.rows {
             self.storage
                 .write(
@@ -6052,6 +6088,51 @@ impl RpcHandler for HeldReplicaWrite {
         self.storage.force_commit_log_sync().unwrap();
         Some(Message::PairWriteAck(bytes::Bytes::new()))
     }
+}
+
+/// The primary starts the rejoin catch-up as soon as the reverse connection
+/// appears, and a switchover during that window is refused by design. Fixtures
+/// that hand off straight after pairing settle it first.
+async fn settle_pending_catch_up(controller: &ModeController) {
+    // Give the rejoin path its own connection wait before asking about the gate,
+    // or this returns during the gap before the replay has started.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for _ in 0..300 {
+        let settled = {
+            let ctx = controller.pair_context.lock();
+            ctx.as_ref().map(|c| !c.catch_up.pending())
+        };
+        if settled != Some(false) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("rejoin catch-up never completed");
+}
+
+/// Wait for the rejoin catch-up to finish. A switchover is refused while it
+/// runs, by design, so a test that asserts handoff behaviour has to start from
+/// a caught-up pair.
+async fn wait_for_pair_catch_up(controller: &ModeController) {
+    // The rejoin path waits up to 200 ms for the peer connection before it
+    // starts catching up, so an immediate check would see an idle gate before
+    // the replay it is supposed to wait for has even begun.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for _ in 0..300 {
+        let pending = {
+            let ctx = controller.pair_context.lock();
+            ctx.as_ref().map(|c| c.catch_up.pending())
+        };
+        if pending != Some(true) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let last = {
+        let ctx = controller.pair_context.lock();
+        ctx.as_ref().map(|c| format!("{:?}", c.catch_up.ready()))
+    };
+    panic!("rejoin catch-up never completed: {last:?}");
 }
 
 #[tokio::test]
@@ -6074,15 +6155,21 @@ async fn switchover_drains_admitted_writes_before_granting_the_peer_authority() 
     let peer = start_switchover_peer(peer_id, sync, peer_role).await;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     peer.registry.register(
         MsgType::PairWriteForward,
         Arc::new(HeldReplicaWrite {
             started: started.clone(),
             release: release.clone(),
             storage: peer_storage.clone(),
+            armed: armed.clone(),
         }),
     );
+    peer.registry
+        .register(MsgType::PairLogDigest, Arc::new(DigestDeclines));
     let controller = primary_paired_with(peer_id, &peer, storage, schema).await;
+    wait_for_pair_catch_up(&controller).await;
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let coordinator = match &**controller.write_path.load() {
         WritePath::Pair(coordinator) => coordinator.clone(),
         _ => panic!("pair fixture"),
@@ -6111,6 +6198,87 @@ async fn switchover_drains_admitted_writes_before_granting_the_peer_authority() 
         .unwrap()
         .unwrap();
     assert_eq!(read.rows[0].cells, mutation.rows[0].cells);
+}
+
+/// Nightly Docker Smoke, 2026-12-01: node1 was killed, node2 was promoted, node1 came
+/// back as secondary — and the promoted primary never replayed the write it had
+/// acknowledged while node1 was down. Phase 5's switchover then handed the primary
+/// role to a node missing that write, and `switched node1 failover1 did not become
+/// visible in 30s` failed the nightly.
+///
+/// The cause is ownership: the re-pair (and with it the catch-up schedule) runs on
+/// the side that RECONNECTS, which is the returning secondary. The primary holds the
+/// writes, so it is the side that must replay — and it has to do it when the peer's
+/// connection lands, not when a mode transition happens to run there.
+#[tokio::test]
+async fn a_reconnected_secondary_is_replayed_what_it_missed() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let storage = test_storage(dir.path());
+    let schema = test_schema();
+    install_kv(&schema, &storage, false);
+    let peer_storage = test_storage(peer_dir.path());
+    let peer_schema = test_schema();
+    install_kv(&peer_schema, &peer_storage, false);
+
+    let peer_id = Uuid::from_u128(2);
+    let peer_role = Arc::new(ArcSwap::from_pointee(PairRole::Secondary));
+    let sync = Arc::new(crate::pair::ddl::PairSchemaSyncHandler::new(
+        peer_schema,
+        peer_storage.clone(),
+        peer_role.clone(),
+    ));
+    let peer = start_switchover_peer(peer_id, sync, peer_role.clone()).await;
+    peer.registry.register(
+        MsgType::PairWriteForward,
+        Arc::new(HeldReplicaWrite {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            storage: peer_storage.clone(),
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }),
+    );
+    let controller = primary_paired_with(peer_id, &peer, storage.clone(), schema).await;
+
+    // A write the primary acknowledged while the peer was away: in the primary's
+    // commit log, never forwarded, because there was nobody to forward it to.
+    let mutation = verification_mutation();
+    let table = ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table);
+    for row in mutation.rows.clone() {
+        storage
+            .write(&table, &mutation.key, row, mutation.timestamp)
+            .unwrap();
+    }
+    storage.force_commit_log_sync().unwrap();
+    assert!(
+        peer_storage.read(&table, &mutation.key).unwrap().is_none(),
+        "precondition: the peer has never seen this write"
+    );
+
+    // The peer comes back, exactly as node1 did: an inbound connection, no mode change
+    // on the primary's side.
+    controller.on_inbound_peer(
+        (peer_id, peer.addr),
+        None,
+        Some(peer.addr.to_string()),
+        0,
+        None,
+        None,
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if peer_storage.read(&table, &mutation.key).unwrap().is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the primary never replayed what the reconnected secondary missed; a \
+             switchover would hand it acknowledged writes it does not have"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(**peer.role.load(), PairRole::Secondary);
 }
 
 // ── boot-state consensus gate (2026-10-10 boot decoupling) ────────────────────
@@ -8522,4 +8690,293 @@ async fn a_prepared_repair_installs_a_peer_cut_and_restarts_the_group() {
     })
     .await;
     assert!(started.is_ok(), "the re-driven transition must start Raft");
+}
+
+/// The live shape of t_264c39f1 (node3, 2026-12-06): the persisted snapshot
+/// at index 2 names `smoke_ks.kv` incarnation `X`; the node then applied
+/// `DROP kv` (3) and `CREATE kv` as incarnation `Y` (4) and acknowledged a row
+/// into `Y`, but its Raft log kept only entries 1-3 (the appended tail was not
+/// durable). On restart the committed log through 3 never creates `Y`, so
+/// verified committed-log recovery cannot order the snapshot against the
+/// engine. Returns the cold storage, the raft directory, the entries the
+/// healthy peers committed, the two incarnations and the row's key.
+struct UnorderedIncarnationNode {
+    cold: Arc<StorageEngine>,
+    raft_dir: std::path::PathBuf,
+    committed: Vec<openraft::Entry<crate::raft::FerrosRaftConfig>>,
+    old_id: Uuid,
+    local_id: Uuid,
+    key: ferrosa_common::DecoratedKey,
+}
+
+async fn unordered_incarnation_node(dir: &std::path::Path) -> UnorderedIncarnationNode {
+    use crate::raft::log_store::SledLogStore;
+    use crate::raft::state_machine::FerrosStateMachine;
+    use crate::raft::{FerrosRaftConfig, RaftCommand, RaftOp};
+    use ferrosa_common::{DecoratedKey, PartitionKey};
+    use ferrosa_storage::TableId;
+    use openraft::storage::{RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine};
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    let entry = |index, op| Entry::<FerrosRaftConfig> {
+        log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
+        payload: EntryPayload::Normal(RaftCommand {
+            op,
+            schema_version: Uuid::new_v4(),
+        }),
+    };
+    let storage = test_storage(dir);
+    storage.register_system_tables().unwrap();
+    let schema = test_schema();
+    let old = switchover_kv_table(false);
+    let mut local = switchover_kv_table(false);
+    local.id = Uuid::from_u128(0x10ca1);
+    let tid = TableId::new(&old.keyspace, &old.name);
+    let dc = ClusterConfig::default().data_center;
+    let raft_dir = super::cluster::raft_log_dir_for_dc(&dir.join("raft"), &dc);
+    let mut sm = FerrosStateMachine::with_side_effects_and_snapshot_path(
+        schema.clone(),
+        storage.clone(),
+        raft_dir.join("state-machine.snapshot.bin"),
+    );
+    let keyspace = ferrosa_schema::metadata::keyspace::KeyspaceMetadata {
+        name: old.keyspace.clone(),
+        durable_writes: true,
+        replication: ferrosa_schema::metadata::keyspace::ReplicationParams {
+            strategy: "SimpleStrategy".into(),
+            options: [("replication_factor".into(), "1".into())]
+                .into_iter()
+                .collect(),
+        },
+    };
+    let committed = vec![
+        entry(1, RaftOp::CreateKeyspace(keyspace)),
+        entry(2, RaftOp::CreateTable(Box::new(old.clone()))),
+        entry(
+            3,
+            RaftOp::DropTable {
+                keyspace: old.keyspace.clone(),
+                table: old.name.clone(),
+            },
+        ),
+        entry(4, RaftOp::CreateTable(Box::new(local.clone()))),
+    ];
+    sm.apply(committed[..2].to_vec()).await.unwrap();
+    sm.build_snapshot().await.unwrap();
+    sm.apply(committed[2..].to_vec()).await.unwrap();
+    let key = DecoratedKey::new(PartitionKey::new(b"acknowledged-into-local".to_vec()));
+    storage
+        .write(
+            &tid,
+            &key,
+            std::sync::Arc::new(ferrosa_sstable::types::Row {
+                clustering: vec![],
+                cells: vec![],
+                deletion: ferrosa_sstable::types::DeletionTime::LIVE,
+                primary_key_liveness: ferrosa_sstable::types::LivenessInfo::with_timestamp(1),
+            }),
+            1,
+        )
+        .unwrap();
+    storage.flush(&tid).unwrap();
+    // The log durably kept only 1..=3, committed through 3.
+    let mut log = SledLogStore::new(&raft_dir).unwrap();
+    log.append_recovery_fixture(committed[..3].to_vec())
+        .await
+        .unwrap();
+    log.save_committed(Some(committed[2].log_id)).await.unwrap();
+    drop(log);
+    drop(sm);
+    drop(storage);
+    drop(schema);
+    let (cold, pending) = StorageEngine::open(test_storage_config(dir), None).unwrap();
+    cold.register_system_tables().unwrap();
+    cold.replay_mutations(pending).unwrap();
+    UnorderedIncarnationNode {
+        cold: Arc::new(cold),
+        raft_dir,
+        committed,
+        old_id: old.id,
+        local_id: local.id,
+        key,
+    }
+}
+
+fn kv_incarnation(engine: &StorageEngine) -> Option<Uuid> {
+    engine
+        .table_schema(&ferrosa_storage::TableId::new("smoke_ks", "kv"))?
+        .extensions
+        .get(ferrosa_schema::TABLE_ID_EXTENSION)
+        .map(|id| Uuid::parse_str(id).unwrap())
+}
+
+/// t_264c39f1 RED: the node used to log "refusing Raft startup ... the
+/// committed log through ... never creates smoke_ks.kv" and run no Raft
+/// forever. It must instead quarantine, take a healthy peer's committed cut
+/// that covers its committed index, keep the rows of the incarnation that cut
+/// names, and start Raft.
+#[tokio::test]
+async fn an_unordered_local_incarnation_is_repaired_from_a_peer_cut() {
+    use crate::raft::state_machine::FerrosStateMachine;
+    use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
+    let dir = tempfile::tempdir().unwrap();
+    let node = unordered_incarnation_node(dir.path()).await;
+    assert_eq!(
+        kv_incarnation(&node.cold),
+        Some(node.local_id),
+        "positive control: the restarted engine holds the local incarnation"
+    );
+    assert_ne!(node.old_id, node.local_id);
+    let dc = ClusterConfig::default().data_center;
+    let schema = test_schema();
+    let (controller, peer, _) =
+        boot_gate_controller_with_storage(dir.path(), node.cold.clone(), schema.clone()).await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    controller.transition_to_cluster(vec![(peer, listener.local_addr().unwrap())]);
+    let prepared = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        controller.wait_for_raft_repair_preparation(&dc),
+    )
+    .await
+    .expect("an unordered snapshot must prepare a peer repair, not refuse Raft forever")
+    .expect("preparation must succeed");
+    assert_eq!(
+        prepared.minimum_index(),
+        3,
+        "the cut must cover this node's committed index"
+    );
+    drop(prepared);
+    assert!(controller.recovery_admission().admits().is_err());
+    assert!(
+        controller.raft().is_none(),
+        "no Raft from the stale snapshot"
+    );
+
+    // The healthy peers committed entry 4 (the CREATE this node's log lost).
+    let mut healthy = FerrosStateMachine::new();
+    healthy.apply(node.committed.clone()).await.unwrap();
+    let cut = healthy.build_snapshot().await.unwrap();
+    controller
+        .complete_raft_repair(cut.meta, cut.snapshot.into_inner(), 7)
+        .await
+        .expect("a covering cut that names the local incarnation repairs the node");
+
+    assert!(controller.recovery_admission().admits().is_ok());
+    assert_eq!(kv_incarnation(&node.cold), Some(node.local_id));
+    assert!(
+        node.cold
+            .read(&ferrosa_storage::TableId::new("smoke_ks", "kv"), &node.key)
+            .unwrap()
+            .is_some(),
+        "rows of the incarnation the cluster names survive the repair"
+    );
+    assert_eq!(
+        schema
+            .snapshot()
+            .tables
+            .get(&("smoke_ks".to_string(), "kv".to_string()))
+            .map(|table| table.id),
+        Some(node.local_id)
+    );
+    assert!(node.raft_dir.join("state-machine.snapshot.bin").exists());
+    let started = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while controller.raft().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(started.is_ok(), "the repaired group must start Raft");
+}
+
+/// When the cluster's committed state names ANOTHER incarnation of the table
+/// (the local one never committed anywhere, e.g. it arrived through a
+/// non-Raft schema path), the cut is authoritative: the local incarnation is
+/// retired and the committed one registered.
+#[tokio::test]
+async fn an_unordered_local_incarnation_yields_to_the_incarnation_the_cluster_committed() {
+    use crate::raft::state_machine::FerrosStateMachine;
+    use crate::raft::{RaftCommand, RaftOp};
+    use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    let dir = tempfile::tempdir().unwrap();
+    let node = unordered_incarnation_node(dir.path()).await;
+    let dc = ClusterConfig::default().data_center;
+    let schema = test_schema();
+    let (controller, peer, _) =
+        boot_gate_controller_with_storage(dir.path(), node.cold.clone(), schema.clone()).await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    controller.transition_to_cluster(vec![(peer, listener.local_addr().unwrap())]);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        controller.wait_for_raft_repair_preparation(&dc),
+    )
+    .await
+    .expect("preparation must finish")
+    .expect("preparation must succeed");
+
+    let mut cluster_kv = switchover_kv_table(false);
+    cluster_kv.id = Uuid::from_u128(0xc105);
+    let mut committed = node.committed[..3].to_vec();
+    committed.push(Entry {
+        log_id: LogId::new(CommittedLeaderId::new(1, 1), 4),
+        payload: EntryPayload::Normal(RaftCommand {
+            op: RaftOp::CreateTable(Box::new(cluster_kv.clone())),
+            schema_version: Uuid::new_v4(),
+        }),
+    });
+    let mut healthy = FerrosStateMachine::new();
+    healthy.apply(committed).await.unwrap();
+    let cut = healthy.build_snapshot().await.unwrap();
+    controller
+        .complete_raft_repair(cut.meta, cut.snapshot.into_inner(), 7)
+        .await
+        .expect("the committed cut is authoritative");
+
+    assert!(controller.recovery_admission().admits().is_ok());
+    assert_eq!(kv_incarnation(&node.cold), Some(cluster_kv.id));
+    assert_eq!(
+        schema
+            .snapshot()
+            .tables
+            .get(&("smoke_ks".to_string(), "kv".to_string()))
+            .map(|table| table.id),
+        Some(cluster_kv.id)
+    );
+}
+
+/// No peer that can serve a repair snapshot: the node stays quarantined and
+/// keeps its data. It never starts Raft from the stale snapshot.
+#[tokio::test]
+async fn an_unordered_local_incarnation_without_a_capable_peer_stays_quarantined() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = unordered_incarnation_node(dir.path()).await;
+    let snapshot_path = node.raft_dir.join("state-machine.snapshot.bin");
+    let stale = std::fs::read(&snapshot_path).unwrap();
+    let dc = ClusterConfig::default().data_center;
+    let (controller, peer, _) =
+        boot_gate_controller_with_storage(dir.path(), node.cold.clone(), test_schema()).await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    controller.transition_to_cluster(vec![(peer, listener.local_addr().unwrap())]);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        controller.wait_for_raft_repair_preparation(&dc),
+    )
+    .await
+    .expect("preparation must finish")
+    .expect("preparation must succeed");
+    // Let the repair driver make several attempts against the incapable peer.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(controller.raft().is_none());
+    let refusal = controller
+        .recovery_admission()
+        .admits()
+        .expect_err("still quarantined")
+        .to_string();
+    assert!(refusal.contains("smoke_ks.kv"), "{refusal}");
+    assert_eq!(std::fs::read(&snapshot_path).unwrap(), stale);
+    assert_eq!(kv_incarnation(&node.cold), Some(node.local_id));
+    assert!(node
+        .cold
+        .read(&ferrosa_storage::TableId::new("smoke_ks", "kv"), &node.key)
+        .unwrap()
+        .is_some());
 }

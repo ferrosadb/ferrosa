@@ -1056,6 +1056,29 @@ struct OpenPartition {
     hashes: (i64, i64),
 }
 
+/// The order a writer's rows arrive in and its row-index trie is keyed by:
+/// the table's clustering columns ascending, from the serialization header.
+fn row_index_comparator(header: &SerializationHeader) -> ferrosa_common::ClusteringComparator {
+    ferrosa_common::ClusteringComparator::from_types(&header.clustering_types).ascending()
+}
+
+impl SSTableWriter {
+    /// Write this SSTable as every ferrosa writer did before t_8f93be9a:
+    /// rows and row-index keys in raw clustering-byte order and no
+    /// clustering-order marker (version 1). Only for building legacy
+    /// fixtures that test the upgrade path; the caller must pass rows in
+    /// raw byte order.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_legacy_clustering_order_v1(&mut self) {
+        self.clustering_cmp = ferrosa_common::ClusteringComparator::legacy_bytewise();
+    }
+
+    /// Whether this writer emits a version 1 (raw byte order) file.
+    fn writes_legacy_clustering_order(&self) -> bool {
+        self.clustering_cmp.is_empty() && !self.header.clustering_types.is_empty()
+    }
+}
+
 pub struct SSTableWriter {
     options: WriteOptions,
     header: SerializationHeader,
@@ -1066,6 +1089,12 @@ pub struct SSTableWriter {
     data_buf: DataSink,
     /// Reusable row trie; production nodes go straight to the Rows.db pump.
     row_trie: TrieBuilder<ComponentSink>,
+    /// The table's clustering order (from `header`). Rows arrive in this
+    /// order, so the row-index trie is keyed by its byte-comparable sort key,
+    /// which ascends bytewise exactly when the rows ascend (t_8f93be9a).
+    clustering_cmp: ferrosa_common::ClusteringComparator,
+    /// Reused buffer for one row-index sort key.
+    sort_key: Vec<u8>,
     /// Bloom filter for partition keys.
     bloom: BloomFilter,
     /// Trie builder for the partition index (Partitions.db).
@@ -1106,6 +1135,8 @@ impl SSTableWriter {
         // This is a simplification — production would resize or use a builder pattern.
         let bloom = BloomFilter::new(10_000, options.bloom_fp_chance);
         SSTableWriter {
+            clustering_cmp: row_index_comparator(&header),
+            sort_key: Vec::new(),
             options,
             header,
             data_buf: DataSink::memory(),
@@ -1193,6 +1224,8 @@ impl SSTableWriter {
             abort,
         )?;
         Ok(SSTableWriter {
+            clustering_cmp: row_index_comparator(&header),
+            sort_key: Vec::new(),
             options,
             header,
             data_buf,
@@ -1302,8 +1335,11 @@ impl SSTableWriter {
         }
         validate_row_cells(&self.header, row, false).map_err(ferrosa_common::Error::InvalidData)?;
         if !self.header.clustering_types.is_empty() {
+            self.sort_key.clear();
+            self.clustering_cmp
+                .encode_sort_key(&row.clustering, &mut self.sort_key);
             self.row_trie.add(
-                &row.clustering,
+                &self.sort_key,
                 TriePayload {
                     hash: None,
                     position: (self.data_buf.len() - state.data_pos) as i64,
@@ -1463,6 +1499,7 @@ impl SSTableWriter {
 
     /// Finalize the SSTable and produce all component files.
     pub fn finish(self) -> Result<SSTableOutput> {
+        let legacy_order = self.writes_legacy_clustering_order();
         self.check_stream_closed()?;
         let first_key = self.first_key.unwrap_or_default();
         let last_key = self.last_key.unwrap_or_default();
@@ -1493,11 +1530,11 @@ impl SSTableWriter {
         let statistics = Self::build_statistics_db(
             &header,
             bloom_fp_chance,
-            &first_key,
-            &last_key,
+            (&first_key, &last_key),
             partition_count,
             total_rows,
             total_columns_set,
+            legacy_order,
         );
 
         // 4. Optionally compress data chunks -> Data.db + CompressionInfo.db,
@@ -1630,6 +1667,7 @@ impl SSTableWriter {
         staging_dir: &Path,
         sync_components: bool,
     ) -> Result<SSTableOutputFiles> {
+        let legacy_order = self.writes_legacy_clustering_order();
         self.check_stream_closed()?;
         let staging_dir = staging_dir.to_path_buf();
         std::fs::create_dir_all(&staging_dir)?;
@@ -1672,11 +1710,11 @@ impl SSTableWriter {
         let statistics = Self::build_statistics_db(
             &header,
             bloom_fp_chance,
-            &first_key,
-            &last_key,
+            (&first_key, &last_key),
             partition_count,
             total_rows,
             total_columns_set,
+            legacy_order,
         );
         let statistics_len =
             pump_component_with_sync(&statistics_path, &statistics, sync_components)?;
@@ -2045,8 +2083,11 @@ impl SSTableWriter {
         for row in &partition.rows {
             if build_row_index {
                 let row_offset = self.data_buf.len() - data_pos;
+                self.sort_key.clear();
+                self.clustering_cmp
+                    .encode_sort_key(&row.clustering, &mut self.sort_key);
                 self.row_trie.add(
-                    &row.clustering,
+                    &self.sort_key,
                     TriePayload {
                         hash: None,
                         position: row_offset as i64,
@@ -2390,11 +2431,11 @@ impl SSTableWriter {
     fn build_statistics_db(
         header: &SerializationHeader,
         bloom_fp_chance: f64,
-        first_key: &[u8],
-        last_key: &[u8],
+        (first_key, last_key): (&[u8], &[u8]),
         partition_count: u64,
         total_rows: u64,
         total_columns_set: u64,
+        legacy_order: bool,
     ) -> Vec<u8> {
         let stats = Statistics {
             validation: ValidationMetadata {
@@ -2411,7 +2452,16 @@ impl SSTableWriter {
                 total_columns_set,
                 1.0,
             )
-            .unwrap_or_else(|| StatsMetadata { data: vec![] }),
+            // A clustered table: mark the rows as written in comparator
+            // order (clustering-order version 2, t_8f93be9a). A version 1
+            // file (test fixtures only) carries the empty block it always did.
+            .unwrap_or_else(|| {
+                if legacy_order {
+                    StatsMetadata { data: Vec::new() }
+                } else {
+                    StatsMetadata::typed_clustering_order()
+                }
+            }),
             header: header.clone(),
         };
         write_statistics(&stats)
@@ -4162,7 +4212,10 @@ mod tests {
             .expect("row-index footer should decode");
         assert_eq!(entry.data_position, 0);
 
-        let target = 17_i32.to_be_bytes();
+        // The row-index trie is keyed by the comparator's sort key, not the
+        // raw clustering bytes (clustering-order version 2, t_8f93be9a).
+        let mut target = Vec::new();
+        row_index_comparator(&test_header()).encode_sort_key(&17_i32.to_be_bytes(), &mut target);
         let offset = crate::row_index::lookup_clustering_in_entry(&output.rows, &entry, &target)
             .unwrap()
             .expect("target clustering row should be indexed");

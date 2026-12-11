@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+arc-swap = "1.7"
 crc32fast = "1"
 crossbeam-channel = "0.5"
 ferrosa-common = { path = "../ferrosa-common" }
@@ -56,6 +57,7 @@ loom = ["dep:loom"]
 fuzzing = []
 
 [dev-dependencies]
+criterion = "0.5"
 # Enables `ferrosa_common::test_generators` (shared CellValue/DecoratedKey
 # proptest strategies) for the T-035 writer oracle's Partition/Row
 # generators (ferrosa-sstable/tests/support/generators.rs).
@@ -63,3 +65,16 @@ ferrosa-common = { path = "../ferrosa-common", features = ["test-generators"] }
 proptest = "1"
 sha2 = "0.10"
 tempfile = "3"
+
+[[bench]]
+name = "positional_reads"
+harness = false
+
+[[bench]]
+name = "mapped_trie"
+harness = false
+
+[[bench]]
+name = "chunk_cache"
+harness = false
+required-features = ["test-support"]

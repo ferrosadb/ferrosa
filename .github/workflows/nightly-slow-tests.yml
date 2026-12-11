@@ -43,7 +43,7 @@ jobs:
   # the image is the binary the cluster runs, not the test build.
   build-node-image:
     name: Build node image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -87,7 +87,7 @@ jobs:
   slow-tests:
     needs: build-node-image
     name: Ignored (slow) tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       # Line-tables-only debuginfo for test binaries, exactly as PR CI's
@@ -220,3 +220,15 @@ jobs:
             echo "::error::is selecting nothing and reporting success for doing no work."
             exit 1
           fi
+
+  # A failed or cancelled scheduled run opens (or comments on) this workflow's
+  # `scheduled-failure` issue. See scheduled-failure-alert.yml.
+  alert:
+    needs: [build-node-image, slow-tests]
+    if: (failure() || cancelled()) && github.event_name == 'schedule'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/scheduled-failure-alert.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}

@@ -2854,7 +2854,9 @@ fn message_family_for_kind(kind: u16) -> MessageFamily {
             | MsgType::PairBatchForward
             | MsgType::PairBatchAck
             | MsgType::PairDissolve
-            | MsgType::PairDissolveAck,
+            | MsgType::PairDissolveAck
+            | MsgType::PairLogDigest
+            | MsgType::PairLogDigestResponse,
         ) => MessageFamily::Pair,
         Ok(MsgType::BatchlogWrite | MsgType::BatchlogDelete | MsgType::BatchlogReplay) => {
             MessageFamily::Batchlog
@@ -2864,6 +2866,8 @@ fn message_family_for_kind(kind: u16) -> MessageFamily {
             | MsgType::IndexBuildComplete
             | MsgType::FulltextSearchRequest
             | MsgType::FulltextSearchResponse
+            | MsgType::FulltextSearchScoredRequest
+            | MsgType::FulltextSearchScoredResponse
             | MsgType::IndexReadInPartitionRequest
             | MsgType::IndexReadInPartitionResponse,
         ) => MessageFamily::Index,

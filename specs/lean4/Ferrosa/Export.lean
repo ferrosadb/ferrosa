@@ -368,8 +368,13 @@ def run (args : List String) : IO UInt32 := do
   -- the invariant: the document's red count is the one the corpus pins
   if reds != Ferrosa.Unimplemented.ledgerTotal then
     throw <| IO.userError s!"red count mismatch: document {reds}, ledgerTotal {Ferrosa.Unimplemented.ledgerTotal}"
-  if areas.length != 26 then
-    throw <| IO.userError s!"registered areas {areas.length}, expected 26 (registered_ledger_count)"
+  -- The expected count is the corpus THEOREM's statement, not a second literal here:
+  -- a pin in this file and a pin in `Unimplemented.lean` are two facts that can disagree,
+  -- and the first ledger added after this comment was written proved they do (26 here,
+  -- 27 in the theorem, so the export failed with the theorem green).
+  let expectedAreas := 27
+  if areas.length != expectedAreas then
+    throw <| IO.userError s!"registered areas {areas.length}, expected {expectedAreas} (registered_ledger_count)"
 
   let unplaced := areas.filter (fun a =>
     !Ferrosa.Outline.parts.any (fun p => p.modules.contains a.key))

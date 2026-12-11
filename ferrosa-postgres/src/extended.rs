@@ -65,6 +65,8 @@ pub enum PreparedKind {
     /// `LISTEN`/`UNLISTEN`/`NOTIFY`, `SELECT pg_notify(…)`. Ecto sends these through the
     /// extended protocol, so they must prepare like any other statement.
     Procedural(Box<ferrosa_plpgsql::utility::Utility>),
+    /// `SELECT pg_[try_]advisory_lock($1)` / `pg_advisory_unlock($1)` (`crate::advisory`).
+    Advisory(ferrosa_sql::AdvisoryCall),
 }
 
 /// A prepared statement: the parsed query plus the client-declared parameter
@@ -103,6 +105,9 @@ pub struct Session {
     txn_timestamp_micros: Option<i64>,
     /// Extended protocol work commits or rolls back only at Sync.
     extended_implicit: bool,
+    /// The open transaction is IMPLICIT (no `BEGIN`): PostgreSQL runs it at READ
+    /// COMMITTED, so it records no read set and a read-only one validates nothing.
+    implicit_txn: bool,
     /// Explicit isolation mode for the current transaction. `None` means the
     /// session default.
     txn_isolation: Option<ferrosa_sql::IsolationLevel>,
@@ -140,6 +145,11 @@ pub struct Session {
     listener: Option<crate::notify::Listener>,
     /// The process id this session's notifications carry, allocated on first use.
     notify_pid: Option<i32>,
+    /// This session's advisory locks, created by its first advisory call; dropping the
+    /// session (disconnect) releases them.
+    advisory: Option<crate::advisory::AdvisorySession>,
+    /// This session's cluster-wide advisory locks (`crate::advisory_cluster`).
+    cluster_advisory: Option<crate::advisory_cluster::ClusterSession>,
 }
 
 /// A query suspended by `max_rows`, waiting for the next `Execute`.
@@ -185,6 +195,7 @@ impl Session {
             statement_timestamp_micros: crate::query::wall_clock_micros(),
             txn_timestamp_micros: None,
             extended_implicit: false,
+            implicit_txn: false,
             txn_isolation: None,
             txn_snapshot: None,
             txn_expiry_cleaned: false,
@@ -195,6 +206,8 @@ impl Session {
             txn_notes: crate::notify::TxnNotes::default(),
             listener: None,
             notify_pid: None,
+            advisory: None,
+            cluster_advisory: None,
         }
     }
 
@@ -235,6 +248,25 @@ impl Session {
 
     pub(crate) fn is_extended_implicit(&self) -> bool {
         self.extended_implicit
+    }
+
+    /// Mark the open transaction as implicit (opened by the front end, not `BEGIN`).
+    pub(crate) fn mark_implicit_txn(&mut self) {
+        debug_assert!(self.in_txn(), "only an open transaction is marked implicit");
+        self.implicit_txn = true;
+    }
+
+    /// Whether the open transaction is implicit (no `BEGIN`).
+    pub(crate) fn is_implicit_txn(&self) -> bool {
+        self.implicit_txn
+    }
+
+    /// Abandon a failed implicit-transaction attempt that the front end is about to
+    /// re-execute (`autocommit_retry`): end its transaction and clear the error-skip
+    /// flag its failure set, as if the attempt never ran.
+    pub(crate) fn discard_failed_attempt(&mut self) {
+        self.end_txn();
+        self.error_pending = false;
     }
 
     /// Handle `Sync`: clear the error-skip flag. The caller then emits
@@ -364,6 +396,33 @@ impl Session {
 
     /// Whether the session is inside an aborted transaction block (only
     /// `COMMIT`/`ROLLBACK` are accepted until it ends — PG `25P02`).
+    /// This session's advisory lock handle on `hub`, created on first use.
+    pub(crate) fn advisory(
+        &mut self,
+        hub: &std::sync::Arc<crate::advisory::AdvisoryHub>,
+    ) -> &mut crate::advisory::AdvisorySession {
+        self.advisory.get_or_insert_with(|| hub.session())
+    }
+
+    /// This session's cluster lock handle, if it has used one.
+    pub(crate) fn cluster_advisory_mut(
+        &mut self,
+    ) -> &mut Option<crate::advisory_cluster::ClusterSession> {
+        &mut self.cluster_advisory
+    }
+
+    /// A receiver that turns `true` when this session's cluster advisory node fences.
+    pub(crate) fn advisory_fence(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.cluster_advisory.as_ref().map(|c| c.fenced())
+    }
+
+    /// Whether this session's cluster advisory node has fenced.
+    pub(crate) fn is_advisory_fenced(&self) -> bool {
+        self.cluster_advisory
+            .as_ref()
+            .is_some_and(|c| *c.fenced().borrow())
+    }
+
     pub fn in_failed_txn(&self) -> bool {
         matches!(self.txn, TransactionStatus::Failed)
     }
@@ -416,6 +475,7 @@ impl Session {
     /// rolled-back (or committed) transaction never re-applies on the next one.
     pub fn end_txn(&mut self) {
         self.extended_implicit = false;
+        self.implicit_txn = false;
         // PostgreSQL destroys a transaction's portals when it ends; their
         // queries and node slots go with them.
         self.runs.clear();
@@ -626,6 +686,7 @@ impl Session {
             Ok(Statement::Update(upd)) => PreparedKind::Update(upd),
             Ok(Statement::Delete(del)) => PreparedKind::Delete(del),
             Ok(Statement::Dml(d)) => PreparedKind::Dml(d),
+            Ok(Statement::AdvisoryLock(call)) => PreparedKind::Advisory(call),
             Ok(stmt) if crate::query::is_utility(&stmt) => PreparedKind::Utility(Box::new(stmt)),
             Ok(_) => {
                 // BEGIN/COMMIT/ROLLBACK/SET reach the backend via simple Query.

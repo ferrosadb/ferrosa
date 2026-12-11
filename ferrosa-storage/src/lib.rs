@@ -15,6 +15,8 @@
 //! - **Accord**: per-shard conflict detection for Accord transactions
 
 pub mod accord;
+#[cfg(test)]
+mod alter_flush_schema_tests;
 pub mod batchlog;
 pub mod cache;
 pub mod commitlog;
@@ -23,6 +25,7 @@ pub mod count;
 pub mod data_store;
 pub mod engine;
 pub(crate) mod evicted_read;
+pub mod evicted_reconcile;
 pub mod eviction_audit;
 pub mod eviction_marker;
 pub(crate) mod eviction_plan;
@@ -38,6 +41,7 @@ mod legacy_ns_compat_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod legacy_ns_fixtures;
 pub(crate) mod lockfree;
+pub mod maintenance_jitter;
 pub mod manifest;
 pub mod memtable;
 pub mod merge;
@@ -54,6 +58,7 @@ pub mod reader_pool;
 mod replay_dedup_tests;
 pub mod replay_set_aside;
 pub mod restore;
+pub mod row_watermark;
 pub mod rrd;
 pub(crate) mod runtime_tuning;
 pub mod schema_snapshot;

@@ -789,6 +789,18 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   preserves the write-time cell ordinals; reads and index backfills remap those
   physical ordinals through the per-SSTable header instead of interpreting old
   rows against the new layout.
+  A flush normally encodes a sealed memtable under the schema it was BOUND to,
+  because its rows carry that schema's ordinals. Recovery is the exception:
+  `open` registers tables from the persisted schema file before replaying the
+  commit log, so a node that restarts with a STALE field (a pre-ALTER table
+  from an older binary or a pre-persist crash) replays post-ALTER rows into a
+  memtable bound to the pre-ALTER layout. When the bound schema cannot hold the
+  rows' cell ordinals but the rotation's target (post-ALTER) schema can,
+  `flush_sealed` encodes under the target, so the recovered rows reach an
+  SSTable intact and the added column reads back. A row that fits NEITHER
+  schema still fails loud (the writer's `col_idx` bounds check is kept), and
+  the error names the table and both schemas' column counts. See
+  `specs/implemented/bug-flush-cell-col-idx-out-of-range-audit-log.md`.
   Boot-time
   `reload_indexes_from_system_schema(&PartitionKeyColumns)` returns an
   `IndexReloadOutcome` (`restored`/`skipped`); unresolvable rows emit one
@@ -1251,6 +1263,15 @@ per-partition predicate is applied *table-wide*.
   otherwise answerable; `engine::tests::read_compaction_race_stress` pins it.
   Compaction's own caller (`TableStore::table_tombstone`) keeps the hard error,
   because it must not reclaim rows on a partial answer.
+- **Immutable probe reuse.** Successfully resolved SSTable deletion values,
+  including known absence, are memoized in shared descriptors. Every read still
+  checks active/flushing memtables and quarantine; the reserved key is borrowed
+  from one immutable process-wide value. Failures are never cached. Quarantine,
+  recovery installation or quarantine resolution permanently disables these
+  memos for that table-store instance, including held old views; reconstruction
+  enables them again. This conservative fallback preserves same-generation
+  recovery behavior. Ordinary S3 rehydration must restore the original immutable
+  generation bytes, as required by existing descriptor bounds/index metadata.
 - **Reclamation.** `merge::reclaim_covers_table` drops the covered rows and static
   cells at the next compaction (dropping them is what reclaims the bytes).
   Reclamation is therefore **lazy** — it happens at compaction, not at the write.
@@ -1940,3 +1961,94 @@ the anchor and table incarnation inventory; this API does not authenticate the p
 prove the logical anchor, freeze donor writes, install files into a running engine,
 or authorize leaving Raft quarantine. Live activation must separately drain owners
 and reverify installed content. Changing staged files invalidates prior evidence.
+
+### Immutable cache and observer snapshots
+
+Reader-cache hits use published immutable maps and atomic recency. Acquisition
+pins prevent eviction from racing a new active reader; the existing soft capacity
+policy retains active readers. Cold insert/remove operations still serialize and
+publish bounded maps. Old map/reader destruction occurs after releasing the
+writer guard. In-flight cold opens can still race invalidation; callers must use
+the storage generation protocol rather than treat cache removal as a cancellation.
+
+Observer registration publishes immutable subscriber snapshots. Synchronous
+callbacks and async inline fallback retain no registry read guard, so registration
+can proceed during dispatch. Removal of synchronous consolidators retires shared
+subscriber slots and waits for active dispatches to finish before returning;
+captured older snapshots cannot activate retired slots. Async queues remain bounded
+and full/closed queues retain the existing inline derivation behavior.
+
+The memtable still uses its existing per-partition write lock. A reusable-node,
+zero-allocation immutable replacement is not implemented by these cache changes.
+
+Periodic commit-log writers now send coalesced notification tokens through a
+capacity-one channel; pending counters retain the work, and pre-wait notifications
+remain queued. Dirty-table tracking uses immutable map snapshots and per-entry
+CAS. Conditional discard retires only the exact observed offset and removes only
+that tracking identity, preserving a concurrent newer mark. Segment file/marker
+and rotation synchronization remains; append/durability ordering is unchanged.
+
+The append writer fence now covers dirty registration as well as entry bytes.
+Rotation drains that fence before exposing a closed segment to reclamation, so a
+different table's discard cannot erase a writer paused before registration.
+Both mutation-envelope and single-row append paths have replay/value regressions.
+
+## Overlap-aware size-tier planning (2026-12-04)
+
+Ordinary size-tier planning sorts references within each size bucket into
+connected, inclusive token-overlap runs. A run must meet `min_threshold` before
+it produces work. Disjoint shards from one flush are retained independently;
+subsequent overlapping versions remain eligible. Nested token ranges retain
+the complete connected run, shared boundary tokens count as overlap, and
+invalid/wrapped bounds are conservatively treated as the full ring.
+
+Existing input-count/byte bounds, legacy rewrites and the engine's bounded
+backlog fallback remain in force. The fallback can still consolidate disjoint
+files when protecting the backlog bound. More physical files can remain live
+under the ordinary policy; foreground reads prune their cached token bounds.
+The change introduces no row materialization or new synchronization on reads.
+
+## Seeded automatic maintenance
+
+The server attaches a scheduling policy using its validated persisted host ID,
+including new, WAL-replay and restore startup paths. Set
+`FERROSA_MAINTENANCE_JITTER_PERCENT` (0–100, default 10) to bound positive soft
+flush-threshold offsets and routine timer phases. Optional
+`FERROSA_MAINTENANCE_JITTER_SEED` is a run seed mixed with each node identity;
+resolved seeds, timer offsets and per-table byte thresholds are logged. Zero
+percent disables dispersion for controlled comparisons. Programmatic engine
+users opt in through `with_maintenance_jitter`; existing config literals remain
+compatible.
+
+Thresholds are computed per table before writes and add no per-row hashing,
+RNG, allocation or sleep. Jitter adds only available headroom below the hard
+memory limit; hard memory/WAL pressure and explicit flush/durability APIs bypass
+soft scheduling. Routine flush, compaction polling and schema-sync timers skip
+missed ticks to avoid catch-up bursts; urgent polling keeps its cadence.
+Compactions submitted immediately after a flush inherit its spread. This reduces
+synchronized triggers, but does not guarantee nonoverlapping background work.
+
+### Shared OS read cache
+
+`FERROSA_STORAGE_PAGE_CACHE` defaults to `1`: checksum-verified foreground SSTable pages remain eligible for reuse in the OS page cache. Compaction inputs independently default to bounded direct scans (`O_DIRECT` on Linux, `F_NOCACHE` on macOS), including when foreground caching is enabled. `FERROSA_COMPACTION_DIRECT_READ=0` explicitly selects buffered compaction inputs; otherwise the broader `FERROSA_DIRECT_IO` setting applies, with the specific setting taking precedence. Unsupported direct I/O falls back with a warning and a counter. Setting `FERROSA_STORAGE_PAGE_CACHE=0` restores post-verification DONTNEED hints without changing compaction input selection. After publishing a compacted view, removed input readers leave the reader pool; their native chunks retire when the last reader closes, while borrowed immutable buffers remain valid and charged until released. New reads populate chunks belonging to the replacement SSTables. Checksum verification, corruption refusal, WAL sync and atomic publication are unchanged. Output verification still includes buffered reads; this policy does not eliminate all background page-cache traffic.
+
+The cache is demand-filled and reclaimable by the kernel under host/cgroup memory pressure. It adds no private full-file cache, eager host-sized allocation, or foreground lock. This switch does not reserve headroom or enforce an exact cache byte capacity. `MemAvailable` includes reclaimable cache; it is not a target allocation. Streaming/bulk workloads can opt out when measured cache pollution outweighs reuse.
+
+
+Compaction writes its uniquely owned output row directly through the borrowed
+SSTable writer API, returning that row by move for buffer reuse. It does not
+allocate a temporary `Arc<Row>` or a one-row partition wrapper per output row.
+Legacy regular collection blobs are expanded only when present; static rows are
+expanded once at partition begin. Metadata reconciliation, loser-span checksum
+validation, tombstone/purge rules and output verification remain enforced. The
+public-executor guard `compaction_streams_partitions_and_large_values_with_bounded_heap`
+covers compressed scalar rows, complex collection/purge output and large values.
+This removes one allocation per emitted row, not all compaction allocations.
+
+## Scored full-text search (2026-12-06)
+
+`StorageEngine::fulltext_search_scored(table, index, query, limit)` returns
+`(doc_key, BM25 score)` pairs ordered by score descending with a deterministic
+doc-key tie-break. `fulltext_search` remains as the key-only compatibility
+wrapper. Cross-source hits are deduplicated by doc key with the maximum score
+before ordering/truncation. The key-only wrapper preserves the new order.

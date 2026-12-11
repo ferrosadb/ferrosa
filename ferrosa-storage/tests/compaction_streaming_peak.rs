@@ -27,6 +27,46 @@ fn compaction_streams_partitions_and_large_values_with_bounded_heap() {
         max_alloc_events: Some(10_000),
         ..probe::Config::default()
     });
+    // A four-way LZ4 merge measured 4,358 allocations with a fresh Arc wrapper
+    // per output row. This guard rejects that avoidable allocation slope.
+    probe::run(probe::Config {
+        rows: 2048,
+        partitions: 1,
+        fanin: 4,
+        bytes: 64,
+        repetitions: 1,
+        compressed: true,
+        max_peak_bytes: Some(16 * 1024 * 1024),
+        max_alloc_events: Some(3000),
+        ..probe::Config::default()
+    });
+    // KeyValue has many single-row partitions. Rebuilding per-input spill paths
+    // and a purge fallback path on each partition measured 6,197 allocations.
+    probe::run(probe::Config {
+        rows: 1,
+        partitions: 256,
+        fanin: 4,
+        bytes: 64,
+        repetitions: 1,
+        compressed: true,
+        max_peak_bytes: Some(16 * 1024 * 1024),
+        max_alloc_events: Some(4500),
+        ..probe::Config::default()
+    });
+    // The borrowed writer seam must still expand legacy collection cells and
+    // preserve deletion/purge behavior, not merely optimize scalar rows.
+    probe::run(probe::Config {
+        rows: 32,
+        partitions: 4,
+        fanin: 4,
+        bytes: 64,
+        repetitions: 1,
+        complex: true,
+        purge: true,
+        compressed: true,
+        max_peak_bytes: Some(32 * 1024 * 1024),
+        ..probe::Config::default()
+    });
     probe::run(probe::Config {
         rows: 1,
         partitions: 1,

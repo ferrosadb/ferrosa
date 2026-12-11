@@ -26,6 +26,7 @@ import re
 import unittest
 from pathlib import Path
 
+from tests.ci import test_pr_test_shards
 from tests.ci.test_ci_cache_workflow import cargo_commands, jobs
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -126,21 +127,17 @@ class CiBuildsEachShippedBinaryOnce(unittest.TestCase):
         self.assertEqual(cargo_commands(job), [])
 
     def test_the_isolated_harness_run_reuses_the_main_test_build(self):
-        # `-p ferrosa` resolves features differently from the main run's
+        # `-p ferrosa` resolved features differently from the main run's
         # `--workspace` selection, so cargo rebuilt the workspace: 2m55s of
-        # compile to run 24s of tests (CI run 40017365568). The same package
-        # selection, narrowed by a filterset, builds nothing new.
-        job = self.jobs["test"]
-        main = [c for c in cargo_commands(job) if "--skip ::slow::" in c]
-        harness = [c for c in cargo_commands(job) if "commit_guarantee_replica_process" in c and c not in main]
-        self.assertEqual(len(main), 1)
-        self.assertEqual(len(harness), 1)
-        selection = re.compile(r"--all-features|--workspace|--lib|--tests|--exclude \S+")
-        self.assertEqual(sorted(selection.findall(harness[0])), sorted(selection.findall(main[0])))
-        excluded = set(re.findall(r"not binary\((\w+_process)\)", main[0]))
-        selected = set(re.findall(r"binary\((\w+)\)", harness[0]))
-        self.assertEqual(selected, excluded)
-        self.assertIn("package(ferrosa) and (", harness[0])
+        # compile to run 24s of tests (CI run 40017365568). Both runs use the
+        # same SELECTION, narrowed by a filterset, so the harness run builds
+        # nothing new.
+        suite = test_pr_test_shards.suite()
+        runs = [l for l in suite["text"].splitlines() if re.search(r"cargo nextest (?:run|list)\b", l)]
+        self.assertEqual(len(runs), 4, runs)
+        for line in runs:
+            self.assertIn('"${SELECTION[@]}"', line)
+        self.assertIn("package(ferrosa) and (", suite["harness_filter"])
 
     def test_every_real_process_harness_runs_in_the_isolated_step(self):
         # A `*_process` binary boots real `ferrosa` node processes and waits on
@@ -153,15 +150,12 @@ class CiBuildsEachShippedBinaryOnce(unittest.TestCase):
         # while passing 3/3 in 8 s alone. Derive the set from the tree instead.
         on_disk = {p.stem for p in (REPO_ROOT / "ferrosa" / "tests").glob("*_process.rs")}
         self.assertTrue(on_disk, "no ferrosa/tests/*_process.rs found; the glob is wrong")
-        job = self.jobs["test"]
-        main = [c for c in cargo_commands(job) if "--skip ::slow::" in c]
-        harness = [c for c in cargo_commands(job) if "package(ferrosa) and (" in c]
-        self.assertEqual(len(main), 1)
-        self.assertEqual(len(harness), 1)
-        excluded = set(re.findall(r"not binary\((\w+_process)\)", main[0]))
-        selected = set(re.findall(r"binary\((\w+)\)", harness[0]))
+        suite = test_pr_test_shards.suite()
+        excluded = set(re.findall(r"not binary\((\w+_process)\)", suite["main_filter"]))
+        selected = set(re.findall(r"binary\((\w+)\)", suite["harness_filter"]))
         self.assertEqual(excluded, on_disk, "main run must exclude every *_process binary")
         self.assertEqual(selected, on_disk, "isolated step must run every *_process binary")
+        self.assertIn("scripts/ci/pr-test-suite.sh run-harness", self.jobs["test"])
 
     def test_the_from_source_install_smokes_do_not_run_per_pr(self):
         # install-smoke.yml compiles ferrosa on Linux and macOS and ferrosa-memory

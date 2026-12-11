@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-cluster
 doc: roadmap
-last_updated: 2026-10-15
+last_updated: 2026-12-06
 ---
 
 # ferrosa-cluster — Roadmap
@@ -10,6 +10,13 @@ Sourced from the FMEA gaps ([fmea.md](fmea.md)), in-code deprecation markers,
 reference/decision specs, and the dependency/usage review. Ordered by value.
 
 ## Recently addressed
+
+- **A caller that stopped waiting stranded its Accord transaction (CL-93,
+  t_7f4b2649).** `run_transaction` now runs the protocol on its own task, so a
+  dropped caller future (timeout, closed connection, advisory-lock renewal at its
+  fence deadline) can no longer cancel the Commit/Apply fan-out after the local
+  commit. Regression:
+  `a_caller_that_drops_run_transaction_after_the_local_commit_does_not_strand_the_txn`.
 
 - **No hard bounds on streamed data (CL-56/57/58).** Three data-path caps that
   either refused or silently truncated data are gone: the row-stream receiver's
@@ -280,6 +287,18 @@ reference/decision specs, and the dependency/usage review. Ordered by value.
 
 ## Now (highest value)
 
+- **Recover a dependency stranded by a crashed coordinator (CL-93 residual).**
+  A coordinator that dies after committing locally leaves its transaction
+  `Accepted`/`Committed` on the peers, and every later read on its keys
+  dep-waits, stalls and abstains until the peers restart. `RecoveryCoordinator`
+  exists but is not driven from the dep-wait stall path, and cannot simply be:
+  the write set travels only in Apply, so no peer can learn a committed
+  transaction's writes, and a peer-driven no-write finalize could race an Apply
+  still in flight from the old coordinator. Needs a protocol decision first:
+  replicate the write set (or its digest plus a fetch path) before Commit, or
+  fence Apply by ballot so a recovery's outcome cannot interleave with the old
+  coordinator's.
+
 - **Bound coordinator-side range-scan memory (`t_3fc6be3c` / `t_ee98faa0`).**
   Root CONFIRMED: `coordinator::stream_consumer::consume_range_stream` accumulates
   EVERY partition from EVERY replica into `StreamConsumeOutcome.partitions`, and
@@ -383,3 +402,7 @@ PostgreSQL replica apply acquires each MVCC observer's lifecycle lease before pr
 Raft restore retires physical rows when authoritative incoming schema names a different UUID, then installs the replacement; storage/schema reconciliation errors propagate instead of reporting a successful snapshot. Direct DDL and pair catch-up retain one write fence across registry and storage transitions. The all-serving TRUNCATE fan-out is a separate raw-marker path and is not covered by the MVCC observer lease.
 
 Storage schemas now persist the authoritative UUID in the reserved `ferrosa.table_id` extension (overwriting caller-supplied values). Restore prefers that provenance, with the local schema registry supplying legacy provenance when available. Unidentified data or malformed UUID metadata is refused before any table is retired; recoverable data is preserved for explicit repair. Empty registrations can adopt the incoming schema.
+
+## Now
+
+- Validate scored full-text search end-to-end: engine, CQL projection, cluster merge, and memory RRF consumption.

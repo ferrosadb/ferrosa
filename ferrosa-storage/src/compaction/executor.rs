@@ -31,6 +31,7 @@
 //! workers, so shutdown waits out one checkpoint interval rather than a
 //! whole merge.
 
+//! Last revised: 2026-12-05. Last changed: Retain verified pages and prefer buffered compaction through a tunable shared OS cache.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -309,12 +310,25 @@ fn input_read_mode(enabled: bool, window_env: Option<&str>) -> InputReadMode {
 
 fn configured_input_read_mode() -> InputReadMode {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    input_read_mode(
-        ferrosa_sstable::direct::direct_wanted("FERROSA_COMPACTION_DIRECT_READ", &WARNED),
+    let explicit_direct = std::env::var_os("FERROSA_COMPACTION_DIRECT_READ").is_some()
+        || std::env::var_os("FERROSA_DIRECT_IO").is_some();
+    resolve_input_read_mode(
+        explicit_direct.then(|| {
+            ferrosa_sstable::direct::direct_wanted("FERROSA_COMPACTION_DIRECT_READ", &WARNED)
+        }),
         std::env::var("FERROSA_COMPACTION_READAHEAD_BYTES")
             .ok()
             .as_deref(),
     )
+}
+
+/// Compaction bypasses the page cache independently of foreground caching.
+/// Explicit buffered overrides remain available for controlled comparisons.
+fn resolve_input_read_mode(
+    direct_override: Option<bool>,
+    window_env: Option<&str>,
+) -> InputReadMode {
+    input_read_mode(direct_override.unwrap_or(true), window_env)
 }
 
 /// Open an input `Data.db` for the merge in the requested mode.
@@ -700,7 +714,7 @@ impl CompactionExecutor {
     }
 
     fn build(reader_pool: Option<CompactionReaderPool>) -> Self {
-        let tuning = *crate::runtime_tuning::storage_runtime_tuning();
+        let tuning = crate::runtime_tuning::storage_runtime_tuning();
         let worker_count = configured_compaction_workers();
         let max_concurrent = configured_max_concurrent_compactions();
         tracing::info!(
@@ -1881,6 +1895,45 @@ pub(super) fn validate_row_writable(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_cache_compaction_reader_defaults_to_direct_scan_and_is_byte_exact() {
+        use ferrosa_sstable::io::ReadAt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Data.db");
+        let bytes = (0..131_079).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        std::fs::write(&path, &bytes).unwrap();
+        let reader =
+            super::open_input_data(&path, super::resolve_input_read_mode(None, None)).unwrap();
+        assert!(
+            reader.is_scan(),
+            "foreground cache must not make compaction pollute the page cache"
+        );
+        for offset in [0, 4093, 65_535, 130_900] {
+            let mut buf = [0; 97];
+            reader.read_exact_at(&mut buf, offset).unwrap();
+            assert_eq!(&buf, &bytes[offset as usize..offset as usize + 97]);
+        }
+    }
+
+    #[test]
+    fn page_cache_compaction_explicit_io_overrides_win() {
+        assert_eq!(
+            super::resolve_input_read_mode(Some(false), None),
+            super::InputReadMode::Cached
+        );
+        assert!(matches!(
+            super::resolve_input_read_mode(Some(true), None),
+            super::InputReadMode::DirectScan { .. }
+        ));
+        assert!(matches!(
+            super::resolve_input_read_mode(None, None),
+            super::InputReadMode::DirectScan { .. }
+        ));
+        assert_eq!(
+            super::resolve_input_read_mode(None, Some("8192")),
+            super::InputReadMode::DirectScan { window: 8192 }
+        );
+    }
     use super::*;
     use std::path::PathBuf;
 
@@ -2189,7 +2242,10 @@ mod tests {
         Arc::make_mut(&mut parts[1].rows[0])
             .cells
             .push((1, CellValue::expiring(b"same".to_vec(), 2000, 90, 200)));
-        let expected = crate::merge::merge_partitions(parts.clone());
+        let expected = crate::merge::merge_partitions(
+            parts.clone(),
+            &ferrosa_common::ClusteringComparator::from_types(["blob"]),
+        );
         assert!(expected.rows[0].cells[0].1.value.is_none());
         assert_eq!(expected.rows[0].cells[1].1.ttl, 90);
         let inputs = parts
@@ -2297,6 +2353,138 @@ mod tests {
             );
             assert!(data.exists(), "failed compaction must preserve inputs");
         }
+    }
+
+    /// t_8f93be9a upgrade path. A clustering-order version 1 SSTable (rows in
+    /// raw byte order, no marker, as every ferrosa writer produced before the
+    /// fix) must: read in typed order before any rewrite; be rewritten by
+    /// compaction even when its descriptor was not flagged (the reader is the
+    /// authority); merge correctly with a version 2 file of the same
+    /// partition; and produce a version 2 file that reads in typed order after
+    /// a reopen (restart) and stays identical when compacted again.
+    #[test]
+    fn legacy_byte_order_sstable_reads_typed_and_rewrites_to_typed_order() {
+        use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
+        use ferrosa_sstable::statistics::ClusteringRowOrder;
+        use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = test_schema_with_columns(); // ck int
+        let key = DecoratedKey::new(PartitionKey::new(b"P".to_vec()));
+        let cks = |p: &ferrosa_sstable::types::Partition| -> Vec<i32> {
+            p.rows
+                .iter()
+                .map(|r| i32::from_be_bytes(r.clustering[..4].try_into().unwrap()))
+                .collect()
+        };
+        let partition = |values: &[i32]| ferrosa_sstable::types::Partition {
+            key: key.clone(),
+            deletion: DeletionTime::LIVE,
+            static_row: None,
+            rows: values
+                .iter()
+                .map(|n| {
+                    Arc::new(Row {
+                        clustering: n.to_be_bytes().to_vec(),
+                        cells: vec![(0, CellValue::live(format!("v{n}").into_bytes(), 1000))],
+                        deletion: DeletionTime::LIVE,
+                        primary_key_liveness: LivenessInfo::with_timestamp(1000),
+                    })
+                })
+                .collect(),
+        };
+
+        // Version 1: raw byte order puts the negatives last.
+        let legacy_dir = tmp.path().join("legacy");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_meta = write_sstable_to_dir_as(
+            &legacy_dir,
+            &[partition(&[0, 1, 300, -300, -1])],
+            &schema,
+            true,
+        );
+        assert!(
+            !legacy_meta.legacy_format,
+            "the descriptor is deliberately NOT flagged"
+        );
+        let legacy = open_sstable_reader(&legacy_dir, &legacy_meta.id);
+        // Read before any rewrite: whole partition, limited prefix, point lookup.
+        assert_eq!(
+            cks(&collect_reader_partitions(&legacy)[0]),
+            [-300, -1, 0, 1, 300]
+        );
+        assert_eq!(
+            legacy.clustering_row_order(),
+            ClusteringRowOrder::LegacyBytewise
+        );
+        assert!(legacy.rows_need_resort());
+        let prefix = legacy.get_partition_limited_rows(&key, 2).unwrap().unwrap();
+        assert_eq!(
+            cks(&prefix),
+            [-300, -1],
+            "a LIMIT keeps the numerically first rows"
+        );
+        let point = legacy
+            .get_clustering_row(&key, &(-1i32).to_be_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cks(&point),
+            [-1],
+            "a point lookup finds a row in a version 1 file"
+        );
+
+        // Version 2 file of the same partition, written by the new code.
+        let typed_dir = tmp.path().join("typed");
+        std::fs::create_dir_all(&typed_dir).unwrap();
+        let typed_meta = write_sstable_to_dir(&typed_dir, &[partition(&[-2, 2])], &schema);
+        let typed = open_sstable_reader(&typed_dir, &typed_meta.id);
+        assert_eq!(typed.clustering_row_order(), ClusteringRowOrder::Typed);
+        assert_eq!(cks(&collect_reader_partitions(&typed)[0]), [-2, 2]);
+
+        // Mixed old + new in one merge (compaction rewrite).
+        let output_dir = tmp.path().join("output");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let task = CompactionTask {
+            inputs: vec![legacy_meta, typed_meta],
+            output_dir: output_dir.clone(),
+            schema: schema.clone(),
+            table_id: test_table_id(),
+            purge: None,
+        };
+        let out_meta = CompactionExecutor::execute_task(&task)
+            .expect("mixed version compaction must succeed")
+            .metadata;
+        let want = [-300, -2, -1, 0, 1, 2, 300];
+
+        // Restart: a fresh reader over the rewritten file on disk.
+        let reopened = open_sstable_reader(&output_dir, &out_meta.id);
+        assert_eq!(reopened.clustering_row_order(), ClusteringRowOrder::Typed);
+        assert!(
+            !reopened.rows_need_resort(),
+            "the rewrite leaves no version 1 file"
+        );
+        assert_eq!(cks(&collect_reader_partitions(&reopened)[0]), want);
+        let point = reopened
+            .get_clustering_row(&key, &(-300i32).to_be_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(cks(&point), [-300]);
+
+        // Idempotent: compacting the rewritten file again changes nothing.
+        let again_dir = tmp.path().join("again");
+        std::fs::create_dir_all(&again_dir).unwrap();
+        let again = CompactionExecutor::execute_task(&CompactionTask {
+            inputs: vec![out_meta],
+            output_dir: again_dir.clone(),
+            schema,
+            table_id: test_table_id(),
+            purge: None,
+        })
+        .expect("recompaction must succeed")
+        .metadata;
+        let again = open_sstable_reader(&again_dir, &again.id);
+        assert_eq!(cks(&collect_reader_partitions(&again)[0]), want);
     }
 
     #[test]
@@ -2584,6 +2772,17 @@ mod tests {
         partitions: &[ferrosa_sstable::types::Partition],
         schema: &ferrosa_common::schema::TableSchema,
     ) -> SSTableMetadata {
+        write_sstable_to_dir_as(dir, partitions, schema, false)
+    }
+
+    /// [`write_sstable_to_dir`], optionally as a clustering-order version 1
+    /// (pre-t_8f93be9a, raw byte order) file.
+    fn write_sstable_to_dir_as(
+        dir: &std::path::Path,
+        partitions: &[ferrosa_sstable::types::Partition],
+        schema: &ferrosa_common::schema::TableSchema,
+        legacy_v1: bool,
+    ) -> SSTableMetadata {
         use crate::flush::{self, FileFlushTarget, FlushTarget};
         use ferrosa_sstable::writer::SSTableWriter;
         use ferrosa_sstable::WriteOptions;
@@ -2598,6 +2797,9 @@ mod tests {
             ..WriteOptions::default()
         };
         let mut writer = SSTableWriter::new(options, header);
+        if legacy_v1 {
+            writer.write_legacy_clustering_order_v1();
+        }
         for p in &sorted_partitions {
             writer.add_partition(p).unwrap();
         }

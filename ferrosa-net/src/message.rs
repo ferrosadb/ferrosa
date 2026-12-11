@@ -282,6 +282,10 @@ pub enum Message {
     PairAuthority(Bytes),
     PairWriteForward(Bytes),
     PairWriteAck(Bytes),
+    /// Ask a pair peer which mutation ids its own commit log holds.
+    PairLogDigest(Bytes),
+    /// Reply to [`Self::PairLogDigest`].
+    PairLogDigestResponse(Bytes),
     PairCatchUp {
         last_segment_id: u64,
         last_offset: u32,
@@ -324,6 +328,10 @@ pub enum Message {
     // Full-text index scatter-gather (fts_match across every node's local FTI)
     FulltextSearchRequest(Bytes),
     FulltextSearchResponse(Bytes),
+    // Scored full-text search: request payload is the same as
+    // FulltextSearchRequest; response carries (doc_key, score) pairs.
+    FulltextSearchScoredRequest(Bytes),
+    FulltextSearchScoredResponse(Bytes),
 
     // Keyed secondary-index consult, routed to one partition's replicas
     IndexReadInPartitionRequest(Bytes),
@@ -456,6 +464,8 @@ impl Message {
             Self::SstableStreamEnd(_) => MsgType::SstableStreamEnd,
             Self::PairWriteForward(_) => MsgType::PairWriteForward,
             Self::PairWriteAck(_) => MsgType::PairWriteAck,
+            Self::PairLogDigest(_) => MsgType::PairLogDigest,
+            Self::PairLogDigestResponse(_) => MsgType::PairLogDigestResponse,
             Self::PairCatchUp { .. } => MsgType::PairCatchUp,
             Self::PairCatchUpResponse(_) => MsgType::PairCatchUpResponse,
             Self::RoleSwap { .. } => MsgType::RoleSwap,
@@ -474,6 +484,8 @@ impl Message {
             Self::IndexBuildComplete(_) => MsgType::IndexBuildComplete,
             Self::FulltextSearchRequest(_) => MsgType::FulltextSearchRequest,
             Self::FulltextSearchResponse(_) => MsgType::FulltextSearchResponse,
+            Self::FulltextSearchScoredRequest(_) => MsgType::FulltextSearchScoredRequest,
+            Self::FulltextSearchScoredResponse(_) => MsgType::FulltextSearchScoredResponse,
             Self::IndexReadInPartitionRequest(_) => MsgType::IndexReadInPartitionRequest,
             Self::IndexReadInPartitionStreamRequest(_) => {
                 MsgType::IndexReadInPartitionStreamRequest
@@ -656,6 +668,8 @@ impl Message {
             | Self::PairAuthority(b)
             | Self::PairWriteForward(b)
             | Self::PairWriteAck(b)
+            | Self::PairLogDigest(b)
+            | Self::PairLogDigestResponse(b)
             | Self::PairCatchUpResponse(b)
             | Self::PairSchemaSync(b)
             | Self::PairDdlForward(b)
@@ -671,6 +685,8 @@ impl Message {
             | Self::IndexBuildComplete(b)
             | Self::FulltextSearchRequest(b)
             | Self::FulltextSearchResponse(b)
+            | Self::FulltextSearchScoredRequest(b)
+            | Self::FulltextSearchScoredResponse(b)
             | Self::IndexReadInPartitionRequest(b)
             | Self::IndexReadInPartitionStreamRequest(b)
             | Self::IndexReadInPartitionResponse(b)
@@ -929,6 +945,10 @@ impl Message {
             MsgType::SstableStreamEnd => Self::SstableStreamEnd(body.split_to(body.remaining())),
             MsgType::PairWriteForward => Self::PairWriteForward(body.split_to(body.remaining())),
             MsgType::PairWriteAck => Self::PairWriteAck(body.split_to(body.remaining())),
+            MsgType::PairLogDigest => Self::PairLogDigest(body.split_to(body.remaining())),
+            MsgType::PairLogDigestResponse => {
+                Self::PairLogDigestResponse(body.split_to(body.remaining()))
+            }
             MsgType::PairCatchUpResponse => {
                 Self::PairCatchUpResponse(body.split_to(body.remaining()))
             }
@@ -951,6 +971,12 @@ impl Message {
             }
             MsgType::FulltextSearchResponse => {
                 Self::FulltextSearchResponse(body.split_to(body.remaining()))
+            }
+            MsgType::FulltextSearchScoredRequest => {
+                Self::FulltextSearchScoredRequest(body.split_to(body.remaining()))
+            }
+            MsgType::FulltextSearchScoredResponse => {
+                Self::FulltextSearchScoredResponse(body.split_to(body.remaining()))
             }
             MsgType::IndexReadInPartitionRequest => {
                 Self::IndexReadInPartitionRequest(body.split_to(body.remaining()))
@@ -1653,6 +1679,20 @@ mod tests {
             MsgType::try_from(0x83).unwrap(),
             MsgType::ClusterMembershipForwardAck
         );
+    }
+
+    #[test]
+    fn test_fulltext_scored_message_roundtrip() {
+        for msg in [
+            Message::FulltextSearchScoredRequest(Bytes::from_static(b"request")),
+            Message::FulltextSearchScoredResponse(Bytes::from_static(b"response")),
+        ] {
+            let msg_type = msg.msg_type();
+            let mut buf = BytesMut::new();
+            msg.encode(&mut buf).unwrap();
+            let decoded = Message::decode(msg_type, &mut buf.freeze()).unwrap();
+            assert_eq!(decoded, msg);
+        }
     }
 
     #[test]

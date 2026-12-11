@@ -282,45 +282,26 @@ impl DdlPath {
                 node_map,
                 relay,
             } => {
-                let committed = match execute_via_raft(raft, &op).await {
+                let resolve = |leader_node_id: u64| {
+                    node_map
+                        .read()
+                        .expect("node_map lock poisoned")
+                        .get(&leader_node_id)
+                        .copied()
+                };
+                let committed = match route_ddl_to_leader(raft, &op, resolve).await {
                     // Leader applied the DDL (client_write awaits leader apply),
                     // so read-your-writes already holds on this node.
-                    Ok(_committed_index) => Ok(()),
-                    Err(ClusterError::NotLeader {
-                        leader_id: Some(leader_node_id),
-                    }) => {
-                        // Resolve the Raft NodeId to a PeerManager UUID.
-                        let leader_uuid = node_map
-                            .read()
-                            .expect("node_map lock poisoned")
-                            .get(&leader_node_id)
-                            .copied();
-
-                        match leader_uuid {
-                            // Forward to the leader; `forward_ddl_to_leader` waits
-                            // for THIS node to apply before returning, so the
-                            // client sees its own write on this follower.
-                            Some(uuid) => {
-                                forward_ddl_to_leader(Some(raft), peer_manager, uuid, &op)
-                                    .await
-                                    .map(|_committed| ())
-                            }
-                            None => {
-                                // Leader UUID unknown — cannot forward.
-                                Err(ClusterError::Internal(format!(
-                                    "DDL forwarding failed: leader node_id={leader_node_id} \
-                                     not found in node map"
-                                )))
-                            }
-                        }
+                    Ok(DdlRoute::Committed(_index)) => Ok(()),
+                    // Forward to the leader; `forward_ddl_to_leader` waits for
+                    // THIS node to apply before returning, so the client sees
+                    // its own write on this follower.
+                    Ok(DdlRoute::Forward(uuid)) => {
+                        forward_ddl_to_leader(Some(raft), peer_manager, uuid, &op)
+                            .await
+                            .map(|_committed| ())
                     }
-                    Err(ClusterError::NotLeader { leader_id: None }) => {
-                        // Leader not yet elected — tell the client to retry.
-                        Err(ClusterError::Internal(
-                            "DDL forwarding failed: no Raft leader elected yet".into(),
-                        ))
-                    }
-                    Err(other) => Err(other),
+                    Err(e) => Err(e),
                 };
                 // Committed in THIS data center — that is the client's write.
                 // The other DCs are told afterwards, one copy each, and only a
@@ -968,13 +949,19 @@ const DDL_AGREEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const DDL_AGREEMENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Wait until every voter in the current membership has replicated (appended)
-/// up to `committed_index`. Returns either when everyone catches up or when
-/// [`DDL_AGREEMENT_TIMEOUT`] expires (caller logs the partial agreement and
-/// proceeds — the eventual-consistency guarantee still holds). Deterministic
-/// same-node read-your-writes is handled separately by [`wait_for_local_apply`]
-/// on a forwarding follower; this barrier only drives cross-node replication.
-async fn wait_for_replication_to_catch_up(raft: &FerrosRaft, committed_index: u64) {
-    let deadline = tokio::time::Instant::now() + DDL_AGREEMENT_TIMEOUT;
+/// up to `committed_index`. Returns either when everyone catches up or at
+/// `deadline` (it logs the partial agreement and proceeds — the
+/// eventual-consistency guarantee still holds). Deterministic same-node
+/// read-your-writes is handled separately by [`wait_for_local_apply`] on a
+/// forwarding follower; this barrier only drives cross-node replication.
+///
+/// `deadline` is the DDL's own budget, shared with the proposal that came
+/// before it (see [`execute_via_raft`]), never a fresh one.
+async fn wait_for_replication_to_catch_up(
+    raft: &FerrosRaft,
+    committed_index: u64,
+    deadline: tokio::time::Instant,
+) {
     loop {
         let metrics = raft.metrics().borrow().clone();
         let local_id = metrics.id;
@@ -1088,7 +1075,7 @@ pub async fn wait_for_local_apply(
 /// Propose a DDL operation through Raft consensus.
 ///
 /// On success the state machine has applied the command on all live nodes
-/// (subject to [`DDL_AGREEMENT_TIMEOUT`]).
+/// (subject to `DDL_AGREEMENT_TIMEOUT`).
 ///
 /// On `ForwardToLeader` the caller receives [`ClusterError::NotLeader`] with
 /// the leader hint. The [`DdlPath::Cluster`] arm in `execute()` catches this
@@ -1098,6 +1085,73 @@ pub async fn wait_for_local_apply(
 /// On an apply that was committed but refused on the applying node (the state
 /// machine folds a storage failure into `RaftResponse::Error`), this returns an
 /// error: a DROP that did not take effect must not be reported as success.
+/// Where a DDL went once a Raft leader was found for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DdlRoute {
+    /// This node led and committed it at this log index.
+    Committed(u64),
+    /// Another node leads; forward the DDL to this host.
+    Forward(Uuid),
+}
+
+/// Smallest wait for a Raft leader a DDL gets before it fails: the same bound
+/// as every other wait on the DDL path.
+const DDL_LEADER_WAIT_FLOOR: std::time::Duration = DDL_AGREEMENT_TIMEOUT;
+
+/// How long a DDL waits for a Raft leader: `DDL_LEADER_WAIT_FLOOR`, or two
+/// election timeouts (a lapsed lease plus one election) when the configured
+/// elections are slower than that.
+pub fn ddl_leader_wait(raft: &FerrosRaft) -> std::time::Duration {
+    let two_elections =
+        std::time::Duration::from_millis(raft.config().election_timeout_max.saturating_mul(2));
+    DDL_LEADER_WAIT_FLOOR.max(two_elections)
+}
+
+/// Propose `op` on this node, or find the leader to forward it to, waiting a
+/// bounded time ([`ddl_leader_wait`]) for a leader to be elected.
+///
+/// Only refusals that prove nothing was proposed are retried: this node is not
+/// the leader and either no leader is elected yet (an election is in progress,
+/// as when a fault schedule pauses a node) or the named leader's host id is not
+/// in `resolve` yet. Those used to fail the DDL at once with "DDL forwarding
+/// failed: no Raft leader elected yet" (t_79b85264). A proposal that reached a
+/// leader is never retried here: its failure (for example
+/// [`ClusterError::DdlProposalNotAgreed`]) is returned as is. When no leader
+/// appears within the bound the DDL fails with an error naming DDL forwarding.
+pub async fn route_ddl_to_leader(
+    raft: &FerrosRaft,
+    op: &DdlOperation,
+    resolve: impl Fn(u64) -> Option<Uuid>,
+) -> Result<DdlRoute> {
+    let retry = crate::raft_forward::LeaderRetry::within(
+        ddl_leader_wait(raft),
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(500),
+    );
+    let attempt = || async {
+        match execute_via_raft(raft, op).await {
+            Ok(index) => Ok(DdlRoute::Committed(index)),
+            Err(ClusterError::NotLeader {
+                leader_id: Some(leader),
+            }) => resolve(leader)
+                .map(DdlRoute::Forward)
+                // The leader's host id is not known here yet: nothing was
+                // proposed, so this is retried like a missing leader.
+                .ok_or(ClusterError::NotLeader {
+                    leader_id: Some(leader),
+                }),
+            Err(other) => Err(other),
+        }
+    };
+    crate::raft_forward::retry_while_leaderless(
+        &format!("DDL forwarding failed for {}", ddl_op_target(op)),
+        retry,
+        |e| matches!(e, ClusterError::NotLeader { .. }),
+        attempt,
+    )
+    .await
+}
+
 #[doc(hidden)]
 pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u64> {
     // Name the statement for the failure path before the op is consumed: a DDL
@@ -1118,8 +1172,16 @@ pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u6
     // this one was the exception. Expiring that bound is the evidence that the
     // proposal path can hang — it is never a reason to widen the bound, and the
     // client's own deadline is not touched by this fix.
+    //
+    // ONE budget covers the proposal AND the replication barrier after it
+    // (t_2561f3bb). Each used to get its own `DDL_AGREEMENT_TIMEOUT`, so a slow
+    // commit followed by a lagging voter held a forwarded DDL's leader for up to
+    // 10 s — the very Data lane deadline the forwarding node waits on — and a
+    // DDL that committed reached its client as a lane timeout. Regression:
+    // `tests/ddl_proposal_bounded.rs::a_slow_commit_and_a_lagging_voter_share_one_ddl_budget`.
     let started = std::time::Instant::now();
-    let write = tokio::time::timeout(DDL_AGREEMENT_TIMEOUT, raft.client_write(cmd)).await;
+    let deadline = tokio::time::Instant::now() + DDL_AGREEMENT_TIMEOUT;
+    let write = tokio::time::timeout_at(deadline, raft.client_write(cmd)).await;
 
     match write {
         // The bound expired: the proposal is unconfirmed. Fail loud and
@@ -1165,7 +1227,7 @@ pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u6
             // entry to apply. Deterministic same-node read-your-writes for a
             // forwarding follower is handled by `wait_for_local_apply` once the
             // forward path returns the committed index (below).
-            wait_for_replication_to_catch_up(raft, resp.log_id.index).await;
+            wait_for_replication_to_catch_up(raft, resp.log_id.index, deadline).await;
             Ok(resp.log_id.index)
         }
         Ok(Err(raft_err)) => {
@@ -1216,6 +1278,17 @@ impl ClusterDdlForwardHandler {
     }
 }
 
+/// Every refusal below is answered, never dropped.
+///
+/// The forwarder waits on this reply under its Data lane deadline (10 s). A
+/// handler that logged a failure and returned no reply left the forwarder's
+/// client to receive `net: timeout: Data lane timeout` at that deadline, with
+/// the leader's real reason only in the leader's log (ferrosa-memory-private
+/// #287). Each failure is a [`HandlerOutcome::Fail`] instead, so the forwarder
+/// fails when the leader does and its client is told why. Regression:
+/// `tests/ddl_forward_failure_reply.rs`.
+///
+/// [`HandlerOutcome::Fail`]: ferrosa_net::rpc::HandlerOutcome::Fail
 #[async_trait::async_trait]
 impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
     async fn handle(
@@ -1223,9 +1296,28 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
         from: ferrosa_net::rpc::handler::PeerId,
         msg: Message,
     ) -> Option<Message> {
+        self.handle_outcome(from, msg).await.into_reply()
+    }
+
+    async fn handle_outcome(
+        &self,
+        from: ferrosa_net::rpc::handler::PeerId,
+        msg: Message,
+    ) -> ferrosa_net::rpc::HandlerOutcome {
+        use ferrosa_net::rpc::error_reply::RemoteFailureKind;
+        use ferrosa_net::rpc::HandlerOutcome;
+
         let body = match msg {
             Message::PairDdlForward(b) => b,
-            _ => return None,
+            other => {
+                return HandlerOutcome::fail(
+                    RemoteFailureKind::RequestDecodeFailed,
+                    format!(
+                        "the DDL forward handler received {:?}, not PairDdlForward",
+                        other.msg_type()
+                    ),
+                )
+            }
         };
 
         // Try decoding as raw DdlOperation first (cluster-mode forward path).
@@ -1234,15 +1326,20 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
         // use the same PairDdlForward message type.
         let op = match DdlOperation::from_bytes(&body) {
             Ok(op) => op,
-            Err(_) => match crate::pair::ddl::DdlEnvelope::from_bytes(&body) {
-                Ok(envelope) => envelope.op,
-                Err(e) => {
-                    tracing::error!(
+            Err(_) => {
+                match crate::pair::ddl::DdlEnvelope::from_bytes(&body) {
+                    Ok(envelope) => envelope.op,
+                    Err(e) => {
+                        tracing::error!(
                         "ClusterDdlForwardHandler: failed to decode as DdlOperation or DdlEnvelope: {e}"
                     );
-                    return None;
+                        return HandlerOutcome::fail(
+                        RemoteFailureKind::RequestDecodeFailed,
+                        format!("forwarded DDL decodes as neither DdlOperation nor DdlEnvelope: {e}"),
+                    );
+                    }
                 }
-            },
+            }
         };
 
         match execute_via_raft(&self.raft, &op).await {
@@ -1356,7 +1453,7 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
                 }
                 // Ack carries the committed log index so the forwarding
                 // follower can wait for its own apply (read-your-writes).
-                Some(Message::PairDdlAck(Bytes::copy_from_slice(
+                HandlerOutcome::Reply(Message::PairDdlAck(Bytes::copy_from_slice(
                     &committed_index.to_be_bytes(),
                 )))
             }
@@ -1377,16 +1474,23 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
                         {
                             // Relay the leader's committed index back to the
                             // original forwarder so it can wait for its own apply.
-                            Ok(committed) => Some(Message::PairDdlAck(Bytes::copy_from_slice(
-                                &committed.to_be_bytes(),
-                            ))),
+                            Ok(committed) => HandlerOutcome::Reply(Message::PairDdlAck(
+                                Bytes::copy_from_slice(&committed.to_be_bytes()),
+                            )),
                             Err(e) => {
                                 tracing::error!(
                                     leader_node_id,
                                     leader_uuid = %uuid,
                                     "ClusterDdlForwardHandler: forward to leader failed: {e}"
                                 );
-                                None
+                                HandlerOutcome::fail(
+                                    RemoteFailureKind::HandlerFailed,
+                                    format!(
+                                        "{}: this node is not the Raft leader and relaying it \
+                                         to leader {uuid} failed: {e}",
+                                        ddl_op_target(&op)
+                                    ),
+                                )
                             }
                         }
                     }
@@ -1395,14 +1499,22 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
                             leader_node_id,
                             "ClusterDdlForwardHandler: leader node_id missing from node_map"
                         );
-                        None
+                        HandlerOutcome::fail(
+                            RemoteFailureKind::NotReady,
+                            format!(
+                                "{}: this node is not the Raft leader and does not know the \
+                                 host of leader node {leader_node_id} yet; nothing was proposed, \
+                                 retry",
+                                ddl_op_target(&op)
+                            ),
+                        )
                     }
                 }
             }
             Err(e) if is_election_window_rejection(&e) => {
                 // This node stepped down and no successor is elected yet:
-                // expected for a moment around every leader change. The
-                // forwarder sees no ack and retries (t_0b4e9b99).
+                // expected for a moment around every leader change. Nothing was
+                // proposed, so the forwarder is told it may retry (t_0b4e9b99).
                 tracing::warn!(
                     from_host = %from.0,
                     from_addr = %from.1,
@@ -1411,7 +1523,14 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
                      (this node is no longer leader and no leader is known yet); the forwarder \
                      must retry: {e}"
                 );
-                None
+                HandlerOutcome::fail(
+                    RemoteFailureKind::NotReady,
+                    format!(
+                        "{}: refused during a Raft leader election; nothing was proposed, \
+                         retry: {e}",
+                        ddl_op_target(&op)
+                    ),
+                )
             }
             Err(e) => {
                 tracing::error!(
@@ -1419,7 +1538,7 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
                     op = ddl_op_kind(&op),
                     "ClusterDdlForwardHandler: execute_via_raft failed: {e}"
                 );
-                None
+                HandlerOutcome::fail(RemoteFailureKind::HandlerFailed, e.to_string())
             }
         }
     }
@@ -1468,17 +1587,28 @@ impl ferrosa_net::rpc::handler::RpcHandler for LazyClusterDdlForwardHandler {
         from: ferrosa_net::rpc::handler::PeerId,
         msg: Message,
     ) -> Option<Message> {
+        self.handle_outcome(from, msg).await.into_reply()
+    }
+
+    async fn handle_outcome(
+        &self,
+        from: ferrosa_net::rpc::handler::PeerId,
+        msg: Message,
+    ) -> ferrosa_net::rpc::HandlerOutcome {
         let Some(raft) = self.raft.get().await else {
             tracing::error!(
                 from_host = %from.0,
                 "refused a forwarded DDL: this node is in cluster mode but its Raft \
-                 instance never started; nothing was applied, the forwarder gets no ack \
-                 and must retry"
+                 instance never started; nothing was applied, the forwarder is told to retry"
             );
-            return None;
+            return ferrosa_net::rpc::HandlerOutcome::fail(
+                ferrosa_net::rpc::error_reply::RemoteFailureKind::NotReady,
+                "this node is in cluster mode but its Raft instance has not started; \
+                 nothing was applied, retry",
+            );
         };
         ClusterDdlForwardHandler::new(raft, self.peer_manager.clone(), self.node_map.clone())
-            .handle(from, msg)
+            .handle_outcome(from, msg)
             .await
     }
 }

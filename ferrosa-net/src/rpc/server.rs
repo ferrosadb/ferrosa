@@ -2109,4 +2109,223 @@ mod tests {
             }
         }
     }
+
+    /// t_0a6633c5: a peer that keeps its TCP connection open but stops
+    /// READING. Nothing closes, so the alive watcher never fires; the only
+    /// evidence is that writes stop draining. These tests drive the real
+    /// client (and lane actor) over an in-memory relay that forwards the
+    /// client's bytes until told to stop, then never reads again, on tokio's
+    /// paused clock: a send that is never bounded hangs the test until
+    /// `SILENCE`, so a missing deadline fails instead of passing by luck.
+    mod stalled_peer {
+        use super::*;
+        use crate::lane_actor::{spawn_lane_actor, ActorReconnectContext, LaneStatusReport};
+        use crate::reconnect::LaneState;
+        use crate::rpc::client::RpcClient;
+        use crate::task_pool::TaskPool;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const SILENCE: Duration = Duration::from_secs(600);
+        /// Far more frames than the client's write queue (256) plus what a
+        /// 4 KiB pipe holds, so some sends must wait for the writer.
+        const FLOOD: u64 = 1024;
+
+        fn peer_addr() -> std::net::SocketAddr {
+            "127.0.0.1:7998".parse().unwrap()
+        }
+
+        fn ping(nonce: u64) -> Message {
+            Message::Ping { nonce, sent_at: 0 }
+        }
+
+        struct Pong;
+
+        #[async_trait::async_trait]
+        impl RpcHandler for Pong {
+            async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+                match msg {
+                    Message::Ping { nonce, .. } => Some(Message::Pong {
+                        nonce,
+                        ping_recv_at: 0,
+                        sent_at: 0,
+                    }),
+                    _ => None,
+                }
+            }
+        }
+
+        /// Serve one connection whose client-to-server bytes pass through a
+        /// relay that stops reading for good once `stop` is set. The relay
+        /// keeps both halves open, so the client sees no close, only a pipe
+        /// that no longer drains.
+        fn serve_until_stopped(stop: Arc<AtomicBool>) -> tokio::io::DuplexStream {
+            let registry = Arc::new(HandlerRegistry::new());
+            registry.register(MsgType::Ping, Arc::new(Pong));
+            let server = Arc::new(RpcServer::new(
+                NetConfig::default(),
+                uuid::Uuid::new_v4(),
+                registry,
+            ));
+            let (relay_server_end, server_io) = tokio::io::duplex(1 << 20);
+            tokio::spawn(async move {
+                if let Err(e) = server.handle_connection(server_io, peer_addr()).await {
+                    tracing::error!(%e, "stalled-peer test server ended with an error");
+                }
+            });
+            let (client_io, relay_client_end) = tokio::io::duplex(4096);
+            let (mut from_client, mut to_client) = tokio::io::split(relay_client_end);
+            let (mut from_server, mut to_server) = tokio::io::split(relay_server_end);
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 512];
+                loop {
+                    if stop.load(Ordering::SeqCst) {
+                        // Hold every half open and never read again.
+                        let _open = (&mut from_client, &mut to_server);
+                        futures::future::pending::<()>().await;
+                    }
+                    let n = match from_client.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    // A read already pending when `stop` flipped is dropped,
+                    // not forwarded: from then on the peer delivers nothing.
+                    if stop.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if to_server.write_all(&chunk[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                if let Err(e) = tokio::io::copy(&mut from_server, &mut to_client).await {
+                    tracing::debug!(%e, "stalled-peer relay server->client copy ended");
+                }
+            });
+            client_io
+        }
+
+        async fn stalled_client() -> (RpcClient, Arc<AtomicBool>) {
+            let stop = Arc::new(AtomicBool::new(false));
+            let client = RpcClient::connect_over_stream(
+                Arc::new(NetConfig::default()),
+                uuid::Uuid::new_v4(),
+                peer_addr(),
+                serve_until_stopped(Arc::clone(&stop)),
+            )
+            .await
+            .unwrap();
+            (client, stop)
+        }
+
+        /// RED before the fix: the response timeout started only AFTER the
+        /// frame was queued for the writer, and the writer had no deadline,
+        /// so once the pipe and the 256-frame queue filled every further
+        /// send waited forever in `tx.send` and the join below hit SILENCE.
+        #[tokio::test(start_paused = true)]
+        async fn a_send_to_a_peer_that_stopped_reading_fails_within_its_budget() {
+            let (client, stop) = stalled_client().await;
+            let pong = client
+                .send_with_timeout(ping(0), Lane::Data, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(
+                matches!(pong, Message::Pong { nonce: 0, .. }),
+                "positive control: the peer answers while it reads, got {pong:?}"
+            );
+
+            stop.store(true, Ordering::SeqCst);
+            let stalls_before = crate::metrics::rpc_write_stalls(Lane::Data);
+            let budget = Duration::from_millis(500);
+            let started = tokio::time::Instant::now();
+            let sends =
+                (1..=FLOOD).map(|nonce| client.send_with_timeout(ping(nonce), Lane::Data, budget));
+            let results = tokio::time::timeout(SILENCE, futures::future::join_all(sends))
+                .await
+                .expect("a send to a peer that stopped reading outlived its own budget");
+
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed <= budget + Duration::from_millis(50),
+                "every send must end within its budget, took {elapsed:?}"
+            );
+            for (nonce, result) in (1..=FLOOD).zip(&results) {
+                assert!(
+                    matches!(result, Err(NetError::Timeout(_))),
+                    "nonce {nonce}: expected a timeout, got {result:?}"
+                );
+            }
+            assert_eq!(
+                client.pending_len(),
+                0,
+                "a timed-out send leaked its stream slot"
+            );
+            assert!(
+                crate::metrics::rpc_write_stalls(Lane::Data) > stalls_before,
+                "a send that never reached the wire must be counted as a write stall"
+            );
+        }
+
+        /// Lane-level REGRESSION GUARD, not the red: measured green before
+        /// the client fix too. The lane's own stream window keeps fewer
+        /// frames in flight than the client's write queue holds, so the probe
+        /// still reaches the queue, times out, and condemns the lane. It pins
+        /// the end-to-end contract (a stalled peer is condemned and redialed
+        /// with no restart) and that every request on it completes.
+        #[tokio::test(start_paused = true)]
+        async fn a_lane_whose_peer_stopped_reading_is_condemned_without_a_restart() {
+            let (client, stop) = stalled_client().await;
+            let lane = spawn_lane_actor(Lane::Data, LaneState::Connected(Box::new(client)), |h| {
+                ActorReconnectContext {
+                    lane: Lane::Data,
+                    config: Arc::new(NetConfig::default()),
+                    local_host_id: uuid::Uuid::new_v4(),
+                    peer_host: peer_addr().to_string(),
+                    tls_connector: None,
+                    cancelled: h.cancel_token(),
+                    handle: h,
+                    task_pool: TaskPool::current("test-stalled-lane"),
+                }
+            });
+            let pong = lane.send(ping(0), None).await.unwrap();
+            assert!(matches!(pong, Message::Pong { nonce: 0, .. }), "{pong:?}");
+
+            stop.store(true, Ordering::SeqCst);
+            let flood: Vec<_> = (1..=FLOOD)
+                .map(|nonce| {
+                    let lane = lane.clone();
+                    tokio::spawn(async move {
+                        lane.send(ping(nonce), Some(Duration::from_millis(500)))
+                            .await
+                    })
+                })
+                .collect();
+
+            let deadline = tokio::time::Instant::now() + SILENCE;
+            loop {
+                let status = lane.query_status().await.unwrap();
+                if status != LaneStatusReport::Connected {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the lane stayed Connected to a peer that stopped reading"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+
+            for request in flood {
+                let result = tokio::time::timeout(SILENCE, request)
+                    .await
+                    .expect("a request on the condemned lane never completed")
+                    .unwrap();
+                assert!(
+                    result.is_err(),
+                    "nothing can succeed on a stalled peer: {result:?}"
+                );
+            }
+            lane.shutdown().await;
+        }
+    }
 }

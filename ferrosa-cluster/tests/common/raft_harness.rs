@@ -112,6 +112,21 @@ struct NodeRegistryInner {
     /// Node IDs that are isolated entirely — both inbound (delivery to
     /// the node) and outbound (calls from the node) error out.
     isolated: BTreeSet<u64>,
+    /// Nodes whose outbound (pre)vote requests fail as `Unreachable`. Every
+    /// other RPC from them (append-entries replies, TimeoutNow acks) still
+    /// flows, so such a node can accept a leadership transfer but can never
+    /// win the election that follows it.
+    vote_blocked: BTreeSet<u64>,
+    /// Nodes whose (pre)vote requests are DELIVERED, but whose replies are
+    /// lost: voters see the candidate's term (and may grant it, deposing the
+    /// leader), yet the candidate never learns it won.
+    vote_replies_lost: BTreeSet<u64>,
+    /// Nodes whose (pre)vote requests fail until a TimeoutNow reaches them:
+    /// they cannot win an election on their own, only one a leadership
+    /// transfer hands them.
+    votes_blocked_until_timeout_now: BTreeSet<u64>,
+    /// TimeoutNow (leadership-transfer) directives delivered, per target.
+    timeout_now_delivered: HashMap<u64, usize>,
     /// Every snapshot a node started delivering (first chunk handed to the
     /// target's dispatcher), in order. Lets a test assert how many snapshots a
     /// leader sent and which index each one carried.
@@ -179,10 +194,67 @@ impl NodeRegistry {
         g.isolated.insert(node_id);
     }
 
+    fn rejoin(&self, node_id: u64) {
+        let mut g = self.inner.lock().expect("registry lock");
+        g.isolated.remove(&node_id);
+    }
+
     fn heal_all(&self) {
         let mut g = self.inner.lock().expect("registry lock");
         g.partitions.clear();
         g.isolated.clear();
+        g.vote_blocked.clear();
+        g.vote_replies_lost.clear();
+        g.votes_blocked_until_timeout_now.clear();
+    }
+
+    fn set_votes_blocked_until_timeout_now(&self, node_id: u64) {
+        let mut g = self.inner.lock().expect("registry lock");
+        g.votes_blocked_until_timeout_now.insert(node_id);
+    }
+
+    /// A TimeoutNow is about to reach `target`: its votes flow from now on.
+    fn release_votes_on_timeout_now(&self, target: u64) {
+        let mut g = self.inner.lock().expect("registry lock");
+        g.votes_blocked_until_timeout_now.remove(&target);
+    }
+
+    fn set_vote_replies_lost(&self, node_id: u64, lost: bool) {
+        let mut g = self.inner.lock().expect("registry lock");
+        if lost {
+            g.vote_replies_lost.insert(node_id);
+        } else {
+            g.vote_replies_lost.remove(&node_id);
+        }
+    }
+
+    fn vote_replies_lost(&self, from: u64) -> bool {
+        let g = self.inner.lock().expect("registry lock");
+        g.vote_replies_lost.contains(&from)
+    }
+
+    fn set_votes_blocked(&self, node_id: u64, blocked: bool) {
+        let mut g = self.inner.lock().expect("registry lock");
+        if blocked {
+            g.vote_blocked.insert(node_id);
+        } else {
+            g.vote_blocked.remove(&node_id);
+        }
+    }
+
+    fn record_timeout_now(&self, target: u64) {
+        let mut g = self.inner.lock().expect("registry lock");
+        *g.timeout_now_delivered.entry(target).or_default() += 1;
+    }
+
+    fn timeout_now_delivered(&self, target: u64) -> usize {
+        let g = self.inner.lock().expect("registry lock");
+        g.timeout_now_delivered.get(&target).copied().unwrap_or(0)
+    }
+
+    fn votes_blocked(&self, from: u64) -> bool {
+        let g = self.inner.lock().expect("registry lock");
+        g.vote_blocked.contains(&from) || g.votes_blocked_until_timeout_now.contains(&from)
     }
 
     fn record_snapshot_send(&self, send: SnapshotSend) {
@@ -310,6 +382,9 @@ impl RaftNetwork<FerrosRaftConfig> for InProcessNetwork {
         if self.registry.is_partitioned(self.self_node_id, self.target) {
             return Err(self.unreachable("partition"));
         }
+        if self.registry.votes_blocked(self.self_node_id) {
+            return Err(self.unreachable("vote requests blocked"));
+        }
         let sender = self
             .registry
             .sender(self.target)
@@ -319,8 +394,13 @@ impl RaftNetwork<FerrosRaftConfig> for InProcessNetwork {
             .send(RpcEnvelope::Vote { rpc, reply: tx })
             .await
             .map_err(|_| self.unreachable("receiver dropped"))?;
-        rx.await
-            .map_err(|_| RPCError::Network(NetworkError::new(&ChannelClosed("vote reply"))))
+        let reply = rx
+            .await
+            .map_err(|_| RPCError::Network(NetworkError::new(&ChannelClosed("vote reply"))))?;
+        if self.registry.vote_replies_lost(self.self_node_id) {
+            return Err(self.unreachable("vote reply lost"));
+        }
+        Ok(reply)
     }
 
     /// W4.14 — leadership-transfer directive.  Routes through the
@@ -338,11 +418,13 @@ impl RaftNetwork<FerrosRaftConfig> for InProcessNetwork {
             .registry
             .sender(self.target)
             .ok_or_else(|| self.unreachable("no registered receiver"))?;
+        self.registry.release_votes_on_timeout_now(self.target);
         let (tx, rx) = oneshot::channel();
         sender
             .send(RpcEnvelope::TimeoutNow { rpc, reply: tx })
             .await
             .map_err(|_| self.unreachable("receiver dropped"))?;
+        self.registry.record_timeout_now(self.target);
         rx.await
             .map_err(|_| RPCError::Network(NetworkError::new(&ChannelClosed("timeout_now reply"))))
     }
@@ -725,10 +807,54 @@ impl TestCluster {
         // Hold the slot through the election (the oversubscription-sensitive
         // window), then release it. Bounded so a cluster that intentionally does
         // not elect a leader still returns; the test proceeds exactly as before.
-        let _ = cluster.wait_for_leader(Duration::from_secs(10)).await;
+        if cluster
+            .wait_for_leader(Duration::from_secs(10))
+            .await
+            .is_some()
+        {
+            // Only node 1 was initialized: the others report `Learner` (openraft's
+            // state for an uninitialized node) until the leader's membership entry
+            // reaches them. A test that picks "a follower" right after the election
+            // could pick one that does not yet know it votes, and it would never
+            // campaign (t_90757fd0). Every node must see itself as a voter first.
+            cluster
+                .wait_for_every_node_to_vote(Duration::from_secs(10))
+                .await;
+        }
         drop(slot);
 
         cluster
+    }
+
+    /// Wait until every bootstrap node's own metrics show it as a voter in a
+    /// non-Learner state. Panics on timeout: a node that never learns its
+    /// membership is a broken cluster, not a slow one.
+    async fn wait_for_every_node_to_vote(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let pending: Vec<(u64, openraft::ServerState)> = self
+                .nodes
+                .iter()
+                .filter_map(|n| {
+                    let m = n.raft.metrics().borrow().clone();
+                    let votes = m
+                        .membership_config
+                        .membership()
+                        .voter_ids()
+                        .any(|id| id == n.node_id)
+                        && m.state != openraft::ServerState::Learner;
+                    (!votes).then_some((n.node_id, m.state))
+                })
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bootstrap nodes never learned they vote within {timeout:?}: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Spin up a new `TestNode` with the given `node_id`, register its
@@ -878,9 +1004,15 @@ impl TestCluster {
             .iter()
             .map(|n| n.raft.metrics().borrow().current_term)
             .collect();
-        let leader_node = self.nodes.iter().find(|n| n.node_id == leader)?;
-        let is_leader = leader_node.raft.metrics().borrow().state == openraft::ServerState::Leader;
-        (terms.len() == 1 && is_leader).then_some(leader)
+        // Bootstrap voters may agree on a leader added after bootstrap. Resolve
+        // that node through the same full-node lookup used by membership tests.
+        let leader_raft = self.raft_for_node_id(leader)?;
+        let rx = leader_raft.metrics();
+        let leader_metrics = rx.borrow();
+        (terms.len() == 1
+            && terms.contains(&leader_metrics.current_term)
+            && leader_metrics.state == openraft::ServerState::Leader)
+            .then_some(leader)
     }
 
     /// Undo [`Self::pin_leadership`]: tick-driven elections run again on every node.
@@ -1051,7 +1183,43 @@ impl TestCluster {
         self.registry.isolate(node_id);
     }
 
-    /// Heal every recorded partition / isolation.
+    /// End [`Self::isolate_by_node_id`] for ONE node, leaving every other
+    /// isolation in place. This is how a test makes a commit slow: isolate every
+    /// follower, propose, then let one back in at the moment the commit should
+    /// happen. openraft gives up on an append after `replication_lag_timeout`
+    /// (500 ms here), so a delayed network would never deliver the entry at all;
+    /// an isolation that ends does.
+    pub fn rejoin_by_node_id(&self, node_id: u64) {
+        self.registry.rejoin(node_id);
+    }
+
+    /// Make every (pre)vote request `node_id` sends fail, or let them through
+    /// again. The node still accepts a leadership transfer, so this is how a
+    /// test makes the transfer target's election fail on purpose.
+    pub fn block_votes_from(&self, node_id: u64, blocked: bool) {
+        self.registry.set_votes_blocked(node_id, blocked);
+    }
+
+    /// Fail every (pre)vote request `node_id` sends until a leadership transfer
+    /// (TimeoutNow) reaches it. It cannot win an election on its own, only one
+    /// a transfer hands it.
+    pub fn block_votes_until_transferred_to(&self, node_id: u64) {
+        self.registry.set_votes_blocked_until_timeout_now(node_id);
+    }
+
+    /// Deliver `node_id`'s (pre)vote requests but lose every reply, or stop
+    /// losing them. The voters see (and may grant) its candidacy, deposing the
+    /// leader, but the candidate itself never wins.
+    pub fn lose_vote_replies_to(&self, node_id: u64, lost: bool) {
+        self.registry.set_vote_replies_lost(node_id, lost);
+    }
+
+    /// How many leadership-transfer (TimeoutNow) directives reached `target`.
+    pub fn timeout_now_delivered(&self, target: u64) -> usize {
+        self.registry.timeout_now_delivered(target)
+    }
+
+    /// Heal every recorded partition / isolation, and every vote block.
     pub fn heal(&self) {
         self.registry.heal_all();
     }

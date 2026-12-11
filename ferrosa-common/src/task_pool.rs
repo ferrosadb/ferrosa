@@ -1,3 +1,7 @@
+//! Last revised: 2026-12-03
+//! Last changed: Publish immutable admission snapshots for lock-free registered-name lookup.
+//! Correctness: One semaphore per name; bounded jobs retain permits through completion.
+//!
 //! Explicit spawn targets for subsystem-owned work, with bounded admission
 //! for blocking jobs.
 //!
@@ -272,7 +276,8 @@ pub fn configure_blocking_capacity(
             requested: capacity.get(),
         });
     }
-    registry.insert(name, Arc::new(Admission::new(name, capacity)));
+    registry.insert(name, Box::leak(Box::new(Admission::new(name, capacity))));
+    admission_snapshot().store(Arc::new(registry.clone()));
     Ok(())
 }
 
@@ -390,29 +395,98 @@ fn env_lookup(var: &str) -> Option<String> {
     }
 }
 
-type Registry = Mutex<HashMap<&'static str, Arc<Admission>>>;
+#[cfg(feature = "sync-probe")]
+static REGISTRY_ACQUIRED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "sync-probe")]
+static REGISTRY_CONTENDED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "sync-probe")]
+static REGISTRY_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
-fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<&'static str, Arc<Admission>>> {
+/// Admission-registry lock observations for an explicitly instrumented build.
+/// Does not count semaphore, runtime, cache or storage synchronization.
+#[cfg(feature = "sync-probe")]
+#[derive(Debug, Clone, Copy)]
+pub struct RegistryLockStats {
+    /// Successful cold-registry mutex acquisitions.
+    pub acquisitions: u64,
+    /// Acquisitions whose initial try_lock found another holder.
+    pub contended: u64,
+    /// Total time to acquire, including measurement and uncontended overhead.
+    pub acquire_ns: u64,
+}
+
+/// Read counters without acquiring the registry writer mutex.
+#[cfg(feature = "sync-probe")]
+pub fn registry_lock_stats() -> RegistryLockStats {
+    RegistryLockStats {
+        acquisitions: REGISTRY_ACQUIRED.load(Ordering::Relaxed),
+        contended: REGISTRY_CONTENDED.load(Ordering::Relaxed),
+        acquire_ns: REGISTRY_WAIT_NS.load(Ordering::Relaxed),
+    }
+}
+
+type Admissions = HashMap<&'static str, &'static Admission>;
+type Registry = Mutex<Admissions>;
+
+fn lock_registry() -> std::sync::MutexGuard<'static, Admissions> {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     // Nothing panics while the lock is held (get/insert only; capacity is
     // resolved outside it), so poisoning is a bug worth crashing on.
-    REGISTRY
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("blocking-pool registry mutex poisoned")
+    let mutex = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    #[cfg(not(feature = "sync-probe"))]
+    {
+        mutex.lock().expect("blocking-pool registry mutex poisoned")
+    }
+    #[cfg(feature = "sync-probe")]
+    {
+        let started = std::time::Instant::now();
+        let guard = match mutex.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                REGISTRY_CONTENDED.fetch_add(1, Ordering::Relaxed);
+                mutex.lock().expect("blocking-pool registry mutex poisoned")
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                panic!("blocking-pool registry mutex poisoned")
+            }
+        };
+        REGISTRY_ACQUIRED.fetch_add(1, Ordering::Relaxed);
+        REGISTRY_WAIT_NS.fetch_add(
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        guard
+    }
 }
 
-fn admission_for(name: &'static str) -> Arc<Admission> {
-    if let Some(existing) = lock_registry().get(name) {
-        return Arc::clone(existing);
+/// Immutable map publication: registered-name reads never acquire the cold
+/// registration mutex. Only first registration/configuration clones the map;
+/// every value names the same process-lifetime Admission, so publication cannot split a budget.
+fn admission_snapshot() -> &'static arc_swap::ArcSwap<Admissions> {
+    static SNAPSHOT: OnceLock<arc_swap::ArcSwap<Admissions>> = OnceLock::new();
+    SNAPSHOT.get_or_init(|| arc_swap::ArcSwap::from_pointee(HashMap::new()))
+}
+
+fn admission_for(name: &'static str) -> &'static Admission {
+    if let Some(existing) = admission_snapshot().load().get(name) {
+        return existing;
     }
     let capacity = resolve_capacity(name, env_lookup);
     let mut registry = lock_registry();
-    let admission = registry.entry(name).or_insert_with(|| {
-        tracing::debug!(pool = name, capacity, "registered blocking pool");
-        Arc::new(Admission::new(name, capacity))
-    });
-    Arc::clone(admission)
+    // A concurrent registration may have won before we acquired the writer.
+    if let Some(existing) = registry.get(name) {
+        return existing;
+    }
+    tracing::debug!(pool = name, capacity, "registered blocking pool");
+    // Pool names and their budgets are process-lifetime registrations: neither
+    // removal nor resizing exists. Give the admission that same lifetime so
+    // lookups borrow it without bouncing a shared Arc refcount between CPUs.
+    // Exactly one allocation is retained per registered name, as in the static
+    // registry before this change; no per-request allocation or retained entry.
+    let admission: &'static Admission = Box::leak(Box::new(Admission::new(name, capacity)));
+    registry.insert(name, admission);
+    admission_snapshot().store(Arc::new(registry.clone()));
+    admission
 }
 
 /// One named pool's bound and counters.
@@ -677,6 +751,28 @@ mod tests {
             .await
             .expect("a later job must be admitted after a panic released the permit");
         assert_eq!(later.await.expect("later job"), 7);
+    }
+
+    /// Holding the registration writer must not stop an already registered
+    /// pool, including the ad-hoc handles constructed for each request.
+    #[test]
+    fn registered_admission_does_not_wait_for_the_registry_writer() {
+        const POOL: &str = "test-lock-free-registered-admission";
+        configure_blocking_capacity(POOL, nz(2)).unwrap();
+        let expected = admission_for(POOL);
+        let writer = lock_registry();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let lookup = std::thread::spawn(move || {
+            tx.send(admission_for(POOL)).unwrap();
+        });
+        let observed = rx.recv_timeout(Duration::from_secs(1));
+        // Always release/join before asserting so a failing test cannot leak
+        // a thread holding up the remainder of the test process.
+        drop(writer);
+        lookup.join().unwrap();
+        let actual = observed.expect("registered admission waited for registry writer");
+        assert!(std::ptr::eq(actual, expected));
+        assert_eq!(actual.capacity, 2);
     }
 
     #[test]

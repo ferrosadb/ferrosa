@@ -1414,6 +1414,17 @@ fn resolve_table(
     table: &TableRef,
     default_schema: &str,
 ) -> Result<crate::catalog::SharedTable, ExecError> {
+    if table.rows.is_some() {
+        // `is_general` routes every computed FROM item to the general planner; reaching
+        // here would resolve its alias as a table name.
+        return Err(ExecError::eval(
+            "XX000",
+            format!(
+                "computed FROM item \"{}\" reached the legacy planner",
+                table.table
+            ),
+        ));
+    }
     let schema = table.schema.as_deref().unwrap_or(default_schema);
     catalog
         .resolve(schema, &table.table)

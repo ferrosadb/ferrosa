@@ -1,8 +1,8 @@
 //! CQL TCP server: accepts connections and spawns per-connection tasks.
 //! Correctness: admission is bounded and rejects failed consensus with a typed,
 //! retriable error before authentication or routing work begins.
-//! Last revised: 2026-08-27
-//! Last changed: Added fail-closed admission for consensus runtime failure.
+//! Last revised: 2026-12-04
+//! Last changed: Require positive in-flight capacity for bounded connection backpressure.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -34,7 +34,8 @@ pub struct ServerConfig {
     pub max_frame_size: u32,
     /// Max concurrent in-flight requests per connection (default 128).
     /// Enforced via a semaphore in the connection handler — exceeding this
-    /// limit returns ERROR(Overloaded) to the client.
+    /// limit pauses socket input by default. STARTUP THROW_ON_OVERLOAD=1
+    /// opts into ERROR(Overloaded). Must be greater than zero.
     pub max_in_flight_per_connection: usize,
     /// Max connections from a single IP address (default 64).
     pub max_connections_per_ip: usize,
@@ -252,6 +253,11 @@ impl CqlServer {
 
     /// Start the server in the background. Returns the bound address.
     pub async fn start_background(&self) -> Result<SocketAddr, CqlError> {
+        if self.config.max_in_flight_per_connection == 0 {
+            return Err(CqlError::ServerError(
+                "max_in_flight_per_connection must be greater than zero".into(),
+            ));
+        }
         let tls_acceptor = self.build_tls_acceptor()?;
         let bind_addr = self.config.bind_addr;
         let max_connections = self.config.max_connections;
@@ -461,7 +467,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpStream;
 
-    fn setup_state() -> (Arc<SharedState>, TempDir) {
+    pub(super) fn setup_state() -> (Arc<SharedState>, TempDir) {
         let dir = TempDir::new().unwrap();
         let commit_log = CommitLogConfig {
             segment_size: 4096,
@@ -1223,3 +1229,7 @@ mod tests {
         let _ = sock_ref.keepalive();
     }
 }
+
+#[cfg(test)]
+#[path = "connection_backpressure_tests.rs"]
+mod connection_backpressure_tests;

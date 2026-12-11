@@ -66,6 +66,110 @@ pub fn classify_client_write_error(
     ProposeError::Other(err.to_string())
 }
 
+/// Error text when no Raft leader is elected. Callers that retry leaderless
+/// refusals match on it, so it is defined once.
+pub const FORWARD_NO_LEADER: &str = "raft forward: no leader currently elected";
+
+/// Error text when openraft names a leader whose host id this node does not
+/// know yet (its ring view lags the election).
+pub const FORWARD_LEADER_HOST_UNKNOWN: &str = "has no known host id";
+
+/// Bounded schedule for retrying an operation that found no Raft leader.
+#[derive(Clone, Copy, Debug)]
+pub struct LeaderRetry {
+    /// Give up (fail loud) once this instant passes.
+    pub deadline: tokio::time::Instant,
+    pub base_delay: std::time::Duration,
+    pub max_delay: std::time::Duration,
+}
+
+impl LeaderRetry {
+    /// Retry until `budget` from now, backing off `base_delay` doubling up to
+    /// `max_delay`.
+    pub fn within(
+        budget: std::time::Duration,
+        base_delay: std::time::Duration,
+        max_delay: std::time::Duration,
+    ) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + budget,
+            base_delay,
+            max_delay,
+        }
+    }
+}
+
+/// Run `attempt` until it succeeds, fails with an error `leaderless` does not
+/// accept, or `retry.deadline` passes (t_79b85264).
+///
+/// This is the one bounded wait-for-leader every leader-bound operation shares:
+/// an operation refused because no Raft leader is elected or reachable (an
+/// election is in progress) is retried rather than failed on the spot. Only
+/// refusals the caller classifies as leaderless are retried, so `attempt` must
+/// be safe to repeat after such a refusal. Logging reports edges only: the
+/// first refusal, and the recovery or the final failure. At the deadline it
+/// fails with an error that starts with `what` and says no leader took it.
+pub async fn retry_while_leaderless<T, F, Fut>(
+    what: &str,
+    retry: LeaderRetry,
+    leaderless: impl Fn(&ClusterError) -> bool,
+    mut attempt: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    assert!(
+        retry.base_delay > std::time::Duration::ZERO && retry.max_delay >= retry.base_delay,
+        "{what}: invalid leader retry schedule {retry:?}"
+    );
+    let started = tokio::time::Instant::now();
+    let mut delay = retry.base_delay;
+    let mut refusals = 0u32;
+    loop {
+        let err = match attempt().await {
+            Ok(value) => {
+                if refusals > 0 {
+                    tracing::info!(
+                        what,
+                        refusals,
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "a Raft leader took the operation; recovered from leaderless refusals"
+                    );
+                }
+                return Ok(value);
+            }
+            Err(e) if leaderless(&e) => e,
+            Err(e) => return Err(e),
+        };
+        refusals += 1;
+        if refusals == 1 {
+            tracing::warn!(
+                what,
+                error = %err,
+                "refused: no reachable Raft leader; retrying until one is elected \
+                 (logged again only on recovery or at the deadline)"
+            );
+        }
+        if tokio::time::Instant::now() + delay >= retry.deadline {
+            let waited_ms = started.elapsed().as_millis() as u64;
+            tracing::error!(
+                what,
+                refusals,
+                waited_ms,
+                error = %err,
+                "no Raft leader took the operation within its budget"
+            );
+            return Err(ClusterError::Internal(format!(
+                "{what}: no reachable Raft leader took it within its budget ({refusals} \
+                 leaderless refusals over {waited_ms}ms); last error: {err}"
+            )));
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(retry.max_delay);
+    }
+}
+
 /// Dispatch a [`ProposeError`] outcome: forward to the leader if openraft
 /// asked us to, otherwise surface a meaningful error.
 ///
@@ -91,14 +195,12 @@ where
         }) => match resolve_leader(node_id) {
             Some(uuid) => forward(uuid, cmd).await,
             None => Err(ClusterError::Internal(format!(
-                "raft forward: leader node_id={node_id} has no known host id"
+                "raft forward: leader node_id={node_id} {FORWARD_LEADER_HOST_UNKNOWN}"
             ))),
         },
         Err(ProposeError::Forward {
             leader_node_id: None,
-        }) => Err(ClusterError::Internal(
-            "raft forward: no leader currently elected".into(),
-        )),
+        }) => Err(ClusterError::Internal(FORWARD_NO_LEADER.into())),
         Err(ProposeError::Other(msg)) => Err(ClusterError::RaftError(msg)),
     }
 }

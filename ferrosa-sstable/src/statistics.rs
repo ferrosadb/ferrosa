@@ -59,6 +59,52 @@ pub struct StatsMetadata {
     pub data: Vec<u8>,
 }
 
+/// The order an SSTable's rows are stored in within each partition
+/// (t_8f93be9a). This is the SSTable's clustering-order format version.
+///
+/// | version | marker | order |
+/// |---|---|---|
+/// | 1 (legacy) | clustered table, EMPTY StatsMetadata (every ferrosa writer before t_8f93be9a) | raw clustering bytes |
+/// | 2 | [`TYPED_CLUSTERING_ORDER_MARKER`] as the StatsMetadata of a clustered table | [`ferrosa_common::ClusteringComparator`] |
+///
+/// A clustered SSTable written by Cassandra carries its real (non-empty)
+/// StatsMetadata and is in Cassandra's type order, which is the same order as
+/// version 2. Tables without clustering columns hold one row per partition and
+/// are always [`ClusteringRowOrder::Typed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusteringRowOrder {
+    /// Rows ordered by the table's clustering comparator (version 2).
+    Typed,
+    /// Rows ordered by raw clustering bytes (version 1, before t_8f93be9a).
+    LegacyBytewise,
+}
+
+/// StatsMetadata payload that marks a ferrosa-written clustered SSTable as
+/// clustering-order version 2. Before it, ferrosa wrote an EMPTY StatsMetadata
+/// for every clustered table (Cassandra-format clustered stats are not
+/// serialized yet: see [`build_simple_bti_stats_metadata`]), so the marker is
+/// unambiguous and needs no new component file.
+pub const TYPED_CLUSTERING_ORDER_MARKER: &[u8] = b"ferrosa:clustering-order:v2:typed";
+
+impl StatsMetadata {
+    /// The StatsMetadata a ferrosa writer stores for a clustered table.
+    pub fn typed_clustering_order() -> Self {
+        Self {
+            data: TYPED_CLUSTERING_ORDER_MARKER.to_vec(),
+        }
+    }
+
+    /// The clustering-order version of an SSTable with this StatsMetadata and
+    /// `header`.
+    pub fn clustering_row_order(&self, header: &SerializationHeader) -> ClusteringRowOrder {
+        if !header.clustering_types.is_empty() && self.data.is_empty() {
+            ClusteringRowOrder::LegacyBytewise
+        } else {
+            ClusteringRowOrder::Typed
+        }
+    }
+}
+
 /// Build Cassandra 5 BTI StatsMetadata for a simple primary-key table.
 ///
 /// Ferrosa only needs a small subset of Cassandra's full statistics model for

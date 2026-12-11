@@ -42,9 +42,9 @@ use ferrosa_common::timeuuid::is_synthetic_key_column;
 use ferrosa_common::{CqlType, CqlValue};
 use ferrosa_schema::{ColumnKind, Schema};
 use ferrosa_sql::{
-    ArithOp, CastTarget, Column, ColumnType, DeleteStmt, ExecError, Expr, InsertStmt, MapCatalog,
-    QueryResult, Returning, Row, ScalarItem, ScalarValue, SelectStmt, SetExpr, Statement, Term,
-    UpdateStmt, Value as SqlValue,
+    ArithOp, CastTarget, Column, ColumnType, ConflictAction, DeleteStmt, ExecError, Expr,
+    InsertStmt, MapCatalog, OnConflict, QueryResult, Returning, Row, ScalarExpr, ScalarItem,
+    ScalarValue, SelectStmt, SetExpr, Statement, Term, UpdateStmt, Value as SqlValue,
 };
 use ferrosa_storage::{Mutation, StorageEngine};
 
@@ -100,6 +100,20 @@ pub(crate) fn value_text(value: &SqlValue) -> Result<Option<String>, EncodeError
         .transpose()
 }
 
+/// [`value_text`] for a value of a column of type `col_type`: the column's text format
+/// ([`encode_value`]), so a `timestamptz` column's value carries its `+00`.
+pub(crate) fn column_value_text(
+    col_type: ColumnType,
+    value: &SqlValue,
+) -> Result<Option<String>, EncodeError> {
+    encode_value(0, col_type, value)?
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| EncodeError::from("value has no UTF-8 text form".to_string()))
+        })
+        .transpose()
+}
+
 fn render_value(value: &SqlValue) -> Result<Option<Vec<u8>>, EncodeError> {
     let text = match value {
         SqlValue::Null => return Ok(None),
@@ -130,6 +144,7 @@ fn render_value(value: &SqlValue) -> Result<Option<Vec<u8>>, EncodeError> {
         // PostgreSQL jsonb text (D26), or a typed error for a corrupt cell.
         SqlValue::Jsonb(doc) => crate::jsonb_wire::render_text(doc)?,
         SqlValue::Array(array) => render_array_text(array)?,
+        SqlValue::Interval(iv) => ferrosa_sql::format_interval(iv).into_bytes(),
         SqlValue::JsonPath(_) | SqlValue::TextArray(_) => {
             return Err(EncodeError::unsupported(
                 "result format for jsonpath and text[] values is not supported yet (T-161b)",
@@ -173,7 +188,14 @@ fn array_text_needs_quotes(text: &[u8]) -> bool {
         || text.eq_ignore_ascii_case(b"NULL")
         || text
             .iter()
-            .any(|b| matches!(b, b'{' | b'}' | b',' | b'"' | b'\\') || b.is_ascii_whitespace())
+            // `is_ascii_whitespace`'s set spelled out (space, \t, \n, \x0C, \r): the Lean
+            // extraction has no model of that method.
+            .any(|b| {
+                matches!(
+                    b,
+                    b'{' | b'}' | b',' | b'"' | b'\\' | b' ' | b'\t' | b'\n' | 0x0c | b'\r'
+                )
+            })
 }
 
 /// PostgreSQL `array_send` for a one-dimensional array: ndim, has-null flag,
@@ -435,7 +457,7 @@ impl ParamError {
 
 /// Parameter type OIDs the decoder maps. Anything else (except `0`,
 /// unspecified) is refused rather than decoded as text.
-const SUPPORTED_PARAM_OIDS: [i32; 22] = [
+const SUPPORTED_PARAM_OIDS: [i32; 24] = [
     16,
     17,
     19,
@@ -453,16 +475,20 @@ const SUPPORTED_PARAM_OIDS: [i32; 22] = [
     1083,
     1114,
     1184,
+    1186,
     1700,
     2950,
     3802,
     PARAM_OID_TEXT_ARRAY,
     PARAM_OID_JSONB_ARRAY,
+    PARAM_OID_INT8_ARRAY,
 ];
 
 /// `text[]` and `jsonb[]` parameter OIDs (`pg_array`).
 const PARAM_OID_TEXT_ARRAY: i32 = 1009;
 const PARAM_OID_JSONB_ARRAY: i32 = 3807;
+/// `int8[]` (`bigint[]`) parameter OID.
+const PARAM_OID_INT8_ARRAY: i32 = 1016;
 
 /// `json` (D11: stored as jsonb) and `jsonb` parameter OIDs.
 const PARAM_OID_JSON: i32 = 114;
@@ -504,6 +530,9 @@ pub(crate) fn decode_param_checked(
     }
     if matches!(type_oid, PARAM_OID_TEXT_ARRAY | PARAM_OID_JSONB_ARRAY) {
         return decode_param_array(format, raw);
+    }
+    if type_oid == PARAM_OID_INT8_ARRAY {
+        return decode_param_int8_array(format, raw);
     }
     if format == 1 {
         decode_param_binary(type_oid, raw)
@@ -551,6 +580,43 @@ fn decode_param_array(format: i16, raw: &[u8]) -> Result<SqlValue, ParamError> {
     std::str::from_utf8(raw)
         .map(|text| SqlValue::Text(text.to_string().into()))
         .map_err(|_| ParamError::new("22021", "array parameter is not valid UTF-8".to_string()))
+}
+
+/// `int8[]` parameter. Binary is `array_recv` with element OID 20 (another element
+/// type under OID 1016 is `42804`); text is the array literal, each element a decimal
+/// `bigint` or `NULL`.
+fn decode_param_int8_array(format: i16, raw: &[u8]) -> Result<SqlValue, ParamError> {
+    if format == 1 {
+        return match decode_param_array(1, raw)? {
+            SqlValue::Array(a) if a.elem == ferrosa_sql::ArrayElem::BigInt => {
+                Ok(SqlValue::Array(a))
+            }
+            _ => Err(ParamError::new(
+                "42804",
+                "an int8[] parameter carried an array of another element type".to_string(),
+            )),
+        };
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| ParamError::new("22021", "array parameter is not valid UTF-8".to_string()))?;
+    let items = crate::pg_array::parse_text_array(text)
+        .map_err(|_| ParamError::new("22P02", format!("malformed int8[] literal: \"{text}\"")))?;
+    let values = items
+        .into_iter()
+        .map(|item| match item {
+            None => Ok(SqlValue::Null),
+            Some(s) => s.trim().parse::<i64>().map(SqlValue::Int).map_err(|_| {
+                ParamError::new(
+                    "22P02",
+                    format!("invalid input syntax for type bigint: \"{s}\""),
+                )
+            }),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(SqlValue::Array(ferrosa_sql::ArrayValue::new(
+        ferrosa_sql::ArrayElem::BigInt,
+        values,
+    )))
 }
 
 /// jsonb / json parameter: parse under the configured limits (D14b).
@@ -616,6 +682,9 @@ fn decode_param_text(type_oid: i32, raw: &[u8]) -> Result<SqlValue, ParamError> 
         17 => decode_bytea_hex_text(s).ok_or_else(|| bad("not a hex-format bytea")),
         1114 => parse_timestamp_text(s).ok_or_else(|| bad("not a timestamp")),
         1184 => parse_timestamptz_text(s).ok_or_else(|| bad("not a timestamptz")),
+        1186 => ferrosa_sql::parse_interval(s)
+            .map(SqlValue::Interval)
+            .map_err(|e| ParamError::new("22007", format!("interval parameter: {e}"))),
         1082 => parse_date_text(s).ok_or_else(|| bad("not a date")),
         1083 => parse_time_text(s).ok_or_else(|| bad("not a time")),
         869 => s
@@ -637,9 +706,14 @@ fn decode_param_text(type_oid: i32, raw: &[u8]) -> Result<SqlValue, ParamError> 
 /// micros, UTC). Returns `None` on a malformed value (lenient, no panic).
 fn parse_timestamp_text(s: &str) -> Option<SqlValue> {
     let s = s.trim();
-    let naive = parse::first_naive_datetime(s, parse::SQL_TIMESTAMP)?;
-    let micros = naive.timestamp_micros();
-    Some(SqlValue::Timestamp(micros))
+    match parse::first_naive_datetime(s, parse::SQL_TIMESTAMP) {
+        Some(naive) => Some(SqlValue::Timestamp(naive.timestamp_micros())),
+        // A bare date is its midnight, as PostgreSQL reads `'2024-01-01'::timestamp`.
+        None => match parse_date_text(s)? {
+            SqlValue::Date(days) => Some(SqlValue::Timestamp(i64::from(days) * 86_400_000_000)),
+            _ => None,
+        },
+    }
 }
 
 /// Decode an explicit offset to UTC. Offset-free input uses the supported UTC
@@ -811,6 +885,15 @@ fn decode_param_binary(type_oid: i32, raw: &[u8]) -> Result<SqlValue, ParamError
         1083 => int(8).map(SqlValue::Time),
         // inet (869): the Postgres inet binary (family, bits, is_cidr, len, addr).
         869 => decode_inet_binary(raw).ok_or_else(|| bad("malformed inet")),
+        // interval (1186): interval_send's BE i64 micros, i32 days, i32 months.
+        1186 => match <[u8; 16]>::try_from(raw) {
+            Ok(b) => Ok(SqlValue::Interval(ferrosa_sql::Interval {
+                micros: i64::from_be_bytes(b[0..8].try_into().expect("8 of 16 bytes")),
+                days: i32::from_be_bytes(b[8..12].try_into().expect("4 of 16 bytes")),
+                months: i32::from_be_bytes(b[12..16].try_into().expect("4 of 16 bytes")),
+            })),
+            Err(_) => Err(bad("wrong length")),
+        },
         // Binary numeric params are out of scope (text-only).
         1700 => Err(ParamError::new(
             "0A000",
@@ -979,6 +1062,14 @@ pub fn encode_value(
         // jsonb_send: version byte 0x01 then the PostgreSQL text form (D11, D26).
         SqlValue::Jsonb(doc) => Some(crate::jsonb_wire::render_binary(doc)?),
         SqlValue::Array(array) => Some(encode_array_binary(array, col_type)?),
+        // interval_send: BE i64 micros, i32 days, i32 months.
+        SqlValue::Interval(iv) => {
+            let mut out = Vec::with_capacity(16);
+            out.extend_from_slice(&iv.micros.to_be_bytes());
+            out.extend_from_slice(&iv.days.to_be_bytes());
+            out.extend_from_slice(&iv.months.to_be_bytes());
+            Some(out)
+        }
         SqlValue::JsonPath(_) | SqlValue::TextArray(_) => {
             return Err(EncodeError::unsupported(&format!(
                 "no binary codec for {col_type:?} (T-161b)"
@@ -1566,6 +1657,7 @@ fn value_type_name(value: &SqlValue) -> &'static str {
         SqlValue::Inet(_) => "inet",
         SqlValue::Jsonb(_) => "jsonb",
         SqlValue::JsonPath(_) => "jsonpath",
+        SqlValue::Interval(_) => "interval",
         SqlValue::TextArray(_) => "text[]",
         SqlValue::Array(array) => match array.elem {
             ferrosa_sql::ArrayElem::Int => "integer[]",
@@ -1904,6 +1996,7 @@ pub(crate) fn is_utility(stmt: &Statement) -> bool {
         | Statement::DropIndex(_) => true,
         Statement::Select(_)
         | Statement::SelectExprs(_)
+        | Statement::AdvisoryLock(_)
         | Statement::Begin { .. }
         | Statement::Commit
         | Statement::Rollback
@@ -1945,13 +2038,20 @@ async fn execute_statement(
         mvcc,
         ddl,
         jsonb_limits,
+        cluster_read,
         ..
     } = env;
+    let cluster_read = cluster_read.reader();
     match stmt {
         // Routed to `execute_query_streaming` before this point.
         Statement::Select(_) => vec![error_response(
             "XX000",
             "internal error: a table SELECT reached the non-streaming path",
+        )],
+        // Needs the session: dispatched by `server.rs` before this point.
+        Statement::AdvisoryLock(_) => vec![error_response(
+            "XX000",
+            "internal error: an advisory lock call reached the session-less path",
         )],
         // Routed to `dml_general` by `execute_query_streaming`.
         Statement::Dml(_) => vec![error_response(
@@ -2114,6 +2214,7 @@ async fn execute_statement(
                     txn,
                     jsonb_limits,
                     row_events: None,
+                    cluster_read: cluster_read.clone(),
                 },
                 &ins,
                 &[],
@@ -2131,6 +2232,7 @@ async fn execute_statement(
                 txn,
                 jsonb_limits,
                 row_events: None,
+                cluster_read: cluster_read.clone(),
             };
             execute_update(context, &upd, &[]).await
         }
@@ -2144,6 +2246,7 @@ async fn execute_statement(
                 txn,
                 jsonb_limits,
                 row_events: None,
+                cluster_read,
             };
             execute_delete(context, &del, &[]).await
         }
@@ -2287,7 +2390,7 @@ async fn apply_batch_or_buffer_silent(
                         Ok(_) => Ok(()),
                         Err(MvccCommitError::SerializationFailure) => Err(vec![error_response(
                             "40001",
-                            "could not serialize PostgreSQL transaction",
+                            crate::autocommit_retry::SERIALIZATION_FAILURE,
                         )]),
                         Err(MvccCommitError::Storage(error)) => {
                             Err(vec![write_error_response(&error)])
@@ -2670,18 +2773,23 @@ impl TableKeyCache {
 /// deep clone of every staged frame (~690 MB at 1.1M rows).
 ///
 /// Returns the number of writes emitted (a bounded count, not the set).
-pub(crate) fn prepare_accord_writes_streaming<S>(
+///
+/// It also records each written partition's ROW conflict keys into `row_keys` (bounded;
+/// see `PostgresRowConflictKeys`), which the cluster committer registers so distinct rows
+/// of one partition do not conflict.
+pub(crate) fn prepare_accord_writes_streaming_with_row_keys<S>(
     engine: &StorageEngine,
     schema: &Schema,
     source: &S,
     sink: &mut dyn FnMut(ferrosa_storage::accord::TransactionWrite) -> ferrosa_common::Result<()>,
+    row_keys: &mut ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys,
 ) -> Result<usize, MvccCommitError>
 where
     S: crate::txn_write_set::PgWriteSource + ?Sized,
 {
     let _lifecycle = schema.lifecycle_read();
     source.validate_incarnations(schema)?;
-    let mut builder = AccordWriteSetBuilder::new(engine, schema);
+    let mut builder = AccordWriteSetBuilder::new(engine, schema, row_keys);
     let mut pending: Vec<Mutation> =
         Vec::with_capacity(AccordWriteSetBuilder::BEFORE_IMAGE_PREFETCH_CHUNK);
     source
@@ -2701,12 +2809,29 @@ where
     Ok(builder.finish())
 }
 
+/// The streaming build without the row conflict keys (tests compare its output).
+#[cfg(test)]
+pub(crate) fn prepare_accord_writes_streaming<S>(
+    engine: &StorageEngine,
+    schema: &Schema,
+    source: &S,
+    sink: &mut dyn FnMut(ferrosa_storage::accord::TransactionWrite) -> ferrosa_common::Result<()>,
+) -> Result<usize, MvccCommitError>
+where
+    S: crate::txn_write_set::PgWriteSource + ?Sized,
+{
+    let mut unused = ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys::default();
+    prepare_accord_writes_streaming_with_row_keys(engine, schema, source, sink, &mut unused)
+}
+
 /// The mutable state of one streaming Accord write-set build, factored out so the
 /// per-chunk work is a method over it rather than a free function with a dozen
-/// parameters. See [`prepare_accord_writes_streaming`].
+/// parameters. See [`prepare_accord_writes_streaming_with_row_keys`].
 struct AccordWriteSetBuilder<'a> {
     engine: &'a StorageEngine,
     schema: &'a Schema,
+    /// Each written partition's ROW conflict keys, recorded as its mutation streams past.
+    row_keys: &'a mut ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys,
     codecs: std::collections::HashMap<TableKey, TableCodec>,
     overlays:
         std::collections::HashMap<TableKey, std::collections::HashMap<Vec<SqlValue>, Option<Row>>>,
@@ -2736,10 +2861,15 @@ impl<'a> AccordWriteSetBuilder<'a> {
     /// O(write-set), so the streaming shape (and its commit peak) is preserved.
     const BEFORE_IMAGE_PREFETCH_CHUNK: usize = 4096;
 
-    fn new(engine: &'a StorageEngine, schema: &'a Schema) -> Self {
+    fn new(
+        engine: &'a StorageEngine,
+        schema: &'a Schema,
+        row_keys: &'a mut ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys,
+    ) -> Self {
         Self {
             engine,
             schema,
+            row_keys,
             codecs: std::collections::HashMap::new(),
             overlays: std::collections::HashMap::new(),
             count: 0,
@@ -2873,6 +3003,10 @@ impl<'a> AccordWriteSetBuilder<'a> {
             //
             // The partition bytes are MOVED out of the consumed mutation instead of
             // copied with `as_bytes().to_vec()`.
+            self.row_keys.record_partition(
+                mutation.key.key.as_bytes(),
+                mutation.rows.iter().map(|row| row.clustering.as_slice()),
+            );
             let partition_key = mutation.key.key.into_bytes();
             let mutation_bytes = if partition_keys.is_empty() {
                 // The shared serialize buffer is reused, so this rare no-row path takes
@@ -2997,9 +3131,15 @@ fn substitute_param(
             let right = substitute_param(right, params, timestamp_micros)?;
             concat_text(&left, &right)
         }
-        // The DML/`VALUES` grammar never builds a cast (`parse_scalar_value` has no
-        // `::`), so this arm is unreachable today; it refuses loudly rather than
-        // guessing if a future grammar reaches it.
+        // `$4::timestamp`, `'...'::timestamptz` in VALUES: the operand is resolved,
+        // then converted exactly as a general expression's cast converts it. The
+        // cast is applied, never dropped: its result is what the column sees.
+        ScalarValue::TypeCast { value, ty } => {
+            let inner = substitute_param(value, params, timestamp_micros)?;
+            ferrosa_sql::cast_value(inner, *ty).map_err(|e| exec_error_response(&e))
+        }
+        // `::regclass` needs the schema to resolve a relation name, which this
+        // value-resolving path does not carry; refused by name.
         ScalarValue::Cast { ty, .. } => Err(error_response(
             "0A000",
             &format!("a `::{}` cast is not supported in a DML value", ty.name()),
@@ -3092,11 +3232,26 @@ pub(crate) fn text_to_sql_value(ty: &CqlType, text: &str) -> Result<SqlValue, Ba
             }
             Ok(SqlValue::Bytea(bytes.into()))
         }
+        // `timestamp` text (`YYYY-MM-DD HH:MM:SS[.ffffff]`, ISO `T` too) is UTC, the only
+        // session time zone. A `timestamptz` column's text (zone offset applied) is coerced
+        // by `column_value_to_cql` before this arm, which therefore sees `timestamp`
+        // columns only: PostgreSQL discards an offset written to one, and ferrosa refuses
+        // it by name rather than store an instant the writer may not have meant.
+        CqlType::Timestamp => match parse_timestamp_text(trimmed) {
+            Some(value) => Ok(value),
+            None if parse_timestamptz_text(trimmed).is_some() => Err(error_response(
+                "0A000",
+                &format!(
+                    "a time zone offset in a value for a timestamp without time zone column \
+                     is not supported (PostgreSQL discards it): \"{text}\""
+                ),
+            )),
+            None => Err(invalid_timestamp_text("timestamp without time zone", text)),
+        },
         // Types whose text form is NOT implemented here. Refused by name rather than guessed,
         // and deliberately not routed through the `42804` catch-all so the message says which
         // thing is missing instead of blaming the client's value.
-        CqlType::Timestamp
-        | CqlType::Date
+        CqlType::Date
         | CqlType::Time
         | CqlType::Duration
         | CqlType::Varint
@@ -3114,6 +3269,36 @@ pub(crate) fn text_to_sql_value(ty: &CqlType, text: &str) -> Result<SqlValue, Ba
             &format!("no text form is implemented for column type {ty:?}"),
         )),
     }
+}
+
+/// `22007` (invalid_datetime_format) for timestamp text that does not parse.
+fn invalid_timestamp_text(type_name: &str, text: &str) -> BackendMessage {
+    error_response(
+        "22007",
+        &format!("invalid input syntax for type {type_name}: \"{text}\""),
+    )
+}
+
+/// [`value_to_cql`] for a value written to `column` of `meta`. A column whose stored CQL
+/// type does not say everything about its text input is coerced here: text written to
+/// a `timestamptz` column is read with its zone offset applied (offset-free text is
+/// UTC), then stored as the CQL `timestamp` instant. Every other value goes straight to
+/// [`value_to_cql`].
+pub(crate) fn column_value_to_cql(
+    meta: &ferrosa_schema::TableMetadata,
+    column: &str,
+    value: &SqlValue,
+    ty: &CqlType,
+    jsonb_limits: &ferrosa_jsonb::Limits,
+) -> Result<CqlValue, BackendMessage> {
+    if let SqlValue::Text(text) = value {
+        if crate::pg_types::is_timestamptz_column(meta, column) {
+            let instant = parse_timestamptz_text(text.as_str())
+                .ok_or_else(|| invalid_timestamp_text("timestamp with time zone", text.as_str()))?;
+            return value_to_cql(&instant, ty, jsonb_limits);
+        }
+    }
+    value_to_cql(value, ty, jsonb_limits)
 }
 
 /// Convert a SQL [`SqlValue`] literal to the [`CqlValue`] the engine stores,
@@ -3288,6 +3473,12 @@ pub(crate) struct DmlContext<'a> {
     /// Where a write to a table with triggers records its row event (D13); `None` when the
     /// caller fires no triggers.
     pub(crate) row_events: crate::procedural::triggers::EventSink<'a>,
+    /// The cluster read path, when this deployment has one. A keyed `UPDATE`/`DELETE`
+    /// reads the row it addresses through it (at the front end's read consistency),
+    /// because this node's local storage may not hold the row or may not have applied
+    /// its latest committed write. `None` (standalone, unit tests) reads local storage,
+    /// which IS the complete answer there.
+    pub(crate) cluster_read: Option<Arc<dyn crate::RangeRead>>,
 }
 
 impl ReturningOpts<'_> {
@@ -3343,6 +3534,7 @@ pub(crate) async fn execute_insert(
         mut txn,
         jsonb_limits,
         row_events,
+        cluster_read: _,
     } = context;
 
     let ReturningOpts {
@@ -3362,6 +3554,25 @@ pub(crate) async fn execute_insert(
         }
     };
 
+    // `ON CONFLICT`: the validated action, the keys this statement has already claimed
+    // (a later proposed row with the same key conflicts with the earlier one, as in
+    // PostgreSQL), and the count of rows inserted or updated.
+    let conflict = match conflict_action(meta, ins.on_conflict.as_ref()) {
+        Ok(action) => action,
+        Err(error) => return vec![error],
+    };
+    // `DO UPDATE SET` compiles once per statement, before any row is touched.
+    let conflict_update = match conflict {
+        Some(ConflictAction::Update(sets)) => {
+            match compile_conflict_update(meta, schema, ks, &ins.table.table, sets) {
+                Ok(update) => Some(update),
+                Err(error) => return vec![error],
+            }
+        }
+        _ => None,
+    };
+    let mut claimed: std::collections::HashSet<Vec<SqlValue>> = std::collections::HashSet::new();
+    let mut affected: usize = 0;
     // The statement's own tag: one INSERT of N rows, not N INSERTs of one.
     let mut combined_returning: Option<QueryResult> = None;
     // Every row's mutation, built and VALIDATED BEFORE any is applied — statement
@@ -3501,6 +3712,54 @@ pub(crate) async fn execute_insert(
             return vec![error];
         }
 
+        if let Some(action) = conflict {
+            let cx = ConflictRow {
+                timestamp_micros,
+                engine,
+                schema,
+                mvcc,
+                meta,
+                ks,
+                table: &ins.table.table,
+                params,
+                jsonb_limits,
+                column_names: &column_names,
+                update: conflict_update.as_ref(),
+            };
+            let rows = ConflictKey {
+                pk: &pk_values,
+                ck: &ck_values,
+                proposed: &sql_values,
+            };
+            match conflict_outcome(&cx, action, &rows, &mut claimed, txn.as_deref_mut()) {
+                Err(error) => return vec![error],
+                Ok(ConflictOutcome::Skip) => continue,
+                Ok(ConflictOutcome::Update(write, new_row)) => {
+                    if let Some(r) = ins.returning.as_ref() {
+                        match build_insert_returning(
+                            meta,
+                            schema,
+                            ks,
+                            &ins.table.table,
+                            r,
+                            &new_row,
+                        ) {
+                            Ok(result) => match &mut combined_returning {
+                                Some(acc) => acc.rows.extend(result.rows),
+                                None => combined_returning = Some(result),
+                            },
+                            Err(msg) => return vec![msg],
+                        }
+                    }
+                    mutations.push(write);
+                    affected += 1;
+                    continue;
+                }
+                Ok(ConflictOutcome::Insert) => {}
+            }
+        }
+        affected += 1;
+
         // Build the RETURNING result BEFORE the write, from the in-memory values, so
         // a missing RETURNING column fails loud without a half-applied side effect.
         let returning = match ins.returning.as_ref() {
@@ -3559,7 +3818,30 @@ pub(crate) async fn execute_insert(
     // on a later row returns having applied nothing, never leaving earlier rows
     // committed. `tag` is the STATEMENT's count (`INSERT 0 N`), so N rows produce one
     // announcement of N (and a failed statement announces no count at all).
-    let tag = format!("INSERT 0 {}", ins.rows.len());
+    let tag = format!("INSERT 0 {affected}");
+    if mutations.is_empty() {
+        // Every proposed row was skipped by `ON CONFLICT DO NOTHING`: nothing to apply.
+        return match combined_returning {
+            Some(result) => render_dml_returning(result, with_row_description, result_formats, tag),
+            None if ins.returning.is_some() => {
+                match build_insert_returning(
+                    meta,
+                    schema,
+                    ks,
+                    &ins.table.table,
+                    ins.returning.as_ref().expect("checked is_some"),
+                    &HashMap::new(),
+                ) {
+                    Ok(mut empty) => {
+                        empty.rows.clear();
+                        render_dml_returning(empty, with_row_description, result_formats, tag)
+                    }
+                    Err(msg) => vec![msg],
+                }
+            }
+            None => vec![BackendMessage::CommandComplete { tag }],
+        };
+    }
     let last_write = apply_batch_or_buffer(engine, schema, mvcc, txn, mutations, &tag).await;
     if last_write
         .iter()
@@ -3574,6 +3856,207 @@ pub(crate) async fn execute_insert(
         Some(result) => render_dml_returning(result, with_row_description, result_formats, tag),
         None => last_write,
     }
+}
+
+/// Validate an `INSERT`'s `ON CONFLICT` against the table (`None`: no clause).
+///
+/// The only unique constraint a ferrosa table has is its primary key, so a conflict
+/// target must name exactly the key columns (`42P10` otherwise). `DO UPDATE` needs a
+/// target (`42601`), as in PostgreSQL. A table with triggers is refused (`0A000`):
+/// the INSERT-then-UPDATE trigger sequence of an upsert is not implemented.
+fn conflict_action<'s>(
+    meta: &ferrosa_schema::TableMetadata,
+    clause: Option<&'s OnConflict>,
+) -> Result<Option<&'s ConflictAction>, BackendMessage> {
+    let Some(clause) = clause else {
+        return Ok(None);
+    };
+    if crate::procedural::triggers::has_triggers(meta) {
+        return Err(error_response(
+            "0A000",
+            "INSERT ... ON CONFLICT on a table with triggers is not supported",
+        ));
+    }
+    if clause.target.is_empty() {
+        if matches!(clause.action, ConflictAction::Update(_)) {
+            return Err(error_response(
+                "42601",
+                "ON CONFLICT DO UPDATE requires inference specification or constraint name",
+            ));
+        }
+        return Ok(Some(&clause.action));
+    }
+    let mut key = crate::pg_key::storage_key_columns(meta);
+    let mut target = clause.target.clone();
+    key.sort();
+    target.sort();
+    // Adjacent duplicates out, by index (sorted, so all duplicates are adjacent).
+    let mut unique: Vec<String> = Vec::with_capacity(target.len());
+    for t in target {
+        if unique.is_empty() || unique[unique.len() - 1] != t {
+            unique.push(t);
+        }
+    }
+    let target = unique;
+    if key.is_empty() || key != target {
+        return Err(error_response(
+            "42P10",
+            "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+        ));
+    }
+    Ok(Some(&clause.action))
+}
+
+/// What one proposed row of an `INSERT ... ON CONFLICT` does.
+enum ConflictOutcome {
+    /// No row has this key: insert it.
+    Insert,
+    /// `DO NOTHING` met an existing row (or an earlier row of this statement).
+    Skip,
+    /// `DO UPDATE` met an existing row: this write, and the row as it will read.
+    Update(PgWrite, std::collections::HashMap<String, SqlValue>),
+}
+
+/// The statement-level context an `ON CONFLICT` row is resolved in.
+struct ConflictRow<'a> {
+    timestamp_micros: i64,
+    engine: &'a Arc<StorageEngine>,
+    schema: &'a Schema,
+    mvcc: Option<&'a MvccManager>,
+    meta: &'a ferrosa_schema::TableMetadata,
+    ks: &'a str,
+    table: &'a str,
+    params: &'a [SqlValue],
+    jsonb_limits: &'a ferrosa_jsonb::Limits,
+    column_names: &'a crate::procedural::triggers::ColumnNames,
+    /// The compiled `DO UPDATE SET` list (`None` for `DO NOTHING`).
+    update: Option<&'a ferrosa_sql::ConflictUpdate>,
+}
+
+/// One proposed row: its key and its values (the `excluded` row).
+struct ConflictKey<'a> {
+    pk: &'a [CqlValue],
+    ck: &'a [CqlValue],
+    proposed: &'a std::collections::HashMap<String, SqlValue>,
+}
+
+/// Decide one proposed row. The existing row is read with
+/// [`read_current_row_for_update`] (committed storage under the transaction's own
+/// writes), so the read joins the read set a serializable COMMIT validates. `DO
+/// UPDATE` runs through the UPDATE path ([`build_update_mutation`]) with every
+/// `excluded.col` bound to the proposed value, so key columns, enums, NOT NULL, CHECK
+/// and foreign keys are enforced exactly as for `UPDATE`.
+fn conflict_outcome(
+    cx: &ConflictRow<'_>,
+    action: &ConflictAction,
+    row: &ConflictKey<'_>,
+    claimed: &mut std::collections::HashSet<Vec<SqlValue>>,
+    txn: Option<&mut TxnWriteSet>,
+) -> Result<ConflictOutcome, BackendMessage> {
+    let key = row
+        .pk
+        .iter()
+        .chain(row.ck)
+        .map(|v| crate::storage_provider::cql_to_value(v).map_err(|e| error_response("22000", &e)))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !claimed.insert(key) {
+        return match action {
+            ConflictAction::Nothing => Ok(ConflictOutcome::Skip),
+            ConflictAction::Update(_) => Err(error_response(
+                "21000",
+                "ON CONFLICT DO UPDATE command cannot affect row a second time",
+            )),
+        };
+    }
+    let existing = read_current_row_for_update(
+        cx.engine, cx.schema, cx.ks, cx.table, row.pk, row.ck, txn, None,
+    )?;
+    let Some(existing) = existing else {
+        return Ok(ConflictOutcome::Insert);
+    };
+    let assignments = match action {
+        ConflictAction::Nothing => return Ok(ConflictOutcome::Skip),
+        ConflictAction::Update(assignments) => assignments,
+    };
+    let update = cx.update.ok_or_else(|| {
+        error_response(
+            "XX000",
+            &format!(
+                "ON CONFLICT DO UPDATE of {} assignments reached a row uncompiled",
+                assignments.len()
+            ),
+        )
+    })?;
+    // Both rows in declared column order, the order the SET list was compiled over.
+    let mut proposed = Vec::with_capacity(cx.meta.columns.len());
+    for name in cx.meta.columns.keys() {
+        proposed.push(row.proposed.get(name).cloned().unwrap_or(SqlValue::Null));
+    }
+    let values = update
+        .eval(existing.0.clone(), proposed, cx.params, cx.timestamp_micros)
+        .map_err(|e| exec_error_response(&e))?;
+    let current: std::collections::HashMap<String, SqlValue> =
+        cx.meta.columns.keys().cloned().zip(existing.0).collect();
+    let mut bound = Vec::with_capacity(values.len());
+    for (column, value) in values {
+        bound.push((column, SetExpr::Value(ScalarValue::Literal(value))));
+    }
+    let upd = UpdateStmt {
+        table: ferrosa_sql::ast::TableRef {
+            schema: Some(cx.ks.to_string()),
+            table: cx.table.to_string(),
+            alias: None,
+            rows: None,
+        },
+        assignments: bound,
+        where_eq: Vec::new(),
+        returning: None,
+    };
+    let target = UpdateTarget {
+        timestamp_micros: cx.timestamp_micros,
+        engine: cx.engine,
+        schema: cx.schema,
+        mvcc: cx.mvcc,
+        meta: cx.meta,
+        ks: cx.ks,
+        table: cx.table,
+        upd: &upd,
+        params: cx.params,
+        jsonb_limits: cx.jsonb_limits,
+        row_events: None,
+        column_names: cx.column_names,
+    };
+    let (mutation, assigned) = build_update_mutation(&target, row.pk, row.ck, Some(&current))?;
+    let mut new_row = current;
+    for (column, value) in assigned {
+        new_row.insert(column, value);
+    }
+    Ok(ConflictOutcome::Update(
+        PgWrite(mutation, cx.meta.id),
+        new_row,
+    ))
+}
+
+/// Compile an `ON CONFLICT DO UPDATE SET` list over `meta`'s columns (declared order)
+/// with the general expression compiler ([`ferrosa_sql::compile_conflict_update`]):
+/// the existing row is bound under `table` (and is what an unqualified column reads),
+/// the proposed row under `excluded`. A form it cannot evaluate is refused here, with
+/// its SQLSTATE, before any row is written.
+fn compile_conflict_update(
+    meta: &ferrosa_schema::TableMetadata,
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    sets: &[(String, ScalarExpr)],
+) -> Result<ferrosa_sql::ConflictUpdate, BackendMessage> {
+    let mut columns = Vec::with_capacity(meta.columns.len());
+    for col in meta.columns.values() {
+        let pg = crate::pg_types::pg_type_of_column(&col.column_type, ks, schema)
+            .map_err(|e| error_response("42704", &e.to_string()))?;
+        columns.push(Column::new(&col.name, pg.column_type));
+    }
+    ferrosa_sql::compile_conflict_update(sets, table, &ferrosa_sql::RelSchema::new(columns))
+        .map_err(|e| exec_error_response(&e))
 }
 
 /// Resolve a `RETURNING` clause for an `INSERT` into the output column set + the
@@ -3606,10 +4089,10 @@ fn build_insert_returning(
         let cql_type =
             ferrosa_row_bridge::parse_cql_type_in_keyspace(&col_meta.column_type, ks, schema)
                 .map_err(|e| error_response("42704", &e.to_string()))?;
-        columns.push(Column::new(
-            name.clone(),
-            crate::pg_types::pg_type_of(&cql_type).column_type,
-        ));
+        let pg =
+            crate::pg_types::table_column_type(meta, name, crate::pg_types::pg_type_of(&cql_type))
+                .map_err(|e| error_response("42704", &e.to_string()))?;
+        columns.push(Column::new(name.clone(), pg.column_type));
         row.push(sql_values.get(name).cloned().unwrap_or(SqlValue::Null));
     }
     Ok(QueryResult {
@@ -3654,13 +4137,32 @@ pub(crate) fn dml_param_oids(
         .collect())
 }
 
-/// Collect the `$N` placeholder indices referenced by an `INSERT`'s VALUES.
+/// Collect the `$N` placeholder indices referenced by an `INSERT`'s VALUES and its
+/// `ON CONFLICT DO UPDATE SET` values.
 pub(crate) fn insert_placeholders(ins: &InsertStmt) -> Vec<usize> {
-    ins.rows
+    let mut out: Vec<usize> = ins
+        .rows
         .iter()
         .flatten()
         .filter_map(scalar_param_index)
-        .collect()
+        .collect();
+    if let Some(sets) = conflict_sets(ins) {
+        for (_, expr) in sets {
+            expr.collect_params(&mut out);
+        }
+    }
+    out
+}
+
+/// An `INSERT`'s `ON CONFLICT DO UPDATE SET` list, if it has one.
+fn conflict_sets(ins: &InsertStmt) -> Option<&[(String, ScalarExpr)]> {
+    match &ins.on_conflict {
+        Some(OnConflict {
+            action: ConflictAction::Update(sets),
+            ..
+        }) => Some(sets),
+        _ => None,
+    }
 }
 
 /// Collect the `$N` placeholder indices referenced by an `UPDATE` (SET + WHERE).
@@ -3685,10 +4187,38 @@ pub(crate) fn delete_placeholders(del: &DeleteStmt) -> Vec<usize> {
         .collect()
 }
 
-/// The 1-based `$N` index of a scalar, if it is a parameter placeholder.
+/// The 1-based `$N` index of a scalar, if it is a parameter placeholder or a cast of
+/// one (`$4::timestamp`).
 fn scalar_param_index(sv: &ScalarValue) -> Option<usize> {
     match sv {
         ScalarValue::Param(n) => Some(*n),
+        ScalarValue::TypeCast { value, .. } => scalar_param_index(value),
+        _ => None,
+    }
+}
+
+/// `(placeholder index, cast type OID)` for each `$N` an `INSERT`'s VALUES casts
+/// directly (`$4::timestamp`): PostgreSQL types such a parameter by its cast, not by
+/// the column the cast result is assigned to.
+fn insert_param_casts(ins: &InsertStmt) -> Vec<(usize, i32)> {
+    let mut out = Vec::new();
+    for row in &ins.rows {
+        for sv in row {
+            if let ScalarValue::TypeCast { value, ty } = sv {
+                if let Some(n) = innermost_cast_param(value, *ty) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `$N` a cast chain ends in, with the OID of the cast applied to it directly.
+fn innermost_cast_param(value: &ScalarValue, ty: ColumnType) -> Option<(usize, i32)> {
+    match value {
+        ScalarValue::Param(n) => Some((*n, column_type_oid(ty))),
+        ScalarValue::TypeCast { value, ty } => innermost_cast_param(value, *ty),
         _ => None,
     }
 }
@@ -3746,13 +4276,22 @@ fn infer_dml_param_oids(
     targets: &[(usize, &str)],
     meta: &ferrosa_schema::TableMetadata,
     schema: &Schema,
-    ks: &str,
     declared: &[i32],
 ) -> Result<Vec<i32>, BackendMessage> {
     let placeholders: Vec<usize> = targets.iter().map(|(n, _)| *n).collect();
     // Validate density + length and seed with declared/0 first.
     let mut oids = dml_param_oids(&placeholders, declared)?;
-    // Then refine each `0` (unspecified) slot from its target column's type.
+    refine_param_oids(&mut oids, targets, meta, schema)?;
+    Ok(oids)
+}
+
+/// Refine each `0` (unspecified) slot of `oids` from its target column's type.
+fn refine_param_oids(
+    oids: &mut [i32],
+    targets: &[(usize, &str)],
+    meta: &ferrosa_schema::TableMetadata,
+    schema: &Schema,
+) -> Result<(), BackendMessage> {
     for (n, col_name) in targets {
         let idx = n - 1;
         if oids.get(idx).copied() != Some(0) {
@@ -3761,17 +4300,18 @@ fn infer_dml_param_oids(
         if let Some(col_meta) = meta.columns.get(*col_name) {
             // An unresolvable column type is refused, not left as an
             // unspecified (0) parameter OID.
-            let pg = crate::pg_types::pg_type_of_column(&col_meta.column_type, ks, schema)
+            let pg = crate::pg_types::pg_type_of_table_column(meta, col_meta, schema)
                 .map_err(|e| error_response("42704", &e.to_string()))?;
             oids[idx] = column_type_oid(pg.column_type);
         }
     }
-    Ok(oids)
+    Ok(())
 }
 
 /// Resolve a DML statement's table metadata for parameter inference, or a
 /// fail-loud `42P01` if the table does not exist. Returns the OIDs inferred from
-/// each `$N`'s target column.
+/// each `$N`'s target column; a `$N` the VALUES leave untyped takes the type its
+/// `ON CONFLICT DO UPDATE SET` use decides (a `CASE WHEN $5` condition is boolean).
 pub(crate) fn infer_insert_param_oids(
     schema: &Schema,
     ins: &InsertStmt,
@@ -3785,7 +4325,25 @@ pub(crate) fn infer_insert_param_oids(
         // back to declared/0 OIDs so the count is still correct.
         return dml_param_oids(&insert_placeholders(ins), declared);
     };
-    infer_dml_param_oids(&insert_param_targets(ins), meta, schema, ks, declared)
+    let mut oids = dml_param_oids(&insert_placeholders(ins), declared)?;
+    refine_param_oids(&mut oids, &insert_param_targets(ins), meta, schema)?;
+    if let Some(sets) = conflict_sets(ins) {
+        let update = compile_conflict_update(meta, schema, ks, &ins.table.table, sets)?;
+        let types = update.param_types();
+        for idx in 0..types.len() {
+            if let (Some(ty), Some(0)) = (types[idx], oids.get(idx).copied()) {
+                oids[idx] = column_type_oid(ty);
+            }
+        }
+    }
+    // A cast parameter takes its cast's type unless the client declared one.
+    for (n, oid) in insert_param_casts(ins) {
+        let idx = n.wrapping_sub(1);
+        if idx < oids.len() && declared.get(idx).copied().unwrap_or(0) == 0 {
+            oids[idx] = oid;
+        }
+    }
+    Ok(oids)
 }
 
 /// As [`infer_insert_param_oids`] for an `UPDATE`.
@@ -3800,7 +4358,7 @@ pub(crate) fn infer_update_param_oids(
     let Some(meta) = snap.tables.get(&(ks.to_string(), upd.table.table.clone())) else {
         return dml_param_oids(&update_placeholders(upd), declared);
     };
-    infer_dml_param_oids(&update_param_targets(upd), meta, schema, ks, declared)
+    infer_dml_param_oids(&update_param_targets(upd), meta, schema, declared)
 }
 
 /// As [`infer_insert_param_oids`] for a `DELETE`.
@@ -3815,7 +4373,7 @@ pub(crate) fn infer_delete_param_oids(
     let Some(meta) = snap.tables.get(&(ks.to_string(), del.table.table.clone())) else {
         return dml_param_oids(&delete_placeholders(del), declared);
     };
-    infer_dml_param_oids(&delete_param_targets(del), meta, schema, ks, declared)
+    infer_dml_param_oids(&delete_param_targets(del), meta, schema, declared)
 }
 
 /// Resolve the output columns of an `INSERT ... RETURNING` for the extended
@@ -3861,10 +4419,10 @@ pub(crate) fn describe_insert_returning(
         let cql_type =
             ferrosa_row_bridge::parse_cql_type_in_keyspace(&col_meta.column_type, ks, schema)
                 .map_err(|e| error_response("42704", &e.to_string()))?;
-        columns.push(Column::new(
-            name.clone(),
-            crate::pg_types::pg_type_of(&cql_type).column_type,
-        ));
+        let pg =
+            crate::pg_types::table_column_type(meta, name, crate::pg_types::pg_type_of(&cql_type))
+                .map_err(|e| error_response("42704", &e.to_string()))?;
+        columns.push(Column::new(name.clone(), pg.column_type));
     }
     Ok(Some(columns))
 }
@@ -3945,7 +4503,7 @@ fn resolve_dml_value<'a>(
     if crate::pg_enum::column_enum(meta, col_name).is_some() {
         crate::pg_enum::check_value(&schema.snapshot(), meta, col_name, &sql_value)?;
     }
-    let value = value_to_cql(&sql_value, &cql_type, bound.jsonb_limits)?;
+    let value = column_value_to_cql(meta, col_name, &sql_value, &cql_type, bound.jsonb_limits)?;
     Ok((col_meta, sql_value, value))
 }
 
@@ -4296,7 +4854,7 @@ fn build_update_mutation(
         if crate::pg_enum::column_enum(meta, col_name).is_some() {
             crate::pg_enum::check_value(&ctx.schema.snapshot(), meta, col_name, &sql_value)?;
         }
-        let value = value_to_cql(&sql_value, &cql_type, ctx.jsonb_limits)?;
+        let value = column_value_to_cql(meta, col_name, &sql_value, &cql_type, ctx.jsonb_limits)?;
         assigned_sql.push((col_name.clone(), sql_value)); // the column name is borrowed from the statement
         if !matches!(col_meta.kind, ColumnKind::Regular | ColumnKind::Static) {
             return Err(error_response(
@@ -4655,7 +5213,10 @@ fn row_values(
                 schema,
             )
             .map_err(|e| error_response("42704", &e.to_string()))?;
-            Ok((name.clone(), value_to_cql(&value, &ty, limits)?))
+            Ok((
+                name.clone(),
+                column_value_to_cql(meta, name, &value, &ty, limits)?,
+            ))
         })
         .collect()
 }
@@ -4680,6 +5241,7 @@ async fn apply_update_row(
             &row.pk_values,
             &row.ck_values,
             txn.as_deref_mut(),
+            None,
         )
         .map_err(|e| vec![e])?;
         let Some(image) = image else { return Ok(false) };
@@ -4845,6 +5407,7 @@ async fn apply_delete_row(
             &row.pk_values,
             &row.ck_values,
             txn.as_deref_mut(),
+            None,
         )
         .map_err(|e| vec![e])?;
         let Some(image) = image else { return Ok(false) };
@@ -4968,8 +5531,9 @@ async fn delete_rows_by_predicate(
 /// Execute an `UPDATE`. The `WHERE` decides which rows are targeted, in one of three
 /// ways:
 ///
-/// - it names every **storage-key** column (partition + clustering) — the historical
-///   path — and the `SET` is a blind upsert of that one row;
+/// - it names every **storage-key** column (partition + clustering) — a point read of
+///   that one row, which is written only if it exists and matches EVERY equality of the
+///   `WHERE` (key and non-key alike); otherwise `UPDATE 0` and nothing is written;
 /// - it names the **declared** primary key (recorded by `ALTER TABLE ... ADD PRIMARY
 ///   KEY`), whose `ADD PRIMARY KEY` built a secondary index named `<table>_pkey` — the
 ///   rows are resolved through that index, so `pgbench`'s `UPDATE ... WHERE aid = $1` is
@@ -4981,17 +5545,23 @@ async fn delete_rows_by_predicate(
 /// `SET` supplies the regular/static cells. `SET c = c + 1` is a read-modify-write: the
 /// row's current value is read (committed storage with the open transaction's own
 /// buffered writes overlaid, so read-your-own-writes holds) and the arithmetic is
-/// evaluated against it. A constant `SET` reads nothing. Returns
-/// `CommandComplete "UPDATE N"`.
+/// evaluated against it. Returns `CommandComplete "UPDATE N"`, N being the rows written.
+///
+/// # Concurrency (compare-and-set)
+///
+/// `UPDATE … WHERE <key> AND etag = $old` is an optimistic compare-and-set. Under READ
+/// COMMITTED (a standalone node's implicit transaction) the writer takes the row's
+/// writer ownership and re-reads it before writing, so a racer waits and then matches
+/// 0 rows. Under SERIALIZABLE (every cluster statement) the write is validated at
+/// COMMIT: the MVCC manager (standalone) or Accord's per-key staleness check (cluster)
+/// refuses a write to a row changed after the transaction's snapshot with 40001, so two
+/// racers can never both commit.
 ///
 /// # NULL semantics (pinned)
 ///
 /// `NULL <op> x` is NULL, exactly as in PostgreSQL, so `SET c = c + 1` on a row whose `c`
-/// is NULL leaves `c` NULL. On the storage-key path, a `WHERE` that matches no live row
-/// is still an upsert: every read column is SQL NULL, so `c = c + 1` writes NULL
-/// (PostgreSQL would have matched no row and written nothing — the documented divergence
-/// of an upsert engine). On the index/scan path there is no upsert: a row that does not
-/// exist is simply not written.
+/// is NULL leaves `c` NULL. On every path, a `WHERE` that matches no live row writes
+/// nothing (`UPDATE` is never an upsert), and `col = NULL` matches no row.
 pub(crate) async fn execute_update(
     context: DmlContext<'_>,
     upd: &UpdateStmt,
@@ -5008,6 +5578,7 @@ pub(crate) async fn execute_update(
         mut txn,
         jsonb_limits,
         row_events,
+        cluster_read,
     } = context;
 
     // UPDATE ... RETURNING is out of scope for this PR (only INSERT RETURNING is
@@ -5124,35 +5695,44 @@ pub(crate) async fn execute_update(
         }
     }
 
-    // Does any SET value read a column of the row being updated? Only then is the
-    // row read (a read-modify-write); a constant SET never touches storage here.
-    // A table with a CHECK is read too: a check spans columns the SET may not name, so it is
-    // evaluated on the complete new row (`pg_constraint`).
-    let has_checks = !crate::pg_constraint::checks(meta).is_empty();
-    let needs_read = has_checks
-        || upd
-            .assignments
-            .iter()
-            .any(|(_, expr)| expr.references_column())
-        // D13: a trigger needs the whole OLD row.
-        || (row_events.is_some() && crate::procedural::triggers::has_triggers(meta));
-    let current: Option<HashMap<String, SqlValue>> = if needs_read {
-        match read_current_row_for_update(
+    // PostgreSQL semantics: the UPDATE touches the row only if it EXISTS and matches the
+    // WHOLE `WHERE` (key and non-key equalities alike), and reports exactly that count.
+    // So the row is always read first; no row, or a row the predicate rejects, is
+    // `UPDATE 0` and writes nothing (t_e945d04e). The write that follows is validated at
+    // COMMIT against the transaction's snapshot (MVCC first-committer-wins locally,
+    // Accord's per-key staleness check in a cluster), so a concurrent writer of this row
+    // aborts the statement (40001) instead of being overwritten.
+    let fetched = match fetch_keyed_row(
+        cluster_read.as_ref(),
+        schema,
+        ks,
+        table,
+        &pk_values,
+        &ck_values,
+    )
+    .await
+    {
+        Ok(fetched) => fetched,
+        Err(error) => return vec![error],
+    };
+    let current = match matching_keyed_row(
+        &KeyedRow {
             engine,
             schema,
+            meta,
             ks,
             table,
-            &pk_values,
-            &ck_values,
-            txn.as_deref_mut(),
-        ) {
-            // The row image is in DECLARED column order; pair it with the declared names
-            // so `eval_set_expr` can resolve a `SetExpr::Column` by name.
-            Ok(row) => row.map(|row| meta.columns.keys().cloned().zip(row.0).collect()),
-            Err(msg) => return vec![msg],
-        }
-    } else {
-        None
+            jsonb_limits,
+            fetched: fetched.as_ref().map(Option::as_ref),
+        },
+        &pk_values,
+        &ck_values,
+        &where_values,
+        txn.as_deref_mut(),
+    ) {
+        Ok(Some(matched)) => Some(matched.image),
+        Ok(None) => return complete_tag("UPDATE", 0),
+        Err(msg) => return vec![msg],
     };
 
     let target = UpdateTarget {
@@ -5196,6 +5776,151 @@ pub(crate) async fn execute_update(
     .await
 }
 
+/// The table a keyed `UPDATE`/`DELETE` reads its target row from.
+struct KeyedRow<'a> {
+    engine: &'a StorageEngine,
+    schema: &'a Schema,
+    meta: &'a ferrosa_schema::TableMetadata,
+    ks: &'a str,
+    table: &'a str,
+    jsonb_limits: &'a ferrosa_jsonb::Limits,
+    /// The committed row as the cluster read returned it ([`fetch_keyed_row`]);
+    /// `None` reads this node's storage (standalone).
+    fetched: Option<Option<&'a ferrosa_sstable::types::Partition>>,
+}
+
+/// The committed row a keyed `UPDATE`/`DELETE` addresses, read through the cluster.
+///
+/// `Ok(None)` when this deployment has no cluster read path: the caller reads local
+/// storage, which is complete on a standalone node. Otherwise `Ok(Some(row))`, where
+/// `row` is the partition narrowed to the one clustering row (`None` when absent).
+///
+/// Local storage is NOT the answer in a cluster: with a replication factor below the
+/// node count this node may not own the row at all, and even a replica may not have
+/// applied the latest committed write yet. Reading it there made an `UPDATE` of a row
+/// committed a moment earlier report `UPDATE 0` and write nothing. The read uses the
+/// same path and consistency level as a point `SELECT` (`FERROSA_PG_READ_CONSISTENCY`,
+/// `QUORUM` by default), and a read the level cannot complete is an error, never a
+/// local fallback.
+async fn fetch_keyed_row(
+    cluster_read: Option<&Arc<dyn crate::RangeRead>>,
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    pk_values: &[CqlValue],
+    ck_values: &[CqlValue],
+) -> Result<Option<Option<ferrosa_sstable::types::Partition>>, BackendMessage> {
+    use futures::StreamExt;
+
+    let Some(reader) = cluster_read else {
+        return Ok(None);
+    };
+    let refused = |error: String| {
+        error_response(
+            "58000",
+            &format!("cluster read of {ks}.{table} for UPDATE/DELETE failed: {error}"),
+        )
+    };
+    let cl = crate::cluster_read::read_consistency().map_err(refused)?;
+    let strategy = {
+        let snapshot = schema.snapshot();
+        let keyspace = snapshot
+            .keyspaces
+            .get(ks)
+            .ok_or_else(|| refused(format!("keyspace {ks} has no metadata")))?;
+        ferrosa_cluster::ring::strategy::ReplicationStrategy::try_from(&keyspace.replication)
+            .map_err(|error| refused(format!("invalid replication strategy: {error}")))?
+    };
+    let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
+        .map_err(|e| error_response("22000", &e.to_string()))?;
+    let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
+    let table_id = ferrosa_storage::TableId::new(ks, table);
+    let mut stream = reader
+        .stream_key(&table_id, &decorated, cl, &strategy)
+        .await
+        .map_err(refused)?;
+    let mut found: Option<ferrosa_sstable::types::Partition> = None;
+    while let Some(item) = stream.next().await {
+        let ferrosa_sstable::types::Partition {
+            key,
+            deletion,
+            static_row,
+            rows,
+        } = item.map_err(refused)?;
+        if key != decorated {
+            continue;
+        }
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|row| row.clustering == clustering)
+            .collect();
+        let narrowed = ferrosa_sstable::types::Partition {
+            key,
+            deletion,
+            static_row,
+            rows,
+        };
+        // A partition streamed in fragments carries the row in at most one of them;
+        // the fragment that holds it wins over the ones that do not.
+        if found.as_ref().is_none_or(|kept| kept.rows.is_empty()) {
+            found = Some(narrowed);
+        }
+    }
+    Ok(Some(found))
+}
+
+/// The row a `WHERE` naming the full storage key addresses, as `name -> value`, if it
+/// exists AND satisfies every equality of the `WHERE` (`predicate`, key columns
+/// included). `Ok(None)` means the statement affects no row.
+///
+/// The image is the one [`read_current_row_for_update`] returns: committed storage
+/// with the open transaction's own writes overlaid, so a statement sees its
+/// transaction's earlier writes.
+fn matching_keyed_row(
+    target: &KeyedRow<'_>,
+    pk_values: &[CqlValue],
+    ck_values: &[CqlValue],
+    predicate: &std::collections::HashMap<String, CqlValue>,
+    txn: Option<&mut TxnWriteSet>,
+) -> Result<Option<MatchedRow>, BackendMessage> {
+    debug_assert_eq!(pk_values.len(), target.meta.partition_key.len());
+    debug_assert_eq!(ck_values.len(), target.meta.clustering_key.len());
+    let image = read_current_row_for_update(
+        target.engine,
+        target.schema,
+        target.ks,
+        target.table,
+        pk_values,
+        ck_values,
+        txn,
+        target.fetched,
+    )?;
+    let Some(image) = image else {
+        return Ok(None);
+    };
+    let values = row_values(
+        image.clone(),
+        target.meta,
+        target.schema,
+        target.ks,
+        target.jsonb_limits,
+    )?;
+    if !predicate_matches(&values, predicate) {
+        return Ok(None);
+    }
+    // The image is in DECLARED column order; pair it with the declared names so
+    // `eval_set_expr` can resolve a `SetExpr::Column` by name.
+    let image = target.meta.columns.keys().cloned().zip(image.0).collect();
+    Ok(Some(MatchedRow { values, image }))
+}
+
+/// A row [`matching_keyed_row`] found: its decoded values (what a predicate and a
+/// foreign-key probe compare) and its SQL image (what `SET` expressions read).
+struct MatchedRow {
+    values: std::collections::HashMap<String, CqlValue>,
+    image: std::collections::HashMap<String, SqlValue>,
+}
+
 /// Read the CURRENT row an arithmetic `UPDATE`'s `SET` expression must evaluate
 /// against, keyed by the `WHERE`-supplied primary key.
 ///
@@ -5209,6 +5934,9 @@ pub(crate) async fn execute_update(
 /// The read is a normal point read of the row's storage, so the engine records it in
 /// the read set a serializable COMMIT validates — a concurrent writer of the same row
 /// fails that commit rather than silently losing this update.
+// Table identity, the row key, the open write-set and the cluster-read result are each
+// independent inputs every caller already holds; a wrapper struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_current_row_for_update(
     engine: &StorageEngine,
     schema: &Schema,
@@ -5217,6 +5945,7 @@ pub(crate) fn read_current_row_for_update(
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
     txn: Option<&mut TxnWriteSet>,
+    fetched: Option<Option<&ferrosa_sstable::types::Partition>>,
 ) -> Result<Option<Row>, BackendMessage> {
     use std::collections::HashMap;
 
@@ -5257,14 +5986,21 @@ pub(crate) fn read_current_row_for_update(
     let row: Option<Row> = if let Some(found) = overlay.get(&key) {
         found.clone()
     } else {
-        // Not written by this transaction: read the committed row from storage.
-        let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
-            .map_err(|e| error_response("22000", &e.to_string()))?;
-        let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
-        let table_id = ferrosa_storage::TableId::new(ks, table);
-        let partition = engine
-            .read_clustering_row(&table_id, &decorated, &clustering)
-            .map_err(|e| error_response("58000", &e.to_string()))?;
+        // Not written by this transaction: the committed row. A cluster deployment has
+        // already read it through the ring (`fetched`); otherwise this node's storage
+        // is the complete answer.
+        let partition = match fetched {
+            Some(found) => found.cloned(),
+            None => {
+                let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
+                    .map_err(|e| error_response("22000", &e.to_string()))?;
+                let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
+                let table_id = ferrosa_storage::TableId::new(ks, table);
+                engine
+                    .read_clustering_row(&table_id, &decorated, &clustering)
+                    .map_err(|e| error_response("58000", &e.to_string()))?
+            }
+        };
         match partition {
             Some(partition) => {
                 let codec = TableCodec::build(ks, table, schema)
@@ -5431,10 +6167,10 @@ fn as_f64(value: &SqlValue) -> f64 {
     }
 }
 
-/// Execute a single-row `DELETE`: a row-level tombstone. The equality `WHERE`
-/// supplies the full primary key identifying the row. Returns `CommandComplete
-/// "DELETE 1"` — the engine writes a tombstone unconditionally, so the count is
-/// reported as 1 when the write lands (Cassandra has no match count).
+/// Execute a `DELETE`. A `WHERE` naming the full storage key reads that row and writes
+/// a row-level tombstone only if it exists and matches EVERY equality of the `WHERE`;
+/// any other `WHERE` is resolved to its rows (index or filtering scan). Returns
+/// `CommandComplete "DELETE N"`, N being the rows actually deleted, as PostgreSQL does.
 pub(crate) async fn execute_delete(
     context: DmlContext<'_>,
     del: &DeleteStmt,
@@ -5451,6 +6187,7 @@ pub(crate) async fn execute_delete(
         mut txn,
         jsonb_limits,
         row_events: _,
+        cluster_read,
     } = context;
 
     // DELETE ... RETURNING is out of scope for this PR. Fail loud.
@@ -5529,13 +6266,6 @@ pub(crate) async fn execute_delete(
     }
     let key_values = &where_values;
 
-    // Parent-side enforcement: refuse the DELETE while any child still references this row. The
-    // probe is an index lookup on the child's FK index (built by `ADD FOREIGN KEY`), and it is a
-    // normal read, so it lands in the read set a serializable COMMIT validates.
-    if let Err((code, message)) = crate::pg_fk::check_parent_row(engine, &snap, meta, key_values) {
-        return vec![error_response(&code, &message)];
-    }
-
     let mut pk_values = Vec::with_capacity(meta.partition_key.len());
     for name in &meta.partition_key {
         match key_values.get(name) {
@@ -5559,6 +6289,49 @@ pub(crate) async fn execute_delete(
                 )]
             }
         }
+    }
+
+    // PostgreSQL semantics: only an EXISTING row matching the WHOLE `WHERE` is deleted,
+    // and the tag counts exactly that (t_e945d04e). A missing row, or one the non-key
+    // equalities reject, is `DELETE 0` and writes no tombstone.
+    let fetched = match fetch_keyed_row(
+        cluster_read.as_ref(),
+        schema,
+        ks,
+        table,
+        &pk_values,
+        &ck_values,
+    )
+    .await
+    {
+        Ok(fetched) => fetched,
+        Err(error) => return vec![error],
+    };
+    let row = match matching_keyed_row(
+        &KeyedRow {
+            engine,
+            schema,
+            meta,
+            ks,
+            table,
+            jsonb_limits,
+            fetched: fetched.as_ref().map(Option::as_ref),
+        },
+        &pk_values,
+        &ck_values,
+        key_values,
+        txn.as_deref_mut(),
+    ) {
+        Ok(Some(row)) => row,
+        Ok(None) => return complete_tag("DELETE", 0),
+        Err(msg) => return vec![msg],
+    };
+
+    // Parent-side enforcement: refuse the DELETE while any child still references this row. The
+    // probe is an index lookup on the child's FK index (built by `ADD FOREIGN KEY`), and it is a
+    // normal read, so it lands in the read set a serializable COMMIT validates.
+    if let Err((code, message)) = crate::pg_fk::check_parent_row(engine, &snap, meta, &row.values) {
+        return vec![error_response(&code, &message)];
     }
 
     let mutation = match build_delete_mutation(ks, table, &pk_values, &ck_values) {
@@ -5686,6 +6459,13 @@ async fn eval_scalar_value(
             // end's, and an unresolvable `regclass` name is an error, not NULL.
             let out = apply_cast(&inner, *ty, env.schema, env.default_schema)?;
             Ok((out, ColumnType::Int))
+        }
+        // The select-list scalar grammar does not build this (only `VALUES` does);
+        // evaluated with the same conversion so the arm is meaningful, not a stub.
+        ScalarValue::TypeCast { value, ty } => {
+            let (inner, _) = Box::pin(eval_scalar_value(value, ctx)).await?;
+            let out = ferrosa_sql::cast_value(inner, *ty).map_err(|e| exec_error_response(&e))?;
+            Ok((out, *ty))
         }
         ScalarValue::Subquery(stmt) => eval_scalar_subquery(stmt, ctx).await,
     }
@@ -5815,6 +6595,7 @@ fn value_column_type(v: &SqlValue) -> ColumnType {
         SqlValue::Inet(_) => ColumnType::Inet,
         SqlValue::Jsonb(_) => ColumnType::Jsonb,
         SqlValue::JsonPath(_) => ColumnType::JsonPath,
+        SqlValue::Interval(_) => ColumnType::Interval,
         SqlValue::TextArray(_) => ColumnType::TextArray,
         SqlValue::Array(array) => ColumnType::Array(array.elem),
     }
@@ -5976,7 +6757,7 @@ pub(crate) async fn load_catalog_with_mvcc(
         if !mvcc.snapshot_is_active(snapshot) {
             return Err(error_response(
                 "40001",
-                "PostgreSQL transaction snapshot expired",
+                crate::autocommit_retry::SNAPSHOT_EXPIRED,
             ));
         }
     }
@@ -6831,6 +7612,49 @@ mod tests {
 
     // ── Text decode (parse the canonical forms) ───────────────────────────
 
+    /// `int8[]` (OID 1016) as a text literal, and the refusals.
+    #[test]
+    fn int8_array_params_decode_from_text_and_refuse_bad_input() {
+        assert_eq!(
+            decode_param(0, 1016, Some(b"{1, -2,NULL}")),
+            SqlValue::Array(ferrosa_sql::ArrayValue::new(
+                ferrosa_sql::ArrayElem::BigInt,
+                vec![SqlValue::Int(1), SqlValue::Int(-2), SqlValue::Null],
+            ))
+        );
+        assert_eq!(param_err(0, 1016, b"{1,x}").sqlstate, "22P02");
+        // A binary text[] (element OID 25) sent under int8[].
+        let mut text_array = Vec::new();
+        for word in [1i32, 0, 25, 1, 1] {
+            text_array.extend_from_slice(&word.to_be_bytes());
+        }
+        text_array.extend_from_slice(&1i32.to_be_bytes());
+        text_array.push(b'a');
+        assert_eq!(param_err(1, 1016, &text_array).sqlstate, "42804");
+    }
+
+    /// `interval` (OID 1186) in both formats, and its result encodings.
+    #[test]
+    fn interval_params_decode_and_results_encode_in_both_formats() {
+        let iv = SqlValue::Interval(ferrosa_sql::Interval {
+            months: 14,
+            days: -3,
+            micros: 7_200_000_000,
+        });
+        assert_eq!(
+            decode_param(0, 1186, Some(b"1 year 2 mons -3 days 02:00:00")),
+            iv
+        );
+        let binary = encode_value(1, ColumnType::Interval, &iv).expect("binary interval");
+        assert_eq!(binary.len(), 16);
+        assert_eq!(decode_param(1, 1186, Some(&binary)), iv);
+        assert_eq!(
+            encode_value(0, ColumnType::Interval, &iv),
+            Some(b"1 year 2 mons -3 days +02:00:00".to_vec())
+        );
+        assert_eq!(column_type_oid(ColumnType::Interval), 1186);
+    }
+
     #[test]
     fn decode_param_text_for_new_types() {
         use num_bigint::BigInt;
@@ -7136,26 +7960,105 @@ mod tests {
     }
 
     /// A type with no text form is refused by NAME rather than blamed on the client's value, so
-    /// the message says what is missing. Timestamp/Date/Time are not implemented for text input
-    /// yet; that is a documented gap, not a silent misread.
+    /// the message says what is missing. Date/Time are not implemented for text input yet;
+    /// that is a documented gap, not a silent misread.
     #[test]
     fn a_column_type_without_a_text_form_is_refused_by_name() {
         let limits = crate::jsonb_wire::test_limits();
         let err = value_to_cql(
             &SqlValue::Text("2024-01-01".to_string().into()),
-            &CqlType::Timestamp,
+            &CqlType::Date,
             &limits,
         )
-        .expect_err("text into timestamp is not implemented");
+        .expect_err("text into date is not implemented");
         let dbg = format!("{err:?}");
         assert!(
             dbg.contains("0A000"),
             "unimplemented, not a value mismatch: {dbg}"
         );
         assert!(
-            dbg.contains("Timestamp"),
+            dbg.contains("Date"),
             "the message must name the type: {dbg}"
         );
+    }
+
+    /// Text into a `timestamp` column is UTC (t_59df79e5). An offset is refused by name
+    /// (PostgreSQL would discard it); malformed text is `22007`, never a default.
+    #[test]
+    fn text_into_a_timestamp_column_is_utc_and_refuses_an_offset() {
+        use ferrosa_common::CqlValue as C;
+        let limits = crate::jsonb_wire::test_limits();
+        let c = |text: &str| {
+            value_to_cql(
+                &SqlValue::Text(text.to_string().into()),
+                &CqlType::Timestamp,
+                &limits,
+            )
+        };
+        // 2024-01-01 00:00:00 UTC, in the cell's milliseconds.
+        let new_year = C::Timestamp(1_704_067_200_000);
+        for text in [
+            "2024-01-01 00:00:00",
+            "2024-01-01T00:00:00",
+            " 2024-01-01 ",
+            "2024-01-01",
+        ] {
+            assert_eq!(c(text).unwrap(), new_year, "{text:?}");
+        }
+        let code = |text: &str| format!("{:?}", c(text).expect_err(text));
+        assert!(code("2024-01-01 00:00:00+05").contains("0A000"));
+        assert!(code("2024-01-01 00:00:00+05").contains("time zone"));
+        for bad in ["yesterday", "2024-13-01 00:00:00", "2024-01-01 25:00:00"] {
+            assert!(code(bad).contains("22007"), "{bad}");
+        }
+    }
+
+    /// Text into a `timestamptz` column applies its zone offset; the column is found by
+    /// its marker, not by its CQL type (which is `timestamp` for both).
+    #[test]
+    fn text_into_a_timestamptz_column_applies_its_offset() {
+        use ferrosa_common::CqlValue as C;
+        let ferrosa_sql::Statement::CreateTable(stmt) = ferrosa_sql::parse_statement(
+            "CREATE TABLE t (id bigint PRIMARY KEY, at timestamptz, plain timestamp)",
+        )
+        .unwrap() else {
+            panic!("expected CREATE TABLE")
+        };
+        let meta = crate::ddl::plan_create_table(&stmt, "ks").expect("plan");
+        let limits = crate::jsonb_wire::test_limits();
+        let write = |column: &str, text: &str| {
+            column_value_to_cql(
+                &meta,
+                column,
+                &SqlValue::Text(text.to_string().into()),
+                &CqlType::Timestamp,
+                &limits,
+            )
+        };
+        let new_year = C::Timestamp(1_704_067_200_000);
+        for text in [
+            "2024-01-01 00:00:00",
+            "2024-01-01 05:30:00+05:30",
+            "2023-12-31 19:00:00-05",
+            "2024-01-01T00:00:00Z",
+        ] {
+            assert_eq!(write("at", text).unwrap(), new_year, "{text}");
+        }
+        assert!(format!(
+            "{:?}",
+            write("plain", "2024-01-01 05:00:00+05").unwrap_err()
+        )
+        .contains("0A000"));
+        assert!(format!("{:?}", write("at", "nope").unwrap_err()).contains("22007"));
+        // A typed value is not re-read.
+        let typed = column_value_to_cql(
+            &meta,
+            "at",
+            &SqlValue::Timestamp(1_704_067_200_000_000),
+            &CqlType::Timestamp,
+            &limits,
+        );
+        assert_eq!(typed.unwrap(), new_year);
     }
 
     #[test]
@@ -10438,10 +11341,11 @@ mod txn_buffer_tests {
         engine.shutdown().unwrap();
     }
 
-    /// Negative control for the READ path: a CONSTANT `SET` reads nothing and keeps the
-    /// historical semantics — a blind upsert of the addressed key.
+    /// A CONSTANT `SET` lands on the addressed row, leaves the other cells alone, and is
+    /// NOT an upsert: a key with no live row is `UPDATE 0` and gains no row (t_e945d04e;
+    /// this test pinned the old blind upsert before).
     #[tokio::test]
-    async fn constant_set_keeps_the_blind_upsert_and_reads_nothing() {
+    async fn constant_set_updates_the_row_and_never_upserts() {
         let (_dir, engine, schema) = new_engine_with_arith_table();
         exec_ok(
             &engine,
@@ -10463,13 +11367,17 @@ mod txn_buffer_tests {
             "a column the SET does not name must be untouched: {rows:?}"
         );
 
-        // The documented upsert divergence is unchanged: a constant SET on a key with no
-        // live row still writes the row.
-        exec_ok(&engine, &schema, "UPDATE t SET b = 'new' WHERE id = 99").await;
+        // PostgreSQL semantics: a key with no live row matches nothing and writes nothing.
+        let msgs = run_sql(&engine, &schema, "UPDATE t SET b = 'new' WHERE id = 99").await;
+        assert!(
+            matches!(
+                msgs.as_slice(),
+                [BackendMessage::CommandComplete { tag }] if tag == "UPDATE 0"
+            ),
+            "{msgs:?}"
+        );
         let rows = read_arith_rows(&engine, &schema).await;
-        assert_eq!(rows.len(), 2, "a constant SET still upserts: {rows:?}");
-        assert_eq!(rows[1][0].as_deref(), Some("99"), "{rows:?}");
-        assert_eq!(rows[1][3].as_deref(), Some("new"), "{rows:?}");
+        assert_eq!(rows.len(), 1, "UPDATE is not an upsert: {rows:?}");
         engine.shutdown().unwrap();
     }
 

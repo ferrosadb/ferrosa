@@ -51,7 +51,7 @@ jobs:
     # carries the previous version, so cutting there would label the build
     # with a stale version and then cut a second one when the bot pushes.
     if: "github.event_name != 'push' || startsWith(github.event.head_commit.message, 'chore(release): v')"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -134,7 +134,7 @@ jobs:
     needs: [release]
     # Only for runs that were meant to release; PR / merge-queue checks report on the PR.
     if: failure() && github.event_name != 'pull_request' && github.event_name != 'merge_group'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -160,3 +160,15 @@ jobs:
             exit 1
           fi
           echo "ops alert posted"
+
+  # A failed or cancelled scheduled run opens (or comments on) this workflow's
+  # `scheduled-failure` issue. See scheduled-failure-alert.yml.
+  alert:
+    needs: [release, alert-ops]
+    if: (failure() || cancelled()) && github.event_name == 'schedule'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/scheduled-failure-alert.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}

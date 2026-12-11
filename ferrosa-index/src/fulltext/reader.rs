@@ -92,7 +92,8 @@ impl FullTextIndexReader {
     /// Execute a parsed [`FtsQuery`] and return scored hits.
     ///
     /// Results are sorted by descending BM25 score, one hit per key: a key's
-    /// per-term scores sum. The order of equal scores is unspecified.
+    /// per-term scores sum. Equal scores are ordered by ascending key so the
+    /// result is deterministic across processes and index layouts.
     pub fn search(&self, query: &FtsQuery) -> Vec<FtsHit> {
         // Normalize query terms through the index's analyzer first, so a term
         // the index dropped/rewrote (e.g. a stop word) can't silently force a
@@ -113,8 +114,8 @@ impl FullTextIndexReader {
             .collect();
         hits.sort_by(|a, b| {
             b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&a.score)
+                .then_with(|| a.partition_key.cmp(&b.partition_key))
         });
         hits
     }
@@ -593,6 +594,20 @@ mod tests {
         );
         // pk1 has tf=3, so it should score higher.
         assert_eq!(hits[0].partition_key, b"pk1");
+    }
+
+    #[test]
+    fn equal_score_hits_are_ordered_by_key() {
+        let reader = make_reader(&[(b"pk3", "rust"), (b"pk1", "rust"), (b"pk2", "rust")]);
+        for _ in 0..20 {
+            let hits = reader.search_str("rust").unwrap();
+            let keys: Vec<Vec<u8>> = hits.iter().map(|hit| hit.partition_key.clone()).collect();
+            assert_eq!(
+                keys,
+                vec![b"pk1".to_vec(), b"pk2".to_vec(), b"pk3".to_vec()],
+                "equal-score hits must be ordered by key"
+            );
+        }
     }
 
     #[test]

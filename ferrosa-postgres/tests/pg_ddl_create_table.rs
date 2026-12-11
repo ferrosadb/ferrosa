@@ -594,13 +594,13 @@ async fn pg_ddl_create_table_key_mapping_and_if_not_exists() {
     // An unknown type is 42704 and names the type.
     let unknown = fx
         .client
-        .batch_execute("CREATE TABLE bad (id int PRIMARY KEY, v timestamptz)")
+        .batch_execute("CREATE TABLE bad (id int PRIMARY KEY, v money)")
         .await;
     let msg = message(unknown);
-    assert!(msg.contains("timestamptz"), "message names the type: {msg}");
+    assert!(msg.contains("money"), "message names the type: {msg}");
     let unknown = fx
         .client
-        .batch_execute("CREATE TABLE bad (id int PRIMARY KEY, v timestamptz)")
+        .batch_execute("CREATE TABLE bad (id int PRIMARY KEY, v money)")
         .await;
     assert_eq!(sqlstate(unknown), "42704");
     assert!(
@@ -700,9 +700,10 @@ async fn pg_ddl_create_table_named_refusals_survive_end_to_end() {
         // (sql, expected sqlstate)
         ("CREATE TABLE t (id int PRIMARY KEY, v int UNIQUE)", "0A000"),
         // `DEFAULT` is no longer refused: it is recorded for the INSERT path
-        // (`pg_default`, Oban W3).
+        // (`pg_default`, Oban W3). Nor is an inline CHECK (enforced, `pg_oban_ddl.rs`
+        // `inline_check_constraints_are_enforced`); its NO INHERIT form still is.
         (
-            "CREATE TABLE t (id int PRIMARY KEY, v int CHECK (v > 0))",
+            "CREATE TABLE t (id int PRIMARY KEY, v int CHECK (v > 0) NO INHERIT)",
             "0A000",
         ),
         ("CREATE TABLE nosuch.t (id int PRIMARY KEY)", "0A000"),

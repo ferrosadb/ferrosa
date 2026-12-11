@@ -12,6 +12,8 @@
 //! **types** (`messages`) — the pure, infra-free foundation (harness layer H1)
 //! that the connection state machine and SCRAM exchange build on.
 
+pub mod advisory;
+pub mod advisory_cluster;
 pub(crate) mod authz;
 pub mod catalog;
 mod catalog_stream;
@@ -56,6 +58,7 @@ pub mod store;
 mod txn_write_set;
 
 mod accord_access;
+pub mod autocommit_retry;
 
 pub use cluster_read::{ClusterRangeRead, ClusterRead, RangeRead};
 pub use connection::{ConnError, Connection, TlsPolicy};

@@ -26,6 +26,10 @@ last_updated: 2026-09-28
 
 ## Next
 
+- Lean gaps: `copy::copy_value` and `access::array_has_string` extract as `sorry`
+  (Aeneas reports nested borrows when a loop carries borrowed reader values). An
+  index-based walk over owned offsets would let both translate.
+
 - T-105 done (printers, output budget). Open: PgText is verified against documented
   PostgreSQL 16 behavior and the source rules, not yet a live postgres:16 differential
   (T-301); an `io::Write` sink adapter; `PgText` key sort allocates one Vec per object.

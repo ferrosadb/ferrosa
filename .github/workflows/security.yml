@@ -36,7 +36,7 @@ concurrency:
 jobs:
   advisories:
     name: Dependency Advisories
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       # GitHub's westus2 DNS/proxy experiment can bypass the agent's DNS,
@@ -119,7 +119,7 @@ jobs:
 
   python-advisories:
     name: Python Advisories
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - *prepare_hardened_dns
@@ -157,7 +157,7 @@ jobs:
 
   node-advisories:
     name: Node Advisories
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - *prepare_hardened_dns
@@ -176,7 +176,7 @@ jobs:
 
   go-advisories:
     name: Go Advisories
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - *prepare_hardened_dns
@@ -214,7 +214,7 @@ jobs:
 
   secrets:
     name: Secret Scan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - *prepare_hardened_dns
@@ -262,7 +262,7 @@ jobs:
 
   codeql:
     name: CodeQL (${{ matrix.language }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     # Code scanning needs GitHub Code Security turned on for the repository;
     # until it is, analyze runs the queries and then fails to upload.
@@ -301,3 +301,15 @@ jobs:
       - uses: github/codeql-action/analyze@1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1
         with:
           category: /language:${{ matrix.language }}
+
+  # A failed or cancelled scheduled run opens (or comments on) this workflow's
+  # `scheduled-failure` issue. See scheduled-failure-alert.yml.
+  alert:
+    needs: [advisories, python-advisories, node-advisories, go-advisories, secrets, codeql]
+    if: (failure() || cancelled()) && github.event_name == 'schedule'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/scheduled-failure-alert.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}

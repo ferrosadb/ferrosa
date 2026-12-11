@@ -154,3 +154,26 @@ failed binds keep readiness false. This closes the startup window where an
 empty listener-status map could briefly make an occupied-port node look ready.
 
 SPARQL startup retains the controller’s shared write-path source. It does not freeze a standalone DirectWritePath before pairing. Subsequent operations observe the current deployment authority.
+
+Directory-lock ownership explicitly unlocks on `DirLock` drop before closing its
+file. A duplicated or transiently fork-inherited descriptor cannot prolong a
+released owner's lock. Process-lifetime node locks remain retained until exit.
+A deterministic duplicate-descriptor regression covers immediate reacquisition
+and verifies that closing the old duplicate cannot release the new owner's lock.
+
+The shutdown-log regression queues all 20,000 lines behind one initial writer
+pause. It retains the 30-second production drain deadline and exact line/ordering
+assertions, avoiding accumulated scheduler rounding from per-line test sleeps.
+The hidden delay environment variable applies once before the first log write.
+
+## Seeded maintenance dispersion
+
+Server startup attaches a host-ID-derived immutable policy after new/replay/
+restore construction. Soft per-table flush thresholds and routine background
+phases use reproducible offsets, controlled by
+`FERROSA_MAINTENANCE_JITTER_PERCENT` (default 10, zero disables) and optional
+`FERROSA_MAINTENANCE_JITTER_SEED`. Existing engine config literals are unchanged.
+Per-row scheduling uses only a precomputed atomic threshold. Hard memory/WAL
+pressure and explicit durability operations bypass offsets; routine intervals
+skip missed ticks. Offset arithmetic and pressure bypass have focused tests;
+throughput, p99, backlog and memory effects require matched load validation.

@@ -28,6 +28,9 @@ pub struct FlushCompleteEvent {
     pub table: String,
     /// Secondary index declarations: `(index_name, column_position)`.
     pub indexed_columns: Vec<(String, usize)>,
+    /// The table's clustering column types, in key order: the order the
+    /// built sidecars' postings are sorted in (t_81752c74).
+    pub clustering_types: Vec<String>,
 }
 
 /// Hook that fires on flush/compaction completion to schedule eager index builds.
@@ -77,6 +80,7 @@ impl EagerIndexBuilder {
                 clustering_source: None,
                 partition_key_source: None,
                 filter_predicate: None,
+                clustering_types: event.clustering_types.clone(),
             };
             if self.scheduler.submit(job).is_ok() {
                 submitted += 1;
@@ -133,6 +137,7 @@ mod tests {
             keyspace: "test_ks".to_string(),
             table: "test_table".to_string(),
             indexed_columns: vec![("idx_val".to_string(), 0)],
+            clustering_types: vec!["blob".to_string()],
         };
 
         let submitted = builder.on_flush_complete(&event);
@@ -249,6 +254,7 @@ mod tests {
             keyspace: "test_ks".to_string(),
             table: "test_table".to_string(),
             indexed_columns: vec![("idx_val".to_string(), 0)],
+            clustering_types: vec!["blob".to_string()],
         };
         builder.on_flush_complete(&flush_event_1);
 
@@ -257,6 +263,7 @@ mod tests {
             keyspace: "test_ks".to_string(),
             table: "test_table".to_string(),
             indexed_columns: vec![("idx_val".to_string(), 0)],
+            clustering_types: vec!["blob".to_string()],
         };
         builder.on_flush_complete(&flush_event_2);
 
@@ -266,6 +273,7 @@ mod tests {
             keyspace: "test_ks".to_string(),
             table: "test_table".to_string(),
             indexed_columns: vec![("idx_val".to_string(), 0)],
+            clustering_types: vec!["blob".to_string()],
         };
         let submitted = builder.on_compaction_complete(&compaction_event);
         assert_eq!(

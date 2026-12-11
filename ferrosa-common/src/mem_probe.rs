@@ -228,8 +228,13 @@ pub fn site_key_bytes() -> [i64; SITE_COUNT] {
 mod tests {
     use super::*;
 
+    // Exact deltas share process-global counters. Serialize only test fixtures;
+    // this mutex is absent from production builds.
+    static PROBE_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn recording_moves_live_and_peak_only_when_installed() {
+        let _fixture = PROBE_FIXTURE.lock().unwrap();
         if installed() {
             let before = live_bytes();
             record_alloc(1_000_000);
@@ -249,13 +254,16 @@ mod tests {
 
     #[test]
     fn reset_peak_lowers_the_high_water_to_the_current_live_value() {
-        if !installed() {
-            return;
+        let _fixture = PROBE_FIXTURE.lock().unwrap();
+        if installed() {
+            record_alloc(4_000_000);
+            assert!(peak_bytes() >= live_bytes());
+            reset_peak();
+            assert_eq!(peak_bytes(), live_bytes());
+            record_dealloc(4_000_000);
+        } else {
+            reset_peak();
+            assert_eq!((live_bytes(), peak_bytes()), (0, 0));
         }
-        record_alloc(4_000_000);
-        assert!(peak_bytes() >= live_bytes());
-        reset_peak();
-        assert_eq!(peak_bytes(), live_bytes());
-        record_dealloc(4_000_000);
     }
 }

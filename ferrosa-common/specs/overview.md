@@ -159,3 +159,26 @@ the clock contract.
 `reconcile_cmp` supplies the timestamp-first cell ordering used by memtable and read/compaction/repair merges. At equal timestamps a deletion wins, then the existing full-cell ordering resolves same-kind ties. The comparison borrows payloads and adds no stored fields; it does not make a later operation win every equal timestamp.
 
 Cell reconciliation accepts borrowed deferred payload views with identical ordering to resident cells; the helper owns no payload bytes.
+
+### Synchronization and verification update (2026-12-03)
+
+Registered admission lookup borrows process-lifetime budget identities from immutable published maps. Cold registration remains serialized. Criterion and sync-probe counters cover warmed lookup costs; no guarantee is made about storage or Tokio locks.
+
+### Reusable immutable sequence components
+
+`ReusablePool` preallocates a bounded set of publication slots. Loans provide
+exclusive mutation; `Published` handles share immutable values and defer reuse
+until readers release them. Optional recycling clears retired payload references
+only under exclusive ownership. `SequencePool` builds a persistent rank-indexed
+AVL sequence from those slots, sharing unchanged paths between snapshots and
+iterating lazily without constructing a row vector. Updates return an explicit
+`PoolExhausted` error and leave the old sequence unchanged when capacity is
+unavailable. Neither component has a heap-growth fallback. Literal zero total
+allocations also requires a nonallocating payload clone, such as `Arc::clone`.
+
+These are tested components, not an integrated MVCC memtable implementation.
+The memtable still uses its existing synchronization and allocation strategy;
+production capacity sizing and caller backpressure remain integration work.
+
+Allocation-probe unit tests serialize their process-global counter fixtures;
+production allocation recording remains atomic and gains no mutex.

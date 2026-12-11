@@ -449,6 +449,99 @@ fn validate_snapshot_record(
     Ok(())
 }
 
+/// Read `state-machine.snapshot.bin` through a buffered reader: the metadata
+/// is decoded straight off the file and the payload is read once, at its
+/// framed length, into the buffer that becomes the published snapshot.
+///
+/// The previous `fs::read` + `bincode::deserialize` held the whole file AND a
+/// decoded copy of it at once. The framing is checked against the file
+/// length before the payload is allocated, so a corrupt length prefix cannot
+/// ask for more memory than the file holds.
+fn read_persisted_snapshot(path: &Path) -> std::io::Result<PersistedSnapshot> {
+    use std::io::{Read, Seek};
+    let invalid = |e: bincode::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    let file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut reader = std::io::BufReader::new(file);
+    let meta: SnapshotMeta<u64, BasicNode> =
+        bincode::deserialize_from(&mut reader).map_err(invalid)?;
+    let payload_len: u64 = bincode::deserialize_from(&mut reader).map_err(invalid)?;
+    let prefix_len = reader.stream_position()?;
+    if prefix_len.checked_add(payload_len) != Some(file_len) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "persisted snapshot frames a {payload_len}-byte payload after a \
+                 {prefix_len}-byte prefix, but the file is {file_len} bytes"
+            ),
+        ));
+    }
+    let capacity = usize::try_from(payload_len)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    reader.take(payload_len).read_to_end(&mut bytes)?;
+    if bytes.len() != capacity {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "persisted snapshot payload is shorter than its frame",
+        ));
+    }
+    Ok(PersistedSnapshot { meta, bytes })
+}
+
+/// Seal a committed-log recovery: the scratch machine's metadata at the
+/// first index where every incarnation agrees becomes the startup snapshot.
+/// Why `order_against_local_incarnations` could not order a persisted
+/// startup snapshot against the engine.
+///
+/// `repairable` is set only when the committed log was read contiguously
+/// through the committed index and never creates the local incarnation:
+/// nothing local can order the two, but a peer's committed cut can say which
+/// incarnation the cluster names (t_264c39f1). Every other cause (no log, a
+/// hole, an unreadable entry or marker) is a local-evidence failure and keeps
+/// the refusal.
+#[derive(Debug)]
+struct OrderingRefusal {
+    reason: String,
+    repairable: bool,
+}
+
+fn finish_committed_log_recovery(
+    start: u64,
+    names: &str,
+    scratch: FerrosStateMachine,
+) -> Result<(SnapshotMeta<u64, BasicNode>, Vec<u8>), String> {
+    let Some(through) = scratch.last_applied else {
+        return Err("committed-log recovery ended without an applied index".into());
+    };
+    let data = SnapshotData {
+        state: scratch.state,
+        last_applied: scratch.last_applied,
+        last_membership: scratch.last_membership.clone(),
+    };
+    let bytes = encode_snapshot(&data).map_err(|e| format!("encode recovered snapshot: {e}"))?;
+    tracing::warn!(
+        snapshot_index = start,
+        recovered_through = %through,
+        tables = names,
+        "persisted Raft snapshot lagged a committed table replacement this node already \
+         applied; verified committed-log recovery folded entries {}..={} into metadata \
+         (no physical effects replayed) and starts Raft from there",
+        start + 1,
+        through.index
+    );
+    let meta = SnapshotMeta {
+        last_log_id: data.last_applied,
+        last_membership: data.last_membership,
+        snapshot_id: format!(
+            "{}-committed-log-recovery-{}",
+            through.index,
+            Uuid::new_v4()
+        ),
+    };
+    Ok((meta, bytes))
+}
+
 /// Keep the coordination inode after unlocking: another process may hold it.
 struct SnapshotWriterLock(std::fs::File);
 
@@ -610,6 +703,9 @@ pub struct FerrosStateMachine {
     /// Cancellation must not allow a later apply to silently skip this suffix.
     unconsumed_input: Option<u64>,
     apply_failure: Option<String>,
+    /// The group's committed log, read only by startup recovery to order a
+    /// persisted snapshot against table replacements committed after it.
+    committed_log: Option<super::log_store::CommittedLogReader>,
     #[cfg(test)]
     projection_syncs: Arc<std::sync::atomic::AtomicU64>,
     last_applied: Option<LogId<u64>>,
@@ -660,6 +756,16 @@ impl FerrosStateMachine {
 
     pub fn set_recovery_admission(&mut self, admission: Arc<super::quarantine::RecoveryAdmission>) {
         self.recovery_admission = admission;
+    }
+
+    /// Give startup recovery read access to this group's committed log.
+    ///
+    /// [`Self::recover_from_persisted_snapshot`] needs it when the persisted
+    /// snapshot predates a committed table replacement this node already
+    /// applied physically: only the committed entries after the snapshot can
+    /// order the snapshot's incarnation against the one on disk.
+    pub(crate) fn set_committed_log(&mut self, log: super::log_store::CommittedLogReader) {
+        self.committed_log = Some(log);
     }
 
     #[cfg(test)]
@@ -715,6 +821,7 @@ impl FerrosStateMachine {
             recovery_required: self.recovery_required,
             _physical_owner: None,
             apply_failure: self.apply_failure.clone(),
+            committed_log: None,
             #[cfg(test)]
             projection_syncs: Arc::clone(&self.projection_syncs),
         }
@@ -880,6 +987,7 @@ impl FerrosStateMachine {
             pending_apply: None,
             unconsumed_input: None,
             apply_failure: None,
+            committed_log: None,
             #[cfg(test)]
             projection_syncs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
@@ -1076,6 +1184,7 @@ impl FerrosStateMachine {
             pending_apply: None,
             unconsumed_input: None,
             apply_failure: None,
+            committed_log: None,
             #[cfg(test)]
             projection_syncs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
@@ -1330,6 +1439,56 @@ impl FerrosStateMachine {
         }
     }
 
+    /// Tables in `tables` whose locally held incarnation differs from the one
+    /// `tables` names, paired with the LOCAL incarnation's id.
+    ///
+    /// The local incarnation is what the engine has registered (its
+    /// `TABLE_ID_EXTENSION`), else what the live schema registry names. A
+    /// table with local data but neither is an error: nothing says which
+    /// incarnation owns those rows. Without an engine there is no physical
+    /// state, so there is nothing to conflict with.
+    fn incarnation_conflicts(
+        &self,
+        tables: &BTreeMap<(String, String), TableMetadata>,
+        context: &str,
+    ) -> Result<Vec<(TableId, Uuid)>, String> {
+        let (Some(schema), Some(engine)) = (&self.schema, &self.engine) else {
+            return Ok(Vec::new());
+        };
+        let local = schema.snapshot();
+        let mut conflicts = Vec::new();
+        for (name, incoming) in tables {
+            if ferrosa_schema::is_system_keyspace(&name.0) {
+                continue;
+            }
+            let tid = TableId::new(&name.0, &name.1);
+            let physical = engine.table_schema(&tid);
+            let physical_id = physical
+                .as_ref()
+                .and_then(|table| table.extensions.get(ferrosa_schema::TABLE_ID_EXTENSION))
+                .map(|value| {
+                    Uuid::parse_str(value).map_err(|e| {
+                        format!("{context}: invalid stored table incarnation for {tid}: {e}")
+                    })
+                })
+                .transpose()?;
+            let known_id = physical_id.or_else(|| local.tables.get(name).map(|table| table.id));
+            match known_id {
+                Some(id) if id != incoming.id => conflicts.push((tid, id)),
+                None if engine.memtable_size(&tid) > 0
+                    || table_has_local_artifacts(engine, &tid)
+                        .map_err(|e| format!("{context}: inspect unbound table {tid}: {e}"))? =>
+                {
+                    return Err(format!(
+                        "{context}: table {tid} has data but no authoritative local incarnation; restore schema provenance before retrying"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(conflicts)
+    }
+
     fn sync_schema_and_engine_from_state(
         &self,
         context: &'static str,
@@ -1338,39 +1497,12 @@ impl FerrosStateMachine {
         let _lifecycle = self.schema.as_ref().map(|schema| schema.lifecycle_write());
         // A same-name table with a different UUID owns none of the local old
         // incarnation's rows. Retire physical state before publishing its identity.
-        if let (Some(schema), Some(engine)) = (&self.schema, &self.engine) {
-            let local = schema.snapshot();
-            let mut retired = Vec::new();
-            for (name, incoming) in &self.state.tables {
-                if ferrosa_schema::is_system_keyspace(&name.0) {
-                    continue;
-                }
-                let tid = TableId::new(&name.0, &name.1);
-                let physical = engine.table_schema(&tid);
-                let physical_id = physical
-                    .as_ref()
-                    .and_then(|table| table.extensions.get(ferrosa_schema::TABLE_ID_EXTENSION))
-                    .map(|value| {
-                        Uuid::parse_str(value).map_err(|e| {
-                            format!("{context}: invalid stored table incarnation for {tid}: {e}")
-                        })
-                    })
-                    .transpose()?;
-                let known_id = physical_id.or_else(|| local.tables.get(name).map(|table| table.id));
-                match known_id {
-                    Some(id) if id != incoming.id => retired.push(tid),
-                    None if engine.memtable_size(&tid) > 0
-                        || table_has_local_artifacts(engine, &tid).map_err(|e| {
-                            format!("{context}: inspect unbound table {tid}: {e}")
-                        })? =>
-                    {
-                        return Err(format!(
-                            "{context}: table {tid} has data but no authoritative local incarnation; restore schema provenance before retrying"
-                        ));
-                    }
-                    _ => {}
-                }
-            }
+        if let Some(engine) = &self.engine {
+            let retired: Vec<TableId> = self
+                .incarnation_conflicts(&self.state.tables, context)?
+                .into_iter()
+                .map(|(tid, _)| tid)
+                .collect();
             // Startup must not roll physical data backwards to a lagging
             // snapshot before retained committed DROP/CREATE entries replay.
             // Without that chronology, even a valid local UUID cannot prove
@@ -1649,6 +1781,183 @@ impl FerrosStateMachine {
         Ok(())
     }
 
+    /// Order a persisted startup snapshot against the table incarnations this
+    /// node already holds physically, through the committed log.
+    ///
+    /// A persisted snapshot lags the log by up to `snapshot_logs_since_last`
+    /// entries. When a `DROP TABLE t; CREATE TABLE t` committed inside that
+    /// window, the snapshot names the old incarnation while the engine holds
+    /// the new one and its acknowledged rows. Applying the snapshot as-is
+    /// would either erase those rows (retiring the "superseded" incarnation)
+    /// or, on replay, let the committed `DROP` erase them. So the snapshot
+    /// alone is refused, and this is the verified recovery its refusal asks
+    /// for (t_0a6633c5):
+    ///
+    /// 1. Stream the committed entries after the snapshot, one at a time, and
+    ///    fold them into the snapshot's METADATA only, on a side-effect-free
+    ///    scratch machine (no schema, no engine, no system writes).
+    /// 2. Require the log to be contiguous from `snapshot + 1`, and stop at
+    ///    the first index `R` where every table's metadata names the
+    ///    incarnation the engine holds. Reaching `R` proves the local
+    ///    incarnation was created by a COMMITTED entry after the snapshot, and
+    ///    because apply is ordered, that this node already applied every
+    ///    entry through `R` physically (it holds what entry `R` created).
+    /// 3. Hand back a snapshot at `R`; openraft replays `R+1..` as usual.
+    ///
+    /// Anything short of that proof (no log, a hole, a decode error, a log
+    /// that never creates the local incarnation) keeps the refusal, names
+    /// what was missing, and leaves the physical data untouched.
+    ///
+    /// Memory: one decoded entry plus one copy of the metadata state.
+    fn order_against_local_incarnations(
+        &self,
+        meta: SnapshotMeta<u64, BasicNode>,
+        bytes: Vec<u8>,
+    ) -> Result<(SnapshotMeta<u64, BasicNode>, Vec<u8>), OrderingRefusal> {
+        let data = decode_snapshot(&bytes).map_err(|e| OrderingRefusal {
+            reason: format!("decode persisted snapshot: {e}"),
+            repairable: false,
+        })?;
+        let conflicts = match self.incarnation_conflicts(&data.state.tables, "Raft snapshot") {
+            Ok(conflicts) if conflicts.is_empty() => return Ok((meta, bytes)),
+            Ok(conflicts) => conflicts,
+            // The restoration path reports this refusal itself, unchanged.
+            Err(_) => return Ok((meta, bytes)),
+        };
+        let start = meta.last_log_id.map_or(0, |id| id.index);
+        let names = conflicts
+            .iter()
+            .map(|(tid, _)| tid.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let refuse_with = |why: String, repairable: bool| OrderingRefusal {
+            reason: format!(
+                "Raft snapshot: persisted snapshot at index {start} cannot establish replacement \
+                 order for {names}; local physical data preserved; verified committed-log \
+                 recovery failed: {why}"
+            ),
+            repairable,
+        };
+        let refuse = |why: String| refuse_with(why, false);
+        let Some(log) = &self.committed_log else {
+            return Err(refuse(
+                "this group's committed log was not provided to startup recovery".into(),
+            ));
+        };
+        let (committed, entries) = log
+            .committed_entries_from(start + 1)
+            .map_err(|e| refuse(format!("read the committed marker: {e}")))?;
+        let mut scratch = FerrosStateMachine::new();
+        scratch.state = data.state;
+        scratch.last_applied = meta.last_log_id;
+        scratch.last_membership = meta.last_membership.clone();
+        let by_name = |conflicts: Vec<(TableId, Uuid)>| -> BTreeMap<(String, String), Uuid> {
+            conflicts
+                .into_iter()
+                .map(|(tid, id)| ((tid.keyspace, tid.table), id))
+                .collect()
+        };
+        let mut pending = by_name(conflicts);
+        for (expected, entry) in (start + 1..).zip(entries) {
+            let entry =
+                entry.map_err(|e| refuse(format!("read committed entry {expected}: {e}")))?;
+            if entry.log_id.index != expected {
+                return Err(refuse(format!(
+                    "expected committed entry {expected}, found {} (a hole in the log)",
+                    entry.log_id.index
+                )));
+            }
+            let created = match entry.payload {
+                EntryPayload::Blank => false,
+                EntryPayload::Membership(membership) => {
+                    scratch.last_membership = StoredMembership::new(Some(entry.log_id), membership);
+                    false
+                }
+                EntryPayload::Normal(command) => {
+                    let created = matches!(command.op, RaftOp::CreateTable(_));
+                    scratch.apply_command(command).map_err(|e| {
+                        refuse(format!(
+                            "fold committed entry {} into metadata: {e}",
+                            entry.log_id
+                        ))
+                    })?;
+                    created
+                }
+            };
+            scratch.last_applied = Some(entry.log_id);
+            if !created {
+                continue;
+            }
+            pending.retain(|name, local| {
+                scratch.state.tables.get(name).map(|table| table.id) != Some(*local)
+            });
+            if !pending.is_empty() {
+                continue;
+            }
+            // A table the snapshot agreed on may itself have been replaced
+            // before this point; keep rolling until nothing disagrees.
+            pending = by_name(
+                self.incarnation_conflicts(&scratch.state.tables, "Raft snapshot")
+                    .map_err(refuse)?,
+            );
+            if pending.is_empty() {
+                return finish_committed_log_recovery(start, &names, scratch).map_err(refuse);
+            }
+        }
+        let missing = pending
+            .iter()
+            .map(|((keyspace, table), id)| format!("{keyspace}.{table} (local incarnation {id})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(refuse_with(
+            format!("the committed log through {committed:?} never creates {missing}"),
+            true,
+        ))
+    }
+
+    /// Route a persisted snapshot that cannot be ordered against the local
+    /// table incarnations (t_264c39f1).
+    ///
+    /// A repairable refusal (the committed log never creates the local
+    /// incarnation) is journalled as a quarantine and closes admission; the
+    /// caller then sees `recovery_requires_repair()` and prepares a peer
+    /// snapshot repair. Nothing from the stale snapshot is adopted and no
+    /// physical data is touched. Every other refusal, or one with no
+    /// recovery journal to quarantine through, stays the loud `Err` it was:
+    /// the node runs no Raft rather than start from the stale snapshot.
+    #[allow(clippy::result_large_err)]
+    fn refuse_or_quarantine_unordered(
+        &mut self,
+        refusal: OrderingRefusal,
+    ) -> Result<bool, StorageIOError<u64>> {
+        let reason = match (&self.recovery_session, refusal.repairable) {
+            (Some(session), true) => match session.quarantine_unordered_startup(&refusal.reason) {
+                Ok(()) => {
+                    tracing::error!(
+                        reason = %refusal.reason,
+                        "persisted Raft snapshot cannot be ordered against this node's table \
+                         incarnations; the group is quarantined for a verified peer-snapshot \
+                         repair (the stale snapshot is not adopted, local physical data is \
+                         preserved, admission stays closed until the repair installs)"
+                    );
+                    self.recovery_required = true;
+                    self.recovery_admission
+                        .quarantine("local-raft", refusal.reason);
+                    return Ok(false);
+                }
+                Err(error) => format!(
+                    "{}; and the quarantine for peer repair could not be journalled: {error}",
+                    refusal.reason
+                ),
+            },
+            _ => refusal.reason,
+        };
+        self.apply_failure = Some(reason.clone());
+        Err(StorageIOError::read_state_machine(to_any_error(
+            std::io::Error::other(reason),
+        )))
+    }
+
     #[allow(clippy::result_large_err)]
     pub fn recover_from_persisted_snapshot(&mut self) -> Result<bool, StorageIOError<u64>> {
         let result = (|| {
@@ -1677,17 +1986,15 @@ impl FerrosStateMachine {
                 return Ok(false);
             }
 
-            let bytes = std::fs::read(&path)
+            let PersistedSnapshot { meta, bytes } = read_persisted_snapshot(&path)
                 .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?;
-            let persisted: PersistedSnapshot = bincode::deserialize(&bytes)
-                .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?;
-            self.apply_snapshot_data_from(
-                &persisted.meta,
-                &persisted.bytes,
-                SnapshotSource::Persisted,
-            )
-            .map_err(|error| *error)?;
-            self.publish_snapshot(persisted.meta, persisted.bytes);
+            let (meta, bytes) = match self.order_against_local_incarnations(meta, bytes) {
+                Ok(ordered) => ordered,
+                Err(refusal) => return self.refuse_or_quarantine_unordered(refusal),
+            };
+            self.apply_snapshot_data_from(&meta, &bytes, SnapshotSource::Persisted)
+                .map_err(|error| *error)?;
+            self.publish_snapshot(meta, bytes);
             self.physical_lifecycle.applied(self.last_applied);
             Ok(true)
         })();
@@ -3205,6 +3512,7 @@ impl RaftStateMachine<FerrosRaftConfig> for FerrosStateMachine {
             recovery_required: self.recovery_required,
             _physical_owner: None,
             apply_failure: self.apply_failure.clone(),
+            committed_log: None,
             #[cfg(test)]
             projection_syncs: Arc::clone(&self.projection_syncs),
         }
@@ -10039,6 +10347,383 @@ mod tests {
         assert!(restored.applied_state().await.is_err());
         assert!(restored.build_snapshot().await.is_err());
         assert_eq!(std::fs::read(snapshot_path).unwrap(), snapshot_bytes);
+    }
+
+    /// The node the 2026-11-30 Mac restart stranded (t_0a6633c5).
+    ///
+    /// A persisted snapshot is only rebuilt every 1000 Raft entries, so a
+    /// node can apply `DROP TABLE t` + `CREATE TABLE t` (a new incarnation
+    /// UUID) and keep writing rows into the new incarnation while its newest
+    /// snapshot still names the OLD incarnation. On restart the snapshot says
+    /// `t = old`, the engine holds `t = new`, and startup refused forever:
+    /// "persisted snapshot cannot establish replacement order".
+    ///
+    /// The committed entries after the snapshot DO establish that order:
+    /// they contain the CREATE that minted the incarnation on disk. This
+    /// fixture builds exactly that state through the ordinary apply path and
+    /// a real sled log store, then restarts.
+    struct ReplacedAfterSnapshot {
+        dir: tempfile::TempDir,
+        engine: Arc<StorageEngine>,
+        snapshot_path: PathBuf,
+        log: super::super::log_store::SledLogStore,
+        new_incarnation: Uuid,
+        table: TableId,
+        key: ferrosa_common::DecoratedKey,
+    }
+
+    async fn replaced_after_snapshot(commit_through: u64) -> ReplacedAfterSnapshot {
+        use openraft::storage::RaftLogStorage;
+        let dir = tempfile::tempdir().unwrap();
+        let raft_dir = dir.path().join("raft");
+        std::fs::create_dir_all(&raft_dir).unwrap();
+        let snapshot_path = raft_dir.join("state-machine.snapshot.bin");
+        let engine = test_engine(&dir.path().join("engine"));
+        // Production boot registers the system tables before Raft applies.
+        engine.register_system_tables().unwrap();
+        let schema = Arc::new(test_schema_instance());
+        let mut live = FerrosStateMachine::with_side_effects_and_snapshot_path(
+            Arc::clone(&schema),
+            Arc::clone(&engine),
+            snapshot_path.clone(),
+        );
+
+        let old = simple_table("agent_memory", "intentions");
+        let mut new = simple_table("agent_memory", "intentions");
+        new.id = Uuid::new_v4();
+        assert_ne!(old.id, new.id, "fixture needs two distinct incarnations");
+        let entries = vec![
+            make_entry(
+                1,
+                1,
+                RaftOp::CreateKeyspace(simple_keyspace("agent_memory")),
+            ),
+            make_entry(1, 2, RaftOp::CreateTable(Box::new(old))),
+            make_entry(
+                1,
+                3,
+                RaftOp::DropTable {
+                    keyspace: "agent_memory".into(),
+                    table: "intentions".into(),
+                },
+            ),
+            make_entry(1, 4, RaftOp::CreateTable(Box::new(new.clone()))),
+            make_entry(
+                1,
+                5,
+                RaftOp::CreateTable(Box::new(simple_table("agent_memory", "after_replacement"))),
+            ),
+        ];
+        live.apply(entries[..2].to_vec()).await.unwrap();
+        live.build_snapshot().await.unwrap();
+        live.apply(entries[2..].to_vec()).await.unwrap();
+
+        // A row acknowledged into the NEW incarnation after the snapshot.
+        let table = TableId::new("agent_memory", "intentions");
+        let key = ferrosa_common::DecoratedKey::new(ferrosa_common::PartitionKey::new(
+            b"acknowledged-after-recreate".to_vec(),
+        ));
+        engine
+            .write(
+                &table,
+                &key,
+                Arc::new(ferrosa_sstable::types::Row {
+                    clustering: vec![],
+                    cells: vec![],
+                    deletion: ferrosa_sstable::types::DeletionTime::LIVE,
+                    primary_key_liveness: ferrosa_sstable::types::LivenessInfo::with_timestamp(7),
+                }),
+                7,
+            )
+            .unwrap();
+        engine.flush(&table).unwrap();
+        drop(live);
+
+        // What Raft durably holds for this group: every entry, committed
+        // through `commit_through`.
+        let mut log = super::super::log_store::SledLogStore::new(&raft_dir).unwrap();
+        log.append_recovery_fixture(entries.clone()).await.unwrap();
+        let committed = entries
+            .iter()
+            .find(|entry| entry.log_id.index == commit_through)
+            .map(|entry| entry.log_id);
+        log.save_committed(committed).await.unwrap();
+
+        ReplacedAfterSnapshot {
+            dir,
+            engine,
+            snapshot_path,
+            log,
+            new_incarnation: new.id,
+            table,
+            key,
+        }
+    }
+
+    fn restart(fixture: &ReplacedAfterSnapshot) -> FerrosStateMachine {
+        let mut restarted = FerrosStateMachine::with_side_effects_and_snapshot_path(
+            Arc::new(test_schema_instance()),
+            Arc::clone(&fixture.engine),
+            fixture.snapshot_path.clone(),
+        );
+        restarted.set_committed_log(fixture.log.committed_reader());
+        restarted
+    }
+
+    fn physical_incarnation(engine: &StorageEngine, table: &TableId) -> Option<Uuid> {
+        engine
+            .table_schema(table)?
+            .extensions
+            .get(ferrosa_schema::TABLE_ID_EXTENSION)
+            .map(|id| Uuid::parse_str(id).unwrap())
+    }
+
+    /// RED as written against the startup that only refused: recovery
+    /// returned `Err("... cannot establish replacement order ...")`, so the
+    /// node never started Raft. It fails on that refusal, not on a missing
+    /// symbol (`set_committed_log` was added first as inert plumbing).
+    #[tokio::test]
+    async fn persisted_snapshot_behind_a_committed_replacement_recovers_from_the_committed_log() {
+        let fixture = replaced_after_snapshot(5).await;
+        assert_eq!(
+            physical_incarnation(&fixture.engine, &fixture.table),
+            Some(fixture.new_incarnation),
+            "positive control: the engine holds the NEW incarnation before restart"
+        );
+        let mut restarted = restart(&fixture);
+
+        let recovered = restarted.recover_from_persisted_snapshot();
+        assert!(
+            matches!(recovered, Ok(true)),
+            "startup must recover through the committed log, got {recovered:?}"
+        );
+
+        // Metadata rolled forward exactly to the CREATE that minted the
+        // incarnation on disk, and no further: openraft replays the rest.
+        assert_eq!(restarted.last_applied.map(|id| id.index), Some(4));
+        assert_eq!(
+            restarted
+                .state
+                .tables
+                .get(&("agent_memory".to_string(), "intentions".to_string()))
+                .map(|table| table.id),
+            Some(fixture.new_incarnation)
+        );
+        assert!(
+            !restarted
+                .state
+                .tables
+                .contains_key(&("agent_memory".to_string(), "after_replacement".to_string())),
+            "entry 5 is left for the ordinary replay"
+        );
+        // The physical incarnation and its acknowledged row survived.
+        assert_eq!(
+            physical_incarnation(&fixture.engine, &fixture.table),
+            Some(fixture.new_incarnation)
+        );
+        assert!(
+            fixture
+                .engine
+                .read(&fixture.table, &fixture.key)
+                .unwrap()
+                .is_some(),
+            "the row acknowledged into the new incarnation must survive recovery"
+        );
+        assert!(restarted.apply_failure.is_none());
+        assert!(restarted.applied_state().await.is_ok());
+
+        // The ordinary replay continues from index 5 with nothing skipped.
+        restarted
+            .apply(vec![make_entry(
+                1,
+                5,
+                RaftOp::CreateTable(Box::new(simple_table("agent_memory", "after_replacement"))),
+            )])
+            .await
+            .unwrap();
+        assert_eq!(restarted.last_applied.map(|id| id.index), Some(5));
+        assert!(fixture
+            .engine
+            .read(&fixture.table, &fixture.key)
+            .unwrap()
+            .is_some());
+        drop(fixture.dir);
+    }
+
+    /// ferrosa-memory-private #287/#288 (forge t_deafd7c4): the committed
+    /// marker is written without an fsync of its own, so after a crash it can
+    /// lag the durable log, or be missing. Recovery is WAL replay: entry 4
+    /// is in the durable log and the engine holds the incarnation it minted,
+    /// which proves entry 4 was applied and so committed. A lagging or
+    /// missing marker must not turn that proof into a refusal.
+    ///
+    /// RED on the marker-bounded reader: both cases refused with "the
+    /// committed log through ... never creates agent_memory.intentions".
+    #[tokio::test]
+    async fn a_stale_or_missing_committed_marker_does_not_block_wal_recovery() {
+        for marker in [Some(3), Some(1), None] {
+            let fixture = replaced_after_snapshot(marker.unwrap_or(0)).await;
+            let mut restarted = restart(&fixture);
+            let recovered = restarted.recover_from_persisted_snapshot();
+            assert!(
+                matches!(recovered, Ok(true)),
+                "marker {marker:?}: the durable log proves entry 4 applied; got {recovered:?}"
+            );
+            assert_eq!(
+                restarted.last_applied.map(|id| id.index),
+                Some(4),
+                "marker {marker:?}: metadata rolls forward to the CREATE that minted the \
+                 on-disk incarnation, folding 2..=4 once, with no physical effects replayed"
+            );
+            // Entry 5 is applied exactly once, by the ordinary replay.
+            restarted
+                .apply(vec![make_entry(
+                    1,
+                    5,
+                    RaftOp::CreateTable(Box::new(simple_table(
+                        "agent_memory",
+                        "after_replacement",
+                    ))),
+                )])
+                .await
+                .unwrap();
+            assert_eq!(restarted.last_applied.map(|id| id.index), Some(5));
+            assert!(restarted.apply_failure.is_none());
+            assert!(
+                fixture
+                    .engine
+                    .read(&fixture.table, &fixture.key)
+                    .unwrap()
+                    .is_some(),
+                "marker {marker:?}: the row acknowledged into the new incarnation survives"
+            );
+        }
+    }
+
+    /// t_264c39f1: when the committed log stops BEFORE the CREATE that minted
+    /// the on-disk incarnation, nothing local proves the order. Startup used
+    /// to return `Err` here and run no Raft forever ("refusing Raft
+    /// startup"). It must neither start from the stale snapshot nor refuse
+    /// forever: it quarantines the group durably, closes admission, and
+    /// leaves the physical data untouched for the peer repair to reconcile.
+    /// (The log itself must end there: the committed marker is only a hint,
+    /// see the test above.)
+    #[tokio::test]
+    async fn committed_log_that_never_creates_the_local_incarnation_quarantines_for_peer_repair() {
+        let fixture = replaced_after_snapshot(3).await;
+        for index in [4, 5] {
+            fixture
+                .log
+                .remove_entry_for_test(index)
+                .expect("the log ends at entry 3");
+        }
+        let mut restarted = restart(&fixture);
+        let admission = Arc::new(super::super::quarantine::RecoveryAdmission::new());
+        restarted.set_recovery_admission(Arc::clone(&admission));
+
+        let recovered = restarted.recover_from_persisted_snapshot();
+        assert!(
+            matches!(recovered, Ok(false)),
+            "an unproven order must route to peer repair, not refuse forever: {recovered:?}"
+        );
+        assert!(
+            restarted.recovery_requires_repair(),
+            "the group must enter the quarantine/repair path"
+        );
+        let refusal = admission
+            .admits()
+            .expect_err("a quarantined group admits nothing")
+            .to_string();
+        assert!(refusal.contains("agent_memory.intentions"), "{refusal}");
+        assert!(
+            restarted.last_applied.is_none(),
+            "the stale persisted snapshot must not be adopted"
+        );
+        let record = restarted
+            .recovery_session_handle()
+            .expect("snapshot-path machines carry a recovery session")
+            .record()
+            .unwrap()
+            .expect("the quarantine is journalled");
+        assert_eq!(
+            record.phase,
+            super::super::recovery_journal::RecoveryPhase::Quarantined
+        );
+        assert!(record.reason.contains("never creates"), "{}", record.reason);
+        assert_eq!(
+            physical_incarnation(&fixture.engine, &fixture.table),
+            Some(fixture.new_incarnation),
+            "quarantine leaves the physical incarnation in place"
+        );
+        assert!(fixture
+            .engine
+            .read(&fixture.table, &fixture.key)
+            .unwrap()
+            .is_some());
+
+        // A restart before the repair completes re-enters the same quarantine
+        // from the journal, without re-deriving it.
+        drop(restarted);
+        let mut again = restart(&fixture);
+        assert!(matches!(again.recover_from_persisted_snapshot(), Ok(false)));
+        assert!(again.recovery_requires_repair());
+        assert!(again.last_applied.is_none());
+    }
+
+    /// Without a recovery journal there is nothing to quarantine through, so
+    /// the unproven order keeps the original refusal, loud and data-preserving.
+    #[tokio::test]
+    async fn an_unproven_order_without_a_recovery_journal_still_refuses() {
+        let fixture = replaced_after_snapshot(3).await;
+        // The durable log must end at entry 3 too: entries 4 and 5 would prove the
+        // order through WAL replay (the committed marker is only a hint).
+        for index in [4, 5] {
+            fixture
+                .log
+                .remove_entry_for_test(index)
+                .expect("the log ends at entry 3");
+        }
+        let mut restarted = restart(&fixture);
+        restarted.recovery_session = None;
+
+        let error = restarted
+            .recover_from_persisted_snapshot()
+            .expect_err("no journal, no repair path: refuse")
+            .to_string();
+        assert!(
+            error.contains("cannot establish replacement order"),
+            "{error}"
+        );
+        assert!(error.contains("agent_memory.intentions"), "{error}");
+        assert!(restarted.last_applied.is_none());
+        assert!(fixture
+            .engine
+            .read(&fixture.table, &fixture.key)
+            .unwrap()
+            .is_some());
+    }
+
+    /// A hole in the committed log is not evidence of order either.
+    #[tokio::test]
+    async fn a_hole_in_the_committed_log_refuses_recovery() {
+        let fixture = replaced_after_snapshot(5).await;
+        fixture
+            .log
+            .remove_entry_for_test(3)
+            .expect("fixture removes entry 3");
+        let mut restarted = restart(&fixture);
+
+        let error = restarted
+            .recover_from_persisted_snapshot()
+            .expect_err("a log with a hole proves nothing")
+            .to_string();
+        assert!(error.contains("expected committed entry 3"), "{error}");
+        assert!(restarted.last_applied.is_none());
+        assert!(fixture
+            .engine
+            .read(&fixture.table, &fixture.key)
+            .unwrap()
+            .is_some());
     }
 }
 

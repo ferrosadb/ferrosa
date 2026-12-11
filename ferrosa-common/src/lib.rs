@@ -24,6 +24,7 @@ pub mod cell_ts;
 /// ferrosa-cluster (openraft + sled + the network stack). Two hand-synchronised
 /// copies is what let a bypass ship in one of them.
 pub mod cluster_join;
+pub mod clustering_order;
 pub mod complex_cell;
 pub mod cql_type;
 pub mod data_type;
@@ -34,6 +35,8 @@ pub mod hll;
 pub mod key;
 pub mod mem_probe;
 pub mod murmur3;
+pub mod pooled_sequence;
+pub mod reusable;
 pub mod schema;
 pub mod task_pool;
 pub mod temporal;
@@ -51,6 +54,7 @@ pub use cancel::{CancelReason, CancelToken, Cancelled};
 pub use cell::{CellValue, Timestamp, NO_DELETION_TIME, NO_TIMESTAMP, NO_TTL};
 pub use cell_bytes::{CellBytes, CellBytesMut, CellReadBuffer};
 pub use cell_ts::{is_legacy_ns, normalize_cell_ts, LEGACY_NS_THRESHOLD};
+pub use clustering_order::ClusteringComparator;
 pub use complex_cell::{
     accord_list_cell_path, list_path_element_seq, reconcile, reconcile_cmp,
     reconcile_cmp_with_values, reconcile_ref, CellPath, ComplexColumn, CounterCell, CounterShard,

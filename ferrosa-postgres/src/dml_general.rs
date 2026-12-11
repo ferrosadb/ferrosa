@@ -43,7 +43,7 @@ use ferrosa_storage::Mutation;
 use crate::messages::BackendMessage;
 use crate::mvcc::{MvccCommitError, PgWrite};
 use crate::query::{
-    error_response, exec_error_response, row_description_fields, value_to_cql,
+    column_value_to_cql, error_response, exec_error_response, row_description_fields,
     write_error_response, ReadEnv, ReplySink, ReturningOpts,
 };
 use crate::result_stream::{open_cursor_stream, ResultStream, RESULT_BATCH_ROWS};
@@ -141,7 +141,13 @@ impl<'a> Target<'a> {
         column: &str,
         value: &SqlValue,
     ) -> Result<CqlValue, BackendMessage> {
-        value_to_cql(value, &self.cql_type(env, column)?, env.jsonb_limits)
+        column_value_to_cql(
+            self.meta,
+            column,
+            value,
+            &self.cql_type(env, column)?,
+            env.jsonb_limits,
+        )
     }
 }
 
@@ -419,6 +425,7 @@ impl Writer<'_> {
             pk,
             ck,
             Some(set),
+            None,
         )?;
         match current {
             Some(row) if row.0.as_slice() == old => Ok(()),
@@ -574,7 +581,7 @@ fn commit_standalone(env: &ReadEnv<'_>, set: TxnWriteSet) -> Result<(), BackendM
         Ok(_) => Ok(()),
         Err(MvccCommitError::SerializationFailure) => Err(error_response(
             "40001",
-            "could not serialize PostgreSQL transaction",
+            crate::autocommit_retry::SERIALIZATION_FAILURE,
         )),
         Err(MvccCommitError::Storage(error)) => Err(write_error_response(&error)),
         Err(error) => Err(error_response("58000", &format!("write failed: {error:?}"))),

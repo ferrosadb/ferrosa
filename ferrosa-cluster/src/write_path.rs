@@ -71,13 +71,14 @@ pub fn filter_resumed_fragment(
     mut partition: Partition,
     resume_key: &[u8],
     resume_clustering: &[u8],
+    order: &ferrosa_common::ClusteringComparator,
 ) -> Option<Partition> {
     if partition.key.key.as_bytes() != resume_key {
         return Some(partition);
     }
     partition
         .rows
-        .retain(|row| row.clustering.as_slice() > resume_clustering);
+        .retain(|row| order.compare(&row.clustering, resume_clustering).is_gt());
     let carries_header = partition.static_row.is_some()
         || partition.deletion != ferrosa_sstable::types::DeletionTime::LIVE;
     if partition.rows.is_empty() && !carries_header {
@@ -106,6 +107,7 @@ pub fn filter_resumed_fragment(
 pub(crate) fn resume_filtered_stream(
     stream: PartitionResultStream,
     resume: Option<&ScanResume>,
+    order: ferrosa_common::ClusteringComparator,
 ) -> PartitionResultStream {
     let Some(resume) = resume else { return stream };
     let Some(clustering) = resume.clustering.clone() else {
@@ -121,7 +123,7 @@ pub(crate) fn resume_filtered_stream(
         if p.key.key.as_bytes() == key {
             for row in &p.rows {
                 if let Some(ref last) = last_clustering {
-                    if row.clustering.as_slice() < last.as_slice() {
+                    if order.compare(&row.clustering, last).is_lt() {
                         let hx = |b: &[u8]| crate::hex::lower_prefix(b, 24);
                         return Err(ClusterError::Storage(ferrosa_common::Error::InvalidData(
                             format!(
@@ -140,7 +142,7 @@ pub(crate) fn resume_filtered_stream(
                 last_clustering = Some(row.clustering.clone());
             }
         }
-        Ok(filter_resumed_fragment(p, &key, &clustering))
+        Ok(filter_resumed_fragment(p, &key, &clustering, &order))
     });
     Box::pin(checked.filter_map(|res| async move {
         match res {
@@ -168,6 +170,20 @@ fn local_range_stream(
     Box::pin(stream)
 }
 
+/// The clustering order of `table_id` as the local engine serves it
+/// (t_8f93be9a). Rows of a partition are resumed, merged and checked for
+/// monotonicity in this order; an unknown table fails loudly.
+pub(crate) fn table_clustering_order(
+    engine: &StorageEngine,
+    table_id: &TableId,
+) -> crate::error::Result<ferrosa_common::ClusteringComparator> {
+    engine.clustering_order(table_id).ok_or_else(|| {
+        crate::error::ClusterError::Internal(format!(
+            "no local schema for {table_id}: cannot order its clustering keys"
+        ))
+    })
+}
+
 /// Fragmented (intra-partition streaming) range stream with an optional
 /// resume position. Used by the coordinator-side paging cursor to resume an
 /// unbounded `SELECT *` scan at the last partition key (and, for a wide
@@ -185,7 +201,10 @@ fn local_range_stream_from(
             item.map_err(crate::error::ClusterError::Storage)
                 .map(Arc::unwrap_or_clone)
         });
-    resume_filtered_stream(Box::pin(stream), resume)
+    match table_clustering_order(&engine, table_id) {
+        Ok(order) => resume_filtered_stream(Box::pin(stream), resume, order),
+        Err(e) => Box::pin(futures::stream::once(async move { Err(e) })),
+    }
 }
 
 fn local_projected_range_stream_from(
@@ -200,7 +219,10 @@ fn local_projected_range_stream_from(
             item.map_err(crate::error::ClusterError::Storage)
                 .map(Arc::unwrap_or_clone)
         });
-    resume_filtered_stream(Box::pin(stream), resume)
+    match table_clustering_order(&engine, table_id) {
+        Ok(order) => resume_filtered_stream(Box::pin(stream), resume, order),
+        Err(e) => Box::pin(futures::stream::once(async move { Err(e) })),
+    }
 }
 
 fn local_projected_range_stream(
@@ -420,21 +442,23 @@ fn committed_cdc_event(
 /// timeout → retry storm during the OOM cascade (t_8fc24ce2; same class as the
 /// PR #131 range-read offload). Offloading it keeps the async runtime
 /// responsive while the scan runs.
-async fn offloaded_fulltext_search(
+async fn offloaded_fulltext_search_scored(
     engine: Arc<StorageEngine>,
     table_id: &TableId,
     index_name: &str,
     query: &str,
     limit: Option<usize>,
-) -> crate::error::Result<Vec<Vec<u8>>> {
+) -> crate::error::Result<Vec<(Vec<u8>, f64)>> {
     let table_id = table_id.clone();
     let index_name = index_name.to_string();
     let query = query.to_string();
     tokio::task::spawn_blocking(move || {
-        engine.fulltext_search(&table_id, &index_name, &query, limit)
+        engine.fulltext_search_scored(&table_id, &index_name, &query, limit)
     })
     .await
-    .map_err(|e| crate::error::ClusterError::Internal(format!("fulltext_search task join: {e}")))?
+    .map_err(|e| {
+        crate::error::ClusterError::Internal(format!("scored fulltext_search task join: {e}"))
+    })?
     .map_err(crate::error::ClusterError::Storage)
 }
 
@@ -1453,12 +1477,34 @@ impl WritePath {
         limit: Option<usize>,
         strategy: &crate::ring::strategy::ReplicationStrategy,
     ) -> crate::error::Result<Vec<Vec<u8>>> {
+        Ok(self
+            .fulltext_search_scored(table_id, index_name, query, limit, strategy)
+            .await?
+            .into_iter()
+            .map(|(key, _score)| key)
+            .collect())
+    }
+
+    /// Scored form of [`Self::fulltext_search`]. Returns `(doc_key, BM25 score)`
+    /// pairs ordered by score descending with a deterministic doc-key
+    /// tie-break. Cluster mode requires every peer to advertise
+    /// `CAP_FULLTEXT_SCORED`; older peers fail cleanly rather than receiving an
+    /// unknown message type.
+    pub async fn fulltext_search_scored(
+        &self,
+        table_id: &TableId,
+        index_name: &str,
+        query: &str,
+        limit: Option<usize>,
+        strategy: &crate::ring::strategy::ReplicationStrategy,
+    ) -> crate::error::Result<Vec<(Vec<u8>, f64)>> {
         match self {
             Self::Direct(engine) => {
-                offloaded_fulltext_search(engine.clone(), table_id, index_name, query, limit).await
+                offloaded_fulltext_search_scored(engine.clone(), table_id, index_name, query, limit)
+                    .await
             }
             Self::Pair(coordinator) | Self::DegradedPair(coordinator) => {
-                offloaded_fulltext_search(
+                offloaded_fulltext_search_scored(
                     coordinator.local_storage().clone(),
                     table_id,
                     index_name,
@@ -1469,7 +1515,7 @@ impl WritePath {
             }
             Self::Cluster(coordinator) => {
                 coordinator
-                    .coordinate_fulltext_search(table_id, index_name, query, limit, strategy)
+                    .coordinate_fulltext_search_scored(table_id, index_name, query, limit, strategy)
                     .await
             }
             Self::Unavailable => Err(crate::error::ClusterError::Internal(
@@ -1699,6 +1745,72 @@ impl WritePathAllServingMarkerWriter {
     /// Wrap the node's live, swappable write path.
     pub fn new(write_path: Arc<arc_swap::ArcSwap<WritePath>>) -> Self {
         Self { write_path }
+    }
+}
+
+/// Resolves a keyspace's replication strategy, `None` for a keyspace this
+/// node does not know.
+pub type StrategyResolver = Arc<dyn Fn(&str) -> Option<ReplicationStrategy> + Send + Sync>;
+
+/// The production [`ReplicaRowReader`](crate::accord::ReplicaRowReader): reads
+/// a transaction's read row at QUORUM through the node's live write path (the
+/// coordinator's digest read, `WritePath::pk_read`), then keeps the row state
+/// as of the transaction's snapshot with the encoder the local reader uses
+/// (CL-92(b)). A keyspace whose replication cannot be resolved refuses.
+pub struct WritePathReplicaRowReader {
+    write_path: Arc<arc_swap::ArcSwap<WritePath>>,
+    strategy_of: StrategyResolver,
+}
+
+impl WritePathReplicaRowReader {
+    /// Read through `write_path`, resolving each keyspace's replication with
+    /// `strategy_of` (`None` for a keyspace this node does not know).
+    pub fn new(
+        write_path: Arc<arc_swap::ArcSwap<WritePath>>,
+        strategy_of: StrategyResolver,
+    ) -> Self {
+        Self {
+            write_path,
+            strategy_of,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::accord::ReplicaRowReader for WritePathReplicaRowReader {
+    async fn read_row_at_quorum(
+        &self,
+        read: &ferrosa_storage::accord::TransactionRead,
+        at: ferrosa_common::accord::Timestamp,
+    ) -> Result<Option<Vec<u8>>, crate::accord::apply::RowReadError> {
+        let strategy = (self.strategy_of)(&read.keyspace).ok_or_else(|| {
+            crate::accord::apply::RowReadError {
+                reason: format!(
+                    "keyspace {} has no replication this node can resolve",
+                    read.keyspace
+                ),
+            }
+        })?;
+        let table_id = TableId::new(&read.keyspace, &read.table);
+        let key = DecoratedKey::new(ferrosa_common::PartitionKey::new(read.key.clone()));
+        let partition = self
+            .write_path
+            .load()
+            .pk_read(&table_id, &key, ConsistencyLevel::Quorum, &strategy)
+            .await
+            .map_err(|error| crate::accord::apply::RowReadError {
+                reason: format!("QUORUM read of {table_id} failed: {error}"),
+            })?;
+        Ok(partition.and_then(|partition| {
+            crate::accord::apply::encode_partition_at(
+                &read.keyspace,
+                &read.table,
+                key,
+                partition,
+                None,
+                at,
+            )
+        }))
     }
 }
 
@@ -2271,7 +2383,11 @@ mod tests {
             key: DecoratedKey::new(PartitionKey::new(key.to_vec())),
             clustering: Some(vec![0x05]),
         };
-        let mut out = resume_filtered_stream(stream, Some(&resume));
+        let mut out = resume_filtered_stream(
+            stream,
+            Some(&resume),
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
+        );
         let mut saw_err = false;
         while let Some(item) = out.next().await {
             if let Err(e) = item {
@@ -2312,7 +2428,11 @@ mod tests {
             key: DecoratedKey::new(PartitionKey::new(key.to_vec())),
             clustering: Some(vec![0x05]),
         };
-        let mut out = resume_filtered_stream(stream, Some(&resume));
+        let mut out = resume_filtered_stream(
+            stream,
+            Some(&resume),
+            ferrosa_common::ClusteringComparator::from_types(["blob"]),
+        );
         let mut delivered: Vec<u8> = Vec::new();
         while let Some(item) = out.next().await {
             let p = item.expect("monotonic prefix drop must not error");

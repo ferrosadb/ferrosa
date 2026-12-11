@@ -22,17 +22,21 @@
 mod constant;
 mod dml;
 mod eval;
+mod extract;
+mod interval;
 pub(crate) mod run;
+mod upsert;
 
 pub use constant::{compile_default, DefaultExpr};
 pub(crate) use dml::{compile_dml, infer_dml_params};
+pub use upsert::{compile_conflict_update, ConflictUpdate};
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use crate::ast::{
-    AggArg, BinOp, ColumnRef, Expr, JoinKind, Operand, Projection, ScalarExpr, SelectItem,
-    SelectStmt, TableRef, Term, TypeName, UnaryOp,
+    AggArg, BinOp, ColumnRef, Expr, JoinKind, Operand, Projection, RowSource, ScalarExpr,
+    SelectItem, SelectStmt, TableRef, Term, TypeName, UnaryOp,
 };
 use crate::catalog::{Catalog, SharedTable};
 use crate::exec::{AggFunc, AggSpec, CmpOp, SortKey};
@@ -88,6 +92,14 @@ enum SourceTable {
     Cte(Arc<Query>),
     /// A select with no FROM: exactly one row with no columns.
     OneRow,
+    /// `(VALUES …)`: each row's expressions, evaluated against the enclosing
+    /// query's row when the source is scanned.
+    Values(Vec<Vec<CExpr>>),
+    /// `UNNEST(a, …) [WITH ORDINALITY]`: the array expressions, zipped longest.
+    Unnest {
+        args: Vec<CExpr>,
+        ordinality: bool,
+    },
 }
 
 impl std::fmt::Debug for SourceTable {
@@ -96,6 +108,12 @@ impl std::fmt::Debug for SourceTable {
             SourceTable::Table(t) => f.debug_tuple("Table").field(t.schema()).finish(),
             SourceTable::Cte(q) => f.debug_tuple("Cte").field(q).finish(),
             SourceTable::OneRow => f.write_str("OneRow"),
+            SourceTable::Values(rows) => f.debug_tuple("Values").field(&rows.len()).finish(),
+            SourceTable::Unnest { args, ordinality } => f
+                .debug_struct("Unnest")
+                .field("args", &args.len())
+                .field("ordinality", ordinality)
+                .finish(),
         }
     }
 }
@@ -197,6 +215,12 @@ pub(crate) enum Func {
     ArrayAppend(ArrayElem),
     /// `json_build_object(k1, v1, …)` over scalar values.
     JsonBuildObject,
+    /// `jsonb_typeof(jsonb)`: the top-level kind's name.
+    JsonbTypeof,
+    /// `EXTRACT(field FROM source)` (parsed as `extract('field', source)`): numeric.
+    Extract,
+    /// `date_part('field', source)`: double precision.
+    DatePart,
 }
 
 /// Plan-time type of an expression. `None` is an untyped NULL or parameter,
@@ -387,7 +411,7 @@ impl Compiler<'_> {
         };
         let mut sources = Vec::with_capacity(1 + stmt.joins.len());
         let mut needs_frame = false;
-        let (table, schema) = self.source(&stmt.from, &ctes)?;
+        let (table, schema) = self.source(&stmt.from, parent, &ctes)?;
         self.bind(&mut scope, &stmt.from, schema)?;
         sources.push(Source {
             kind: JoinKind::Inner,
@@ -396,7 +420,7 @@ impl Compiler<'_> {
             on: None,
         });
         for join in self.joins_of(stmt) {
-            let (table, schema) = self.source(&join.table, &ctes)?;
+            let (table, schema) = self.source(&join.table, parent, &ctes)?;
             let width = schema.width();
             self.bind(&mut scope, &join.table, schema)?;
             let (on, _) = self.expr(&join.on, &scope, &ctes, &mut Ctx::Row { clause: "JOIN" })?;
@@ -475,7 +499,18 @@ impl Compiler<'_> {
         }
     }
 
-    fn source(&self, table: &TableRef, ctes: &Ctes) -> Result<(SourceTable, RelSchema), ExecError> {
+    /// A FROM item's rows and schema. `parent` is the enclosing query's scope: a
+    /// computed item (`VALUES` / `UNNEST`) compiles its expressions there, so it reads
+    /// an outer row but never a sibling FROM item (no `LATERAL`).
+    fn source(
+        &self,
+        table: &TableRef,
+        parent: Option<&Scope<'_>>,
+        ctes: &Ctes,
+    ) -> Result<(SourceTable, RelSchema), ExecError> {
+        if let Some(rows) = table.rows.as_deref() {
+            return self.row_source(table.binding_name(), rows, parent, ctes);
+        }
         if table.is_no_relation() {
             return Ok((SourceTable::OneRow, RelSchema::new(Vec::new())));
         }
@@ -495,6 +530,107 @@ impl Compiler<'_> {
             })?;
         let schema = provider.schema().clone();
         Ok((SourceTable::Table(provider), schema))
+    }
+
+    fn row_source(
+        &self,
+        name: &str,
+        rows: &RowSource,
+        parent: Option<&Scope<'_>>,
+        ctes: &Ctes,
+    ) -> Result<(SourceTable, RelSchema), ExecError> {
+        let scope = Scope {
+            bindings: Vec::new(),
+            parent,
+        };
+        let exprs: Vec<&ScalarExpr> = match rows {
+            RowSource::Values { rows, .. } => {
+                let mut all = Vec::new();
+                for row in rows {
+                    all.extend(row.iter());
+                }
+                all
+            }
+            RowSource::Unnest { args, .. } => args.iter().collect(),
+        };
+        if exprs.iter().any(|e| has_subquery(e)) {
+            return Err(ExecError::Unsupported(format!(
+                "a subquery inside the FROM item \"{name}\""
+            )));
+        }
+        let compile = |e: &ScalarExpr, clause: &'static str| {
+            self.expr(e, &scope, ctes, &mut Ctx::Row { clause })
+        };
+        match rows {
+            RowSource::Values { rows, columns } => {
+                let width = if rows.is_empty() { 0 } else { rows[0].len() };
+                if rows.iter().any(|r| r.len() != width) {
+                    return Err(ExecError::eval(
+                        "42601",
+                        "VALUES lists must all be the same length",
+                    ));
+                }
+                let mut types: Vec<Ty> = vec![None; width];
+                let mut compiled = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut out = Vec::with_capacity(width);
+                    for (i, e) in row.iter().enumerate() {
+                        let (c, ty) = compile(e, "VALUES")?;
+                        types[i] = unify_values_type(types[i], ty)?;
+                        out.push(c);
+                    }
+                    compiled.push(out);
+                }
+                let tys: Vec<ColumnType> = types
+                    .into_iter()
+                    .map(|t| t.unwrap_or(ColumnType::Text))
+                    .collect();
+                let schema = item_schema(name, columns, &tys, |i| format!("column{}", i + 1))?;
+                Ok((SourceTable::Values(compiled), schema))
+            }
+            RowSource::Unnest {
+                args,
+                ordinality,
+                columns,
+            } => {
+                let mut compiled = Vec::with_capacity(args.len());
+                let mut tys = Vec::with_capacity(args.len() + 1);
+                for e in args {
+                    let (c, ty) = compile(e, "UNNEST")?;
+                    tys.push(match ty {
+                        Some(ColumnType::Array(elem)) => elem_type(elem),
+                        Some(ColumnType::TextArray) => ColumnType::Text,
+                        other => {
+                            return Err(ExecError::eval(
+                                "42804",
+                                format!("UNNEST needs an array argument, not {other:?}"),
+                            ))
+                        }
+                    });
+                    compiled.push(c);
+                }
+                if *ordinality {
+                    tys.push(ColumnType::BigInt);
+                }
+                let single = args.len() == 1;
+                let schema = item_schema(name, columns, &tys, |i| {
+                    if *ordinality && i == args.len() {
+                        "ordinality".to_string()
+                    } else if single {
+                        name.to_string()
+                    } else {
+                        "unnest".to_string()
+                    }
+                })?;
+                Ok((
+                    SourceTable::Unnest {
+                        args: compiled,
+                        ordinality: *ordinality,
+                    },
+                    schema,
+                ))
+            }
+        }
     }
 
     fn bind(
@@ -796,7 +932,15 @@ impl Compiler<'_> {
             ScalarExpr::Binary { op, left, right } => {
                 let (l, lt) = sub(left, ctx)?;
                 let (r, rt) = sub(right, ctx)?;
-                if !matches!(op, BinOp::And | BinOp::Or | BinOp::Concat) {
+                if !matches!(
+                    op,
+                    BinOp::And
+                        | BinOp::Or
+                        | BinOp::Concat
+                        | BinOp::JsonGet
+                        | BinOp::JsonGetText
+                        | BinOp::JsonHasKey
+                ) {
                     self.record(&l, rt);
                     self.record(&r, lt);
                 }
@@ -894,14 +1038,26 @@ impl Compiler<'_> {
                 whens,
                 otherwise,
             } => {
-                let operand = match operand {
-                    Some(o) => Some(Box::new(sub(o, ctx)?.0)),
-                    None => None,
+                let (operand, operand_ty) = match operand {
+                    Some(o) => {
+                        let (o, ot) = sub(o, ctx)?;
+                        (Some(Box::new(o)), ot)
+                    }
+                    None => (None, None),
                 };
                 let mut ty: Ty = None;
                 let mut arms = Vec::with_capacity(whens.len());
                 for (w, t) in whens {
-                    let (w, _) = sub(w, ctx)?;
+                    let (w, wt) = sub(w, ctx)?;
+                    // A `$n` condition is a boolean; a simple CASE's `$n` takes the
+                    // type of what it is compared with (either side).
+                    match &operand {
+                        Some(o) => {
+                            self.record(&w, operand_ty);
+                            self.record(o, wt);
+                        }
+                        None => self.record(&w, Some(ColumnType::Bool)),
+                    }
                     let (t, tt) = sub(t, ctx)?;
                     ty = ty.or(tt);
                     arms.push((w, t));
@@ -1120,11 +1276,25 @@ fn item_expr(item: &SelectItem) -> (ScalarExpr, String) {
     }
 }
 
+/// `name` after its last `.` (all of it when unqualified).
+fn unqualified(name: &str) -> &str {
+    let b = name.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'.' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    name.split_at(start).1
+}
+
 /// PostgreSQL's default output name for an unaliased expression.
 fn default_name(expr: &ScalarExpr) -> String {
     match expr {
         ScalarExpr::Column(c) => c.name.clone(),
-        ScalarExpr::Func { name, .. } => name.rsplit('.').next().unwrap_or(name).to_string(),
+        ScalarExpr::Func { name, .. } => unqualified(name).to_string(),
         ScalarExpr::Aggregate { func, .. } => aggregate_name(*func).to_string(),
         ScalarExpr::Cast { expr, ty } => match &**expr {
             ScalarExpr::Column(_) | ScalarExpr::Func { .. } => default_name(expr),
@@ -1187,8 +1357,34 @@ fn literal_type(v: &Value) -> Ty {
         Value::Date(_) => Some(ColumnType::Date),
         Value::Time(_) => Some(ColumnType::Time),
         Value::Array(a) => Some(ColumnType::Array(a.elem)),
+        Value::Interval(_) => Some(ColumnType::Interval),
         _ => None,
     }
+}
+
+/// PostgreSQL interval text input (`'30 days'`), for front ends decoding a text
+/// parameter bound as `interval` (OID 1186). Errors carry SQLSTATE 22007/22008.
+pub fn parse_interval(text: &str) -> Result<crate::types::Interval, ExecError> {
+    interval::parse(text)
+}
+
+/// PostgreSQL interval text output (`IntervalStyle = postgres`).
+pub fn format_interval(iv: &crate::types::Interval) -> String {
+    interval::format(iv)
+}
+
+/// The engine column type a `::name` cast produces, or `None` when the engine does not
+/// implement it (`::regclass` and enum casts belong to the front end).
+pub fn cast_target_type(ty: &TypeName) -> Option<ColumnType> {
+    cast_type(ty).ok()
+}
+
+/// Apply a `::type` cast to a value: the same conversion a cast in a general expression
+/// performs (`expr::timestamptz`), for front ends that hold a value outside a query (an
+/// `INSERT ... VALUES` scalar). NULL casts to NULL; a value that does not convert is an
+/// error with its SQLSTATE (`22007`, `22P02`, `42846`, ...), never a default.
+pub fn cast_value(v: Value, ty: ColumnType) -> Result<Value, ExecError> {
+    eval::cast(v, ty)
 }
 
 /// Whether the engine implements a cast to `ty` (`::regclass` is the front end's).
@@ -1256,6 +1452,7 @@ fn scalar_type(name: &str) -> Option<ColumnType> {
         "date" => ColumnType::Date,
         "jsonb" => ColumnType::Jsonb,
         "json" => ColumnType::Json,
+        "interval" => ColumnType::Interval,
         _ => return None,
     })
 }
@@ -1275,6 +1472,46 @@ fn array_elem(ty: ColumnType) -> Result<ArrayElem, ExecError> {
         ColumnType::Jsonb => ArrayElem::Jsonb,
         other => return Err(ExecError::Unsupported(format!("an array of {other:?}"))),
     })
+}
+
+/// The column type of a `VALUES` column across rows: NULL / unknown rows defer to the
+/// others; two known types must agree (`42804`, as PostgreSQL's "VALUES types … cannot
+/// be matched").
+fn unify_values_type(so_far: Ty, next: Ty) -> Result<Ty, ExecError> {
+    match (so_far, next) {
+        (None, t) | (t, None) => Ok(t),
+        (Some(a), Some(b)) if a == b => Ok(Some(a)),
+        (Some(a), Some(b)) => Err(ExecError::eval(
+            "42804",
+            format!("VALUES types {a:?} and {b:?} cannot be matched"),
+        )),
+    }
+}
+
+/// A computed FROM item's schema: the written column aliases first, defaults for the
+/// rest. More aliases than columns is `42P10`, as in PostgreSQL.
+fn item_schema(
+    name: &str,
+    aliases: &[String],
+    tys: &[ColumnType],
+    default: impl Fn(usize) -> String,
+) -> Result<RelSchema, ExecError> {
+    if aliases.len() > tys.len() {
+        return Err(ExecError::eval(
+            "42P10",
+            format!(
+                "table \"{name}\" has {} columns available but {} columns specified",
+                tys.len(),
+                aliases.len()
+            ),
+        ));
+    }
+    let columns = tys
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| Column::new(aliases.get(i).cloned().unwrap_or_else(|| default(i)), *ty))
+        .collect();
+    Ok(RelSchema::new(columns))
 }
 
 /// The scalar type of an array's elements.
@@ -1406,6 +1643,23 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
         BinOp::And => (CExpr::And(l, r), Some(ColumnType::Bool)),
         BinOp::Or => (CExpr::Or(l, r), Some(ColumnType::Bool)),
         BinOp::Cmp(c) => (CExpr::Cmp(c, l, r), Some(ColumnType::Bool)),
+        BinOp::JsonGet | BinOp::JsonGetText | BinOp::JsonHasKey => {
+            json_operand(op_name(op), lt)?;
+            let ty = match op {
+                BinOp::JsonGet => ColumnType::Jsonb,
+                BinOp::JsonGetText => ColumnType::Text,
+                _ => ColumnType::Bool,
+            };
+            (
+                CExpr::Arith {
+                    op,
+                    left: l,
+                    right: r,
+                    ty,
+                },
+                Some(ty),
+            )
+        }
         BinOp::Concat => (
             CExpr::Arith {
                 op,
@@ -1416,7 +1670,10 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
             Some(ColumnType::Text),
         ),
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-            let ty = numeric_result(lt, rt)?;
+            let ty = match interval_result(op, lt, rt)? {
+                Some(ty) => ty,
+                None => numeric_result(lt, rt)?,
+            };
             (
                 CExpr::Arith {
                     op,
@@ -1428,6 +1685,47 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
             )
         }
     })
+}
+
+/// The result type of `+`/`-` with an interval operand (`None`: no interval
+/// involved). An untyped side (a parameter) takes the type the other side needs.
+fn interval_result(op: BinOp, l: Ty, r: Ty) -> Result<Option<ColumnType>, ExecError> {
+    use ColumnType::{Interval, Timestamp, TimestampTz};
+    // `timestamp - timestamp` is the interval between them (`now() - last_accessed_at`).
+    if is_timestamp_difference(op, l, r) {
+        return Ok(Some(Interval));
+    }
+    if l != Some(Interval) && r != Some(Interval) {
+        return Ok(None);
+    }
+    let ty = match (op, l, r) {
+        (BinOp::Add | BinOp::Sub, Some(t @ (Timestamp | TimestampTz)), _) => t,
+        (BinOp::Add, Some(Interval), Some(t @ (Timestamp | TimestampTz))) => t,
+        (BinOp::Add | BinOp::Sub, Some(Interval), Some(Interval)) => Interval,
+        // `$1 - interval`: mbx-cache's `now() - $1::interval` shape with a bound
+        // timestamp. Evaluation refuses a non-timestamp value by name (42883).
+        (BinOp::Add | BinOp::Sub, None, Some(Interval)) => TimestampTz,
+        (BinOp::Add, Some(Interval), None) => TimestampTz,
+        _ => {
+            return Err(ExecError::eval(
+                "42883",
+                format!("operator does not exist: {l:?} {} {r:?}", op_name(op)),
+            ))
+        }
+    };
+    Ok(Some(ty))
+}
+
+/// `timestamp[tz] - timestamp[tz]`. A separate predicate, not an `if let` with nested
+/// alternatives in `interval_result`: every failed alternative of that pattern carried
+/// the rest of `interval_result` with it, and the Lean extraction of this module ran
+/// out of memory (14G+, against 8.9G before it). One boolean keeps a single join.
+fn is_timestamp_difference(op: BinOp, l: Ty, r: Ty) -> bool {
+    op == BinOp::Sub && is_timestamp(l) && is_timestamp(r)
+}
+
+fn is_timestamp(t: Ty) -> bool {
+    matches!(t, Some(ColumnType::Timestamp | ColumnType::TimestampTz))
 }
 
 /// PostgreSQL's numeric promotion: int4 < int8 < numeric < float8.
@@ -1509,6 +1807,14 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
             arity(1..=usize::MAX)?;
             (Func::Least, first_typed())
         }
+        "extract" => {
+            arity(2..=2)?;
+            (Func::Extract, Some(ColumnType::Numeric))
+        }
+        "date_part" => {
+            arity(2..=2)?;
+            (Func::DatePart, Some(ColumnType::Float))
+        }
         "now" | "transaction_timestamp" | "statement_timestamp" | "current_timestamp" => {
             arity(0..=0)?;
             (Func::Now, Some(ColumnType::TimestampTz))
@@ -1529,6 +1835,11 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
                 _ => ArrayElem::Text,
             };
             (Func::ArrayAppend(elem), Some(ColumnType::Array(elem)))
+        }
+        "jsonb_typeof" => {
+            arity(1..=1)?;
+            json_operand("jsonb_typeof", args[0])?;
+            (Func::JsonbTypeof, Some(ColumnType::Text))
         }
         "json_build_object" => {
             if !args.len().is_multiple_of(2) {
@@ -1587,5 +1898,27 @@ fn condition_has_subquery(e: &Expr) -> bool {
         Expr::Not(a) => condition_has_subquery(a),
         Expr::Scalar(s) => has_subquery(s),
         Expr::Compare { .. } => false,
+    }
+}
+
+/// The operator's spelling, for messages.
+fn op_name(op: BinOp) -> &'static str {
+    match op {
+        BinOp::JsonGet => "->",
+        BinOp::JsonGetText => "->>",
+        BinOp::JsonHasKey => "?",
+        _ => "operator",
+    }
+}
+
+/// A jsonb operator's left operand must be `jsonb` (an untyped one is checked when
+/// evaluated). PostgreSQL answers `42883` (no such operator) otherwise.
+fn json_operand(what: &str, ty: Ty) -> Result<(), ExecError> {
+    match ty {
+        None | Some(ColumnType::Jsonb) => Ok(()),
+        Some(other) => Err(ExecError::eval(
+            "42883",
+            format!("{what} is not defined for {other:?}; it takes jsonb"),
+        )),
     }
 }

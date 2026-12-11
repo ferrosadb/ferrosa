@@ -121,6 +121,7 @@ static GLOBAL: counting_alloc::CountingJemalloc = counting_alloc::CountingJemall
 #[export_name = "malloc_conf"]
 pub static malloc_conf: &[u8] = b"dirty_decay_ms:0,muzzy_decay_ms:0\0";
 
+mod advisory_store;
 mod cql_broadcast;
 mod data_dir_lock;
 #[cfg(not(target_env = "msvc"))]
@@ -2000,8 +2001,38 @@ fn inject_test_fault(fault: &str) {
     }
 }
 
+/// Install the process-wide rustls crypto provider, once, before anything builds a
+/// TLS client.
+///
+/// `ferrosa-net` and `ferrosa-cql` pass `rustls::crypto::ring::default_provider()`
+/// explicitly, so they do not need this. The Sentry SDK does: its reqwest transport
+/// takes no provider argument and builds its client against the process default, and
+/// `sentry` is compiled with `rustls-no-provider` (its `rustls` feature would pull
+/// hyper-rustls with aws-lc-rs as well, giving the binary two providers). Without this
+/// call a node with `FERROSA_SENTRY_DSN` set panicked at startup — reqwest
+/// `client.rs:2484`, exit 101 — on every build after 32179a99c. Nodes without a DSN
+/// never build that client, which is why CI stayed green while production could not
+/// start (maas-dev-v2-control, 2026-11-29 and 2026-12-01).
+///
+/// `Err` means a different provider is already installed. That is a defect in how the
+/// binary is assembled, not a condition to paper over, so it panics: the whole point
+/// of this call is that ring is the one provider, chosen once, at startup.
+fn install_crypto_provider() {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect(
+            "a rustls crypto provider was already installed; ferrosa installs ring exactly \
+             once, as the first thing the node does",
+        );
+}
+
 #[tokio::main]
 async fn main() {
+    // FIRST, before the allocator knobs, before the log, and before the Sentry client
+    // that needs it: one process-wide rustls crypto provider. See
+    // `install_crypto_provider` for why the SDK cannot get one for itself.
+    install_crypto_provider();
+
     // Apply jemalloc runtime knobs before any allocation-heavy setup (the tokio
     // runtimes below are built right after this). No-op when the FERROSA_JEMALLOC_*
     // vars are unset; see jemalloc_tuning.rs for why this cannot go through the
@@ -2395,6 +2426,11 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
             ferrosa_storage::StorageEngine::new(storage_config, Some(&storage_upload_handle))?;
         (engine, Vec::new())
     };
+    let storage = storage.with_maintenance_jitter(
+        ferrosa_storage::maintenance_jitter::MaintenanceJitter::from_env_for_identity(
+            &host_id.to_string(),
+        )?,
+    );
     // Object-store access validation and the CAS probe used to be awaited here,
     // before the internode listener bound. A slow or black-holed object store
     // then held a restarting node off the internode lane for up to
@@ -2456,7 +2492,16 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
         secrets: Box::new(ferrosa_schema::EnvSecretsProvider),
         mode: ferrosa_schema::DeploymentMode::Development,
     };
-    let schema = Arc::new(ferrosa_schema::Schema::new(schema_config)?);
+    let schema = ferrosa_schema::Schema::new(schema_config)?;
+    // FERROSA_AUTH_WARN (Sprint D soak) is a node-wide policy, not a per-call
+    // one: apply it to the schema here, at the single construction point, so
+    // every permission decision the node makes — the router's front-line check,
+    // a DDL's post-wait re-check at the point of mutation, and the internal
+    // writes that go through `Schema` — observes the same setting. The value is
+    // already resolved above (env → `StorageEngineConfig::auth_warn`) and is
+    // logged by `log_auth_warn_state`.
+    schema.set_auth_warn_mode(storage_auth_warn);
+    let schema = Arc::new(schema);
 
     // Dedicated subsystem runtimes. The main runtime stays supervisor-only;
     // work below is routed to an explicit pool.
@@ -2826,6 +2871,10 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
         storage.clone(),
     ));
     registry.register(ferrosa_net::codec::MsgType::PairCatchUp, catchup_handler);
+    let digest_handler = Arc::new(ferrosa_cluster::pair::catchup::PairLogDigestHandler::new(
+        storage.clone(),
+    ));
+    registry.register(ferrosa_net::codec::MsgType::PairLogDigest, digest_handler);
 
     // Register MutationForwardHandler for cluster mode write forwarding
     let mutation_fwd_handler = Arc::new(ferrosa_cluster::MutationForwardHandler::new(
@@ -3578,6 +3627,21 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
             auto_cfg,
         );
         ferrosa_cluster::AutoRepairScheduler::spawn(scheduler, shutdown_rx.clone());
+
+        // The transaction fence (ADR-025 point 10): record this node's applied
+        // advisories through Raft and, on the driving node, open a table's
+        // fence once every member applied its advisory and a repair reached
+        // every replica. Cluster transactions that read the table refuse
+        // until then.
+        ferrosa_cluster::txn_fence::spawn_fence_loop(
+            std::sync::Arc::new(ferrosa_cluster::txn_fence::ClusterFencePorts {
+                schema: schema.clone(),
+                ddl_path: cluster_ddl_path.clone(),
+                mode_controller: mode_controller.clone(),
+                engine: storage.clone(),
+            }),
+            shutdown_rx.clone(),
+        );
     }
 
     // `[graph] bind` is authoritative over FERROSA_GRAPH_BIND, then the
@@ -3860,10 +3924,35 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
                 "this ferrosa was built without the `plpgsql-compile` feature".into(),
             )
         };
+        // How many distinct advisory keys one session may hold; a malformed setting
+        // stops the node rather than silently serving the default.
+        let advisory_limit = match ferrosa_postgres::advisory::locks_per_session_from(
+            std::env::var(ferrosa_postgres::advisory::LOCKS_PER_SESSION_ENV)
+                .ok()
+                .as_deref(),
+        ) {
+            Ok(limit) => limit,
+            Err(error) => lifecycle::fatal_exit(1, &error),
+        };
         let query_ctx = std::sync::Arc::new(ferrosa_postgres::QueryContext {
-            procedural: Arc::new(ferrosa_postgres::procedural::Procedural::new(
-                procedural_backend,
-            )),
+            // Advisory locks: on a cluster node (an Accord committer resolves), the lock
+            // table is cluster-wide, kept by Accord conditional writes (t_b2d244ba). A
+            // standalone node keeps its per-node table and never touches this store.
+            procedural: Arc::new(
+                ferrosa_postgres::procedural::Procedural::new(procedural_backend)
+                    .with_advisory_limit(advisory_limit)
+                    .with_cluster_advisory(
+                        u64::from_be_bytes(
+                            host_id.as_bytes()[..8]
+                                .try_into()
+                                .expect("uuid has 16 bytes"),
+                        ),
+                        Arc::new(advisory_store::CqlAdvisoryStore::new(Arc::clone(
+                            &shared_state,
+                        ))),
+                        ferrosa_postgres::advisory_cluster::ClusterTiming::production(),
+                    ),
+            ),
             // A `SELECT` must consult the ring, not only this node's local
             // store: at a replication factor below the node count the local scan
             // returns a fraction of the committed rows, and an unreachable owner
@@ -4407,6 +4496,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// The Sentry SDK's reqwest transport takes no provider argument and builds its
+    /// client against the PROCESS default, so `sentry::init` panics without one.
+    /// This asserts the guard is real: the client builds only because
+    /// `install_crypto_provider` ran first, and it panics if the provider is removed
+    /// from the binary or the dependency is flipped back to another feature.
+    /// (`ferrosa/tests/sentry_dsn_startup_process.rs` proves the same thing through
+    /// the actual startup path, with a DSN set.)
+    #[test]
+    fn sentry_builds_its_http_client_once_a_crypto_provider_is_installed() {
+        install_crypto_provider();
+        // `init` builds the transport, and the transport builds the reqwest client;
+        // without a process default that build panics, so returning IS the assertion.
+        let mut options = sentry::ClientOptions::default();
+        options.dsn = Some("https://k@example.invalid/1".parse().expect("dummy DSN"));
+        let _guard = sentry::init(options);
+    }
 
     /// t_396d4c80: `main` spawned two self-heal controllers, one gated on
     /// mere peer liveness. Startup is imperative code with no other seam to
@@ -6901,6 +7007,10 @@ mod tests {
 
     #[cfg(feature = "flight")]
     #[test]
+    // `resolve_flight_bind` reads FERROSA_FLIGHT_BIND, which
+    // `core_listener_binds_resolve_toml_over_env` sets; without the shared
+    // `env` group the two race under `cargo test` and this one reads 18815.
+    #[serial_test::serial(env)]
     fn flight_advertised_port_follows_the_bind_port_unless_overridden() {
         let bind: std::net::SocketAddr = "0.0.0.0:28815".parse().unwrap();
         assert_eq!(resolve_flight_advertised_port(None, bind), Ok(28815));

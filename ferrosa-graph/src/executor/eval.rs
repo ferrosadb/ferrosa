@@ -398,13 +398,16 @@ fn eval_compare(left: &Value, op: &CompareOp, right: &Value) -> Value {
     }
 
     if let Some(ordering) = integer_ordering(left, right) {
+        // `==` on `Ordering`, not `is_eq`/`is_lt`/`is_gt`: the Lean extraction has no
+        // model of those methods (`specs/lean/gaps/`).
+        use std::cmp::Ordering;
         return Value::Bool(match op {
-            CompareOp::Eq => ordering.is_eq(),
-            CompareOp::Neq => !ordering.is_eq(),
-            CompareOp::Lt => ordering.is_lt(),
-            CompareOp::Gt => ordering.is_gt(),
-            CompareOp::LtEq => !ordering.is_gt(),
-            CompareOp::GtEq => !ordering.is_lt(),
+            CompareOp::Eq => ordering == Ordering::Equal,
+            CompareOp::Neq => ordering != Ordering::Equal,
+            CompareOp::Lt => ordering == Ordering::Less,
+            CompareOp::Gt => ordering == Ordering::Greater,
+            CompareOp::LtEq => ordering != Ordering::Greater,
+            CompareOp::GtEq => ordering != Ordering::Less,
         });
     }
 

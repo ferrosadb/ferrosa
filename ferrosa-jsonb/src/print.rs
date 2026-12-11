@@ -304,16 +304,27 @@ impl Escape {
     }
 }
 
+/// By code point, so the Lean extraction (which cannot switch on a `char`) translates it.
 fn escape_of(c: char) -> Option<Escape> {
-    match c {
-        '"' => Some(Escape::Short("\\\"")),
-        '\\' => Some(Escape::Short("\\\\")),
-        '\u{8}' => Some(Escape::Short("\\b")),
-        '\u{c}' => Some(Escape::Short("\\f")),
-        '\n' => Some(Escape::Short("\\n")),
-        '\r' => Some(Escape::Short("\\r")),
-        '\t' => Some(Escape::Short("\\t")),
-        c if c < ' ' => u8::try_from(u32::from(c)).ok().map(Escape::Control),
-        _ => None,
+    let n = c as u32;
+    if n == 0x22 {
+        Some(Escape::Short("\\\""))
+    } else if n == 0x5c {
+        Some(Escape::Short("\\\\"))
+    } else if n == 0x08 {
+        Some(Escape::Short("\\b"))
+    } else if n == 0x0c {
+        Some(Escape::Short("\\f"))
+    } else if n == 0x0a {
+        Some(Escape::Short("\\n"))
+    } else if n == 0x0d {
+        Some(Escape::Short("\\r"))
+    } else if n == 0x09 {
+        Some(Escape::Short("\\t"))
+    } else if n < 0x20 {
+        // Below 0x20, so the cast is exact.
+        Some(Escape::Control(n as u8))
+    } else {
+        None
     }
 }

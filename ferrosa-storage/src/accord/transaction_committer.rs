@@ -30,6 +30,17 @@ pub struct TransactionWrite {
     pub mutation: Vec<u8>,
 }
 
+/// The `keyspace` a CQL transaction's snapshot was taken in.
+///
+/// `commit_with_reads` has no keyspace parameter, but the snapshot has to be
+/// taken under one: `begin_postgres_snapshot` publishes a barrier that ORDERS
+/// the snapshot in Accord, and an order without a keyspace/routing key cannot
+/// be placed. CQL `BEGIN TRANSACTION` is not scoped to a keyspace (one
+/// transaction may touch several), so the barrier is taken in this sentinel
+/// keyspace instead of any user keyspace. It is a marker, never data: nothing
+/// reads or writes a table under it.
+pub const CQL_SNAPSHOT_KEYSPACE: &str = "\0ferrosa:cql:txn";
+
 /// One buffered read in a transaction: the partition key and the keyspace/table
 /// it targets. Evaluated at the transaction's agreed commit timestamp so the
 /// returned rows are part of the same atomic transaction as the writes.
@@ -110,6 +121,10 @@ pub struct StagedAccordWriteSet {
     /// Accord (which would reach only the reserved key's RF replica set and resurrect the
     /// rows elsewhere). One entry per TRUNCATE, so this is tiny regardless of row count.
     tombstones: Vec<TransactionWrite>,
+    /// The PostgreSQL ROW conflict keys
+    /// ([`crate::accord::conflict_index::PostgresRowConflictKeys`]) a commit registers
+    /// beside its partition keys, bounded per commit. Empty for any other producer.
+    row_conflict_keys: Vec<Vec<u8>>,
 }
 
 impl std::fmt::Debug for StagedAccordWriteSet {
@@ -190,6 +205,12 @@ impl StagedAccordWriteSet {
         (self.keys, self.payloads)
     }
 
+    /// Move the PostgreSQL ROW conflict keys out (empty when none were recorded).
+    #[must_use]
+    pub fn take_row_conflict_keys(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.row_conflict_keys)
+    }
+
     /// Materialize the whole set into a resident `Vec<TransactionWrite>`. TEST ONLY: this
     /// is the shape the staged type exists to remove; production never calls it.
     #[doc(hidden)]
@@ -219,6 +240,7 @@ pub struct StagedAccordWriteSetBuilder {
     keys: Vec<(String, Vec<u8>)>,
     payloads: WriteSetSpillBuilder,
     tombstones: Vec<TransactionWrite>,
+    row_conflict_keys: Vec<Vec<u8>>,
     /// The reserved table-tombstone partition key bytes, resolved once so each `accept`
     /// compares against it without rebuilding the key.
     tombstone_key: Vec<u8>,
@@ -249,6 +271,7 @@ impl StagedAccordWriteSetBuilder {
             keys: Vec::new(),
             payloads: WriteSetSpillBuilder::new(),
             tombstones: Vec::new(),
+            row_conflict_keys: Vec::new(),
             tombstone_key: crate::table_tombstone::table_tombstone_key()
                 .key
                 .as_bytes()
@@ -263,6 +286,7 @@ impl StagedAccordWriteSetBuilder {
             keys: Vec::new(),
             payloads: WriteSetSpillBuilder::with_threshold(threshold_bytes),
             tombstones: Vec::new(),
+            row_conflict_keys: Vec::new(),
             tombstone_key: crate::table_tombstone::table_tombstone_key()
                 .key
                 .as_bytes()
@@ -300,6 +324,12 @@ impl StagedAccordWriteSetBuilder {
         Ok(())
     }
 
+    /// Attach the commit's PostgreSQL ROW conflict keys
+    /// ([`crate::accord::conflict_index::PostgresRowConflictKeys::into_keys`]).
+    pub fn set_row_conflict_keys(&mut self, keys: Vec<Vec<u8>>) {
+        self.row_conflict_keys = keys;
+    }
+
     /// Finish the staging, memory-mapping any spilled region.
     ///
     /// # Errors
@@ -310,6 +340,7 @@ impl StagedAccordWriteSetBuilder {
             keys: self.keys,
             payloads: Arc::new(self.payloads.finish()?),
             tombstones: self.tombstones,
+            row_conflict_keys: self.row_conflict_keys,
         })
     }
 }
@@ -417,7 +448,9 @@ pub trait TransactionCommitter: Send + Sync {
         &self,
         writes: Vec<TransactionWrite>,
         reads: Vec<TransactionRead>,
+        snapshot_ts: Option<Timestamp>,
     ) -> Result<(CommitOutcome, CommitReads), CommitError> {
+        let _ = snapshot_ts;
         if !reads.is_empty() {
             return Err(CommitError {
                 reason: format!(
@@ -539,6 +572,7 @@ impl TransactionCommitter for MockTransactionCommitter {
         &self,
         writes: Vec<TransactionWrite>,
         reads: Vec<TransactionRead>,
+        _snapshot_ts: Option<Timestamp>,
     ) -> Result<(CommitOutcome, CommitReads), CommitError> {
         self.read.lock().expect("committer mutex").push(reads);
         let outcome = self.commit(writes).await?;
@@ -588,7 +622,7 @@ mod tests {
     async fn default_commit_with_reads_accepts_empty_read_set() {
         let committer = WriteOnlyCommitter;
         let (outcome, reads) = committer
-            .commit_with_reads(vec![write("ks", b"a")], Vec::new())
+            .commit_with_reads(vec![write("ks", b"a")], Vec::new(), None)
             .await
             .expect("empty read-set must commit through the default impl");
         assert_eq!(outcome, CommitOutcome::Committed);
@@ -603,7 +637,7 @@ mod tests {
     async fn default_commit_with_reads_rejects_staged_reads_loudly() {
         let committer = WriteOnlyCommitter;
         let err = committer
-            .commit_with_reads(vec![write("ks", b"a")], vec![read("ks", "t", b"a")])
+            .commit_with_reads(vec![write("ks", b"a")], vec![read("ks", "t", b"a")], None)
             .await
             .expect_err("non-empty read-set against the default impl must fail loud");
         assert!(
@@ -620,7 +654,7 @@ mod tests {
         let reads = vec![read("ks", "t", b"a"), read("ks", "t", b"b")];
 
         let (outcome, got) = committer
-            .commit_with_reads(vec![write("ks", b"a")], reads.clone())
+            .commit_with_reads(vec![write("ks", b"a")], reads.clone(), None)
             .await
             .expect("commit_with_reads");
 

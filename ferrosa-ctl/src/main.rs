@@ -429,6 +429,29 @@ enum SstableAction {
         #[arg(long)]
         assume_stopped: bool,
     },
+
+    /// Move aside eviction markers an old evictor wrote for generations
+    /// compaction had already retired (ST-114): unlisted in the manifest, no
+    /// object left, and a newer listed generation in the table. Any other
+    /// unresolvable marker blocks the run. Markers are moved to
+    /// `<table>/quarantine/orphan-markers/`, never deleted. Reads the node's
+    /// manifest and objects through the engine's `FERROSA_S3_*` env config.
+    /// Dry-run by default; refuses a running node.
+    ReconcileEvicted {
+        /// The node's data directory (holds `sstables/` and `raft/`).
+        #[arg(long)]
+        data_dir: std::path::PathBuf,
+
+        /// Move the retired markers. Without this, only the plan is printed.
+        /// The node MUST be stopped.
+        #[arg(long)]
+        apply: bool,
+
+        /// With --apply, proceed although no lock file exists to prove the
+        /// node is stopped.
+        #[arg(long)]
+        assume_stopped: bool,
+    },
 }
 
 /// Raft administration sub-actions.
@@ -919,6 +942,13 @@ async fn main() {
                 apply,
                 assume_stopped,
             ),
+            SstableAction::ReconcileEvicted {
+                data_dir,
+                apply,
+                assume_stopped,
+            } => {
+                commands::evicted::sstable_reconcile_evicted(&data_dir, apply, assume_stopped).await
+            }
         },
         Commands::Schema { action } => match action {
             SchemaAction::Check { nodes } => commands::schema_check(&nodes, creds).await,
