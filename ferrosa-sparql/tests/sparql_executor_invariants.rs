@@ -122,6 +122,11 @@ pub struct Fixture {
 fn fixture() -> Fixture {
     let dir = TempDir::new().unwrap();
     let storage = Arc::new(StorageEngine::new(storage_config(&dir), None).unwrap());
+    // These tests call the raw executor, bypassing engine query admission,
+    // which registers the request keyspace in production.
+    storage
+        .register_table(ferrosa_sparql::triple_store::rdf_triples_schema(KS))
+        .unwrap();
     let write_path = Arc::new(WritePath::direct(Arc::clone(&storage)));
     // Exactly what `main.rs` builds: the default config, addressed with the
     // HTTP layer's default keyspace.

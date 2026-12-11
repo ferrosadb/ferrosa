@@ -509,6 +509,16 @@ used_bytes and metadata_bytes alongside mapped_bytes. Local Criterion measures
 directory hits; database throughput and Linux huge-page realization require live
 validation of this candidate.
 
+## Resident-first compaction input
+
+**Resident-first compaction cursor** — `compaction_scan_iter` borrows verified
+  native-arena or legacy shared chunks without copying their payload or changing
+  their eviction age. A miss lazily opens the same generation's bounded direct
+  source, validates/decompresses into reusable cursor-owned buffers, and does not
+  admit scan data into the shared cache. Deferred value spans use this cursor too.
+  Requested decoder/writer spans still copy through the existing `ReadAt` API.
+
+
 ## Immutable generation extent and verification contracts
 
 Data and partition-index extents are established when opening a sealed SSTable and reused by lookup adapters. File descriptor acquisition and remote rehydration remain the backing reader's responsibility. Growing raw files use the existing dynamic `FileReadAt` contract.
@@ -518,3 +528,7 @@ Independent integrity verification uses a forward physical stream and task-priva
 A successful receipt has private fields, borrows the exact reader and reports verified counts. A publisher must match its owner and discharge any writer-delegated partition count. Full decoding counts clustered rows; framing counts static and clustered rows according to the existing parser. Scratch is per attempt and reused across chunks, never a whole-file materialization or a shared mutable row payload.
 
 The receipt also reports `raw_bytes()`, the stored bytes the forward stream read from the backing file, which equals the file length for a completed pass. The storage engine exports it as read I/O per purpose.
+
+Compaction cache peeks export separate relaxed-atomic hit/miss counters and
+logical resident bytes. They do not inflate foreground cache-hit totals. These
+are logical chunk observations, not physical device reads or compressed bytes.

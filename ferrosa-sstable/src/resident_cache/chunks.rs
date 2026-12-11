@@ -11,6 +11,8 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+mod compaction;
+
 type Key = (u64, usize);
 
 // Bound cold-path eviction work, without limiting any query's results.
@@ -19,6 +21,9 @@ const CACHE_EVICTION_SAMPLE_SIZE: usize = 64;
 struct Counters {
     hits: AtomicU64,
     misses: AtomicU64,
+    compaction_hits: AtomicU64,
+    compaction_misses: AtomicU64,
+    compaction_hit_bytes: AtomicU64,
     loads: AtomicU64,
     loaded_bytes: AtomicU64,
     /// Loads whose bytes were discarded because another load of the same
@@ -78,6 +83,9 @@ pub(crate) struct CacheStats {
     pub cached_bytes: u64,
     pub hits: u64,
     pub misses: u64,
+    pub compaction_hits: u64,
+    pub compaction_misses: u64,
+    pub compaction_hit_bytes: u64,
     pub loads: u64,
     pub loaded_bytes: u64,
     pub duplicate_loads: u64,
@@ -240,6 +248,9 @@ impl ResidentCache {
             metadata_bytes: used_bytes.saturating_sub(mapped_bytes),
             cached_bytes: self.cached.load(Ordering::Relaxed),
             hits: c.hits.load(Ordering::Relaxed),
+            compaction_hits: c.compaction_hits.load(Ordering::Relaxed),
+            compaction_misses: c.compaction_misses.load(Ordering::Relaxed),
+            compaction_hit_bytes: c.compaction_hit_bytes.load(Ordering::Relaxed),
             misses: c.misses.load(Ordering::Relaxed),
             loads: c.loads.load(Ordering::Relaxed),
             loaded_bytes: c.loaded_bytes.load(Ordering::Relaxed),

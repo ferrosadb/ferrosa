@@ -614,6 +614,8 @@ pub fn validate_index_env() -> std::result::Result<(), String> {
     Ok(())
 }
 
+mod compaction_scan;
+
 /// Whether `path` names an index component this crate maps when it is small
 /// enough. The length test is applied by the caller, which knows the file size.
 ///
