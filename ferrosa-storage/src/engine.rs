@@ -12334,11 +12334,6 @@ impl StorageEngine {
         self.commit_log.inject_sync_panic();
     }
 
-    /// Flushes the active memtable for a table to an SSTable on disk.
-    ///
-    /// After flushing, checks if compaction is needed and submits tasks
-    /// to the compaction executor. For pinned tables, S3 upload is skipped
-    /// and max_bytes eviction is enforced if configured.
     /// Turn pre-publication warming of `table_id`'s new SSTables on or off
     /// (on by default, subject to `FERROSA_SSTABLE_WARM*`). Tests that need a
     /// just-flushed generation to be cold turn it off.
@@ -12356,6 +12351,11 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Flushes the active memtable for a table to an SSTable on disk.
+    ///
+    /// After flushing, checks if compaction is needed and submits tasks
+    /// to the compaction executor. For pinned tables, S3 upload is skipped
+    /// and max_bytes eviction is enforced if configured.
     pub fn flush(&self, table_id: &TableId) -> ferrosa_common::Result<()> {
         #[cfg(test)]
         RECOVERY_FLUSH_HOOK.with(|hook| {
