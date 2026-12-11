@@ -60,10 +60,18 @@ in-memory table in tests and by Ferrosa storage in production.
   SQLSTATE. A plain `UPDATE … SET` with such an expression takes the general DML path
   (`DmlStmt`), so both upsert and UPDATE share one evaluator.
 - `interval` (`Value::Interval`, `ColumnType::Interval`; value-only, no interval column is
-  stored): `'30 days'::interval` and `$1::interval` from text, PostgreSQL's verbose input
+  stored): `'30 days'::interval`, the typed literal `interval '30 days'` (parsed as that
+  same cast, general expression grammar only) and `$1::interval` from text, PostgreSQL's verbose input
   (units from microseconds to millennia, `hh:mm:ss`, fractions, `@`/`ago`) and
   `IntervalStyle = postgres` output. `timestamp[tz] ± interval` applies months (day of
   month clamped), then days, then microseconds; `interval ± interval` is field-wise.
+  `timestamp - timestamp` is an interval of whole days plus a same-sign time part
+  (PostgreSQL's `timestamp_mi`, never months). `EXTRACT(field FROM source)` (numeric) and
+  `date_part('field', source)` (double precision) over `timestamp[tz]` (UTC), `date` and
+  `interval`: `epoch`, `year`, `month`, `day`, `hour`, `minute`, `second`,
+  `milliseconds`, `microseconds`, plus `dow`/`doy` for timestamps and dates; an interval's
+  epoch counts a year as 365.25 days and a month as 30. Other PostgreSQL fields are
+  refused `0A000`, unknown ones `22023` (`src/general/extract.rs`, `tests/extract.rs`).
   Months, days and microseconds stay separate; equality, hashing and ordering use
   PostgreSQL's key (30-day months), so `'1 day' = '24 hours'`. ISO 8601 and SQL-standard
   input are refused (`22007`). `src/general/interval.rs`; `parse_interval` /
@@ -130,8 +138,9 @@ in-memory table in tests and by Ferrosa storage in production.
   a leading `-` binds to a numeric literal (`SET c = -5`), it is not a subtraction. The
   new AST nodes are `ArithOp{Add,Sub,Mul}` and `SetExpr{Value,Column,Binary}`, and
   `SetExpr::references_column()` is what tells the front end that an assignment must
-  READ the row rather than blind-upsert it. `WHERE` stays equality-only: the key columns
-  identify the row (Cassandra-style upsert).
+  READ the row for its current values. `WHERE` stays equality-only; the front end applies
+  EVERY equality (key and non-key) to the row it reads, so an `UPDATE`/`DELETE` affects
+  only existing rows matching the whole `WHERE` (PostgreSQL semantics, never an upsert).
 - **`COPY t [(cols)] FROM STDIN [[WITH] (<options>)]`** → `Statement::CopyFromStdin` (the
   payload arrives later as `CopyData` frames, so `ferrosa-postgres` drives it). Options are the
   parenthesised form: `FORMAT (text|csv)`, `DELIMITER '<c>'`, `NULL '<s>'` and `HEADER` are

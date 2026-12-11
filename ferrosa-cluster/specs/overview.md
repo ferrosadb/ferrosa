@@ -495,6 +495,19 @@ is `specs/lean4/Ferrosa/Raft/Quarantine.lean`.
    admission fault is released at the prepared epoch, and the cluster transition
    is re-driven, starting Raft from the installed snapshot.
 
+**Second entry: an unordered startup snapshot (t_264c39f1).** When the
+persisted snapshot names a table incarnation the engine does not hold, and the
+committed log read contiguously through the committed index never creates the
+engine's incarnation, verified committed-log recovery cannot order the two.
+Startup used to refuse Raft forever. It now journals the group `Quarantined`
+(`RecoverySession::quarantine_unordered_startup`, no failed index), closes the
+`local-raft` admission fault, adopts nothing from the stale snapshot, and takes
+the repair above. The peer cut is authoritative: a table it names with the
+local incarnation keeps its rows; one it names with another incarnation
+retires the local one. The orphaned-rows guard is unchanged (absence carries no
+identity). A hole, an unreadable entry, no committed log, or no recovery
+journal still refuses loudly. See `specs/bug-node3-unordered-snapshot-refusal.md`.
+
 A crash before the journal write restarts quarantined and prepares again from
 the larger purge point; a crash after it starts healthy. A refusal that retrying
 cannot fix (orphaned local rows) moves the preparation to `Failed` and the group

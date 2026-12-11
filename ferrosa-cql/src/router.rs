@@ -10083,6 +10083,21 @@ fn route_explain(
         .or(ctx.current_keyspace.as_deref())
         .ok_or_else(|| CqlError::Invalid("no keyspace specified".into()))?;
 
+    // EXPLAIN is a read of the table. Its answer reports that the table exists,
+    // its primary-key layout (the planner needs the key columns) and which index
+    // the statement would use — all schema information about a user table. It
+    // therefore requires the same SELECT the statement it describes requires.
+    // Without this, a role with no grant on a table could map a keyspace and
+    // learn its index design by asking for plans and reading the refusals.
+    //
+    // Checked BEFORE the table lookup so "denied" and "no such table" cannot be
+    // distinguished from the error.
+    state.schema.check_permission_borrowed(
+        ctx.auth,
+        Permission::Select,
+        BorrowedResource::Table(ks, &s.table),
+    )?;
+
     let snap = state.schema.snapshot();
     let table_meta = snap
         .tables

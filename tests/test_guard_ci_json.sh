@@ -10,6 +10,10 @@ SJ="$ROOT/scripts/ci/guard-serde-json-features.sh"
 AF="$ROOT/scripts/ci/guard-arrow-free.sh"
 export CARGO_NET_OFFLINE=true
 fail=0
+# The version the workspace lockfile pins: offline resolution can only pick what
+# `cargo fetch` downloaded, so a hardcoded version breaks on every serde_json bump.
+SJV=$(awk '/^name = "serde_json"$/{getline; gsub(/"/,"",$3); print $3; exit}' "$ROOT/Cargo.lock")
+if [ -z "$SJV" ]; then echo "FAIL could not read the serde_json version from Cargo.lock"; exit 1; fi
 
 # ws <deps-toml> -> prints a temp workspace dir with crate `victim`
 ws() {
@@ -28,16 +32,16 @@ expect() { # name want-exit guard-and-args... (GUARD_MANIFEST_PATH from $MP)
   if [ "$rc" = "$want" ]; then echo "ok   $name"; else echo "FAIL $name: exit $rc, want $want"; echo "$out" | tail -4 | sed 's/^/     /'; fail=1; fi
 }
 
-D=$(ws 'serde_json = "=1.0.149"'); MP="$D/Cargo.toml"
+D=$(ws "serde_json = \"=$SJV\""); MP="$D/Cargo.toml"
 expect "serde_json default features pass" 0 bash "$SJ"
 rm -rf "$D"
-D=$(ws 'serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }'); MP="$D/Cargo.toml"
+D=$(ws "serde_json = { version = \"=$SJV\", features = [\"arbitrary_precision\"] }"); MP="$D/Cargo.toml"
 expect "arbitrary_precision is refused" 1 bash "$SJ"
 rm -rf "$D"
-D=$(ws 'serde_json = { version = "=1.0.149", features = ["preserve_order"] }'); MP="$D/Cargo.toml"
+D=$(ws "serde_json = { version = \"=$SJV\", features = [\"preserve_order\"] }"); MP="$D/Cargo.toml"
 expect "preserve_order is refused" 1 bash "$SJ"
 rm -rf "$D"
-D=$(ws 'serde_json = { version = "=1.0.149", features = ["unbounded_depth"] }'); MP="$D/Cargo.toml"
+D=$(ws "serde_json = { version = \"=$SJV\", features = [\"unbounded_depth\"] }"); MP="$D/Cargo.toml"
 expect "unbounded_depth is refused" 1 bash "$SJ"
 rm -rf "$D"
 D=$(ws ''); MP="$D/Cargo.toml"

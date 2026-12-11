@@ -266,7 +266,7 @@ Not sealed, and why:
 python3 scripts/ci-gates/guard-unsafe.py            # exit 0 clean, 1 violation, 2 cannot scan
 ```
 
-CI runs it in the `unsafe-allowlist` job, alongside its own unit tests. The allowlist has two tables:
+CI runs it in the required `fmt` job ("Format and source guards"), alongside its own unit tests. The allowlist has two tables:
 `[[allow]]` for permitted sites, and `[[debt]]` for the recorded findings — `perf` and `unknown` sites
 that exist today, each with the `fix` that removes it. Keeping them apart is what makes the rule
 enforceable while the tree still contains findings: a `perf` site cannot be admitted as *permitted*, it

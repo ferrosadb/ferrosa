@@ -129,7 +129,9 @@ class OomAuditDailyWorkflowTests(unittest.TestCase):
 
     def test_runs_exactly_the_same_audit_as_the_ci_clippy_job(self):
         daily = jobs(workflow(DAILY))
-        self.assertEqual(list(daily), ["audit"], f"unexpected jobs: {list(daily)}")
+        # `alert` is the scheduled-failure issue every scheduled workflow ends
+        # in (tests/ci/test_scheduled_failure_alert.py); it runs no cargo.
+        self.assertEqual(list(daily), ["audit", "alert"], f"unexpected jobs: {list(daily)}")
         daily_runs = run_scripts(daily["audit"])
 
         clippy_runs = run_scripts(jobs(workflow(CI))["clippy"])
@@ -200,7 +202,9 @@ class OomAuditDailyWorkflowTests(unittest.TestCase):
             self.assertNotIn(leak, raw, f"the daily audit must not use `{leak}`")
 
     def test_every_action_is_sha_pinned(self):
-        pins = uses_lines(DAILY)
+        # A local reusable workflow (`./.github/...`) is this commit's own file,
+        # not a third-party action; there is nothing to pin.
+        pins = [p for p in uses_lines(DAILY) if not p.startswith("./")]
         self.assertGreaterEqual(len(pins), 3, f"expected the standard pins: {pins}")
         for pin in pins:
             ref = pin.split("@")[-1]

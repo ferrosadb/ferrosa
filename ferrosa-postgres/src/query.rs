@@ -2038,8 +2038,10 @@ async fn execute_statement(
         mvcc,
         ddl,
         jsonb_limits,
+        cluster_read,
         ..
     } = env;
+    let cluster_read = cluster_read.reader();
     match stmt {
         // Routed to `execute_query_streaming` before this point.
         Statement::Select(_) => vec![error_response(
@@ -2212,6 +2214,7 @@ async fn execute_statement(
                     txn,
                     jsonb_limits,
                     row_events: None,
+                    cluster_read: cluster_read.clone(),
                 },
                 &ins,
                 &[],
@@ -2229,6 +2232,7 @@ async fn execute_statement(
                 txn,
                 jsonb_limits,
                 row_events: None,
+                cluster_read: cluster_read.clone(),
             };
             execute_update(context, &upd, &[]).await
         }
@@ -2242,6 +2246,7 @@ async fn execute_statement(
                 txn,
                 jsonb_limits,
                 row_events: None,
+                cluster_read,
             };
             execute_delete(context, &del, &[]).await
         }
@@ -2385,7 +2390,7 @@ async fn apply_batch_or_buffer_silent(
                         Ok(_) => Ok(()),
                         Err(MvccCommitError::SerializationFailure) => Err(vec![error_response(
                             "40001",
-                            "could not serialize PostgreSQL transaction",
+                            crate::autocommit_retry::SERIALIZATION_FAILURE,
                         )]),
                         Err(MvccCommitError::Storage(error)) => {
                             Err(vec![write_error_response(&error)])
@@ -2768,18 +2773,23 @@ impl TableKeyCache {
 /// deep clone of every staged frame (~690 MB at 1.1M rows).
 ///
 /// Returns the number of writes emitted (a bounded count, not the set).
-pub(crate) fn prepare_accord_writes_streaming<S>(
+///
+/// It also records each written partition's ROW conflict keys into `row_keys` (bounded;
+/// see `PostgresRowConflictKeys`), which the cluster committer registers so distinct rows
+/// of one partition do not conflict.
+pub(crate) fn prepare_accord_writes_streaming_with_row_keys<S>(
     engine: &StorageEngine,
     schema: &Schema,
     source: &S,
     sink: &mut dyn FnMut(ferrosa_storage::accord::TransactionWrite) -> ferrosa_common::Result<()>,
+    row_keys: &mut ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys,
 ) -> Result<usize, MvccCommitError>
 where
     S: crate::txn_write_set::PgWriteSource + ?Sized,
 {
     let _lifecycle = schema.lifecycle_read();
     source.validate_incarnations(schema)?;
-    let mut builder = AccordWriteSetBuilder::new(engine, schema);
+    let mut builder = AccordWriteSetBuilder::new(engine, schema, row_keys);
     let mut pending: Vec<Mutation> =
         Vec::with_capacity(AccordWriteSetBuilder::BEFORE_IMAGE_PREFETCH_CHUNK);
     source
@@ -2799,12 +2809,29 @@ where
     Ok(builder.finish())
 }
 
+/// The streaming build without the row conflict keys (tests compare its output).
+#[cfg(test)]
+pub(crate) fn prepare_accord_writes_streaming<S>(
+    engine: &StorageEngine,
+    schema: &Schema,
+    source: &S,
+    sink: &mut dyn FnMut(ferrosa_storage::accord::TransactionWrite) -> ferrosa_common::Result<()>,
+) -> Result<usize, MvccCommitError>
+where
+    S: crate::txn_write_set::PgWriteSource + ?Sized,
+{
+    let mut unused = ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys::default();
+    prepare_accord_writes_streaming_with_row_keys(engine, schema, source, sink, &mut unused)
+}
+
 /// The mutable state of one streaming Accord write-set build, factored out so the
 /// per-chunk work is a method over it rather than a free function with a dozen
-/// parameters. See [`prepare_accord_writes_streaming`].
+/// parameters. See [`prepare_accord_writes_streaming_with_row_keys`].
 struct AccordWriteSetBuilder<'a> {
     engine: &'a StorageEngine,
     schema: &'a Schema,
+    /// Each written partition's ROW conflict keys, recorded as its mutation streams past.
+    row_keys: &'a mut ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys,
     codecs: std::collections::HashMap<TableKey, TableCodec>,
     overlays:
         std::collections::HashMap<TableKey, std::collections::HashMap<Vec<SqlValue>, Option<Row>>>,
@@ -2834,10 +2861,15 @@ impl<'a> AccordWriteSetBuilder<'a> {
     /// O(write-set), so the streaming shape (and its commit peak) is preserved.
     const BEFORE_IMAGE_PREFETCH_CHUNK: usize = 4096;
 
-    fn new(engine: &'a StorageEngine, schema: &'a Schema) -> Self {
+    fn new(
+        engine: &'a StorageEngine,
+        schema: &'a Schema,
+        row_keys: &'a mut ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys,
+    ) -> Self {
         Self {
             engine,
             schema,
+            row_keys,
             codecs: std::collections::HashMap::new(),
             overlays: std::collections::HashMap::new(),
             count: 0,
@@ -2971,6 +3003,10 @@ impl<'a> AccordWriteSetBuilder<'a> {
             //
             // The partition bytes are MOVED out of the consumed mutation instead of
             // copied with `as_bytes().to_vec()`.
+            self.row_keys.record_partition(
+                mutation.key.key.as_bytes(),
+                mutation.rows.iter().map(|row| row.clustering.as_slice()),
+            );
             let partition_key = mutation.key.key.into_bytes();
             let mutation_bytes = if partition_keys.is_empty() {
                 // The shared serialize buffer is reused, so this rare no-row path takes
@@ -3437,6 +3473,12 @@ pub(crate) struct DmlContext<'a> {
     /// Where a write to a table with triggers records its row event (D13); `None` when the
     /// caller fires no triggers.
     pub(crate) row_events: crate::procedural::triggers::EventSink<'a>,
+    /// The cluster read path, when this deployment has one. A keyed `UPDATE`/`DELETE`
+    /// reads the row it addresses through it (at the front end's read consistency),
+    /// because this node's local storage may not hold the row or may not have applied
+    /// its latest committed write. `None` (standalone, unit tests) reads local storage,
+    /// which IS the complete answer there.
+    pub(crate) cluster_read: Option<Arc<dyn crate::RangeRead>>,
 }
 
 impl ReturningOpts<'_> {
@@ -3492,6 +3534,7 @@ pub(crate) async fn execute_insert(
         mut txn,
         jsonb_limits,
         row_events,
+        cluster_read: _,
     } = context;
 
     let ReturningOpts {
@@ -3925,8 +3968,9 @@ fn conflict_outcome(
             )),
         };
     }
-    let existing =
-        read_current_row_for_update(cx.engine, cx.schema, cx.ks, cx.table, row.pk, row.ck, txn)?;
+    let existing = read_current_row_for_update(
+        cx.engine, cx.schema, cx.ks, cx.table, row.pk, row.ck, txn, None,
+    )?;
     let Some(existing) = existing else {
         return Ok(ConflictOutcome::Insert);
     };
@@ -5197,6 +5241,7 @@ async fn apply_update_row(
             &row.pk_values,
             &row.ck_values,
             txn.as_deref_mut(),
+            None,
         )
         .map_err(|e| vec![e])?;
         let Some(image) = image else { return Ok(false) };
@@ -5362,6 +5407,7 @@ async fn apply_delete_row(
             &row.pk_values,
             &row.ck_values,
             txn.as_deref_mut(),
+            None,
         )
         .map_err(|e| vec![e])?;
         let Some(image) = image else { return Ok(false) };
@@ -5485,8 +5531,9 @@ async fn delete_rows_by_predicate(
 /// Execute an `UPDATE`. The `WHERE` decides which rows are targeted, in one of three
 /// ways:
 ///
-/// - it names every **storage-key** column (partition + clustering) — the historical
-///   path — and the `SET` is a blind upsert of that one row;
+/// - it names every **storage-key** column (partition + clustering) — a point read of
+///   that one row, which is written only if it exists and matches EVERY equality of the
+///   `WHERE` (key and non-key alike); otherwise `UPDATE 0` and nothing is written;
 /// - it names the **declared** primary key (recorded by `ALTER TABLE ... ADD PRIMARY
 ///   KEY`), whose `ADD PRIMARY KEY` built a secondary index named `<table>_pkey` — the
 ///   rows are resolved through that index, so `pgbench`'s `UPDATE ... WHERE aid = $1` is
@@ -5498,17 +5545,23 @@ async fn delete_rows_by_predicate(
 /// `SET` supplies the regular/static cells. `SET c = c + 1` is a read-modify-write: the
 /// row's current value is read (committed storage with the open transaction's own
 /// buffered writes overlaid, so read-your-own-writes holds) and the arithmetic is
-/// evaluated against it. A constant `SET` reads nothing. Returns
-/// `CommandComplete "UPDATE N"`.
+/// evaluated against it. Returns `CommandComplete "UPDATE N"`, N being the rows written.
+///
+/// # Concurrency (compare-and-set)
+///
+/// `UPDATE … WHERE <key> AND etag = $old` is an optimistic compare-and-set. Under READ
+/// COMMITTED (a standalone node's implicit transaction) the writer takes the row's
+/// writer ownership and re-reads it before writing, so a racer waits and then matches
+/// 0 rows. Under SERIALIZABLE (every cluster statement) the write is validated at
+/// COMMIT: the MVCC manager (standalone) or Accord's per-key staleness check (cluster)
+/// refuses a write to a row changed after the transaction's snapshot with 40001, so two
+/// racers can never both commit.
 ///
 /// # NULL semantics (pinned)
 ///
 /// `NULL <op> x` is NULL, exactly as in PostgreSQL, so `SET c = c + 1` on a row whose `c`
-/// is NULL leaves `c` NULL. On the storage-key path, a `WHERE` that matches no live row
-/// is still an upsert: every read column is SQL NULL, so `c = c + 1` writes NULL
-/// (PostgreSQL would have matched no row and written nothing — the documented divergence
-/// of an upsert engine). On the index/scan path there is no upsert: a row that does not
-/// exist is simply not written.
+/// is NULL leaves `c` NULL. On every path, a `WHERE` that matches no live row writes
+/// nothing (`UPDATE` is never an upsert), and `col = NULL` matches no row.
 pub(crate) async fn execute_update(
     context: DmlContext<'_>,
     upd: &UpdateStmt,
@@ -5525,6 +5578,7 @@ pub(crate) async fn execute_update(
         mut txn,
         jsonb_limits,
         row_events,
+        cluster_read,
     } = context;
 
     // UPDATE ... RETURNING is out of scope for this PR (only INSERT RETURNING is
@@ -5641,35 +5695,44 @@ pub(crate) async fn execute_update(
         }
     }
 
-    // Does any SET value read a column of the row being updated? Only then is the
-    // row read (a read-modify-write); a constant SET never touches storage here.
-    // A table with a CHECK is read too: a check spans columns the SET may not name, so it is
-    // evaluated on the complete new row (`pg_constraint`).
-    let has_checks = !crate::pg_constraint::checks(meta).is_empty();
-    let needs_read = has_checks
-        || upd
-            .assignments
-            .iter()
-            .any(|(_, expr)| expr.references_column())
-        // D13: a trigger needs the whole OLD row.
-        || (row_events.is_some() && crate::procedural::triggers::has_triggers(meta));
-    let current: Option<HashMap<String, SqlValue>> = if needs_read {
-        match read_current_row_for_update(
+    // PostgreSQL semantics: the UPDATE touches the row only if it EXISTS and matches the
+    // WHOLE `WHERE` (key and non-key equalities alike), and reports exactly that count.
+    // So the row is always read first; no row, or a row the predicate rejects, is
+    // `UPDATE 0` and writes nothing (t_e945d04e). The write that follows is validated at
+    // COMMIT against the transaction's snapshot (MVCC first-committer-wins locally,
+    // Accord's per-key staleness check in a cluster), so a concurrent writer of this row
+    // aborts the statement (40001) instead of being overwritten.
+    let fetched = match fetch_keyed_row(
+        cluster_read.as_ref(),
+        schema,
+        ks,
+        table,
+        &pk_values,
+        &ck_values,
+    )
+    .await
+    {
+        Ok(fetched) => fetched,
+        Err(error) => return vec![error],
+    };
+    let current = match matching_keyed_row(
+        &KeyedRow {
             engine,
             schema,
+            meta,
             ks,
             table,
-            &pk_values,
-            &ck_values,
-            txn.as_deref_mut(),
-        ) {
-            // The row image is in DECLARED column order; pair it with the declared names
-            // so `eval_set_expr` can resolve a `SetExpr::Column` by name.
-            Ok(row) => row.map(|row| meta.columns.keys().cloned().zip(row.0).collect()),
-            Err(msg) => return vec![msg],
-        }
-    } else {
-        None
+            jsonb_limits,
+            fetched: fetched.as_ref().map(Option::as_ref),
+        },
+        &pk_values,
+        &ck_values,
+        &where_values,
+        txn.as_deref_mut(),
+    ) {
+        Ok(Some(matched)) => Some(matched.image),
+        Ok(None) => return complete_tag("UPDATE", 0),
+        Err(msg) => return vec![msg],
     };
 
     let target = UpdateTarget {
@@ -5713,6 +5776,151 @@ pub(crate) async fn execute_update(
     .await
 }
 
+/// The table a keyed `UPDATE`/`DELETE` reads its target row from.
+struct KeyedRow<'a> {
+    engine: &'a StorageEngine,
+    schema: &'a Schema,
+    meta: &'a ferrosa_schema::TableMetadata,
+    ks: &'a str,
+    table: &'a str,
+    jsonb_limits: &'a ferrosa_jsonb::Limits,
+    /// The committed row as the cluster read returned it ([`fetch_keyed_row`]);
+    /// `None` reads this node's storage (standalone).
+    fetched: Option<Option<&'a ferrosa_sstable::types::Partition>>,
+}
+
+/// The committed row a keyed `UPDATE`/`DELETE` addresses, read through the cluster.
+///
+/// `Ok(None)` when this deployment has no cluster read path: the caller reads local
+/// storage, which is complete on a standalone node. Otherwise `Ok(Some(row))`, where
+/// `row` is the partition narrowed to the one clustering row (`None` when absent).
+///
+/// Local storage is NOT the answer in a cluster: with a replication factor below the
+/// node count this node may not own the row at all, and even a replica may not have
+/// applied the latest committed write yet. Reading it there made an `UPDATE` of a row
+/// committed a moment earlier report `UPDATE 0` and write nothing. The read uses the
+/// same path and consistency level as a point `SELECT` (`FERROSA_PG_READ_CONSISTENCY`,
+/// `QUORUM` by default), and a read the level cannot complete is an error, never a
+/// local fallback.
+async fn fetch_keyed_row(
+    cluster_read: Option<&Arc<dyn crate::RangeRead>>,
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    pk_values: &[CqlValue],
+    ck_values: &[CqlValue],
+) -> Result<Option<Option<ferrosa_sstable::types::Partition>>, BackendMessage> {
+    use futures::StreamExt;
+
+    let Some(reader) = cluster_read else {
+        return Ok(None);
+    };
+    let refused = |error: String| {
+        error_response(
+            "58000",
+            &format!("cluster read of {ks}.{table} for UPDATE/DELETE failed: {error}"),
+        )
+    };
+    let cl = crate::cluster_read::read_consistency().map_err(refused)?;
+    let strategy = {
+        let snapshot = schema.snapshot();
+        let keyspace = snapshot
+            .keyspaces
+            .get(ks)
+            .ok_or_else(|| refused(format!("keyspace {ks} has no metadata")))?;
+        ferrosa_cluster::ring::strategy::ReplicationStrategy::try_from(&keyspace.replication)
+            .map_err(|error| refused(format!("invalid replication strategy: {error}")))?
+    };
+    let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
+        .map_err(|e| error_response("22000", &e.to_string()))?;
+    let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
+    let table_id = ferrosa_storage::TableId::new(ks, table);
+    let mut stream = reader
+        .stream_key(&table_id, &decorated, cl, &strategy)
+        .await
+        .map_err(refused)?;
+    let mut found: Option<ferrosa_sstable::types::Partition> = None;
+    while let Some(item) = stream.next().await {
+        let ferrosa_sstable::types::Partition {
+            key,
+            deletion,
+            static_row,
+            rows,
+        } = item.map_err(refused)?;
+        if key != decorated {
+            continue;
+        }
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|row| row.clustering == clustering)
+            .collect();
+        let narrowed = ferrosa_sstable::types::Partition {
+            key,
+            deletion,
+            static_row,
+            rows,
+        };
+        // A partition streamed in fragments carries the row in at most one of them;
+        // the fragment that holds it wins over the ones that do not.
+        if found.as_ref().is_none_or(|kept| kept.rows.is_empty()) {
+            found = Some(narrowed);
+        }
+    }
+    Ok(Some(found))
+}
+
+/// The row a `WHERE` naming the full storage key addresses, as `name -> value`, if it
+/// exists AND satisfies every equality of the `WHERE` (`predicate`, key columns
+/// included). `Ok(None)` means the statement affects no row.
+///
+/// The image is the one [`read_current_row_for_update`] returns: committed storage
+/// with the open transaction's own writes overlaid, so a statement sees its
+/// transaction's earlier writes.
+fn matching_keyed_row(
+    target: &KeyedRow<'_>,
+    pk_values: &[CqlValue],
+    ck_values: &[CqlValue],
+    predicate: &std::collections::HashMap<String, CqlValue>,
+    txn: Option<&mut TxnWriteSet>,
+) -> Result<Option<MatchedRow>, BackendMessage> {
+    debug_assert_eq!(pk_values.len(), target.meta.partition_key.len());
+    debug_assert_eq!(ck_values.len(), target.meta.clustering_key.len());
+    let image = read_current_row_for_update(
+        target.engine,
+        target.schema,
+        target.ks,
+        target.table,
+        pk_values,
+        ck_values,
+        txn,
+        target.fetched,
+    )?;
+    let Some(image) = image else {
+        return Ok(None);
+    };
+    let values = row_values(
+        image.clone(),
+        target.meta,
+        target.schema,
+        target.ks,
+        target.jsonb_limits,
+    )?;
+    if !predicate_matches(&values, predicate) {
+        return Ok(None);
+    }
+    // The image is in DECLARED column order; pair it with the declared names so
+    // `eval_set_expr` can resolve a `SetExpr::Column` by name.
+    let image = target.meta.columns.keys().cloned().zip(image.0).collect();
+    Ok(Some(MatchedRow { values, image }))
+}
+
+/// A row [`matching_keyed_row`] found: its decoded values (what a predicate and a
+/// foreign-key probe compare) and its SQL image (what `SET` expressions read).
+struct MatchedRow {
+    values: std::collections::HashMap<String, CqlValue>,
+    image: std::collections::HashMap<String, SqlValue>,
+}
+
 /// Read the CURRENT row an arithmetic `UPDATE`'s `SET` expression must evaluate
 /// against, keyed by the `WHERE`-supplied primary key.
 ///
@@ -5726,6 +5934,9 @@ pub(crate) async fn execute_update(
 /// The read is a normal point read of the row's storage, so the engine records it in
 /// the read set a serializable COMMIT validates — a concurrent writer of the same row
 /// fails that commit rather than silently losing this update.
+// Table identity, the row key, the open write-set and the cluster-read result are each
+// independent inputs every caller already holds; a wrapper struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_current_row_for_update(
     engine: &StorageEngine,
     schema: &Schema,
@@ -5734,6 +5945,7 @@ pub(crate) fn read_current_row_for_update(
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
     txn: Option<&mut TxnWriteSet>,
+    fetched: Option<Option<&ferrosa_sstable::types::Partition>>,
 ) -> Result<Option<Row>, BackendMessage> {
     use std::collections::HashMap;
 
@@ -5774,14 +5986,21 @@ pub(crate) fn read_current_row_for_update(
     let row: Option<Row> = if let Some(found) = overlay.get(&key) {
         found.clone()
     } else {
-        // Not written by this transaction: read the committed row from storage.
-        let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
-            .map_err(|e| error_response("22000", &e.to_string()))?;
-        let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
-        let table_id = ferrosa_storage::TableId::new(ks, table);
-        let partition = engine
-            .read_clustering_row(&table_id, &decorated, &clustering)
-            .map_err(|e| error_response("58000", &e.to_string()))?;
+        // Not written by this transaction: the committed row. A cluster deployment has
+        // already read it through the ring (`fetched`); otherwise this node's storage
+        // is the complete answer.
+        let partition = match fetched {
+            Some(found) => found.cloned(),
+            None => {
+                let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
+                    .map_err(|e| error_response("22000", &e.to_string()))?;
+                let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
+                let table_id = ferrosa_storage::TableId::new(ks, table);
+                engine
+                    .read_clustering_row(&table_id, &decorated, &clustering)
+                    .map_err(|e| error_response("58000", &e.to_string()))?
+            }
+        };
         match partition {
             Some(partition) => {
                 let codec = TableCodec::build(ks, table, schema)
@@ -5948,10 +6167,10 @@ fn as_f64(value: &SqlValue) -> f64 {
     }
 }
 
-/// Execute a single-row `DELETE`: a row-level tombstone. The equality `WHERE`
-/// supplies the full primary key identifying the row. Returns `CommandComplete
-/// "DELETE 1"` — the engine writes a tombstone unconditionally, so the count is
-/// reported as 1 when the write lands (Cassandra has no match count).
+/// Execute a `DELETE`. A `WHERE` naming the full storage key reads that row and writes
+/// a row-level tombstone only if it exists and matches EVERY equality of the `WHERE`;
+/// any other `WHERE` is resolved to its rows (index or filtering scan). Returns
+/// `CommandComplete "DELETE N"`, N being the rows actually deleted, as PostgreSQL does.
 pub(crate) async fn execute_delete(
     context: DmlContext<'_>,
     del: &DeleteStmt,
@@ -5968,6 +6187,7 @@ pub(crate) async fn execute_delete(
         mut txn,
         jsonb_limits,
         row_events: _,
+        cluster_read,
     } = context;
 
     // DELETE ... RETURNING is out of scope for this PR. Fail loud.
@@ -6046,13 +6266,6 @@ pub(crate) async fn execute_delete(
     }
     let key_values = &where_values;
 
-    // Parent-side enforcement: refuse the DELETE while any child still references this row. The
-    // probe is an index lookup on the child's FK index (built by `ADD FOREIGN KEY`), and it is a
-    // normal read, so it lands in the read set a serializable COMMIT validates.
-    if let Err((code, message)) = crate::pg_fk::check_parent_row(engine, &snap, meta, key_values) {
-        return vec![error_response(&code, &message)];
-    }
-
     let mut pk_values = Vec::with_capacity(meta.partition_key.len());
     for name in &meta.partition_key {
         match key_values.get(name) {
@@ -6076,6 +6289,49 @@ pub(crate) async fn execute_delete(
                 )]
             }
         }
+    }
+
+    // PostgreSQL semantics: only an EXISTING row matching the WHOLE `WHERE` is deleted,
+    // and the tag counts exactly that (t_e945d04e). A missing row, or one the non-key
+    // equalities reject, is `DELETE 0` and writes no tombstone.
+    let fetched = match fetch_keyed_row(
+        cluster_read.as_ref(),
+        schema,
+        ks,
+        table,
+        &pk_values,
+        &ck_values,
+    )
+    .await
+    {
+        Ok(fetched) => fetched,
+        Err(error) => return vec![error],
+    };
+    let row = match matching_keyed_row(
+        &KeyedRow {
+            engine,
+            schema,
+            meta,
+            ks,
+            table,
+            jsonb_limits,
+            fetched: fetched.as_ref().map(Option::as_ref),
+        },
+        &pk_values,
+        &ck_values,
+        key_values,
+        txn.as_deref_mut(),
+    ) {
+        Ok(Some(row)) => row,
+        Ok(None) => return complete_tag("DELETE", 0),
+        Err(msg) => return vec![msg],
+    };
+
+    // Parent-side enforcement: refuse the DELETE while any child still references this row. The
+    // probe is an index lookup on the child's FK index (built by `ADD FOREIGN KEY`), and it is a
+    // normal read, so it lands in the read set a serializable COMMIT validates.
+    if let Err((code, message)) = crate::pg_fk::check_parent_row(engine, &snap, meta, &row.values) {
+        return vec![error_response(&code, &message)];
     }
 
     let mutation = match build_delete_mutation(ks, table, &pk_values, &ck_values) {
@@ -6501,7 +6757,7 @@ pub(crate) async fn load_catalog_with_mvcc(
         if !mvcc.snapshot_is_active(snapshot) {
             return Err(error_response(
                 "40001",
-                "PostgreSQL transaction snapshot expired",
+                crate::autocommit_retry::SNAPSHOT_EXPIRED,
             ));
         }
     }
@@ -11085,10 +11341,11 @@ mod txn_buffer_tests {
         engine.shutdown().unwrap();
     }
 
-    /// Negative control for the READ path: a CONSTANT `SET` reads nothing and keeps the
-    /// historical semantics — a blind upsert of the addressed key.
+    /// A CONSTANT `SET` lands on the addressed row, leaves the other cells alone, and is
+    /// NOT an upsert: a key with no live row is `UPDATE 0` and gains no row (t_e945d04e;
+    /// this test pinned the old blind upsert before).
     #[tokio::test]
-    async fn constant_set_keeps_the_blind_upsert_and_reads_nothing() {
+    async fn constant_set_updates_the_row_and_never_upserts() {
         let (_dir, engine, schema) = new_engine_with_arith_table();
         exec_ok(
             &engine,
@@ -11110,13 +11367,17 @@ mod txn_buffer_tests {
             "a column the SET does not name must be untouched: {rows:?}"
         );
 
-        // The documented upsert divergence is unchanged: a constant SET on a key with no
-        // live row still writes the row.
-        exec_ok(&engine, &schema, "UPDATE t SET b = 'new' WHERE id = 99").await;
+        // PostgreSQL semantics: a key with no live row matches nothing and writes nothing.
+        let msgs = run_sql(&engine, &schema, "UPDATE t SET b = 'new' WHERE id = 99").await;
+        assert!(
+            matches!(
+                msgs.as_slice(),
+                [BackendMessage::CommandComplete { tag }] if tag == "UPDATE 0"
+            ),
+            "{msgs:?}"
+        );
         let rows = read_arith_rows(&engine, &schema).await;
-        assert_eq!(rows.len(), 2, "a constant SET still upserts: {rows:?}");
-        assert_eq!(rows[1][0].as_deref(), Some("99"), "{rows:?}");
-        assert_eq!(rows[1][3].as_deref(), Some("new"), "{rows:?}");
+        assert_eq!(rows.len(), 1, "UPDATE is not an upsert: {rows:?}");
         engine.shutdown().unwrap();
     }
 

@@ -153,6 +153,27 @@ pub struct Schema {
     /// reads it (the T-300 capability gate that did is REMOVED), but other
     /// mode-dependent behaviour still does.
     deployment_mode: Arc<ArcSwap<NodeMode>>,
+    /// Warn-mode soak (the rollout's `FERROSA_AUTH_WARN`).
+    ///
+    /// When `true`, [`Schema::check_permission`] logs a would-be denial at
+    /// `WARN` and permits it instead of returning the error. Default `false`,
+    /// so enforcement is the default and a node has to be started with the flag
+    /// deliberately.
+    ///
+    /// It lives on `Schema` rather than beside the CQL request context because
+    /// `Schema` is where every permission decision is actually made — including
+    /// the second, post-wait re-check a DDL runs at the point of mutation and
+    /// the checks the Postgres front-end and the cluster's own internal writes
+    /// rely on. Putting the flag anywhere else makes it true for some denial
+    /// paths and false for others, which is worse than not having it.
+    ///
+    /// Atomic rather than a plain `bool` because the `Schema` is shared behind
+    /// an `Arc` by the time it is configured (the CQL `SharedState`, the cluster
+    /// controller and the Postgres front-end all hold the same handle), and
+    /// because it is read on the statement hot path: a `Relaxed` load adds no
+    /// synchronisation, and the flag only has to be visible eventually — it is
+    /// set once at startup, before any client can connect.
+    auth_warn_mode: std::sync::atomic::AtomicBool,
 }
 
 impl Schema {
@@ -237,6 +258,11 @@ impl Schema {
             default_password_roles: Mutex::new(HashSet::new()),
             virtual_table_registry: Arc::new(VirtualTableRegistry::new()),
             deployment_mode: Arc::new(ArcSwap::from_pointee(NodeMode::Standalone)),
+            // Start enforcing. The binary flips this from
+            // `StorageEngineConfig.auth_warn` (i.e. `FERROSA_AUTH_WARN`) at
+            // startup, after construction, so that a schema built by a test or a
+            // library embedder never inherits a process-wide env var.
+            auth_warn_mode: std::sync::atomic::AtomicBool::new(false),
         };
 
         // Built-in virtual tables.
@@ -988,30 +1014,70 @@ impl Schema {
         })
     }
 
+    /// Set the warn-mode soak (the rollout's `FERROSA_AUTH_WARN`).
+    ///
+    /// Called once at startup from `StorageEngineConfig.auth_warn`. Kept as a
+    /// setter rather than a `SchemaConfig` field so that the ~130 call sites
+    /// that build a `SchemaConfig` (tests, embedded front-ends, sibling crates)
+    /// do not each have to make a decision about a policy flag that only the
+    /// server binary owns. A schema is enforcing until a caller says otherwise.
+    pub fn set_auth_warn_mode(&self, warn: bool) {
+        self.auth_warn_mode
+            .store(warn, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether this schema is in the warn-mode soak.
+    pub fn auth_warn_mode(&self) -> bool {
+        self.auth_warn_mode
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Check whether `auth` has `perm` on `resource`.
     ///
-    /// Delegates to the free function in `auth::permission`, passing the
-    /// current snapshot.
+    /// Delegates to `auth::permission::check_permission_with_warn_mode`, so the
+    /// node's warn-mode soak applies to EVERY permission decision made through
+    /// the schema — the router's front-line check, the post-wait re-check a DDL
+    /// runs at the point of mutation, and the checks the other front-ends and
+    /// the cluster's internal writes rely on. With warn mode off (the default)
+    /// this is the enforcing check and a denial is returned.
     pub fn check_permission(
         &self,
         auth: &AuthContext,
         perm: crate::auth::permission::Permission,
         resource: &crate::auth::permission::Resource,
     ) -> crate::Result<()> {
-        crate::auth::permission::check_permission(&self.snapshot(), auth, perm, resource)
+        crate::auth::permission::check_permission_with_warn_mode(
+            &self.snapshot(),
+            auth,
+            perm,
+            resource,
+            self.auth_warn_mode(),
+        )
     }
 
     /// Borrowed-target variant of [`Self::check_permission`] for hot paths that
     /// would otherwise allocate an owned [`crate::auth::permission::Resource`]
-    /// per statement. See
-    /// [`crate::auth::permission::check_permission_borrowed`].
+    /// per statement.
+    ///
+    /// Warn mode applies identically: the owned [`Resource`] is materialised
+    /// only on the DENIED path (to name the resource in the log line), so a
+    /// permitted read — every read from a superuser, and every read on a node
+    /// with auth off — still allocates nothing.
+    ///
+    /// [`Resource`]: crate::auth::permission::Resource
     pub fn check_permission_borrowed(
         &self,
         auth: &AuthContext,
         perm: crate::auth::permission::Permission,
         resource: crate::auth::permission::BorrowedResource<'_>,
     ) -> crate::Result<()> {
-        crate::auth::permission::check_permission_borrowed(&self.snapshot(), auth, perm, resource)
+        crate::auth::permission::check_permission_borrowed_with_warn_mode(
+            &self.snapshot(),
+            auth,
+            perm,
+            resource,
+            self.auth_warn_mode(),
+        )
     }
 
     /// Emit an audit event through the configured sink.
