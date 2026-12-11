@@ -1,7 +1,8 @@
 //! A `loom` model of the chunk-load flight table (t_2aa63e9e), driving the
-//! REAL `ferrosa_sstable::resident_cache::flight` code: with the `loom`
-//! feature that module is built on `loom::sync`, so loom explores every legal
-//! interleaving of its table mutex, per-flight mutex and condvar.
+//! REAL flight-table source: the `loom` feature builds a second copy of it,
+//! `ferrosa_sstable::resident_cache::loom_model::flight`, on `loom::sync`, so
+//! loom explores every legal interleaving of its table mutex, per-flight mutex
+//! and condvar. The cache itself always runs on `std::sync`.
 //!
 //! Proves, for every interleaving loom tries:
 //! - a waiter arriving while the load is in flight receives the leader's
@@ -17,7 +18,7 @@
 //! --test coalesce_loom`.
 #![cfg(feature = "loom")]
 
-use ferrosa_sstable::resident_cache::flight::{
+use ferrosa_sstable::resident_cache::loom_model::flight::{
     wait, FlightError, FlightTable, Join, MergeLimits, Waited,
 };
 use loom::sync::{Arc, Mutex};

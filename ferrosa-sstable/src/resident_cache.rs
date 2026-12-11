@@ -16,6 +16,33 @@ mod budget;
 mod directory;
 pub mod flight;
 use budget::Budget;
+
+/// The primitives the production flight table is built on. Always `std`:
+/// enabling the `loom` feature (as `--all-features` does) must not change
+/// what the cache runs on, or every caller outside a loom model panics.
+mod flight_sync {
+    pub(super) use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+    };
+}
+
+/// A second build of the same flight-table source on `loom::sync`, for the
+/// loom model in `tests/coalesce_loom.rs` only. Nothing in the crate uses it.
+#[cfg(feature = "loom")]
+#[doc(hidden)]
+#[path = "resident_cache"] // nested paths resolve beside flight.rs
+pub mod loom_model {
+    mod flight_sync {
+        pub(super) use loom::sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc, Condvar, Mutex,
+        };
+    }
+
+    #[path = "flight.rs"]
+    pub mod flight;
+}
 use budget::Reservation;
 
 /// Microseconds a leading chunk miss waits for adjacent misses to join it.

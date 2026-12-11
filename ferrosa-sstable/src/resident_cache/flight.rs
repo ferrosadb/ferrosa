@@ -29,16 +29,9 @@
 //! [`Join::Overflow`] and reads without the cache; the table counts it and
 //! logs the first overflow and each recovery, not every one.
 
-#[cfg(feature = "loom")]
-use loom::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Condvar, Mutex,
-};
-#[cfg(not(feature = "loom"))]
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Condvar, Mutex,
-};
+// The parent picks the primitives: `std` for the cache, `loom` for the
+// model's separate copy (`resident_cache::loom_model`).
+use super::flight_sync::{Arc, AtomicBool, AtomicU64, Condvar, Mutex, Ordering};
 
 use std::collections::HashMap;
 
