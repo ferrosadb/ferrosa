@@ -168,7 +168,9 @@ fn seed(storage: &StorageEngine) {
     // `make_unreadable` damages only the file: the "unreadable" replica would
     // then answer from cache. Keep the generation cold so every read of it
     // goes to the damaged `Data.db`, as node1's did.
-    storage.set_sstable_warm_enabled(&table_id(), false).unwrap();
+    storage
+        .set_sstable_warm_enabled(&table_id(), false)
+        .unwrap();
     storage
         .write(&table_id(), &ledger_key(), Arc::new(ledger_row()), WRITE_TS)
         .unwrap();
