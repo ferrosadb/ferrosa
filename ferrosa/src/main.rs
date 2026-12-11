@@ -350,6 +350,31 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "read_ahead_chunks",
         TunableKind::Count,
     ),
+    // Pre-publication warming of new SSTables (ferrosa-sstable resident cache).
+    (
+        "FERROSA_SSTABLE_WARM",
+        "storage",
+        "sstable_warm_enabled",
+        TunableKind::Flag,
+    ),
+    (
+        "FERROSA_SSTABLE_WARM_RATE_MB_S",
+        "storage",
+        "sstable_warm_rate_mb_s",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_SSTABLE_WARM_MAX_BYTES",
+        "storage",
+        "sstable_warm_max_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_SSTABLE_WARM_MAX_MILLIS",
+        "storage",
+        "sstable_warm_max_millis",
+        TunableKind::Count,
+    ),
     // SSTable index ceilings (ferrosa-sstable io).
     (
         "FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES",
@@ -594,6 +619,7 @@ fn validate_performance_tunables() -> Result<(), String> {
     ferrosa_common::read_scope::validate_env()?;
     ferrosa_sstable::io::validate_index_env()?;
     ferrosa_sstable::resident_cache::validate_coalesce_env()?;
+    ferrosa_sstable::resident_cache::validate_warm_env()?;
     ferrosa_storage::validate_tunable_env()?;
     ferrosa_net::tunables::validate_env()?;
     ferrosa_cql::tunables::validate_env()
@@ -5345,6 +5371,34 @@ mod tests {
             "4",
             "FERROSA_READ_AHEAD_CHUNKS",
             "4",
+        ),
+        (
+            "storage",
+            "sstable_warm_enabled",
+            "false",
+            "FERROSA_SSTABLE_WARM",
+            "false",
+        ),
+        (
+            "storage",
+            "sstable_warm_rate_mb_s",
+            "800",
+            "FERROSA_SSTABLE_WARM_RATE_MB_S",
+            "800",
+        ),
+        (
+            "storage",
+            "sstable_warm_max_bytes",
+            "1073741824",
+            "FERROSA_SSTABLE_WARM_MAX_BYTES",
+            "1073741824",
+        ),
+        (
+            "storage",
+            "sstable_warm_max_millis",
+            "5000",
+            "FERROSA_SSTABLE_WARM_MAX_MILLIS",
+            "5000",
         ),
         (
             "storage",

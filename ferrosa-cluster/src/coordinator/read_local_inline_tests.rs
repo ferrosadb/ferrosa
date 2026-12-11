@@ -88,7 +88,7 @@ fn non_resident_local_read_is_handed_off_with_its_reason() {
 
     let dir = tempfile::tempdir().unwrap();
     let storage = test_storage(dir.path());
-    register_test_table(&storage);
+    register_cold_test_table(&storage);
     let key = test_key();
     storage
         .write(&inline_test_table(), &key, Arc::new(test_row(1000)), 1000)
@@ -147,8 +147,7 @@ fn disabled_inline_reads_always_hand_off_and_say_so() {
     let partition = current_thread_runtime().block_on(async {
         let read =
             read_local_partition_with(
-                false,
-                ferrosa_common::read_scope::ReadBudget::default(),
+                None,
                 &storage,
                 inline_test_table(),
                 key.clone(),
@@ -178,7 +177,7 @@ fn storage_with_stalled_data_file(
     release: Arc<std::sync::atomic::AtomicBool>,
 ) -> (Arc<StorageEngine>, Arc<std::sync::atomic::AtomicUsize>) {
     let storage = test_storage(dir);
-    register_test_table(&storage);
+    register_cold_test_table(&storage);
     storage
         .write(&inline_test_table(), key, Arc::new(test_row(1000)), 1000)
         .unwrap();
@@ -288,8 +287,7 @@ fn reads_stalled_on_io_do_not_delay_cpu_refused_or_resident_reads() {
         let cpu_read = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             read_local_partition_with(
-                true,
-                over_budget,
+                Some(over_budget),
                 &resident,
                 inline_test_table(),
                 key.clone(),
@@ -330,7 +328,7 @@ fn a_cpu_refused_read_that_needs_the_disk_moves_to_the_io_pool() {
 
     let dir = tempfile::tempdir().unwrap();
     let storage = test_storage(dir.path());
-    register_test_table(&storage);
+    register_cold_test_table(&storage);
     let key = test_key();
     storage
         .write(&inline_test_table(), &key, Arc::new(test_row(1000)), 1000)
@@ -344,8 +342,7 @@ fn a_cpu_refused_read_that_needs_the_disk_moves_to_the_io_pool() {
     };
     let partition = current_thread_runtime()
         .block_on(read_local_partition_with(
-            true,
-            over_budget,
+            Some(over_budget),
             &storage,
             inline_test_table(),
             key.clone(),

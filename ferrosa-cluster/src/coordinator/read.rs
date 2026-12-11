@@ -466,8 +466,7 @@ async fn read_local_partition(
     start_clustering: Option<Vec<u8>>,
 ) -> ferrosa_common::Result<Option<Partition>> {
     read_local_partition_with(
-        inline_reads_enabled(),
-        ferrosa_common::read_scope::ReadBudget::configured(),
+        inline_reads_enabled().then(ferrosa_common::read_scope::ReadBudget::configured),
         storage,
         table_id,
         key,
@@ -478,10 +477,10 @@ async fn read_local_partition(
     .await
 }
 
-/// [`read_local_partition`] with the inline switch and budget as arguments.
+/// [`read_local_partition`] with the inline budget as an argument; `None`
+/// turns inline reads off (`FERROSA_READ_INLINE=0`).
 async fn read_local_partition_with(
-    inline: bool,
-    budget: ferrosa_common::read_scope::ReadBudget,
+    inline: Option<ferrosa_common::read_scope::ReadBudget>,
     storage: &std::sync::Arc<ferrosa_storage::StorageEngine>,
     table_id: TableId,
     key: DecoratedKey,
@@ -492,7 +491,7 @@ async fn read_local_partition_with(
     use ferrosa_common::read_scope::ReadRefusal;
     use ferrosa_storage::InlineRead;
 
-    let reason = if inline {
+    let reason = if let Some(budget) = inline {
         let shape = local_point_read(
             row_limit,
             clustering.as_deref(),
@@ -3853,6 +3852,16 @@ mod tests {
         storage.register_table(schema).unwrap();
     }
 
+    /// [`register_test_table`] with pre-publication warming off, for tests
+    /// whose subject is a read of a generation that is not in the resident
+    /// cache (a just-flushed generation is otherwise warm before it serves).
+    fn register_cold_test_table(storage: &StorageEngine) {
+        register_test_table(storage);
+        storage
+            .set_sstable_warm_enabled(&TableId::new("test_ks", "test_tbl"), false)
+            .unwrap();
+    }
+
     struct NoopListener;
     impl PeerEventListener for NoopListener {
         fn on_peer_connected(&self, _peer: PeerId) {}
@@ -4427,7 +4436,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let storage = test_storage(dir.path());
-        register_test_table(&storage);
+        register_cold_test_table(&storage);
 
         let table_id = TableId::new("test_ks", "test_tbl");
         let key = test_key();
@@ -5074,7 +5083,7 @@ mod tests {
     async fn coordinate_read_at_one_requests_repair_on_local_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let storage = test_storage(dir.path());
-        register_test_table(&storage);
+        register_cold_test_table(&storage);
 
         let table_id = TableId::new("test_ks", "test_tbl");
         let key = test_key();
