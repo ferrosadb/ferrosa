@@ -74,7 +74,7 @@ impl Drop for ForegroundLoad {
         FOREGROUND_LOADS.fetch_sub(1, Ordering::AcqRel);
     }
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct CacheStats {
     pub capacity_bytes: u64,
     pub mapped_bytes: u64,

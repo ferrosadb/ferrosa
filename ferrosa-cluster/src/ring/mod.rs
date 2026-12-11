@@ -221,7 +221,7 @@ impl TokenRing {
     /// Runs once per coordinated read and write, so its scratch state lives on
     /// the stack: per-DC quotas, racks and skipped nodes are small inline
     /// vectors searched linearly, and the visited-node set stays inline up to
-    /// [`NTS_INLINE_NODES`] distinct nodes. For a cluster within those bounds
+    /// 32 distinct nodes (`NTS_INLINE_NODES`). For a cluster within those bounds
     /// the returned `Vec` is the only allocation (pinned by
     /// `tests/nts_replicas_alloc.rs`). A larger cluster spills to the heap and
     /// stays correct.
