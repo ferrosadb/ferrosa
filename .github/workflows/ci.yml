@@ -401,21 +401,25 @@ jobs:
             echo reclaimed' > /tmp/disk-reclaim.log 2>&1 &
           echo $! > /tmp/disk-reclaim.pid
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
+        with:
+          # cargo-llvm-cov merges the instrumented runs' profiles with these.
+          components: llvm-tools-preview
       - name: Install capnproto
         run: sudo apt-get update && sudo apt-get install -y capnproto libunwind-dev
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: false
           # Only these shards compile the PR test selection, and only shard 1
-          # saves the key (three saves of one key race, and two fail). When
+          # saves the key (three saves of one key race, and two fail). The
+          # build is instrumented (pr-test-suite.sh), so the key says so. When
           # `integration` shared it, it finished first on main, so the saved
           # cache held integration's narrow `-p` graph (1 GB) and this build
           # recompiled 358 of its 387 crates on every PR (main run
           # 48361901331: integration saved; the test job's save failed with
           # "another job may be creating this cache").
-          shared-key: workspace-test-all-features-debug1
+          shared-key: workspace-test-all-features-debug1-instrumented
           save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' && matrix.shard == 1 }}
-      - name: Install cargo-nextest
+      - name: Install cargo-nextest and cargo-llvm-cov
         # `tool:` is required: this action normally picks the tool from its
         # `@<tool>` tag, so a version-SHA pin alone selects nothing. It warns
         # "no tool specified" and installs nothing, and the run then dies at
@@ -423,7 +427,7 @@ jobs:
         # the tool.
         uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
         with:
-          tool: nextest
+          tool: nextest,cargo-llvm-cov
       - name: Build AssemblyScript UDF toolchain bundle
         # `--all-features` enables `asc-udf` + `live-infra-tests`, which run the
         # inline-AssemblyScript UDF tests for real against this bundle. Build it
@@ -462,6 +466,18 @@ jobs:
           cat /tmp/disk-reclaim.log
           df -h /
           grep -qx reclaimed /tmp/disk-reclaim.log || { echo "::error::the background disk reclaim failed"; exit 1; }
+      - name: Export this shard's line coverage
+        # The runs above were instrumented: the tests run once, and that one
+        # run is the coverage. `Coverage` merges the three shards' lcov.
+        if: ${{ !cancelled() }}
+        run: scripts/ci/pr-test-suite.sh report ${{ matrix.shard }} coverage-report/lcov-${{ matrix.shard }}.info
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-report-${{ matrix.shard }}
+          path: coverage-report/
+          retention-days: 14
+          if-no-files-found: error
       - name: Collect the JUnit reports
         if: always()
         run: |
@@ -512,83 +528,20 @@ jobs:
             --expected shard-report/expected-harness.json \
             --junit shard-report/junit-harness.xml
 
-  # Line coverage of the PR selection, in parallel with the test shards. Each
-  # shard runs the same third as `Tests (shard N/3)`, instrumented by
-  # cargo-llvm-cov, and uploads lcov; `Coverage` merges the three and fails the
-  # PR below the floor in scripts/ci/coverage-floor.json. The real-process
-  # harnesses are not covered (they measure separate node processes).
-  coverage-shard:
-    name: Coverage (shard ${{ matrix.shard }}/3)
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "1"
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Free disk space (in the background)
-        # The same reclaim as the test shards; the instrumented build is larger.
-        run: |
-          df -h /
-          nohup bash -c 'set -e
-            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-              /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost /usr/share/swift
-            sudo docker system prune -af >/dev/null
-            echo reclaimed' > /tmp/disk-reclaim.log 2>&1 &
-          echo $! > /tmp/disk-reclaim.pid
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
-        with:
-          components: llvm-tools-preview
-      - name: Install capnproto
-        run: sudo apt-get update && sudo apt-get install -y capnproto libunwind-dev
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          cache-on-failure: false
-          # Instrumented artifacts differ from the test shards', so their own
-          # key, saved by shard 1 on main only (one saver per key).
-          shared-key: workspace-coverage-all-features-debug1
-          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' && matrix.shard == 1 }}
-      - name: Install cargo-nextest and cargo-llvm-cov
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
-        with:
-          tool: nextest,cargo-llvm-cov
-      - name: Build AssemblyScript UDF toolchain bundle
-        run: bash ferrosa-udf/examples/asc-poc/build-bundle.sh /tmp/asc-host/asc-bundle.mjs
-      - name: Run the shard under llvm-cov
-        env:
-          FERROSA_ASC_BUNDLE: /tmp/asc-host/asc-bundle.mjs
-        run: |
-          mkdir -p coverage-report
-          scripts/ci/pr-test-suite.sh cover-main ${{ matrix.shard }} coverage-report/lcov-${{ matrix.shard }}.info
-      - name: Report the disk reclaim
-        if: always()
-        run: |
-          pid=$(cat /tmp/disk-reclaim.pid)
-          while kill -0 "$pid" 2>/dev/null; do sleep 2; done
-          cat /tmp/disk-reclaim.log
-          df -h /
-          grep -qx reclaimed /tmp/disk-reclaim.log || { echo "::error::the background disk reclaim failed"; exit 1; }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: coverage-report-${{ matrix.shard }}
-          path: coverage-report/
-          retention-days: 14
-          if-no-files-found: error
-
+  # Line coverage of the PR selection, from the test shards' own runs: they
+  # build and run instrumented (scripts/ci/pr-test-suite.sh) and upload lcov,
+  # so the tests run once. (A parallel `Coverage (shard N/3)` copy compiled the
+  # selection a second time and ran every test again.) `Coverage` merges the
+  # three and fails the PR below the floor in scripts/ci/coverage-floor.json.
   coverage:
     name: Coverage
-    needs: coverage-shard
+    needs: test
+    # `always()`: a red test must not hide the coverage verdict. A shard that
+    # wrote no lcov fails the download or the gate.
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Every coverage shard succeeded
-        if: needs.coverage-shard.result != 'success'
-        run: |
-          echo "::error::a coverage shard did not succeed (result: ${{ needs.coverage-shard.result }})"
-          exit 1
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
