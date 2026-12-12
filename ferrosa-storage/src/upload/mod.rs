@@ -4,6 +4,12 @@
 //! Cloudflare R2, Ceph). Configuration is 12-factor: all settings from
 //! environment variables.
 
+// `object_store::Error` is 72 bytes, above the workspace `large-error-threshold`
+// that keeps hot-path errors small. It is third-party, it is what every
+// `object_store` call returns, and these functions run on the background
+// upload/download path, not per CQL request.
+#![allow(clippy::result_large_err)]
+
 pub mod config;
 pub mod download;
 pub mod manager;

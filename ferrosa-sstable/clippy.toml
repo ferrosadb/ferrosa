@@ -10,3 +10,7 @@ disallowed-methods = [
     { path = "std::sync::mpsc::sync_channel", reason = "use crossbeam_channel::bounded (decisions.md D7)" },
     { path = "std::thread::sleep", reason = "no polling on the write pump's waits (decisions.md D7): every wait is a blocking recv()/select!, never a sleep loop" },
 ]
+
+# Clippy reads only the nearest clippy.toml, so this repeats the workspace
+# root's hot-path error-size limit (see ../clippy.toml).
+large-error-threshold = 65

@@ -27,11 +27,12 @@ pub enum SchemaError {
     AuthenticationFailed,
     /// Rate limited — too many failed attempts.
     AuthenticationThrottled,
-    /// Insufficient permissions for the requested operation.
+    /// Insufficient permissions for the requested operation. `resource` is
+    /// boxed: inline, a function resource made this the largest variant.
     PermissionDenied {
         role: String,
         permission: Permission,
-        resource: Resource,
+        resource: Box<Resource>,
     },
     /// Cannot modify a system keyspace.
     SystemKeyspaceProtected(String),
@@ -45,10 +46,10 @@ pub enum SchemaError {
     TypeExists(String, String),
     /// User-defined type not found (keyspace, type).
     TypeNotFound(String, String),
-    /// Field already exists in a user-defined type (keyspace, type, field).
-    FieldExists(String, String, String),
-    /// Field not found in a user-defined type (keyspace, type, field).
-    FieldNotFound(String, String, String),
+    /// Field already exists in a user-defined type.
+    FieldExists(Box<UdtField>),
+    /// Field not found in a user-defined type.
+    FieldNotFound(Box<UdtField>),
     /// User-defined function already exists (keyspace, function).
     FunctionExists(String, String),
     /// User-defined function not found (keyspace, function).
@@ -60,20 +61,51 @@ pub enum SchemaError {
     /// Generic schema validation error.
     InvalidSchema(String),
     /// jsonb (at any depth) in a partition or clustering key column (D3, D21).
-    JsonbInKey {
-        keyspace: String,
-        table: String,
-        column: String,
-        /// `"partition key"` or `"clustering key"`.
-        position: &'static str,
-    },
+    JsonbInKey(Box<JsonbInKeyInfo>),
     /// A jsonb nesting D21 forbids: set element, map key or vector element.
-    JsonbNesting {
-        keyspace: String,
-        table: String,
-        column: String,
-        rule: ferrosa_common::cql_type::names::JsonbNestingError,
-    },
+    JsonbNesting(Box<JsonbNestingInfo>),
+}
+
+// Payloads larger than two `String`s are boxed so `SchemaError` (and every
+// `Result` carrying it, including `GraphError`) stays 56 bytes instead of 104.
+// The `schema_error_is_small` test guards the size.
+
+/// A field of a user-defined type: payload of [`SchemaError::FieldExists`]
+/// and [`SchemaError::FieldNotFound`].
+#[derive(Debug)]
+pub struct UdtField {
+    pub keyspace: String,
+    pub type_name: String,
+    pub field: String,
+}
+
+impl UdtField {
+    pub fn boxed(keyspace: String, type_name: String, field: String) -> Box<Self> {
+        Box::new(Self {
+            keyspace,
+            type_name,
+            field,
+        })
+    }
+}
+
+/// Payload of [`SchemaError::JsonbInKey`].
+#[derive(Debug)]
+pub struct JsonbInKeyInfo {
+    pub keyspace: String,
+    pub table: String,
+    pub column: String,
+    /// `"partition key"` or `"clustering key"`.
+    pub position: &'static str,
+}
+
+/// Payload of [`SchemaError::JsonbNesting`].
+#[derive(Debug)]
+pub struct JsonbNestingInfo {
+    pub keyspace: String,
+    pub table: String,
+    pub column: String,
+    pub rule: ferrosa_common::cql_type::names::JsonbNestingError,
 }
 
 impl fmt::Display for SchemaError {
@@ -113,10 +145,20 @@ impl fmt::Display for SchemaError {
             }
             Self::TypeExists(ks, t) => write!(f, "type already exists: {ks}.{t}"),
             Self::TypeNotFound(ks, t) => write!(f, "type not found: {ks}.{t}"),
-            Self::FieldExists(ks, t, field) => {
+            Self::FieldExists(udt) => {
+                let UdtField {
+                    keyspace: ks,
+                    type_name: t,
+                    field,
+                } = &**udt;
                 write!(f, "field already exists: {field} in type {ks}.{t}")
             }
-            Self::FieldNotFound(ks, t, field) => {
+            Self::FieldNotFound(udt) => {
+                let UdtField {
+                    keyspace: ks,
+                    type_name: t,
+                    field,
+                } = &**udt;
                 write!(f, "field not found: {field} in type {ks}.{t}")
             }
             Self::FunctionExists(ks, func) => {
@@ -132,22 +174,28 @@ impl fmt::Display for SchemaError {
                 write!(f, "aggregate not found: {ks}.{agg}")
             }
             Self::InvalidSchema(msg) => write!(f, "invalid schema: {msg}"),
-            Self::JsonbInKey {
-                keyspace,
-                table,
-                column,
-                position,
-            } => write!(
-                f,
-                "column '{column}' of {keyspace}.{table} is jsonb (or contains jsonb) and \
-                 cannot be in the {position}: jsonb is allowed in regular columns only (D3)"
-            ),
-            Self::JsonbNesting {
-                keyspace,
-                table,
-                column,
-                rule,
-            } => write!(f, "column '{column}' of {keyspace}.{table}: {rule}"),
+            Self::JsonbInKey(info) => {
+                let JsonbInKeyInfo {
+                    keyspace,
+                    table,
+                    column,
+                    position,
+                } = &**info;
+                write!(
+                    f,
+                    "column '{column}' of {keyspace}.{table} is jsonb (or contains jsonb) and \
+                     cannot be in the {position}: jsonb is allowed in regular columns only (D3)"
+                )
+            }
+            Self::JsonbNesting(info) => {
+                let JsonbNestingInfo {
+                    keyspace,
+                    table,
+                    column,
+                    rule,
+                } = &**info;
+                write!(f, "column '{column}' of {keyspace}.{table}: {rule}")
+            }
         }
     }
 }
@@ -204,7 +252,7 @@ mod tests {
             SchemaError::PermissionDenied {
                 role: "r".into(),
                 permission: Permission::Select,
-                resource: Resource::Table("ks".into(), "t".into()),
+                resource: Box::new(Resource::Table("ks".into(), "t".into())),
             },
             SchemaError::SystemKeyspaceProtected("system".into()),
             SchemaError::RoleCycleDetected("r".into()),
@@ -214,8 +262,8 @@ mod tests {
             SchemaError::SystemTableProtected("ks".into(), "t".into()),
             SchemaError::TypeExists("ks".into(), "t".into()),
             SchemaError::TypeNotFound("ks".into(), "t".into()),
-            SchemaError::FieldExists("ks".into(), "t".into(), "f".into()),
-            SchemaError::FieldNotFound("ks".into(), "t".into(), "f".into()),
+            SchemaError::FieldExists(UdtField::boxed("ks".into(), "t".into(), "f".into())),
+            SchemaError::FieldNotFound(UdtField::boxed("ks".into(), "t".into(), "f".into())),
             SchemaError::FunctionExists("ks".into(), "f".into()),
             SchemaError::FunctionNotFound("ks".into(), "f".into()),
             SchemaError::AggregateExists("ks".into(), "a".into()),
@@ -225,5 +273,149 @@ mod tests {
         for err in &errors {
             let _ = err.to_string(); // Should not panic
         }
+    }
+
+    /// Golden: every variant's exact Display text. `CqlError::from` embeds
+    /// these in client-visible messages, so a layout change must not alter them.
+    #[test]
+    fn display_golden() {
+        use ferrosa_common::cql_type::names::JsonbNestingError;
+        let s = |v: &str| v.to_string();
+        let cases: Vec<(SchemaError, String)> = vec![
+            (
+                SchemaError::KeyspaceExists(s("ks")),
+                s("keyspace already exists: ks"),
+            ),
+            (
+                SchemaError::KeyspaceNotFound(s("ks")),
+                s("keyspace not found: ks"),
+            ),
+            (
+                SchemaError::TableExists(s("ks"), s("t")),
+                s("table already exists: ks.t"),
+            ),
+            (
+                SchemaError::TableNotFound(s("ks"), s("t")),
+                s("table not found: ks.t"),
+            ),
+            (SchemaError::RoleExists(s("r")), s("role already exists: r")),
+            (SchemaError::RoleNotFound(s("r")), s("role not found: r")),
+            (
+                SchemaError::AuthenticationFailed,
+                s("authentication failed"),
+            ),
+            (
+                SchemaError::AuthenticationThrottled,
+                s("too many failed attempts, try again later"),
+            ),
+            (
+                SchemaError::PermissionDenied {
+                    role: s("bob"),
+                    permission: Permission::Modify,
+                    resource: Box::new(Resource::Table(s("ks"), s("t"))),
+                },
+                format!(
+                    "permission denied: bob lacks {} on {}",
+                    Permission::Modify,
+                    Resource::Table(s("ks"), s("t"))
+                ),
+            ),
+            (
+                SchemaError::SystemKeyspaceProtected(s("system")),
+                s("cannot modify system keyspace: system"),
+            ),
+            (
+                SchemaError::RoleCycleDetected(s("r")),
+                s("role cycle detected involving: r"),
+            ),
+            (
+                SchemaError::PasswordTooWeak {
+                    violations: vec![s("a"), s("b")],
+                },
+                s("password too weak: a, b"),
+            ),
+            (
+                SchemaError::SystemTableProtected(s("ks"), s("t")),
+                s("cannot modify system table: ks.t"),
+            ),
+            (
+                SchemaError::TypeExists(s("ks"), s("ty")),
+                s("type already exists: ks.ty"),
+            ),
+            (
+                SchemaError::TypeNotFound(s("ks"), s("ty")),
+                s("type not found: ks.ty"),
+            ),
+            (
+                SchemaError::FieldExists(UdtField::boxed(s("ks"), s("ty"), s("f"))),
+                s("field already exists: f in type ks.ty"),
+            ),
+            (
+                SchemaError::FieldNotFound(UdtField::boxed(s("ks"), s("ty"), s("f"))),
+                s("field not found: f in type ks.ty"),
+            ),
+            (
+                SchemaError::FunctionExists(s("ks"), s("fn1")),
+                s("function already exists: ks.fn1"),
+            ),
+            (
+                SchemaError::FunctionNotFound(s("ks"), s("fn1")),
+                s("function not found: ks.fn1"),
+            ),
+            (
+                SchemaError::AggregateExists(s("ks"), s("ag")),
+                s("aggregate already exists: ks.ag"),
+            ),
+            (
+                SchemaError::AggregateNotFound(s("ks"), s("ag")),
+                s("aggregate not found: ks.ag"),
+            ),
+            (
+                SchemaError::InvalidSchema(s("bad")),
+                s("invalid schema: bad"),
+            ),
+            (
+                SchemaError::JsonbInKey(Box::new(JsonbInKeyInfo {
+                    keyspace: s("ks"),
+                    table: s("t"),
+                    column: s("doc"),
+                    position: "partition key",
+                })),
+                s(
+                    "column 'doc' of ks.t is jsonb (or contains jsonb) and cannot be in the \
+                   partition key: jsonb is allowed in regular columns only (D3)",
+                ),
+            ),
+            (
+                SchemaError::JsonbNesting(Box::new(JsonbNestingInfo {
+                    keyspace: s("ks"),
+                    table: s("t"),
+                    column: s("doc"),
+                    rule: JsonbNestingError::SetElement,
+                })),
+                format!("column 'doc' of ks.t: {}", JsonbNestingError::SetElement),
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected, "{err:?}");
+        }
+    }
+
+    /// Hot-path size guard: schema lookups on every CQL request return
+    /// `Result<_, SchemaError>`. 56 bytes is two `String`s plus the tag; a
+    /// variant with a larger payload must box it. The target is 16 (a boxed
+    /// newtype), see forge task t_6e068600.
+    #[test]
+    fn schema_error_is_small() {
+        assert!(
+            std::mem::size_of::<SchemaError>() <= 56,
+            "SchemaError is {} bytes",
+            std::mem::size_of::<SchemaError>()
+        );
+        assert!(
+            std::mem::size_of::<Result<()>>() <= 56,
+            "Result<()> is {} bytes",
+            std::mem::size_of::<Result<()>>()
+        );
     }
 }

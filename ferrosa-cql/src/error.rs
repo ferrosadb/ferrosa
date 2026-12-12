@@ -31,20 +31,9 @@ pub enum CqlError {
     /// here). The message names the DDL, the bound and the wait, since the
     /// proposal is unconfirmed — nothing is known about whether any node
     /// applied it (forge t_e8abe81a).
-    DdlProposalNotAgreed {
-        operation: String,
-        required: usize,
-        alive: usize,
-        timeout_ms: u64,
-        elapsed_ms: u64,
-    },
+    DdlProposalNotAgreed(Box<DdlProposalNotAgreedInfo>),
     /// 0x1100 — replicas alive but not enough acknowledged the write.
-    WriteTimeout {
-        consistency: ConsistencyLevel,
-        received: usize,
-        required: usize,
-        write_type: &'static str,
-    },
+    WriteTimeout(Box<WriteTimeoutInfo>),
     /// 0x1200 — replicas alive but not enough responded to the read.
     ReadTimeout {
         consistency: ConsistencyLevel,
@@ -73,7 +62,7 @@ pub enum CqlError {
     /// 0x2300 — invalid DDL configuration.
     ConfigError(String),
     /// 0x2400 — object already exists.
-    AlreadyExists { keyspace: String, table: String },
+    AlreadyExists(Box<AlreadyExistsInfo>),
     /// 0x2500 — unknown prepared statement ID.
     Unprepared([u8; 16]),
     /// Client requested a protocol version we don't support (e.g., v5).
@@ -98,15 +87,99 @@ pub enum CqlError {
     /// a repair left every pre-advisory write on a quorum; before that a read
     /// could miss a write acknowledged at ONE. Nothing was applied, and a retry
     /// succeeds once the fence opens. `reason` names the condition not met.
-    TransactionFenceClosed {
-        keyspace: String,
-        table: String,
-        reason: String,
-    },
+    TransactionFenceClosed(Box<TransactionFenceClosedInfo>),
     /// 0x0000 — a stored cell could not be decoded. The read fails; the value
     /// is never returned as NULL (FM CQL-Tcf7ca2cc). Carries table, column and
     /// partition-key context.
     CorruptCell(ferrosa_row_bridge::RowDecodeError),
+}
+
+// Variants whose payload is larger than a `String` carry it boxed, so
+// `CqlError` (and every `Result<_, CqlError>` on the request path) stays
+// 32 bytes instead of the 104 the largest inline payload made it. The
+// `cql_error_is_small` test guards the size.
+
+/// Payload of [`CqlError::DdlProposalNotAgreed`].
+#[derive(Debug, Clone)]
+pub struct DdlProposalNotAgreedInfo {
+    pub operation: String,
+    pub required: usize,
+    pub alive: usize,
+    pub timeout_ms: u64,
+    pub elapsed_ms: u64,
+}
+
+/// Payload of [`CqlError::WriteTimeout`].
+#[derive(Debug, Clone)]
+pub struct WriteTimeoutInfo {
+    pub consistency: ConsistencyLevel,
+    pub received: usize,
+    pub required: usize,
+    pub write_type: &'static str,
+}
+
+/// Payload of [`CqlError::AlreadyExists`]. An empty `table` means the
+/// keyspace itself already exists.
+#[derive(Debug, Clone)]
+pub struct AlreadyExistsInfo {
+    pub keyspace: String,
+    pub table: String,
+}
+
+/// Payload of [`CqlError::TransactionFenceClosed`].
+#[derive(Debug, Clone)]
+pub struct TransactionFenceClosedInfo {
+    pub keyspace: String,
+    pub table: String,
+    pub reason: String,
+}
+
+impl CqlError {
+    /// Build a [`CqlError::DdlProposalNotAgreed`].
+    pub fn ddl_proposal_not_agreed(
+        operation: String,
+        required: usize,
+        alive: usize,
+        timeout_ms: u64,
+        elapsed_ms: u64,
+    ) -> Self {
+        Self::DdlProposalNotAgreed(Box::new(DdlProposalNotAgreedInfo {
+            operation,
+            required,
+            alive,
+            timeout_ms,
+            elapsed_ms,
+        }))
+    }
+
+    /// Build a [`CqlError::WriteTimeout`].
+    pub fn write_timeout(
+        consistency: ConsistencyLevel,
+        received: usize,
+        required: usize,
+        write_type: &'static str,
+    ) -> Self {
+        Self::WriteTimeout(Box::new(WriteTimeoutInfo {
+            consistency,
+            received,
+            required,
+            write_type,
+        }))
+    }
+
+    /// Build a [`CqlError::AlreadyExists`]; an empty `table` names the keyspace.
+    pub fn already_exists(keyspace: String, table: String) -> Self {
+        Self::AlreadyExists(Box::new(AlreadyExistsInfo { keyspace, table }))
+    }
+
+    /// Build a [`CqlError::TransactionFenceClosed`].
+    pub fn transaction_fence_closed(keyspace: String, table: String, reason: String) -> Self {
+        Self::TransactionFenceClosed(Box::new(TransactionFenceClosedInfo {
+            keyspace,
+            table,
+            reason,
+        }))
+    }
 }
 
 impl CqlError {
@@ -154,16 +227,11 @@ impl CqlError {
                 buf.put_i32(saturating_i32(*required));
                 buf.put_i32(saturating_i32(*alive));
             }
-            Self::WriteTimeout {
-                consistency,
-                received,
-                required,
-                write_type,
-            } => {
-                put_consistency(&mut buf, *consistency);
-                buf.put_i32(saturating_i32(*received));
-                buf.put_i32(saturating_i32(*required));
-                put_string(&mut buf, write_type);
+            Self::WriteTimeout(info) => {
+                put_consistency(&mut buf, info.consistency);
+                buf.put_i32(saturating_i32(info.received));
+                buf.put_i32(saturating_i32(info.required));
+                put_string(&mut buf, info.write_type);
             }
             Self::ReadTimeout {
                 consistency,
@@ -189,9 +257,7 @@ impl CqlError {
                 buf.put_i32(0); // blockfor
                 put_string(&mut buf, "CAS");
             }
-            Self::DdlProposalNotAgreed {
-                required, alive, ..
-            } => {
+            Self::DdlProposalNotAgreed(info) => {
                 // Shares the Unavailable code (0x1000), so it MUST carry the
                 // Unavailable trailer (`[consistency][required][alive]`) or the
                 // driver reads past the buffer. The DDL went through Raft
@@ -199,14 +265,14 @@ impl CqlError {
                 // driver parses is the same: the quorum this coordinator needed
                 // and what it could confirm.
                 put_consistency(&mut buf, ConsistencyLevel::Quorum);
-                buf.put_i32(saturating_i32(*required));
-                buf.put_i32(saturating_i32(*alive));
+                buf.put_i32(saturating_i32(info.required));
+                buf.put_i32(saturating_i32(info.alive));
             }
-            Self::AlreadyExists { keyspace, table } => {
-                buf.put_u16(keyspace.len() as u16);
-                buf.put_slice(keyspace.as_bytes());
-                buf.put_u16(table.len() as u16);
-                buf.put_slice(table.as_bytes());
+            Self::AlreadyExists(info) => {
+                buf.put_u16(info.keyspace.len() as u16);
+                buf.put_slice(info.keyspace.as_bytes());
+                buf.put_u16(info.table.len() as u16);
+                buf.put_slice(info.table.as_bytes());
             }
             Self::Unprepared(id) => {
                 buf.put_u16(16);
@@ -251,27 +317,33 @@ impl std::fmt::Display for CqlError {
                 f,
                 "unavailable: CL={consistency}, required={required}, alive={alive}"
             ),
-            Self::DdlProposalNotAgreed {
-                operation,
-                required,
-                alive,
-                timeout_ms,
-                elapsed_ms,
-            } => write!(
-                f,
-                "DDL proposal not agreed: {operation} was not committed within {timeout_ms}ms \
-                 (waited {elapsed_ms}ms, quorum required={required}, alive={alive}); the DDL is \
-                 unconfirmed, retry it"
-            ),
-            Self::WriteTimeout {
-                consistency,
-                received,
-                required,
-                ..
-            } => write!(
-                f,
-                "write timeout: CL={consistency}, received={received}, required={required}"
-            ),
+            Self::DdlProposalNotAgreed(info) => {
+                let DdlProposalNotAgreedInfo {
+                    operation,
+                    required,
+                    alive,
+                    timeout_ms,
+                    elapsed_ms,
+                } = &**info;
+                write!(
+                    f,
+                    "DDL proposal not agreed: {operation} was not committed within {timeout_ms}ms \
+                     (waited {elapsed_ms}ms, quorum required={required}, alive={alive}); the DDL is \
+                     unconfirmed, retry it"
+                )
+            }
+            Self::WriteTimeout(info) => {
+                let WriteTimeoutInfo {
+                    consistency,
+                    received,
+                    required,
+                    ..
+                } = &**info;
+                write!(
+                    f,
+                    "write timeout: CL={consistency}, received={received}, required={required}"
+                )
+            }
             Self::ReadTimeout {
                 consistency,
                 received,
@@ -286,7 +358,8 @@ impl std::fmt::Display for CqlError {
             Self::Unauthorized(msg) => write!(f, "unauthorized: {msg}"),
             Self::Invalid(msg) | Self::ReadConflict(msg) => write!(f, "{msg}"),
             Self::ConfigError(msg) => write!(f, "config error: {msg}"),
-            Self::AlreadyExists { keyspace, table } => {
+            Self::AlreadyExists(info) => {
+                let AlreadyExistsInfo { keyspace, table } = &**info;
                 if table.is_empty() {
                     write!(f, "keyspace already exists: {keyspace}")
                 } else {
@@ -322,17 +395,20 @@ impl std::fmt::Display for CqlError {
                  rejected and nothing was written (issue the conditional \
                  statement on its own instead)"
             ),
-            Self::TransactionFenceClosed {
-                keyspace,
-                table,
-                reason,
-            } => write!(
-                f,
-                "transaction fence closed on {keyspace}.{table}: {reason}. A cluster \
-                 transaction may read the table once every node applied its \
-                 transaction advisory and a repair placed every earlier write on a \
-                 quorum; nothing was applied, retry"
-            ),
+            Self::TransactionFenceClosed(info) => {
+                let TransactionFenceClosedInfo {
+                    keyspace,
+                    table,
+                    reason,
+                } = &**info;
+                write!(
+                    f,
+                    "transaction fence closed on {keyspace}.{table}: {reason}. A cluster \
+                     transaction may read the table once every node applied its \
+                     transaction advisory and a repair placed every earlier write on a \
+                     quorum; nothing was applied, retry"
+                )
+            }
         }
     }
 }
@@ -351,14 +427,8 @@ impl From<ferrosa_schema::SchemaError> for CqlError {
     fn from(err: ferrosa_schema::SchemaError) -> Self {
         use ferrosa_schema::SchemaError;
         match err {
-            SchemaError::KeyspaceExists(ks) => Self::AlreadyExists {
-                keyspace: ks,
-                table: String::new(),
-            },
-            SchemaError::TableExists(ks, t) => Self::AlreadyExists {
-                keyspace: ks,
-                table: t,
-            },
+            SchemaError::KeyspaceExists(ks) => Self::already_exists(ks, String::new()),
+            SchemaError::TableExists(ks, t) => Self::already_exists(ks, t),
             SchemaError::KeyspaceNotFound(ks) => Self::Invalid(format!("keyspace not found: {ks}")),
             SchemaError::TableNotFound(ks, t) => {
                 Self::Invalid(format!("table not found: {ks}.{t}"))
@@ -422,12 +492,12 @@ impl From<ferrosa_common::Error> for CqlError {
                 received,
                 required,
             } => {
-                return Self::WriteTimeout {
-                    consistency: parse_consistency(&consistency),
+                return Self::write_timeout(
+                    parse_consistency(&consistency),
                     received,
                     required,
-                    write_type: "SIMPLE",
-                };
+                    "SIMPLE",
+                );
             }
             ferrosa_common::Error::Unavailable {
                 consistency,
@@ -514,25 +584,19 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 consistency,
                 received,
                 required,
-            } => Self::WriteTimeout {
-                consistency: parse_consistency(&consistency),
+            } => Self::write_timeout(
+                parse_consistency(&consistency),
                 received,
                 required,
-                write_type: "SIMPLE",
-            },
+                "SIMPLE",
+            ),
             ClusterError::DdlProposalNotAgreed {
                 operation,
                 required,
                 alive,
                 timeout_ms,
                 elapsed_ms,
-            } => Self::DdlProposalNotAgreed {
-                operation,
-                required,
-                alive,
-                timeout_ms,
-                elapsed_ms,
-            },
+            } => Self::ddl_proposal_not_agreed(operation, required, alive, timeout_ms, elapsed_ms),
             ClusterError::ReadTimeout {
                 consistency,
                 received,
@@ -610,25 +674,13 @@ mod tests {
             0x1000
         );
         assert_eq!(
-            CqlError::DdlProposalNotAgreed {
-                operation: "DropTable ks.tbl".into(),
-                required: 2,
-                alive: 1,
-                timeout_ms: 5000,
-                elapsed_ms: 5001,
-            }
-            .error_code(),
+            CqlError::ddl_proposal_not_agreed("DropTable ks.tbl".into(), 2, 1, 5000, 5001)
+                .error_code(),
             0x1000
         );
         assert_eq!(CqlError::Overloaded("test".into()).error_code(), 0x1001);
         assert_eq!(
-            CqlError::WriteTimeout {
-                consistency: ConsistencyLevel::LocalQuorum,
-                received: 1,
-                required: 2,
-                write_type: "SIMPLE",
-            }
-            .error_code(),
+            CqlError::write_timeout(ConsistencyLevel::LocalQuorum, 1, 2, "SIMPLE").error_code(),
             0x1100
         );
         assert_eq!(
@@ -646,11 +698,7 @@ mod tests {
         assert_eq!(CqlError::Invalid("".into()).error_code(), 0x2200);
         assert_eq!(CqlError::ConfigError("".into()).error_code(), 0x2300);
         assert_eq!(
-            CqlError::AlreadyExists {
-                keyspace: "ks".into(),
-                table: "t".into()
-            }
-            .error_code(),
+            CqlError::already_exists("ks".into(), "t".into()).error_code(),
             0x2400
         );
         assert_eq!(CqlError::Unprepared([0u8; 16]).error_code(), 0x2500);
@@ -669,12 +717,7 @@ mod tests {
 
     #[test]
     fn encode_write_timeout_includes_write_type() {
-        let err = CqlError::WriteTimeout {
-            consistency: ConsistencyLevel::LocalQuorum,
-            received: 1,
-            required: 2,
-            write_type: "SIMPLE",
-        };
+        let err = CqlError::write_timeout(ConsistencyLevel::LocalQuorum, 1, 2, "SIMPLE");
         let body = err.encode_body();
 
         assert_eq!(&body[..4], &0x1100u32.to_be_bytes());
@@ -751,13 +794,7 @@ mod tests {
         // deserialize the frame ("Malformed error field CONSISTENCY … failed to
         // fill whole buffer"), as the TransactionTimeout variant learned against
         // Accord commit timeouts (t_03c8b79b).
-        let err = CqlError::DdlProposalNotAgreed {
-            operation: "DropTable ks.tbl".into(),
-            required: 2,
-            alive: 1,
-            timeout_ms: 5000,
-            elapsed_ms: 5012,
-        };
+        let err = CqlError::ddl_proposal_not_agreed("DropTable ks.tbl".into(), 2, 1, 5000, 5012);
         let body = err.encode_body();
 
         assert_eq!(&body[..4], &0x1000u32.to_be_bytes());
@@ -830,7 +867,7 @@ mod tests {
         let schema_err = ferrosa_schema::SchemaError::PermissionDenied {
             role: "user".into(),
             permission: ferrosa_schema::Permission::Select,
-            resource: ferrosa_schema::Resource::AllKeyspaces,
+            resource: Box::new(ferrosa_schema::Resource::AllKeyspaces),
         };
         let cql_err: CqlError = schema_err.into();
         assert_eq!(cql_err.error_code(), 0x2100);
@@ -845,6 +882,25 @@ mod tests {
         let cql_error: CqlError = error.into();
         assert_eq!(cql_error.error_code(), 0x1001);
         assert!(matches!(cql_error, CqlError::Overloaded(message) if message.contains("ks.tbl")));
+    }
+
+    /// Hot-path size guard: every CQL request's `Result` carries a `CqlError`,
+    /// moved through async state machines on each request. 32 bytes is a
+    /// `String` payload plus the tag: any variant whose payload is larger
+    /// carries it boxed. Reaching 16 means boxing the whole payload behind a
+    /// newtype (forge task t_6e068600).
+    #[test]
+    fn cql_error_is_small() {
+        assert!(
+            std::mem::size_of::<CqlError>() <= 32,
+            "CqlError is {} bytes",
+            std::mem::size_of::<CqlError>()
+        );
+        assert!(
+            std::mem::size_of::<Result<(), CqlError>>() <= 32,
+            "Result<(), CqlError> is {} bytes",
+            std::mem::size_of::<Result<(), CqlError>>()
+        );
     }
 
     #[test]

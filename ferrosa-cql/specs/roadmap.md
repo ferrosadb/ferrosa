@@ -12,6 +12,12 @@ real backlog is structural and security-shaped.
 
 ## Recently addressed
 
+- **Smaller errors on the request path (2026-12-11).** `CqlError` 104 → 32
+  bytes (large payloads boxed), `SchemaError` 104 → 56, `RowDecodeError`
+  104 → 8; wire codes/messages pinned by `tests/error_wire_golden.rs`, sizes
+  by `*_is_small` tests and the workspace `large-error-threshold`. Open: the
+  16-byte boxed-newtype step for `CqlError`, `SchemaError`, `ClusterError`,
+  `ferrosa_common::Error` and `NetError` (forge task t_6e068600).
 - **Pipelined responses share a socket write (2026-12-11).** Coalescing took
   only responses already queued, and on the shared `cql` runtime the loop ran
   before the handlers queued behind it, so a pipelined burst still went out
