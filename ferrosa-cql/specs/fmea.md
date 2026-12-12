@@ -57,6 +57,8 @@ high. Entries below reflect gaps found in the code, not hypotheticals.
 
 | CQL-Tcf7ca2cc | A corrupt stored cell reached the client as a row with a NULL (row bridge logged and returned `None`) | Silent data loss on SELECT, LWT/DML pre-reads and paging | 9 | 3 | 3 | 81 → 9 | **Fixed (t_cf7ca2cc):** row decomposition returns `RowDecodeError`; `CqlError::CorruptCell` is a server error (0x0000), never `Invalid`, and `route_select_user_table` / the prepared fast path attach `keyspace.table`. No fallback. Tests: `corrupt_simple_cell_fails_select_and_names_the_table`, `uncorrupted_row_in_same_table_still_reads`. |
 
+| CQL-T1bb1ac67 | The prepared SELECT fast path (`route_prepared_select_fast_inner`) answered "table not found" for any table absent from the schema snapshot, including the `system_schema` tables the general SELECT path synthesizes | A prepared `SELECT ... FROM system_schema.keyspaces WHERE keyspace_name = ?` (the driver form of a schema probe) failed while the same unprepared SELECT returned the row | 6 | 6 | 3 | 108 → 6 | **Fixed (t_1bb1ac67):** a table missing from the snapshot leaves the fast path (`None`), so the general path serves synthesized tables and still reports a genuinely missing one. Wire tests: `prepared_select_on_system_schema_keyspaces_returns_the_row`; negative control `prepared_select_on_a_missing_table_still_fails_loud`. |
+
 ## Top risks to act on
 
 1. **CQL-5 (RPN 216)** — the 22.4k-LoC `router.rs` monolith. It is the dominant

@@ -6705,15 +6705,13 @@ async fn route_prepared_select_fast_inner(
         return Some(Err(e));
     }
     let snap = state.schema.snapshot();
-    let table_meta = match snap.tables.get(&(ks.to_string(), s.table.clone())) {
-        Some(table_meta) => table_meta,
-        None => {
-            return Some(Err(CqlError::Invalid(format!(
-                "table {}.{} not found",
-                ks, s.table
-            ))));
-        }
-    };
+    // Only a storage table can take this path. A table absent from the
+    // snapshot is either synthesized by the general SELECT path (the
+    // `system_schema` tables, virtual tables) or genuinely missing; the general
+    // path serves the first and reports the second, so it owns both answers.
+    // Failing here made every prepared `system_schema` read "not found"
+    // (t_1bb1ac67) while the same unprepared SELECT returned its rows.
+    let table_meta = snap.tables.get(&(ks.to_string(), s.table.clone()))?;
     if s.where_clauses.len() != table_meta.partition_key.len() {
         return None;
     }

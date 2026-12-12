@@ -698,6 +698,11 @@ bind values and partition reads still run for every execution. No row results ar
 memoized. Result type resolution and projection-vector construction still occur per
 request; this is not an allocation-free query path.
 
+Only tables present in the schema snapshot take the prepared fast path. A table the
+general SELECT path synthesizes (the `system_schema` tables, virtual tables) falls
+through to it, so a prepared schema probe returns the same rows as the unprepared
+query; a genuinely missing table is still reported there (t_1bb1ac67).
+
 The configured prepared-cache approximate byte weight is divided 75% for AST plans
 and 25% for storage layouts. Layout weights include vector/string capacity. These
 Moka eviction limits are cache weights, not a hard process RSS limit; active Arc
