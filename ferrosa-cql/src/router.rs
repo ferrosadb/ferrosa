@@ -4030,10 +4030,8 @@ async fn await_open_transaction_fence(
     wait: std::time::Duration,
 ) -> Result<(), CqlError> {
     use ferrosa_cluster::txn_fence::{FenceState, TRANSACTION_FENCE_POLL};
-    let closed = |reason: String| CqlError::TransactionFenceClosed {
-        keyspace: ks.to_string(),
-        table: table.to_string(),
-        reason,
+    let closed = |reason: String| {
+        CqlError::transaction_fence_closed(ks.to_string(), table.to_string(), reason)
     };
     let polls = wait.as_millis() / TRANSACTION_FENCE_POLL.as_millis().max(1);
     let mut proposed = false;
@@ -11021,9 +11019,7 @@ async fn read_lwt_row(
         &ck_idx,
         &storage_to_table_indices(meta),
     )
-    .map_err(|e| {
-        CqlError::CorruptCell(e.in_table(format!("{}.{}", target.ks, target.table_id.table)))
-    })?;
+    .map_err(|e| CqlError::from(e.in_table(format!("{}.{}", target.ks, target.table_id.table))))?;
     Ok(rows.into_iter().find(|row| {
         ck_idx
             .iter()
