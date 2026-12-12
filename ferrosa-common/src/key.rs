@@ -55,6 +55,13 @@ impl PartitionKey {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Heap bytes behind this key: its shared owner and the bytes' buffer at
+    /// capacity. Clones share them, so charge them once per key, not once per
+    /// holder (a memtable's index and partition hold one key between them).
+    pub fn retained_heap_bytes(&self) -> usize {
+        self.0.retained_heap_bytes()
+    }
 }
 
 impl Ord for PartitionKey {

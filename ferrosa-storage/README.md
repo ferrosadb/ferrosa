@@ -2151,8 +2151,9 @@ retained-memory metrics. It now charges what the memtable holds:
 
 - per row: the `Arc<Row>` allocation, the clustering bytes, the cell buffer
   and each value's backing allocation, at reserved capacity;
-- per partition: its own allocation, both copies of the key bytes (the map's
-  and the partition's), the `rows` buffer at reserved capacity, and the map
+- per partition: its own allocation, the key once (`retained_heap_bytes`: its
+  bytes and shared owner; the map's key and the partition's are clones sharing
+  them, t_7a1e2cc3), the `rows` buffer at reserved capacity, and the map
   entry (a skip-list node with its mean tower, or a B-tree slot at two-thirds
   fill).
 
