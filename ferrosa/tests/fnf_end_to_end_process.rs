@@ -19,8 +19,9 @@
 //!   default is BTI.
 //!
 //! A three-node test of the same claim was written and is not here: on the
-//! branch this is based on, a replica of a freshly formed cluster sometimes
-//! stores nothing, with BTI tables and without this change (t_5615f746).
+//! branch this is based on, a QUORUM range read on a freshly formed cluster
+//! times out in about one run in five, with BTI tables and without this
+//! change (t_5615f746). It is in this file's history.
 
 mod common;
 
@@ -131,6 +132,13 @@ fn spawn_node(data_dir: &Path, ports: Ports, name: &str, extra_env: &[(&str, &st
         .env("FERROSA_SPARQL_BIND", format!("127.0.0.1:{}", ports.sparql))
         .env("FERROSA_FLIGHT_BIND", format!("127.0.0.1:{}", ports.flight))
         .env("FERROSA_FLUSH_INTERVAL_SECS", "1")
+        // The periodic poll flushes a memtable only once it passes the size
+        // threshold (128 MiB by default). One byte makes every poll flush
+        // whatever was written, so the rows reach SSTables without relying on
+        // the schema-persist flush that follows a DDL. The refusal limit is
+        // four thresholds unless set, so it is set.
+        .env("FERROSA_FLUSH_THRESHOLD_BYTES", "1")
+        .env("FERROSA_MEMTABLE_BACKPRESSURE_BYTES", "268435456")
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr));
     for (key, value) in extra_env {
@@ -473,16 +481,18 @@ async fn an_fnf_table_answers_as_its_bti_twin_across_flush_and_restart() {
         "ALTER TABLE e2e.native WITH sstable_format = 'bti'",
     )
     .await;
-    for table in ["native", "classic"] {
-        run(
-            &mut client,
-            &format!("INSERT INTO e2e.{table} (k, c, v, n) VALUES (40, 500, 'after-swap', 5)"),
-        )
-        .await;
-    }
     let deadline = Instant::now() + FLUSH_WAIT;
     let sstables = data_dir.join("sstables");
-    loop {
+    // Bounded by the deadline. A row is written on every pass, to both
+    // tables, so there is always something for the next poll to flush.
+    for pass in 0.. {
+        for table in ["native", "classic"] {
+            let insert = format!(
+                "INSERT INTO e2e.{table} (k, c, v, n) VALUES (40, {}, 'after-swap', 5)",
+                500 + pass
+            );
+            run(&mut client, &insert).await;
+        }
         let formats: Vec<SstableFormat> = data_files(&sstables, "e2e.native")
             .iter()
             .map(|file| format_of(file))
