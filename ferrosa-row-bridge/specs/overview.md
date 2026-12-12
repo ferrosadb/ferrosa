@@ -62,7 +62,9 @@ paging cursors) or emit raw byte slices.
    row decomposition (`partition_to_rows*`, `visit_/consume_partition_rows_*`)
    propagates it as `RowDecodeError` (column, partition key, reason; the caller
    adds the table with `in_table`). Undecodable partition/clustering key
-   components fail the same way. There is no fallback to NULL.
+   components fail the same way. There is no fallback to NULL. The error's
+   fields are boxed so the per-row `Result` stays pointer-sized
+   (`row_decode_error_is_small`).
 5. **No dependency on `ferrosa-cql`.** Enforced structurally (it would create a
    cycle: `ferrosa-cql` → `ferrosa-row-bridge`).
 

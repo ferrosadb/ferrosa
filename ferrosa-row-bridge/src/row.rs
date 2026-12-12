@@ -1087,9 +1087,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(!visited);
-        assert_eq!(error.column, "value");
-        assert_eq!(error.partition_key, 1i32.to_be_bytes());
-        assert!(error.reason.contains("invalid UTF-8"));
+        assert_eq!(error.column(), "value");
+        assert_eq!(error.partition_key(), 1i32.to_be_bytes());
+        assert!(error.reason().contains("invalid UTF-8"));
     }
 
     #[test]
@@ -1194,8 +1194,8 @@ mod tests {
             ]
         );
         let error = rows.next().unwrap().unwrap_err();
-        assert_eq!(error.column, "value");
-        assert_eq!(error.partition_key, 1i32.to_be_bytes());
+        assert_eq!(error.column(), "value");
+        assert_eq!(error.partition_key(), 1i32.to_be_bytes());
         assert!(rows.next().is_none());
         assert!(rows.next().is_none());
     }
