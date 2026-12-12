@@ -201,6 +201,81 @@ impl ConnTxn {
     }
 }
 
+/// Join every staged write to one partition into ONE write, in staging order.
+///
+/// Each statement stages its own mutation. The applier moves a mutation's
+/// timestamps to the agreed time keeping their order, but it sees one mutation
+/// at a time; two statements on one row in separate mutations both landed at
+/// the agreed stamp and tied, so a DELETE then an INSERT, or an INSERT then a
+/// DELETE, resolved by the tie rule instead of the order the client sent them
+/// (t_caa4846c). Joined, the statements' own stamps (strictly increasing, see
+/// [`CqlTransaction::claim_write_timestamp`]) order them.
+///
+/// Writes are grouped by keyspace and key first; only a key staged more than
+/// once has its mutation headers read, to tell tables apart. Bounded by the
+/// transaction's statement cap.
+fn join_partition_writes(writes: Vec<TransactionWrite>) -> Result<Vec<TransactionWrite>, CqlError> {
+    use std::collections::hash_map::Entry;
+    use std::collections::HashMap;
+    // Per (keyspace, key): the indices into `groups` of each table's group.
+    let mut by_key: HashMap<(String, Vec<u8>), Vec<usize>> = HashMap::with_capacity(writes.len());
+    // Each group: the writes of one partition, in staging order.
+    let mut groups: Vec<Vec<TransactionWrite>> = Vec::with_capacity(writes.len());
+    for write in writes {
+        let slot = match by_key.entry((write.keyspace.clone(), write.key.clone())) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(vec![groups.len()]);
+                groups.push(vec![write]);
+                continue;
+            }
+            Entry::Occupied(occupied) => occupied.into_mut(),
+        };
+        let mut home = None;
+        for &group in slot.iter() {
+            match ferrosa_storage::Mutation::concat_serialized_partition(&[
+                &groups[group][0].mutation,
+                &write.mutation,
+            ]) {
+                Ok(_) => {
+                    home = Some(group);
+                    break;
+                }
+                Err(ferrosa_storage::MutationError::PartitionMismatch { field: "table" }) => {}
+                Err(error) => {
+                    return Err(CqlError::ServerError(format!(
+                        "could not join this transaction's writes to one partition: {error}"
+                    )))
+                }
+            }
+        }
+        match home {
+            Some(group) => groups[group].push(write),
+            None => {
+                slot.push(groups.len());
+                groups.push(vec![write]);
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|mut group| {
+            if group.len() == 1 {
+                return Ok(group.remove(0));
+            }
+            let parts: Vec<&[u8]> = group.iter().map(|w| w.mutation.as_slice()).collect();
+            let mutation = ferrosa_storage::Mutation::concat_serialized_partition(&parts).map_err(
+                |error| {
+                    CqlError::ServerError(format!(
+                        "could not join this transaction's writes to one partition: {error}"
+                    ))
+                },
+            )?;
+            let first = group.swap_remove(0);
+            Ok(TransactionWrite { mutation, ..first })
+        })
+        .collect()
+}
+
 /// Per-connection buffer for a **cluster-wide** CQL `BEGIN`/`COMMIT` transaction.
 ///
 /// Distinct from [`ConnTxn`] (which commits a *local* atomic batch on the single
@@ -238,6 +313,11 @@ pub struct CqlTransaction {
     /// changed underneath the transaction (standalone -> cluster) (ADR-025).
     snapshot_origin: Option<SnapshotOrigin>,
     max_statements: usize,
+    /// The highest timestamp handed to a statement of this transaction. Each
+    /// statement is stamped strictly above the last, so stage order is stamp
+    /// order even for two statements in one microsecond or across a clock
+    /// step back (t_caa4846c). `i64::MIN` before the first.
+    write_floor: i64,
 }
 
 /// The commit history a transaction's snapshot belongs to (ADR-025).
@@ -277,6 +357,7 @@ impl CqlTransaction {
             snapshot: None,
             snapshot_origin: None,
             max_statements,
+            write_floor: i64::MIN,
         }
     }
 
@@ -303,7 +384,19 @@ impl CqlTransaction {
         self.reads.clear();
         self.snapshot = None;
         self.snapshot_origin = None;
+        self.write_floor = i64::MIN;
         Ok(())
+    }
+
+    /// The timestamp the next staged statement writes at: `now_micros`, or two
+    /// above the last statement's when the clock has not moved past it. Two,
+    /// because a whole-value collection write also stamps its tombstone one
+    /// below its own timestamp, and that must still clear the last statement.
+    pub fn claim_write_timestamp(&mut self, now_micros: i64) -> i64 {
+        let stamp = now_micros.max(self.write_floor.saturating_add(2));
+        debug_assert!(stamp > self.write_floor.saturating_add(1));
+        self.write_floor = stamp;
+        stamp
     }
 
     /// Record the snapshot this transaction's reads are taken at.
@@ -453,12 +546,13 @@ impl CqlTransaction {
                     .to_string(),
             ));
         }
-        let writes = std::mem::take(&mut self.buffer);
+        let writes = join_partition_writes(std::mem::take(&mut self.buffer));
         let reads = std::mem::take(&mut self.reads);
         let snapshot = self.snapshot.take();
         self.snapshot_origin = None;
         self.open = false;
         self.unvalidated_read = false;
+        let writes = writes?;
         committer
             .commit_with_reads(writes, reads, snapshot)
             .await
@@ -514,6 +608,92 @@ mod tests {
         tx.rollback().unwrap();
         assert!(!tx.is_open());
         assert_eq!(tx.staged_len(), 0, "ROLLBACK drops the buffer");
+    }
+
+    /// Each statement stamps strictly above the last, two apart, whatever the
+    /// clock says: a repeat of one microsecond or a step back still orders the
+    /// statements as staged (t_caa4846c). BEGIN starts the floor over.
+    #[test]
+    fn claimed_write_timestamps_follow_stage_order() {
+        let mut tx = CqlTransaction::new();
+        tx.begin().unwrap();
+        assert_eq!(
+            tx.claim_write_timestamp(100),
+            100,
+            "the clock, when it is ahead"
+        );
+        assert_eq!(tx.claim_write_timestamp(100), 102, "the same microsecond");
+        assert_eq!(tx.claim_write_timestamp(50), 104, "a clock step back");
+        assert_eq!(tx.claim_write_timestamp(500), 500);
+        tx.rollback().unwrap();
+        tx.begin().unwrap();
+        assert_eq!(
+            tx.claim_write_timestamp(10),
+            10,
+            "a new transaction starts over"
+        );
+    }
+
+    /// One serialized single-row mutation of `ks.<table>` at partition `key`.
+    fn partition_write(table: &str, key: &[u8], ck: u8, ts: i64) -> TransactionWrite {
+        let mutation = ferrosa_storage::Mutation::new(
+            "ks".to_string(),
+            table.to_string(),
+            ferrosa_common::DecoratedKey::new(ferrosa_common::PartitionKey::new(key.to_vec())),
+            vec![std::sync::Arc::new(ferrosa_sstable::types::Row {
+                clustering: vec![ck],
+                cells: vec![(0, ferrosa_common::CellValue::live(vec![ck], ts))],
+                deletion: ferrosa_sstable::types::DeletionTime::LIVE,
+                primary_key_liveness: ferrosa_sstable::types::LivenessInfo::with_timestamp(ts),
+            })],
+            ts,
+        );
+        let mut bytes = vec![0u8; mutation.serialized_size()];
+        mutation.serialize_into(&mut bytes);
+        TransactionWrite {
+            keyspace: "ks".to_string(),
+            key: key.to_vec(),
+            mutation: bytes,
+        }
+    }
+
+    /// Writes to one partition join into one, in staging order; another
+    /// table at the same key and another key each stay their own write.
+    #[test]
+    fn writes_to_one_partition_join_in_staging_order() {
+        let joined = join_partition_writes(vec![
+            partition_write("t", b"k", 1, 10),
+            partition_write("u", b"k", 7, 11),
+            partition_write("t", b"j", 9, 12),
+            partition_write("t", b"k", 2, 13),
+            partition_write("t", b"k", 3, 15),
+        ])
+        .expect("join");
+        let decoded: Vec<ferrosa_storage::Mutation> = joined
+            .iter()
+            .map(|w| ferrosa_storage::Mutation::deserialize_from(&w.mutation).expect("decodes"))
+            .collect();
+        let shape: Vec<(&str, &[u8], Vec<u8>)> = decoded
+            .iter()
+            .map(|m| {
+                (
+                    m.table.as_str(),
+                    m.key.key.as_bytes(),
+                    m.rows.iter().map(|r| r.clustering[0]).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("t", b"k".as_slice(), vec![1, 2, 3]),
+                ("u", b"k".as_slice(), vec![7]),
+                ("t", b"j".as_slice(), vec![9]),
+            ],
+            "ks.t:k joins its three statements in order; the rest stay apart"
+        );
+        assert_eq!(decoded[0].timestamp, 15, "the joined write's latest stamp");
+        assert_eq!(joined[0].key, b"k".to_vec());
     }
 
     #[test]

@@ -927,6 +927,21 @@ impl<'input> Parser<'input> {
         }
         self.lexer
             .expect(&TokenKind::Keyword(Keyword::Transaction))?;
+        // The id names the transaction the statement joins; it is part of the
+        // statement's identity, not a value, and no grammar documents a bound
+        // id. Say so by name rather than "expected a transaction id", which
+        // reads as a typo to a driver author who wrote `?` (t_3560e6bf).
+        if matches!(
+            self.lexer.peek()?.kind,
+            TokenKind::QuestionMark | TokenKind::NamedBind(_)
+        ) {
+            return Err(CqlError::SyntaxError(
+                "IN TRANSACTION takes a literal transaction id (a quoted string or uuid); \
+                 a bind marker cannot supply it. Bind the statement's values and write \
+                 the id from BEGIN TRANSACTION into the statement text"
+                    .to_string(),
+            ));
+        }
         let txn_id = self.parse_optional_txn_id_literal()?.ok_or_else(|| {
             CqlError::SyntaxError("expected a transaction id after IN TRANSACTION".to_string())
         })?;

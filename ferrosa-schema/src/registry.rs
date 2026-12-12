@@ -747,14 +747,34 @@ impl Schema {
         // store it directly without re-hashing. hashed_password (HASHED
         // PASSWORD) is likewise an already-hashed value, validated on the
         // coordinator before replication.
-        if let Some(hash) = updates.password.or(updates.hashed_password) {
-            role.salted_hash = Some(hash);
-        }
+        let password_changed = match updates.password.or(updates.hashed_password) {
+            Some(hash) => {
+                role.salted_hash = Some(hash);
+                true
+            }
+            None => false,
+        };
         if let Some(member_of) = updates.member_of {
             role.member_of = member_of;
         }
         self.inner.store(Arc::new(snap));
+        if password_changed {
+            self.clear_login_throttle_after_password_change(name);
+        }
         Ok(())
+    }
+
+    /// A password change invalidates the failures counted against the old
+    /// credential (see [`AuthRateLimiter::clear_failures`]). Logged, because a
+    /// lockout that ends early is a security-relevant event.
+    fn clear_login_throttle_after_password_change(&self, name: &str) {
+        if self.rate_limiter.clear_failures(name) {
+            tracing::warn!(
+                role = %name,
+                "cleared the login throttle on a password change: the failed logins counted \
+                 against the replaced password no longer apply"
+            );
+        }
     }
 
     /// Drop a role without auth checks. Idempotent — succeeds silently if role doesn't exist.
@@ -1752,6 +1772,7 @@ impl Schema {
         self.inner.store(Arc::new(snap));
         if password_changed {
             self.default_password_roles.lock().unwrap().remove(name);
+            self.clear_login_throttle_after_password_change(name);
         }
         self.emit_audit_with_actor(
             AuditEventKind::RoleAltered {
@@ -2516,6 +2537,120 @@ mod tests {
             SchemaError::AuthenticationThrottled => {}
             other => panic!("expected AuthenticationThrottled, got: {other}"),
         }
+    }
+
+    /// A limiter that has locked `role` out: long backoff and lockout, so the
+    /// only thing that can let the next login through is the code under test.
+    fn locked_out_schema() -> Schema {
+        use std::time::Duration;
+        let long = Duration::from_secs(600);
+        Schema::new(SchemaConfig {
+            rate_limit: RateLimitConfig {
+                max_attempts: 2,
+                base_backoff: long,
+                max_backoff: long,
+                lockout_duration: long,
+                window: long,
+            },
+            ..test_config()
+        })
+        .unwrap()
+    }
+
+    /// DT-101 / t_8c7f9688: a client that presents a credential the role does
+    /// not hold YET (the memory server, started with the per-install password
+    /// before the installer's ALTER ROLE) earns the role a lockout. The ALTER
+    /// then succeeds and the new password was refused as "bad credentials"
+    /// for the whole lockout. A password change invalidates every failure
+    /// counted against the credential it replaced.
+    #[test]
+    fn alter_role_password_clears_the_roles_login_throttle() {
+        let schema = locked_out_schema();
+        let auth = superuser_auth();
+        schema
+            .create_role(test_role("runtime"), Some("seeded-pw"), &auth)
+            .unwrap();
+        let _ = schema.authenticate("runtime", "per-install-pw");
+        let _ = schema.authenticate("runtime", "per-install-pw");
+        assert!(
+            matches!(
+                schema.authenticate("runtime", "seeded-pw"),
+                Err(SchemaError::AuthenticationThrottled)
+            ),
+            "precondition: the role is throttled"
+        );
+
+        schema
+            .alter_role(
+                "runtime",
+                RoleUpdates {
+                    password: Some("per-install-pw".to_string()),
+                    ..Default::default()
+                },
+                &auth,
+            )
+            .unwrap();
+
+        schema
+            .authenticate("runtime", "per-install-pw")
+            .expect("the new password logs in right after the ALTER");
+    }
+
+    /// Replicated ALTERs (pair/raft followers) reset the follower's limiter too:
+    /// a login may land on any node.
+    #[test]
+    fn replicated_password_change_clears_the_roles_login_throttle() {
+        let schema = locked_out_schema();
+        let auth = superuser_auth();
+        schema
+            .create_role(test_role("runtime"), Some("seeded-pw"), &auth)
+            .unwrap();
+        let _ = schema.authenticate("runtime", "per-install-pw");
+        let _ = schema.authenticate("runtime", "per-install-pw");
+        let hash = bcrypt::hash("per-install-pw", 4).unwrap();
+
+        schema
+            .alter_role_internal(
+                "runtime",
+                RoleUpdates {
+                    password: Some(hash),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        schema
+            .authenticate("runtime", "per-install-pw")
+            .expect("the replicated new password logs in");
+    }
+
+    /// Negative control: an ALTER that does not change the password leaves the
+    /// lockout in force, so the reset is not a way around the limiter.
+    #[test]
+    fn alter_role_without_a_password_keeps_the_throttle() {
+        let schema = locked_out_schema();
+        let auth = superuser_auth();
+        schema
+            .create_role(test_role("runtime"), Some("seeded-pw"), &auth)
+            .unwrap();
+        let _ = schema.authenticate("runtime", "guess-1");
+        let _ = schema.authenticate("runtime", "guess-2");
+
+        schema
+            .alter_role(
+                "runtime",
+                RoleUpdates {
+                    can_login: Some(true),
+                    ..Default::default()
+                },
+                &auth,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            schema.authenticate("runtime", "seeded-pw"),
+            Err(SchemaError::AuthenticationThrottled)
+        ));
     }
 
     /// t_e1c819ad: externally-verified (PostgreSQL SCRAM) login failures count
