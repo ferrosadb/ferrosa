@@ -36,6 +36,12 @@ here — it lives in `ferrosa-cql` / `ferrosa-row-bridge`.
   including the deliberate tail sign-extension bug).
 - **Keys** — `PartitionKey` (raw bytes) and `DecoratedKey` (key + cached token,
   ordered by token then key bytes, with `filter_hash` for Bloom double-hashing).
+  The key bytes are immutable and shared on a `CellBytes` owner, so cloning a
+  key (memtable index and partition, read results, replica fan-out) bumps a
+  reference count and never copies; `PartitionKey::new(Vec)` adopts the
+  vector's buffer and `From<&[u8]>` copies once, inline for keys up to 32
+  bytes. Hash, Eq/Ord and Debug are byte-identical to the former `Vec<u8>`
+  form, pinned by goldens (t_7a1e2cc3).
 - **Storage cell** — `CellValue` with live / expiring / tombstone constructors
   and `is_live`/`is_tombstone`/`is_expiring`; sentinels `NO_TIMESTAMP`,
   `NO_TTL`, `NO_DELETION_TIME`.

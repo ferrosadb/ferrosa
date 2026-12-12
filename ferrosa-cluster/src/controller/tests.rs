@@ -7847,6 +7847,45 @@ mod raft_leader_liveness_after_restart {
         assert_eq!(controller.raft_leader_liveness(&raft), LeaderLiveness::Live);
         raft.shutdown().await.expect("clean shutdown");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_voter_leader_stays_live_while_idle() {
+        // A one-voter leader over the real store (votes and appends reported
+        // durable from the `raft-log-flush` thread, CL-95) must stay live with
+        // nothing to do: its own ack is its quorum, and openraft republishes
+        // it every heartbeat tick. Sampled across many heartbeat intervals.
+        let dir = tempfile::tempdir().unwrap();
+        let raft = raft_over(&dir.path().join("raft")).await;
+        let members: std::collections::BTreeMap<u64, openraft::BasicNode> =
+            [(1, openraft::BasicNode::default())].into_iter().collect();
+        raft.initialize(members).await.expect("initialize {1}");
+        let term = raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .metrics(
+                |m| m.state == openraft::ServerState::Leader && m.current_leader == Some(1),
+                "single voter elects itself",
+            )
+            .await
+            .expect("node 1 becomes leader")
+            .current_term;
+        let controller = ModeController::standalone_for_test(
+            test_schema(),
+            test_storage(&dir.path().join("data")),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1_500);
+        let mut samples = 0u32;
+        while tokio::time::Instant::now() < deadline {
+            samples += 1;
+            let m = raft.metrics().borrow().clone();
+            assert_eq!(
+                (controller.raft_leader_liveness(&raft), m.current_term),
+                (LeaderLiveness::Live, term),
+                "sample {samples}: the idle single voter stopped being a live leader: {m}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        raft.shutdown().await.expect("clean shutdown");
+    }
 }
 
 #[tokio::test]

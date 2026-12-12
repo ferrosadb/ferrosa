@@ -533,8 +533,6 @@ pub fn write_partition_raw_rows_with_storage_mapping<F>(
     )
     .unwrap_or(i32::MAX);
 
-    let pk_values = decode_pk(&partition.key, pk_columns.len());
-
     for row in &partition.rows {
         let pkl = &row.primary_key_liveness;
         let liveness_expired = pkl.has_ttl() && ldt_is_expired(pkl.local_deletion_time, now_secs);
@@ -557,9 +555,11 @@ pub fn write_partition_raw_rows_with_storage_mapping<F>(
         let ck_values = decode_clustering(&row.clustering, ck_columns.len());
         let mut output_row: Vec<Option<&[u8]>> = vec![None; column_count];
 
-        for (i, &col_idx) in pk_columns.iter().enumerate() {
+        // Borrowed from the key; a column past the key's components stays None.
+        let pk_values = pk_components(&partition.key, pk_columns.len());
+        for (&col_idx, value) in pk_columns.iter().zip(pk_values) {
             if col_idx < column_count {
-                output_row[col_idx] = pk_values.get(i).map(Vec::as_slice);
+                output_row[col_idx] = Some(value);
             }
         }
 
@@ -651,7 +651,6 @@ pub fn write_partition_raw_rows_projected<F>(
     F: FnMut(&[Option<&[u8]>]),
 {
     let now_secs = read_now_secs();
-    let pk_values = decode_pk(&partition.key, pk_columns.len());
     // Each emitted row is a projection of the row's stored cells. `full` is a
     // scratch view of the current row's columns (borrowed slices only — the cell
     // bytes are never copied); `out` is the projected view handed to `emit`. Both
@@ -664,9 +663,11 @@ pub fn write_partition_raw_rows_projected<F>(
         let ck_values = decode_clustering(&row.clustering, ck_columns.len());
         let mut full: Vec<Option<&[u8]>> = vec![None; column_count];
 
-        for (i, &col_idx) in pk_columns.iter().enumerate() {
+        // Borrowed from the key; a column past the key's components stays None.
+        let pk_values = pk_components(&partition.key, pk_columns.len());
+        for (&col_idx, value) in pk_columns.iter().zip(pk_values) {
             if col_idx < column_count {
-                full[col_idx] = pk_values.get(i).map(Vec::as_slice);
+                full[col_idx] = Some(value);
             }
         }
 
@@ -702,28 +703,65 @@ pub fn write_partition_raw_rows_projected<F>(
 /// Single PK: the whole key is the single component.
 /// Composite: `[2-byte len][value bytes][0x00]` per component.
 pub fn decode_pk(dk: &DecoratedKey, num_components: usize) -> Vec<Vec<u8>> {
-    let bytes = dk.key.as_bytes();
-    if num_components <= 1 {
-        return vec![bytes.to_vec()];
+    pk_components(dk, num_components)
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// The partition key's components as slices borrowed from the key: the same
+/// split as [`decode_pk`], without copying a component. A read path that only
+/// emits the key's bytes borrows them; copying them was one key allocation
+/// per partition read (t_7a1e2cc3).
+pub fn pk_components(dk: &DecoratedKey, num_components: usize) -> PkComponents<'_> {
+    PkComponents {
+        bytes: dk.key.as_bytes(),
+        pos: 0,
+        remaining: num_components.max(1),
+        single: num_components <= 1,
     }
-    // Composite: [2-byte len][value bytes][0x00] per component
-    let mut components = Vec::with_capacity(num_components);
-    let mut pos = 0;
-    while pos + 2 <= bytes.len() && components.len() < num_components {
-        let len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        pos += 2;
-        let end = pos + len;
+}
+
+/// Iterator returned by [`pk_components`].
+pub struct PkComponents<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    remaining: usize,
+    single: bool,
+}
+
+impl<'a> Iterator for PkComponents<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        if self.single {
+            // Single PK: the whole key is the one component.
+            return Some(self.bytes);
+        }
+        // Composite: [2-byte len][value bytes][0x00] per component.
+        let bytes = self.bytes;
+        let pos = self.pos;
+        if pos + 2 > bytes.len() {
+            self.remaining = 0;
+            return None;
+        }
+        let start = pos + 2;
+        let end = start + u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
         if end > bytes.len() {
-            break;
+            self.remaining = 0;
+            return None;
         }
-        components.push(bytes[pos..end].to_vec());
-        pos = end;
-        // Skip the 0x00 separator
-        if pos < bytes.len() && bytes[pos] == 0x00 {
-            pos += 1;
-        }
+        // Skip the 0x00 separator.
+        self.pos = if end < bytes.len() && bytes[end] == 0x00 {
+            end + 1
+        } else {
+            end
+        };
+        Some(&bytes[start..end])
     }
-    components
 }
 
 /// Decode clustering key bytes into component byte slices.
@@ -773,6 +811,12 @@ pub fn build_decorated_key(
             "partition key must have at least one column".to_string(),
         ));
     }
+    if let [single] = pk_values {
+        if let Some((buf, len)) = fixed_width_encoding(single) {
+            // One allocation, the key's own, instead of a Vec plus the key.
+            return Ok(DecoratedKey::new(PartitionKey::from(&buf[..len])));
+        }
+    }
     let bytes = if pk_values.len() == 1 {
         encode_value(&pk_values[0])
     } else {
@@ -788,6 +832,49 @@ pub fn build_decorated_key(
         buf
     };
     Ok(DecoratedKey::new(PartitionKey::new(bytes)))
+}
+
+/// The CQL encoding of a fixed-width scalar, on the stack: byte-identical to
+/// [`encode_value`] for these types. `None` for every variable-width type.
+fn fixed_width_encoding(value: &CqlValue) -> Option<([u8; 16], usize)> {
+    let mut buf = [0u8; 16];
+    let mut put = |bytes: &[u8]| {
+        buf[..bytes.len()].copy_from_slice(bytes);
+        bytes.len()
+    };
+    let len = match value {
+        CqlValue::Bigint(n) | CqlValue::Counter(n) | CqlValue::Timestamp(n) => {
+            put(&n.to_be_bytes())
+        }
+        CqlValue::Int(n) => put(&n.to_be_bytes()),
+        CqlValue::Uuid(u) | CqlValue::Timeuuid(u) => put(u.as_bytes()),
+        CqlValue::Double(bits) => put(&bits.to_be_bytes()),
+        CqlValue::Float(bits) => put(&bits.to_be_bytes()),
+        CqlValue::Date(d) => put(&d.to_be_bytes()),
+        CqlValue::Time(t) => put(&t.to_be_bytes()),
+        CqlValue::Smallint(n) => put(&n.to_be_bytes()),
+        CqlValue::Tinyint(n) => put(&n.to_be_bytes()),
+        CqlValue::Boolean(b) => put(&[u8::from(*b)]),
+        _ => return None,
+    };
+    Some((buf, len))
+}
+
+/// [`build_decorated_key`] for values the caller owns: a single blob component
+/// already is the key's bytes, so its buffer moves into the key instead of
+/// being copied. A prepared request's partition key is decoded once and never
+/// copied after that (t_7a1e2cc3). Every other shape encodes exactly as
+/// [`build_decorated_key`] does.
+pub fn build_decorated_key_owned(
+    mut pk_values: Vec<CqlValue>,
+    pk_types: &[CqlType],
+) -> Result<DecoratedKey, RowBridgeError> {
+    if pk_values.len() == 1 {
+        if let Some(CqlValue::Blob(bytes)) = pk_values.pop_if(|v| matches!(v, CqlValue::Blob(_))) {
+            return Ok(DecoratedKey::new(PartitionKey::new(bytes.into_vec())));
+        }
+    }
+    build_decorated_key(&pk_values, pk_types)
 }
 
 /// Encode clustering-column values into the engine's clustering-key bytes: a
@@ -942,6 +1029,77 @@ mod tests {
     use super::*;
     use crate::codec::encode_value;
     use crate::collection::{build_collection_cells, CollectionOp};
+
+    /// The stack encoding a single-column key uses must be byte-identical to
+    /// `encode_value`, or the same key would land on a different token.
+    #[test]
+    fn fixed_width_key_encoding_matches_encode_value() {
+        let u = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0011_2233_4455_6677);
+        let values = [
+            CqlValue::Bigint(-2),
+            CqlValue::Counter(7),
+            CqlValue::Timestamp(1_700_000_000_000),
+            CqlValue::Int(-42),
+            CqlValue::Uuid(u),
+            CqlValue::Timeuuid(u),
+            CqlValue::Double(1.5f64.to_bits()),
+            CqlValue::Float(2.5f32.to_bits()),
+            CqlValue::Date(0x8000_0001),
+            CqlValue::Time(86_399_999_999_999),
+            CqlValue::Smallint(-3),
+            CqlValue::Tinyint(4),
+            CqlValue::Boolean(true),
+            CqlValue::Boolean(false),
+        ];
+        for value in &values {
+            let (buf, len) = fixed_width_encoding(value).expect("fixed width");
+            assert_eq!(&buf[..len], encode_value(value).as_slice(), "{value:?}");
+            let key = build_decorated_key(std::slice::from_ref(value), &[]).unwrap();
+            assert_eq!(key.key.as_bytes(), encode_value(value).as_slice());
+        }
+        assert!(fixed_width_encoding(&CqlValue::Blob(vec![1].into())).is_none());
+    }
+
+    #[test]
+    fn owned_blob_key_moves_its_buffer() {
+        let data = vec![9u8; 64];
+        let address = data.as_ptr();
+        let key = build_decorated_key_owned(vec![CqlValue::Blob(data.into())], &[]).unwrap();
+        assert_eq!(
+            key.key.as_bytes().as_ptr(),
+            address,
+            "the blob moved into the key"
+        );
+        assert_eq!(key.key.as_bytes(), &[9u8; 64]);
+    }
+
+    #[test]
+    fn pk_components_match_decode_pk() {
+        let single = DecoratedKey::new(PartitionKey::new(vec![1, 2, 3]));
+        let mut composite_bytes = Vec::new();
+        for part in [&b"ab"[..], &b""[..], &b"xyz"[..]] {
+            composite_bytes.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            composite_bytes.extend_from_slice(part);
+            composite_bytes.push(0);
+        }
+        let composite = DecoratedKey::new(PartitionKey::new(composite_bytes.clone()));
+        let truncated = DecoratedKey::new(PartitionKey::new(composite_bytes[..6].to_vec()));
+        let all: Vec<&[u8]> = vec![b"ab", b"", b"xyz"];
+        let cases: [(&DecoratedKey, usize, Vec<&[u8]>); 6] = [
+            (&single, 0, vec![&[1, 2, 3]]),
+            (&single, 1, vec![&[1, 2, 3]]),
+            (&composite, 3, all.clone()),
+            (&composite, 2, all[..2].to_vec()),
+            (&composite, 5, all.clone()),
+            (&truncated, 3, vec![b"ab"]),
+        ];
+        for (dk, n, expected) in cases {
+            let borrowed: Vec<&[u8]> = pk_components(dk, n).collect();
+            assert_eq!(borrowed, expected, "n={n}");
+            let copied: Vec<Vec<u8>> = expected.iter().map(|c| c.to_vec()).collect();
+            assert_eq!(decode_pk(dk, n), copied, "n={n}");
+        }
+    }
 
     /// The write second must never be the deletion second: a `USING TTL 1` write
     /// that lands at `X.999` still has to be readable at `X+1.001`.

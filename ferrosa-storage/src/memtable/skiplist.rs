@@ -79,17 +79,17 @@ pub struct SkipListMemtable {
 }
 
 /// Heap bytes a partition costs before it holds a row: the empty partition
-/// behind its `Arc` (with its copy of the key bytes) and the skip-list node,
-/// which stores the map's copy of the key, the locked pointer, the node's
-/// reference count and height, and its tower. Tower height is geometric with
-/// ratio one half, so a node carries two links on average.
+/// behind its `Arc`, the key (bytes and shared owner, charged once: the node's
+/// key and the partition's are clones sharing them), and the skip-list node,
+/// which stores the key handle, the locked pointer, the node's reference count
+/// and height, and its tower. Tower height is geometric with ratio one half,
+/// so a node carries two links on average.
 fn new_partition_bytes(key: &DecoratedKey) -> usize {
     const MEAN_TOWER_LINKS: usize = 2;
-    let key_bytes = key.key.as_bytes().len();
-    let empty_partition =
-        super::sharded::ARC_HEADER_BYTES + std::mem::size_of::<Partition>() + key_bytes;
+    let empty_partition = super::sharded::ARC_HEADER_BYTES
+        + std::mem::size_of::<Partition>()
+        + key.key.retained_heap_bytes();
     let node = std::mem::size_of::<DecoratedKey>()
-        + key_bytes
         + std::mem::size_of::<RwLock<Arc<Partition>>>()
         + (1 + MEAN_TOWER_LINKS) * std::mem::size_of::<usize>();
     empty_partition + node

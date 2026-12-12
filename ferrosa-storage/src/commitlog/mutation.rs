@@ -1003,6 +1003,36 @@ mod tests {
     use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
+    /// Golden: the commit-log bytes of a partition key, pinned before the
+    /// key's in-memory storage changed (t_7a1e2cc3). Segments on disk are read
+    /// by later builds, so these bytes must never move.
+    #[test]
+    fn golden_key_bytes_in_commit_log_entry() {
+        let m = Mutation {
+            mutation_id: [7u8; 16],
+            keyspace: "k".to_string(),
+            table: "t".to_string(),
+            key: DecoratedKey {
+                token: Token(0x0102_0304_0506_0708),
+                key: PartitionKey::new(vec![0xDE, 0xAD, 0x00]),
+            },
+            rows: vec![],
+            timestamp: 9,
+        };
+        let mut buf = vec![0u8; m.serialized_size()];
+        m.serialize_into(&mut buf);
+        let mut expected = vec![7u8; 16];
+        expected.extend_from_slice(&[0, 1, b'k', 0, 1, b't']);
+        expected.extend_from_slice(&[0, 3, 0xDE, 0xAD, 0x00]);
+        expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        expected.extend_from_slice(&9i64.to_be_bytes());
+        expected.extend_from_slice(&[0, 0]);
+        assert_eq!(buf, expected);
+        let back = Mutation::deserialize_from(&buf).expect("decode golden");
+        assert_eq!(back.key, m.key);
+        assert_eq!(back.key.key.as_bytes(), &[0xDE, 0xAD, 0x00]);
+    }
+
     /// A mutation as a pre-t_cf637b6e build encoded an Accord write: every LWW
     /// stamp in nanoseconds. The same bytes arrive by commit-log replay,
     /// batchlog replay, an internode `MutationForward`, a hint, repair

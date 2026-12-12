@@ -6484,19 +6484,25 @@ async fn route_select(
     }
 }
 
-fn next_prepared_select_term<'a>(
+/// The term a prepared statement's template slot resolves to, taken rather
+/// than borrowed: a bind marker's value moves out of `bound_terms` (which keeps
+/// `Term::Null` in its place), so a blob bind moves into its `CqlValue`, and
+/// a partition key into its key, without a copy (t_7a1e2cc3). A literal in the
+/// template is borrowed. A fast path takes terms only once it can no longer
+/// return `None`, so the general path never sees a taken slot.
+fn take_prepared_term<'a>(
     template: &'a Term,
-    bound_terms: &'a [Term],
+    bound_terms: &mut [Term],
     bind_idx: &mut usize,
-) -> Option<&'a Term> {
+) -> Option<std::borrow::Cow<'a, Term>> {
     match template {
         Term::BindMarker(_) => {
-            let term = bound_terms.get(*bind_idx)?;
+            let term = bound_terms.get_mut(*bind_idx)?;
             *bind_idx += 1;
-            Some(term)
+            Some(std::borrow::Cow::Owned(std::mem::replace(term, Term::Null)))
         }
         other if term_has_bind_marker(other) => None,
-        other => Some(other),
+        other => Some(std::borrow::Cow::Borrowed(other)),
     }
 }
 
@@ -6543,14 +6549,14 @@ pub async fn route_prepared_select_fast(
     s: &SelectStatement,
     bound_terms: &[Term],
 ) -> Option<Result<RouteResult, CqlError>> {
-    route_prepared_select_fast_with_id(state, ctx, s, bound_terms, None).await
+    route_prepared_select_fast_with_id(state, ctx, s, &mut bound_terms.to_vec(), None).await
 }
 
 async fn route_prepared_select_fast_with_id(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
-    bound_terms: &[Term],
+    bound_terms: &mut [Term],
     id: Option<&[u8; 16]>,
 ) -> Option<Result<RouteResult, CqlError>> {
     let outcome = route_prepared_select_fast_inner(state, ctx, s, bound_terms, id).await?;
@@ -6565,12 +6571,28 @@ async fn route_prepared_select_fast_with_id(
     }))
 }
 
-/// Prepared EXECUTE entry point retaining immutable storage mappings by plan ID.
+/// Prepared EXECUTE entry point retaining immutable storage mappings by plan ID,
+/// for callers that keep their bind values: it copies them. Only tests call it;
+/// the EXECUTE handler uses [`route_prepared_select_fast_cached_taking`].
+#[cfg(test)]
 pub(crate) async fn route_prepared_select_fast_cached(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
     bound_terms: &[Term],
+    id: &[u8; 16],
+) -> Option<Result<RouteResult, CqlError>> {
+    route_prepared_select_fast_with_id(state, ctx, s, &mut bound_terms.to_vec(), Some(id)).await
+}
+
+/// [`route_prepared_select_fast_cached`] that takes its bind values instead of
+/// copying them: the EXECUTE handler's entry point. A `None` return leaves
+/// `bound_terms` untouched for the general path.
+pub(crate) async fn route_prepared_select_fast_cached_taking(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    s: &SelectStatement,
+    bound_terms: &mut [Term],
     id: &[u8; 16],
 ) -> Option<Result<RouteResult, CqlError>> {
     route_prepared_select_fast_with_id(state, ctx, s, bound_terms, Some(id)).await
@@ -6580,7 +6602,7 @@ async fn route_prepared_select_fast_inner(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
-    bound_terms: &[Term],
+    bound_terms: &mut [Term],
     prepared_id: Option<&[u8; 16]>,
 ) -> Option<Result<RouteResult, CqlError>> {
     // `allow_filtering` is deliberately NOT disqualifying.
@@ -6696,14 +6718,14 @@ async fn route_prepared_select_fast_inner(
                 .columns
                 .get(&wc.column)
                 .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", wc.column)))?;
-            let term = next_prepared_select_term(&wc.value, bound_terms, &mut bind_idx)
-                .ok_or_else(|| {
+            let term =
+                take_prepared_term(&wc.value, bound_terms, &mut bind_idx).ok_or_else(|| {
                     CqlError::Invalid("unsupported prepared SELECT bind shape".into())
                 })?;
             let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
             pk_values_by_position.push((
                 col_meta.position,
-                bridge::term_to_cql_value(term, &cql_type)?,
+                bridge::term_into_cql_value(term, &cql_type)?,
             ));
         }
         let limit =
@@ -6728,7 +6750,7 @@ async fn route_prepared_select_fast_inner(
             .iter()
             .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, &state.schema))
             .collect::<Result<Vec<_>, _>>()?;
-        let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
+        let decorated_key = bridge::build_decorated_key_owned(pk_values, &pk_types)?;
         let table_id = TableId::new(&table_meta.keyspace, &table_meta.name);
         let read_strategy = keyspace_strategy(&state.schema, ks);
         let row_limit = limit.unwrap_or(0).max(0) as usize;
@@ -10445,6 +10467,18 @@ pub async fn route_prepared_insert_fast(
     s: &InsertStatement,
     bound_terms: &[Term],
 ) -> Option<Result<RouteResult, CqlError>> {
+    route_prepared_insert_fast_taking(state, ctx, s, &mut bound_terms.to_vec()).await
+}
+
+/// [`route_prepared_insert_fast`] that takes its bind values instead of
+/// copying them: the EXECUTE handler's entry point. A `None` return leaves
+/// `bound_terms` untouched for the general path.
+pub async fn route_prepared_insert_fast_taking(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    s: &InsertStatement,
+    bound_terms: &mut [Term],
+) -> Option<Result<RouteResult, CqlError>> {
     if let Some(error) = replica_write_error(state) {
         return Some(Err(error));
     }
@@ -10513,8 +10547,8 @@ pub async fn route_prepared_insert_fast(
         let mut bind_idx = 0usize;
 
         for (i, col_name) in s.columns.iter().enumerate() {
-            let term = next_prepared_insert_term(&s.values[i], bound_terms, &mut bind_idx)
-                .ok_or_else(|| {
+            let term =
+                take_prepared_term(&s.values[i], bound_terms, &mut bind_idx).ok_or_else(|| {
                     CqlError::Invalid("unsupported prepared INSERT bind shape".into())
                 })?;
             let col_meta = table_meta
@@ -10522,7 +10556,7 @@ pub async fn route_prepared_insert_fast(
                 .get(col_name)
                 .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", col_name)))?;
             let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
-            let value = bridge::term_to_cql_value(term, &cql_type)?;
+            let value = bridge::term_into_cql_value(term, &cql_type)?;
 
             match col_meta.kind {
                 ColumnKind::PartitionKey => pk_vals.push((col_meta.position, value)),
@@ -10594,7 +10628,7 @@ pub async fn route_prepared_insert_fast(
             .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, &state.schema))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
+        let decorated_key = bridge::build_decorated_key_owned(pk_values, &pk_types)?;
         let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
         if !collection_cells.is_empty() {
             row.cells.extend(collection_cells);

@@ -776,7 +776,8 @@ value (2026-12-12) costs neither a second fetch nor a second decompression.
 `Memtable::size_bytes`, which the flush threshold and the backpressure limit
 are compared with, charges what the memtable holds: per row the `Arc<Row>`
 allocation, clustering bytes, cell buffer and value backing at reserved
-capacity; per partition its allocation, both copies of the key bytes, the
+capacity; per partition its allocation, the key once (bytes and shared
+owner: the map's key and the partition's share them since t_7a1e2cc3), the
 `rows` buffer and the map entry. It previously omitted every per-partition
 cost and the `Arc` headers: a key-value row (12-byte key, 150-byte value) was
 accounted at 350 bytes while holding 662. The estimate is within 0.5% of a

@@ -29,6 +29,13 @@ real backlog is structural and security-shaped.
   (`spawned_request_task_stays_small`). `benches/request_path_alloc.rs`
   prices a prepared write and read per op (allocations, bytes, time).
   **Next:** see the roadmap entries under Now for the remaining allocations.
+- **Partition key decoded once, never copied (2026-12-12, t_7a1e2cc3).** The
+  prepared fast paths take their bind values and move a blob key from the
+  decoded value into the key; the raw read writers borrow the key's
+  components; `PartitionKey` clones share bytes. Key-sized allocations per
+  request: new-partition write 5 to 1, overwrite 3 to 1, read 6 to 1 (the 1 is
+  the frame decode), pinned by `tests/partition_key_alloc.rs`. A text key
+  still copies once from `SharedText` into the key.
 - **Pipelined responses share a socket write (2026-12-11).** Coalescing took
   only responses already queued, and on the shared `cql` runtime the loop ran
   before the handlers queued behind it, so a pipelined burst still went out

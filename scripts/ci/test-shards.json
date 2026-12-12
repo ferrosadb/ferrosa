@@ -188,6 +188,7 @@
     "parser": 2,
     "parser_depth": 3,
     "parser_proptest": 2,
+    "partition_key_alloc": 3,
     "partition_tombstones": 2,
     "password_hash_boot_cost": 2,
     "pg_advisory_cluster_process": 3,

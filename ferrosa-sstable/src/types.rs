@@ -196,6 +196,19 @@ mod tests {
     use super::*;
     use ferrosa_common::PartitionKey;
 
+    /// A Partition is moved and cloned on every read. Its key is a shared
+    /// 16-byte handle (was a 32-byte Token + Vec, t_7a1e2cc3), so it is 136
+    /// bytes, down from 152. The inline static row (80 bytes) is the next cut
+    /// (t_be1b9ef4).
+    #[test]
+    fn partition_stays_small() {
+        assert!(
+            std::mem::size_of::<Partition>() <= 136,
+            "Partition grew to {} bytes",
+            std::mem::size_of::<Partition>()
+        );
+    }
+
     #[test]
     fn deletion_time_live() {
         assert!(DeletionTime::LIVE.is_live());

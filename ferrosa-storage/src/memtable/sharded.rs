@@ -220,7 +220,7 @@ impl Memtable for ShardedBTreeMemtable {
                 rows: Vec::with_capacity(1),
             };
             merge_row_into_partition(&mut partition, row, schema)?;
-            let size = estimate_partition_size(&partition) + btree_entry_bytes(key);
+            let size = estimate_partition_size(&partition) + btree_entry_bytes();
             shard.insert(key.clone(), Arc::new(partition));
             self.count.fetch_add(1, Ordering::Relaxed);
             self.size.fetch_add(size, Ordering::Relaxed);
@@ -419,19 +419,21 @@ impl Memtable for ShardedBTreeMemtable {
 pub(crate) const ARC_HEADER_BYTES: usize = 2 * std::mem::size_of::<usize>();
 
 /// What one more partition costs a `BTreeMap<DecoratedKey, Arc<Partition>>`:
-/// the map's own copy of the key bytes, and the key and pointer slots. A
-/// B-tree node filled by inserts in arbitrary order is about two thirds full,
-/// so each stored entry carries half an empty one.
-fn btree_entry_bytes(key: &DecoratedKey) -> usize {
+/// the key and pointer slots. The map's key shares its bytes with the
+/// partition's, which [`estimate_partition_size`] charges. A B-tree node filled
+/// by inserts in arbitrary order is about two thirds full, so each stored entry
+/// carries half an empty one.
+fn btree_entry_bytes() -> usize {
     let slot = std::mem::size_of::<DecoratedKey>() + std::mem::size_of::<Arc<Partition>>();
-    key.key.as_bytes().len() + slot * 3 / 2
+    slot * 3 / 2
 }
 
 /// One slot of `Partition::rows`.
 const ROW_SLOT_BYTES: usize = std::mem::size_of::<Arc<Row>>();
 
 /// Heap bytes held by a partition stored behind an `Arc`: the allocation
-/// itself, its key bytes, its static row, the `rows` buffer at its reserved
+/// itself, its key (bytes and shared owner, charged once: the map's key is a
+/// clone sharing them), its static row, the `rows` buffer at its reserved
 /// capacity, and every row. The map entry that points at it is the memtable's
 /// to charge (see each backend's `put`).
 ///
@@ -441,7 +443,7 @@ const ROW_SLOT_BYTES: usize = std::mem::size_of::<Arc<Row>>();
 pub(crate) fn estimate_partition_size(partition: &Partition) -> usize {
     ARC_HEADER_BYTES
         + std::mem::size_of::<Partition>()
-        + partition.key.key.as_bytes().len()
+        + partition.key.key.retained_heap_bytes()
         + partition.static_row.as_ref().map_or(0, row_heap_bytes)
         + partition.rows.capacity() * ROW_SLOT_BYTES
         + partition

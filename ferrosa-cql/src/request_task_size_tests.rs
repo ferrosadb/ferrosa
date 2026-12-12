@@ -79,17 +79,26 @@ fn measured_sizes() -> Vec<(&'static str, usize)> {
     else {
         unreachable!("parsed an INSERT")
     };
-    let terms: Vec<Term> = Vec::new();
+    // The EXECUTE handler's entry points (they take the bind values).
+    let mut select_terms: Vec<Term> = Vec::new();
+    let mut insert_terms: Vec<Term> = Vec::new();
     sizes.push((
         "route_prepared_select_fast_cached",
-        size_of_val(&crate::router::route_prepared_select_fast_cached(
-            &state, &ctx, &select, &terms, &[0; 16],
+        size_of_val(&crate::router::route_prepared_select_fast_cached_taking(
+            &state,
+            &ctx,
+            &select,
+            &mut select_terms,
+            &[0; 16],
         )),
     ));
     sizes.push((
         "route_prepared_insert_fast",
-        size_of_val(&crate::router::route_prepared_insert_fast(
-            &state, &ctx, &insert, &terms,
+        size_of_val(&crate::router::route_prepared_insert_fast_taking(
+            &state,
+            &ctx,
+            &insert,
+            &mut insert_terms,
         )),
     ));
     let stmt = parser::parse("SELECT * FROM ks.t WHERE k = 1").expect("parse");
