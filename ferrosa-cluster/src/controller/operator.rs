@@ -35,7 +35,7 @@ impl ModeController {
                 // A restarted pair is still RF2, even before any peer reconnects.
                 // The address is unknown until connection; no dial is attempted here.
                 if self.peer_manager.load().is_none() {
-                    return Err(ClusterError::PairWriteUnavailable);
+                    return Err(ClusterError::pair_write_unavailable());
                 }
                 self.transition_to_pair(
                     record.peer,
@@ -43,7 +43,7 @@ impl ModeController {
                     false,
                 );
                 if self.pair_context.lock().is_none() {
-                    return Err(ClusterError::PairWriteUnavailable);
+                    return Err(ClusterError::pair_write_unavailable());
                 }
             }
         }
@@ -57,13 +57,13 @@ impl ModeController {
                 WritePath::Pair(coordinator) | WritePath::DegradedPair(coordinator) => {
                     coordinator.clone()
                 }
-                _ => return Err(ClusterError::PairWriteUnavailable),
+                _ => return Err(ClusterError::pair_write_unavailable()),
             };
             let _authority_gate = coordinator.handoff_gate().try_write()
                 .map_err(|_| ClusterError::ModeTransitionRejected("pair authority transfer or admitted write in progress; retry operator promotion".into()))?;
             let peer_manager = match &**self.peer_manager.load() {
                 Some(peer_manager) => peer_manager.clone(),
-                None => return Err(ClusterError::PairWriteUnavailable),
+                None => return Err(ClusterError::pair_write_unavailable()),
             };
             let ddl = Arc::new(
                 crate::pair::ddl::DdlCoordinator::new(
@@ -498,7 +498,7 @@ impl ModeController {
     pub async fn switchover(&self) -> Result<()> {
         let coordinator = match &**self.write_path.load() {
             WritePath::Pair(coordinator) => coordinator.clone(),
-            _ => return Err(ClusterError::NotPrimary),
+            _ => return Err(ClusterError::not_primary()),
         };
         let _handoff = coordinator.handoff_gate().write().await;
         let (role_arc, peer_host_id, catch_up) = {
@@ -509,7 +509,7 @@ impl ModeController {
             (ctx.role.clone(), ctx.peer_host_id, ctx.catch_up.clone())
         };
         if **role_arc.load() != crate::pair::PairRole::Primary {
-            return Err(ClusterError::NotPrimary);
+            return Err(ClusterError::not_primary());
         }
         catch_up.ready()?;
 

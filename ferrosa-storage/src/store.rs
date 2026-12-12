@@ -970,6 +970,19 @@ pub struct CorruptSstableId {
 /// could not be consulted while resolving it.
 type TableDeleteProbe = (DeletionTime, Option<CorruptSstableId>);
 
+/// Where a live SSTable is and which tokens it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SstableLocation {
+    /// Generation id (the file-name prefix).
+    pub gen: String,
+    /// Directory holding the component files.
+    pub dir: std::path::PathBuf,
+    /// Smallest partition token in the SSTable.
+    pub min_token: i64,
+    /// Largest partition token in the SSTable.
+    pub max_token: i64,
+}
+
 impl CorruptSstableId {
     fn from_descriptor(desc: &SstableDescriptor) -> Self {
         Self {
@@ -2753,7 +2766,7 @@ pub fn range_scan_compaction_resumes_total() -> u64 {
 
 /// A read that failed because a file is gone: the error a retired input gives.
 fn is_missing_file(error: &ferrosa_common::Error) -> bool {
-    matches!(error, ferrosa_common::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+    matches!(error.kind(), ferrosa_common::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether `later` no longer has some SSTable `earlier` had: compaction (or
@@ -4776,7 +4789,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// escape: a missing SSTable means missing rows, which reads as the rows
     /// not existing. So an SSTable that cannot be opened or read
     /// ([`Self::unreadable_sstable`], surfaced as a typed
-    /// [`ferrosa_common::Error::CorruptSstable`]) is retried against a freshly
+    /// [`ferrosa_common::ErrorKind::CorruptSstable`]) is retried against a freshly
     /// loaded view — the transient compaction window retires the input and the
     /// merged output serves the rows — and once the bound is exhausted the
     /// SSTable is quarantined for anti-entropy repair and the typed error is
@@ -4810,14 +4823,15 @@ impl<F: FlushTarget> TableStore<F> {
                 Ok(v) => return Ok(v),
                 Err(e) => e,
             };
-            let ferrosa_common::Error::CorruptSstable {
-                ref gen,
+            let ferrosa_common::ErrorKind::CorruptSstable {
+                gen,
                 min_token,
                 max_token,
-            } = err
+            } = err.kind()
             else {
                 return Err(err);
             };
+            let (min_token, max_token) = (*min_token, *max_token);
             if retries < MAX_VIEW_RETRIES && !delivered.get() {
                 retries += 1;
                 #[cfg(test)]
@@ -5067,6 +5081,47 @@ impl<F: FlushTarget> TableStore<F> {
     /// Used by the repair path to target the SSTable's range and by tests.
     pub fn is_sstable_quarantined(&self, gen: &str) -> bool {
         self.quarantined_sstables.contains(gen)
+    }
+
+    /// Every SSTable in the live view, with the directory that holds its
+    /// components and the token range it covers. What a background pass over
+    /// the table's files (the scrub) iterates.
+    pub fn live_sstables(&self) -> Vec<SstableLocation> {
+        self.view
+            .load()
+            .sstables
+            .iter()
+            .map(|desc| self.location_of(desc))
+            .collect()
+    }
+
+    fn location_of(&self, desc: &SstableDescriptor) -> SstableLocation {
+        SstableLocation {
+            gen: desc.gen.clone(),
+            // A descriptor may carry an empty dir (legacy rows): the flush
+            // target's base dir holds it, as for every other path resolution.
+            dir: if desc.dir.as_os_str().is_empty() {
+                self.flush_dir().to_path_buf()
+            } else {
+                desc.dir.clone()
+            },
+            min_token: desc.min_token,
+            max_token: desc.max_token,
+        }
+    }
+
+    /// Quarantine generation `gen` because a pass over its stored bytes (the
+    /// scrub, or the upload to the object store) found a checksum mismatch.
+    ///
+    /// Same effect as a read finding it unreadable (FMEA ST-56): reads whose
+    /// token range overlaps it fail with the typed corrupt-SSTable error
+    /// until the generation leaves the view. Returns its location, or `None`
+    /// when the generation is not in the live view.
+    pub fn quarantine_checksum_failure(&self, gen: &str) -> Option<SstableLocation> {
+        let view = self.view.load();
+        let desc = view.sstables.iter().find(|desc| desc.gen == gen)?;
+        self.quarantine_sstable(&CorruptSstableId::from_descriptor(desc));
+        Some(self.location_of(desc))
     }
 
     /// Snapshot of all currently-quarantined SSTable generations. The
@@ -5713,7 +5768,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// last-write-wins across overlapping memtable/SSTable sources.
     ///
     /// An SSTable covering the partition that cannot be opened or read fails
-    /// the visit (typed [`ferrosa_common::Error::CorruptSstable`]); a window
+    /// the visit (typed [`ferrosa_common::ErrorKind::CorruptSstable`]); a window
     /// recomputed from a subset of its sources would be silently wrong.
     pub fn visit_time_series_window_rows<Cb>(
         &self,
@@ -6440,6 +6495,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// Flush one sealed memtable to its own SSTable, with sidecars for
     /// `target_catalog`, and take it out of `flushing` in the view change
     /// that installs that SSTable.
+    // index sidecar merge during compaction and flush (background).
+    #[allow(clippy::result_large_err)]
     fn flush_sealed(
         &self,
         sealed: &Arc<SealedMemtable>,
@@ -8786,7 +8843,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// stay on the hot path.
     ///
     /// An SSTable in the view that cannot be opened or read fails the walk
-    /// (typed [`ferrosa_common::Error::CorruptSstable`]) rather than hashing a
+    /// (typed [`ferrosa_common::ErrorKind::CorruptSstable`]) rather than hashing a
     /// partial range. Open-stage failures retry against a fresh view before
     /// any callback has run; once `cb` has been invoked a failure is final,
     /// since a retry would deliver partitions twice.
@@ -9374,7 +9431,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// order, merged across the memtables and every SSTable, each trimmed to
     /// `row_limit` rows when `row_limit > 0`. The caller's `limit` is the only
     /// bound. An SSTable in the view that cannot be opened or read fails the
-    /// read (typed [`ferrosa_common::Error::CorruptSstable`]) after the
+    /// read (typed [`ferrosa_common::ErrorKind::CorruptSstable`]) after the
     /// fresh-view retry bound; it never returns fewer rows as `Ok`.
     pub fn read_range_limited_rows(
         &self,
@@ -9814,15 +9871,17 @@ impl<F: FlushTarget> TableStore<F> {
             return Ok(());
         }
         let schema = self.schema.load();
-        Err(ferrosa_common::Error::Overloaded {
-            reason: format!(
-                "vector index {index_name} is being rebuilt for {} generation(s) (e.g. {}); \
+        Err(ferrosa_common::Error::from(
+            ferrosa_common::ErrorKind::Overloaded {
+                reason: format!(
+                    "vector index {index_name} is being rebuilt for {} generation(s) (e.g. {}); \
                  ANN would miss their rows, retry shortly",
-                pending.len(),
-                pending[0]
-            ),
-            table: format!("{}.{}", schema.keyspace, schema.table),
-        })
+                    pending.len(),
+                    pending[0]
+                ),
+                table: format!("{}.{}", schema.keyspace, schema.table),
+            },
+        ))
     }
 
     /// Delete every vector sidecar of `index_name` (global, scoped and
@@ -11833,6 +11892,8 @@ impl<F: FlushTarget> TableStore<F> {
     ///
     /// Returns an error rather than a partial map: a compaction swapped in
     /// without an input's postings would leave that index short.
+    // index sidecar merge during compaction and flush (background).
+    #[allow(clippy::result_large_err)]
     pub(crate) fn merge_sidecars_for_compaction(
         &self,
         input_ids: &[(String, std::path::PathBuf)],
@@ -12483,6 +12544,8 @@ fn segmented_partition_needs_replay(
 
 #[cfg(test)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
 
     use crate::flush::InMemoryFlushTarget;

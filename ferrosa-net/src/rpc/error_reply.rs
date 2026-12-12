@@ -139,6 +139,7 @@ impl RpcErrorReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::NetErrorKind;
 
     #[test]
     fn error_reply_roundtrip() {
@@ -213,6 +214,9 @@ mod tests {
     #[test]
     fn truncated_body_is_a_protocol_error() {
         let err = RpcErrorReply::decode(&mut Bytes::new()).unwrap_err();
-        assert!(matches!(err, NetError::Protocol(_)), "got {err:?}");
+        assert!(
+            matches!(err.kind(), NetErrorKind::Protocol(_)),
+            "got {err:?}"
+        );
     }
 }

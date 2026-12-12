@@ -173,7 +173,8 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   rotation writes each one to its own SSTable, and a memtable leaves the list
   only in the view change that installs its SSTable, so it is flushed exactly
   once. Overlapping SSTables are merged by reads and compaction. Optional
-  `write_verify` self-readback after every flush. The durability barrier
+  `write_verify` self-readback after every flush (off by default, and separate
+  from the opt-in `publish_readback` pass described below). The durability barrier
   (`fsync_components`) fsyncs a generation's component files **concurrently** on
   a shared, bounded flush pool (`flush_executor`, a rayon `ThreadPool` whose
   width is `FERROSA_FLUSH_PARALLELISM`, default = host parallelism), then
@@ -222,6 +223,13 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   values changed by compare-and-swap (`lockfree::SharedSet`); an FTI build is
   single-flight per sidecar, and a query that finds one in flight scans that
   SSTable instead of waiting.
+
+  **Since 2026-12-12 the read-back steps in the next two paragraphs (the
+  throwaway-reader walk and the digest re-read) run only with
+  `[storage] publish_readback = true`.** By default publication is the length
+  checks, the `.tmp` fsyncs, promotion and the directory fsync; stored-byte
+  faults are found by the verified upload or the scrub. See "Publication
+  without a read-back, verified upload, scrub" below.
 
   **Publication safety — verify before promote (`publication-safety.md` M2):**
   `FileFlushTarget::flush_files` (used by both flush and compaction promotion)
@@ -1355,6 +1363,16 @@ tests: `write_raw_sstable` writes an SSTable with raw stamps straight into a
 table directory, and `seed_legacy` seeds an engine through a raw SSTable, a
 replayed commit log or in-process writes.
 
+## Result sizes on the hot path (t_6e068600)
+
+`result_size_ratchets.rs` pins the write and commit-log `Result` sizes so a
+fat error cannot push them past the 16-byte register return:
+`StorageEngine::write` returns `Result<()>` of 8 B; `CommitLog::append_single_row`
+returns `Result<CommitLogPosition>` of 24 B (the 16-byte position is the
+oversized Ok, pinned so it cannot grow). `MutationError::Truncated` boxes its
+`TruncatedRead` detail so the decode error stays under the workspace
+`large-error-threshold` of 25.
+
 ## Public API (key entry points)
 
 | Area | Items |
@@ -1723,8 +1741,8 @@ File-backed sharded flushes stream each shard through the aligned pump into an o
 
 Internal flush and compaction writers defer component sync to the
 `FileFlushTarget` staged handoff. The target syncs every staged component,
-verifies digests and structure, applies the buffered cache hint after readback,
-then promotes files and syncs the directory. Standalone SSTable callers keep
+(with `publish_readback` on) verifies digests and structure and applies the
+buffered cache hint after readback, then promotes files and syncs the directory. Standalone SSTable callers keep
 the normal durable finish path.
 
 Shard workers collect moved component manifests directly into the fallible output vector; there is no intermediate vector of per-shard results.
@@ -2107,13 +2125,111 @@ overlap. More physical files can remain live under the ordinary policy;
 foreground reads prune their cached token bounds. The change introduces no
 row materialization or new synchronization on reads.
 
+## Publication without a read-back, verified upload, scrub (2026-12-12)
+
+An SSTable used to be read back whole before a flush or a compaction promoted
+it. It is now published on what its writer already produced: a CRC32 for every
+stored chunk and a digest of the whole `Data.db`, both computed from the bytes
+in memory, plus the component-length check and an fsync of every component.
+`FileFlushTarget::flush_files` reads nothing back. The stored bytes are
+compared with those checksums later, by the first pass that reads the whole
+file anyway.
+
+**What is given up.** The read-back decoded the staged file through a second
+code path, so it also caught a writer logic error in row framing. That check
+no longer runs before promotion; the partition count the writer delegated is
+still compared with the partition index. `[storage] publish_readback = true`
+(`FERROSA_PUBLISH_READBACK`) restores the read-back for flush and compaction.
+`FERROSA_COMPACTION_VERIFY_OUTPUT` selects the decode depth of that pass and
+does nothing while read-back is off (a startup WARN says so).
+
+**Node with an object store.** The upload is the verifying pass.
+`UploadManager` feeds the `Data.db` bytes it reads for the PUT through
+`ferrosa_sstable::stored_checksums::StoredChecksumVerifier` before they are
+sent (per part for a multipart upload, and the digest before the upload is
+completed). `Data.db` goes first. On a mismatch nothing of the generation is
+uploaded (a multipart upload is aborted), the generation is quarantined, the
+repair trigger is asked for its token range, and
+`ferrosa_storage_upload_refused_corrupt_total` counts it. Until the verified
+upload:
+
+- the flush's commit-log position is not released (`upload_release::ReleaseLedger`;
+  `engine/durability.rs`). It is released by the sync pass that saved the
+  manifest listing every generation the flush was waiting on. A corrupt
+  generation keeps its commit log, and a restart replays it;
+- a compaction's inputs stay on disk. They are retired when the output's
+  upload is confirmed, in `finalize_compactions` or in the sync pass that
+  uploads it. Held inputs have left the view and are never uploaded. A
+  restart retires them through the replacement record, as before;
+- a table whose commit log is held is not flushed again for WAL pressure,
+  since that would release no segment.
+
+**Degraded mode.** The wait is bounded. The node behaves exactly like one with
+no object store when either holds:
+
+- the object store is down: `object_store_down_after_failures` (default 3)
+  consecutive failed sync passes. A pass fails when the manifest cannot be
+  loaded or saved or the store refuses an upload. A corrupt local file is not
+  a store failure;
+- the oldest SSTable still waiting for its upload is older than
+  `upload_retention_cap_secs` (default 1800, 30 minutes).
+
+On entering, held commit-log positions are released, held compaction inputs
+are retired, new flushes release at once and the scrub starts. One WARN on
+entering and one on leaving; `ferrosa_storage_object_store_degraded` is 1
+meanwhile. Uploads keep being attempted, and the node leaves the mode when
+they have caught up. Both settings fail startup when malformed.
+
+**Node without an object store, and a degraded node.** The commit log is
+released at the flush and inputs are retired at the swap, as before. The
+background scrub (`scrub.rs`) is the verifying pass: it reads every live
+SSTable through `DirectReadFile` (no page cache, so query-hot pages are not
+evicted), checks every stored chunk and the digest, and is paced to
+`scrub_rate_bytes_per_sec` (default 16 MiB/s; 0 disables). Measured from the
+start of a pass it never reads more than `rate x elapsed` plus one 256 KiB
+step, and a disk slower than the rate is not paused. A pass starts every
+`scrub_interval_secs` (default 7 days). A mismatch quarantines the generation
+(reads over its token range fail with the typed corrupt-SSTable error, so the
+coordinator fails over) and asks the repair trigger for `[min_token,
+max_token + 1)`. With a healthy object store the scrub is OFF unless
+`scrub_with_object_store = true`.
+
+The repair trigger is the `self_heal::RepairTrigger` port. The node binary
+registers its `ClusterRepairTrigger` with `StorageEngine::set_repair_trigger`.
+With none registered the quarantine still happens, an ERROR line says `NO
+REPAIR TRIGGER REGISTERED`, and
+`ferrosa_storage_scrub_repairs_unrouted_total` counts it.
+
+Metrics: `ferrosa_storage_scrub_bytes_total`,
+`_scrub_sstables_verified_total`, `_scrub_sstables_unverifiable_total`,
+`_scrub_mismatches_total`, `_scrub_read_errors_total`,
+`_scrub_full_passes_total`, `_scrub_repairs_requested_total`,
+`_scrub_repairs_unrouted_total`, `_scrub_active`,
+`_scrub_seconds_since_last_full_pass`; `ferrosa_storage_upload_verified_sstables_total`,
+`_upload_verified_bytes_total`, `_upload_refused_corrupt_total`;
+`ferrosa_storage_object_store_degraded`, `_object_store_degraded_entered_total`,
+`_upload_pending_flushes`, `_upload_oldest_pending_seconds`,
+`_commit_log_held_for_corrupt_sstable`, `_compaction_inputs_held_for_upload`,
+`_upload_checksum_failures_total`.
+
+Known limits: a commit log held for a corrupt SSTable is held until a restart
+replays it or the generation leaves the view (t_0c4b359e); the inputs of a
+compaction output that fails its checksum stay on disk but are not put back in
+the view (t_3b942788); the ledger is in memory, so a restart starts healthy
+and replays what was held, and a sync that settles between a compaction swap
+and the ledger learning of it drops the wait on an input, with a WARN
+(t_454dc4c4); a compaction output uploaded from memory (`SSTableBytes`)
+verifies the uploaded bytes, not the local copy, which the scrub or a later
+read covers.
+
 ## Whole-file read passes are counted (2026-12-10)
 
-Every `Data.db` is read whole three times in its life: once to verify it
-before a flush promotes it, once as compaction input, and once more as the
-verification of the compaction output it is merged into. SSTable output is
-written with direct I/O, so none of those bytes are in the page cache when
-they are first read back, and compaction input is read with direct I/O by
+Before 2026-12-12 every `Data.db` was read whole three times in its life: once
+to verify it before a flush promoted it, once as compaction input, and once
+more as the verification of the compaction output it was merged into. The two
+verification passes are gone by default (section above), so `flush_verify` and
+`compaction_verify` stay at 0 unless `publish_readback` is on. SSTable output
+is written with direct I/O, and compaction input is read with direct I/O by
 default. The storage metrics text reports each pass:
 
 - `ferrosa_storage_sstable_read_pass_bytes_total{purpose}`: stored bytes read.
@@ -2143,6 +2259,18 @@ cursor used to reload that chunk: a second decompression every time, and a
 second device read whenever the window had moved on. The scan cursor now keeps
 the previous verified chunk beside the current one (one more chunk of memory
 per input), so the step back is a buffer swap.
+
+An input whose reader is already open (the usual case for a freshly flushed
+SSTable) is merged through that reader's resident-first cursor instead. Its
+bytes are counted where they came from: chunks taken from memory under
+`purpose="compaction_input_resident"` (no disk read; not part of device read
+amplification), chunks loaded from the cursor's direct source under
+`compaction_input_direct`, and that source's fetches under the same
+`cause` labels. `read_passes.input_resident_bytes` carries the resident part
+per task. The cursor also keeps the previous chunk, and reads consecutive cold
+chunks through the read-ahead window; before 2026-12-12 it read each cold
+chunk alone and fetched it again on every step back, and every input byte was
+reported as a direct read wherever it came from.
 
 ## Memtable size is resident bytes (2026-12-12)
 

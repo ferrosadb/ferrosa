@@ -8,6 +8,9 @@
 //! `tests/row_encode_alloc.rs`, which needs its own `#[global_allocator]`
 //! and so cannot share a test binary with anything else.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 mod support;
 

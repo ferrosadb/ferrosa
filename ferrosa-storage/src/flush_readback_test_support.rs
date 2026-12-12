@@ -25,6 +25,36 @@ pub(crate) fn for_path(path: &Path) -> Option<Arc<Hook>> {
         .find(|(root, _)| path.starts_with(root))
         .map(|(_, hook)| Arc::clone(hook))
 }
+
+fn forced_roots() -> &'static Mutex<Vec<PathBuf>> {
+    static ROOTS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    ROOTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+/// Keeps flush targets under one directory on read-back publication.
+pub(crate) struct ForcedReadback(PathBuf);
+/// Make every flush target under `root` read staged SSTables back before
+/// promoting them, for a test of the read-back gate that builds its targets
+/// through the engine or the compaction executor. Scoped to the directory so
+/// tests running beside it keep the default.
+pub(crate) fn force_readback(root: PathBuf) -> ForcedReadback {
+    forced_roots().lock().unwrap().push(root.clone());
+    ForcedReadback(root)
+}
+pub(crate) fn readback_forced(base_dir: &Path) -> bool {
+    forced_roots()
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|root| base_dir.starts_with(root))
+}
+impl Drop for ForcedReadback {
+    fn drop(&mut self) {
+        let mut roots = forced_roots().lock().unwrap();
+        if let Some(at) = roots.iter().position(|root| root == &self.0) {
+            roots.remove(at);
+        }
+    }
+}
 impl Drop for Guard {
     fn drop(&mut self) {
         hooks().lock().unwrap().retain(|(root, _)| root != &self.0);

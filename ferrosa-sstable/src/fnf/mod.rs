@@ -193,10 +193,11 @@ impl From<FnfError> for ferrosa_common::Error {
             }
             | FnfError::FrameChecksum {
                 stored, computed, ..
-            } => Self::ChecksumMismatch {
+            } => ferrosa_common::error::ErrorKind::ChecksumMismatch {
                 expected: stored,
                 actual: computed,
-            },
+            }
+            .into(),
             FnfError::UnsupportedVersion(v) => {
                 Self::UnsupportedVersion(format!("fnf format version {v}"))
             }

@@ -22,6 +22,9 @@
 //!    TLS: `tls_stream_decodes_the_same_frames` in
 //!    `rpc/read_buffering_tests.rs`.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -73,10 +76,11 @@ impl Decoder for UnbufferedCodec {
             return Err(NetError::Protocol(reason));
         }
         if header.length > self.max_frame_body_size {
-            return Err(NetError::FrameTooLarge {
+            return Err(NetErrorKind::FrameTooLarge {
                 size: header.length,
                 max: self.max_frame_body_size,
-            });
+            }
+            .into());
         }
         let total = HEADER_SIZE + header.length as usize;
         if src.len() < total {
@@ -303,7 +307,7 @@ fn an_oversized_frame_fails_as_before_and_ends_the_stream() {
     wire.extend(frame(WireFrameFormat::Legacy, 2, MAX_BODY as usize + 1));
     wire.truncate(good + HEADER_SIZE + 64);
     wire.extend(frame(WireFrameFormat::Legacy, 3, 20));
-    let expected = NetError::FrameTooLarge {
+    let expected = NetErrorKind::FrameTooLarge {
         size: MAX_BODY + 1,
         max: MAX_BODY,
     }

@@ -205,8 +205,8 @@ fn auth_warn_false_returns_err_on_denial() {
         /*auth_warn=*/ false,
     );
 
-    match result {
-        Err(CqlError::Unauthorized(msg)) => {
+    match result.map_err(CqlError::into_kind) {
+        Err(ferrosa_cql::error::CqlErrorKind::Unauthorized(msg)) => {
             assert!(msg.contains("stranger"), "err must mention role: {msg}");
             assert!(msg.contains("MODIFY"), "err must mention perm: {msg}");
         }

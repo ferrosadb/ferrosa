@@ -3802,10 +3802,10 @@ mod tests {
 
         impl StorageApplier for FailingApplier {
             fn apply(&self, txn_id: TxnId, _mutation: ApplyMutation) -> Result<(), ApplyError> {
-                Err(ApplyError {
+                Err(ApplyError::from(crate::accord::apply::ApplyErrorInfo {
                     txn_id,
                     reason: "simulated storage write failure".to_owned(),
-                })
+                }))
             }
         }
 

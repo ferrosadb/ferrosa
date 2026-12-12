@@ -190,7 +190,7 @@ async fn standalone_stale_read_is_refused_and_nothing_applied() {
     // The retryable conflict specifically, not a generic Invalid that shares its
     // wire code: TrustStore::commit maps ReadConflict to Conflict { current }.
     assert!(
-        matches!(error, CqlError::ReadConflict(_)),
+        matches!(error.kind(), crate::error::CqlErrorKind::ReadConflict(_)),
         "a stale read is a ReadConflict, got {error:?}"
     );
     assert_eq!(
@@ -238,7 +238,7 @@ async fn standalone_plain_write_between_select_and_commit_is_refused() {
         panic!("COMMIT overwrote a plain write it never read: the CL-90 lost update");
     };
     assert!(
-        matches!(error, CqlError::ReadConflict(_)),
+        matches!(error.kind(), crate::error::CqlErrorKind::ReadConflict(_)),
         "a plain write to a read row is a ReadConflict, got {error:?}"
     );
     assert_eq!(error.error_code(), 0x2200, "retryable: {error}");
@@ -452,21 +452,24 @@ async fn a_below_quorum_write_to_an_advisory_table_is_refused_and_the_row_is_unc
     ] {
         s.ctx.consistency = cl;
         let refused = s.run("UPDATE ks.adv SET revision = 9 WHERE k = 'a'").await;
-        match refused {
-            Err(CqlError::Invalid(message)) => assert!(
+        match refused.map_err(CqlError::into_kind) {
+            Err(crate::error::CqlErrorKind::Invalid(message)) => assert!(
                 message.contains("transaction") && message.contains("QUORUM"),
                 "the refusal must name the advisory and the required level: {message}"
             ),
             other => panic!(
                 "a {cl:?} write to an advisory table must be refused: {}",
-                shown(&other)
+                shown(&other.map_err(CqlError::from))
             ),
         }
         let batch = s
             .run("BEGIN BATCH UPDATE ks.adv SET revision = 9 WHERE k = 'a'; APPLY BATCH")
             .await;
         assert!(
-            matches!(batch, Err(CqlError::Invalid(_))),
+            matches!(
+                batch.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Invalid(_))
+            ),
             "a {cl:?} batch writing an advisory table must be refused: {}",
             shown(&batch)
         );
@@ -516,7 +519,10 @@ async fn the_prepared_insert_fast_path_refuses_a_below_quorum_advisory_write() {
     };
     let outcome = route_prepared_insert_fast(&state, &s.ctx, &insert, &[]).await;
     assert!(
-        matches!(&outcome, Some(Err(CqlError::Invalid(_)))),
+        matches!(
+            outcome.as_ref().map(|r| r.as_ref().map_err(CqlError::kind)),
+            Some(Err(crate::error::CqlErrorKind::Invalid(_)))
+        ),
         "the fast path must refuse a ONE write to an advisory table: {:?}",
         outcome.as_ref().map(shown)
     );
@@ -545,7 +551,7 @@ async fn local_quorum_to_a_multi_dc_advisory_table_is_refused() {
     s.ctx.consistency = ConsistencyLevel::LocalQuorum;
     let refused = s.run("UPDATE ks.adv SET revision = 9 WHERE k = 'a'").await;
     assert!(
-        matches!(&refused, Err(CqlError::Invalid(m)) if m.contains("LOCAL_QUORUM")),
+        matches!(refused.as_ref().map_err(CqlError::kind), Err(crate::error::CqlErrorKind::Invalid(m)) if m.contains("LOCAL_QUORUM")),
         "LOCAL_QUORUM on a multi-DC advisory table must be refused: {}",
         shown(&refused)
     );

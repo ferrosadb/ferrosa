@@ -420,6 +420,44 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "flush_parallelism",
         TunableKind::Count,
     ),
+    // SSTable publication, background scrub and upload retention
+    // (ferrosa-storage `flush`, `scrub`, `upload_release`).
+    (
+        "FERROSA_PUBLISH_READBACK",
+        "storage",
+        "publish_readback",
+        TunableKind::Flag,
+    ),
+    (
+        "FERROSA_SCRUB_RATE_BYTES_PER_SEC",
+        "storage",
+        "scrub_rate_bytes_per_sec",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_SCRUB_INTERVAL_SECS",
+        "storage",
+        "scrub_interval_secs",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_SCRUB_WITH_OBJECT_STORE",
+        "storage",
+        "scrub_with_object_store",
+        TunableKind::Flag,
+    ),
+    (
+        "FERROSA_UPLOAD_RETENTION_CAP_SECS",
+        "storage",
+        "upload_retention_cap_secs",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_OBJECT_STORE_DOWN_AFTER_FAILURES",
+        "storage",
+        "object_store_down_after_failures",
+        TunableKind::Count,
+    ),
     (
         "FERROSA_COMPACTION_MIN_THRESHOLD",
         "storage",
@@ -4070,12 +4108,35 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
                 probe,
                 exec_provider,
             ));
+        // The same trigger serves checksum failures found by the background
+        // scrub and by the upload to the object store: the engine quarantines
+        // the SSTable and asks for a refill of exactly its token range.
+        storage.set_repair_trigger(refill_trigger.clone());
         ferrosa_storage::self_heal::SelfHealController::spawn_with_trigger(
             storage.clone(),
             cluster_view,
             ferrosa_storage::self_heal::SelfHealConfig::from_env(),
             refill_trigger,
         );
+
+        // Background scrub of local SSTables against their stored checksums.
+        // It runs on a node with no object store and on one whose object
+        // store is degraded; `[storage] scrub_with_object_store` turns it on
+        // for a healthy one too. A malformed setting stops startup.
+        let scrub_config = ferrosa_storage::scrub::ScrubConfig::from_env()?;
+        if let Some(scrub) =
+            ferrosa_storage::scrub::ScrubController::spawn(storage.clone(), scrub_config)
+        {
+            let mut scrub_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                // Either outcome means the node is going down: the flag
+                // changed, or its sender was dropped.
+                if scrub_shutdown.changed().await.is_err() {
+                    tracing::debug!("scrub: shutdown channel closed");
+                }
+                scrub.stop();
+            });
+        }
 
         // Periodic anti-entropy repair scheduler (deterministic single-initiator,
         // round-robin, enabled by default). Stops on the shutdown signal.
@@ -5583,6 +5644,48 @@ mod tests {
             "3",
             "FERROSA_FLUSH_PARALLELISM",
             "3",
+        ),
+        (
+            "storage",
+            "publish_readback",
+            "true",
+            "FERROSA_PUBLISH_READBACK",
+            "true",
+        ),
+        (
+            "storage",
+            "scrub_rate_bytes_per_sec",
+            "8388608",
+            "FERROSA_SCRUB_RATE_BYTES_PER_SEC",
+            "8388608",
+        ),
+        (
+            "storage",
+            "scrub_interval_secs",
+            "86400",
+            "FERROSA_SCRUB_INTERVAL_SECS",
+            "86400",
+        ),
+        (
+            "storage",
+            "scrub_with_object_store",
+            "true",
+            "FERROSA_SCRUB_WITH_OBJECT_STORE",
+            "true",
+        ),
+        (
+            "storage",
+            "upload_retention_cap_secs",
+            "600",
+            "FERROSA_UPLOAD_RETENTION_CAP_SECS",
+            "600",
+        ),
+        (
+            "storage",
+            "object_store_down_after_failures",
+            "5",
+            "FERROSA_OBJECT_STORE_DOWN_AFTER_FAILURES",
+            "5",
         ),
         (
             "storage",

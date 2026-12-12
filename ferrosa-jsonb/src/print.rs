@@ -17,6 +17,9 @@
 //! A streaming sink may already hold a prefix when an error is returned; only
 //! [`print_to_string`] guarantees no partial text escapes.
 
+// jsonb text printing for jsonb columns only; PrintError (32 B) conversion is tracked on t_89e82938.
+#![allow(clippy::result_large_err)]
+
 use std::fmt::{self, Write};
 use std::vec;
 

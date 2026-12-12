@@ -21,6 +21,9 @@
 //!   recorded and the node stays `Joining`. The restart promote pass only
 //!   promotes recorded joiners, and reruns this for an unrecorded local one.
 
+// membership data movement: once per topology change.
+#![allow(clippy::result_large_err)]
+
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -710,14 +713,15 @@ pub fn joiner_leader_retry(budget: Duration) -> LeaderRetry {
 /// elected. Every other error is final.
 fn is_leaderless(e: &ClusterError) -> bool {
     use crate::raft_forward::{FORWARD_LEADER_HOST_UNKNOWN, FORWARD_NO_LEADER};
-    match e {
-        ClusterError::NotLeader { .. } | ClusterError::Net(_) => true,
-        ClusterError::Internal(m) => {
+    match e.kind() {
+        crate::error::ClusterErrorKind::NotLeader { .. }
+        | crate::error::ClusterErrorKind::Net(_) => true,
+        crate::error::ClusterErrorKind::Internal(m) => {
             m.starts_with(FORWARD_NO_LEADER) || m.contains(FORWARD_LEADER_HOST_UNKNOWN)
         }
         // A forwarded proposal reached a node that was no longer leader; its
         // refusal comes back as openraft's ForwardToLeader text.
-        ClusterError::RaftError(m) => m.contains("has to forward request to"),
+        crate::error::ClusterErrorKind::RaftError(m) => m.contains("has to forward request to"),
         _ => false,
     }
 }
@@ -1030,7 +1034,7 @@ mod tests {
 
         let err = result.expect_err("a failed stream must abort the decommission");
         assert!(
-            matches!(&err, ClusterError::DataMovementUnverified(m) if m.contains("node 2")),
+            matches!(err.kind(), crate::error::ClusterErrorKind::DataMovementUnverified(m) if m.contains("node 2")),
             "the error must name the failed target, got {err}"
         );
         assert!(
@@ -1455,7 +1459,9 @@ mod tests {
                 [
                     ClusterError::Internal("raft forward: no leader currently elected".into()),
                     ClusterError::RaftError("has to forward request to: None, None".into()),
-                    ClusterError::NotLeader { leader_id: None },
+                    ClusterError::from(crate::error::ClusterErrorKind::NotLeader {
+                        leader_id: None,
+                    }),
                 ]
                 .into(),
             ),
@@ -1488,7 +1494,9 @@ mod tests {
     #[tokio::test]
     async fn joiner_bootstrap_without_any_leader_fails_at_its_deadline() {
         let proposer = ScriptedProposer {
-            forever: Some(|| ClusterError::NotLeader { leader_id: None }),
+            forever: Some(|| {
+                ClusterError::from(crate::error::ClusterErrorKind::NotLeader { leader_id: None })
+            }),
             ..Default::default()
         };
         let started = std::time::Instant::now();

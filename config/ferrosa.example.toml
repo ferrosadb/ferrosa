@@ -76,6 +76,29 @@ flush_threshold_bytes    = 134217728  # 128 MiB — resident memtable size befor
 flush_interval_secs      = 30         # background flush cadence
 commit_log_segment_size  = 33554432   # 32 MiB
 
+# SSTable publication. An SSTable is published on the checksums its writer
+# computed in memory plus an fsync; nothing is read back. Set this to read
+# every staged SSTable back before publishing it (one extra full read per
+# flush and per compaction).
+# publish_readback = false
+
+# Background scrub: reads every local SSTable and checks each stored chunk
+# against its checksum; a mismatch quarantines the SSTable and requests a
+# repair of its token range. Runs on a node with no object store and on one
+# whose object store is degraded. With a healthy object store it is OFF unless
+# scrub_with_object_store = true (the upload already verifies every SSTable).
+# scrub_rate_bytes_per_sec = 16777216   # 16 MiB/s; 0 disables the scrub
+# scrub_interval_secs      = 604800     # 7 days from pass start to pass start
+# scrub_with_object_store  = false
+
+# With an object store, commit-log segments and compaction inputs are kept
+# until the SSTable's verified upload. If the oldest upload has waited longer
+# than the cap, or this many consecutive sync passes failed, the node behaves
+# as if it had no object store until uploads catch up
+# (metric ferrosa_storage_object_store_degraded).
+# upload_retention_cap_secs        = 1800   # 30 minutes
+# object_store_down_after_failures = 3
+
 # ---------------------------------------------------------------------------
 # S3 — DISABLED by default. Single-node installs use local disk only.
 #

@@ -483,7 +483,7 @@ async fn cluster_downgrade_to_pair(
 }
 
 async fn cluster_switchover(State(mc): State<Arc<ModeController>>) -> (StatusCode, Json<Value>) {
-    match mc.switchover().await {
+    match (mc.switchover().await).map_err(ferrosa_cluster::ClusterError::into_kind) {
         Ok(()) => (
             StatusCode::OK,
             Json(json!({
@@ -491,28 +491,28 @@ async fn cluster_switchover(State(mc): State<Arc<ModeController>>) -> (StatusCod
                 "role": mc.role().map(|r| r.to_string()),
             })),
         ),
-        Err(ferrosa_cluster::ClusterError::NotPrimary) => (
+        Err(ferrosa_cluster::error::ClusterErrorKind::NotPrimary) => (
             StatusCode::CONFLICT,
             Json(json!({
                 "error": "switchover must be initiated from the primary node",
                 "hint": "POST to the primary node's /api/cluster/switchover endpoint",
             })),
         ),
-        Err(ferrosa_cluster::ClusterError::Net(e)) => (
+        Err(ferrosa_cluster::error::ClusterErrorKind::Net(e)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "error": format!("peer communication failed: {e}"),
                 "hint": "ensure both nodes are running and connected",
             })),
         ),
-        Err(ferrosa_cluster::ClusterError::ReplicationFailed(reason)) => (
+        Err(ferrosa_cluster::error::ClusterErrorKind::ReplicationFailed(reason)) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({
                 "error": format!("role swap rejected by peer: {reason}"),
                 "hint": "check peer node logs for details",
             })),
         ),
-        Err(ferrosa_cluster::ClusterError::ModeTransitionRejected(reason)) => (
+        Err(ferrosa_cluster::error::ClusterErrorKind::ModeTransitionRejected(reason)) => (
             StatusCode::CONFLICT,
             Json(json!({
                 "error": format!("mode transition rejected: {reason}"),
@@ -2114,25 +2114,25 @@ mod tests {
         };
 
         // Map errors the same way the handler does — verify the mapping logic.
-        let not_primary: Result<(), ClusterError> = Err(ClusterError::NotPrimary);
-        let (status, _body) = match not_primary {
+        let not_primary: Result<(), ClusterError> = Err(ClusterError::not_primary());
+        let (status, _body) = match not_primary.map_err(ClusterError::into_kind) {
             Ok(()) => (StatusCode::OK, Json(json!({}))),
-            Err(ClusterError::NotPrimary) => (
+            Err(ferrosa_cluster::error::ClusterErrorKind::NotPrimary) => (
                 StatusCode::CONFLICT,
                 Json(json!({
                     "error": "switchover must be initiated from the primary node",
                     "hint": "POST to the primary node's /api/cluster/switchover endpoint",
                 })),
             ),
-            Err(ClusterError::Net(e)) => (
+            Err(ferrosa_cluster::error::ClusterErrorKind::Net(e)) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": format!("peer communication failed: {e}") })),
             ),
-            Err(ClusterError::ReplicationFailed(reason)) => (
+            Err(ferrosa_cluster::error::ClusterErrorKind::ReplicationFailed(reason)) => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": format!("role swap rejected by peer: {reason}") })),
             ),
-            Err(ClusterError::ModeTransitionRejected(reason)) => (
+            Err(ferrosa_cluster::error::ClusterErrorKind::ModeTransitionRejected(reason)) => (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": format!("mode transition rejected: {reason}") })),
             ),
@@ -2154,21 +2154,23 @@ mod tests {
         let net_err: Result<(), ClusterError> = Err(ClusterError::Net(NetError::Timeout(
             "peer unreachable".into(),
         )));
-        let (status, _body) = match net_err {
+        let (status, _body) = match net_err.map_err(ClusterError::into_kind) {
             Ok(()) => (StatusCode::OK, Json(json!({}))),
-            Err(ClusterError::NotPrimary) => (StatusCode::CONFLICT, Json(json!({}))),
-            Err(ClusterError::Net(e)) => (
+            Err(ferrosa_cluster::error::ClusterErrorKind::NotPrimary) => {
+                (StatusCode::CONFLICT, Json(json!({})))
+            }
+            Err(ferrosa_cluster::error::ClusterErrorKind::Net(e)) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
                     "error": format!("peer communication failed: {e}"),
                     "hint": "ensure both nodes are running and connected",
                 })),
             ),
-            Err(ClusterError::ReplicationFailed(reason)) => (
+            Err(ferrosa_cluster::error::ClusterErrorKind::ReplicationFailed(reason)) => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": format!("role swap rejected by peer: {reason}") })),
             ),
-            Err(ClusterError::ModeTransitionRejected(reason)) => (
+            Err(ferrosa_cluster::error::ClusterErrorKind::ModeTransitionRejected(reason)) => (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": format!("mode transition rejected: {reason}") })),
             ),
@@ -2188,21 +2190,23 @@ mod tests {
         let err: Result<(), ClusterError> = Err(ClusterError::ReplicationFailed(
             "role swap response mismatch".into(),
         ));
-        let (status, _body) = match err {
+        let (status, _body) = match err.map_err(ClusterError::into_kind) {
             Ok(()) => (StatusCode::OK, Json(json!({}))),
-            Err(ClusterError::NotPrimary) => (StatusCode::CONFLICT, Json(json!({}))),
-            Err(ClusterError::Net(e)) => (
+            Err(ferrosa_cluster::error::ClusterErrorKind::NotPrimary) => {
+                (StatusCode::CONFLICT, Json(json!({})))
+            }
+            Err(ferrosa_cluster::error::ClusterErrorKind::Net(e)) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": format!("peer communication failed: {e}") })),
             ),
-            Err(ClusterError::ReplicationFailed(reason)) => (
+            Err(ferrosa_cluster::error::ClusterErrorKind::ReplicationFailed(reason)) => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
                     "error": format!("role swap rejected by peer: {reason}"),
                     "hint": "check peer node logs for details",
                 })),
             ),
-            Err(ClusterError::ModeTransitionRejected(reason)) => (
+            Err(ferrosa_cluster::error::ClusterErrorKind::ModeTransitionRejected(reason)) => (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": format!("mode transition rejected: {reason}") })),
             ),

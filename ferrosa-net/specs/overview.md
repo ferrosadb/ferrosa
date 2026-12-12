@@ -53,7 +53,7 @@ that is wrong — see `Cargo.toml` and `src/task_pool.rs`.)
 | `skew` | Per-peer RTT + clock-skew tracking; feeds Accord `SkewMax` |
 | `discovery` | `Discovery` trait + `SeedDiscovery` |
 | `metrics` | Lane queue depth, in-flight RPCs, timeouts, dormant peers, bandwidth |
-| `config` / `error` | `NetConfig` (env-driven), `NetError`, `bind_failure_diagnostic` |
+| `config` / `error` | `NetConfig` (env-driven), `NetError` (8-byte boxed `NetErrorKind`, so internode `Result`s return in registers), `bind_failure_diagnostic` |
 
 ## Wire frame layout
 

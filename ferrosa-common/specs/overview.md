@@ -41,7 +41,7 @@ here so storage and schema share it without a cycle through `ferrosa-sstable`.
 | `cql_type` (`src/cql_type.rs`) | 334 | `CqlType` (full type tree + `type_id`), `CqlValue` (runtime value, IEEE-754-total `Ord`), bigint serde |
 | `murmur3` (`src/murmur3.rs`) | 283 | Cassandra-bit-compatible `hash3_x64_128` (preserves the tail sign-extension bug) |
 | `key` (`src/key.rs`) | ~330 | `PartitionKey` (shared immutable bytes on a `CellBytes` owner: a clone is a refcount bump, `new(Vec)` adopts the buffer; 8 bytes), `DecoratedKey` (cached token, token-then-bytes order, `filter_hash`; 16 bytes). Goldens pin Hash, Eq/Ord, Debug and the filter hash |
-| `error` (`src/error.rs`) | 168 | `Error` / `Result`; typed `CorruptSstable` repair signal; `is_backpressure` |
+| `error` (`src/error.rs`) | 168 | `Error` (8-byte boxed `ErrorKind`, so storage `Result`s return in registers) / `Result`; typed `CorruptSstable` repair signal; `is_backpressure` |
 | `cell` (`src/cell.rs`) | 151 | `CellValue` live/expiring/tombstone + sentinels |
 | `data_type` (`src/data_type.rs`) | 89 | `DataType` scalar descriptor (exhaustive) |
 | `token` (`src/token.rs`) | 79 | `Token` newtype + `from_key` |
@@ -104,7 +104,7 @@ flowchart TD
    for NaN — required wherever values are used as sorted keys.
 5. **`CorruptSstable` is a typed signal, never string-matched.** The repair range
    is read via `corrupt_sstable_range()`.
-6. **`#[non_exhaustive]` on `Error` only.** `DataType` dropped it (jsonb M3) so
+6. **`#[non_exhaustive]` on `ErrorKind` only.** `DataType` dropped it (jsonb M3) so
    downstream matches are exhaustive and the compiler flags every site when a
    variant is added. `CqlValue::cmp` and its storage/schema callers have no
    wildcard arms either.

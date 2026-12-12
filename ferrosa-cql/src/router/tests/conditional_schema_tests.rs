@@ -257,7 +257,10 @@ async fn check_queued_condition(change: ConditionalChange, guarded: bool) {
         return;
     } else if matches!(change, ConditionalChange::DropIndexChangedOwnerUnauthorized) {
         assert!(
-            matches!(result, Err(CqlError::Unauthorized(_))),
+            matches!(
+                result.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Unauthorized(_))
+            ),
             "old-owner grant must not authorize the rebound owner: {:?}",
             result.as_ref().err()
         );
@@ -266,7 +269,10 @@ async fn check_queued_condition(change: ConditionalChange, guarded: bool) {
         ConditionalChange::CreateIndexMissingParent | ConditionalChange::CreateIndexMissingColumn
     ) {
         assert!(
-            matches!(result, Err(CqlError::Invalid(_))),
+            matches!(
+                result.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Invalid(_))
+            ),
             "missing current parent/column must refuse index creation: {:?}",
             result.as_ref().err()
         );
@@ -459,7 +465,7 @@ async fn conditional_drop_index_refuses_ambiguous_existing_namespace() {
     )
     .await;
     assert!(
-        matches!(&result, Err(CqlError::Invalid(message)) if message.contains("ambiguous")),
+        matches!(result.as_ref().map_err(CqlError::kind), Err(crate::error::CqlErrorKind::Invalid(message)) if message.contains("ambiguous")),
         "ambiguous namespace must refuse without choosing a table: {:?}",
         result.as_ref().err()
     );

@@ -22,6 +22,9 @@
 //!    index is refused by `read_by_index_each_after`, so those reads would then
 //!    fail loud) or by never consulting the index at all.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 

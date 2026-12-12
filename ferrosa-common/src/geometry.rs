@@ -15,7 +15,7 @@
 //!
 //! Everything richer — multi-ring polygons (holes), `MultiPolygon`,
 //! `LineString`, `MultiPoint`, Z/M (3D/measured) coordinates — is **rejected
-//! loudly** with [`Error::InvalidData`]. We never silently drop a hole or a
+//! loudly** with [`crate::ErrorKind::InvalidData`]. We never silently drop a hole or a
 //! second ring and return a plausible-but-wrong geometry. Antimeridian-crossing
 //! polygons are likewise rejected loudly (see [`Geometry::crosses_antimeridian`]):
 //! splitting them is deferred to P2-d.
@@ -134,7 +134,7 @@ fn write_coord(out: &mut Vec<u8>, lat: f64, lon: f64) {
 }
 
 /// A cursor that reads WKB primitives in a fixed byte order, surfacing a
-/// truncated buffer as [`Error::InvalidData`] rather than panicking.
+/// truncated buffer as [`crate::ErrorKind::InvalidData`] rather than panicking.
 struct WkbReader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -182,7 +182,7 @@ impl WkbReader<'_> {
 
 /// Parse WKB bytes into a [`Geometry`], accepting either byte order.
 ///
-/// Rejects loudly with [`Error::InvalidData`] (never a silent wrong answer):
+/// Rejects loudly with [`crate::ErrorKind::InvalidData`] (never a silent wrong answer):
 /// an unknown byte-order flag, an unsupported geometry type (anything but Point
 /// or single-ring Polygon — `MultiPolygon`, `LineString`, Z/M variants, etc.),
 /// a polygon with zero or more than one ring (holes), a degenerate ring, an
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn empty_buffer_is_rejected() {
         let err = parse_wkb(&[]).unwrap_err();
-        assert!(matches!(err, Error::InvalidData(_)));
+        assert!(matches!(err.kind(), crate::ErrorKind::InvalidData(_)));
     }
 
     #[test]

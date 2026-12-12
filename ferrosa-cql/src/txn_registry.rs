@@ -617,10 +617,12 @@ impl TransactionRegistry {
             let timeout_ms = entry.timeout.as_millis() as u64;
             let elapsed_ms = elapsed.as_millis() as u64;
             self.entries.remove(&id);
-            return Err(CqlError::TransactionTimeout {
-                timeout_ms,
-                elapsed_ms,
-            });
+            return Err(CqlError::from(
+                crate::error::CqlErrorKind::TransactionTimeout {
+                    timeout_ms,
+                    elapsed_ms,
+                },
+            ));
         }
         Ok(())
     }
@@ -758,12 +760,18 @@ mod tests {
         let id = reg.begin("alice", now, None).unwrap();
 
         let staged = reg.stage(id, "mallory", now, tw(b"a"));
-        assert!(matches!(staged, Err(CqlError::Unauthorized(_))));
-        let committed = reg.take_for_commit(id, "mallory", now);
-        assert!(matches!(committed, Err(CqlError::Unauthorized(_))));
         assert!(matches!(
-            reg.abort(id, "mallory"),
-            Err(CqlError::Unauthorized(_))
+            staged.as_ref().map_err(CqlError::kind),
+            Err(crate::error::CqlErrorKind::Unauthorized(_))
+        ));
+        let committed = reg.take_for_commit(id, "mallory", now);
+        assert!(matches!(
+            committed.as_ref().map_err(CqlError::kind),
+            Err(crate::error::CqlErrorKind::Unauthorized(_))
+        ));
+        assert!(matches!(
+            reg.abort(id, "mallory").map_err(CqlError::into_kind),
+            Err(crate::error::CqlErrorKind::Unauthorized(_))
         ));
 
         // Alice's transaction is untouched by Mallory's rejected attempts.
@@ -798,7 +806,10 @@ mod tests {
         reg.begin("alice", now, None).unwrap();
         let over = reg.begin("alice", now, None);
         assert!(
-            matches!(over, Err(CqlError::Overloaded(_))),
+            matches!(
+                over.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Overloaded(_))
+            ),
             "a BEGIN past the registry cap must fail loud (F2 OOM bound)"
         );
     }
@@ -813,7 +824,10 @@ mod tests {
             Some(MAX_OPEN_TIMEOUT + Duration::from_secs(1)),
         );
         assert!(
-            matches!(over, Err(CqlError::Invalid(_))),
+            matches!(
+                over.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Invalid(_))
+            ),
             "an override above the hard max fails loud (never silently clamp)"
         );
     }
@@ -829,7 +843,10 @@ mod tests {
         reg.stage(id, "alice", base + Duration::from_secs(4), tw(b"a"))
             .unwrap();
         let expired = reg.stage(id, "alice", base + Duration::from_secs(6), tw(b"b"));
-        assert!(matches!(expired, Err(CqlError::TransactionTimeout { .. })));
+        assert!(matches!(
+            expired.as_ref().map_err(CqlError::kind),
+            Err(crate::error::CqlErrorKind::TransactionTimeout { .. })
+        ));
     }
 
     #[test]
@@ -870,7 +887,10 @@ mod tests {
             .unwrap();
         // No reaper ran; a stage past the deadline must itself fail loud + evict.
         let staged = reg.stage(id, "alice", base + Duration::from_secs(2), tw(b"a"));
-        assert!(matches!(staged, Err(CqlError::TransactionTimeout { .. })));
+        assert!(matches!(
+            staged.as_ref().map_err(CqlError::kind),
+            Err(crate::error::CqlErrorKind::TransactionTimeout { .. })
+        ));
         assert!(!reg.contains(id), "the expired entry is evicted on access");
     }
 
@@ -966,8 +986,10 @@ mod tests {
         let now = Instant::now();
         capped.begin("alice", now, None).unwrap();
         assert!(matches!(
-            capped.begin("alice", now, None),
-            Err(CqlError::Overloaded(_))
+            capped
+                .begin("alice", now, None)
+                .map_err(CqlError::into_kind),
+            Err(crate::error::CqlErrorKind::Overloaded(_))
         ));
 
         let mut write_limited = TransactionRegistry::with_config(

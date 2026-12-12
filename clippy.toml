@@ -3,8 +3,15 @@
 # `result_large_err` fires when a returned `Err` type is at least this many
 # bytes (clippy's default is 128). Every `Result` on the CQL request path is at
 # least as large as its error and is moved through async state machines per
-# request. The largest hot-path error is `ferrosa_cluster::ClusterError` at 64
-# bytes, so 65 admits it and nothing larger. Lower this as the hot-path types
-# shrink (target 16: forge task t_6e068600);
-# each `<type>_is_small` test pins its own type's size.
-large-error-threshold = 65
+# request. The hot-path errors (`CqlError`, `SchemaError`, `ClusterError`,
+# `ferrosa_common::Error`, `NetError`) are boxed newtypes of 8 bytes, so a
+# `Result<(), E>` returns in a register (forge task t_6e068600).
+#
+# 25 admits a `String`-sized (24-byte) error and nothing larger. A type that
+# needs more boxes its payload, or carries a commented
+# `#[allow(clippy::result_large_err)]` naming why its path is cold. This limit
+# does not hold the 16-byte register-return line by itself (a
+# `Result<_, String>` is already past it): the `size_of` ratchets on the
+# hot-path functions' `Result` types do, along with each `<type>_is_small`
+# test. Converting `String` errors is tracked on the board under t_6e068600.
+large-error-threshold = 25

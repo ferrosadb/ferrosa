@@ -1945,7 +1945,7 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
                 // too deep to widen in this change. Wrapping the reason in
                 // `InvalidData` at least reaches `is_backpressure()`'s
                 // documented string branch (`starts_with("overloaded:")`),
-                // which matches `Error::Overloaded`'s Display, so a
+                // which matches `ferrosa_common::ErrorKind::Overloaded`'s Display, so a
                 // distributed commit refused for pressure can still be
                 // classified. Best-effort by construction, not by accident.
                 Err(error) => Err(MvccCommitError::Storage(
@@ -2037,7 +2037,7 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
         // (40001), never as an opaque 58000 fault: the client must be able to
         // tell "retry me" from "something is broken". Classified by the
         // `abandoned:` prefix for the same reason `is_backpressure()` above is.
-        Err(MvccCommitError::Storage(error)) if matches!(&error, ferrosa_common::Error::InvalidData(msg) if msg.contains("abandoned:")) =>
+        Err(MvccCommitError::Storage(error)) if matches!(error.kind(), ferrosa_common::ErrorKind::InvalidData(msg) if msg.contains("abandoned:")) =>
         {
             vec![query::error_response(
                 "40001",

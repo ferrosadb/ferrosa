@@ -7,6 +7,9 @@
 //! Workers currently only update the [`IndexStateTracker`] — actual SSTable
 //! reading and index building will be wired in a later task.
 
+// index build scheduling (background).
+#![allow(clippy::result_large_err)]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

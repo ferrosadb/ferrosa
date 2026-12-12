@@ -61,10 +61,12 @@ async fn create_keyspace_during_formation_waits_for_the_published_path() {
 /// DDL unapplied and retryable, never as a lost peer.
 #[test]
 fn a_formation_timeout_reaches_the_client_as_formation_not_peer_lost() {
-    let err = CqlError::from(ferrosa_cluster::ClusterError::DdlFormationInProgress {
-        waited_ms: 10_000,
-        bound_ms: 10_000,
-    });
+    let err = CqlError::from(ferrosa_cluster::ClusterError::from(
+        ferrosa_cluster::error::ClusterErrorKind::DdlFormationInProgress {
+            waited_ms: 10_000,
+            bound_ms: 10_000,
+        },
+    ));
     let msg = err.to_string();
     assert!(msg.contains("formation in progress"), "got: {msg}");
     assert!(msg.contains("not applied"), "got: {msg}");

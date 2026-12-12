@@ -198,6 +198,7 @@ struct Snapshot {
     read_compaction_verify: u64,
     read_compaction_input_direct: u64,
     read_compaction_input_cached: u64,
+    compaction_input_resident: u64,
     passes_flush_verify: u64,
     passes_compaction_verify: u64,
     direct_read: u64,
@@ -230,6 +231,11 @@ fn snapshot() -> Snapshot {
             &storage,
             READ_BYTES,
             "purpose=\"compaction_input_cached\"",
+        ),
+        compaction_input_resident: labelled(
+            &storage,
+            READ_BYTES,
+            "purpose=\"compaction_input_resident\"",
         ),
         passes_flush_verify: labelled(&storage, READ_PASSES, "purpose=\"flush_verify\""),
         passes_compaction_verify: labelled(&storage, READ_PASSES, "purpose=\"compaction_verify\""),
@@ -336,12 +342,16 @@ fn main() {
         read_flush_verify + read_compaction_verify + read_input_direct + read_input_cached;
     // What the direct compaction scan fetched from the device, by cause. With
     // one fetch per input byte, window + sparse equals the direct input bytes.
+    // Input taken from chunks already in memory reads no disk and is reported
+    // beside it, outside the read totals.
     println!(
         concat!(
-            "{{\"kind\":\"scan_fetch\",\"input_direct_bytes\":{},\"window_bytes\":{},",
+            "{{\"kind\":\"scan_fetch\",\"input_direct_bytes\":{},\"input_resident_bytes\":{},",
+            "\"window_bytes\":{},",
             "\"sparse_bytes\":{},\"discarded_prefetch_bytes\":{},\"fetched_per_input_byte\":{:.3}}}"
         ),
         read_input_direct,
+        after.compaction_input_resident - before.compaction_input_resident,
         after.scan_window - before.scan_window,
         after.scan_sparse - before.scan_sparse,
         after.scan_discarded - before.scan_discarded,

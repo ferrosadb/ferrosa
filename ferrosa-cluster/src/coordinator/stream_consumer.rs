@@ -95,6 +95,14 @@ pub struct StreamConsumeOutcome {
     pub any_truncated: bool,
 }
 
+/// Payload of [`StreamConsumeError::Decode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamDecodeFailure {
+    pub request_id: u32,
+    pub which: &'static str,
+    pub message: String,
+}
+
 /// All the ways consuming a streaming range read can fail. The
 /// underlying `request_id` is included whenever it is unambiguously
 /// known so log lines correlate with the producer side.
@@ -109,12 +117,9 @@ pub enum StreamConsumeError {
     },
     /// A chunk, heartbeat, or done payload failed bincode decode.
     /// Indicates protocol corruption or a peer running an
-    /// incompatible payload shape.
-    Decode {
-        request_id: u32,
-        which: &'static str,
-        message: String,
-    },
+    /// incompatible payload shape. Boxed so `StreamConsumeError` stays at
+    /// 24 bytes on the coordinator's range-read path (forge task t_6e068600).
+    Decode(Box<StreamDecodeFailure>),
     /// The receiver yielded a `Message` whose type does not belong on
     /// a streaming range-read response. Indicates a routing bug.
     UnexpectedFrame { msg_type: MsgType },
@@ -357,11 +362,13 @@ fn decode_chunk(
     bytes: Bytes,
 ) -> Result<RangeReadStreamChunkPayload, StreamConsumeError> {
     bincode::deserialize::<RangeReadStreamChunkPayload>(&bytes).map_err(|e| {
-        StreamConsumeError::Decode {
-            request_id,
-            which: "RangeReadStreamChunk",
-            message: e.to_string(),
-        }
+        StreamConsumeError::Decode(Box::new(
+            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                request_id,
+                which: "RangeReadStreamChunk",
+                message: e.to_string(),
+            },
+        ))
     })
 }
 
@@ -370,11 +377,13 @@ fn decode_heartbeat(
     bytes: Bytes,
 ) -> Result<RangeReadStreamHeartbeatPayload, StreamConsumeError> {
     bincode::deserialize::<RangeReadStreamHeartbeatPayload>(&bytes).map_err(|e| {
-        StreamConsumeError::Decode {
-            request_id,
-            which: "RangeReadStreamHeartbeat",
-            message: e.to_string(),
-        }
+        StreamConsumeError::Decode(Box::new(
+            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                request_id,
+                which: "RangeReadStreamHeartbeat",
+                message: e.to_string(),
+            },
+        ))
     })
 }
 
@@ -383,11 +392,13 @@ fn decode_done(
     bytes: Bytes,
 ) -> Result<RangeReadStreamDonePayload, StreamConsumeError> {
     bincode::deserialize::<RangeReadStreamDonePayload>(&bytes).map_err(|e| {
-        StreamConsumeError::Decode {
-            request_id,
-            which: "RangeReadStreamDone",
-            message: e.to_string(),
-        }
+        StreamConsumeError::Decode(Box::new(
+            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                request_id,
+                which: "RangeReadStreamDone",
+                message: e.to_string(),
+            },
+        ))
     })
 }
 

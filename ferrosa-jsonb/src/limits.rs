@@ -4,6 +4,9 @@
 //! Last revised: 2026-09-28
 //! Last changed: T-100 initial implementation (D14, D14a, D14b, D14d, D6b).
 
+// jsonb limit checks for jsonb columns only; LimitsError (32-40 B) conversion is tracked on t_89e82938.
+#![allow(clippy::result_large_err)]
+
 use crate::error::{JsonbError, LimitsError};
 
 /// Fixed read-path nesting ceiling (D14, D14b).

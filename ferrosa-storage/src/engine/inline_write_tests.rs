@@ -368,7 +368,7 @@ fn inline_write_is_refused_by_memtable_backpressure() {
         .try_write_inline(&table(), &key(2), row(16), 1000)
         .expect_err("a write over the memtable limit must be refused");
     assert!(
-        matches!(err, ferrosa_common::Error::Overloaded { .. }),
+        matches!(err.kind(), ferrosa_common::ErrorKind::Overloaded { .. }),
         "got {err:?}"
     );
     assert!(engine.read(&table(), &key(2)).unwrap().is_none());

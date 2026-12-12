@@ -12,6 +12,9 @@
 //! Tracks FM-41 / R15 —
 //! `specs/todo/postgres-frontend/todo/storage-scan-fail-loud.md`.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use ferrosa_common::schema::{ColumnDefinition, TableSchema};
 use ferrosa_common::Error;
 use ferrosa_storage::{StorageEngine, StorageEngineConfig, TableId};
@@ -50,10 +53,10 @@ async fn assert_missing_table<S, T>(mut stream: S, expected: &str)
 where
     S: futures::stream::Stream<Item = ferrosa_common::Result<T>> + Unpin,
 {
-    match stream.next().await {
+    match stream.next().await.map(|r| r.map_err(Error::into_kind)) {
         None => panic!("scan of an unregistered table returned an empty stream"),
         Some(Ok(_)) => panic!("scan of an unregistered table returned Ok"),
-        Some(Err(Error::NoSuchTable { table })) => {
+        Some(Err(ferrosa_common::ErrorKind::NoSuchTable { table })) => {
             assert_eq!(table, expected, "the error must name the missing table");
         }
         Some(Err(other)) => {

@@ -3227,6 +3227,8 @@ fn refused_partition(
 
 #[cfg(test)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
     use crate::data::DataReader;
     use crate::types::{DeletionTime, LivenessInfo, Row};
@@ -5753,6 +5755,96 @@ mod tests {
             result.is_err(),
             "malformed partition index must fail verification"
         );
+    }
+
+    /// Write one partition whose value spans many chunks, then check the
+    /// stored bytes against the checksums the writer left beside them.
+    fn stored_checksums_of_written_file(
+        compression: Option<Compression>,
+    ) -> (
+        SSTableOutputFiles,
+        crate::stored_checksums::StoredChecksumReport,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let options = WriteOptions {
+            verify_output: false,
+            compression,
+            ..WriteOptions::default()
+        };
+        // Bytes that do not compress, so a compressed file keeps many chunks.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let value: Vec<u8> = (0..300_000)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect();
+        let partition = make_partition(b"pk1", &[0x00, 0x00, 0x00, 0x01], &value, 1_000_001);
+        let mut writer =
+            SSTableWriter::new_file_backed(options, test_header(), staging.join("Data.db"))
+                .unwrap();
+        writer.add_partition(&partition).unwrap();
+        let output = writer.finish_to_directory_deferred_sync(&staging).unwrap();
+
+        let missing = staging.join("absent");
+        let check = |data: &[u8]| {
+            let mut verifier =
+                crate::stored_checksums::StoredChecksumVerifier::from_component_files(
+                    output.compression_info.as_deref().unwrap_or(&missing),
+                    output.crc.as_deref().unwrap_or(&missing),
+                    &output.digest,
+                    data.len() as u64,
+                )
+                .unwrap();
+            for piece in data.chunks(7_001) {
+                verifier.update(piece)?;
+            }
+            verifier.finish()
+        };
+        let mut data = std::fs::read(&output.data).unwrap();
+        let report = check(&data).expect("the bytes the writer stored match its checksums");
+
+        // Positive control: the same check refuses one flipped stored bit.
+        let middle = data.len() / 2;
+        data[middle] ^= 0x10;
+        assert!(
+            matches!(
+                check(&data),
+                Err(crate::stored_checksums::StoredChecksumError::ChunkMismatch { .. })
+            ),
+            "a flipped stored bit must fail its chunk's CRC"
+        );
+        // Keep the directory alive for the caller's own assertions on lengths.
+        std::mem::forget(dir);
+        (output, report)
+    }
+
+    #[test]
+    fn the_writer_stores_a_crc_for_every_compressed_chunk_and_a_file_digest() {
+        let (output, report) = stored_checksums_of_written_file(Some(Compression::Lz4));
+        assert_eq!(report.bytes, output.data_len);
+        assert!(report.digest_checked, "Digest.crc32 must be written");
+        assert!(
+            report.chunks_verified >= 300_000 / (64 * 1024),
+            "every chunk carries a CRC: {report:?}"
+        );
+        std::fs::remove_dir_all(output.staging_dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_writer_stores_a_crc_for_every_uncompressed_chunk_and_a_file_digest() {
+        let (output, report) = stored_checksums_of_written_file(None);
+        assert_eq!(report.bytes, output.data_len);
+        assert!(report.digest_checked, "Digest.crc32 must be written");
+        assert!(output.crc.is_some(), "an uncompressed file carries CRC.db");
+        assert!(
+            report.chunks_verified >= 300_000 / (64 * 1024),
+            "every chunk carries a CRC: {report:?}"
+        );
+        std::fs::remove_dir_all(output.staging_dir.parent().unwrap()).unwrap();
     }
 
     #[test]

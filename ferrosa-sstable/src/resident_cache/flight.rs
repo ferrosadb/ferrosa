@@ -36,12 +36,15 @@ use super::flight_sync::{Arc, AtomicBool, AtomicU64, Condvar, Mutex, Ordering};
 use std::collections::HashMap;
 
 /// Why a load failed, as every follower of it sees it.
+///
+/// `message` is a `Box<str>` rather than a `String` so the error stays at 24
+/// bytes: it is returned on the chunk read path (forge task t_6e068600).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlightError {
     /// The bytes were read but did not verify (checksum, decompression):
     /// reported as invalid data rather than an I/O error.
     pub invalid_data: bool,
-    pub message: String,
+    pub message: Box<str>,
 }
 
 impl FlightError {
@@ -49,10 +52,11 @@ impl FlightError {
     pub fn from_error(error: &ferrosa_common::Error) -> Self {
         Self {
             invalid_data: matches!(
-                error,
-                ferrosa_common::Error::InvalidData(_) | ferrosa_common::Error::InvalidFormat(_)
+                error.kind(),
+                ferrosa_common::ErrorKind::InvalidData(_)
+                    | ferrosa_common::ErrorKind::InvalidFormat(_)
             ),
-            message: error.to_string(),
+            message: error.to_string().into_boxed_str(),
         }
     }
 

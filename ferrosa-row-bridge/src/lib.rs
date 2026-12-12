@@ -39,8 +39,18 @@ pub mod row;
 /// `ferrosa-cql` provides `impl From<RowBridgeError> for CqlError` at its
 /// re-export boundary, mapping it back to `CqlError::Invalid` so callers see the
 /// identical error.
+///
+/// The payload is boxed so the error is one pointer: row decoding runs per
+/// cell on every read, and a `Result<CqlValue, RowBridgeError>` should not grow
+/// by the message and jsonb fault it rarely carries (forge task t_6e068600).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowBridgeError(pub String, Option<JsonbFault>);
+pub struct RowBridgeError(Box<RowBridgeErrorInner>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowBridgeErrorInner {
+    message: String,
+    jsonb: Option<JsonbFault>,
+}
 
 /// Why a stored jsonb cell was refused on read (T-151, FM-07, FM-90). The two
 /// variants are distinct on purpose: an unknown envelope byte is most likely a
@@ -102,7 +112,10 @@ impl RowBridgeError {
     /// Construct an invalid-input error with the given message. Mirrors the
     /// `CqlError::Invalid(msg)` construction in the original code.
     pub fn invalid(msg: impl Into<String>) -> Self {
-        RowBridgeError(msg.into(), None)
+        RowBridgeError(Box::new(RowBridgeErrorInner {
+            message: msg.into(),
+            jsonb: None,
+        }))
     }
 
     /// A refused jsonb cell. Counts the refusal (M10) and logs it, since the
@@ -110,23 +123,31 @@ impl RowBridgeError {
     pub fn jsonb(fault: JsonbFault) -> Self {
         CORRUPT_JSONB_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::error!(%fault, "refusing jsonb cell");
-        RowBridgeError(fault.to_string(), Some(fault))
+        RowBridgeError(Box::new(RowBridgeErrorInner {
+            message: fault.to_string(),
+            jsonb: Some(fault),
+        }))
     }
 
     /// The typed jsonb fault, when this error came from a jsonb cell.
     pub fn jsonb_fault(&self) -> Option<&JsonbFault> {
-        self.1.as_ref()
+        self.0.jsonb.as_ref()
     }
 
-    /// The error message (the inner `String`).
+    /// The error message.
     pub fn message(&self) -> &str {
-        &self.0
+        &self.0.message
+    }
+
+    /// Take the error message by value.
+    pub fn into_message(self) -> String {
+        self.0.message
     }
 }
 
 impl std::fmt::Display for RowBridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.0.message)
     }
 }
 

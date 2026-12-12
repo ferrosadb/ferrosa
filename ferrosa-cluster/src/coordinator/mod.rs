@@ -504,7 +504,6 @@ impl RpcHandler for RepairWriteHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ClusterError;
     use crate::pair::coordinator::encode_mutation;
 
     #[test]
@@ -818,8 +817,8 @@ mod tests {
             .coordinate_write(&table_id, &key, Arc::new(row), 1000)
             .await;
         assert!(result.is_err());
-        match result.unwrap_err() {
-            ClusterError::Unavailable {
+        match result.unwrap_err().into_kind() {
+            crate::error::ClusterErrorKind::Unavailable {
                 required, alive, ..
             } => {
                 assert_eq!(required, 2); // QUORUM of 3 = 2

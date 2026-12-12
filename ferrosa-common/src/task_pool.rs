@@ -268,6 +268,8 @@ pub fn blocking_pool_stats() -> Vec<BlockingPoolStats> {
 /// Fails if the pool is already registered with a different capacity: its
 /// semaphore exists and callers may hold permits from it, so it cannot be
 /// resized safely. Re-configuring with the same capacity is a no-op.
+// pool registration at startup.
+#[allow(clippy::result_large_err)]
 pub fn configure_blocking_capacity(
     name: &'static str,
     capacity: NonZeroUsize,

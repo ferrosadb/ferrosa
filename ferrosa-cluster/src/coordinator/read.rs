@@ -1234,12 +1234,14 @@ impl ClusterCoordinator {
                 tracing::warn!(table = %table_id, %cl, received, required,
                     data_present = full.is_some(), failures = %failed,
                     "quorum read cannot meet its consistency level");
-                Err(ClusterError::ReadTimeout {
-                    consistency: cl.to_string(),
-                    received: certificate.received,
-                    required: certificate.required,
-                    data_present: full.is_some(),
-                })
+                Err(ClusterError::from(
+                    crate::error::ClusterErrorKind::ReadTimeout {
+                        consistency: cl.to_string(),
+                        received: certificate.received,
+                        required: certificate.required,
+                        data_present: full.is_some(),
+                    },
+                ))
             }
         }
     }
@@ -1567,11 +1569,13 @@ impl ClusterCoordinator {
         if available.is_some_and(|p| !p.satisfied())
             || (available.is_none() && replicas.len() < required)
         {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: available.map_or(required, |p| p.required),
-                alive: available.map_or(replicas.len(), |p| p.received),
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: available.map_or(required, |p| p.required),
+                    alive: available.map_or(replicas.len(), |p| p.received),
+                },
+            ));
         }
 
         // -------------------------------------------------------------------
@@ -1715,20 +1719,24 @@ impl ClusterCoordinator {
                 Err(RefetchError::Malformed(reason)) => return Err(ClusterError::Internal(reason)),
                 Err(RefetchError::Unreachable(error)) => {
                     tracing::warn!(%host, %error, "cannot reconcile differing quorum response");
-                    return Err(ClusterError::ReadTimeout {
-                        consistency: cl.to_string(),
-                        received,
-                        required,
-                        data_present: !partitions.is_empty(),
-                    });
+                    return Err(ClusterError::from(
+                        crate::error::ClusterErrorKind::ReadTimeout {
+                            consistency: cl.to_string(),
+                            received,
+                            required,
+                            data_present: !partitions.is_empty(),
+                        },
+                    ));
                 }
                 Ok(None) => {
-                    return Err(ClusterError::ReadTimeout {
-                        consistency: cl.to_string(),
-                        received,
-                        required,
-                        data_present: !partitions.is_empty(),
-                    });
+                    return Err(ClusterError::from(
+                        crate::error::ClusterErrorKind::ReadTimeout {
+                            consistency: cl.to_string(),
+                            received,
+                            required,
+                            data_present: !partitions.is_empty(),
+                        },
+                    ));
                 }
             }
         }
@@ -1776,12 +1784,14 @@ impl ClusterCoordinator {
                     }
                     Err(RefetchError::Unreachable(error)) => {
                         tracing::warn!(%host, %error, "cannot re-read the stripped full read");
-                        return Err(ClusterError::ReadTimeout {
-                            consistency: cl.to_string(),
-                            received,
-                            required,
-                            data_present: !partitions.is_empty(),
-                        });
+                        return Err(ClusterError::from(
+                            crate::error::ClusterErrorKind::ReadTimeout {
+                                consistency: cl.to_string(),
+                                received,
+                                required,
+                                data_present: !partitions.is_empty(),
+                            },
+                        ));
                     }
                 }
             }
@@ -1966,7 +1976,7 @@ impl ClusterCoordinator {
 
         for &target in &candidates {
             if Some(target) == local_replica {
-                match read_local_partition(
+                match (read_local_partition(
                     &self.storage,
                     table_id.clone(),
                     key.clone(),
@@ -1976,7 +1986,8 @@ impl ClusterCoordinator {
                 )
                 .await
                 .map(|opt| opt.map(|p| p.rows))
-                .map_err(ClusterError::Storage)
+                .map_err(ClusterError::Storage))
+                .map_err(ClusterError::into_kind)
                 {
                     Ok(Some(rows)) if !rows.is_empty() => return Ok(Some(rows)),
                     Ok(_) => {
@@ -2004,7 +2015,9 @@ impl ClusterCoordinator {
                         // answer is not an error.
                         return Ok(None);
                     }
-                    Err(ClusterError::Storage(ref e)) if e.corrupt_sstable_range().is_some() => {
+                    Err(crate::error::ClusterErrorKind::Storage(ref e))
+                        if e.corrupt_sstable_range().is_some() =>
+                    {
                         // Genuine local SSTable corruption (storage already
                         // quarantined it). Treat it as a failed replica: record
                         // the range so a successful failover triggers repair,
@@ -2118,12 +2131,14 @@ impl ClusterCoordinator {
             // absent. CL ONE may return that valid response.
             Ok(None)
         } else {
-            Err(ClusterError::ReadTimeout {
-                consistency: cl.to_string(),
-                received: 0,
-                required: 1,
-                data_present: false,
-            })
+            Err(ClusterError::from(
+                crate::error::ClusterErrorKind::ReadTimeout {
+                    consistency: cl.to_string(),
+                    received: 0,
+                    required: 1,
+                    data_present: false,
+                },
+            ))
         }
     }
 
@@ -2289,11 +2304,13 @@ impl ClusterCoordinator {
         drop(ring);
 
         if effective_replicas.len() < required {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required,
-                alive: effective_replicas.len(),
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required,
+                    alive: effective_replicas.len(),
+                },
+            ));
         }
 
         // Preserve the exact NTS/DC-selected replica identities through the
@@ -2547,9 +2564,12 @@ impl ClusterCoordinator {
                     crate::ring::strategy::ReplicationStrategy::Simple { .. }
                 ) =>
             {
-                return Err(ClusterError::NotImplemented {
-                    feature: "EACH_QUORUM keyed index read requires NetworkTopologyStrategy".into(),
-                })
+                return Err(ClusterError::from(
+                    crate::error::ClusterErrorKind::NotImplemented {
+                        feature: "EACH_QUORUM keyed index read requires NetworkTopologyStrategy"
+                            .into(),
+                    },
+                ))
             }
             _ => eligible,
         };
@@ -2572,11 +2592,13 @@ impl ClusterCoordinator {
         };
         let available = replicas.progress(cl, strategy, replicas.nodes.iter().map(|(id, _)| id));
         if !available.satisfied() {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: available.required,
-                alive: available.received,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: available.required,
+                    alive: available.received,
+                },
+            ));
         }
         Ok(replicas)
     }
@@ -2637,12 +2659,14 @@ impl ClusterCoordinator {
             if let Some(error) = first_error {
                 tracing::warn!(%error, "keyed index read did not satisfy consistency");
             }
-            return Err(ClusterError::ReadTimeout {
-                consistency: cl.to_string(),
-                received: opened.received,
-                required: opened.required,
-                data_present: false,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::ReadTimeout {
+                    consistency: cl.to_string(),
+                    received: opened.received,
+                    required: opened.required,
+                    data_present: false,
+                },
+            ));
         }
         // Replicas yield the partition's matches in typed clustering order
         // (t_81752c74); the merge must pick the least row in that order.
@@ -4405,8 +4429,9 @@ mod tests {
             .expect_err("a remote FTI failure must not return a partial union");
         assert!(
             matches!(
-                error,
-                ClusterError::Internal(_) | ClusterError::ReadTimeout { .. }
+                error.kind(),
+                crate::error::ClusterErrorKind::Internal(_)
+                    | crate::error::ClusterErrorKind::ReadTimeout { .. }
             ),
             "expected a loud replica error, got {error:?}"
         );
@@ -4597,8 +4622,8 @@ mod tests {
 
         let result = coordinator.coordinate_read(&table_id, &key).await;
         assert!(result.is_err(), "should fail with Unavailable");
-        match result.unwrap_err() {
-            ClusterError::Unavailable {
+        match result.unwrap_err().into_kind() {
+            crate::error::ClusterErrorKind::Unavailable {
                 required, alive, ..
             } => {
                 assert_eq!(required, 2, "QUORUM of RF=3 requires 2");
@@ -4876,8 +4901,8 @@ mod tests {
         // Quorum requires 2 responses; only local (1) will succeed.
         // The remote digest read will fail (no real connection).
         let result = coordinator.coordinate_read(&table_id, &key).await;
-        match result {
-            Err(ClusterError::ReadTimeout { required, .. }) => {
+        match result.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::ReadTimeout { required, .. }) => {
                 assert_eq!(required, 2, "QUORUM of RF=3 requires 2");
             }
             other => panic!("expected ReadTimeout, got: {other:?}"),
@@ -4958,7 +4983,7 @@ mod tests {
     }
 
     /// Build a flushed-then-corrupted local SSTable so a local read of `key`
-    /// fails loud with [`ferrosa_common::Error::CorruptSstable`].
+    /// fails loud with [`ferrosa_common::ErrorKind::CorruptSstable`].
     ///
     /// Writes `row`, flushes it to an SSTable, then truncates every `-Data.db`
     /// component for the table to a single byte. The data lives ONLY in that
@@ -5538,8 +5563,8 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            each_quorum,
-            Err(ClusterError::NotImplemented { .. })
+            each_quorum.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::NotImplemented { .. })
         ));
 
         slow_server
@@ -7061,7 +7086,7 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(ClusterError::ReadTimeout { received: 0, .. })),
+            matches!(result.as_ref().map_err(ClusterError::kind), Err(crate::error::ClusterErrorKind::ReadTimeout { received: 0, .. })),
             "an unsupported suffix operation must fail loudly, not masquerade as an empty key: {result:?}"
         );
     }
@@ -7142,8 +7167,8 @@ mod tests {
 
         assert!(
             matches!(
-                result,
-                Err(ClusterError::ReadTimeout {
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::ReadTimeout {
                     ref consistency,
                     received: 0,
                     ..
@@ -7192,8 +7217,8 @@ mod tests {
             .coordinate_read_nts(&table_id, &key, ConsistencyLevel::LocalQuorum, &strategy)
             .await;
 
-        match result {
-            Err(ClusterError::Unavailable {
+        match result.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::Unavailable {
                 required, alive, ..
             }) => {
                 assert_eq!(required, 2, "LOCAL_QUORUM of rf=3 requires 2");
@@ -8489,8 +8514,10 @@ mod tests {
         assert!(
             matches!(
                 verification_nts_read_case(&[1, 4, 5, 6, 7, 8, 9], ConsistencyLevel::DcQuorum)
-                    .await,
-                Err(ClusterError::ReadTimeout {
+                    .await
+                    .as_ref()
+                    .map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::ReadTimeout {
                     required: 2,
                     received: 1,
                     data_present: true,

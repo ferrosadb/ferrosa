@@ -2,21 +2,43 @@
 use super::*;
 use std::cell::RefCell;
 
-struct State<R> {
-    cold: Option<R>,
+use crate::scan::{CompactionInputCounters, ScanReadStats};
+
+/// One verified chunk the cursor holds: borrowed from the resident cache, or
+/// loaded from the cold source into `output`.
+#[derive(Default)]
+struct Slot {
     index: Option<usize>,
     resident: Option<ChunkBytes>,
-    input: Vec<u8>,
     output: Vec<u8>,
+}
+impl Slot {
+    fn bytes(&self) -> &[u8] {
+        self.resident.as_deref().unwrap_or(&self.output)
+    }
+}
+
+/// The cursor holds the current chunk and the one it held before. The
+/// compaction merge reads a row's metadata ahead of its values, so at a chunk
+/// boundary it steps back one chunk; that step swaps the two slots instead of
+/// fetching the chunk from the cold source again.
+struct State<R> {
+    cold: Option<R>,
+    current: Slot,
+    previous: Slot,
+    /// The chunk after the last one loaded from the cold source (chunk 0
+    /// before any). A miss on exactly this chunk continues a sequential run.
+    cold_next: usize,
+    input: Vec<u8>,
 }
 impl<R> Default for State<R> {
     fn default() -> Self {
         Self {
             cold: None,
-            index: None,
-            resident: None,
+            current: Slot::default(),
+            previous: Slot::default(),
+            cold_next: 0,
             input: Vec::new(),
-            output: Vec::new(),
         }
     }
 }
@@ -26,13 +48,40 @@ pub(super) struct CompactionData<'a, R: ReadAt> {
     len: u64,
     window: usize,
     open_cold: fn(&R, usize) -> Result<R>,
+    cold_stats: fn(&R) -> Option<ScanReadStats>,
+    counters: Arc<CompactionInputCounters>,
     state: RefCell<State<R>>,
 }
+impl<R: ReadAt> Drop for CompactionData<'_, R> {
+    fn drop(&mut self) {
+        let cold = self.state.get_mut().cold.as_ref();
+        if let Some(fetch) = cold.and_then(self.cold_stats) {
+            self.counters.add_cold_fetch(fetch);
+        }
+    }
+}
 impl<R: ReadAt> SSTableReader<R> {
+    /// The cursor over an injected cold source, with its own counters.
+    #[cfg(test)]
     fn compaction_scan_with(
         &self,
         window: usize,
         open_cold: fn(&R, usize) -> Result<R>,
+    ) -> Result<PartitionIter<'_, R>> {
+        self.compaction_scan_counted(
+            window,
+            open_cold,
+            |_| None,
+            Arc::new(CompactionInputCounters::default()),
+        )
+    }
+
+    fn compaction_scan_counted(
+        &self,
+        window: usize,
+        open_cold: fn(&R, usize) -> Result<R>,
+        cold_stats: fn(&R) -> Option<ScanReadStats>,
+        counters: Arc<CompactionInputCounters>,
     ) -> Result<PartitionIter<'_, R>> {
         if self.fnf.is_some() {
             // An fnf scan owns its one decoded slot and shares nothing.
@@ -58,6 +107,8 @@ impl<R: ReadAt> SSTableReader<R> {
                     .map_or(self.data_len, |ci| ci.data_length),
                 window,
                 open_cold,
+                cold_stats,
+                counters,
                 state: RefCell::new(State::default()),
             }),
         })
@@ -71,10 +122,28 @@ impl SSTableReader<crate::io::FileReadAt> {
         &self,
         window: usize,
     ) -> Result<PartitionIter<'_, crate::io::FileReadAt>> {
+        self.compaction_scan_iter_counted(window, Arc::new(CompactionInputCounters::default()))
+    }
+
+    /// [`Self::compaction_scan_iter`], adding what the cursor reads to
+    /// `counters`: stored bytes taken from memory, stored bytes loaded from
+    /// the cold direct source, and (when the cursor is dropped) what that
+    /// source fetched from the file. A reader that is itself a scan input
+    /// reports through [`crate::io::FileReadAt::scan_read_stats`] instead.
+    pub fn compaction_scan_iter_counted(
+        &self,
+        window: usize,
+        counters: Arc<CompactionInputCounters>,
+    ) -> Result<PartitionIter<'_, crate::io::FileReadAt>> {
         if self.data.is_compaction_scan() {
             return self.scan_iter();
         }
-        self.compaction_scan_with(window, crate::io::FileReadAt::compaction_cold_source)
+        self.compaction_scan_counted(
+            window,
+            crate::io::FileReadAt::compaction_cold_source,
+            crate::io::FileReadAt::scan_read_stats,
+            counters,
+        )
     }
 }
 impl<R: ReadAt> CompactionData<'_, R> {
@@ -107,6 +176,95 @@ impl<R: ReadAt> CompactionData<'_, R> {
             state.cold = Some((self.open_cold)(&self.reader.data, self.window)?);
         }
         Ok(state.cold.as_ref().expect("initialized cold source"))
+    }
+
+    /// Stored bytes of chunk `index` in `Data.db`.
+    fn stored_len(&self, index: usize, logical_len: usize) -> Result<u64> {
+        match &self.reader.compression_info {
+            Some(ci) => compressed_chunk_extent(ci, self.reader.data_len, index)
+                .map(|(_, extent)| extent as u64),
+            None => Ok(logical_len as u64),
+        }
+    }
+
+    /// Make chunk `index` the current slot: from the previous slot when the
+    /// reader stepped back to it, from the resident cache when it is there,
+    /// otherwise from the cold source.
+    fn make_current(&self, state: &mut State<R>, index: usize, chunk_size: usize) -> Result<()> {
+        // Whatever happens next, the chunk held now becomes the previous one.
+        std::mem::swap(&mut state.current, &mut state.previous);
+        if state.current.index == Some(index) {
+            return Ok(());
+        }
+        state.current.index = None;
+        state.current.resident = self.peek(index);
+        let expected = self
+            .len
+            .saturating_sub(index as u64 * chunk_size as u64)
+            .min(chunk_size as u64) as usize;
+        if state.current.resident.is_some() {
+            self.counters
+                .add_resident(self.stored_len(index, expected)?);
+        } else {
+            self.load_cold(state, index, chunk_size, expected)?;
+        }
+        if state.current.bytes().len() != expected {
+            return Err(ferrosa_common::Error::InvalidData(
+                "decompressed chunk length mismatch".into(),
+            ));
+        }
+        state.current.index = Some(index);
+        Ok(())
+    }
+
+    /// Load chunk `index` from the cold source into the current slot.
+    fn load_cold(
+        &self,
+        state: &mut State<R>,
+        index: usize,
+        chunk_size: usize,
+        expected: usize,
+    ) -> Result<()> {
+        self.ensure_cold(state)?;
+        // A miss that follows the last cold chunk continues a sequential run:
+        // read it through the window so the next one is prefetched. Any other
+        // miss sits after a resident gap or a seek; read only that chunk, so
+        // the window does not prefetch bytes that are already in memory.
+        let sequential = state.cold_next == index;
+        let State {
+            cold,
+            current,
+            input,
+            ..
+        } = &mut *state;
+        let source = ScanChunkRead(cold.as_ref().expect("cold source"), !sequential);
+        if let Some(ci) = &self.reader.compression_info {
+            read_compressed_chunk_into(
+                &source,
+                ci,
+                self.reader.data_len,
+                index,
+                input,
+                &mut current.output,
+            )?;
+        } else {
+            current.output.resize(expected, 0);
+            source.read_exact_at(&mut current.output, index as u64 * chunk_size as u64)?;
+            let stored = self
+                .reader
+                .crc_table
+                .as_ref()
+                .and_then(|crc| crc.crcs.get(index))
+                .copied();
+            if stored != Some(crc32fast::hash(&current.output)) {
+                return Err(ferrosa_common::Error::InvalidData(
+                    "CRC.db mismatch in compaction input".into(),
+                ));
+            }
+        }
+        state.cold_next = index + 1;
+        self.counters.add_cold(self.stored_len(index, expected)?);
+        Ok(())
     }
 }
 impl<R: ReadAt> ReadAt for CompactionData<'_, R> {
@@ -147,58 +305,10 @@ impl<R: ReadAt> ReadAt for CompactionData<'_, R> {
         while copied < available {
             let pos = offset + copied as u64;
             let index = (pos / chunk_size as u64) as usize;
-            if state.index != Some(index) {
-                state.index = None;
-                state.resident = self.peek(index);
-                let expected = self
-                    .len
-                    .saturating_sub(index as u64 * chunk_size as u64)
-                    .min(chunk_size as u64) as usize;
-                if state.resident.is_none() {
-                    self.ensure_cold(&mut state)?;
-                    let State {
-                        cold,
-                        input,
-                        output,
-                        ..
-                    } = &mut *state;
-                    // Do not prefetch an already cached prefix across resident gaps.
-                    let source = ScanChunkRead(cold.as_ref().expect("cold source"), true);
-                    if let Some(ci) = &self.reader.compression_info {
-                        read_compressed_chunk_into(
-                            &source,
-                            ci,
-                            self.reader.data_len,
-                            index,
-                            input,
-                            output,
-                        )?;
-                    } else {
-                        output.resize(expected, 0);
-                        source.read_exact_at(output, index as u64 * chunk_size as u64)?;
-                        if self
-                            .reader
-                            .crc_table
-                            .as_ref()
-                            .and_then(|crc| crc.crcs.get(index))
-                            .copied()
-                            != Some(crc32fast::hash(output))
-                        {
-                            return Err(ferrosa_common::Error::InvalidData(
-                                "CRC.db mismatch in compaction input".into(),
-                            ));
-                        }
-                    }
-                }
-                let bytes: &[u8] = state.resident.as_deref().unwrap_or(&state.output);
-                if bytes.len() != expected {
-                    return Err(ferrosa_common::Error::InvalidData(
-                        "decompressed chunk length mismatch".into(),
-                    ));
-                }
-                state.index = Some(index);
+            if state.current.index != Some(index) {
+                self.make_current(&mut state, index, chunk_size)?;
             }
-            let bytes: &[u8] = state.resident.as_deref().unwrap_or(&state.output);
+            let bytes = state.current.bytes();
             let within = (pos % chunk_size as u64) as usize;
             let n = (bytes.len() - within).min(available - copied);
             buf[copied..copied + n].copy_from_slice(&bytes[within..within + n]);
@@ -221,6 +331,7 @@ mod tests {
     struct CountingRead {
         bytes: Arc<Vec<u8>>,
         reads: Arc<AtomicU64>,
+        sparse_reads: Arc<AtomicU64>,
         cold_opens: Arc<AtomicU64>,
     }
     impl CountingRead {
@@ -228,6 +339,7 @@ mod tests {
             Self {
                 bytes: Arc::new(bytes),
                 reads: Arc::new(AtomicU64::new(0)),
+                sparse_reads: Arc::new(AtomicU64::new(0)),
                 cold_opens: Arc::new(AtomicU64::new(0)),
             }
         }
@@ -245,6 +357,76 @@ mod tests {
             self.reads.fetch_add(n as u64, Ordering::Relaxed);
             Ok(n)
         }
+        fn read_at_sparse(&self, output: &mut [u8], offset: u64) -> Result<usize> {
+            let n = self.read_at(output, offset)?;
+            self.sparse_reads.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    /// The cursor's own byte source, so a test can drive the reads the
+    /// compaction merge makes.
+    fn cursor_data<'a>(scan: &'a PartitionIter<'_, CountingRead>) -> &'a dyn ReadAt {
+        match &scan.source {
+            ReadSource::Compaction(data) => data,
+            _ => panic!("expected a compaction cursor"),
+        }
+    }
+
+    /// The merge reads a row's metadata ahead of its values, so at every chunk
+    /// boundary it reads the next chunk and then steps back to the one before.
+    /// A cold cursor must hold that chunk, not fetch it from the file again.
+    #[test]
+    fn a_cold_cursor_steps_back_one_chunk_without_fetching_it_again() {
+        const CHUNK: u64 = 1024;
+        for compression in [None, Some(Compression::Lz4)] {
+            let (reader, data, _native, _) = fixture_with(compression.clone());
+            let scan = reader
+                .compaction_scan_with(4096, CountingRead::cold)
+                .unwrap();
+            let source = cursor_data(&scan);
+            let len = source.len().unwrap();
+            let chunks = len.div_ceil(CHUNK);
+            assert!(
+                chunks >= 3,
+                "fixture must span several chunks, has {chunks}"
+            );
+            let before = data.reads.load(Ordering::Relaxed);
+            let mut byte = [0u8; 1];
+            source.read_exact_at(&mut byte, 0).unwrap();
+            for boundary in (1..chunks).map(|k| k * CHUNK) {
+                source.read_exact_at(&mut byte, boundary).unwrap();
+                source.read_exact_at(&mut byte, boundary - 1).unwrap();
+                source.read_exact_at(&mut byte, boundary).unwrap();
+            }
+            let fetched = data.reads.load(Ordering::Relaxed) - before;
+            let stored = data.bytes.len() as u64;
+            // Positive control: the cursor did fetch the file.
+            assert!(fetched > 0, "{compression:?}: nothing was fetched");
+            assert!(
+                fetched <= stored,
+                "{compression:?}: fetched {fetched} bytes of a {stored}-byte file"
+            );
+        }
+    }
+
+    /// A run of cold chunks is one sequential read: only the first chunk of
+    /// the run may bypass the read-ahead window.
+    #[test]
+    fn consecutive_cold_chunks_are_read_sequentially_not_one_by_one() {
+        const CHUNK: u64 = 1024;
+        let (reader, data, _native, _) = fixture_with(None);
+        let mut scan = reader
+            .compaction_scan_with(4096, CountingRead::cold)
+            .unwrap();
+        assert!(scan.next_partition().unwrap().is_some());
+        let fetched = data.reads.load(Ordering::Relaxed);
+        let sparse = data.sparse_reads.load(Ordering::Relaxed);
+        assert!(fetched > 2 * CHUNK, "fixture must span several chunks");
+        assert!(
+            sparse <= CHUNK,
+            "{sparse} of {fetched} fetched bytes bypassed the read-ahead window"
+        );
     }
     fn fixture() -> (
         SSTableReader<CountingRead>,

@@ -4308,6 +4308,8 @@ const LOG_STORE_RECOVERY_PAUSES_MS: [u64; 4] = [200, 400, 800, 1600];
 /// transition. The lock is released within milliseconds to seconds of the
 /// give-up, so a short bounded re-open recovers the node instead of abandoning
 /// consensus (t_4e9a3e61).
+// sled::Error is third-party; this opens the Raft log store at startup.
+#[allow(clippy::result_large_err)]
 pub(super) fn open_raft_log_store_with_recovery(
     raft_dir: &std::path::Path,
 ) -> Result<SledLogStore, sled::Error> {

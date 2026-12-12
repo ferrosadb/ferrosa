@@ -220,8 +220,8 @@ async fn a_refused_drop_keyspace_surfaces_and_leaves_the_core_serving() {
         // directory as a storage failure and latched the machine.
         assert!(
             matches!(
-                &refusal,
-                ferrosa_cluster::ClusterError::Internal(reason)
+                refusal.kind(),
+                ferrosa_cluster::error::ClusterErrorKind::Internal(reason)
                     if reason.contains("refused on the applying node")
                         && reason.contains("unregister_table")
             ),
@@ -386,8 +386,8 @@ async fn a_create_over_an_unremovable_directory_surfaces_and_leaves_the_core_ser
         // unremovable directory as a storage failure and latched the machine.
         assert!(
             matches!(
-                &refusal,
-                ferrosa_cluster::ClusterError::Internal(reason)
+                refusal.kind(),
+                ferrosa_cluster::error::ClusterErrorKind::Internal(reason)
                     if reason.contains("refused on the applying node")
                         && reason.contains("register_table")
             ),

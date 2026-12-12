@@ -2,6 +2,9 @@
 //! authentication. Whatever arrives, they return a message, "need more", or an
 //! error; they never panic, and a complete frame is consumed exactly.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use bytes::BytesMut;
 use ferrosa_postgres::codec::{read_frontend, read_startup};
 use ferrosa_postgres::MAX_MESSAGE_LEN;

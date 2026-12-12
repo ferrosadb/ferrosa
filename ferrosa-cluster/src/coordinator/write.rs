@@ -503,10 +503,12 @@ impl ClusterCoordinator {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| crate::error::ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: 0,
-                alive: 0,
+            .map_err(|_| {
+                crate::error::ClusterError::from(crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: 0,
+                    alive: 0,
+                })
             })?;
         let permit = TrackedWritePermit::new(permit);
 
@@ -528,11 +530,13 @@ impl ClusterCoordinator {
         }
 
         if replicas.len() < required {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required,
-                alive: replicas.len(),
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required,
+                    alive: replicas.len(),
+                },
+            ));
         }
 
         // Collect (replica_id, Option<host_id>) before dropping the ring guard
@@ -796,11 +800,13 @@ impl ClusterCoordinator {
         if acks >= required {
             Ok(())
         } else {
-            Err(ClusterError::WriteTimeout {
-                consistency: cl.to_string(),
-                received: acks,
-                required,
-            })
+            Err(ClusterError::from(
+                crate::error::ClusterErrorKind::WriteTimeout {
+                    consistency: cl.to_string(),
+                    received: acks,
+                    required,
+                },
+            ))
         }
     }
 
@@ -831,10 +837,12 @@ impl ClusterCoordinator {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| crate::error::ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: 0,
-                alive: 0,
+            .map_err(|_| {
+                crate::error::ClusterError::from(crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: 0,
+                    alive: 0,
+                })
             })?;
         let permit = TrackedWritePermit::new(permit);
 
@@ -848,11 +856,13 @@ impl ClusterCoordinator {
         // The coordinator must itself hold the marker (it serves the table too);
         // otherwise "all acknowledged" would be a lie about this node.
         if required == 0 || !targets.contains(&self.local_node_id) {
-            return Err(crate::error::ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: required.max(1),
-                alive: 0,
-            });
+            return Err(crate::error::ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: required.max(1),
+                    alive: 0,
+                },
+            ));
         }
 
         let replica_targets: Vec<(u64, Option<(uuid::Uuid, String)>)> = targets
@@ -969,11 +979,13 @@ impl ClusterCoordinator {
         drop(permit);
 
         if failed > 0 || acks < required {
-            return Err(ClusterError::WriteTimeout {
-                consistency: cl.to_string(),
-                received: acks,
-                required,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::WriteTimeout {
+                    consistency: cl.to_string(),
+                    received: acks,
+                    required,
+                },
+            ));
         }
         Ok(())
     }
@@ -998,10 +1010,12 @@ impl ClusterCoordinator {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| crate::error::ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: 0,
-                alive: 0,
+            .map_err(|_| {
+                crate::error::ClusterError::from(crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: 0,
+                    alive: 0,
+                })
             })?;
         let permit = TrackedWritePermit::new(permit);
 
@@ -1035,11 +1049,13 @@ impl ClusterCoordinator {
                 .count()
         });
         if !available.satisfied() {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: available.required,
-                alive: available.received,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: available.required,
+                    alive: available.received,
+                },
+            ));
         }
         let quorum = |total, acks: &std::collections::HashMap<String, usize>| {
             super::dc_quorum::progress(cl, strategy, &local_dc, total, |dc| {
@@ -1261,11 +1277,13 @@ impl ClusterCoordinator {
         if satisfied {
             Ok(())
         } else {
-            Err(ClusterError::WriteTimeout {
-                consistency: cl.to_string(),
-                received: progress.received,
-                required: progress.required,
-            })
+            Err(ClusterError::from(
+                crate::error::ClusterErrorKind::WriteTimeout {
+                    consistency: cl.to_string(),
+                    received: progress.received,
+                    required: progress.required,
+                },
+            ))
         }
     }
 }
@@ -1673,8 +1691,8 @@ mod tests {
             .coordinate_write(&table_id, &key, Arc::new(row), 1000)
             .await;
         assert!(result.is_err());
-        match result.unwrap_err() {
-            ClusterError::Unavailable {
+        match result.unwrap_err().into_kind() {
+            crate::error::ClusterErrorKind::Unavailable {
                 required, alive, ..
             } => {
                 assert_eq!(required, 2); // QUORUM of 3 = 2
@@ -2078,8 +2096,8 @@ mod tests {
                 .await;
 
             // The write should time out (only 1 ACK from local, need 2 for QUORUM).
-            match result {
-                Err(ClusterError::WriteTimeout {
+            match result.map_err(ClusterError::into_kind) {
+                Err(crate::error::ClusterErrorKind::WriteTimeout {
                     received, required, ..
                 }) => {
                     assert_eq!(required, 2, "QUORUM of RF=3 requires 2");
@@ -2317,7 +2335,10 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(ClusterError::WriteTimeout { .. })),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout { .. })
+            ),
             "expected WriteTimeout, got: {result:?}"
         );
 
@@ -2695,8 +2716,8 @@ mod tests {
             .await;
 
         // Local node ACKs (1), but LOCAL_QUORUM for dc1_rf=2 requires 2 => WriteTimeout
-        match result {
-            Err(ClusterError::WriteTimeout {
+        match result.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::WriteTimeout {
                 required, received, ..
             }) => {
                 assert_eq!(required, 2, "LOCAL_QUORUM of dc1 rf=2 requires 2");
@@ -2767,7 +2788,10 @@ mod tests {
         // dc1 ACK=1 (local), dc2 ACK=0 (remote unreachable)
         // EACH_QUORUM requires quorum in both => fail
         assert!(
-            matches!(result, Err(ClusterError::WriteTimeout { .. })),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout { .. })
+            ),
             "expected WriteTimeout, got: {result:?}"
         );
     }
@@ -3155,7 +3179,10 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(ClusterError::WriteTimeout { .. })),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout { .. })
+            ),
             "write should timeout when remote replica has no connection: {result:?}"
         );
 

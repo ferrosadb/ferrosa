@@ -302,6 +302,8 @@ pub(crate) fn desired_flush_shards(
 ///
 /// This is the one copy the streaming path cannot avoid, so it is in one place
 /// and named: everything else writes straight through.
+// index sidecar writing during flush (background).
+#[allow(clippy::result_large_err)]
 fn visit_postings(
     source: &dyn crate::index::sidecar::SidecarSource,
     entries: &mut Vec<(IndexKey, RowPosition)>,
@@ -904,6 +906,32 @@ pub struct FileFlushTarget {
     /// the process publish; the process-wide totals are in `crate::metrics`.
     verify_read_passes: AtomicU64,
     verify_read_bytes: AtomicU64,
+    /// Whether a staged SSTable is read back in full before it is promoted.
+    /// Off by default: see [`PUBLISH_READBACK_ENV`].
+    publish_readback: bool,
+}
+
+/// `[storage] publish_readback`. When off (the default), an SSTable is
+/// published once its components are fsynced, on the strength of the
+/// checksums the writer computed from the bytes in memory; nothing is read
+/// back. Stored bytes are checked against those checksums later, by the
+/// upload to the object store or by the background scrub. When on, the whole
+/// staged `Data.db` is read back and its framing (or rows) decoded before
+/// promotion, as before 2026-12-12.
+pub const PUBLISH_READBACK_ENV: &str = "FERROSA_PUBLISH_READBACK";
+
+/// The read-back setting from its raw text. Unset means off.
+///
+/// # Errors
+/// Text that is not a boolean: a typo must not silently pick a policy.
+pub fn resolve_publish_readback(raw: Option<&str>) -> std::result::Result<bool, String> {
+    ferrosa_common::tunable::resolve_bool(PUBLISH_READBACK_ENV, raw, false)
+}
+
+fn publish_readback_from_env() -> Result<bool> {
+    let raw = ferrosa_common::tunable::env_text(PUBLISH_READBACK_ENV)
+        .map_err(ferrosa_common::Error::InvalidData)?;
+    resolve_publish_readback(raw.as_deref()).map_err(ferrosa_common::Error::InvalidData)
 }
 
 /// Test-only durability observation seam.
@@ -1346,7 +1374,24 @@ impl FileFlushTarget {
             generation: AtomicU64::new(0),
             verify_read_passes: AtomicU64::new(0),
             verify_read_bytes: AtomicU64::new(0),
+            publish_readback: publish_readback_from_env()?,
         })
+    }
+
+    /// Read every staged SSTable back before promoting it (`true`), or
+    /// publish on the writer's checksums and the component fsyncs (`false`).
+    pub fn with_publish_readback(mut self, readback: bool) -> Self {
+        self.publish_readback = readback;
+        self
+    }
+
+    /// Whether this target reads a staged SSTable back before promoting it.
+    pub fn publish_readback(&self) -> bool {
+        #[cfg(test)]
+        if readback_test_support::readback_forced(&self.base_dir) {
+            return true;
+        }
+        self.publish_readback
     }
 
     /// Returns the current generation counter value (the last generation written).
@@ -1388,6 +1433,7 @@ impl FileFlushTarget {
             generation: AtomicU64::new(max_gen.max(node_offset)),
             verify_read_passes: AtomicU64::new(0),
             verify_read_bytes: AtomicU64::new(0),
+            publish_readback: publish_readback_from_env()?,
         })
     }
 
@@ -2508,17 +2554,20 @@ impl FileFlushTarget {
                 )
             })?;
         }
+        let readback = self.publish_readback();
         let probe = match Self::open_reader_from_paths(&tmp_paths, has_compression_info) {
             Ok(probe) => probe,
             Err(e) => {
                 // Metadata may fail before a streaming parser can be constructed.
                 // Still perform the mandatory digest gate, preserving error priority.
-                if let Err(detail) = Self::verify_staged_data_digest(gen, &paths) {
-                    return Err(self.quarantine_staged_components(
-                        gen,
-                        crate::metrics::PublicationRefusedReason::DigestMismatch,
-                        &format!("FLUSH CORRUPTION: {detail}"),
-                    ));
+                if readback {
+                    if let Err(detail) = Self::verify_staged_data_digest(gen, &paths) {
+                        return Err(self.quarantine_staged_components(
+                            gen,
+                            crate::metrics::PublicationRefusedReason::DigestMismatch,
+                            &format!("FLUSH CORRUPTION: {detail}"),
+                        ));
+                    }
                 }
                 return Err(self.quarantine_staged_components(
                     gen,
@@ -2529,6 +2578,32 @@ impl FileFlushTarget {
                 ));
             }
         };
+        if !readback {
+            // Publication on the writer's checksums (`PUBLISH_READBACK_ENV`
+            // off, the default). The writer hashed every chunk and the whole
+            // file from the bytes in memory, the component lengths matched
+            // and every component is fsynced (above). Nothing is read back
+            // here: the stored bytes are compared with those checksums by the
+            // upload to the object store or by the background scrub. What is
+            // given up is the independent decode of the staged file, so a
+            // writer logic error in row framing is no longer caught before
+            // promotion. The partition count the writer delegated is still
+            // checked, against the partition index the reader just opened.
+            if let Some(expected) = required_partition_count {
+                let indexed = probe.key_count();
+                if indexed != expected {
+                    return Err(self.quarantine_staged_components(
+                        gen,
+                        crate::metrics::PublicationRefusedReason::ReadbackFailed,
+                        &format!(
+                            "FLUSH CORRUPTION: staged SSTable gen={gen} indexes {indexed} \
+                             partitions, the writer wrote {expected}."
+                        ),
+                    ));
+                }
+            }
+            return self.promote_staged(gen, &paths, &tmp_paths, has_compression_info, probe);
+        }
         let verified = verify(&probe).and_then(|counts| {
             if !counts.belongs_to(&probe) {
                 return Err(VerificationError::Readback(
@@ -2591,17 +2666,31 @@ impl FileFlushTarget {
             );
         }
 
-        Self::promote_tmp_components(&paths, has_compression_info)?;
+        self.promote_staged(gen, &paths, &tmp_paths, has_compression_info, probe)
+    }
 
-        // The component bytes are already fsynced (above); only the rename
-        // entries need to become durable now.
+    /// Rename the fsynced `.tmp` components to their live names, make the
+    /// renames durable, and hand back the reader under the live names.
+    fn promote_staged(
+        &self,
+        gen: u64,
+        paths: &FileComponentPaths,
+        tmp_paths: &FileComponentPaths,
+        has_compression_info: bool,
+        probe: SSTableReader<FileReadAt>,
+    ) -> Result<SSTableReader<FileReadAt>> {
+        Self::promote_tmp_components(paths, has_compression_info)?;
+
+        // The component bytes are already fsynced; only the rename entries
+        // need to become durable now.
         Self::fsync_dir(&self.base_dir)?;
 
         tracing::info!(
             gen,
             data_bytes = std::fs::metadata(&paths.data).map(|m| m.len()).unwrap_or(0),
             path = %paths.data.display(),
-            "flush: staged SSTable verified, promoted, and fsynced"
+            readback = self.publish_readback(),
+            "flush: staged SSTable promoted and fsynced"
         );
 
         probe.map_readers(|reader| {
@@ -2866,6 +2955,8 @@ impl FlushTarget for FileFlushTarget {
     /// is logged and that index is served from an in-memory image of the same
     /// entries — correct, but heap-resident until the next restart rebuilds
     /// it, which the log line says.
+    // index sidecar writing during flush (background).
+    #[allow(clippy::result_large_err)]
     fn write_sidecars(
         &self,
         generation: u64,
@@ -3822,6 +3913,7 @@ mod tests {
     #[test]
     fn promote_refuses_a_staged_sstable_whose_data_is_unreadable() {
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let schema = test_schema();
         let mut partitions = vec![
             make_partition("k1", b"v1", 5000),
@@ -4664,6 +4756,155 @@ mod tests {
         );
     }
 
+    /// Stage `count` partitions for publication through `target`.
+    fn staged_for_publication(target: &FileFlushTarget, count: usize) -> SSTableOutputFiles {
+        let schema = test_schema();
+        let value = vec![0x5a_u8; 4096];
+        let mut partitions: Vec<_> = (0..count)
+            .map(|n| make_partition(&format!("key-{n:05}"), &value, 5000 + n as i64))
+            .collect();
+        partitions.sort_by(|a, b| a.key.cmp(&b.key));
+        let staging_dir = target
+            .file_output_staging_dir()
+            .unwrap()
+            .expect("file target staging dir");
+        let header = build_serialization_header(&schema, &partitions);
+        let mut writer = SSTableWriter::new_file_backed(
+            WriteOptions::default(),
+            header,
+            staging_dir.join("Data.db"),
+        )
+        .unwrap();
+        for p in &partitions {
+            writer.add_partition(p).unwrap();
+        }
+        writer.finish_for_publication(&staging_dir).unwrap()
+    }
+
+    /// Every stored chunk of generation `gen` against the writer's checksums.
+    fn stored_checksum_report(
+        dir: &Path,
+        gen: u64,
+    ) -> ferrosa_sstable::stored_checksums::StoredChecksumReport {
+        let data = std::fs::read(dir.join(format!("{gen}-Data.db"))).unwrap();
+        let mut verifier =
+            ferrosa_sstable::stored_checksums::StoredChecksumVerifier::for_generation(
+                dir,
+                &gen.to_string(),
+                data.len() as u64,
+            )
+            .unwrap();
+        verifier.update(&data).unwrap();
+        verifier.finish().unwrap()
+    }
+
+    /// Ben's decision of 2026-12-12: an SSTable is published once the writer's
+    /// in-memory checksums are on disk beside it and every component is
+    /// fsynced. Nothing is read back.
+    #[test]
+    fn publication_reads_nothing_back_and_follows_the_component_fsyncs() {
+        let _fsync_probe = fsync_probe::exclusive();
+        let dir = tempfile::tempdir().unwrap();
+        let target = FileFlushTarget::new(dir.path().to_path_buf())
+            .unwrap()
+            .with_publish_readback(false);
+        let output = staged_for_publication(&target, 64);
+        let data_len = output.data_len;
+        assert_eq!(output.required_partition_count(), Some(64));
+
+        let reader = target.flush_files(output).unwrap();
+        let gen = target.generation();
+
+        assert_eq!(
+            (target.verify_read_passes(), target.verify_read_bytes()),
+            (0, 0),
+            "publication must not read the staged file back"
+        );
+        assert_eq!(reader.key_count(), 64);
+
+        let events = fsync_probe::events_under(dir.path());
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, fsync_probe::Event::ReadbackVerified(_))),
+            "no read-back pass may run: {events:?}"
+        );
+        let last_component_fsync = events
+            .iter()
+            .rposition(|event| matches!(event, fsync_probe::Event::FileFsync(_)))
+            .expect("component fsync events");
+        let first_promotion = events
+            .iter()
+            .position(|event| matches!(event, fsync_probe::Event::Rename(_)))
+            .expect("promotion rename event");
+        let directory_fsync = events
+            .iter()
+            .position(|event| matches!(event, fsync_probe::Event::DirFsync(_)))
+            .expect("final directory fsync event");
+        assert!(
+            last_component_fsync < first_promotion && first_promotion < directory_fsync,
+            "components are fsynced, then promoted, then the directory is fsynced: {events:?}"
+        );
+        let staged = FileFlushTarget::tmp_component_paths(&target.component_paths(gen));
+        let synced = fsync_probe::synced_files();
+        for path in [&staged.data, &staged.digest, &staged.compression_info] {
+            assert!(
+                synced.contains(path),
+                "{path:?} was not fsynced: {synced:?}"
+            );
+        }
+
+        // The checksums the writer computed in memory are on disk and cover
+        // every stored chunk of the published file.
+        let report = stored_checksum_report(dir.path(), gen);
+        assert_eq!(report.bytes, data_len);
+        assert!(report.digest_checked);
+        assert!(
+            report.chunks_verified >= 4,
+            "64 partitions of 4 KiB span several chunks: {report:?}"
+        );
+    }
+
+    /// Positive control for the test above, and the opt-in: with
+    /// `publish_readback` on, the same publication reads the whole file back.
+    #[test]
+    fn publish_readback_opt_in_reads_the_staged_file_once() {
+        let _fsync_probe = fsync_probe::exclusive();
+        let dir = tempfile::tempdir().unwrap();
+        let target = FileFlushTarget::new(dir.path().to_path_buf())
+            .unwrap()
+            .with_publish_readback(true);
+        let output = staged_for_publication(&target, 64);
+        let data_len = output.data_len;
+
+        target.flush_files(output).unwrap();
+
+        assert_eq!(
+            (target.verify_read_passes(), target.verify_read_bytes()),
+            (1, data_len)
+        );
+        let events = fsync_probe::events_under(dir.path());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, fsync_probe::Event::ReadbackVerified(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn publish_readback_defaults_off_and_a_malformed_value_fails_loud() {
+        assert_eq!(resolve_publish_readback(None), Ok(false));
+        assert_eq!(resolve_publish_readback(Some("true")), Ok(true));
+        assert_eq!(resolve_publish_readback(Some("0")), Ok(false));
+        let error = resolve_publish_readback(Some("sometimes")).unwrap_err();
+        assert!(
+            error.contains(PUBLISH_READBACK_ENV) && error.contains("sometimes"),
+            "the error must name the tunable and the value: {error}"
+        );
+    }
+
     #[test]
     fn page_cache_deferred_publication_preserves_durability_and_cache_policy() {
         // The staged-promotion path (used by compaction) must apply the same
@@ -4674,6 +4915,7 @@ mod tests {
         let _fsync_probe = fsync_probe::exclusive();
 
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let schema = test_schema();
         let mut partitions = vec![
             make_partition("k1", b"v1", 5000),
@@ -4789,6 +5031,7 @@ mod tests {
     fn publication_verify_refused_flush_is_quarantined_not_left_live() {
         let _fsync_probe = fsync_probe::exclusive();
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let schema = test_schema();
         let mut partitions = vec![
             make_partition("k1", b"v1", 5000),
@@ -4878,6 +5121,7 @@ mod tests {
     #[test]
     fn publication_verify_refused_flush_then_next_flush_succeeds_with_new_generation() {
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let schema = test_schema();
         let target = FileFlushTarget::new(dir.path().to_path_buf()).unwrap();
 
@@ -5053,7 +5297,10 @@ mod tests {
             render_prometheus, sstable_read_pass_bytes_total, sstable_read_passes_total,
             SstableReadPass,
         };
+        // The read-back is opt-in since 2026-12-12; this pins what it costs
+        // when it is on.
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let partitions = partitions_for_read_pass_tests();
         let (target, output) = staged_output_for_digest_tests(dir.path(), &partitions);
         let data_len = output.data_len;
@@ -5102,6 +5349,7 @@ mod tests {
         // Same path as the test above, with one stored byte flipped after the
         // writer finished: the single pass must still refuse it by digest.
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let partitions = partitions_for_read_pass_tests();
         let (target, output) = staged_output_for_digest_tests(dir.path(), &partitions);
         let mut data = std::fs::read(&output.data).unwrap();
@@ -5128,6 +5376,7 @@ mod tests {
     #[test]
     fn verified_component_replacement_before_promotion_is_refused() {
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let partitions = vec![make_partition("k1", b"v1", 5000)];
         let (target, output) = staged_output_for_digest_tests(dir.path(), &partitions);
         let result = target.flush_deferred_files_checked(output, |reader| {
@@ -5156,6 +5405,7 @@ mod tests {
     #[test]
     fn flush_files_rejects_truncated_partition_framing_after_digest_matches() {
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let partitions = vec![make_partition("k1", b"v1", 5000)];
         let options = WriteOptions {
             compression: None,
@@ -5241,6 +5491,7 @@ mod tests {
     #[test]
     fn digest_verify_bit_flip_is_refused_and_quarantined() {
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let partitions = vec![make_partition("k1", b"v1", 5000)];
         let (target, output) = staged_output_for_digest_tests(dir.path(), &partitions);
 
@@ -5290,6 +5541,7 @@ mod tests {
     #[test]
     fn digest_verify_swapped_block_is_refused_and_quarantined() {
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let partitions = partitions_spanning_multiple_blocks();
         let options = WriteOptions {
             compression: None,
@@ -5327,6 +5579,7 @@ mod tests {
     #[test]
     fn digest_verify_stale_bytes_is_refused_and_quarantined() {
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
 
         // A second, unrelated SSTable purely as a source of "stale" bytes.
         let stale_dir = tempfile::tempdir().unwrap();
@@ -5367,6 +5620,7 @@ mod tests {
     #[test]
     fn digest_verify_refused_flush_then_next_flush_succeeds_with_new_generation() {
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback_test_support::force_readback(dir.path().to_path_buf());
         let bad_partitions = vec![make_partition("k1", b"v1", 5000)];
         let (target, output) = staged_output_for_digest_tests(dir.path(), &bad_partitions);
         let mut damaged = std::fs::read(&output.data).unwrap();

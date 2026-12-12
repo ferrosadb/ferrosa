@@ -50,7 +50,7 @@ use uuid::Uuid;
 
 use crate::codec::Lane;
 use crate::config::NetConfig;
-use crate::error::{NetError, Result};
+use crate::error::{NetError, NetErrorKind, Result};
 use crate::message::Message;
 use crate::metrics;
 use crate::reconnect::{
@@ -415,7 +415,7 @@ impl LaneHandle {
             .tx
             .reserve()
             .await
-            .map_err(|_| NetError::LaneShutdown)?;
+            .map_err(|_| NetError::lane_shutdown())?;
         metrics::record_lane_queue_wait(self.lane, started.elapsed());
         let capacity = self.tx.max_capacity();
         metrics::observe_lane_queue(
@@ -430,7 +430,7 @@ impl LaneHandle {
             reply: reply_tx,
         });
 
-        reply_rx.await.map_err(|_| NetError::LaneShutdown)?
+        reply_rx.await.map_err(|_| NetError::lane_shutdown())?
     }
 
     /// Fire-and-forget a message through the lane actor.
@@ -450,7 +450,7 @@ impl LaneHandle {
             .tx
             .reserve()
             .await
-            .map_err(|_| NetError::LaneShutdown)?;
+            .map_err(|_| NetError::lane_shutdown())?;
         metrics::record_lane_queue_wait(self.lane, started.elapsed());
         let capacity = self.tx.max_capacity();
         metrics::observe_lane_queue(
@@ -465,7 +465,7 @@ impl LaneHandle {
             reply: reply_tx,
         });
 
-        reply_rx.await.map_err(|_| NetError::LaneShutdown)?
+        reply_rx.await.map_err(|_| NetError::lane_shutdown())?
     }
 
     /// Attempt to swap in a new RPC client (best-effort, non-blocking).
@@ -509,9 +509,9 @@ impl LaneHandle {
             .tx
             .reserve()
             .await
-            .map_err(|_| NetError::LaneShutdown)?;
+            .map_err(|_| NetError::lane_shutdown())?;
         permit.send(LaneCommand::QueryStatus { reply: reply_tx });
-        reply_rx.await.map_err(|_| NetError::LaneShutdown)
+        reply_rx.await.map_err(|_| NetError::lane_shutdown())
     }
 
     /// Request a graceful shutdown of the actor loop.
@@ -801,7 +801,7 @@ async fn lane_actor_loop(
                     if lane == Lane::Data {
                         metrics::record_data_lane_rejected();
                     }
-                    let _ = reply.send(Err(NetError::Overloaded));
+                    let _ = reply.send(Err(NetError::overloaded()));
                     continue;
                 }
                 push_pending_stream(
@@ -834,7 +834,7 @@ async fn lane_actor_loop(
                     if lane == Lane::Data {
                         metrics::record_data_lane_rejected();
                     }
-                    let _ = reply.send(Err(NetError::Overloaded));
+                    let _ = reply.send(Err(NetError::overloaded()));
                     continue;
                 }
                 push_pending_stream(
@@ -1181,7 +1181,7 @@ fn dispatch_stream_window(
                 window.rpcs.push(Box::pin(async move {
                     let result =
                         rpc_outcome(lane, client.send_with_timeout(msg, lane, remaining)).await;
-                    if matches!(result, Err(NetError::Timeout(_))) {
+                    if matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))) {
                         metrics::record_rpc_timeout(lane);
                     }
                     metrics::finish_rpc(lane);
@@ -1237,7 +1237,7 @@ fn dispatch_stream_window(
                         }
                     };
                     let result = rpc_outcome(lane, fire).await;
-                    if matches!(result, Err(NetError::Timeout(_))) {
+                    if matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))) {
                         metrics::record_rpc_timeout(lane);
                     }
                     metrics::finish_rpc(lane);
@@ -1406,10 +1406,10 @@ fn fail_pending_streams_reconnecting(
                 metrics::record_lane_abandoned_unsent(lane);
             }
             PendingLaneCommand::Send { reply, .. } => {
-                let _ = reply.send(Err(NetError::Reconnecting));
+                let _ = reply.send(Err(NetError::reconnecting()));
             }
             PendingLaneCommand::Fire { reply, .. } => {
-                let _ = reply.send(Err(NetError::Reconnecting));
+                let _ = reply.send(Err(NetError::reconnecting()));
             }
         }
     }
@@ -1651,7 +1651,7 @@ mod tests {
         let outcome: Result<Message> =
             rpc_outcome(Lane::Data, async { panic!("request blew up") }).await;
         assert!(
-            matches!(&outcome, Err(NetError::Protocol(reason)) if reason.contains("panicked")),
+            matches!(&outcome, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Protocol(reason) if reason.contains("panicked"))),
             "got {outcome:?}"
         );
         let passed_through = rpc_outcome(Lane::Data, async { Ok(7u8) }).await;
@@ -1687,7 +1687,7 @@ mod tests {
             .expect("the caller must be answered")
             .expect("one send");
         assert!(
-            matches!(outcome, Err(NetError::LaneShutdown)),
+            matches!(outcome, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::LaneShutdown)),
             "got {outcome:?}"
         );
         assert!(
@@ -2025,7 +2025,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(result, Err(NetError::Reconnecting)),
+            matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Reconnecting)),
             "expected Reconnecting, got {result:?}"
         );
 
@@ -2115,7 +2115,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(result, Err(NetError::LaneShutdown)),
+            matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::LaneShutdown)),
             "expected LaneShutdown after shutdown, got {result:?}"
         );
     }

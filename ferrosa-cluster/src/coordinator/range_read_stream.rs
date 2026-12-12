@@ -577,7 +577,7 @@ fn next_remote_error(err: StreamConsumeError) -> crate::error::Result<Partition>
                 expected_done,
                 "streaming range read: remote stream closed before Done — returning retryable ReadTimeout"
             );
-            ClusterError::ReadTimeout {
+            ClusterError::from(crate::error::ClusterErrorKind::ReadTimeout {
                 // Per-replica fragment granularity; representative — the exact
                 // fan-out CL is not threaded to this depth.
                 consistency: "ONE".to_string(),
@@ -585,7 +585,7 @@ fn next_remote_error(err: StreamConsumeError) -> crate::error::Result<Partition>
                 required: expected_done,
                 // The scan was incomplete, so no usable data — signal retry.
                 data_present: false,
-            }
+            })
         }
         StreamConsumeError::IdleTimeout {
             request_id,
@@ -596,12 +596,12 @@ fn next_remote_error(err: StreamConsumeError) -> crate::error::Result<Partition>
                 ?idle_timeout,
                 "streaming range read: idle timeout — returning retryable ReadTimeout"
             );
-            ClusterError::ReadTimeout {
+            ClusterError::from(crate::error::ClusterErrorKind::ReadTimeout {
                 consistency: "ONE".to_string(),
                 received: 0,
                 required: 1,
                 data_present: false,
-            }
+            })
         }
         StreamConsumeError::NoData {
             request_id,
@@ -613,12 +613,12 @@ fn next_remote_error(err: StreamConsumeError) -> crate::error::Result<Partition>
                 "streaming range read: replica sent heartbeats but no data within the no-data \
                  deadline — returning retryable ReadTimeout"
             );
-            ClusterError::ReadTimeout {
+            ClusterError::from(crate::error::ClusterErrorKind::ReadTimeout {
                 consistency: "ONE".to_string(),
                 received: 0,
                 required: 1,
                 data_present: false,
-            }
+            })
         }
         // Decode / unexpected-frame faults are genuine protocol bugs — keep them
         // loud (non-retryable) so they surface for diagnosis.
@@ -726,11 +726,13 @@ async fn forward_remote_range_stream_inner(
             Message::RangeReadStreamChunk(bytes) => {
                 let chunk =
                     bincode::deserialize::<RangeReadStreamChunkPayload>(&bytes).map_err(|e| {
-                        StreamConsumeError::Decode {
-                            request_id,
-                            which: "RangeReadStreamChunk",
-                            message: e.to_string(),
-                        }
+                        StreamConsumeError::Decode(Box::new(
+                            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                                request_id,
+                                which: "RangeReadStreamChunk",
+                                message: e.to_string(),
+                            },
+                        ))
                     })?;
                 for partition in chunk.partitions.into_iter().map(partition_from_wire) {
                     if tx.send(Ok(partition)).await.is_err() {
@@ -743,20 +745,26 @@ async fn forward_remote_range_stream_inner(
             }
             Message::RangeReadStreamHeartbeat(bytes) => {
                 let _heartbeat = bincode::deserialize::<RangeReadStreamHeartbeatPayload>(&bytes)
-                    .map_err(|e| StreamConsumeError::Decode {
-                        request_id,
-                        which: "RangeReadStreamHeartbeat",
-                        message: e.to_string(),
+                    .map_err(|e| {
+                        StreamConsumeError::Decode(Box::new(
+                            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                                request_id,
+                                which: "RangeReadStreamHeartbeat",
+                                message: e.to_string(),
+                            },
+                        ))
                     })?;
             }
             Message::RangeReadStreamDone(bytes) => {
                 let done =
                     bincode::deserialize::<RangeReadStreamDonePayload>(&bytes).map_err(|e| {
-                        StreamConsumeError::Decode {
-                            request_id,
-                            which: "RangeReadStreamDone",
-                            message: e.to_string(),
-                        }
+                        StreamConsumeError::Decode(Box::new(
+                            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                                request_id,
+                                which: "RangeReadStreamDone",
+                                message: e.to_string(),
+                            },
+                        ))
                     })?;
                 if done.truncated {
                     tracing::warn!(
@@ -3098,7 +3106,10 @@ mod tests {
             .expect("the forwarder must deliver its failure")
             .expect_err("a heartbeat-only stream must fail");
         assert!(
-            matches!(err, ClusterError::ReadTimeout { .. }),
+            matches!(
+                err.kind(),
+                crate::error::ClusterErrorKind::ReadTimeout { .. }
+            ),
             "a no-data stall is a retryable read timeout, got {err:?}"
         );
         assert!(matches!(forwarder.await.unwrap(), ForwardOutcome::Failed));
@@ -3872,8 +3883,8 @@ mod tests {
             delivered_done: 0,
             expected_done: 1,
         });
-        match e {
-            Err(ClusterError::ReadTimeout {
+        match e.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::ReadTimeout {
                 received,
                 required,
                 data_present,
@@ -3893,18 +3904,26 @@ mod tests {
             request_id: 7,
             idle_timeout: std::time::Duration::from_secs(30),
         });
-        assert!(matches!(e, Err(ClusterError::ReadTimeout { .. })));
+        assert!(matches!(
+            e.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::ReadTimeout { .. })
+        ));
     }
 
     #[test]
     fn decode_fault_stays_internal_non_retryable() {
         // A genuine protocol/decode bug must stay loud and non-retryable.
-        let e = next_remote_error(StreamConsumeError::Decode {
-            request_id: 1,
-            which: "RangeReadStreamChunk",
-            message: "boom".to_string(),
-        });
-        assert!(matches!(e, Err(ClusterError::Internal(_))));
+        let e = next_remote_error(StreamConsumeError::Decode(Box::new(
+            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                request_id: 1,
+                which: "RangeReadStreamChunk",
+                message: "boom".to_string(),
+            },
+        )));
+        assert!(matches!(
+            e.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::Internal(_))
+        ));
     }
 
     #[tokio::test]
@@ -3951,12 +3970,14 @@ mod tests {
         };
         let failing: BoxedFragmentStream = Box::pin(futures::stream::iter(vec![
             Ok(replica_prefix),
-            Err(ClusterError::ReadTimeout {
-                consistency: "QUORUM".into(),
-                received: 0,
-                required: 1,
-                data_present: true,
-            }),
+            Err(ClusterError::from(
+                crate::error::ClusterErrorKind::ReadTimeout {
+                    consistency: "QUORUM".into(),
+                    received: 0,
+                    required: 1,
+                    data_present: true,
+                },
+            )),
         ]));
         let cursors = vec![
             FragmentCursor::new(Box::pin(stream_of(vec![prefix])) as BoxedFragmentStream),
@@ -3984,7 +4005,10 @@ mod tests {
         }
         let failure = failure.expect("replica failure must be delivered");
         assert!(
-            matches!(failure, Err(ClusterError::ReadTimeout { .. })),
+            matches!(
+                failure.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::ReadTimeout { .. })
+            ),
             "a failed replica must not become silent exhaustion: {failure:?}"
         );
         drop(rx);
@@ -4022,7 +4046,10 @@ mod tests {
             .await
             .expect("an unclean close must yield a terminal item, not None");
         assert!(
-            matches!(terminal, Err(ClusterError::Internal(_))),
+            matches!(
+                terminal.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::Internal(_))
+            ),
             "an unclean forwarder close must be a LOUD error, not silent exhaustion"
         );
         assert!(

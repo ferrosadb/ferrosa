@@ -189,7 +189,9 @@ impl PasswordPolicy {
         if violations.is_empty() {
             Ok(())
         } else {
-            Err(SchemaError::PasswordTooWeak { violations })
+            Err(SchemaError::from(
+                crate::error::SchemaErrorKind::PasswordTooWeak { violations },
+            ))
         }
     }
 

@@ -268,12 +268,12 @@ mod tests {
         for bad in ["big", "", "fnf2", "{'class': 'fnf'}"] {
             let err = TableOptionPatch::parse(&opts(&[("sstable_format", bad)])).unwrap_err();
             assert!(
-                matches!(&err, CqlError::Invalid(msg) if msg.contains("sstable_format")),
+                matches!(err.kind(), crate::error::CqlErrorKind::Invalid(msg) if msg.contains("sstable_format")),
                 "{bad}: {err:?}"
             );
             let err = sstable_format_option(&opts(&[("sstable_format", bad)])).unwrap_err();
             assert!(
-                matches!(&err, CqlError::Invalid(msg) if msg.contains("sstable_format")),
+                matches!(err.kind(), crate::error::CqlErrorKind::Invalid(msg) if msg.contains("sstable_format")),
                 "{bad}: {err:?}"
             );
         }
@@ -295,6 +295,8 @@ mod tests {
     #[test]
     fn a_malformed_map_entry_is_refused() {
         let err = TableOptionPatch::parse(&opts(&[("compression", "{'class'}")])).unwrap_err();
-        assert!(matches!(err, CqlError::Invalid(msg) if msg.contains("compression")));
+        assert!(
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(msg) if msg.contains("compression"))
+        );
     }
 }

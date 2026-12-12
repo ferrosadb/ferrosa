@@ -43,6 +43,8 @@ mod read_room;
 pub mod request_metrics;
 pub mod result;
 pub mod result_cursor;
+#[cfg(test)]
+mod result_size_ratchets;
 pub mod router;
 pub mod server;
 pub mod session;

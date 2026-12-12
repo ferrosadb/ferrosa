@@ -27,6 +27,9 @@
 //!   field-for-field the metadata the equivalent explicit `CREATE TABLE ... WITH
 //!   extensions = {...}` produces.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 mod support;
 #[allow(unused_imports)] // a test binary may only use the streaming API
 use support::ExecuteCollect as _;

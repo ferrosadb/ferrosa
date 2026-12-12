@@ -17,6 +17,8 @@
 //! Run: `cargo test -p ferrosa-sstable --release --features test-support,loom
 //! --test coalesce_loom`.
 #![cfg(feature = "loom")]
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
 
 use ferrosa_sstable::resident_cache::loom_model::flight::{
     wait, FlightError, FlightTable, Join, MergeLimits, Waited,
@@ -126,7 +128,7 @@ fn coalesce_loom_a_failed_load_reaches_every_waiter_as_an_error() {
             }),
         );
         if let Some(message) = follower.join().unwrap() {
-            assert_eq!(message, "device error");
+            assert_eq!(&*message, "device error");
         }
         assert_eq!(table.in_flight(), 0);
     });

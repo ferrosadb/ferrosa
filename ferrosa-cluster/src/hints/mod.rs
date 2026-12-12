@@ -671,7 +671,10 @@ mod tests {
         let err = store
             .store(peer, "ks", "tbl", b"key_2".to_vec(), big_row, 2)
             .unwrap_err();
-        assert!(matches!(err, ClusterError::Overloaded(_)));
+        assert!(matches!(
+            err.kind(),
+            crate::error::ClusterErrorKind::Overloaded(_)
+        ));
         assert!(
             !store.needs_repair(peer),
             "budget rejection must not create hint data loss"

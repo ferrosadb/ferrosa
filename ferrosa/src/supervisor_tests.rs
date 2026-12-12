@@ -863,8 +863,8 @@ fn the_supervisor_restarts_a_real_dead_commit_log_sync_thread() {
     let refused = log.append(&mutation("while_dead"));
     assert!(
         matches!(
-            refused,
-            Err(ferrosa_common::Error::CommitLogNotDurable { .. })
+            refused.as_ref().map_err(ferrosa_common::Error::kind),
+            Err(ferrosa_common::ErrorKind::CommitLogNotDurable { .. })
         ),
         "{refused:?}"
     );

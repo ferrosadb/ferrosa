@@ -21,6 +21,9 @@
 //! If the DDL marker does not commit within a configurable timeout
 //! (default 30s), the DDL is aborted.
 
+// two-phase DDL: once per schema change.
+#![allow(clippy::result_large_err)]
+
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 

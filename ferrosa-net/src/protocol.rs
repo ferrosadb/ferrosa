@@ -2008,6 +2008,8 @@ fn write_accord(
     Ok(())
 }
 
+// capnp::Error is third-party; the closure is consumed by the collect and the `?` converts at the decode boundary.
+#[allow(clippy::result_large_err)]
 fn read_accord(
     reader: accord_control::Reader<'_>,
 ) -> Result<AccordControlMessage, CapnpDecodeError> {

@@ -196,6 +196,8 @@ impl ParticipantSet {
 
 #[cfg(test)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
 
     fn node(n: u128) -> Uuid {

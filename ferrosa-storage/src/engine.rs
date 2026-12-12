@@ -67,6 +67,11 @@ use crate::timeseries::{
 };
 use crate::upload::{ObjectStoreConfig, UploadManager};
 use crate::write_set_stage::WriteSetSource;
+mod durability;
+pub use durability::{
+    render_gauges as render_durability_gauges, render_prometheus as render_durability_prometheus,
+    DurabilityGauges,
+};
 mod index_read;
 mod write;
 pub use write::{InlineWrite, InlineWriteRefusal, PendingObserverDispatch};
@@ -1859,6 +1864,10 @@ pub struct StorageEngine {
     /// so resident reader memory is `O(reader_cap)` across all tables rather
     /// than `O(sstable_count)` per table (FMEA #8).
     reader_pool: crate::store::SharedReaderPool<ferrosa_sstable::io::FileReadAt>,
+    /// When commit-log segments and compaction inputs are released on a node
+    /// with an object store, its degraded mode, and the repair trigger that
+    /// checksum failures are routed to (`engine/durability.rs`).
+    durability: durability::DurabilityState,
 }
 
 /// The engine's registered tables, as one immutable map.
@@ -3838,13 +3847,15 @@ impl StorageEngine {
         if memtable_size >= self.config.memtable_backpressure_bytes {
             self.request_flush();
             crate::metrics::inc_write_admission_rejected("hard_memtable");
-            return Err(ferrosa_common::Error::Overloaded {
-                reason: format!(
+            return Err(ferrosa_common::Error::from(
+                ferrosa_common::ErrorKind::Overloaded {
+                    reason: format!(
                     "memtable backpressure threshold exceeded: size={memtable_size} threshold={}",
                     self.config.memtable_backpressure_bytes
                 ),
-                table: table_id.to_string(),
-            });
+                    table: table_id.to_string(),
+                },
+            ));
         }
         Ok(())
     }
@@ -3887,14 +3898,16 @@ impl StorageEngine {
             } else {
                 "hard_flush_lag"
             });
-            return Err(ferrosa_common::Error::Overloaded {
-                reason: if memtable_pressure >= 1.0 {
-                    format!("memtable pressure reached hard limit ({memtable_size} bytes)")
-                } else {
-                    "write-pump blocked rate reached hard limit".to_owned()
+            return Err(ferrosa_common::Error::from(
+                ferrosa_common::ErrorKind::Overloaded {
+                    reason: if memtable_pressure >= 1.0 {
+                        format!("memtable pressure reached hard limit ({memtable_size} bytes)")
+                    } else {
+                        "write-pump blocked rate reached hard limit".to_owned()
+                    },
+                    table: table_id.to_string(),
                 },
-                table: table_id.to_string(),
-            });
+            ));
         }
 
         if pressure < self.write_admission.soft_pressure {
@@ -3930,14 +3943,16 @@ impl StorageEngine {
             } else {
                 "hard_flush_lag"
             });
-            return Err(ferrosa_common::Error::Overloaded {
-                reason: if memtable_pressure >= 1.0 {
-                    format!("memtable pressure reached hard limit ({memtable_size} bytes)")
-                } else {
-                    "write-pump blocked rate reached hard limit".to_owned()
+            return Err(ferrosa_common::Error::from(
+                ferrosa_common::ErrorKind::Overloaded {
+                    reason: if memtable_pressure >= 1.0 {
+                        format!("memtable pressure reached hard limit ({memtable_size} bytes)")
+                    } else {
+                        "write-pump blocked rate reached hard limit".to_owned()
+                    },
+                    table: table_id.to_string(),
                 },
-                table: table_id.to_string(),
-            });
+            ));
         }
         Ok(())
     }
@@ -4148,6 +4163,7 @@ impl StorageEngine {
             flush_requested: AtomicBool::new(false),
             s3_manifest_stats: RwLock::new(HashMap::new()),
             reader_pool,
+            durability: durability::DurabilityState::from_env()?,
             #[cfg(test)]
             upload_store_override: None,
         };
@@ -4435,6 +4451,7 @@ impl StorageEngine {
             flush_requested: AtomicBool::new(false),
             s3_manifest_stats: RwLock::new(HashMap::new()),
             reader_pool,
+            durability: durability::DurabilityState::from_env()?,
             #[cfg(test)]
             upload_store_override: None,
         };
@@ -4747,6 +4764,7 @@ impl StorageEngine {
             flush_requested: AtomicBool::new(false),
             s3_manifest_stats: RwLock::new(HashMap::new()),
             reader_pool,
+            durability: durability::DurabilityState::from_env()?,
             #[cfg(test)]
             upload_store_override: None,
         };
@@ -5594,9 +5612,20 @@ impl StorageEngine {
                 )
                 .map(|()| normalized)
             };
-            match normalized.and_then(|normalized| state.store.write(&mutation.key, normalized)) {
-                Ok(()) => {}
-                Err(ferrosa_common::Error::InvalidData(reason)) => {
+            let outcome =
+                normalized.and_then(|normalized| state.store.write(&mutation.key, normalized));
+            // A malformed row (InvalidData) is quarantined; any other failure
+            // retains the frame. The reason is copied out only on that path.
+            let malformed_reason = match &outcome {
+                Err(e) => match e.kind() {
+                    ferrosa_common::ErrorKind::InvalidData(reason) => Some(reason.clone()),
+                    _ => None,
+                },
+                Ok(()) => None,
+            };
+            match (outcome, malformed_reason) {
+                (Ok(()), _) => {}
+                (Err(_), Some(reason)) => {
                     // Set the live latch BEFORE attempting persistence. If
                     // persistence fails, callers retain the frame and return
                     // an error; even later valid writes cannot checkpoint it.
@@ -5639,7 +5668,7 @@ impl StorageEngine {
                         quarantined_in_partition += 1;
                     }
                 }
-                Err(e) => {
+                (Err(e), None) => {
                     state.recovery_incomplete.store(true, Ordering::Release);
                     if let Err(status_error) = recovery_status::record(data_dir, &table_id) {
                         first_error.get_or_insert(status_error);
@@ -5835,9 +5864,9 @@ impl StorageEngine {
     ) -> std::pin::Pin<
         Box<dyn futures::stream::Stream<Item = ferrosa_common::Result<Arc<Partition>>> + Send>,
     > {
-        let error = ferrosa_common::Error::NoSuchTable {
+        let error = ferrosa_common::Error::from(ferrosa_common::ErrorKind::NoSuchTable {
             table: table_id.to_string(),
-        };
+        });
         Box::pin(futures::stream::once(async move { Err(error) }))
     }
 
@@ -12618,10 +12647,11 @@ impl StorageEngine {
         let checkpoint_allowed = !incomplete
             && !state.recovery_incomplete.load(Ordering::Acquire)
             && !self.has_pending_table_replay(table_id);
+        // On a node with a healthy object store the position is held until
+        // the flushed SSTables' verified upload: publication no longer reads
+        // them back, so until then the commit log is the other copy.
         if let Some(pos) = cl_position.filter(|_| checkpoint_allowed) {
-            if let Err(e) = self.commit_log.discard_completed(table_id, pos) {
-                tracing::warn!(%e, "commit log discard_completed failed for {}", table_id);
-            }
+            self.release_commit_log_after_flush(table_id, state, pos);
         }
 
         // For pinned tables: record the new SSTable and enforce max_bytes.
@@ -12990,7 +13020,12 @@ impl StorageEngine {
                 let age_and_volume_exceeded = memtable_size as u64 >= age_flush_floor
                     && first > 0
                     && now_nanos.saturating_sub(first) >= max_age_nanos;
-                let pins_retained_wal = self.commit_log.table_pins_retained_wal_pressure(table_id);
+                // A table whose commit log is held for a verified upload
+                // releases no segment by flushing again: flushing it for WAL
+                // pressure would only cut small SSTables until the upload
+                // lands (or the retention cap degrades the node).
+                let pins_retained_wal = self.commit_log.table_pins_retained_wal_pressure(table_id)
+                    && !self.commit_log_held_for_upload(table_id);
                 memtable_size > 0
                     && (urgent_memory_pressure
                         || size_exceeded
@@ -13616,6 +13651,11 @@ impl StorageEngine {
                             continue;
                         }
                     }
+                    // A flush whose commit log is held for the upload of an
+                    // input now waits on the output's upload instead.
+                    let superseded: Vec<String> =
+                        input_id_paths.iter().map(|(id, _)| id.clone()).collect();
+                    self.note_compaction_superseded(table_id, &superseded, &output.id);
                     cancel_point!(&table_id.to_string(), CancelPoint::AfterSwap);
                     let post_swap_count = state.store.sstable_count();
                     tracing::info!(
@@ -13892,9 +13932,24 @@ impl StorageEngine {
                 }
             };
 
-            // Inputs are now recoverable through the durable upload entry, so
-            // their local components can be retired before uploading.
-            if !self
+            // With a healthy object store the inputs stay on disk until the
+            // output's upload has read it back against its checksums: the
+            // output is published without a read-back, so until then the
+            // inputs are the other copy of its rows. The hold is registered
+            // before the upload so a concurrent sync does not upload them,
+            // and every deferral below (queue full, timeout, failure) leaves
+            // it for `sync_sstables_to_s3` to release. A degraded node, like
+            // one with no object store, retires them at once.
+            let hold_inputs = self.holds_compaction_inputs();
+            if hold_inputs {
+                self.hold_compaction_inputs(durability::HeldCompactionInputs {
+                    table_id: table_id.clone(),
+                    output_gen: sstable_id.clone(),
+                    inputs: result.task.inputs.clone(),
+                    intent: intent.clone(),
+                    table_dir: table_dir.clone(),
+                });
+            } else if !self
                 .retire_inputs_for_finalize(table_id, &result.task.inputs, &mut intent, &table_dir)
                 .await
             {
@@ -13980,6 +14035,14 @@ impl StorageEngine {
                 crate::compaction::finalize::UploadConfirmation::Confirmed => {
                     self.compaction_metrics.inc_s3_uploads();
                 }
+                crate::compaction::finalize::UploadConfirmation::Failed { message }
+                    if crate::upload::manager::is_corrupt_upload_error(message) =>
+                {
+                    // The output's stored bytes failed a checksum. It is
+                    // quarantined and not uploaded; with a healthy object
+                    // store its inputs are still on disk and stay there.
+                    self.note_upload_checksum_failure(table_id, &sstable_id, message);
+                }
                 crate::compaction::finalize::UploadConfirmation::Failed { message } => {
                     tracing::error!(%sstable_id, %message, "compaction: upload failed");
                 }
@@ -13993,6 +14056,23 @@ impl StorageEngine {
                 crate::compaction::finalize::UploadConfirmation::Confirmed
             ) {
                 continue;
+            }
+
+            // The upload read the output against its checksums: the inputs
+            // held for it can go. `Retired` still precedes `S3Uploaded`.
+            if hold_inputs {
+                self.release_compaction_input_hold(table_id, &sstable_id);
+                if !self
+                    .retire_inputs_for_finalize(
+                        table_id,
+                        &result.task.inputs,
+                        &mut intent,
+                        &table_dir,
+                    )
+                    .await
+                {
+                    continue;
+                }
             }
 
             intent.phase = crate::compaction::intent::CompactionIntentPhase::S3Uploaded;
@@ -15897,6 +15977,26 @@ impl StorageEngine {
             }
         };
 
+        // A pass fails when the manifest cannot be loaded or saved, or when
+        // any upload fails at the store. Consecutive failed passes are what
+        // "the object store is down" means (`upload_release`).
+        let mut store_failures = 0usize;
+        let result = self.sync_sstables_pass(&mut store_failures).await;
+        if self.has_object_store() {
+            self.note_object_store_sync(result.is_ok() && store_failures == 0);
+            // If that pass tipped the node into degraded mode, compaction
+            // inputs held for an upload are let go now.
+            self.retire_released_compaction_inputs(|_, _| false).await;
+        }
+        result
+    }
+
+    /// One pass of [`Self::sync_sstables_to_s3`]. `store_failures` counts
+    /// uploads the object store refused or dropped.
+    async fn sync_sstables_pass(
+        &self,
+        store_failures: &mut usize,
+    ) -> ferrosa_common::Result<usize> {
         let (os_config, store) = self.object_store_and_config()?;
         let prefix = os_config.prefix.clone();
         let upload_mgr = self.upload_manager.as_ref().ok_or_else(|| {
@@ -15918,22 +16018,30 @@ impl StorageEngine {
         // before any .await (RwLockReadGuard is !Send).
         // Pinned tables are excluded: their SSTables must not be uploaded
         // until the pin is removed via update_table_pin_config().
-        let table_dirs: Vec<(String, std::path::PathBuf)> = {
+        let table_dirs: Vec<(TableId, String, std::path::PathBuf)> = {
             let tables = self.tables.load();
             tables
                 .iter()
                 .filter(|(_, state)| !state.is_pinned())
                 .map(|(id, _)| {
                     let dir = self.config.data_dir.join("sstables").join(id.to_string());
-                    (id.to_string(), dir)
+                    (id.clone(), id.to_string(), dir)
                 })
                 .collect()
         };
 
-        for (table_id_str, table_dir) in &table_dirs {
+        for (table_id, table_id_str, table_dir) in &table_dirs {
             if !table_dir.exists() {
                 continue;
             }
+            // A generation that failed a checksum is not offered again: its
+            // quarantine was logged when it was found, and re-reading it
+            // every pass would only repeat that.
+            let quarantined = self.table_quarantined_sstable_gens(table_id);
+            // Compaction inputs kept on disk until their output's upload have
+            // left the view: uploading one would resurrect the rows its
+            // compaction purged.
+            let held_inputs = self.held_input_generations(table_id);
 
             let generations = Self::scan_generations(table_dir);
             let existing_ids: std::collections::HashSet<String> = manifest
@@ -15946,7 +16054,10 @@ impl StorageEngine {
                 let gen_str = gen.to_string();
                 let memo_key = format!("{table_id_str}/{gen_str}");
                 present_generation_keys.insert(memo_key.clone());
-                if existing_ids.contains(&gen_str) {
+                if existing_ids.contains(&gen_str)
+                    || quarantined.contains(&gen_str)
+                    || held_inputs.contains(&gen_str)
+                {
                     continue;
                 }
 
@@ -16050,7 +16161,14 @@ impl StorageEngine {
                                 sstable = gen_str,
                                 "S3 upload skipped — SSTable compacted away before sync"
                             );
+                        } else if crate::upload::manager::is_corrupt_upload_error(&msg) {
+                            // The local file is bad, not the store: this does
+                            // not count towards "down". Quarantine it, keep
+                            // the commit log that can rebuild it, ask for a
+                            // repair of its token range.
+                            self.note_upload_checksum_failure(table_id, &gen_str, &msg);
                         } else {
+                            *store_failures += 1;
                             tracing::error!(
                                 table = table_id_str,
                                 sstable = gen_str,
@@ -16059,6 +16177,7 @@ impl StorageEngine {
                         }
                     }
                     Err(_) => {
+                        *store_failures += 1;
                         crate::metrics::observe_upload_phase(
                             crate::metrics::UploadPhase::SyncAwait,
                             phase_start.elapsed(),
@@ -16094,6 +16213,18 @@ impl StorageEngine {
             );
             self.update_s3_manifest_stats(&manifest);
         }
+        // The manifest now lists every generation this pass uploaded: release
+        // the commit log that was held for them.
+        let in_manifest = |table_id: &TableId, gen: &str| {
+            manifest
+                .sstables
+                .get(&table_id.to_string())
+                .is_some_and(|entries| entries.iter().any(|entry| entry.id == gen))
+        };
+        self.settle_uploads(in_manifest);
+        // Compaction inputs kept for an output this pass (or an earlier one)
+        // uploaded can go.
+        self.retire_released_compaction_inputs(in_manifest).await;
 
         let evicted = self
             .enforce_uploaded_sstable_cache_limit(&manifest, store.as_ref(), &prefix)
@@ -17737,6 +17868,7 @@ impl StorageEngine {
             soft_pressure_table_count: AtomicU64::new(0),
             s3_manifest_stats: RwLock::new(HashMap::new()),
             reader_pool,
+            durability: durability::DurabilityState::from_env()?,
             upload_store_override: Some((store, prefix)),
         };
         // Mirror the production constructor: a restart restores evicted
@@ -17995,6 +18127,7 @@ mod tests {
     include!("engine_evictor_retire_race_tests.rs");
     include!("engine_evicted_reconcile_tests.rs");
     include!("engine_outage_tests.rs");
+    include!("engine_durability_tests.rs");
     include!("engine_finalize_offload_tests.rs");
     include!("rrd_segment_tests.rs");
 
@@ -23272,7 +23405,7 @@ mod tests {
         let refused =
             refused.expect("the engine must refuse once past memtable_backpressure_bytes");
         assert!(
-            matches!(refused, ferrosa_common::Error::Overloaded { .. }),
+            matches!(refused.kind(), ferrosa_common::ErrorKind::Overloaded { .. }),
             "the refusal must be the typed, retryable overload: {refused}"
         );
         assert!(
@@ -23348,7 +23481,10 @@ mod tests {
             err.to_string().contains("memtable backpressure"),
             "write past memtable_backpressure_bytes must fail closed; got {err}"
         );
-        assert!(matches!(err, ferrosa_common::Error::Overloaded { .. }));
+        assert!(matches!(
+            err.kind(),
+            ferrosa_common::ErrorKind::Overloaded { .. }
+        ));
         assert_eq!(
             engine.sstable_count(&tid),
             0,

@@ -32,6 +32,9 @@
 //! Completeness (I6) and boundedness (I7) live in
 //! `sparql_scan_bound_invariants.rs` because they need the execution bound.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 // -----------------------------------------------------------------------------
 // HELD INVARIANT TESTS - four tests are deliberately ABSENT from this file.
 //

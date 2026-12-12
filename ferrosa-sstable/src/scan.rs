@@ -78,6 +78,65 @@ impl ScanReadStats {
     }
 }
 
+/// What the resident-first compaction cursors of one task read, by where the
+/// bytes came from. Shared by every input cursor of the task; each cursor adds
+/// to it as it loads chunks and, when it is dropped, adds what its cold source
+/// fetched from the file.
+#[derive(Debug, Default)]
+pub struct CompactionInputCounters {
+    resident_stored_bytes: AtomicU64,
+    cold_stored_bytes: AtomicU64,
+    window_bytes: AtomicU64,
+    sparse_bytes: AtomicU64,
+    discarded_prefetch_bytes: AtomicU64,
+}
+
+/// A reading of [`CompactionInputCounters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionInputStats {
+    /// Stored bytes of the chunks taken from memory: no disk read.
+    pub resident_stored_bytes: u64,
+    /// Stored bytes of the chunks loaded from the cold source.
+    pub cold_stored_bytes: u64,
+    /// What the cold sources fetched from their files for those chunks.
+    /// `fetched_bytes()` above `cold_stored_bytes` is input read more than once.
+    pub cold_fetch: ScanReadStats,
+}
+
+impl CompactionInputCounters {
+    pub(crate) fn add_resident(&self, stored_bytes: u64) {
+        self.resident_stored_bytes
+            .fetch_add(stored_bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_cold(&self, stored_bytes: u64) {
+        self.cold_stored_bytes
+            .fetch_add(stored_bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_cold_fetch(&self, fetch: ScanReadStats) {
+        self.window_bytes
+            .fetch_add(fetch.window_bytes, Ordering::Relaxed);
+        self.sparse_bytes
+            .fetch_add(fetch.sparse_bytes, Ordering::Relaxed);
+        self.discarded_prefetch_bytes
+            .fetch_add(fetch.discarded_prefetch_bytes, Ordering::Relaxed);
+    }
+
+    /// The totals so far. A cursor's cold fetches appear once it is dropped.
+    pub fn snapshot(&self) -> CompactionInputStats {
+        CompactionInputStats {
+            resident_stored_bytes: self.resident_stored_bytes.load(Ordering::Relaxed),
+            cold_stored_bytes: self.cold_stored_bytes.load(Ordering::Relaxed),
+            cold_fetch: ScanReadStats {
+                window_bytes: self.window_bytes.load(Ordering::Relaxed),
+                sparse_bytes: self.sparse_bytes.load(Ordering::Relaxed),
+                discarded_prefetch_bytes: self.discarded_prefetch_bytes.load(Ordering::Relaxed),
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct Fetches {
     window_bytes: AtomicU64,
@@ -416,6 +475,8 @@ pub fn parse_scan_window(value: Option<&str>) -> std::result::Result<usize, Stri
 
 #[cfg(test)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
     use proptest::prelude::*;
     use std::sync::atomic::{AtomicU64, Ordering};

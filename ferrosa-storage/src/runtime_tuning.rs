@@ -304,6 +304,29 @@ pub fn validate_env() -> Result<(), String> {
         1,
         MAX_FLUSH_PARALLELISM,
     )?;
+    // Publication, scrub and upload-retention settings: a malformed value
+    // stops the node here rather than at the first flush or sync.
+    let readback = crate::flush::resolve_publish_readback(
+        ferrosa_common::tunable::env_text(crate::flush::PUBLISH_READBACK_ENV)?.as_deref(),
+    )?;
+    // The compaction output decode runs inside the read-back pass. Asking
+    // for it while read-back is off does nothing, so say so once at startup.
+    let decode_asked = ferrosa_common::tunable::env_text("FERROSA_COMPACTION_VERIFY_OUTPUT")?
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        });
+    if decode_asked && !readback {
+        tracing::warn!(
+            "FERROSA_COMPACTION_VERIFY_OUTPUT is set but {} is off: compaction outputs are \
+             published without a read-back, so the output decode does not run",
+            crate::flush::PUBLISH_READBACK_ENV
+        );
+    }
+    crate::scrub::ScrubConfig::from_env()?;
+    crate::upload_release::RetentionConfig::from_env()?;
     Ok(())
 }
 
