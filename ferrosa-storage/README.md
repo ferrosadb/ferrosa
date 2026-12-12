@@ -1698,6 +1698,15 @@ RUNTIME_HOP_CPU=1 RUNTIME_HOP_CORES=4 cargo bench -p ferrosa-storage --bench run
 process may use, so on a large machine the oversubscribed case measures extra
 workers, not a CPU shortage.
 
+## Read spans are DEBUG
+
+`read_limited_rows` (`storage.read`), `read_clustering_row` and
+`read_clustering_rows_batch` run once per request, so their tracing spans open at
+DEBUG. At INFO, which nodes run at, the read span cost 4.5% of node CPU at
+saturation: a registry span per read, the `TableId` formatted for the fmt layer,
+and a Sentry transaction. `read_span_level_tests` pins both sides: no span at
+INFO, all three at DEBUG.
+
 ## Specs
 
 - [Architecture overview](specs/overview.md) — module map, invariants, position

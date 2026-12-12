@@ -10911,7 +10911,9 @@ impl StorageEngine {
         key: &DecoratedKey,
         row_limit: usize,
     ) -> ferrosa_common::Result<Option<Partition>> {
-        let _span = tracing::info_span!(
+        // DEBUG, not INFO: one per request. At INFO this span cost 4.5% of
+        // node CPU at saturation (read_span_level_tests).
+        let _span = tracing::debug_span!(
             "storage.read",
             table = %table_id,
         )
@@ -11016,7 +11018,7 @@ impl StorageEngine {
         key: &DecoratedKey,
         clustering: &[u8],
     ) -> ferrosa_common::Result<Option<Partition>> {
-        let _span = tracing::info_span!(
+        let _span = tracing::debug_span!(
             "storage.read_clustering_row",
             table = %table_id,
         )
@@ -11046,7 +11048,7 @@ impl StorageEngine {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let _span = tracing::info_span!(
+        let _span = tracing::debug_span!(
             "storage.read_clustering_rows_batch",
             table = %table_id,
             requests = requests.len(),
