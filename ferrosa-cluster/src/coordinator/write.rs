@@ -276,6 +276,31 @@ impl Drop for TrackedWritePermit {
     }
 }
 
+/// What keeps a post-quorum drain within its bound once its client has been
+/// answered.
+enum DrainPermit {
+    /// A permit from the drain budget; the client's admission permit is free.
+    Drain { _permit: OwnedSemaphorePermit },
+    /// The drain budget was full, so the drain keeps the client's admission
+    /// permit: new writes wait for it, as they did before t_7f337dc6.
+    Admission { _permit: TrackedWritePermit },
+}
+
+impl DrainPermit {
+    fn drain(permit: OwnedSemaphorePermit) -> Self {
+        metrics::inc_post_quorum_drains_in_flight();
+        Self::Drain { _permit: permit }
+    }
+}
+
+impl Drop for DrainPermit {
+    fn drop(&mut self) {
+        if let Self::Drain { .. } = self {
+            metrics::dec_post_quorum_drains_in_flight();
+        }
+    }
+}
+
 enum ReplicaWriteWork {
     Remote {
         replica_id: u64,
@@ -410,6 +435,7 @@ impl ClusterCoordinator {
 
     #[allow(clippy::too_many_arguments)]
     fn spawn_post_quorum_hint_drain(
+        &self,
         fan_out: ReplicaFanOut<ReplicaResult>,
         hint_store: Option<Arc<crate::hints::HintStore>>,
         table_id: TableId,
@@ -422,9 +448,10 @@ impl ClusterCoordinator {
         if fan_out.is_empty() {
             return;
         }
+        let drain_permit = self.post_quorum_drain_permit(write_permit);
         ferrosa_net::task_pool::TaskPool::current("coordinator-post-quorum-write").spawn(
             async move {
-                let _write_permit = write_permit;
+                let _drain_permit = drain_permit;
                 drain_post_quorum_replica_writes(
                     fan_out, hint_store, table_id, key, body, timestamp, reason,
                 )
@@ -435,6 +462,7 @@ impl ClusterCoordinator {
 
     #[allow(clippy::too_many_arguments)]
     fn spawn_post_quorum_hint_drain_nts(
+        &self,
         fan_out: ReplicaFanOut<(ReplicaResult, String)>,
         hint_store: Option<Arc<crate::hints::HintStore>>,
         table_id: TableId,
@@ -447,15 +475,60 @@ impl ClusterCoordinator {
         if fan_out.is_empty() {
             return;
         }
+        let drain_permit = self.post_quorum_drain_permit(write_permit);
         ferrosa_net::task_pool::TaskPool::current("coordinator-post-quorum-write").spawn(
             async move {
-                let _write_permit = write_permit;
+                let _drain_permit = drain_permit;
                 drain_post_quorum_nts_replica_writes(
                     fan_out, hint_store, table_id, key, body, timestamp, reason,
                 )
                 .await;
             },
         );
+    }
+
+    /// Trade a write's client admission permit for a drain permit once its
+    /// client has been answered, so a slow replica no longer holds admission
+    /// (t_7f337dc6). When the drain budget is full the drain keeps the client
+    /// permit, and the fallback is counted and logged on its first occurrence
+    /// and every 1024th after.
+    fn post_quorum_drain_permit(&self, write_permit: TrackedWritePermit) -> DrainPermit {
+        match self.post_quorum_drain_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => {
+                drop(write_permit);
+                DrainPermit::drain(permit)
+            }
+            Err(reason) => {
+                let total = metrics::inc_post_quorum_drain_budget_exhausted();
+                if total == 1 || total.is_multiple_of(1024) {
+                    tracing::warn!(
+                        total,
+                        limit = self.post_quorum_drain_limit,
+                        ?reason,
+                        "post-quorum drain budget full: the drain keeps its client admission \
+                         permit, so new writes wait on slow replicas"
+                    );
+                }
+                DrainPermit::Admission {
+                    _permit: write_permit,
+                }
+            }
+        }
+    }
+
+    /// Wait until no post-quorum drain holds a drain permit. A drain that fell
+    /// back to its client permit is not covered: wait on `write_semaphore` for
+    /// those.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_post_quorum_drains(&self) {
+        let limit = u32::try_from(self.post_quorum_drain_limit)
+            .expect("post-quorum drain limit fits a semaphore acquire");
+        let _all = self
+            .post_quorum_drain_semaphore
+            .clone()
+            .acquire_many_owned(limit)
+            .await
+            .expect("the drain semaphore is never closed");
     }
 
     /// Coordinate a write to the appropriate replicas.
@@ -704,7 +777,7 @@ impl ClusterCoordinator {
         // drained by a detached task that hints only real post-quorum failures.
         if acks >= required {
             if let Some(body) = body {
-                Self::spawn_post_quorum_hint_drain(
+                self.spawn_post_quorum_hint_drain(
                     fan_out,
                     self.hint_store.clone(),
                     table_id.clone(),
@@ -751,7 +824,7 @@ impl ClusterCoordinator {
                     }
                 }
                 if let Some(body) = body {
-                    Self::spawn_post_quorum_hint_drain(
+                    self.spawn_post_quorum_hint_drain(
                         fan_out,
                         self.hint_store.clone(),
                         table_id.clone(),
@@ -1204,7 +1277,7 @@ impl ClusterCoordinator {
         let progress = quorum(total_acks, &dc_acks);
         let satisfied = progress.satisfied();
         if satisfied {
-            Self::spawn_post_quorum_hint_drain_nts(
+            self.spawn_post_quorum_hint_drain_nts(
                 fan_out,
                 self.hint_store.clone(),
                 table_id.clone(),
@@ -1242,7 +1315,7 @@ impl ClusterCoordinator {
                         "NTS replica write failed before quorum was satisfied",
                     )?;
                 }
-                Self::spawn_post_quorum_hint_drain_nts(
+                self.spawn_post_quorum_hint_drain_nts(
                     fan_out,
                     self.hint_store.clone(),
                     table_id.clone(),
@@ -2510,6 +2583,7 @@ mod tests {
             "merge each cell: unrelated newer timestamps cannot hide an acknowledged value"
         );
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            writer.wait_for_post_quorum_drains().await;
             while writer.write_semaphore.available_permits() != permits {
                 tokio::task::yield_now().await;
             }
@@ -2577,6 +2651,7 @@ mod tests {
             )
             .await;
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            coordinator.wait_for_post_quorum_drains().await;
             while coordinator.write_semaphore.available_permits() != permits {
                 tokio::task::yield_now().await;
             }
@@ -3075,6 +3150,227 @@ mod tests {
             .await
             .expect("the remote replica must still receive the write");
         assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.shutdown(std::time::Duration::from_millis(50)).await;
+    }
+
+    /// Counts forwarded mutations and acknowledges each one only after the
+    /// test opens `gate`: a replica that is slow for as long as the test says.
+    struct GatedAckHandler {
+        received: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl RpcHandler for GatedAckHandler {
+        async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+            let Message::MutationForward(_) = msg else {
+                return None;
+            };
+            self.received
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _open = self
+                .gate
+                .acquire()
+                .await
+                .expect("the test never closes the replica's gate");
+            Some(Message::MutationAck(Bytes::new()))
+        }
+    }
+
+    /// Local node 1 plus one remote replica behind `GatedAckHandler`, RF=2,
+    /// with `permits` coordinator admission permits.
+    async fn local_plus_one_gated_replica(
+        dir: &std::path::Path,
+        permits: usize,
+    ) -> (
+        ClusterCoordinator,
+        Arc<RpcServer>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Semaphore>,
+    ) {
+        let storage = test_storage(dir);
+        register_test_table(&storage);
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (server, addr, remote_host_id) = start_rpc_server(
+            MsgType::MutationForward,
+            Arc::new(GatedAckHandler {
+                received: received.clone(),
+                gate: gate.clone(),
+            }),
+        )
+        .await;
+        let pm = Arc::new(PeerManager::new(
+            Arc::new(NetConfig::default()),
+            Uuid::new_v4(),
+            Arc::new(NoopListener),
+        ));
+        let mut local = make_node("10.0.0.1:7000");
+        local.host_id = Uuid::new_v4();
+        let mut remote = make_node(&addr.to_string());
+        remote.host_id = remote_host_id;
+        let mut ring = TokenRing::new();
+        ring.add_node(1u64, local);
+        ring.add_node(2u64, remote);
+        ring.assign_tokens(1u64, &[50]);
+        ring.assign_tokens(2u64, &[100]);
+        let mut coordinator = make_coordinator(ring, pm, 1u64, storage, 2, ConsistencyLevel::One);
+        coordinator.write_semaphore = Arc::new(tokio::sync::Semaphore::new(permits));
+        (coordinator, server, received, gate)
+    }
+
+    /// t_7f337dc6. At CL=ONE the client is answered on the local
+    /// acknowledgment, so its admission permit must be free for the next
+    /// write while a slow replica is still being drained.
+    ///
+    /// RED before the fix: the post-quorum drain held the permit until the
+    /// slowest replica acknowledged, so with one permit the second write
+    /// waited on a replica the first client had stopped waiting for. In the
+    /// lab that held 128 permits per coordinator through RF3 round trips and
+    /// turned the 100k ops/s step into 127 ms write p99 while reads stayed
+    /// at 27 ms. It fails on the permit wait, not on a missing symbol.
+    #[tokio::test]
+    async fn a_slow_replica_does_not_hold_admission_after_the_client_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, server, received, gate) =
+            local_plus_one_gated_replica(dir.path(), 1).await;
+        let table_id = TableId::new("test_ks", "test_tbl");
+        let key = test_key();
+
+        coordinator
+            .coordinate_write_with(
+                &table_id,
+                &key,
+                Arc::new(test_row()),
+                1000,
+                ConsistencyLevel::One,
+                2,
+            )
+            .await
+            .expect("the local acknowledgment satisfies CL=ONE");
+
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            coordinator.coordinate_write_with(
+                &table_id,
+                &key,
+                Arc::new(test_row()),
+                1001,
+                ConsistencyLevel::One,
+                2,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(second, Ok(Ok(()))),
+            "the second write must not wait for the first write's slow replica: {second:?}"
+        );
+        assert_eq!(
+            gate.available_permits(),
+            0,
+            "precondition: the replica has acknowledged nothing yet"
+        );
+
+        // Let both drains finish, and require that both writes reached it.
+        gate.add_permits(2);
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            coordinator.wait_for_post_quorum_drains(),
+        )
+        .await;
+        assert!(
+            drained.is_ok(),
+            "post-quorum drains must finish once the replica answers"
+        );
+        // Both writes reached the replica. A forward can arrive twice: the
+        // coordinator re-sends after establishing the connection pool to a
+        // peer it had never dialled, so this counts at least, not exactly.
+        let received = received.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            received >= 2,
+            "both writes must reach the replica, got {received}"
+        );
+        server.shutdown(std::time::Duration::from_millis(50)).await;
+    }
+
+    fn drain_budget_exhausted_total() -> u64 {
+        metrics::render_prometheus()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("ferrosa_coordinator_post_quorum_drain_budget_exhausted_total ")
+            })
+            .expect("the counter is rendered")
+            .parse()
+            .expect("the counter is a whole number")
+    }
+
+    /// The control for the test above: releasing the client permit must not
+    /// make post-quorum work unbounded. With one drain permit the second
+    /// write's drain finds the budget full and keeps its client permit, so a
+    /// third write waits until the slow replica answers, and the fallback is
+    /// counted.
+    #[tokio::test]
+    async fn a_full_drain_budget_keeps_the_client_permit_so_admission_still_bounds_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut coordinator, server, _received, gate) =
+            local_plus_one_gated_replica(dir.path(), 1).await;
+        coordinator.post_quorum_drain_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        coordinator.post_quorum_drain_limit = 1;
+        let table_id = TableId::new("test_ks", "test_tbl");
+        let key = test_key();
+        let write = |timestamp| {
+            coordinator.coordinate_write_with(
+                &table_id,
+                &key,
+                Arc::new(test_row()),
+                timestamp,
+                ConsistencyLevel::One,
+                2,
+            )
+        };
+        let exhausted_before = drain_budget_exhausted_total();
+
+        write(1000)
+            .await
+            .expect("first write: its drain takes the one drain permit");
+        write(1001)
+            .await
+            .expect("second write: answered, its drain keeps the client permit");
+        assert!(
+            drain_budget_exhausted_total() > exhausted_before,
+            "the fallback to the client permit must be counted"
+        );
+
+        let third = write(1002);
+        tokio::pin!(third);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), third.as_mut())
+                .await
+                .is_err(),
+            "with both budgets full the third write must wait for admission"
+        );
+
+        gate.add_permits(16);
+        tokio::time::timeout(std::time::Duration::from_secs(10), third)
+            .await
+            .expect("the third write is admitted once the slow replica answers")
+            .expect("the third write succeeds");
+        let all_admission = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            coordinator.write_semaphore.clone().acquire_many_owned(1),
+        )
+        .await;
+        assert!(
+            all_admission.is_ok(),
+            "the fallback drain must release its client permit"
+        );
+        drop(all_admission);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            coordinator.wait_for_post_quorum_drains(),
+        )
+        .await
+        .expect("drains finish once the replica answers");
         server.shutdown(std::time::Duration::from_millis(50)).await;
     }
 

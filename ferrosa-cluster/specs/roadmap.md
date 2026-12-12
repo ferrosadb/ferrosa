@@ -11,6 +11,14 @@ reference/decision specs, and the dependency/usage review. Ordered by value.
 
 ## Recently addressed
 
+- **Write admission held through the post-quorum drain (2026-12-12,
+  t_7f337dc6, CL-96).** A write's admission permit now goes back when its
+  client is answered; the replicas still outstanding run under a separate
+  `post_quorum_drain_limit` budget (4096), and a full budget falls back to
+  holding the client permit, counted and logged. `[cluster]
+  write_concurrency_limit` and `post_quorum_drain_limit` are `ferrosa.toml`
+  keys, and a malformed value refuses startup. Lab A/B on the 100k step pending.
+
 - **Request futures sized by cold paths (2026-12-11, t_7cba4b23).** Every CQL
   request's spawned task holds the write or read future it awaits, and those
   were sized by paths a request rarely takes: `WritePath::write` 6352 B (the

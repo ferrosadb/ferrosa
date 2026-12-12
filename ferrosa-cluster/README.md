@@ -755,8 +755,14 @@ build; the codec's own cost is its delta against `none`.
   rewrite).
   **Wire note:** the request/Done payload field additions are a bincode wire
   change — upgrade all nodes together (mixed versions fail decode loudly).
-- **Write backpressure**: `WRITE_CONCURRENCY_LIMIT = 128` semaphore prevents bulk
-  CQL inserts from starving Raft heartbeats on the tokio runtime.
+- **Write backpressure**: each coordinator admits at most
+  `write_concurrency_limit` (128) client writes at once. A write gives its
+  permit back once its client is answered; the replicas still outstanding are
+  driven under a separate `post_quorum_drain_limit` (4096) budget, and when that
+  is full the drain keeps the client permit, so admission still bounds the work
+  (`ferrosa_coordinator_post_quorum_drain_budget_exhausted_total`, CL-96). Both
+  are `[cluster]` keys in `ferrosa.toml` (env `FERROSA_WRITE_CONCURRENCY_LIMIT`,
+  `FERROSA_POST_QUORUM_DRAIN_LIMIT`); a malformed value refuses startup.
 
 ### No hard bounds on streamed data (cap census)
 
