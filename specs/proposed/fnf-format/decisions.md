@@ -4,11 +4,13 @@ status: proposed
 component: ferrosa-sstable, ferrosa-storage, ferrosa-index
 last_revised: 2026-12-11
 executive_summary: >
-  Decision record for the fnf format blueprint. Thirteen decisions are settled:
+  Decision record for the fnf format blueprint. Fourteen decisions are settled:
   ten by ADR-022 and the design conversation that extended it, and three by the
   owner on 2026-12-11 (a partition is a chain of bounded frames; fnf is opt-in
   and BTI stays the default; the manifest and file metadata are authenticated,
-  with evidence that data has not been altered). Eight are open, each with a
+  with evidence that data has not been altered), and one on 2026-12-12 (the
+  encryption key comes from an environment variable or an injected secret).
+  Seven are open, each with a
   recommendation; the new one is where the signing key lives (O11).
 ---
 
@@ -36,6 +38,7 @@ raised and that only the owner can settle.
 | D11 | A partition is a chain of bounded frames. A reader refuses a chain with a gap or no last frame. (Was O4.) | Owner, 2026-12-11; ADR-022, Layout |
 | D12 | `fnf` is opt-in per table behind a cluster feature gate. The default format stays BTI. (Was O10.) | Owner, 2026-12-11; ADR-022, Decision |
 | D13 | The manifest and each file's header and footer are authenticated, and the format carries evidence that data has not been altered: Merkle roots per component, signed and chained manifest versions, an anchor outside the bucket. Independent of encryption. (Was O8.) | Owner, 2026-12-11; ADR-022, Integrity evidence |
+| D14 | The encryption key is supplied to the node as an environment variable or as a secret injected by a secrets manager, through `SecretsProvider` (ADR-009). No key-management service is called; file keys are wrapped in process. (Replaces the KMS wrap and unwrap design; settles O6.) | Owner, 2026-12-12; ADR-022, Key hierarchy |
 | D10 | Indexes and the trie are accelerators. Data is the authority; a damaged index can miss and cannot return a wrong value. | ADR-022; `Format.lean`, `ObjectFormat.lean` |
 
 ## Open
@@ -48,9 +51,8 @@ Each row names the failure mode or threat that raised it.
 | O2 | Is a hybrid key exchange (ML-KEM with X25519) acceptable, or only pure ML-KEM? | Hybrid. It is no weaker than ML-KEM alone and is what endpoints offer. | ADR-022; forge `t_1f44b350` |
 | O3 | One object per component, or one object per generation? | One per component. It matches the upload manager and the evicted-read path. | ADR-022 open point |
 | O5 | How is a small partition encrypted? Two units and a directory per record add about 102 bytes (26 of framing, 56 of encryption, 20 of directory). | One unit per record below a size threshold, with no directory. | FM-11 |
-| O6 | Is there a table-level key between the customer's key and the per-file key? | Yes. It reduces KMS calls from one per file to one per table. | FM-5 |
-| O7 | Under the post-quantum policy, what happens with a store or KMS endpoint that does not offer ML-KEM? | Production mode refuses it. A development-mode override is allowed and logged. | T-5 |
-| O11 | Where does the manifest signing key live? | The customer's key service where one is configured (it signs and never releases the key); a cluster key from the secrets provider otherwise. | D13 |
+| O7 | Under the post-quantum policy, what happens with an object store that does not offer ML-KEM key exchange? | Production mode refuses it. A development-mode override is allowed and logged. | T-5 |
+| O11 | Where does the manifest signing key live? | The same way as the encryption key (D14): an ML-DSA-87 private key supplied as a secret, under its own key id. | D13 |
 | O9 | Does the graph layer derive incoming adjacency from an index on the link column? | No. Keep the synchronous OUT and IN rows; an index is built per file and can lag. | FM-23 |
 
 ## Not decided here

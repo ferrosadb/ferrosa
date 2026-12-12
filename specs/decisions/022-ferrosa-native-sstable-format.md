@@ -438,7 +438,7 @@ None of it has been measured against Ferrosa.
 | `503 Slow Down` is a signal to back off; SDKs default to 3 attempts | Backoff is honoured and surfaced in metrics. A read that still fails is an error, never an empty result |
 | Consider multipart from about 100 MB | The upload manager already switches to multipart at 8 MiB |
 | Access from the same Region | Deployment requirement, unchanged |
-| For KMS-encrypted workloads, mind KMS quotas | The DEK cache bounds `unwrap` calls to one per generation opened, not one per read |
+| For KMS-encrypted workloads, mind KMS quotas | Not applicable: DEKs are unwrapped in process under a key supplied at start, with no KMS call |
 
 ### Tunables
 
@@ -483,7 +483,6 @@ Names below are proposals. Defaults marked "to measure" are starting points, not
 | Sequential read-ahead (compaction inputs, scans) | node | one part | higher scan throughput; more memory |
 | Request concurrency per read plan | node | to measure | lower latency for multi-range reads; more connections |
 | Retry delays and attempt cap | node | 2 s, then 4 s; 3 attempts | fewer failed reads under throttling; longer worst-case latency |
-| DEK cache lifetime | node | to measure | fewer KMS calls; slower effect of key revocation |
 
 Not tunable: checksums, the nonce and tag sizes, the 1 GiB subkey span and the rule that a
 range is verified before it is decoded. These are correctness and security properties.
@@ -498,7 +497,6 @@ trade one for another:
 | Bytes transferred | chunk size, page size, coalesce gap, whole-fetch threshold, compression |
 | Bytes stored | compression, chunk size, covering postings, columnar sidecar, framing and encryption overhead per unit |
 | Compaction rewrite volume | target object size, compaction policy |
-| KMS requests | DEK cache lifetime, generations opened |
 
 Storage class and lifecycle policy belong on this list as cost levers, with one constraint:
 a class that requires a restore before reading cannot hold a file the read path may touch. No
@@ -721,8 +719,7 @@ is, per table, and applied at the same point in the writer:
 ```
 ALTER TABLE ks.t WITH encryption = {
   'class': 'AES256GCM',
-  'key_provider': 'aws-kms',
-  'key_id': 'arn:aws:kms:...'
+  'key_id': 'orders-2026'
 };
 ```
 
@@ -752,7 +749,7 @@ There is no classical option to select, and none to fall back to.
 |---|---|---|
 | Unit encryption | AES-256-GCM | AES-128, AES-192, anything with a key under 256 bits |
 | Key derivation, fingerprints | HKDF-SHA-384, SHA-384 | SHA-1, MD5, SHA-256 for key derivation |
-| Wrapping the DEK | A 256-bit symmetric key in the customer's KMS; or ML-KEM-1024 if a public-key wrap is wanted | RSA (any size, any padding), ECDH, ECIES |
+| Wrapping the DEK | AES-256-GCM under the 256-bit master key supplied to the node | Any public-key wrap (RSA, ECDH, ECIES); any key under 256 bits |
 | Signatures, if any are added | ML-DSA-87 | RSA, ECDSA, Ed25519 |
 | Key exchange on every connection that carries a key or plaintext | TLS 1.3 with ML-KEM in the key exchange | Classical-only key exchange |
 
@@ -764,14 +761,14 @@ How the policy is enforced:
   `Encryption.db` that declares a refused algorithm is not opened. There is no "read old
   ciphers" mode, so a downgrade cannot be induced by tampering with the declared algorithm
   (`a_file_declaring_a_refused_algorithm_is_not_opened`).
-- **A `KeyProvider` declares what its key is.** A provider whose key is asymmetric-classical
-  (for example an RSA key in a KMS) is refused at configuration.
+- **A supplied key is checked at start.** A key that is not exactly 256 bits is refused by
+  name.
 
-The transport matters as much as the storage. The unwrapped DEK returns from the KMS over TLS,
-and partitions cross between nodes in plaintext inside TLS. An attacker who records that
-traffic today and has a quantum computer later recovers the DEK or the data if the key
-exchange was classical, whatever cipher protects the file. So the requirement covers the KMS
-connection, the object-store connection and internode connections. A connection that cannot
+The transport matters as much as the storage. Partitions cross between nodes in plaintext
+inside TLS. An attacker who records that traffic today and has a quantum computer later
+recovers the data if the key exchange was classical, whatever cipher protects the file. So
+the requirement covers internode connections and the object-store connection. How the
+secret reaches the node is the secrets manager's transport, outside this format. A connection that cannot
 negotiate ML-KEM fails; it does not continue with a classical exchange.
 
 One decision is open here: whether a **hybrid** exchange (ML-KEM combined with X25519, the form
@@ -795,19 +792,38 @@ Limits, stated plainly:
 
 ### Key hierarchy
 
-- **KEK** (key-encryption key): the customer's key. It stays in their KMS. Ferrosa never holds
-  it, only calls `wrap` and `unwrap`.
-- **DEK** (data-encryption key): a random 256-bit key generated per SSTable generation. All
-  components of that generation use it.
-- **`Encryption.db`**: a small plaintext component holding the provider name, KEK id, KEK
-  version, the wrapped DEK and the cipher id. It is integrity-protected by its own CRC and,
-  implicitly, by the fact that a wrong DEK fails every authentication tag.
+Decided 2026-12-12: the key is supplied to the node as an environment variable or as a secret
+injected by a secrets manager. Ferrosa does not call a key-management service.
 
-A new `KeyProvider` trait carries `wrap(kek_id, dek)` and `unwrap(kek_id, wrapped)`. It is
-separate from `SecretsProvider` (ADR-009), which returns secret strings and is synchronous by
-design; a KMS call is neither. Providers: AWS KMS, Vault transit, and a local static-key
-provider backed by `SecretsProvider` for development and tests. In every provider the KEK is a
-256-bit symmetric key or an ML-KEM-1024 key; see the algorithm policy above.
+- **Master key**: the customer's key, 256 random bits. The node reads it once at start through
+  `SecretsProvider` (ADR-009) and holds it in memory. The table option names the key by id,
+  never by value:
+
+  | Source | Form | Use |
+  |---|---|---|
+  | Environment variable | `FERROSA_ENCRYPTION_KEY_<ID>`, base64 of 32 bytes | Development, and platforms that inject secrets as environment variables |
+  | Secret file | `FERROSA_ENCRYPTION_KEY_<ID>_FILE` names a file holding the same value | A secrets manager or orchestrator that mounts secrets as files; preferred in production |
+
+- **DEK** (data-encryption key): a random 256-bit key generated per SSTable file. All
+  components of that file use it. It is wrapped under the master key with AES-256-GCM, in
+  process. No network call is made to wrap or unwrap.
+- **Wrap record** (`Encryption.db`): a small plaintext component holding the key id, a key
+  check value, the wrapped DEK and the cipher id. The key check value is derived from the
+  master key with HKDF-SHA-384 and reveals nothing about it; it lets a node say "the key
+  supplied for `orders-2026` is not the key this file was written under" instead of failing
+  every authentication tag. Wrap records are immutable and versioned: a re-wrap adds a record
+  and never overwrites one.
+
+Rules for the supplied key:
+
+- It must decode to exactly 32 bytes. Anything else is refused at start, by name.
+- It is read once, held in memory that is zeroed on drop and excluded from core dumps, and
+  never logged. An environment variable is removed from the process environment after it is
+  read, before any thread or child process starts.
+- A table whose key id has no secret is reported unavailable by name. It is never treated as
+  empty, and the node never falls back to another key.
+- Several key ids can be supplied at once, which is how rotation works: files written under
+  the old id stay readable for as long as its secret is still supplied.
 
 The DEK is not used directly. Each fixed span of a component's stored bytes (1 GiB) is
 encrypted under a subkey derived from the DEK, the component id and the span number
@@ -819,12 +835,22 @@ number follows from the unit's offset.
 
 Consequences of the hierarchy:
 
-- **KEK rotation rewrites no data.** Each generation's `Encryption.db` is re-wrapped and
-  re-uploaded; `Data.db` is untouched.
+- **Rotating the master key rewrites no data.** A new key id is supplied alongside the old
+  one; each file gets a new wrap record under the new key; `Data.db` is untouched. The old
+  secret can be withdrawn once no live file, snapshot or fork needs it.
 - **DEK rotation is compaction.** Outputs always get a fresh DEK.
-- **Revoking the KEK makes the data unreadable**, including every copy in S3 and on local disk
-  (crypto-shredding). Unwrapped DEKs are cached in memory with a bounded lifetime, so
-  revocation takes effect within that lifetime.
+- **Withdrawing the key makes the data unreadable** to any node started without it, including
+  every copy in S3 and on local disk. A running node keeps the key in memory until it
+  restarts, so revocation takes effect at restart, not at once.
+- **No public-key cryptography is on the at-rest path.** Wrapping is symmetric, so there is
+  nothing there for a quantum computer to break outright.
+
+What this choice gives up, compared with a key held in a key-management service that only
+wraps and unwraps: the key itself is in the node's memory and in whatever delivers it. An
+environment variable is also visible to the same user and to root through the process table,
+is inherited by child processes unless removed, and can appear in crash reports and in an
+orchestrator's description of the workload. A mounted secret file avoids most of that, which
+is why it is the form recommended for production.
 
 ### Order and units
 
@@ -874,14 +900,15 @@ be used twice.
 
 ### Failure behaviour
 
-- KMS unreachable and the DEK not cached: the read **fails with a named error**. It never
-  returns empty and never falls back to another key.
+- No secret supplied for a file's key id, or the supplied key fails the key check value: the
+  read **fails with a named error**. It never returns empty and never falls back to another
+  key.
 - A tag failure is corruption of that unit, reported with generation, component and offset, and
   handled like a CRC failure (blast radius one unit).
 - A table with `encryption` set never writes a plaintext SSTable. If a DEK cannot be wrapped at
   flush, the flush fails and the commit log retains the data.
-- Startup with an unreachable KMS: encrypted tables are reported unavailable by name; the node
-  does not treat them as empty.
+- Startup without a table's key: the table is reported unavailable by name; the node does not
+  treat it as empty. A malformed key refuses the start.
 
 ### Interactions
 
@@ -892,7 +919,7 @@ be used twice.
   encrypted table to `sstable_format = 'bti'` is refused unless `encryption` is removed in the
   same statement, so the downgrade is explicit and auditable.
 - **Fork and PITR** copy objects server-side, so `Encryption.db` travels with the data and a
-  fork is readable by exactly the principals that can use the source's KEK.
+  fork is readable by exactly the nodes that are supplied the source's key.
 
 ### What a reader of the bucket still learns
 
@@ -912,7 +939,7 @@ remains the control for local disk.
 
 - 28 bytes per encrypted unit, on top of the framing overhead. For small records this is
   larger than the framing itself and is the main cost of the feature.
-- One KMS `unwrap` per generation opened, amortised by the DEK cache.
+- One in-process AES-256-GCM unwrap per file opened. No network call.
 - AES-GCM on every unit read, including meta-only reads that today pay no transform at all.
 - **Gate:** with encryption on, point-read p99 within 10% and compaction throughput within 10%
   of unencrypted `fnf`. Unmeasured. If per-record units miss the gate, the fallback matches the
@@ -1005,7 +1032,7 @@ threats. Those that contradict or qualify text above:
   evidence.*
 - **A covering index read must respect shadowing**, or it returns deleted and overwritten data.
 - **Re-wrapping must not overwrite `Encryption.db`**, or a restore to an earlier point fails
-  after the old key version is disabled.
+  after the old key is withdrawn. *Decided: wrap records are immutable and versioned.*
 - **Default-on removes the rollback path**, since an older binary cannot read `fnf`.
   *Decided: `fnf` is opt-in per table and the default is `bti`.*
 - **Small partitions pay about 102 bytes** of framing, directory and encryption overhead each.
@@ -1084,6 +1111,12 @@ measurements.
   the recovery case.
 - **Full per-leaf trie verification on the read path.** O(depth) extra reads per lookup to
   re-derive keys; the record-key comparison achieves the same guarantee for free.
+- **A key that stays in a key-management service, used only through wrap and unwrap calls.**
+  The first draft of this ADR. It keeps the key out of the node's memory and gives an audit
+  record per use, at the cost of a network call per file opened, a dependency on that service
+  at start, and a provider-specific integration. Replaced on 2026-12-12 by a key supplied as an
+  environment variable or injected secret, which works the same on every platform. The wrap
+  record is unchanged in shape, so a service-held key can be added later as another source.
 - **Bucket-side encryption only (SSE-S3, SSE-KMS, SSE-C).** Protects the provider's disks, not
   the bucket: anyone who can `GetObject` reads plaintext. SSE-C also leaves the local cache in
   plaintext and is not offered by every S3-compatible store.

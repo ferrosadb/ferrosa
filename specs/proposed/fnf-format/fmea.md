@@ -4,7 +4,7 @@ status: proposed
 component: ferrosa-sstable, ferrosa-storage, ferrosa-index
 last_revised: 2026-12-11
 executive_summary: >
-  Failure-mode analysis of the fnf design in ADR-022. 29 failure modes; 9 with
+  Failure-mode analysis of the fnf design in ADR-022. 29 failure modes; 10 with
   RPN of 200 or more; 3 of severity 10. The severity-10 items are an
   index-only read that returns deleted or overwritten data (FM-27), a file key
   that is not durable before the data it encrypts (FM-4), and a customer key
@@ -33,7 +33,7 @@ for RPN of 200 or more and for every severity-10 item.
 | FM-1 | Write | **A partition larger than one frame.** `len:u32` caps a record at 4 GiB, and the length, CRC and chunk directory precede the body. | The writer buffers a whole partition before writing it: memory exhaustion for wide partitions, and a refused write above 4 GiB. | 8 | 6 | 5 | **240** | Decided (D11): a partition is a chain of bounded frames; the row trie points into the chain; a gap or a missing last frame is refused. |
 | FM-3 | Upload | **Orphaned multipart uploads.** A crash or failed abort leaves parts in the store. | Parts are billed and invisible to listings of objects. Today a failed abort is only logged. | 5 | 6 | 8 | **240** | A lifecycle rule to abort incomplete uploads; a startup sweep that lists and aborts unknown uploads; a metric for bytes held in incomplete uploads. |
 | FM-27 | Index read | **A covering read returns shadowed data.** An index-only read answers from one file's postings without consulting newer writes, tombstones or TTL. | Deleted, overwritten or expired values are returned. Wrong answers, silently. | 10 | 4 | 6 | **240** | A posting carries its write timestamp and expiry; an index-only read merges with newer files' postings and tombstones exactly as a row read does; property test against the row path. |
-| FM-7 | Key rotation | **Re-wrapping overwrites `Encryption.db`.** Snapshots, PITR points and forks captured the old object. | A restore to an earlier point names a KEK version that was since disabled and fails. | 8 | 4 | 7 | **224** | Wrap records are immutable and versioned: rotation adds a new object and the manifest names the current one. Test restore after rotation. |
+| FM-7 | Key rotation | **Re-wrapping overwrites `Encryption.db`.** Snapshots, PITR points and forks captured the old object. | A restore to an earlier point names a key that was since withdrawn and fails. | 8 | 4 | 7 | **224** | Wrap records are immutable and versioned: rotation adds a new object and the manifest names the current one. Test restore after rotation. |
 | FM-9 | Upload | **A part is buffered in memory.** One allocation per part, as today. | At 5 GiB parts and any concurrency the node runs out of memory. | 9 | 8 | 3 | **216** | Stream each part from the file through a bounded buffer. |
 | FM-2 | Upload | **A streamed upload cannot resume.** The trie, bloom filter and statistics under construction are in memory; parts of an incomplete upload cannot be read back to rebuild them. | After a crash the upload restarts from zero. A multi-day upload on a node that restarts periodically never completes. | 6 | 7 | 5 | **210** | Checkpoint the index builder's state durably before each part ships, with the part ledger; or keep the file local until complete below a size threshold. |
 | FM-20 | Upgrade | **No way back.** An older binary cannot read `fnf`, and ADR-022 makes it the default for new tables at once. | After the first `fnf` write a rollback loses access to those tables. A mixed-version cluster or an older restore target fails. | 8 | 5 | 5 | **200** | Decided (D12): opt-in per table, default BTI, behind a cluster feature gate that requires every node at the new version. |
@@ -44,8 +44,8 @@ for RPN of 200 or more and for every severity-10 item.
 | FM-21 | Encryption | **Nonce reuse after a machine clone.** A microVM snapshot or clone duplicates the random generator's state and an open writer's key. | Two machines encrypt different data under one key with the same nonces: confidentiality and authenticity of those units are lost. | 9 | 2 | 9 | 162 | Reseed on resume (VM generation id); refuse to snapshot or fork a machine with an open writer; include a writer-instance id in the nonce. |
 | FM-23 | Graph | Incoming adjacency derived from an index that is built per file and can lag. | A hop misses edges or falls back to a scan. | 8 | 4 | 5 | 160 | Keep the synchronous OUT and IN rows (decision O9). Only arises if adopted. |
 | FM-16 | Bloom | **Filter sized without the key count.** A streamed output does not know its cardinality at the start. | False-positive rate drifts; wasted data requests on misses. | 4 | 6 | 6 | 144 | Segment by key range and size each segment as it closes; record the achieved rate in the file; metric. |
-| FM-5 | Key service | **Unwrap storm.** One unwrap per file opened, at startup, across many small files. | Throttling and timeouts; tables unavailable until calls succeed. | 7 | 5 | 4 | 140 | A table key between the KEK and file keys (decision O6); lazy unwrap; backoff with a named state. |
-| FM-6 | Operator | **Customer key deleted or disabled by mistake.** | Every copy of the data, including backups, is unreadable; permanent if the key is destroyed. | 10 | 2 | 7 | 140 | Detect a key pending deletion and alert; document the provider's waiting period; never delete local unwrapped state on a key error. |
+| FM-5 | Key supply | **Key not supplied, or the wrong key supplied.** A node starts without a table's secret, or with a different key under the same id. | The table is unavailable on that node; with the wrong key, every unit fails authentication. | 7 | 4 | 3 | 84 | Decided (D14): keys come from an environment variable or secret file. A key check value in the wrap record names the mismatch; a missing key reports the table unavailable by name; a malformed key refuses the start. |
+| FM-6 | Operator | **Customer key lost.** The secret is deleted from the secrets manager, or rotated without keeping the old value. | Every copy of the data, including backups, is unreadable; permanent, since no service holds a recoverable copy. | 10 | 3 | 7 | 210 | Refuse to withdraw a key id that a live file, snapshot or fork still names; list key ids in use; document that the secrets manager's own versioning and backup are the only recovery. |
 | FM-13 | Schema | **Fingerprint mismatch after a schema change.** If the header's fingerprint is compared with the current schema, adding a column makes old files refuse to open. | A table becomes unreadable after `ALTER TABLE`. | 9 | 5 | 3 | 135 | The fingerprint identifies the schema version the file was written under; a file is refused only when that version is unknown. Test add, drop and re-add. |
 | FM-22 | Identity | **Generation numbers collide across nodes.** | A cache page, key binding or index keyed by generation number is applied to a different file. | 9 | 3 | 5 | 135 | A random 128-bit file id in the header, used for cache keys, key binding and index binding. |
 | FM-18 | Read | Concentrated load on one large object draws `503 Slow Down`. | Latency spikes; retries. | 5 | 5 | 5 | 125 | Backoff, metrics, and target object size as a tunable. |
@@ -58,8 +58,8 @@ for RPN of 200 or more and for every severity-10 item.
 | FM-31 | Integrity | **Hashing cost.** SHA-384 over every stored byte at write time. | Flush and compaction throughput fall; the 90% compaction gate is at risk. | 5 | 6 | 3 | 90 | Measure with integrity on; hash in the upload stream alongside the CRC; hardware SHA where available. |
 | FM-29 | Links | A link names a table that was dropped and recreated. | Dangling or misdirected reference. | 4 | 3 | 5 | 60 | Links carry the table id, not the name; resolution of an unknown id is absent, not an error. |
 
-Counts: 29 failure modes; 9 critical (RPN 200 or more); 16 high (100 to 199);
-4 medium. FM-1 and FM-20 were decided on 2026-12-11 and stay listed until built. Severity 10: FM-27, FM-4, FM-6. Identifiers are not contiguous.
+Counts: 29 failure modes; 10 critical (RPN 200 or more); 14 high (100 to 199);
+5 medium. FM-1 and FM-20 were decided on 2026-12-11 and stay listed until built. Severity 10: FM-27, FM-4, FM-6. Identifiers are not contiguous.
 
 ## Tests
 
@@ -72,7 +72,7 @@ For each failure mode: detection, exploitation (try to cause it), recovery.
 | FM-1 | Writer memory stays bounded while writing a partition larger than memory. | Compact a partition of several gigabytes with a small memory limit. | The partition is readable by key and by clustering range across frame boundaries. |
 | FM-3 | Bytes in incomplete uploads are reported. | Kill the node mid-upload, repeatedly. | Startup sweep aborts them; the count returns to zero. |
 | FM-27 | An index-only read equals the row read for the same query. | Overwrite, delete and expire indexed rows across several files, then read by index. | Property test: no shadowed value is ever returned. |
-| FM-7 | Restore names the wrap record it needs. | Rotate the key, disable the old version, restore to before the rotation. | Restore succeeds from the versioned wrap record or fails with the key named. |
+| FM-7 | Restore names the wrap record it needs. | Rotate the key, withdraw the old key, restore to before the rotation. | Restore succeeds from the versioned wrap record or fails with the key named. |
 | FM-9 | Upload memory is bounded independently of part size. | Upload with the largest part size under a memory limit. | Completes. |
 | FM-2 | The checkpoint and part ledger are present after each shipped part. | Kill the node after each part of a multi-part upload. | Upload resumes from the last shipped part and the finished object verifies. |
 | FM-20 | The feature gate reports each node's version. | Start an older binary against a data set with `fnf` files. | It refuses the tables by name and does not treat them as empty or damaged. |
@@ -83,8 +83,8 @@ For each failure mode: detection, exploitation (try to cause it), recovery.
 | FM-21 | Reseed is logged on resume. | Clone a machine with an open writer in a test harness. | The clone refuses to continue the file, or nonces differ. |
 | FM-23 | Edge counts by direction agree. | Read incoming edges during an index build. | Not applicable if rows are kept. |
 | FM-16 | Achieved false-positive rate is recorded per file. | Write far more keys than the hint. | Rate stays within the configured bound. |
-| FM-5 | Unwrap calls per start are recorded. | Start with many files and a throttled key service. | Tables come online as keys arrive; none is reported empty. |
-| FM-6 | A key pending deletion raises an alert. | Disable the key in a test key service. | Reads fail with the key named; re-enabling restores them. |
+| FM-5 | A missing or mismatched key is reported per table and key id. | Start a node with no key, then with a different key under the same id. | No table is reported empty; supplying the right key and restarting restores reads. |
+| FM-6 | Key ids still in use are listed. | Remove a key that a snapshot still names, then restore the snapshot. | The restore fails with the key id named; supplying the key again restores it. |
 | FM-13 | The header's schema version resolves. | Add, drop and re-add a column with a different type, then read old files. | Old files open; cells of the dropped column are not misread. |
 | FM-22 | File ids are unique across nodes in a test cluster. | Two nodes flush the same generation number. | Cache, keys and indexes never cross. |
 | FM-18 | `503` responses are counted. | Concentrated reads against one object in a rate-limited test store. | Reads succeed within the retry cap or fail with a named error. |

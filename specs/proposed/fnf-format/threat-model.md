@@ -43,8 +43,8 @@ flowchart LR
         O[Component objects]
         M[Manifest]
     end
-    subgraph TB4["TB4: customer key service"]
-        K[KEK]
+    subgraph TB4["TB4: secrets delivery"]
+        K[Master key]
     end
     subgraph TB5["TB5: remote index builder"]
         B[Index builder]
@@ -52,7 +52,7 @@ flowchart LR
     E --> D
     E -->|TLS: PUT parts, ranged GET| O
     E -->|TLS: CAS write| M
-    E -->|TLS: wrap, unwrap| K
+    K -->|env var or secret file, at start| E
     E -->|HTTP, bearer token| B
     B -->|reads SSTables| O
     E --- MEM
@@ -63,7 +63,7 @@ flowchart LR
 | TB1 engine process | Trusted. Holds plaintext and unwrapped keys. |
 | TB2 local host | Co-tenants, volume snapshots, a stolen disk. |
 | TB3 object store | The provider, and any principal with read or write access to the bucket. |
-| TB4 key service | The customer. Ferrosa may call wrap and unwrap and nothing else. |
+| TB4 secrets delivery | The customer's secrets manager or the platform's environment. It hands the node the master key at start. Anyone who can read it holds the key. |
 | TB5 remote index builder | A separate process, reachable over the network, reading the same bucket. |
 
 ## Assets
@@ -73,7 +73,7 @@ flowchart LR
 | A1 | Row data in SSTable components | Confidentiality, integrity |
 | A2 | The set of live files for a table (manifest) | Integrity, freshness |
 | A3 | File keys (DEKs) and derived subkeys | Confidentiality |
-| A4 | The customer's key (KEK) | Availability; Ferrosa never holds it |
+| A4 | The customer's master key | Confidentiality and availability; the node holds it in memory |
 | A5 | Index and trie components | Integrity (as accelerators), confidentiality (they hold keys) |
 | A6 | Availability of reads | Availability |
 
@@ -87,24 +87,24 @@ Risk is likelihood times impact, each 1 to 3. High is 6 or more; critical is 9.
 | T-2 | T | Chunk-directory redirect: an entry is repointed at another genuine unit. | 2 | 3 | 6 | Mitigated in design: units are bound to owner and ordinal (`binding_to_the_identity_refuses_a_redirect`). |
 | T-3 | I | **Metadata disclosure.** A bucket reader sees object sizes and counts, the size of every record and chunk, partition counts, each file's token range, and write and compaction timing. The provider also sees which ranges are read. | 3 | 1 | 3 | Accepted and disclosed in ADR-022. No padding is designed. |
 | T-4 | I | Compression side channel: an attacker who can write rows next to a secret and observe stored sizes learns about the secret from how well the chunk compresses. | 1 | 2 | 2 | Open. Mitigation is to disable compression per table where this applies. |
-| T-5 | I | **Record now, decrypt later.** Traffic to the key service carries the unwrapped DEK; internode streaming carries plaintext partitions. A classical key exchange on either defeats the file encryption once a quantum computer exists. | 2 | 3 | **6** | Open. Policy stated in ADR-022; implementation is forge `t_1f44b350`. Stores without ML-KEM are decision O7. |
+| T-5 | I | **Record now, decrypt later.** Internode streaming carries plaintext partitions. A classical key exchange defeats the file encryption once a quantum computer exists. | 2 | 3 | **6** | Open. Policy stated in ADR-022; implementation is forge `t_1f44b350`. Stores without ML-KEM are decision O7. The key itself no longer crosses a connection Ferrosa makes (D14). |
 | T-6 | I, E | **The remote index builder holds keys or plaintext.** To index an encrypted table it must decrypt files. Today it authenticates with a shared bearer token and its endpoints are configured as `http://`. | 2 | 3 | **6** | Open. Options: build indexes in the engine for encrypted tables, or give the builder its own identity at the key service and post-quantum TLS. |
 | T-7 | I | **Plaintext outside SSTable components**: commit log, hints, spill files, index artifacts, PITR commit-log archives. | 3 | 3 | **9** | Open. ADR-022 states the scope limit; forge `t_51118af2`. Until closed, "encrypted at rest" is true of SSTables only. |
-| T-8 | I | Keys and plaintext in process memory: DEK cache, block cache, decrypted index blocks, core dumps, swap. | 2 | 3 | **6** | Open. Needs zeroize on drop, no core dumps in production mode, and memory locking for key material. |
+| T-8 | I | **The master key in process memory and in its delivery path**: the key itself, file keys, the block cache, decrypted index blocks, core dumps, swap. An environment variable is also readable through the process table, inherited by child processes, and can appear in crash reports and workload descriptions. | 3 | 3 | **9** | Open. Zeroize on drop, no core dumps in production mode, memory locking, remove the variable from the environment after reading, never log it; prefer a mounted secret file. |
 | T-9 | D | `Encryption.db` deleted or damaged: the whole generation is unreadable. | 2 | 2 | 4 | Partly inherent (a bucket writer can delete data anyway). A second copy of the wrapped DEK in the manifest removes the single point. |
-| T-10 | S, T | Key substitution: a forged generation names a KEK the attacker controls and the node's role can use. | 1 | 3 | 3 | Open. The table's permitted KEK id belongs in Raft-replicated schema; a file naming another is refused. |
+| T-10 | S, T | Key substitution: a forged generation names a key id the attacker chose. | 1 | 3 | 3 | Open. The table's permitted key id belongs in Raft-replicated schema; a file naming another is refused. |
 | T-11 | T | AES-GCM does not commit to its key: a ciphertext can be built to authenticate under two keys. Relevant where an attacker influences which key is tried. | 1 | 2 | 2 | Open. A key-commitment value derived from the DEK and stored in `Encryption.db` closes it cheaply. |
 | T-12 | R | No audit record of key unwraps, of a table's encryption being removed, or of a plaintext BTI export. | 2 | 2 | 4 | Open. Emit to the existing audit log. |
 | T-13 | D | **Allocation by untrusted length.** The directory, the frame `len` and the header are plaintext. A tampered `stored_len` or unit ceiling makes the reader allocate up to 4 GiB per unit. | 2 | 2 | 4 | Open. The reader caps allocation by a node limit, not by a value read from the file, and refuses above it. |
 | T-14 | D | Cost amplification: tampered or pathological layouts force many small requests or many key-service calls. | 2 | 2 | 4 | Open. Per-read request budget with a named error; see FM-5 for the key-service side. |
-| T-15 | E, I | **Fork shares keys across tenants.** A server-side copy carries `Encryption.db`, so a fork is readable with the source tenant's KEK and unreadable without it. | 2 | 3 | **6** | Open. Forge `t_a02e0435`. A fork must re-wrap under the destination's key before it is handed over. |
+| T-15 | E, I | **Fork shares keys across tenants.** A server-side copy carries `Encryption.db`, so a fork is readable with the source tenant's master key and unreadable without it. | 2 | 3 | **6** | Open. Forge `t_a02e0435`. A fork must re-wrap under the destination's key before it is handed over. |
 | T-16 | I | **Plaintext export.** Switching an encrypted table to BTI writes plaintext into the same bucket. | 2 | 3 | **6** | Partly mitigated: ADR-022 refuses the switch unless encryption is removed in the same statement. Needs the audit record in T-12 and a separate destination. |
 | T-17 | T | **Unauthenticated pruning metadata.** The footer's token range and counts, and the manifest's token and timestamp ranges, are plaintext and decide whether a file is consulted. Narrowing them makes reads skip a file: rows silently go missing. | 2 | 3 | **6** | Mitigated in design (decided 2026-12-11): the file digest in the signed manifest covers header, footer fields and component roots. Not built. |
 | T-18 | T | Supply chain: the AES, HKDF and ML-KEM implementations. | 1 | 3 | 3 | Use one audited provider; pin it; keep it in `cargo deny`. |
 
 | T-19 | S, E | **Signing key misuse.** Whoever can use the manifest signing key can publish a false file set with a valid signature. If the key is a cluster key, a compromised node is such a party. | 1 | 3 | 3 | Open (decision O11). A key held in the customer's key service narrows this to principals the customer authorizes, and gives an audit record per signature. |
 
-Summary: 19 threats; 1 critical (T-7); 8 high (T-1, T-2, T-5, T-6, T-8, T-15,
+Summary: 19 threats; 2 critical (T-7, T-8); 7 high (T-1, T-2, T-5, T-6, T-15,
 T-16, T-17), of which T-1, T-2 and T-17 are mitigated in the design.
 
 ## Required mitigations, in priority order
@@ -119,11 +119,11 @@ T-16, T-17), of which T-1, T-2 and T-17 are mitigated in the design.
 | 6 | Key hygiene in memory: zeroize, lock, no core dumps. | T-8 |
 | 7 | Cap reader allocation by a node limit. | T-13 |
 | 8 | Audit unwrap, encryption removal and export. | T-12, T-16 |
-| 9 | Pin the permitted KEK per table in schema; add a key-commitment value. | T-10, T-11 |
+| 9 | Pin the permitted key id per table in schema; add a key-commitment value. | T-10, T-11 |
 
 ## Assumptions
 
-- The customer's key service is correct and available; it is not attacked here.
+- The secrets manager or platform that delivers the key is correct; it is not attacked here.
 - The engine process and its host kernel are trusted.
 - AES-256-GCM, HKDF-SHA-384 and ML-KEM-1024 hold. No verified break of any is
   known to this document.

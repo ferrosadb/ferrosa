@@ -75,7 +75,7 @@ flowchart TD
         OBJ[Component objects]
         MAN[Manifest]
     end
-    KMS[Customer KMS]
+    KMS[Secret: env var or file]
     RAFT[Raft metadata]
 
     MT --> W
@@ -83,13 +83,12 @@ flowchart TD
     W --> LF
     W --> CK
     LF -->|parts, synced bytes only| OBJ
-    W -->|wrap DEK| KMS
     W -->|publish| MAN
     MAN -.->|version anchor| RAFT
     R -->|tail read, ranged GET| OBJ
     R --> PC
-    R -->|unwrap DEK| KMS
-    KMS --> KC
+    KMS -->|master key, at start| KC
+    KC --> W
     KC --> R
 ```
 
