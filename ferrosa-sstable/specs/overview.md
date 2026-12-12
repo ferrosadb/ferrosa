@@ -537,6 +537,20 @@ does not prefetch bytes already in memory. `CompactionInputCounters` reports
 stored bytes taken from memory, stored bytes loaded cold, and what the cold
 source fetched.
 
+## Checking stored checksums in a stream
+
+`stored_checksums::StoredChecksumVerifier` (2026-12-12) is fed a `Data.db`'s
+bytes in file order and compares every chunk with its CRC32 (the big-endian
+trailer of a compressed chunk, or the `CRC.db` entry of an uncompressed one)
+and the whole file with `Digest.crc32`. It exists so that a pass which
+already reads the file (the upload to the object store, the background scrub)
+verifies it with no second read. It holds one chunk's running hash, never the
+chunk; an error is sticky, and an I/O failure cannot be confused with a
+mismatch because the verifier does no I/O. The writer computes these
+checksums from the bytes in memory before they reach the file, so a pass that
+matches proves the stored bytes are the bytes the writer produced. It proves
+nothing about the writer's own logic (row framing, partition count): that is
+what `verify_integrity` reads back for.
 
 ## Immutable generation extent and verification contracts
 
