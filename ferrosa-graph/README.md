@@ -467,7 +467,11 @@ stops at the first owned relationship. A foreign tenant's matching UUID does not
 prohibit deletion of this vertex.
 
 `DETACH DELETE` streams declared edge tables and deletes exact incident edge
-and vertex rows in one atomic batch, preserving sibling rows. The batch is
+and vertex rows in one atomic batch per statement, whatever number of vertices
+it matched (`DetachBatch`, t_94d9dc03): the vertices are grouped 1024 at a time
+(`TARGETS_PER_SCAN`), each group costs two passes over every edge table, and
+nothing is written before the single commit, so a failed or timed-out statement
+deletes nothing. Sibling rows are preserved. The batch is
 staged and spills past the spill threshold (`expand/detach_delete.rs`; counters
 `detach_delete_spilled_batches` / `detach_delete_in_memory_batches`); in Cluster
 mode the batchlog still holds it in memory (t_1ce56235, logged at WARN). Shared adjacency entries

@@ -8,22 +8,30 @@
 //! halves have to commit together: written in chunks, a protected entry at
 //! `timestamp + 1` would outrank a later chunk's tombstone at `timestamp`.
 //!
-//! The batch used to be a `Vec<Mutation>` plus a `HashMap` of entry updates and
-//! a `HashSet` of removed rows, all proportional to the vertex's degree. Now:
+//! One statement is one batch, whatever number of vertices it matched
+//! ([`DetachBatch`], t_94d9dc03). It used to commit one batch per vertex,
+//! each built from two full passes over every edge table: a statement over
+//! `n` vertices read the edge tables `2n` times, and a failure part way left
+//! the vertices already committed deleted. Now the vertices are grouped
+//! [`TARGETS_PER_SCAN`] at a time, each group costs two passes, and nothing is
+//! written until the single commit.
 //!
 //! - **The batch is staged**, not collected: every mutation is serialized into a
 //!   [`WriteSetStage`] (resident up to the spill threshold, then on disk) and
 //!   committed with [`GraphWrite::write_staged_batch`], which applies the staged
 //!   set through the storage engine's atomic batch one mutation at a time.
+//! - **Edge tombstones are de-duplicated by an external sort**: an edge between
+//!   two deleted vertices in different groups is found by both groups.
 //! - **The protect pass is a sort-merge.** Pass 1 records every entry an
 //!   incident edge derives (a candidate tombstone); pass 2 records every entry
-//!   a live edge touching the vertex derives at `timestamp + 1` (a possible
-//!   protector). Both go into one [`ExternalSorter`] keyed by the entry, so the
-//!   merge sees each entry's records together and decides it with O(1) state.
+//!   a live edge touching a group vertex derives at `timestamp + 1` (a possible
+//!   protector). All groups' records go into one [`ExternalSorter`] keyed by the
+//!   entry, so the merge sees each entry's records together, including a
+//!   protector one group recorded for an edge a later group deletes, and decides
+//!   it with O(1) state.
 //!
-//! The in-memory version this replaces decided each entry the same way: a
-//! candidate becomes the LAST protector the scan met (the order it overwrote its
-//! map in) when one exists, else a tombstone; a protector derived from an edge
+//! Each entry is decided as before: a candidate becomes the LAST protector the
+//! scan met when one exists, else a tombstone; a protector derived from an edge
 //! being deleted does not count; entries no deleted edge derives are untouched.
 
 use super::*;
@@ -32,7 +40,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use ferrosa_common::ClusteringComparator;
 use ferrosa_storage::external_sort::{ExternalSorter, SpillOrder, SpillRow};
-use ferrosa_storage::write_set_stage::{StagedWriteSet, WriteSetStage};
+use ferrosa_storage::write_set_stage::WriteSetStage;
 
 /// DETACH DELETE batches whose staged write-set spilled to disk.
 static SPILLED_BATCHES: AtomicU64 = AtomicU64::new(0);
@@ -192,14 +200,16 @@ impl SpillOrder<EntryRecord> for EntryOrder {
     }
 }
 
-/// Where a DETACH DELETE stages its batch and sorts its entry records, and how
-/// much of each it keeps resident. Holds the temp-dir reservations so they
-/// outlive the staged batch they back.
+/// Where a DETACH DELETE stages its batch and sorts its records, and how much
+/// of each it keeps resident. Holds the temp-dir reservations so they outlive
+/// the staged batch they back. The two sorters write run files with the same
+/// names, so each has its own directory.
 struct DetachSpill {
     _stage_dir: Option<ferrosa_storage::TempSortTableReservation>,
-    sort_dir: Option<ferrosa_storage::TempSortTableReservation>,
+    sort_dirs: Vec<ferrosa_storage::TempSortTableReservation>,
     stage: WriteSetStage,
     sorter: ExternalSorter<EntryRecord, EntryOrder>,
+    edge_sorter: ExternalSorter<EdgeRecord, EdgeOrder>,
 }
 
 /// Reserve one DETACH DELETE spill directory, failing loud if it cannot.
@@ -230,22 +240,22 @@ impl DetachSpill {
             let unused = std::env::temp_dir();
             return Ok(Self {
                 _stage_dir: None,
-                sort_dir: None,
+                sort_dirs: Vec::new(),
                 stage: WriteSetStage::with_threshold(&unused, u64::MAX),
-                sorter: ExternalSorter::new(unused, EntryOrder::new(), u64::MAX),
+                sorter: ExternalSorter::new(&unused, EntryOrder::new(), u64::MAX),
+                edge_sorter: ExternalSorter::new(unused, EdgeOrder, u64::MAX),
             });
         };
+        let threshold = config.spill_threshold_bytes;
         let stage_dir = reserve_spill_dir(reserver.as_ref(), "detach-delete-batch")?;
         let sort_dir = reserve_spill_dir(reserver.as_ref(), "detach-delete-entries")?;
+        let edge_dir = reserve_spill_dir(reserver.as_ref(), "detach-delete-edges")?;
         Ok(Self {
-            stage: WriteSetStage::with_threshold(stage_dir.path(), config.spill_threshold_bytes),
-            sorter: ExternalSorter::new(
-                sort_dir.path(),
-                EntryOrder::new(),
-                config.spill_threshold_bytes,
-            ),
+            stage: WriteSetStage::with_threshold(stage_dir.path(), threshold),
+            sorter: ExternalSorter::new(sort_dir.path(), EntryOrder::new(), threshold),
+            edge_sorter: ExternalSorter::new(edge_dir.path(), EdgeOrder, threshold),
             _stage_dir: Some(stage_dir),
-            sort_dir: Some(sort_dir),
+            sort_dirs: vec![sort_dir, edge_dir],
         })
     }
 
@@ -253,6 +263,11 @@ impl DetachSpill {
     /// sorted run on disk past the threshold; nothing accumulates here.
     fn record(&mut self, record: EntryRecord) -> Result<()> {
         self.sorter.push(record).map_err(GraphError::Storage)
+    }
+
+    /// Hand one incident edge row to the de-duplicating edge sorter.
+    fn record_edge(&mut self, record: EdgeRecord) -> Result<()> {
+        self.edge_sorter.push(record).map_err(GraphError::Storage)
     }
 
     /// Serialize one mutation into the staged batch.
@@ -264,170 +279,360 @@ impl DetachSpill {
     }
 }
 
-/// The staged batch, ready to commit, and the reservations backing it.
-pub(super) struct StagedDetach {
-    pub(super) batch: StagedWriteSet,
-    pub(super) edges_deleted: usize,
-    _spill: Option<ferrosa_storage::TempSortTableReservation>,
+/// One edge row a DETACH DELETE tombstones. Sorted and de-duplicated before it
+/// is staged: an edge between two deleted vertices in different scan groups is
+/// found once per group.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EdgeRecord {
+    keyspace: String,
+    table: String,
+    key: Vec<u8>,
+    clustering: Vec<u8>,
 }
 
-/// Build the whole DETACH DELETE batch for `target` without holding it in
-/// memory: edge tombstones, decided adjacency entries, then the vertex
-/// tombstone, staged in that order.
-pub(super) async fn stage_detach_delete(
-    write_path: &dyn GraphWrite,
-    schema: &Schema,
-    edges: &[ferrosa_schema::metadata::table::TableMetadata],
-    target: &VertexDeleteTarget<'_>,
-    timestamp: i64,
-    config: &GraphEngineConfig,
-) -> Result<StagedDetach> {
-    let mut spill = DetachSpill::new(config)?;
-    let mut buf = Vec::new();
-    let mut seq = 0usize;
-    let edges_deleted = stage_incident_edges(
-        write_path, schema, edges, target, timestamp, &mut spill, &mut buf, &mut seq,
-    )
-    .await?;
-    record_protectors(
-        write_path, schema, edges, target, timestamp, &mut spill, &mut seq,
-    )
-    .await?;
-    let DetachSpill {
-        _stage_dir: stage_dir,
-        sort_dir,
-        mut stage,
-        sorter,
-    } = spill;
-    stage_decided_entries(sorter, timestamp, &mut stage, &mut buf)?;
-    drop(sort_dir);
-    let vertex = tombstone_mutation(
-        &target.table.keyspace,
-        &target.table.table,
-        target.key,
-        Some(target.clustering.to_vec()),
-        timestamp,
-    );
-    buf.clear();
-    buf.resize(vertex.serialized_size(), 0);
-    vertex.serialize_into(&mut buf);
-    stage.append(&buf).map_err(GraphError::Storage)?;
-    let batch = stage.finish().map_err(GraphError::Storage)?;
-    if batch.spilled_to_disk() {
-        SPILLED_BATCHES.fetch_add(1, AtomicOrdering::Relaxed);
+impl SpillRow for EdgeRecord {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.keyspace.capacity()
+            + self.table.capacity()
+            + self.key.capacity()
+            + self.clustering.capacity()
     }
-    Ok(StagedDetach {
-        batch,
-        edges_deleted,
-        _spill: stage_dir,
-    })
 }
 
-/// Pass 1: stream every declared edge table; for each physical row incident to
-/// `target`, stage its tombstone and record the entries it derives as
-/// candidates. Returns the number of edges deleted.
-#[allow(clippy::too_many_arguments)]
-async fn stage_incident_edges(
-    write_path: &dyn GraphWrite,
-    schema: &Schema,
-    edges: &[ferrosa_schema::metadata::table::TableMetadata],
-    target: &VertexDeleteTarget<'_>,
+impl EdgeRecord {
+    fn same_row(&self, other: &EdgeRecord) -> bool {
+        self.keyspace == other.keyspace
+            && self.table == other.table
+            && self.key == other.key
+            && self.clustering == other.clustering
+    }
+}
+
+/// Byte order over the edge row's identity: it only has to group duplicates.
+#[derive(Clone)]
+struct EdgeOrder;
+
+impl SpillOrder<EdgeRecord> for EdgeOrder {
+    fn compare(&self, a: &EdgeRecord, b: &EdgeRecord) -> Ordering {
+        (&a.keyspace, &a.table, &a.key, &a.clustering).cmp(&(
+            &b.keyspace,
+            &b.table,
+            &b.key,
+            &b.clustering,
+        ))
+    }
+}
+
+/// How many vertices one pair of edge-table scans serves. A DETACH DELETE of
+/// `n` vertices scans every edge table `2 * ceil(n / TARGETS_PER_SCAN)` times
+/// instead of `2 * n` times (t_94d9dc03), and holds at most this many targets.
+pub(super) const TARGETS_PER_SCAN: usize = 1024;
+
+/// One vertex a DETACH DELETE removes: its exact physical row and the logical
+/// id its incident edges name.
+pub(super) struct DetachTarget {
+    pub(super) table: TableId,
+    pub(super) meta: ferrosa_schema::metadata::table::TableMetadata,
+    pub(super) key: DecoratedKey,
+    pub(super) clustering: Vec<u8>,
+    pub(super) logical_key: DecoratedKey,
+}
+
+impl DetachTarget {
+    fn as_delete_target(&self) -> VertexDeleteTarget<'_> {
+        VertexDeleteTarget {
+            table: &self.table,
+            meta: &self.meta,
+            key: &self.key,
+            clustering: &self.clustering,
+            logical_key: &self.logical_key,
+        }
+    }
+}
+
+/// The targets of one scan, indexed by logical id. Several physical vertices
+/// can share a logical id (one per scope); each candidate is confirmed exactly.
+#[derive(Default)]
+struct ScanGroup {
+    targets: Vec<DetachTarget>,
+    by_logical: HashMap<Vec<u8>, Vec<usize>>,
+}
+
+impl ScanGroup {
+    fn push(&mut self, target: DetachTarget) {
+        self.by_logical
+            .entry(target.logical_key.key.as_bytes().to_vec())
+            .or_default()
+            .push(self.targets.len());
+        self.targets.push(target);
+    }
+
+    fn len(&self) -> usize {
+        self.targets.len()
+    }
+
+    fn names(&self, logical_id: &[u8]) -> bool {
+        self.by_logical.contains_key(logical_id)
+    }
+
+    /// Whether the physical edge `row` is incident to one of these targets.
+    async fn incident(
+        &self,
+        write_path: &dyn GraphWrite,
+        schema: &Schema,
+        edge: &ferrosa_schema::metadata::table::TableMetadata,
+        partition: &ferrosa_sstable::types::Partition,
+        row: &Row,
+    ) -> Result<bool> {
+        for endpoint in ["graph.source", "graph.target"] {
+            let Some(column) = edge.extensions.get(endpoint) else {
+                continue;
+            };
+            let Some(id) =
+                extract_column_bytes_from_row(edge, partition.key.key.as_bytes(), row, column)
+            else {
+                continue;
+            };
+            let Some(candidates) = self.by_logical.get(id.as_ref()) else {
+                continue;
+            };
+            for &idx in candidates {
+                let target = self.targets[idx].as_delete_target();
+                if edge_is_incident(write_path, schema, &target, edge, partition, row).await? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// A DETACH DELETE of every vertex one statement matched, built as ONE atomic
+/// batch: nothing is written until [`DetachBatch::commit`], so a statement
+/// that fails or times out part way leaves no vertex deleted (t_94d9dc03).
+///
+/// Targets are grouped [`TARGETS_PER_SCAN`] at a time; each group costs one
+/// pass over every edge table for its incident edges and one for the live
+/// edges that protect shared adjacency entries. Entry records of every group
+/// go to one sorter and are decided once, at commit, so a protector edge that
+/// a later group deletes is recognised as deleted.
+pub(super) struct DetachBatch<'a> {
+    write_path: &'a dyn GraphWrite,
+    schema: &'a Schema,
+    edges: Vec<ferrosa_schema::metadata::table::TableMetadata>,
     timestamp: i64,
-    spill: &mut DetachSpill,
-    buf: &mut Vec<u8>,
-    seq: &mut usize,
+    spill: DetachSpill,
+    group: ScanGroup,
+    buf: Vec<u8>,
+    seq: usize,
+}
+
+impl<'a> DetachBatch<'a> {
+    pub(super) fn new(
+        write_path: &'a dyn GraphWrite,
+        schema: &'a Schema,
+        keyspace: &str,
+        timestamp: i64,
+        config: &GraphEngineConfig,
+    ) -> Result<Self> {
+        Ok(Self {
+            write_path,
+            schema,
+            edges: graph_edge_tables(schema, keyspace),
+            timestamp,
+            spill: DetachSpill::new(config)?,
+            group: ScanGroup::default(),
+            buf: Vec::new(),
+            seq: 0,
+        })
+    }
+
+    /// Add one vertex: stage its tombstone now, its edges with its group.
+    pub(super) async fn add(&mut self, target: DetachTarget) -> Result<()> {
+        let vertex = tombstone_mutation(
+            &target.table.keyspace,
+            &target.table.table,
+            &target.key,
+            Some(target.clustering.clone()),
+            self.timestamp,
+        );
+        self.spill.stage(&vertex, &mut self.buf)?;
+        self.group.push(target);
+        if self.group.len() >= TARGETS_PER_SCAN {
+            self.scan_group().await?;
+        }
+        Ok(())
+    }
+
+    async fn scan_group(&mut self) -> Result<()> {
+        if self.group.targets.is_empty() {
+            return Ok(());
+        }
+        let group = std::mem::take(&mut self.group);
+        self.stage_incident_edges(&group).await?;
+        self.record_protectors(&group).await?;
+        Ok(())
+    }
+
+    /// Stream every edge table; record each physical row incident to the
+    /// group as an edge to tombstone, and the entries it derives as candidates.
+    async fn stage_incident_edges(&mut self, group: &ScanGroup) -> Result<()> {
+        for edge in &self.edges {
+            let table = TableId::new(&edge.keyspace, &edge.name);
+            let mut partitions = self.write_path.range_read_stream_all(&table, 0).await?;
+            while let Some(partition) = partitions.next().await {
+                let partition = partition?;
+                if is_partition_dead(&partition) {
+                    continue;
+                }
+                for row in &partition.rows {
+                    if crate::adjacency::schema::row_is_deleted(row)
+                        || !group
+                            .incident(self.write_path, self.schema, edge, &partition, row)
+                            .await?
+                    {
+                        continue;
+                    }
+                    let source = EdgeSource {
+                        edge_table: edge.name.clone(),
+                        key: partition.key.key.as_bytes().to_vec(),
+                        clustering: row.clustering.clone(),
+                    };
+                    let derived = derive_adjacency_row_mutations(
+                        self.schema,
+                        &table,
+                        &partition.key,
+                        row,
+                        self.timestamp,
+                    );
+                    for entry in derived {
+                        let record =
+                            entry_record(&entry, &source, CANDIDATE, self.seq, Vec::new())?;
+                        self.spill.record(record)?;
+                    }
+                    self.seq += 1;
+                    self.spill.record_edge(EdgeRecord {
+                        keyspace: edge.keyspace.clone(),
+                        table: edge.name.clone(),
+                        key: source.key,
+                        clustering: source.clustering,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stream every edge table again and record, as protectors, the entries
+    /// each live row touching a group target's logical id derives at
+    /// `timestamp + 1`. Only such a row can derive a candidate entry: an entry
+    /// names both endpoints, and every candidate has a target as one of them.
+    async fn record_protectors(&mut self, group: &ScanGroup) -> Result<()> {
+        let restore_at = self.timestamp.saturating_add(1);
+        for edge in &self.edges {
+            let table = TableId::new(&edge.keyspace, &edge.name);
+            let mut partitions = self.write_path.range_read_stream_all(&table, 0).await?;
+            while let Some(partition) = partitions.next().await {
+                let partition = partition?;
+                if is_partition_dead(&partition) {
+                    continue;
+                }
+                for row in &partition.rows {
+                    if crate::adjacency::schema::row_is_deleted(row) {
+                        continue;
+                    }
+                    let entries = derive_adjacency_row_mutations(
+                        self.schema,
+                        &table,
+                        &partition.key,
+                        row,
+                        restore_at,
+                    );
+                    if !entries.iter().any(|e| group.names(e.key.key.as_bytes())) {
+                        continue;
+                    }
+                    let source = EdgeSource {
+                        edge_table: edge.name.clone(),
+                        key: partition.key.key.as_bytes().to_vec(),
+                        clustering: row.clustering.clone(),
+                    };
+                    for entry in entries {
+                        // The record owns its encoded entry: it may outlive
+                        // this loop in a sorted run on disk.
+                        let mut payload = vec![0u8; entry.serialized_size()];
+                        entry.serialize_into(&mut payload);
+                        let record = entry_record(&entry, &source, PROTECTOR, self.seq, payload)?;
+                        self.spill.record(record)?;
+                    }
+                    self.seq += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Scan the last group, stage the de-duplicated edge tombstones and the
+    /// decided adjacency entries, and commit everything as one atomic batch.
+    /// Returns the number of distinct edges deleted.
+    pub(super) async fn commit(mut self, strategy: &ReplicationStrategy) -> Result<usize> {
+        self.scan_group().await?;
+        let DetachSpill {
+            _stage_dir: stage_dir,
+            sort_dirs,
+            mut stage,
+            sorter,
+            edge_sorter,
+        } = self.spill;
+        let edges_deleted = stage_distinct_edges(edge_sorter, self.timestamp, &mut stage)?;
+        stage_decided_entries(sorter, self.timestamp, &mut stage, &mut self.buf)?;
+        drop(sort_dirs);
+        let batch = stage.finish().map_err(GraphError::Storage)?;
+        if batch.spilled_to_disk() {
+            SPILLED_BATCHES.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        self.write_path
+            .write_staged_batch(
+                batch,
+                graph_write_consistency(),
+                strategy.replication_factor(),
+            )
+            .await
+            .map_err(GraphError::Storage)?;
+        drop(stage_dir);
+        Ok(edges_deleted)
+    }
+}
+
+/// Stage one tombstone per distinct edge row; returns how many.
+fn stage_distinct_edges(
+    sorter: ExternalSorter<EdgeRecord, EdgeOrder>,
+    timestamp: i64,
+    stage: &mut WriteSetStage,
 ) -> Result<usize> {
-    let mut deleted = 0usize;
-    for edge in edges {
-        let table = TableId::new(&edge.keyspace, &edge.name);
-        let mut partitions = write_path.range_read_stream_all(&table, 0).await?;
-        while let Some(partition) = partitions.next().await {
-            let partition = partition?;
-            if is_partition_dead(&partition) {
-                continue;
-            }
-            for row in &partition.rows {
-                if crate::adjacency::schema::row_is_deleted(row)
-                    || !edge_is_incident(write_path, schema, target, edge, &partition, row).await?
-                {
-                    continue;
-                }
-                let source = EdgeSource {
-                    edge_table: edge.name.clone(),
-                    key: partition.key.key.as_bytes().to_vec(),
-                    clustering: row.clustering.clone(),
-                };
-                for entry in
-                    derive_adjacency_row_mutations(schema, &table, &partition.key, row, timestamp)
-                {
-                    spill.record(entry_record(&entry, &source, CANDIDATE, *seq, Vec::new())?)?;
-                }
-                *seq += 1;
-                let tombstone = tombstone_mutation(
-                    &edge.keyspace,
-                    &edge.name,
-                    &partition.key,
-                    Some(row.clustering.clone()),
-                    timestamp,
-                );
-                spill.stage(&tombstone, buf)?;
-                deleted += 1;
-            }
+    let mut previous: Option<EdgeRecord> = None;
+    let mut buf = Vec::new();
+    let mut staged = 0usize;
+    for record in sorter.finish().map_err(GraphError::Storage)? {
+        let record = record.map_err(GraphError::Storage)?;
+        if previous.as_ref().is_some_and(|p| p.same_row(&record)) {
+            continue;
         }
+        let tombstone = tombstone_mutation(
+            &record.keyspace,
+            &record.table,
+            &DecoratedKey::new(PartitionKey::new(record.key.clone())),
+            Some(record.clustering.clone()),
+            timestamp,
+        );
+        buf.clear();
+        buf.resize(tombstone.serialized_size(), 0);
+        tombstone.serialize_into(&mut buf);
+        stage.append(&buf).map_err(GraphError::Storage)?;
+        staged += 1;
+        previous = Some(record);
     }
-    Ok(deleted)
-}
-
-/// Pass 2: stream every declared edge table again and record, as protectors,
-/// the entries each live row touching `target`'s logical id derives at
-/// `timestamp + 1`. Only such a row can derive a candidate entry: an entry
-/// names both endpoints, and every candidate has the vertex as one of them.
-#[allow(clippy::too_many_arguments)]
-async fn record_protectors(
-    write_path: &dyn GraphWrite,
-    schema: &Schema,
-    edges: &[ferrosa_schema::metadata::table::TableMetadata],
-    target: &VertexDeleteTarget<'_>,
-    timestamp: i64,
-    spill: &mut DetachSpill,
-    seq: &mut usize,
-) -> Result<()> {
-    let vertex = target.logical_key.key.as_bytes();
-    let restore_at = timestamp.saturating_add(1);
-    for edge in edges {
-        let table = TableId::new(&edge.keyspace, &edge.name);
-        let mut partitions = write_path.range_read_stream_all(&table, 0).await?;
-        while let Some(partition) = partitions.next().await {
-            let partition = partition?;
-            if is_partition_dead(&partition) {
-                continue;
-            }
-            for row in &partition.rows {
-                if crate::adjacency::schema::row_is_deleted(row) {
-                    continue;
-                }
-                let entries =
-                    derive_adjacency_row_mutations(schema, &table, &partition.key, row, restore_at);
-                if !entries.iter().any(|e| e.key.key.as_bytes() == vertex) {
-                    continue;
-                }
-                let source = EdgeSource {
-                    edge_table: edge.name.clone(),
-                    key: partition.key.key.as_bytes().to_vec(),
-                    clustering: row.clustering.clone(),
-                };
-                for entry in entries {
-                    // The record owns its encoded entry: it may outlive this
-                    // loop in a sorted run on disk.
-                    let mut payload = vec![0u8; entry.serialized_size()];
-                    entry.serialize_into(&mut payload);
-                    spill.record(entry_record(&entry, &source, PROTECTOR, *seq, payload)?)?;
-                }
-                *seq += 1;
-            }
-        }
-    }
-    Ok(())
+    Ok(staged)
 }
 
 fn entry_record(
@@ -559,4 +764,29 @@ fn stage_decided_entries(
         done.stage(timestamp, stage, buf)?;
     }
     Ok(())
+}
+
+/// Resolve one matched vertex row to a [`DetachTarget`]; `None` when the row
+/// no longer exists (nothing of it is left to delete).
+pub(super) async fn detach_target(
+    write_path: &dyn GraphWrite,
+    schema: &Schema,
+    table: &TableId,
+    key: DecoratedKey,
+    clustering: Vec<u8>,
+) -> Result<Option<DetachTarget>> {
+    let meta = table_metadata_for(Some(schema), &table.keyspace, &table.table)
+        .ok_or_else(|| GraphError::Validation("DETACH DELETE vertex metadata is missing".into()))?;
+    let Some(logical_key) =
+        read_vertex_endpoint(write_path, &meta, table, &key, &clustering).await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(DetachTarget {
+        table: table.clone(),
+        meta,
+        key,
+        clustering,
+        logical_key,
+    }))
 }

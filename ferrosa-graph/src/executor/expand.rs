@@ -6175,12 +6175,11 @@ async fn scoped_vertex_has_incident_edges(
     Ok(false)
 }
 
-/// Delete exact physical edge/vertex rows in one atomic batch. Neither legacy
-/// edges nor a clustered vertex may be reconstructed from a logical UUID alone.
-///
-/// The batch is staged and committed through
-/// [`GraphWrite::write_staged_batch`], never held as a `Vec<Mutation>`; see
-/// [`detach_delete`] for how it is built in bounded memory.
+/// DETACH DELETE one vertex in one atomic batch: the single-vertex form of
+/// [`detach_delete::DetachBatch`], kept for the executor's unit tests. Neither
+/// legacy edges nor a clustered vertex may be reconstructed from a logical
+/// UUID alone.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn delete_with_adjacency(
     write_path: &dyn GraphWrite,
@@ -6196,40 +6195,21 @@ async fn delete_with_adjacency(
     let schema = schema.ok_or_else(|| {
         GraphError::Validation("DETACH DELETE requires vertex and edge schema metadata".into())
     })?;
-    let meta = table_metadata_for(Some(schema), &vertex_table.keyspace, &vertex_table.table)
-        .ok_or_else(|| GraphError::Validation("DETACH DELETE vertex metadata is missing".into()))?;
-    let Some(logical_key) = read_vertex_endpoint(
+    let Some(target) = detach_delete::detach_target(
         write_path,
-        &meta,
+        schema,
         vertex_table,
-        vertex_key,
-        vertex_clustering,
+        vertex_key.clone(),
+        vertex_clustering.to_vec(),
     )
     .await?
     else {
         return Ok(0);
     };
-    let target = VertexDeleteTarget {
-        table: vertex_table,
-        meta: &meta,
-        key: vertex_key,
-        clustering: vertex_clustering,
-        logical_key: &logical_key,
-    };
-    let edges = graph_edge_tables(schema, keyspace);
-    let staged =
-        detach_delete::stage_detach_delete(write_path, schema, &edges, &target, timestamp, config)
-            .await?;
-    let edges_deleted = staged.edges_deleted;
-    write_path
-        .write_staged_batch(
-            staged.batch,
-            graph_write_consistency(),
-            strategy.replication_factor(),
-        )
-        .await
-        .map_err(GraphError::Storage)?;
-    Ok(edges_deleted)
+    let mut batch =
+        detach_delete::DetachBatch::new(write_path, schema, keyspace, timestamp, config)?;
+    batch.add(target).await?;
+    batch.commit(strategy).await
 }
 
 /// Probe the adjacency index for any **live** incident edge of `vertex_key`
@@ -6417,6 +6397,10 @@ async fn execute_delete(
     let mut matched =
         crate::executor::spill::spill_run(&columns, checked, config, "graph_delete_match").await?;
 
+    // Every DETACH DELETE vertex of the statement goes into ONE batch,
+    // committed after the loop: all or nothing (t_94d9dc03).
+    let mut detach_batch: Option<detach_delete::DetachBatch<'_>> = None;
+
     // For each matched vertex in the specified variables, write a tombstone.
     while let Some(row_values) = matched.next().await {
         let row_values = row_values?;
@@ -6480,23 +6464,26 @@ async fn execute_delete(
                 };
 
                 if detach && !is_edge_table {
-                    // DETACH DELETE: cascade through the adjacency index,
-                    // tombstoning every incident edge (both directions) and its
-                    // adjacency entries together with the vertex, atomically
-                    // (URS-QEC-D01/D03/D07).
-                    let edges_deleted = delete_with_adjacency(
-                        write_path,
-                        keyspace,
-                        &key,
-                        &clustering,
-                        &table_id,
-                        timestamp,
-                        &strategy,
-                        schema,
-                        config,
+                    // DETACH DELETE: every incident edge (both directions)
+                    // and its adjacency entries go with the vertex, in the
+                    // statement's one atomic batch (URS-QEC-D01/D03/D07).
+                    let schema = schema.ok_or_else(|| {
+                        GraphError::Validation(
+                            "DETACH DELETE requires vertex and edge schema metadata".into(),
+                        )
+                    })?;
+                    let target = detach_delete::detach_target(
+                        write_path, schema, &table_id, key, clustering,
                     )
                     .await?;
-                    stats.edges_deleted += edges_deleted;
+                    if target.is_some() && detach_batch.is_none() {
+                        detach_batch = Some(detach_delete::DetachBatch::new(
+                            write_path, schema, keyspace, timestamp, config,
+                        )?);
+                    }
+                    if let (Some(target), Some(batch)) = (target, detach_batch.as_mut()) {
+                        batch.add(target).await?;
+                    }
                     stats.vertices_deleted += 1;
                     continue;
                 }
@@ -6546,6 +6533,9 @@ async fn execute_delete(
         }
     }
 
+    if let Some(batch) = detach_batch {
+        stats.edges_deleted += batch.commit(&strategy).await?;
+    }
     stats.execution_ms = start.elapsed().as_millis() as u64;
 
     Ok(GraphResult {
