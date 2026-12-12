@@ -295,7 +295,7 @@ pub fn scrub_sstable(
 }
 
 fn is_not_found(error: &ferrosa_common::Error) -> bool {
-    matches!(error, ferrosa_common::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+    matches!(error.kind(), ferrosa_common::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 // ---------------------------------------------------------------------------

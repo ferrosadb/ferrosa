@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use ferrosa_net::codec::{Lane, MsgType};
-use ferrosa_net::error::NetError;
+use ferrosa_net::error::{NetError, NetErrorKind};
 use ferrosa_net::message::Message;
 use ferrosa_net::pool::PriorityPool;
 use ferrosa_storage::CommitLogPosition;
@@ -60,9 +60,9 @@ async fn send_replay_mutation(
         // retried; anything the peer answers, and every other transport error,
         // decides the catch-up on the spot.
         match attempt {
-            Err(NetError::Reconnecting) => {
+            Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Reconnecting) => {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(NetError::Reconnecting);
+                    return Err(NetError::reconnecting());
                 };
                 tokio::time::sleep(REPLAY_LANE_RETRY_INTERVAL.min(remaining)).await;
             }

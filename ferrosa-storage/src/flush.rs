@@ -302,6 +302,8 @@ pub(crate) fn desired_flush_shards(
 ///
 /// This is the one copy the streaming path cannot avoid, so it is in one place
 /// and named: everything else writes straight through.
+// index sidecar writing during flush (background).
+#[allow(clippy::result_large_err)]
 fn visit_postings(
     source: &dyn crate::index::sidecar::SidecarSource,
     entries: &mut Vec<(IndexKey, RowPosition)>,
@@ -2953,6 +2955,8 @@ impl FlushTarget for FileFlushTarget {
     /// is logged and that index is served from an in-memory image of the same
     /// entries — correct, but heap-resident until the next restart rebuilds
     /// it, which the log line says.
+    // index sidecar writing during flush (background).
+    #[allow(clippy::result_large_err)]
     fn write_sidecars(
         &self,
         generation: u64,

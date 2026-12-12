@@ -22,6 +22,9 @@
 //!    TLS is covered by `server::tests::server_accepts_tls_connection`, which
 //!    runs this decoder over a rustls stream.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -841,10 +844,10 @@ fn an_unsupported_version_fails_the_same_way_and_ends_the_stream() {
     bad[0] = 0x06;
     wire.extend(bad);
     wire.extend(stream(mode, &[20]));
-    let expected = CqlError::ProtocolVersionMismatch {
+    let expected = CqlError::from(crate::error::CqlErrorKind::ProtocolVersionMismatch {
         requested: 0x06,
         supported: 0x05,
-    }
+    })
     .to_string();
     for cut in 1..wire.len() {
         let decoded = assert_decodes_the_same(mode, &wire, &[cut, wire.len()], false);

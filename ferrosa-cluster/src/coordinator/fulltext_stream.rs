@@ -29,6 +29,9 @@
 //! Last changed: Initial streaming fulltext producer (layer 4a of
 //! t_4ae47a9f).
 
+// fulltext-indexed queries only; FulltextConsumeError (28 B) conversion is tracked on t_89e82938.
+#![allow(clippy::result_large_err)]
+
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;

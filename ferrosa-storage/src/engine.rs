@@ -3815,13 +3815,15 @@ impl StorageEngine {
         if memtable_size >= self.config.memtable_backpressure_bytes {
             self.request_flush();
             crate::metrics::inc_write_admission_rejected("hard_memtable");
-            return Err(ferrosa_common::Error::Overloaded {
-                reason: format!(
+            return Err(ferrosa_common::Error::from(
+                ferrosa_common::ErrorKind::Overloaded {
+                    reason: format!(
                     "memtable backpressure threshold exceeded: size={memtable_size} threshold={}",
                     self.config.memtable_backpressure_bytes
                 ),
-                table: table_id.to_string(),
-            });
+                    table: table_id.to_string(),
+                },
+            ));
         }
         Ok(())
     }
@@ -3864,14 +3866,16 @@ impl StorageEngine {
             } else {
                 "hard_flush_lag"
             });
-            return Err(ferrosa_common::Error::Overloaded {
-                reason: if memtable_pressure >= 1.0 {
-                    format!("memtable pressure reached hard limit ({memtable_size} bytes)")
-                } else {
-                    "write-pump blocked rate reached hard limit".to_owned()
+            return Err(ferrosa_common::Error::from(
+                ferrosa_common::ErrorKind::Overloaded {
+                    reason: if memtable_pressure >= 1.0 {
+                        format!("memtable pressure reached hard limit ({memtable_size} bytes)")
+                    } else {
+                        "write-pump blocked rate reached hard limit".to_owned()
+                    },
+                    table: table_id.to_string(),
                 },
-                table: table_id.to_string(),
-            });
+            ));
         }
 
         if pressure < self.write_admission.soft_pressure {
@@ -3907,14 +3911,16 @@ impl StorageEngine {
             } else {
                 "hard_flush_lag"
             });
-            return Err(ferrosa_common::Error::Overloaded {
-                reason: if memtable_pressure >= 1.0 {
-                    format!("memtable pressure reached hard limit ({memtable_size} bytes)")
-                } else {
-                    "write-pump blocked rate reached hard limit".to_owned()
+            return Err(ferrosa_common::Error::from(
+                ferrosa_common::ErrorKind::Overloaded {
+                    reason: if memtable_pressure >= 1.0 {
+                        format!("memtable pressure reached hard limit ({memtable_size} bytes)")
+                    } else {
+                        "write-pump blocked rate reached hard limit".to_owned()
+                    },
+                    table: table_id.to_string(),
                 },
-                table: table_id.to_string(),
-            });
+            ));
         }
         Ok(())
     }
@@ -5574,9 +5580,20 @@ impl StorageEngine {
                 )
                 .map(|()| normalized)
             };
-            match normalized.and_then(|normalized| state.store.write(&mutation.key, normalized)) {
-                Ok(()) => {}
-                Err(ferrosa_common::Error::InvalidData(reason)) => {
+            let outcome =
+                normalized.and_then(|normalized| state.store.write(&mutation.key, normalized));
+            // A malformed row (InvalidData) is quarantined; any other failure
+            // retains the frame. The reason is copied out only on that path.
+            let malformed_reason = match &outcome {
+                Err(e) => match e.kind() {
+                    ferrosa_common::ErrorKind::InvalidData(reason) => Some(reason.clone()),
+                    _ => None,
+                },
+                Ok(()) => None,
+            };
+            match (outcome, malformed_reason) {
+                (Ok(()), _) => {}
+                (Err(_), Some(reason)) => {
                     // Set the live latch BEFORE attempting persistence. If
                     // persistence fails, callers retain the frame and return
                     // an error; even later valid writes cannot checkpoint it.
@@ -5619,7 +5636,7 @@ impl StorageEngine {
                         quarantined_in_partition += 1;
                     }
                 }
-                Err(e) => {
+                (Err(e), None) => {
                     state.recovery_incomplete.store(true, Ordering::Release);
                     if let Err(status_error) = recovery_status::record(data_dir, &table_id) {
                         first_error.get_or_insert(status_error);
@@ -5815,9 +5832,9 @@ impl StorageEngine {
     ) -> std::pin::Pin<
         Box<dyn futures::stream::Stream<Item = ferrosa_common::Result<Arc<Partition>>> + Send>,
     > {
-        let error = ferrosa_common::Error::NoSuchTable {
+        let error = ferrosa_common::Error::from(ferrosa_common::ErrorKind::NoSuchTable {
             table: table_id.to_string(),
-        };
+        });
         Box::pin(futures::stream::once(async move { Err(error) }))
     }
 
@@ -23313,7 +23330,7 @@ mod tests {
         let refused =
             refused.expect("the engine must refuse once past memtable_backpressure_bytes");
         assert!(
-            matches!(refused, ferrosa_common::Error::Overloaded { .. }),
+            matches!(refused.kind(), ferrosa_common::ErrorKind::Overloaded { .. }),
             "the refusal must be the typed, retryable overload: {refused}"
         );
         assert!(
@@ -23389,7 +23406,10 @@ mod tests {
             err.to_string().contains("memtable backpressure"),
             "write past memtable_backpressure_bytes must fail closed; got {err}"
         );
-        assert!(matches!(err, ferrosa_common::Error::Overloaded { .. }));
+        assert!(matches!(
+            err.kind(),
+            ferrosa_common::ErrorKind::Overloaded { .. }
+        ));
         assert_eq!(
             engine.sstable_count(&tid),
             0,

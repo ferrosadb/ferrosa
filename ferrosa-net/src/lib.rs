@@ -24,6 +24,8 @@ pub mod peer;
 pub mod pool;
 pub mod protocol;
 pub mod reconnect;
+#[cfg(test)]
+mod result_size_ratchets;
 pub mod rpc;
 pub mod skew;
 pub mod stream_router;

@@ -3,6 +3,9 @@
 //! Provides a [`JepsenCluster`] built on top of the Accord [`TestCluster`],
 //! adding nemesis control, history recording, and CQL client abstractions.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use ferrosa_cluster::accord::test_cluster::{TestCluster, TestMessage, TestMessagePayload};
 use ferrosa_common::accord::{Timestamp, TxnId, TxnPhase};
 use std::collections::{HashMap, HashSet};

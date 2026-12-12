@@ -12,6 +12,9 @@
 //! **types** (`messages`) — the pure, infra-free foundation (harness layer H1)
 //! that the connection state machine and SCRAM exchange build on.
 
+// ferrosa-postgres is the Postgres wire front end, off the CQL request path; its BackendMessage/EncodeError results (40-48 B) are tracked on t_89e82938.
+#![allow(clippy::result_large_err)]
+
 pub mod advisory;
 pub mod advisory_cluster;
 pub(crate) mod authz;

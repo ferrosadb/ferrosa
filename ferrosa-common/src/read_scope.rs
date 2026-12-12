@@ -540,7 +540,7 @@ pub fn violations_total() -> u64 {
 
 /// Whether `error` is the one [`refuse`] builds.
 pub fn is_refusal(error: &crate::Error) -> bool {
-    matches!(error, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    matches!(error.kind(), crate::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 #[cfg(test)]

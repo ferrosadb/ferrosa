@@ -60,6 +60,8 @@ impl AbstractState {
 
 /// Replay `trace` step-by-step, returning the final state on
 /// success or a [`RefinementError`] at the first illegal step.
+// simulation trace checker, test infrastructure.
+#[allow(clippy::result_large_err)]
 pub fn check_trace(trace: &Trace) -> Result<AbstractState, RefinementError> {
     let mut state = AbstractState::default();
     for (i, entry) in trace.entries.iter().enumerate() {

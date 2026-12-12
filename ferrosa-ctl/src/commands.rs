@@ -284,9 +284,11 @@ pub async fn run_auth_set_password(
     // Try the supplied/seed admin password first; on auth failure, prompt
     // once if we're allowed to (no env var was given).
     let mut executor =
-        match auth::LiveCqlExecutor::connect(addr, admin_user, &admin_choice.password).await {
+        match (auth::LiveCqlExecutor::connect(addr, admin_user, &admin_choice.password).await)
+            .map_err(ferrosa_cql::error::CqlError::into_kind)
+        {
             Ok(e) => e,
-            Err(ferrosa_cql::error::CqlError::BadCredentials)
+            Err(ferrosa_cql::error::CqlErrorKind::BadCredentials)
                 if admin_choice.may_retry_with_prompt =>
             {
                 let pw = auth::prompt_password("Admin password").map_err(|e| {

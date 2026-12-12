@@ -2766,7 +2766,7 @@ pub fn range_scan_compaction_resumes_total() -> u64 {
 
 /// A read that failed because a file is gone: the error a retired input gives.
 fn is_missing_file(error: &ferrosa_common::Error) -> bool {
-    matches!(error, ferrosa_common::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+    matches!(error.kind(), ferrosa_common::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether `later` no longer has some SSTable `earlier` had: compaction (or
@@ -4779,7 +4779,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// escape: a missing SSTable means missing rows, which reads as the rows
     /// not existing. So an SSTable that cannot be opened or read
     /// ([`Self::unreadable_sstable`], surfaced as a typed
-    /// [`ferrosa_common::Error::CorruptSstable`]) is retried against a freshly
+    /// [`ferrosa_common::ErrorKind::CorruptSstable`]) is retried against a freshly
     /// loaded view — the transient compaction window retires the input and the
     /// merged output serves the rows — and once the bound is exhausted the
     /// SSTable is quarantined for anti-entropy repair and the typed error is
@@ -4813,14 +4813,15 @@ impl<F: FlushTarget> TableStore<F> {
                 Ok(v) => return Ok(v),
                 Err(e) => e,
             };
-            let ferrosa_common::Error::CorruptSstable {
-                ref gen,
+            let ferrosa_common::ErrorKind::CorruptSstable {
+                gen,
                 min_token,
                 max_token,
-            } = err
+            } = err.kind()
             else {
                 return Err(err);
             };
+            let (min_token, max_token) = (*min_token, *max_token);
             if retries < MAX_VIEW_RETRIES && !delivered.get() {
                 retries += 1;
                 #[cfg(test)]
@@ -5757,7 +5758,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// last-write-wins across overlapping memtable/SSTable sources.
     ///
     /// An SSTable covering the partition that cannot be opened or read fails
-    /// the visit (typed [`ferrosa_common::Error::CorruptSstable`]); a window
+    /// the visit (typed [`ferrosa_common::ErrorKind::CorruptSstable`]); a window
     /// recomputed from a subset of its sources would be silently wrong.
     pub fn visit_time_series_window_rows<Cb>(
         &self,
@@ -6484,6 +6485,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// Flush one sealed memtable to its own SSTable, with sidecars for
     /// `target_catalog`, and take it out of `flushing` in the view change
     /// that installs that SSTable.
+    // index sidecar merge during compaction and flush (background).
+    #[allow(clippy::result_large_err)]
     fn flush_sealed(
         &self,
         sealed: &Arc<SealedMemtable>,
@@ -8830,7 +8833,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// stay on the hot path.
     ///
     /// An SSTable in the view that cannot be opened or read fails the walk
-    /// (typed [`ferrosa_common::Error::CorruptSstable`]) rather than hashing a
+    /// (typed [`ferrosa_common::ErrorKind::CorruptSstable`]) rather than hashing a
     /// partial range. Open-stage failures retry against a fresh view before
     /// any callback has run; once `cb` has been invoked a failure is final,
     /// since a retry would deliver partitions twice.
@@ -9418,7 +9421,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// order, merged across the memtables and every SSTable, each trimmed to
     /// `row_limit` rows when `row_limit > 0`. The caller's `limit` is the only
     /// bound. An SSTable in the view that cannot be opened or read fails the
-    /// read (typed [`ferrosa_common::Error::CorruptSstable`]) after the
+    /// read (typed [`ferrosa_common::ErrorKind::CorruptSstable`]) after the
     /// fresh-view retry bound; it never returns fewer rows as `Ok`.
     pub fn read_range_limited_rows(
         &self,
@@ -9858,15 +9861,17 @@ impl<F: FlushTarget> TableStore<F> {
             return Ok(());
         }
         let schema = self.schema.load();
-        Err(ferrosa_common::Error::Overloaded {
-            reason: format!(
-                "vector index {index_name} is being rebuilt for {} generation(s) (e.g. {}); \
+        Err(ferrosa_common::Error::from(
+            ferrosa_common::ErrorKind::Overloaded {
+                reason: format!(
+                    "vector index {index_name} is being rebuilt for {} generation(s) (e.g. {}); \
                  ANN would miss their rows, retry shortly",
-                pending.len(),
-                pending[0]
-            ),
-            table: format!("{}.{}", schema.keyspace, schema.table),
-        })
+                    pending.len(),
+                    pending[0]
+                ),
+                table: format!("{}.{}", schema.keyspace, schema.table),
+            },
+        ))
     }
 
     /// Delete every vector sidecar of `index_name` (global, scoped and
@@ -11877,6 +11882,8 @@ impl<F: FlushTarget> TableStore<F> {
     ///
     /// Returns an error rather than a partial map: a compaction swapped in
     /// without an input's postings would leave that index short.
+    // index sidecar merge during compaction and flush (background).
+    #[allow(clippy::result_large_err)]
     pub(crate) fn merge_sidecars_for_compaction(
         &self,
         input_ids: &[(String, std::path::PathBuf)],
@@ -12527,6 +12534,8 @@ fn segmented_partition_needs_replay(
 
 #[cfg(test)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
 
     use crate::flush::InMemoryFlushTarget;

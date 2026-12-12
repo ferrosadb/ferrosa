@@ -6,6 +6,9 @@
 //! the old value of every target column. `specs/lean4/Ferrosa/Sql/Dml.lean` is why
 //! writing those rows by key is the declarative statement.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 
 use ferrosa_sql::types::{Column, ColumnType, RelSchema, Row, Value};

@@ -228,8 +228,8 @@ async fn a_refused_drop_on_the_applying_node_surfaces_and_never_resurrects() {
         // same-name re-create below.
         assert!(
             matches!(
-                &refusal,
-                ferrosa_cluster::ClusterError::Internal(reason)
+                refusal.kind(),
+                ferrosa_cluster::error::ClusterErrorKind::Internal(reason)
                     if reason.contains("refused on the applying node")
                         && reason.contains("unregister_table")
             ),

@@ -221,7 +221,10 @@ fn jsonb_in_a_partition_key_is_still_refused_in_every_mode() {
             .create_table_internal(bad)
             .expect_err("jsonb in a partition key is refused in every mode");
         assert!(
-            matches!(e, SchemaError::JsonbInKey { .. }),
+            matches!(
+                e.kind(),
+                ferrosa_schema::error::SchemaErrorKind::JsonbInKey { .. }
+            ),
             "{mode}: expected JsonbInKey, got {e:?}"
         );
     }
@@ -243,7 +246,10 @@ fn jsonb_in_forbidden_nestings_is_still_refused_in_every_mode() {
                 .create_table_internal(table(name, ty))
                 .expect_err("a forbidden nesting is refused");
             assert!(
-                matches!(e, SchemaError::JsonbNesting { .. }),
+                matches!(
+                    e.kind(),
+                    ferrosa_schema::error::SchemaErrorKind::JsonbNesting { .. }
+                ),
                 "{mode}: expected JsonbNesting for {ty}, got {e:?}"
             );
         }

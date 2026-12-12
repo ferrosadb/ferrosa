@@ -481,7 +481,7 @@ fn quarantined_sstable_fails_the_read_even_if_skippable() {
         .read_limited_rows(&k, 1)
         .expect_err("a quarantined generation over the key must fail the read");
     assert!(
-        matches!(&err, ferrosa_common::Error::CorruptSstable { gen, .. } if *gen == old[0]),
+        matches!(err.kind(), ferrosa_common::ErrorKind::CorruptSstable { gen, .. } if *gen == old[0]),
         "{err:?}"
     );
 }
@@ -518,7 +518,7 @@ fn unreadable_sstable_fails_the_read_only_when_it_must_be_read() {
         .read_limited_rows(&k, 1)
         .expect_err("an unreadable SSTable that must be read fails the read");
     assert!(
-        matches!(&err, ferrosa_common::Error::CorruptSstable { gen, .. } if gen == "no-such-generation"),
+        matches!(err.kind(), ferrosa_common::ErrorKind::CorruptSstable { gen, .. } if gen == "no-such-generation"),
         "{err:?}"
     );
 }

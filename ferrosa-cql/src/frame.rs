@@ -528,10 +528,12 @@ impl Decoder for CqlCodec {
             let version_byte = src[0];
             if (0x06..=0x7F).contains(&version_byte) {
                 src.clear();
-                return Err(CqlError::ProtocolVersionMismatch {
-                    requested: version_byte,
-                    supported: 0x05,
-                });
+                return Err(CqlError::from(
+                    crate::error::CqlErrorKind::ProtocolVersionMismatch {
+                        requested: version_byte,
+                        supported: 0x05,
+                    },
+                ));
             }
         }
 
@@ -1624,8 +1626,8 @@ mod tests {
         let err = result.unwrap_err();
         assert!(
             matches!(
-                err,
-                CqlError::ProtocolVersionMismatch {
+                err.kind(),
+                crate::error::CqlErrorKind::ProtocolVersionMismatch {
                     requested: 6,
                     supported: 5
                 }

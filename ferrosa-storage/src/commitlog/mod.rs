@@ -2908,8 +2908,9 @@ mod tests {
         // The client-write gate is unchanged: an ordinary append is refused.
         assert!(
             matches!(
-                cl.append(&mutation_for_table("ks", "client")),
-                Err(ferrosa_common::Error::CommitLogNotDurable { .. })
+                cl.append(&mutation_for_table("ks", "client"))
+                    .map_err(ferrosa_common::Error::into_kind),
+                Err(ferrosa_common::ErrorKind::CommitLogNotDurable { .. })
             ),
             "an acknowledged write must still be refused while the sync thread is dead"
         );
@@ -3941,8 +3942,8 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        match append("while_dead", &mut acked) {
-            Err(ferrosa_common::Error::CommitLogNotDurable { reason }) => {
+        match append("while_dead", &mut acked).map_err(ferrosa_common::Error::into_kind) {
+            Err(ferrosa_common::ErrorKind::CommitLogNotDurable { reason }) => {
                 assert!(reason.contains("sync thread died"), "{reason}")
             }
             other => panic!("a dead sync thread must refuse the write, got {other:?}"),
@@ -4265,8 +4266,9 @@ mod tests {
         age_one_write_past_the_deadline(&cl);
         assert!(
             matches!(
-                cl.append(&simple_mutation()),
-                Err(ferrosa_common::Error::CommitLogNotDurable { .. })
+                cl.append(&simple_mutation())
+                    .map_err(ferrosa_common::Error::into_kind),
+                Err(ferrosa_common::ErrorKind::CommitLogNotDurable { .. })
             ),
             "the premise: a stalled log refuses"
         );

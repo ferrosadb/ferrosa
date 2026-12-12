@@ -475,6 +475,8 @@ pub fn parse_scan_window(value: Option<&str>) -> std::result::Result<usize, Stri
 
 #[cfg(test)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
     use proptest::prelude::*;
     use std::sync::atomic::{AtomicU64, Ordering};

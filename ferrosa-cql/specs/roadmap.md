@@ -15,9 +15,17 @@ real backlog is structural and security-shaped.
 - **Smaller errors on the request path (2026-12-11).** `CqlError` 104 → 32
   bytes (large payloads boxed), `SchemaError` 104 → 56, `RowDecodeError`
   104 → 8; wire codes/messages pinned by `tests/error_wire_golden.rs`, sizes
-  by `*_is_small` tests and the workspace `large-error-threshold`. Open: the
-  16-byte boxed-newtype step for `CqlError`, `SchemaError`, `ClusterError`,
-  `ferrosa_common::Error` and `NetError` (forge task t_6e068600).
+  by `*_is_small` tests and the workspace `large-error-threshold`.
+- **Boxed-newtype errors (2026-12-12, t_6e068600).** `CqlError`,
+  `SchemaError`, `ClusterError`, `ferrosa_common::Error` and `NetError` are
+  each `struct E(Box<EKind>)`: 8 bytes, with `Result<(), E>` 8 bytes and
+  `Result<u64 | bool | Arc<_>, E>` at most 16, so they return in registers.
+  `large-error-threshold` is 25 (String-sized errors still pass; the
+  `result_size_ratchets.rs` modules in cql, cluster, storage and net hold
+  the 16-byte line, and t_89e82938 tracks converting String errors). Wire bytes and Display text are unchanged
+  (goldens). Open: hot-path functions whose Ok type alone exceeds 16 bytes
+  (`RouteResult` 56, `Option<Partition>` 152, `Message` 192) still return
+  through memory; see the census on t_6e068600.
 - **Per-request task size (2026-12-11, t_7cba4b23).** The task spawned per
   request is the size of its largest state whatever the request does, and a
   spawn copies and touches all of it. It was 13984 B, set by the general

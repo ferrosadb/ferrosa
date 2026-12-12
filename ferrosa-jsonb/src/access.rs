@@ -6,6 +6,9 @@
 //! of returning from inside the loop, which keeps every function inside the subset the
 //! Lean extraction translates.
 
+// jsonb path access for jsonb columns only; tracked on t_89e82938.
+#![allow(clippy::result_large_err)]
+
 use crate::copy::copy_value;
 use crate::error::JsonbError;
 use crate::limits::Limits;

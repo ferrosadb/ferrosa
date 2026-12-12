@@ -367,7 +367,12 @@ where
         })
         .await
         .await
-        .unwrap_or(Err(ferrosa_schema::SchemaError::AuthenticationFailed))
+        .unwrap_or_else(|join_error| {
+            // The blocking auth job did not finish (panicked or was dropped).
+            // The client sees bad credentials; the cause is logged here.
+            tracing::error!(error = ?join_error, "authentication job failed to complete");
+            Err(ferrosa_schema::SchemaError::authentication_failed())
+        })
 }
 
 /// Connection phase state machine (M7).
@@ -533,16 +538,16 @@ pub(crate) async fn handle_connection<S>(
             }
             // M11: idle timeout — drop connection if no frame arrives within IDLE_TIMEOUT.
             result = timeout(IDLE_TIMEOUT, framed.next()), if can_read_input => {
-                match result {
+                match result.map(|next| next.map(|decoded| decoded.map_err(CqlError::into_kind))) {
                     Ok(Some(Ok(frame))) => FrameOrPush::ClientFrame(frame),
-                    Ok(Some(Err(CqlError::ProtocolVersionMismatch { requested, supported }))) => {
+                    Ok(Some(Err(crate::error::CqlErrorKind::ProtocolVersionMismatch { requested, supported }))) => {
                         warn!(
                             "protocol version mismatch from {peer}: \
                              requested v{requested}, max supported v{supported}"
                         );
                         // Send an ERROR response using v4 framing so the
                         // driver knows to fall back to a lower version.
-                        let err = CqlError::ProtocolVersionMismatch { requested, supported };
+                        let err = CqlError::from(crate::error::CqlErrorKind::ProtocolVersionMismatch { requested, supported });
                         let body = err.encode_body();
                         let resp = CqlFrame {
                             header: FrameHeader {
@@ -1728,7 +1733,7 @@ async fn handle_auth_response(
     let mut cursor = &body[..];
     let payload_len = cursor.get_i32();
     if payload_len < 0 || cursor.remaining() < payload_len as usize {
-        let err = CqlError::BadCredentials;
+        let err = CqlError::bad_credentials();
         return increment_auth_attempts_and_reply(phase, err);
     }
 
@@ -1737,7 +1742,7 @@ async fn handle_auth_response(
     let (username, password) = match parse_sasl_plain(payload) {
         Ok(creds) => creds,
         Err(_) => {
-            let err = CqlError::BadCredentials;
+            let err = CqlError::bad_credentials();
             return increment_auth_attempts_and_reply(phase, err);
         }
     };
@@ -1768,9 +1773,11 @@ async fn handle_auth_response(
 /// the ALTER as not applied (DT-101). Every other refusal stays "bad
 /// credentials", which names neither the role's existence nor its hash.
 fn login_refusal(error: &ferrosa_schema::SchemaError) -> CqlError {
-    match error {
-        ferrosa_schema::SchemaError::AuthenticationThrottled => CqlError::AuthenticationThrottled,
-        _ => CqlError::BadCredentials,
+    match error.kind() {
+        ferrosa_schema::error::SchemaErrorKind::AuthenticationThrottled => {
+            CqlError::authentication_throttled()
+        }
+        _ => CqlError::bad_credentials(),
     }
 }
 
@@ -3959,7 +3966,10 @@ mod tests {
         ] {
             let err = consensus_gate_error(false, opcode)
                 .unwrap_or_else(|| panic!("{opcode:?} must fail after consensus stops"));
-            assert!(matches!(err, CqlError::Overloaded(_)));
+            assert!(matches!(
+                err.kind(),
+                crate::error::CqlErrorKind::Overloaded(_)
+            ));
         }
 
         assert!(consensus_gate_error(false, Opcode::Options).is_none());
@@ -4431,8 +4441,8 @@ mod tests {
         let result =
             authenticate_off_runtime(schema, "ferrosa_admin".into(), "wrong-password".into()).await;
         assert!(matches!(
-            result,
-            Err(ferrosa_schema::SchemaError::AuthenticationFailed)
+            result.as_ref().map_err(ferrosa_schema::SchemaError::kind),
+            Err(ferrosa_schema::error::SchemaErrorKind::AuthenticationFailed)
         ));
     }
 
@@ -4708,7 +4718,7 @@ mod tests {
 
         let error = substitute_bound_values(&plan, &payload, 4).unwrap_err();
         assert!(
-            matches!(error, CqlError::Invalid(ref message) if message.contains("missing prepared SELECT LIMIT")),
+            matches!(error.kind(), crate::error::CqlErrorKind::Invalid(ref message) if message.contains("missing prepared SELECT LIMIT")),
             "missing LIMIT must fail before routing, got {error:?}"
         );
     }
@@ -4725,7 +4735,7 @@ mod tests {
 
         let error = substitute_bound_values(&plan, &payload, 4).unwrap_err();
         assert!(
-            matches!(error, CqlError::Invalid(ref message) if message.contains("must be an integer")),
+            matches!(error.kind(), crate::error::CqlErrorKind::Invalid(ref message) if message.contains("must be an integer")),
             "NULL LIMIT must fail before routing, got {error:?}"
         );
     }
@@ -4741,7 +4751,7 @@ mod tests {
 
         let error = substitute_bound_values(&plan, &payload, 4).unwrap_err();
         assert!(
-            matches!(error, CqlError::Invalid(ref message) if message.contains("must be positive")),
+            matches!(error.kind(), crate::error::CqlErrorKind::Invalid(ref message) if message.contains("must be positive")),
             "zero LIMIT must fail before routing, got {error:?}"
         );
     }
@@ -4756,7 +4766,7 @@ mod tests {
 
         let error = substitute_bound_values(&plan, &payload, 4).unwrap_err();
         assert!(
-            matches!(error, CqlError::Invalid(ref message) if message.contains("must be an integer")),
+            matches!(error.kind(), crate::error::CqlErrorKind::Invalid(ref message) if message.contains("must be an integer")),
             "malformed LIMIT must fail before routing, got {error:?}"
         );
     }
@@ -5635,7 +5645,7 @@ mod login_refusal_tests {
     /// authentication error code drivers already handle.
     #[test]
     fn a_throttled_login_is_not_reported_as_bad_credentials() {
-        let err = login_refusal(&ferrosa_schema::SchemaError::AuthenticationThrottled);
+        let err = login_refusal(&ferrosa_schema::SchemaError::authentication_throttled());
         assert_eq!(err.error_code(), 0x0100);
         let text = err.to_string();
         assert!(text.contains("throttled"), "{text}");
@@ -5645,7 +5655,7 @@ mod login_refusal_tests {
     /// Negative control: a wrong password stays "bad credentials".
     #[test]
     fn a_wrong_password_is_still_bad_credentials() {
-        let err = login_refusal(&ferrosa_schema::SchemaError::AuthenticationFailed);
+        let err = login_refusal(&ferrosa_schema::SchemaError::authentication_failed());
         assert_eq!(err.to_string(), "bad credentials");
     }
 }

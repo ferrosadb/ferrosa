@@ -292,6 +292,8 @@ impl CqlValue {
 /// Compact canonical JSON text of a jsonb value (D6), for text-producing paths
 /// such as `toJson`. Nothing is truncated: a failure is an error, never a
 /// shortened string.
+// jsonb text rendering; PrintError is ferrosa-jsonb's, tracked under t_6e068600.
+#[allow(clippy::result_large_err)]
 pub fn jsonb_canonical_text(
     j: &ferrosa_jsonb::JsonbValue,
 ) -> Result<String, ferrosa_jsonb::PrintError> {

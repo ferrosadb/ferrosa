@@ -48,7 +48,11 @@ ordering — the top FMEA risk for the SQL front-end — so it lives here once.
   Its fields sit behind one `Box`, so the per-row `Result<_, RowDecodeError>`
   is pointer-sized (was 104 bytes); `row_decode_error_is_small` pins it.
 - **`RowBridgeError`** — a minimal stand-in error; `ferrosa-cql` provides
-  `From<RowBridgeError> for CqlError` at its re-export boundary.
+  `From<RowBridgeError> for CqlError` at its re-export boundary. It is one
+  pointer (a boxed message plus optional `JsonbFault`; was 56 B), read through
+  `message()` / `jsonb_fault()`. `AssembleError` is likewise
+  `AssembleError(Box<AssembleErrorInfo>)` with `Deref` to the info (was 56 B),
+  so decode `Result`s stay within the 16-byte register return (t_6e068600).
 
 ## How it works
 

@@ -13,6 +13,9 @@
 //! > EVERY row via spill — it never truncates, never refuses, and its peak
 //! > resident row count stays far below the row count it processed.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 
 use ferrosa_sql::exec::{

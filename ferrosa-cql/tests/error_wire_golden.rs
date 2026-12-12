@@ -98,7 +98,7 @@ fn golden_string_variants() {
 
 #[test]
 fn golden_unit_and_small_variants() {
-    assert_body(&CqlError::BadCredentials, 0x0100, "bad credentials", &[]);
+    assert_body(&CqlError::bad_credentials(), 0x0100, "bad credentials", &[]);
 
     let mut id = [0u8; 16];
     for (i, b) in id.iter_mut().enumerate() {
@@ -114,10 +114,10 @@ fn golden_unit_and_small_variants() {
     );
 
     assert_body(
-        &CqlError::ProtocolVersionMismatch {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::ProtocolVersionMismatch {
             requested: 6,
             supported: 5,
-        },
+        }),
         0x000A,
         "Invalid or unsupported protocol version (6); the lowest supported version is 3 \
          and the greatest is 5",
@@ -125,9 +125,9 @@ fn golden_unit_and_small_variants() {
     );
 
     assert_body(
-        &CqlError::ConditionalUnsupported {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::ConditionalUnsupported {
             scope: "a BEGIN TRANSACTION block",
-        },
+        }),
         0x2200,
         "IF conditions are not supported in a BEGIN TRANSACTION block: the statement was \
          rejected and nothing was written (issue the conditional statement on its own \
@@ -139,11 +139,11 @@ fn golden_unit_and_small_variants() {
 #[test]
 fn golden_availability_and_timeout_variants() {
     assert_body(
-        &CqlError::Unavailable {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::Unavailable {
             consistency: ConsistencyLevel::Quorum,
             required: 2,
             alive: 1,
-        },
+        }),
         0x1000,
         "unavailable: CL=QUORUM, required=2, alive=1",
         &cl_counts(ConsistencyLevel::Quorum, 2, 1),
@@ -161,12 +161,12 @@ fn golden_availability_and_timeout_variants() {
     let mut trailer = cl_counts(ConsistencyLevel::All, 2, 3);
     trailer.push(1);
     assert_body(
-        &CqlError::ReadTimeout {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::ReadTimeout {
             consistency: ConsistencyLevel::All,
             received: 2,
             required: 3,
             data_present: true,
-        },
+        }),
         0x1200,
         "read timeout: CL=ALL, received=2, required=3, data_present=true",
         &trailer,
@@ -175,11 +175,11 @@ fn golden_availability_and_timeout_variants() {
     // Counts past i32::MAX saturate on the wire but print in full.
     let huge = usize::MAX;
     assert_body(
-        &CqlError::Unavailable {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::Unavailable {
             consistency: ConsistencyLevel::One,
             required: huge,
             alive: 0,
-        },
+        }),
         0x1000,
         &format!("unavailable: CL=ONE, required={huge}, alive=0"),
         &cl_counts(ConsistencyLevel::One, i32::MAX, 0),
@@ -188,10 +188,10 @@ fn golden_availability_and_timeout_variants() {
     let mut trailer = cl_counts(ConsistencyLevel::Serial, 0, 0);
     trailer.extend_from_slice(&cql_string("CAS"));
     assert_body(
-        &CqlError::TransactionTimeout {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::TransactionTimeout {
             timeout_ms: 1000,
             elapsed_ms: 1200,
-        },
+        }),
         0x1100,
         "transaction timed out and was aborted: budget=1000ms, elapsed=1200ms; nothing \
          was persisted",
@@ -280,22 +280,26 @@ fn golden_schema_error_mapping() {
             0x2200,
             "role not found: r",
         ),
-        (SchemaError::AuthenticationFailed, 0x0100, "bad credentials"),
+        (
+            SchemaError::authentication_failed(),
+            0x0100,
+            "bad credentials",
+        ),
         // DT-101 (main 03d1acd0f): same 0x0100 code as bad credentials, but a
         // throttled login says it was throttled.
         (
-            SchemaError::AuthenticationThrottled,
+            SchemaError::authentication_throttled(),
             0x0100,
             "authentication throttled: too many failed logins for this role, so this \
              attempt was not checked; retry after the lockout expires, or change the \
              role's password, which clears it",
         ),
         (
-            SchemaError::PermissionDenied {
+            SchemaError::from(ferrosa_schema::error::SchemaErrorKind::PermissionDenied {
                 role: "bob".into(),
                 permission: Permission::Select,
                 resource: Box::new(Resource::AllKeyspaces),
-            },
+            }),
             0x2100,
             "unauthorized: bob lacks SELECT on ALL KEYSPACES",
         ),
@@ -305,9 +309,9 @@ fn golden_schema_error_mapping() {
             "cannot modify system keyspace: system",
         ),
         (
-            SchemaError::PasswordTooWeak {
+            SchemaError::from(ferrosa_schema::error::SchemaErrorKind::PasswordTooWeak {
                 violations: vec!["too short".into(), "no digit".into()],
-            },
+            }),
             0x2200,
             "password too weak: too short, no digit",
         ),
@@ -341,41 +345,41 @@ fn golden_storage_and_cluster_error_mapping() {
 
     let cases: Vec<(CqlError, u32, &str)> = vec![
         (
-            StorageError::Overloaded {
+            StorageError::from(ferrosa_common::ErrorKind::Overloaded {
                 reason: "hard memtable pressure".into(),
                 table: "ks.t".into(),
-            }
+            })
             .into(),
             0x1001,
             "table=ks.t reason=hard memtable pressure",
         ),
         (
-            StorageError::ReadTimeout {
+            StorageError::from(ferrosa_common::ErrorKind::ReadTimeout {
                 consistency: "LOCAL_QUORUM".into(),
                 received: 1,
                 required: 2,
                 data_present: false,
-            }
+            })
             .into(),
             0x1200,
             "read timeout: CL=LOCAL_QUORUM, received=1, required=2, data_present=false",
         ),
         (
-            StorageError::WriteTimeout {
+            StorageError::from(ferrosa_common::ErrorKind::WriteTimeout {
                 consistency: "QUORUM".into(),
                 received: 1,
                 required: 2,
-            }
+            })
             .into(),
             0x1100,
             "write timeout: CL=QUORUM, received=1, required=2",
         ),
         (
-            StorageError::Unavailable {
+            StorageError::from(ferrosa_common::ErrorKind::Unavailable {
                 consistency: "ALL".into(),
                 required: 3,
                 alive: 2,
-            }
+            })
             .into(),
             0x1000,
             "unavailable: CL=ALL, required=3, alive=2",
@@ -396,51 +400,51 @@ fn golden_storage_and_cluster_error_mapping() {
             "queue full",
         ),
         (
-            ClusterError::Unavailable {
+            ClusterError::from(ferrosa_cluster::error::ClusterErrorKind::Unavailable {
                 consistency: "QUORUM".into(),
                 required: 2,
                 alive: 1,
-            }
+            })
             .into(),
             0x1000,
             "unavailable: CL=QUORUM, required=2, alive=1",
         ),
         (
-            ClusterError::WriteTimeout {
+            ClusterError::from(ferrosa_cluster::error::ClusterErrorKind::WriteTimeout {
                 consistency: "ONE".into(),
                 received: 0,
                 required: 1,
-            }
+            })
             .into(),
             0x1100,
             "write timeout: CL=ONE, received=0, required=1",
         ),
         (
-            ClusterError::ReadTimeout {
+            ClusterError::from(ferrosa_cluster::error::ClusterErrorKind::ReadTimeout {
                 consistency: "TWO".into(),
                 received: 1,
                 required: 2,
                 data_present: true,
-            }
+            })
             .into(),
             0x1200,
             "read timeout: CL=TWO, received=1, required=2, data_present=true",
         ),
         (
-            ClusterError::Storage(StorageError::Unavailable {
+            ClusterError::Storage(StorageError::from(ferrosa_common::ErrorKind::Unavailable {
                 consistency: "THREE".into(),
                 required: 3,
                 alive: 1,
-            })
+            }))
             .into(),
             0x1000,
             "unavailable: CL=THREE, required=3, alive=1",
         ),
         (
-            ClusterError::Storage(StorageError::Overloaded {
+            ClusterError::Storage(StorageError::from(ferrosa_common::ErrorKind::Overloaded {
                 reason: "r".into(),
                 table: "ks.t".into(),
-            })
+            }))
             .into(),
             0x1001,
             "table=ks.t reason=r",
@@ -451,7 +455,10 @@ fn golden_storage_and_cluster_error_mapping() {
             "server error: cluster error: internal: oops",
         ),
         (
-            ClusterError::NotLeader { leader_id: Some(3) }.into(),
+            ClusterError::from(ferrosa_cluster::error::ClusterErrorKind::NotLeader {
+                leader_id: Some(3),
+            })
+            .into(),
             0x0000,
             "server error: cluster error: not Raft leader; forward to node 3",
         ),

@@ -146,6 +146,7 @@ pub(crate) mod test_io {
         }
 
         /// Bytes accepted by `poll_write` so far.
+        #[cfg_attr(not(feature = "bench-support"), allow(dead_code))] // bench_support only
         pub(crate) fn bytes_len(&self) -> usize {
             self.0.bytes.load(Ordering::SeqCst)
         }
@@ -262,7 +263,7 @@ mod tests {
     use super::*;
     use crate::codec::{FrameHeader, Lane, MsgType};
     use crate::config::NetConfig;
-    use crate::error::NetError;
+    use crate::error::NetErrorKind;
     use crate::handshake::accept_handshake;
     use crate::message::Message;
     use crate::rpc::client::{BandwidthMetrics, RpcClient};
@@ -559,7 +560,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let failed = client.send_with_timeout(ping(1), Lane::Data, timeout).await;
         assert!(
-            matches!(&failed, Err(NetError::Protocol(reason)) if reason.contains("connection closed")),
+            matches!(&failed, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Protocol(reason) if reason.contains("connection closed"))),
             "got {failed:?}"
         );
         assert!(
@@ -569,7 +570,7 @@ mod tests {
         assert_eq!(client.pending_len(), 0, "stream slot leaked");
         let refused = client.send_with_timeout(ping(2), Lane::Data, timeout).await;
         assert!(
-            matches!(&refused, Err(NetError::Protocol(reason)) if reason.contains("connection closed")),
+            matches!(&refused, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Protocol(reason) if reason.contains("connection closed"))),
             "got {refused:?}"
         );
     }

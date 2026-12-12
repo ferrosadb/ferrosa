@@ -37,6 +37,8 @@
 //! add its name to that skip list. Run locally on demand with:
 //!   cargo test -p ferrosa-storage --features fuzz-fileio --test repair_fuzz
 #![cfg(feature = "fuzz-fileio")]
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
 
 use std::path::Path;
 use std::sync::Arc;

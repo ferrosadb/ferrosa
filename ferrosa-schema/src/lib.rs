@@ -29,7 +29,7 @@ pub use auth::{
     Permission, RateLimitConfig, Resource, RoleMetadata, RoleUpdates, ScramCredential,
 };
 pub use convert::{cql_to_marshal_type, TABLE_ID_EXTENSION};
-pub use error::{Result, SchemaError};
+pub use error::{Result, SchemaError, SchemaErrorKind};
 pub use lifecycle::{SchemaReadLease, SchemaWriteLease};
 pub use metadata::{
     CachingParams, ClusteringOrder, ColumnKind, ColumnMask, ColumnMetadata, IndexMetadata,

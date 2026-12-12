@@ -3347,9 +3347,11 @@ fn build_transaction_write(
     // condition, so encoding one here would silently drop it and let the
     // COMMIT apply the write unconditionally. Reject loudly instead.
     if crate::accord_router::classify_lwt(stmt).is_some() {
-        return Err(CqlError::ConditionalUnsupported {
-            scope: "a BEGIN TRANSACTION block",
-        });
+        return Err(CqlError::from(
+            crate::error::CqlErrorKind::ConditionalUnsupported {
+                scope: "a BEGIN TRANSACTION block",
+            },
+        ));
     }
     refuse_client_timestamp_in_transaction(stmt)?;
 
@@ -5059,13 +5061,15 @@ pub async fn route(
             // A blind LOGGED batch's atomicity lives in `route_batch` below,
             // which both CQL spellings (text and the 0x0D opcode) reach.
             if matches!(stmt, Statement::Batch(_)) {
-                return Err(CqlError::ConditionalUnsupported {
-                    scope: concat!(
-                        "a BATCH statement at SERIAL consistency (Batch CAS is not ",
-                        "implemented; issue it at a non-serial consistency level or send ",
-                        "the conditional statements individually)",
-                    ),
-                });
+                return Err(CqlError::from(
+                    crate::error::CqlErrorKind::ConditionalUnsupported {
+                        scope: concat!(
+                            "a BATCH statement at SERIAL consistency (Batch CAS is not ",
+                            "implemented; issue it at a non-serial consistency level or send ",
+                            "the conditional statements individually)",
+                        ),
+                    },
+                ));
             }
             // Route through the Accord consensus protocol when the coordinator
             // layer (PeerManager + replica list + HLC) has been wired in.
@@ -11207,9 +11211,11 @@ async fn route_update(
 
     if let Some(vtable) = state.schema.virtual_tables().get(ks, &s.table) {
         if s.if_exists || !s.if_conditions.is_empty() {
-            return Err(CqlError::ConditionalUnsupported {
-                scope: "an UPDATE of a virtual table",
-            });
+            return Err(CqlError::from(
+                crate::error::CqlErrorKind::ConditionalUnsupported {
+                    scope: "an UPDATE of a virtual table",
+                },
+            ));
         }
         return route_update_virtual_table(ctx, vtable.as_ref(), &s);
     }
@@ -12019,9 +12025,11 @@ async fn route_batch(
         .iter()
         .any(|s| crate::accord_router::classify_lwt(s).is_some())
     {
-        return Err(CqlError::ConditionalUnsupported {
-            scope: "a BATCH statement",
-        });
+        return Err(CqlError::from(
+            crate::error::CqlErrorKind::ConditionalUnsupported {
+                scope: "a BATCH statement",
+            },
+        ));
     }
 
     // A driver BATCH (opcode 0x0D) can carry members that each say
@@ -18006,6 +18014,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// (component bytes, hex for replication). The compile runs on a blocking thread
 /// (it drives the QuickJS/wasmtime toolchain synchronously).
 #[cfg(feature = "asc-udf")]
+// compiles a UDF component for CREATE FUNCTION, once per DDL statement; AscError is ferrosa-udf's.
+#[allow(clippy::result_large_err)]
 async fn compile_assemblyscript_body(
     name: &str,
     body: &FunctionBodySource,
@@ -19683,7 +19693,7 @@ mod tests {
         ] {
             let result = route(&state, &ctx, crate::parser::parse(query).unwrap()).await;
             assert!(
-                matches!(&result, Err(CqlError::Overloaded(message)) if message.contains("read replica")),
+                matches!(result.as_ref().map_err(CqlError::kind), Err(crate::error::CqlErrorKind::Overloaded(message)) if message.contains("read replica")),
                 "{query}: replica must reject before executing any mutation: {:?}",
                 result.as_ref().err()
             );
@@ -19701,7 +19711,10 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(fast, Some(Err(CqlError::Overloaded(_)))),
+            matches!(
+                fast.map(|r| r.map_err(CqlError::into_kind)),
+                Some(Err(crate::error::CqlErrorKind::Overloaded(_)))
+            ),
             "prepared fast path must reject replica writes"
         );
         let block = crate::parser::parse(
@@ -19712,7 +19725,10 @@ mod tests {
         let transaction =
             route_transactional(&state, &ctx, &block, &mut shim, std::time::Instant::now()).await;
         assert!(
-            matches!(transaction, Some(Err(CqlError::Overloaded(_)))),
+            matches!(
+                transaction.map(|r| r.map_err(CqlError::into_kind)),
+                Some(Err(crate::error::CqlErrorKind::Overloaded(_)))
+            ),
             "transaction dispatch must reject replica mutations before staging"
         );
         let selected = route(
@@ -20539,7 +20555,7 @@ mod tests {
             "the server must accept what it can before refusing"
         );
         assert!(
-            matches!(refusal, CqlError::Overloaded(_)),
+            matches!(refusal.kind(), crate::error::CqlErrorKind::Overloaded(_)),
             "a full buffer must refuse with the typed, retryable overload, not {refusal:?}"
         );
         assert_eq!(
@@ -20683,8 +20699,8 @@ mod tests {
             Some(wrong_partition.encode()),
         );
         assert!(matches!(
-            route_select_raw(&state, &wrong_partition_ctx, &page_select).await,
-            Err(CqlError::Protocol(message))
+            (route_select_raw(&state, &wrong_partition_ctx, &page_select).await).as_ref().map_err(CqlError::kind),
+            Err(crate::error::CqlErrorKind::Protocol(message))
                 if message.contains("does not belong to this bounded partition query")
         ));
 
@@ -20704,8 +20720,8 @@ mod tests {
             first_page.paging_state.clone(),
         );
         assert!(matches!(
-            route_select_raw(&state, &wrong_limit_ctx, &wrong_limit_select).await,
-            Err(CqlError::Protocol(message))
+            (route_select_raw(&state, &wrong_limit_ctx, &wrong_limit_select).await).as_ref().map_err(CqlError::kind),
+            Err(crate::error::CqlErrorKind::Protocol(message))
                 if message.contains("LIMIT does not match")
         ));
 
@@ -21186,7 +21202,10 @@ mod tests {
         };
         let res = route_accord_read(&state, &ctx, &scan).await;
         assert!(
-            matches!(res, Err(CqlError::Invalid(_))),
+            matches!(
+                res.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Invalid(_))
+            ),
             "range SELECT at SERIAL must be rejected (needs a partition-key equality)"
         );
     }
@@ -21221,7 +21240,10 @@ mod tests {
         };
         let res = route_accord_read(&state, &ctx, &point).await;
         assert!(
-            matches!(res, Err(CqlError::ServerError(_))),
+            matches!(
+                res.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::ServerError(_))
+            ),
             "linearizable SELECT without Accord wiring must fail loud, not fake a stale read"
         );
     }
@@ -22554,8 +22576,10 @@ mod tests {
             0x2200,
             "missing optional metadata is Invalid, not a privilege failure: {error}"
         );
-        assert!(matches!(error, CqlError::Invalid(ref message)
-            if message.contains("system_schema.scylla_tables")));
+        assert!(
+            matches!(error.kind(), crate::error::CqlErrorKind::Invalid(ref message)
+            if message.contains("system_schema.scylla_tables"))
+        );
 
         // Absence classification for metadata must not grant application reads.
         let admin = dev_auth();
@@ -22570,8 +22594,10 @@ mod tests {
         }
         let denied = crate::parser::parse("SELECT * FROM restricted.private_rows").unwrap();
         assert!(matches!(
-            route(&state, &ctx, denied).await,
-            Err(CqlError::Unauthorized(_))
+            route(&state, &ctx, denied)
+                .await
+                .map_err(CqlError::into_kind),
+            Err(crate::error::CqlErrorKind::Unauthorized(_))
         ));
     }
 
@@ -22777,7 +22803,7 @@ mod tests {
                 Err(e) => e,
                 Ok(_) => panic!("{cql}: a corrupt cell must fail the read, not return a NULL"),
             };
-            let CqlError::CorruptCell(inner) = &err else {
+            let crate::error::CqlErrorKind::CorruptCell(inner) = err.kind() else {
                 panic!("{cql}: expected CorruptCell, got {err:?}");
             };
             assert_eq!(inner.table(), Some("cc_ks.t"), "{cql}");
@@ -22842,7 +22868,7 @@ mod tests {
                 Err(e) => e,
                 Ok(_) => panic!("{cql}: a corrupt jsonb cell must fail the read, not return NULL"),
             };
-            let CqlError::CorruptCell(inner) = &err else {
+            let crate::error::CqlErrorKind::CorruptCell(inner) = err.kind() else {
                 panic!("{cql}: expected CorruptCell, got {err:?}");
             };
             assert_eq!(inner.table(), Some("cj_ks.t"), "{cql}");
@@ -23345,7 +23371,10 @@ mod tests {
             Err(err) => err,
         };
 
-        assert!(matches!(err, CqlError::Unauthorized(_)));
+        assert!(matches!(
+            err.kind(),
+            crate::error::CqlErrorKind::Unauthorized(_)
+        ));
     }
 
     #[tokio::test]
@@ -23398,7 +23427,7 @@ mod tests {
         };
 
         assert!(
-            matches!(err, CqlError::Invalid(ref message) if message.contains("COMPACT is not supported for ks.t")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(ref message) if message.contains("COMPACT is not supported for ks.t")),
             "expected clear COMPACT unsupported error, got {err:?}"
         );
     }
@@ -25164,8 +25193,8 @@ mod tests {
         )
         .await
         .expect_err("an unknown option must be refused");
-        match &err {
-            CqlError::Invalid(msg) => {
+        match err.kind() {
+            crate::error::CqlErrorKind::Invalid(msg) => {
                 assert!(
                     msg.contains("no_such_option"),
                     "error must name the option: {msg}"
@@ -25217,8 +25246,8 @@ mod tests {
             let err = run_alter(&state, cql)
                 .await
                 .expect_err(&format!("{cql} must be refused"));
-            match &err {
-                CqlError::Invalid(msg) => assert!(
+            match err.kind() {
+                crate::error::CqlErrorKind::Invalid(msg) => assert!(
                     msg.contains(option),
                     "{cql}: error must name `{option}`: {msg}"
                 ),
@@ -25829,7 +25858,10 @@ mod tests {
                         .await
                         .err()
                         .expect("pair without primary authority must reject DDL");
-                    assert!(matches!(error, CqlError::Overloaded(_)), "{mode}: {error}");
+                    assert!(
+                        matches!(error.kind(), crate::error::CqlErrorKind::Overloaded(_)),
+                        "{mode}: {error}"
+                    );
                     continue;
                 }
                 route(&state, &ks_ctx, stmt)
@@ -27132,7 +27164,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            matches!(err, CqlError::Invalid(message) if message.contains("requires filtering")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(message) if message.contains("requires filtering")),
             "the existing partial partition-key filtering refusal must remain explicit"
         );
     }
@@ -34665,7 +34697,7 @@ mod tests {
 
     fn assert_unauthorized_without_row_data(err: &CqlError, cql: &str) {
         assert!(
-            matches!(err, CqlError::Unauthorized(_)),
+            matches!(err.kind(), crate::error::CqlErrorKind::Unauthorized(_)),
             "`{cql}` must fail with Unauthorized, got {err:?}"
         );
         let text = format!("{err:?} {err}");
@@ -35489,7 +35521,10 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(result.err(), Some(CqlError::Invalid(_))),
+            matches!(
+                result.err().map(crate::error::CqlError::into_kind),
+                Some(crate::error::CqlErrorKind::Invalid(_))
+            ),
             "an unknown vector index method must fail loudly"
         );
     }
@@ -36825,7 +36860,10 @@ mod tests {
             let result = mutation.await;
             writer.join().unwrap();
             assert!(
-                matches!(result, Err(CqlError::Unauthorized(_))),
+                matches!(
+                    result.as_ref().map_err(CqlError::kind),
+                    Err(crate::error::CqlErrorKind::Unauthorized(_))
+                ),
                 "a revoked grant must prevent {statement}: {:?}",
                 result.as_ref().err()
             );
@@ -36937,7 +36975,10 @@ mod tests {
         let result = mutation.await;
         writer.join().unwrap();
         assert!(
-            matches!(result, Err(CqlError::Unauthorized(_))),
+            matches!(
+                result.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Unauthorized(_))
+            ),
             "revoked authority must prevent {statement}: {:?}",
             result.as_ref().err()
         );
@@ -37065,7 +37106,10 @@ mod tests {
         let result = mutation.await;
         writer.join().unwrap();
         assert!(
-            matches!(result, Err(CqlError::Invalid(_))),
+            matches!(
+                result.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Invalid(_))
+            ),
             "a removed state function must refuse the queued aggregate: {:?}",
             result.as_ref().err()
         );
@@ -37691,8 +37735,8 @@ mod tests {
             Ok(_) => panic!("LWT must fail closed until the local Accord state is published"),
         };
 
-        match error {
-            CqlError::ServerError(message) => assert!(
+        match error.into_kind() {
+            crate::error::CqlErrorKind::ServerError(message) => assert!(
                 message.contains("local Accord state unpublished"),
                 "failure must identify the unsafe missing local state: {message:?}"
             ),
@@ -37754,8 +37798,8 @@ mod tests {
             Ok(_) => panic!("LWT in cluster mode must return an error, not silently succeed"),
         };
 
-        match err {
-            CqlError::ServerError(msg) => {
+        match err.into_kind() {
+            crate::error::CqlErrorKind::ServerError(msg) => {
                 assert!(
                     msg.contains("p0-03b-accord-implementation-gap.md"),
                     "error must reference the gap spec, got: {msg:?}"
@@ -37802,7 +37846,9 @@ mod tests {
         .await;
 
         // Must not be the p0-03 ServerError.
-        if let Err(CqlError::ServerError(ref msg)) = result {
+        if let Err(crate::error::CqlErrorKind::ServerError(msg)) =
+            result.as_ref().map_err(crate::error::CqlError::kind)
+        {
             assert!(
                 !msg.contains("p0-03b-accord-implementation-gap"),
                 "standalone mode must not trigger the LWT Accord gap error, got: {msg:?}"
@@ -39781,7 +39827,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            matches!(&err, CqlError::Invalid(message) if message.contains("declared clustering-key order")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(message) if message.contains("declared clustering-key order")),
             "invalid tuple order must fail before reading an empty partition: {err}"
         );
     }

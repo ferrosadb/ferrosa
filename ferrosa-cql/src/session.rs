@@ -40,7 +40,7 @@ use ferrosa_storage::{BatchOp, StorageEngine};
 /// [`begin_with_timeout`](Self::begin_with_timeout) (Bolt's `tx_timeout`
 /// metadata). Once the deadline passes, the next [`stage`](Self::stage) or
 /// [`commit`](Self::commit) **aborts** the transaction (discards every staged
-/// write, closes the tx) and FAILS LOUD with [`CqlError::TransactionTimeout`].
+/// write, closes the tx) and FAILS LOUD with [`crate::error::CqlErrorKind::TransactionTimeout`].
 /// A timed-out `COMMIT` therefore persists *nothing* — the server never acks a
 /// transaction whose budget it blew (URS-QEC-X01, fail-loud, never fake). A
 /// transaction opened via plain [`begin`](Self::begin) has no deadline and
@@ -85,7 +85,7 @@ impl ConnTxn {
     /// Open an explicit transaction with a per-transaction `timeout`
     /// (URS-QEC-B03; Bolt `tx_timeout`). After `timeout` elapses, the next
     /// `stage`/`commit` aborts the tx and FAILS LOUD with
-    /// [`CqlError::TransactionTimeout`]. FAILS LOUD on a nested `BEGIN`.
+    /// [`crate::error::CqlErrorKind::TransactionTimeout`]. FAILS LOUD on a nested `BEGIN`.
     pub fn begin_with_timeout(&mut self, tx_id: u64, timeout: Duration) -> Result<(), CqlError> {
         self.begin_inner(tx_id, Some(timeout))
     }
@@ -114,10 +114,12 @@ impl ConnTxn {
             if now >= deadline {
                 let elapsed = now.duration_since(deadline) + budget;
                 self.abort_state();
-                return Err(CqlError::TransactionTimeout {
-                    timeout_ms: budget.as_millis() as u64,
-                    elapsed_ms: elapsed.as_millis() as u64,
-                });
+                return Err(CqlError::from(
+                    crate::error::CqlErrorKind::TransactionTimeout {
+                        timeout_ms: budget.as_millis() as u64,
+                        elapsed_ms: elapsed.as_millis() as u64,
+                    },
+                ));
             }
         }
         Ok(())

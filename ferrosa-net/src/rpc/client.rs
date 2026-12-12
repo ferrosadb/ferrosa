@@ -13,7 +13,7 @@ use crate::codec::{
     Frame, FrameHeader, InternodeCodec, Lane, FLAG_FIRE_AND_FORGET, FLAG_RPC_ERROR,
 };
 use crate::config::NetConfig;
-use crate::error::{NetError, Result};
+use crate::error::{NetError, NetErrorKind, Result};
 use crate::handshake::initiate_handshake;
 use crate::message::Message;
 use crate::rpc::error_reply::RpcErrorReply;
@@ -63,11 +63,12 @@ fn decode_reply(frame: &Frame, peer: std::net::SocketAddr) -> Result<Message> {
     let stream_id = frame.header.stream_id;
     if frame.header.flags & FLAG_RPC_ERROR != 0 {
         return match RpcErrorReply::decode(&mut frame.body.clone()) {
-            Ok(reply) => Err(NetError::RemoteHandlerFailed {
+            Ok(reply) => Err(NetErrorKind::RemoteHandlerFailed {
                 msg_type,
                 kind: reply.kind,
                 detail: reply.detail,
-            }),
+            }
+            .into()),
             Err(e) => {
                 tracing::error!(%peer, stream_id, ?msg_type, %e, "RPC error reply could not be decoded");
                 Err(NetError::Protocol(format!(
@@ -772,7 +773,9 @@ mod tests {
                 std::time::Duration::from_millis(50),
             )
             .await;
-        assert!(matches!(result, Err(NetError::Timeout(_))));
+        assert!(
+            matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_)))
+        );
     }
 
     #[tokio::test]

@@ -58,15 +58,17 @@ pub(crate) async fn request(pm: &PeerManager, target: Uuid, op: MembershipOp) ->
             "membership control: unexpected response".into(),
         ));
     };
-    let payload = body
-        .strip_prefix(MAGIC)
-        .ok_or_else(|| ClusterError::NotImplemented {
+    let payload = body.strip_prefix(MAGIC).ok_or_else(|| {
+        ClusterError::from(crate::error::ClusterErrorKind::NotImplemented {
             feature: "peer does not support versioned verified membership control".into(),
-        })?;
+        })
+    })?;
     let result: std::result::Result<(), ControlError> =
         bincode::deserialize(payload).map_err(|e| ClusterError::Internal(e.to_string()))?;
     result.map_err(|error| match error {
-        ControlError::NotReady => ClusterError::NotLeader { leader_id: None },
+        ControlError::NotReady => {
+            ClusterError::from(crate::error::ClusterErrorKind::NotLeader { leader_id: None })
+        }
         ControlError::Rejected(message) => ClusterError::DataMovementUnverified(message),
     })
 }
@@ -260,7 +262,7 @@ fn monotonic(
             }
         };
         if !allowed {
-            return Err(ClusterError::NotImplemented { feature: format!("populated join would evict existing replicas of {table}; joint placement or write fencing is required") });
+            return Err(ClusterError::from(crate::error::ClusterErrorKind::NotImplemented { feature: format!("populated join would evict existing replicas of {table}; joint placement or write fencing is required") }));
         }
     }
     Ok(())
@@ -328,16 +330,17 @@ impl Admission {
         tracing::info!(peer=%info.host_id,"requesting joiner-local verified data bootstrap");
         let dispatch = async {
             loop {
-                match request(
+                match (request(
                     &self.pm,
                     info.host_id,
                     MembershipOp::BootstrapData {
                         host_id: info.host_id,
                     },
                 )
-                .await
+                .await)
+                    .map_err(ClusterError::into_kind)
                 {
-                    Err(ClusterError::NotLeader { leader_id: None }) => {
+                    Err(crate::error::ClusterErrorKind::NotLeader { leader_id: None }) => {
                         tokio::time::sleep(Duration::from_millis(25)).await
                     }
                     result => return result,

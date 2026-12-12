@@ -144,14 +144,15 @@ pub enum ApplyError {
 /// exactly `.same`. It is deliberately narrow — only the two errors that mean "already applied" are
 /// absorbed. Every other schema error still fences.
 fn schema_already_reflects(result: &ferrosa_schema::Result<()>) -> bool {
+    use ferrosa_schema::SchemaErrorKind as K;
     matches!(
-        result,
-        Err(ferrosa_schema::SchemaError::TypeExists(..))
-            | Err(ferrosa_schema::SchemaError::TypeNotFound(..))
-            | Err(ferrosa_schema::SchemaError::FunctionExists(..))
-            | Err(ferrosa_schema::SchemaError::FunctionNotFound(..))
-            | Err(ferrosa_schema::SchemaError::AggregateExists(..))
-            | Err(ferrosa_schema::SchemaError::AggregateNotFound(..))
+        result.as_ref().map_err(ferrosa_schema::SchemaError::kind),
+        Err(K::TypeExists(..)
+            | K::TypeNotFound(..)
+            | K::FunctionExists(..)
+            | K::FunctionNotFound(..)
+            | K::AggregateExists(..)
+            | K::AggregateNotFound(..))
     )
 }
 
@@ -1113,6 +1114,8 @@ impl FerrosStateMachine {
     /// - `Err(RecoveryError::JointConfigLost { .. })` — the snapshot is
     ///   older than the last log Membership entry AND that entry was a
     ///   joint config; recovery would silently drop it.
+    // Raft membership reconciliation on recovery, not per request.
+    #[allow(clippy::result_large_err)]
     pub fn try_recover_membership_from_topology_state(
         &mut self,
         log_membership: Option<&Membership<u64, BasicNode>>,
@@ -1809,6 +1812,8 @@ impl FerrosStateMachine {
     /// what was missing, and leaves the physical data untouched.
     ///
     /// Memory: one decoded entry plus one copy of the metadata state.
+    // snapshot install: once per snapshot, not per request.
+    #[allow(clippy::result_large_err)]
     fn order_against_local_incarnations(
         &self,
         meta: SnapshotMeta<u64, BasicNode>,
@@ -3664,6 +3669,8 @@ fn roles_form_cycle(roles: &BTreeMap<String, RoleMetadata>, parent: &str, child:
 
 #[cfg(test)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
 
     use std::collections::{HashMap, HashSet};
@@ -7143,8 +7150,10 @@ mod tests {
         );
         engine.register_system_tables().unwrap();
         assert!(matches!(
-            engine.check_write_admission(),
-            Err(ferrosa_common::Error::InvalidData(_))
+            engine
+                .check_write_admission()
+                .map_err(ferrosa_common::Error::into_kind),
+            Err(ferrosa_common::ErrorKind::InvalidData(_))
         ));
         let schema = Arc::new(test_schema_instance());
         let mut sm = FerrosStateMachine::with_side_effects(Arc::clone(&schema), engine);
@@ -9853,6 +9862,8 @@ mod tests {
         );
     }
 
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #[allow(clippy::result_large_err)]
     mod snapshot_drop_properties {
         use super::*;
 

@@ -850,7 +850,7 @@ impl SledLogStore {
 
     /// True only for the transient "directory lock already held" condition,
     /// not a real corruption/IO fault. sled wraps the OS `EWOULDBLOCK` as
-    /// `Error::Io` whose message contains "could not acquire lock".
+    /// `ferrosa_common::ErrorKind::Io` whose message contains "could not acquire lock".
     ///
     /// `pub(crate)`: the controller's post-give-up recovery
     /// (`open_raft_log_store_with_recovery`) must tell a transient
@@ -1642,6 +1642,8 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
             .await
     }
 
+    // openraft's StorageError is third-party; this is the metadata Raft log, not the data path.
+    #[allow(clippy::result_large_err)]
     async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
         let log = self.log.clone();
         let start = Self::index_key(log_id.index);
@@ -1669,6 +1671,8 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
         Ok(())
     }
 
+    // openraft's StorageError is third-party; this is the metadata Raft log, not the data path.
+    #[allow(clippy::result_large_err)]
     async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
         // A deferred optional purge retains repair material without terminating
         // the Raft worker. Quarantine must not advance its persisted authority.
@@ -1808,6 +1812,8 @@ fn hex_preview(bytes: &[u8], max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
 
     use openraft::storage::RaftLogStorage;

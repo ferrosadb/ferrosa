@@ -143,7 +143,7 @@ impl<R: ReadAt> PhysicalStream<'_, R> {
 fn read_retry<R: ReadAt>(data: &R, out: &mut [u8], offset: u64) -> Result<usize> {
     loop {
         match data.read_at(out, offset) {
-            Err(ferrosa_common::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+            Err(ref err) if matches!(err.kind(), ferrosa_common::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::Interrupted) => {
                 continue
             }
             result => return result,

@@ -17,6 +17,9 @@
 //! evaluator here. `specs/lean4/Ferrosa/Sql/Plpgsql.lean` proves that the converted program
 //! and the interpreter agree on this subset.
 
+// PL/pgSQL runs only inside procedural calls, off the CQL request path; tracked on t_89e82938.
+#![allow(clippy::result_large_err)]
+
 pub mod assemblyscript;
 mod ast;
 mod error;

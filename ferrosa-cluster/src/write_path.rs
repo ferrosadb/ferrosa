@@ -339,37 +339,37 @@ fn bounded_partition_stream(
 /// ferrosa-memory's transient-error classifier recognised them (outage
 /// 2026-10-10, t_43f70b3a). Everything else keeps its message form.
 fn cluster_error_to_common(err: ClusterError) -> ferrosa_common::Error {
-    match err {
-        ClusterError::ReadTimeout {
+    match err.into_kind() {
+        crate::error::ClusterErrorKind::ReadTimeout {
             consistency,
             received,
             required,
             data_present,
-        } => ferrosa_common::Error::ReadTimeout {
+        } => ferrosa_common::Error::from(ferrosa_common::ErrorKind::ReadTimeout {
             consistency,
             received,
             required,
             data_present,
-        },
-        ClusterError::WriteTimeout {
+        }),
+        crate::error::ClusterErrorKind::WriteTimeout {
             consistency,
             received,
             required,
-        } => ferrosa_common::Error::WriteTimeout {
+        } => ferrosa_common::Error::from(ferrosa_common::ErrorKind::WriteTimeout {
             consistency,
             received,
             required,
-        },
-        ClusterError::Unavailable {
+        }),
+        crate::error::ClusterErrorKind::Unavailable {
             consistency,
             required,
             alive,
-        } => ferrosa_common::Error::Unavailable {
+        } => ferrosa_common::Error::from(ferrosa_common::ErrorKind::Unavailable {
             consistency,
             required,
             alive,
-        },
-        ClusterError::Overloaded(msg) => {
+        }),
+        crate::error::ClusterErrorKind::Overloaded(msg) => {
             ferrosa_common::Error::InvalidData(format!("overloaded: {msg}"))
         }
         other => ferrosa_common::Error::InvalidData(format!("cluster: {other}")),
@@ -2059,24 +2059,32 @@ mod tests {
     /// read case end to end; this pins the write and unavailable mappings.
     #[test]
     fn cluster_timeouts_and_unavailability_stay_typed_across_the_boundary() {
-        match cluster_error_to_common(ClusterError::WriteTimeout {
-            consistency: "QUORUM".into(),
-            received: 1,
-            required: 2,
-        }) {
-            ferrosa_common::Error::WriteTimeout {
+        match cluster_error_to_common(ClusterError::from(
+            crate::error::ClusterErrorKind::WriteTimeout {
+                consistency: "QUORUM".into(),
+                received: 1,
+                required: 2,
+            },
+        ))
+        .into_kind()
+        {
+            ferrosa_common::ErrorKind::WriteTimeout {
                 consistency,
                 received,
                 required,
             } => assert_eq!((consistency.as_str(), received, required), ("QUORUM", 1, 2)),
             other => panic!("a write timeout must stay typed; got {other:?}"),
         }
-        match cluster_error_to_common(ClusterError::Unavailable {
-            consistency: "LOCAL_QUORUM".into(),
-            required: 2,
-            alive: 1,
-        }) {
-            ferrosa_common::Error::Unavailable {
+        match cluster_error_to_common(ClusterError::from(
+            crate::error::ClusterErrorKind::Unavailable {
+                consistency: "LOCAL_QUORUM".into(),
+                required: 2,
+                alive: 1,
+            },
+        ))
+        .into_kind()
+        {
+            ferrosa_common::ErrorKind::Unavailable {
                 consistency,
                 required,
                 alive,
@@ -2086,13 +2094,17 @@ mod tests {
             ),
             other => panic!("unavailability must stay typed; got {other:?}"),
         }
-        match cluster_error_to_common(ClusterError::ReadTimeout {
-            consistency: "LOCAL_QUORUM".into(),
-            received: 1,
-            required: 2,
-            data_present: false,
-        }) {
-            ferrosa_common::Error::ReadTimeout {
+        match cluster_error_to_common(ClusterError::from(
+            crate::error::ClusterErrorKind::ReadTimeout {
+                consistency: "LOCAL_QUORUM".into(),
+                received: 1,
+                required: 2,
+                data_present: false,
+            },
+        ))
+        .into_kind()
+        {
+            ferrosa_common::ErrorKind::ReadTimeout {
                 consistency,
                 received,
                 required,

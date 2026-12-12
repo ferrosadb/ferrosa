@@ -518,7 +518,7 @@ pub fn remote_file_len(path: impl AsRef<Path>) -> Result<Option<u64>> {
 }
 
 fn is_not_found(err: &ferrosa_common::Error) -> bool {
-    matches!(err, ferrosa_common::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+    matches!(err.kind(), ferrosa_common::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn global_fd_cache() -> std::sync::Arc<FdCache> {

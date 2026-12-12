@@ -4,6 +4,9 @@
 //! balanced, write-heavy), a thread-safe ground truth tracker, stats collection,
 //! integrity verification, and orchestration.
 
+// load generator tool, never on a server request path.
+#![allow(clippy::result_large_err)]
+
 pub mod cluster;
 pub mod generator;
 pub mod ground_truth;

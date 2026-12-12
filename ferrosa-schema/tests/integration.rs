@@ -157,7 +157,10 @@ fn non_superuser_cannot_create_keyspace_without_grant() {
         .unwrap();
     let ctx = schema.authenticate("limited", "P@ssw0rd!!").unwrap();
     let result = schema.create_keyspace(test_keyspace("ks1"), &ctx);
-    assert!(matches!(result, Err(SchemaError::PermissionDenied { .. })));
+    assert!(matches!(
+        result.as_ref().map_err(SchemaError::kind),
+        Err(ferrosa_schema::error::SchemaErrorKind::PermissionDenied { .. })
+    ));
 }
 
 #[test]
@@ -183,7 +186,10 @@ fn rate_limiting_blocks_after_failures() {
         let _ = schema.authenticate("cassandra", "wrong");
     }
     let result = schema.authenticate("cassandra", "cassandra");
-    assert!(matches!(result, Err(SchemaError::AuthenticationThrottled)));
+    assert!(matches!(
+        result.as_ref().map_err(SchemaError::kind),
+        Err(ferrosa_schema::error::SchemaErrorKind::AuthenticationThrottled)
+    ));
 }
 
 #[test]

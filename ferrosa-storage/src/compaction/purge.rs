@@ -462,6 +462,8 @@ pub fn is_empty_partition(partition: &Partition) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
     use ferrosa_common::key::{DecoratedKey, PartitionKey};
     use ferrosa_common::CellValue;

@@ -113,7 +113,10 @@ async fn a_cluster_transaction_read_waits_for_the_open_fence() {
     // acknowledgement: the fence waits for the repair, which never runs here.
     let refused = run(&state, &auth, &select).await;
     match &refused {
-        Err(error @ CqlError::TransactionFenceClosed(info)) => {
+        Err(error) => {
+            let crate::error::CqlErrorKind::TransactionFenceClosed(info) = error.kind() else {
+                panic!("a read whose fence stays closed must fail loud: {error:?}");
+            };
             let reason = &info.reason;
             assert_eq!((info.keyspace.as_str(), info.table.as_str()), ("ks", "adv"));
             assert!(
@@ -168,7 +171,7 @@ async fn the_first_cluster_transaction_on_a_table_sets_its_advisory() {
     )
     .await;
     assert!(
-        matches!(&waited, Err(CqlError::TransactionFenceClosed(info))
+        matches!(waited.as_ref().map_err(CqlError::kind), Err(crate::error::CqlErrorKind::TransactionFenceClosed(info))
             if info.reason.contains("repair")),
         "after setting the advisory the read waits for the repair: {}",
         shown(&waited)
@@ -208,7 +211,7 @@ async fn a_failed_advisory_proposal_fails_loud() {
     )
     .await;
     assert!(
-        matches!(&refused, Err(CqlError::TransactionFenceClosed(info))
+        matches!(refused.as_ref().map_err(CqlError::kind), Err(crate::error::CqlErrorKind::TransactionFenceClosed(info))
             if info.reason.contains("proposing the transaction advisory failed")),
         "{}",
         shown(&refused)
@@ -259,7 +262,7 @@ async fn an_acknowledgement_from_a_non_member_does_not_open_the_fence() {
             .await
             .unwrap_err();
     assert!(
-        matches!(&err, CqlError::TransactionFenceClosed(info) if info.reason.contains("repair")),
+        matches!(err.kind(), crate::error::CqlErrorKind::TransactionFenceClosed(info) if info.reason.contains("repair")),
         "{err:?}"
     );
 }
@@ -282,7 +285,7 @@ async fn a_client_cannot_set_the_server_only_fence_extensions() {
     ] {
         let refused = run(&state, &auth, &cql).await;
         assert!(
-            matches!(&refused, Err(CqlError::Invalid(m)) if m.contains("set only by the server")),
+            matches!(refused.as_ref().map_err(CqlError::kind), Err(crate::error::CqlErrorKind::Invalid(m)) if m.contains("set only by the server")),
             "{cql}: {}",
             shown(&refused)
         );

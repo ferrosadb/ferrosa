@@ -15,6 +15,8 @@
 //! - [`http`] — HTTP/JSON endpoint.
 //! - [`bolt`] — Bolt v5 wire protocol for Neo4j driver compatibility.
 
+// ferrosa-graph is the Cypher/Bolt front end, off the CQL request path whose errors t_6e068600 boxed; GraphError (40 B) conversion is tracked on t_89e82938.
+#![allow(clippy::result_large_err)]
 #![forbid(unsafe_code)]
 
 pub mod adjacency;

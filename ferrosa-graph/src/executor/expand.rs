@@ -10993,25 +10993,25 @@ mod tests {
     }
 
     /// A coordinator write timeout now crosses `WritePath` as the typed
-    /// `Error::WriteTimeout` (t_43f70b3a), not as an "cluster: write timeout"
+    /// `ferrosa_common::ErrorKind::WriteTimeout` (t_43f70b3a), not as an "cluster: write timeout"
     /// message; the adjacency-write retry must still treat it as transient,
     /// and must still treat unavailability as final.
     #[test]
     fn a_typed_write_timeout_is_transient_replica_lag() {
-        let timeout = ferrosa_common::Error::WriteTimeout {
+        let timeout = ferrosa_common::Error::from(ferrosa_common::ErrorKind::WriteTimeout {
             consistency: "QUORUM".to_string(),
             received: 1,
             required: 2,
-        };
+        });
         assert!(
             is_transient_replica_lag(&timeout),
             "a write timeout must be retried as replica schema lag"
         );
-        let unavailable = ferrosa_common::Error::Unavailable {
+        let unavailable = ferrosa_common::Error::from(ferrosa_common::ErrorKind::Unavailable {
             consistency: "QUORUM".to_string(),
             required: 2,
             alive: 1,
-        };
+        });
         assert!(
             !is_transient_replica_lag(&unavailable),
             "unavailability is final for this retry"
