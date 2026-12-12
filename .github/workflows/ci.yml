@@ -362,13 +362,16 @@ jobs:
         run: python3 -c 'import json,os,sys; bad={k:v["result"] for k,v in json.loads(os.environ["NEEDS"]).items() if v["result"]!="success"}; print(bad or "all succeeded"); sys.exit(1 if bad else 0)'
 
   # ── Stage 2: Tests ──────────────────────────────────────────────────
-  # Three shards (specs/ci-speed in ferrosa-suite, F2). The single test job
-  # compiled for ~16 min and then ran 11,753 tests for ~17 min on 4 vCPU,
-  # CPU-bound: 4,167 test-seconds. Each shard compiles the same selection from
-  # the shared dependency cache and runs a third of it; `Tests` proves the
-  # thirds add up to the whole. scripts/ci/pr-test-suite.sh holds the
-  # selection and every filter, once, and says why the shards do not share
-  # one build.
+  # Three shards (specs/ci-speed in ferrosa-suite, F2), partitioned by test
+  # BINARY: each shard compiles and runs only the binaries
+  # scripts/ci/test-shards.json assigns it, so each test binary is built once
+  # per run. (They used to partition by test, so all three compiled the whole
+  # selection: every binary three times.) Every shard selects with
+  # `--workspace --all-features` plus its target flags, so each unit is built
+  # exactly as the full build builds it. `Tests` proves the shards add up to
+  # the whole. scripts/ci/pr-test-suite.sh holds the selection and every
+  # filter, once; scripts/ci/plan-test-shards.py balances the plan from the
+  # shards' JUnit and cargo timing reports.
   test:
     name: Tests (shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04
@@ -410,8 +413,11 @@ jobs:
         with:
           cache-on-failure: false
           # Only these shards compile the PR test selection, and only shard 1
-          # saves the key (three saves of one key race, and two fail). The
-          # build is instrumented (pr-test-suite.sh), so the key says so. When
+          # saves the key (three saves of one key race, and two fail). Shard 1
+          # always builds every lib's unit tests (plan-test-shards.py pins it),
+          # so it compiles every package's dependencies and dev-dependencies
+          # and its cache serves all three shards. The build is instrumented
+          # (pr-test-suite.sh), so the key says so. When
           # `integration` shared it, it finished first on main, so the saved
           # cache held integration's narrow `-p` graph (1 GB) and this build
           # recompiled 358 of its 387 crates on every PR (main run
@@ -433,14 +439,29 @@ jobs:
         # inline-AssemblyScript UDF tests for real against this bundle. Build it
         # (pinned asc version) so those tests run and pass rather than being skipped.
         run: bash ferrosa-udf/examples/asc-poc/build-bundle.sh /tmp/asc-host/asc-bundle.mjs
-      - name: List the whole selection (shard 1)
-        # Compiles the selection (the run below then builds nothing) and writes
-        # the unpartitioned list `Tests` checks the shards against.
-        if: matrix.shard == 1
-        run: |
-          mkdir -p shard-report
-          scripts/ci/pr-test-suite.sh list-main shard-report/expected-main.json
-          scripts/ci/pr-test-suite.sh list-harness shard-report/expected-harness.json
+      - name: Build this shard's test binaries and list them
+        # Shard N compiles only the test binaries scripts/ci/test-shards.json
+        # assigns it, so each binary is built once per run across the three
+        # shards (the runs below build nothing more). It writes this shard's
+        # lists, which `Tests` adds up to the whole selection, and cargo's
+        # timing report, which scripts/ci/plan-test-shards.py rebalances from.
+        run: scripts/ci/pr-test-suite.sh list ${{ matrix.shard }} shard-report
+      - name: Export the live-cluster test binaries this shard built
+        # `Live-cluster tests (Docker)` runs these against the node image
+        # instead of compiling them a second time. Exported before the run, so
+        # a red test here does not take the live-cluster check down with it.
+        run: >-
+          scripts/ci/pr-test-suite.sh export-bins ${{ matrix.shard }}
+          shard-report/expected-main-${{ matrix.shard }}.json live-cluster-bins
+          ferrosa-cql::fts_live_cluster ferrosa-cluster::replicated_jsonb_index_live
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: live-cluster-bins-${{ matrix.shard }}
+          path: live-cluster-bins/
+          retention-days: 1
+          # A shard that builds neither binary exports nothing; `integration`
+          # fails loud unless some shard exported each one.
+          if-no-files-found: ignore
       - name: Run tests
         env:
           FERROSA_ASC_BUNDLE: /tmp/asc-host/asc-bundle.mjs
@@ -451,14 +472,17 @@ jobs:
         # Every `ferrosa/tests/*_process.rs` binary spawns real `ferrosa` node
         # processes. Inside the parallel run a node can be starved for its
         # whole readiness budget, so the main filter excludes these binaries
-        # and this step runs them on their own, after the shard's run. Shard 1
-        # only: they run once per PR. tests/ci/test_ci_build_once.py derives
+        # and this step runs them on their own, after the shard's run. Only the
+        # shard that builds package `ferrosa`'s tests has any; `Tests` checks
+        # that the harness lists add up. tests/ci/test_ci_build_once.py derives
         # the set from the tree.
-        if: matrix.shard == 1
+        if: ${{ !cancelled() }}
         env:
           FERROSA_ASC_BUNDLE: /tmp/asc-host/asc-bundle.mjs
-        run: scripts/ci/pr-test-suite.sh run-harness
+        run: scripts/ci/pr-test-suite.sh run-harness ${{ matrix.shard }}
       - name: Report the disk reclaim
+        # Before the oracle: the reclaim runs `docker system prune`, which must
+        # not race the oracle's PostgreSQL image pull.
         if: always()
         run: |
           pid=$(cat /tmp/disk-reclaim.pid)
@@ -466,9 +490,22 @@ jobs:
           cat /tmp/disk-reclaim.log
           df -h /
           grep -qx reclaimed /tmp/disk-reclaim.log || { echo "::error::the background disk reclaim failed"; exit 1; }
+      - name: Run the differential oracle (vs PostgreSQL)
+        # It ran in its own job, which compiled ferrosa-postgres's tests a
+        # second time. The shard that builds it runs it; the others say so.
+        # `Differential Oracle (vs PostgreSQL)` checks it ran once and passed.
+        if: ${{ !cancelled() }}
+        env:
+          # Our digest-pinned mirror, not Docker Hub. Published from
+          # ferrosa-installer's service catalog (sources.json; see
+          # https://downloads.ferrosa.ai/images/services/index.json). The
+          # harness uses this same reference, so the pre-pull warms what runs.
+          FERROSA_POSTGRES_IMAGE: downloads.ferrosa.ai/postgres@sha256:1a6ab3f5345eb6dbe04a1349529caabdb0ab09293a09590fad07b2246bfa4b54
+        run: scripts/ci/pr-test-suite.sh run-oracle ${{ matrix.shard }}
       - name: Export this shard's line coverage
         # The runs above were instrumented: the tests run once, and that one
-        # run is the coverage. `Coverage` merges the three shards' lcov.
+        # run is the coverage. After the harnesses and the oracle, so their
+        # profiles count. `Coverage` merges the three shards' lcov.
         if: ${{ !cancelled() }}
         run: scripts/ci/pr-test-suite.sh report ${{ matrix.shard }} coverage-report/lcov-${{ matrix.shard }}.info
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -483,9 +520,12 @@ jobs:
         run: |
           mkdir -p shard-report
           cp target/nextest/ci/junit.xml "shard-report/junit-main-${{ matrix.shard }}.xml"
-          if [ "${{ matrix.shard }}" = 1 ]; then
-            cp target/nextest/ci-harness/junit.xml shard-report/junit-harness.xml
-          fi
+          # Only the shards that own harnesses or the oracle write these.
+          for run in harness oracle; do
+            if [ -f "target/nextest/ci-$run/junit.xml" ]; then
+              cp "target/nextest/ci-$run/junit.xml" "shard-report/junit-$run-${{ matrix.shard }}.xml"
+            fi
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -519,14 +559,19 @@ jobs:
           pattern: shard-report-*
           path: shard-report
           merge-multiple: true
+      - name: Every test binary is assigned to exactly one shard
+        # A new test target in no shard would be built and run by none.
+        run: python3 scripts/ci/plan-test-shards.py check
       - name: The shards ran the whole selection, each test once
+        # Each shard lists only the binaries it built; a binary in two lists
+        # was built twice, and fails here too.
         run: |
           python3 scripts/ci/check-test-shards.py \
-            --expected shard-report/expected-main.json \
+            --expected shard-report/expected-main-1.json shard-report/expected-main-2.json shard-report/expected-main-3.json \
             --junit shard-report/junit-main-1.xml shard-report/junit-main-2.xml shard-report/junit-main-3.xml
           python3 scripts/ci/check-test-shards.py \
-            --expected shard-report/expected-harness.json \
-            --junit shard-report/junit-harness.xml
+            --expected shard-report/expected-harness-1.json shard-report/expected-harness-2.json shard-report/expected-harness-3.json \
+            --junit shard-report/junit-harness-*.xml
 
   # Line coverage of the PR selection, from the test shards' own runs: they
   # build and run instrumented (scripts/ci/pr-test-suite.sh) and upload lcov,
@@ -570,46 +615,32 @@ jobs:
         run: python3 -c 'import json,os,sys; bad={k:v["result"] for k,v in json.loads(os.environ["NEEDS"]).items() if v["result"]!="success"}; print(bad or "all succeeded"); sys.exit(1 if bad else 0)'
 
   # ── Stage 2a': Differential oracle vs real PostgreSQL ──────────────
-  # The `test` job above skips `differential_oracle` because it has no
-  # container runtime; this dedicated job runs it against a real PostgreSQL
-  # (started by the test harness via the runner's docker), comparing the
-  # ferrosa Postgres front-end's SELECT/DML semantics to PostgreSQL.
+  # The oracle compares the ferrosa Postgres front end's SELECT/DML semantics
+  # with a real PostgreSQL (started by the test via the runner's docker). It
+  # used to compile ferrosa-postgres's tests a second time in this job, with
+  # `-p` feature resolution; now the shard that builds `differential_oracle`
+  # runs it (scripts/ci/pr-test-suite.sh run-oracle), and this job keeps the
+  # required check's name and verdict: the oracle ran once, in one shard, and
+  # every one of its tests passed. pr-test-suite.sh pins the runtime to docker:
+  # runners ship podman too, and its podman/crun setup is not guaranteed.
   postgres-oracle:
     name: Differential Oracle (vs PostgreSQL)
+    needs: test
+    if: always()
     runs-on: ubuntu-24.04
-    env:
-      # Our digest-pinned mirror, not Docker Hub. Published from
-      # ferrosa-installer's service catalog (sources.json; see
-      # https://downloads.ferrosa.ai/images/services/index.json). The harness
-      # must use the SAME reference the pre-pull warms, or it pulls upstream
-      # anyway -- a pre-pull that warms a different ref looks like coverage
-      # while still depending on the upstream registry.
-      FERROSA_POSTGRES_IMAGE: downloads.ferrosa.ai/postgres@sha256:1a6ab3f5345eb6dbe04a1349529caabdb0ab09293a09590fad07b2246bfa4b54
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
-      - name: Install capnproto
-        run: sudo apt-get update && sudo apt-get install -y capnproto
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
-      - name: Verify docker is available
-        run: docker --version
-      - name: Pre-pull the PostgreSQL image
-        run: scripts/pull-images.sh "$FERROSA_POSTGRES_IMAGE"
-      - name: Run differential oracle (corpus + restricted-query + DML)
-        env:
-          FERROSA_TEST_CONTAINERS: "1"
-          # Pin the runtime: the harness prefers podman when it is on PATH, but
-          # this job verifies and pre-pulls with docker. ubuntu-latest runners
-          # ship both, and their podman/crun setup is not guaranteed to work.
-          FERROSA_CONTAINER_RUNTIME: docker
+          pattern: shard-report-*
+          path: shard-report
+          merge-multiple: true
+      - name: The oracle ran in the shard that built it, once, and passed
         run: |
-          # --all-features on `-p ferrosa-postgres` turns on its only feature,
-          # live-infra-tests, which this job provides the container for.
-          cargo test -p ferrosa-postgres --all-features \
-            --test differential_oracle -- --test-threads=1 --nocapture
+          python3 scripts/ci/check-test-shards.py --require-pass \
+            --expected shard-report/expected-oracle-1.json shard-report/expected-oracle-2.json shard-report/expected-oracle-3.json \
+            --junit shard-report/junit-oracle-*.xml
 
   # ── aarch64 musl release target (native arm64) ───────────────────────
   # release.yml builds the aarch64 tarball natively on ubuntu-24.04-arm, but
@@ -927,6 +958,23 @@ jobs:
           lein version
           # Fetch jepsen/Elle and Clojure, which the fake-checker tests reuse.
           lein deps
+      - name: Build the Jepsen tests once, for this job and the fault schedule
+        # `postgres-jepsen-fault` used to compile this same `-p ferrosa-jepsen
+        # --all-features` build again under its own cache key. One build here;
+        # the runs below reuse it, and the fault job runs the uploaded binary.
+        run: |
+          set -euo pipefail
+          cargo test -p ferrosa-jepsen --all-features --lib --test ci_workflow --test postgres_strict_serializable --no-run --message-format=json > /tmp/jepsen-build.json
+          exe=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "postgres_strict_serializable" and .profile.test) | .executable' /tmp/jepsen-build.json)
+          [ -n "$exe" ] && [ -x "$exe" ] || { echo "::error::no postgres_strict_serializable test binary in the build"; exit 1; }
+          mkdir -p jepsen-bins
+          cp "$exe" jepsen-bins/postgres_strict_serializable
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jepsen-postgres-fault-bin
+          path: jepsen-bins/
+          retention-days: 1
+          if-no-files-found: error
       - name: Run Jepsen smoke tier
         env:
           FERROSA_TEST_CONTAINERS: "1"
@@ -963,7 +1011,12 @@ jobs:
     # this job green-by-skipping; this commit restores the re-enable so the
     # gate actually exercises the fix it ships with.
     # If this goes red, fix the Accord path — do not re-add a skip.
-    needs: build-node-image
+    # It compiles nothing: the server is the node image, and the workload is
+    # the test binary jepsen-smoke built. `always()` plus the image check: a
+    # red smoke-tier test must not hide this job's own verdict (the binary is
+    # uploaded before the smoke tier runs; a missing one fails the download).
+    needs: [build-node-image, jepsen-smoke]
+    if: always() && needs.build-node-image.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -975,13 +1028,11 @@ jobs:
       FERROSA_ALPINE_IMAGE: downloads.ferrosa.ai/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Download the PostgreSQL workload binary jepsen-smoke built
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
-          key: postgres-jepsen-fault
-          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
-      - name: Install capnproto
-        run: sudo apt-get update && sudo apt-get install -y capnproto
+          name: jepsen-postgres-fault-bin
+          path: jepsen-bins
       - name: Download and load the node image built earlier in CI
         uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
@@ -1100,8 +1151,10 @@ jobs:
           rm -f "$FERROSA_TEST_POSTGRES_FAULT_READY_FILE" \
             "$FERROSA_TEST_POSTGRES_FAULT_ACTIVE_FILE" \
             "$FERROSA_TEST_POSTGRES_FAULT_COMPLETE_FILE"
-          cargo test -p ferrosa-jepsen --all-features \
-            --test postgres_strict_serializable -- --nocapture \
+          # upload-artifact does not keep file modes. cargo test runs a test
+          # binary in its package directory; so does this.
+          chmod +x jepsen-bins/postgres_strict_serializable
+          (cd ferrosa-jepsen && "$GITHUB_WORKSPACE/jepsen-bins/postgres_strict_serializable" --nocapture) \
             > /tmp/postgres-jepsen.log 2>&1 &
           test_pid=$!
 
@@ -1438,19 +1491,21 @@ jobs:
     # `integration-required-check` below until the ruleset requires this one.
     name: Live-cluster tests (Docker)
     runs-on: ubuntu-24.04
-    needs: build-node-image
+    # It compiles nothing: the cluster runs the node image, and the two test
+    # binaries come from the shards that built them (each built once per run;
+    # they used to be compiled again here with `-p` feature resolution).
+    needs: [build-node-image, test]
     # Run on PRs, on main, AND in the merge queue (`merge_group`). Without the
     # merge_group arm this job is skipped in the queue, so a red integration run
     # could never gate the merge — which is exactly how a red PR slipped through.
     # It must also be added to the ruleset's required status checks.
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref == 'refs/heads/main'
+    # `always()`: a red test in some shard must not hide this job's own verdict.
+    # The shards export these binaries before they run their tests, and a
+    # missing one fails the job below.
+    if: always() && needs.build-node-image.result == 'success' && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref == 'refs/heads/main')
     timeout-minutes: 45
-    env:
-      # Line tables still give panic backtraces file:line.
-      CARGO_PROFILE_DEV_DEBUG: "1"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
       - name: Free disk space
         # Node image + containers + cluster-gated test builds exhaust the
         # runner (SIGBUS-in-ld / ENOSPC, t_9291a8dd). Same reclaim as
@@ -1470,18 +1525,20 @@ jobs:
           path: .
       - name: Load node image into Docker
         run: docker load < ferrosa-node-image.tar.gz
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Download the live-cluster test binaries the shards built
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
-          cache-on-failure: false
-          # Its own key. It shared the shards' key until F3, and because it
-          # finished first on main its narrow `-p` graph won the key, so every
-          # PR test build recompiled 358 of 387 crates (main run 48361901331).
-          shared-key: live-cluster-tests
-          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
-      - name: Free disk space
+          pattern: live-cluster-bins-*
+          path: live-cluster-bins
+          merge-multiple: true
+      - name: Check both binaries arrived
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
-          df -h /
+          for bin in fts_live_cluster replicated_jsonb_index_live; do
+            [ -f "live-cluster-bins/$bin" ] && [ -f "live-cluster-bins/$bin.cwd" ] \
+              || { echo "::error::no shard exported $bin (scripts/ci/pr-test-suite.sh export-bins)"; exit 1; }
+            # upload-artifact does not keep file modes.
+            chmod +x "live-cluster-bins/$bin"
+          done
       - name: Bring up cluster
         run: |
           ./scripts/test-cluster-up-ci.sh > /tmp/cluster-env
@@ -1489,14 +1546,14 @@ jobs:
       - name: Run ignored (cluster-gated) tests
         env:
           FERROSA_TEST_CONTAINERS: "1"
-        # Named targets, not `--workspace`: the workspace form compiled all ~214
-        # test binaries a second time (Test + Coverage already builds them) to
-        # run the ONE ignored test in the tree. tests/ci/test_ignored_test_partition.py
-        # fails when an #[ignore] appears in a target this list does not name,
-        # and nightly-slow-tests.yml still runs the whole workspace selection.
+        # Named targets: the ONE ignored test in the tree, from the binary its
+        # shard built. tests/ci/test_ignored_test_partition.py fails when an
+        # #[ignore] appears in a target this list does not name, and
+        # nightly-slow-tests.yml still runs the whole workspace selection. Run
+        # in the directory cargo test runs it in (the shard's nextest list).
         run: |
-          cargo test --all-features -p ferrosa-cql --test fts_live_cluster \
-            -- --ignored
+          (cd "$(cat live-cluster-bins/fts_live_cluster.cwd)" && \
+            "$GITHUB_WORKSPACE/live-cluster-bins/fts_live_cluster" --ignored)
       - name: Put cqlsh on PATH (docker, no host install)
         # The live test shells out to `cqlsh <host> <port> -e <stmt>`. This
         # wrapper forwards to the same cassandra:5.0 image the PostgreSQL
@@ -1511,11 +1568,10 @@ jobs:
         # GITHUB_ENV (127.0.0.1:9042-9044). The Test + Coverage job skips this
         # test by name (it has no cluster); this is where it runs. It panics if
         # the variable is unset, so a wiring regression is loud.
+        # The shard's --all-features build enables live-infra-tests.
         run: |
-          # --all-features (not just live-infra-tests) keeps the build shared
-          # with the rest of this job's cache; it enables live-infra-tests.
-          cargo test --all-features -p ferrosa-cluster \
-            --test replicated_jsonb_index_live -- --nocapture
+          (cd "$(cat live-cluster-bins/replicated_jsonb_index_live.cwd)" && \
+            "$GITHUB_WORKSPACE/live-cluster-bins/replicated_jsonb_index_live" --nocapture)
       - name: Collect cluster logs on failure
         if: failure()
         run: |

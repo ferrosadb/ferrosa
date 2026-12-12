@@ -101,6 +101,27 @@ class CoverageWorkflowTest(unittest.TestCase):
         upload = [s for s in steps if s.get("with", {}).get("name") == "coverage-report-${{ matrix.shard }}"]
         self.assertEqual(len(upload), 1)
 
+    def test_the_coverage_export_follows_every_instrumented_run(self):
+        # The lcov holds only the profiles written before the export, so it
+        # comes after the main run, the harnesses and the oracle.
+        runs = [s.get("run", "") for s in self.jobs["test"]["steps"]]
+
+        def at(command):
+            hits = [i for i, run in enumerate(runs) if f"pr-test-suite.sh {command} " in run]
+            self.assertEqual(len(hits), 1, command)
+            return hits[0]
+
+        for command in ("run-main", "run-harness", "run-oracle"):
+            self.assertLess(at(command), at("report"), command)
+
+    def test_the_report_command_takes_the_shard_then_the_output(self):
+        # Every command parses the shard first (it picks the shard's targets),
+        # so `report <N> <out>` leaves exactly one argument, the lcov path.
+        text = SUITE.read_text()
+        report = text[text.index("  report)"):text.index("  *)")]
+        self.assertIn("[ $# -eq 1 ] || usage", report)
+        self.assertIn('--output-path "$1"', report)
+
     def test_every_shard_command_builds_and_runs_instrumented(self):
         text = SUITE.read_text()
         self.assertIn('eval "$(cargo llvm-cov show-env --export-prefix)"', text)

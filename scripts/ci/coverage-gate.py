@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Merge the coverage shards' lcov files and fail below the line-coverage floor.
+"""Merge the test shards' lcov files and fail below the line-coverage floor.
 
-The `Coverage (shard N/3)` jobs each run one third of the PR selection under
-`cargo llvm-cov` (scripts/ci/pr-test-suite.sh cover-main) and write an lcov
-file. A line counts as covered when any shard executed it, so the merged
-figure is the coverage of the whole selection.
+The `Tests (shard N/3)` jobs each build and run their own test binaries
+instrumented, and export an lcov file (scripts/ci/pr-test-suite.sh report). A
+line counts as covered when any shard executed it, so the merged figure is the
+coverage of the whole selection.
 
 The floor lives in scripts/ci/coverage-floor.json. It is a ratchet: it may be
 raised when coverage rises, and a PR that takes coverage below it fails. It is
