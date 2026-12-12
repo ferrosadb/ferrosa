@@ -173,4 +173,99 @@ mod tests {
         };
         assert!(dk1 < dk2); // tie-broken by key bytes
     }
+
+    /// Goldens for the key's observable behavior, pinned before its storage
+    /// changes (t_7a1e2cc3). A HashMap keyed by PartitionKey, every sort, and
+    /// every `{:?}` log line depend on these staying byte-identical.
+    mod golden {
+        use super::*;
+        use std::hash::{Hash, Hasher};
+
+        /// Records exactly what `Hash` feeds the hasher, so the test pins the
+        /// byte stream, not one hasher's digest of it.
+        #[derive(Default)]
+        struct Recorder(Vec<u8>);
+
+        impl Hasher for Recorder {
+            fn finish(&self) -> u64 {
+                0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes);
+            }
+        }
+
+        fn hash_stream(pk: &PartitionKey) -> Vec<u8> {
+            let mut r = Recorder::default();
+            pk.hash(&mut r);
+            r.0
+        }
+
+        #[test]
+        fn hash_feeds_length_prefix_then_bytes() {
+            let mut expected = 3usize.to_ne_bytes().to_vec();
+            expected.extend_from_slice(&[0xAA, 0x00, 0x7F]);
+            assert_eq!(
+                hash_stream(&PartitionKey::new(vec![0xAA, 0x00, 0x7F])),
+                expected
+            );
+            assert_eq!(
+                hash_stream(&PartitionKey::new(vec![])),
+                0usize.to_ne_bytes().to_vec()
+            );
+        }
+
+        #[test]
+        fn eq_and_ord_are_bytewise() {
+            let k = |b: &[u8]| PartitionKey::from(b);
+            assert_eq!(k(b"abc"), k(b"abc"));
+            assert_ne!(k(b"abc"), k(b"abd"));
+            assert!(k(b"ab") < k(b"abc"));
+            assert!(k(b"abc") < k(b"abd"));
+            assert!(k(b"") < k(b"\x00"));
+            assert!(k(b"\x7f") < k(b"\x80"), "unsigned byte order");
+        }
+
+        #[test]
+        fn debug_output() {
+            assert_eq!(
+                format!("{:?}", PartitionKey::new(vec![1, 2, 255])),
+                "PartitionKey([1, 2, 255])"
+            );
+            let dk = DecoratedKey {
+                token: Token(-7),
+                key: PartitionKey::new(vec![9]),
+            };
+            assert_eq!(
+                format!("{dk:?}"),
+                "DecoratedKey { token: Token(-7), key: PartitionKey([9]) }"
+            );
+        }
+
+        #[test]
+        fn decorated_key_token_and_order() {
+            let dk = DecoratedKey::new(PartitionKey::from(b"golden".as_slice()));
+            assert_eq!(dk.token, Token::from_key(b"golden"));
+            let (h1, h2) = dk.filter_hash();
+            assert_eq!(
+                (h1, h2),
+                crate::murmur3::hash3_x64_128(b"golden", 0),
+                "filter hash is murmur3 over the raw key bytes"
+            );
+            let same_token = |b: &[u8]| DecoratedKey {
+                token: Token(1),
+                key: PartitionKey::from(b),
+            };
+            assert!(same_token(b"a") < same_token(b"b"));
+            assert_eq!(same_token(b"a"), same_token(b"a"));
+        }
+
+        #[test]
+        fn bytes_round_trip() {
+            let pk = PartitionKey::new(vec![3, 1, 4, 1, 5]);
+            assert_eq!(pk.as_bytes(), &[3, 1, 4, 1, 5]);
+            assert_eq!(pk.len(), 5);
+            assert_eq!(pk.clone().into_bytes(), vec![3, 1, 4, 1, 5]);
+        }
+    }
 }
