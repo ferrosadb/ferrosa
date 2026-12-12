@@ -206,7 +206,7 @@ impl SpillOrder<Row> for RowOrder {
     }
 }
 
-/// Wrap a contextual message as an `Error::Io` (the `Io` variant carries a
+/// Wrap a contextual message as an `ferrosa_common::ErrorKind::Io` (the `Io` variant carries a
 /// `std::io::Error`, so string context is threaded through one).
 fn io_error(msg: String) -> Error {
     Error::Io(std::io::Error::other(msg))

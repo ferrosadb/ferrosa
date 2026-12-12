@@ -4958,7 +4958,7 @@ mod tests {
     }
 
     /// Build a flushed-then-corrupted local SSTable so a local read of `key`
-    /// fails loud with [`ferrosa_common::Error::CorruptSstable`].
+    /// fails loud with [`ferrosa_common::ErrorKind::CorruptSstable`].
     ///
     /// Writes `row`, flushes it to an SSTable, then truncates every `-Data.db`
     /// component for the table to a single byte. The data lives ONLY in that

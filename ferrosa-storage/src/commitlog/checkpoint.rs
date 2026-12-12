@@ -208,7 +208,7 @@ pub(super) fn publish_atomically(
 
 /// Parses a `"keyspace.table"` string into a [`TableId`].
 ///
-/// Returns `Error::InvalidFormat` if the string does not contain exactly one
+/// Returns `ferrosa_common::ErrorKind::InvalidFormat` if the string does not contain exactly one
 /// `.` separator.
 fn parse_table_id(s: &str) -> ferrosa_common::Result<TableId> {
     match s.splitn(2, '.').collect::<Vec<_>>()[..] {

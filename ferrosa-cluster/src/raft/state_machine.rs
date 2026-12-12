@@ -7143,8 +7143,10 @@ mod tests {
         );
         engine.register_system_tables().unwrap();
         assert!(matches!(
-            engine.check_write_admission(),
-            Err(ferrosa_common::Error::InvalidData(_))
+            engine
+                .check_write_admission()
+                .map_err(ferrosa_common::Error::into_kind),
+            Err(ferrosa_common::ErrorKind::InvalidData(_))
         ));
         let schema = Arc::new(test_schema_instance());
         let mut sm = FerrosStateMachine::with_side_effects(Arc::clone(&schema), engine);

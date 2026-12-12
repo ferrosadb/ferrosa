@@ -345,30 +345,30 @@ fn cluster_error_to_common(err: ClusterError) -> ferrosa_common::Error {
             received,
             required,
             data_present,
-        } => ferrosa_common::Error::ReadTimeout {
+        } => ferrosa_common::Error::from(ferrosa_common::ErrorKind::ReadTimeout {
             consistency,
             received,
             required,
             data_present,
-        },
+        }),
         ClusterError::WriteTimeout {
             consistency,
             received,
             required,
-        } => ferrosa_common::Error::WriteTimeout {
+        } => ferrosa_common::Error::from(ferrosa_common::ErrorKind::WriteTimeout {
             consistency,
             received,
             required,
-        },
+        }),
         ClusterError::Unavailable {
             consistency,
             required,
             alive,
-        } => ferrosa_common::Error::Unavailable {
+        } => ferrosa_common::Error::from(ferrosa_common::ErrorKind::Unavailable {
             consistency,
             required,
             alive,
-        },
+        }),
         ClusterError::Overloaded(msg) => {
             ferrosa_common::Error::InvalidData(format!("overloaded: {msg}"))
         }

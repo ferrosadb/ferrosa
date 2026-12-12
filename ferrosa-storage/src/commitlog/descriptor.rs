@@ -65,10 +65,12 @@ impl SegmentDescriptor {
         let stored_crc = u32::from_be_bytes([buf[13], buf[14], buf[15], buf[16]]);
 
         if expected_crc != stored_crc {
-            return Err(ferrosa_common::Error::ChecksumMismatch {
-                expected: expected_crc,
-                actual: stored_crc,
-            });
+            return Err(ferrosa_common::Error::from(
+                ferrosa_common::ErrorKind::ChecksumMismatch {
+                    expected: expected_crc,
+                    actual: stored_crc,
+                },
+            ));
         }
 
         let version = buf[0];

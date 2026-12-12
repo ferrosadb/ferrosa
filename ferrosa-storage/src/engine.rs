@@ -3763,13 +3763,15 @@ impl StorageEngine {
         if memtable_size >= self.config.memtable_backpressure_bytes {
             self.request_flush();
             crate::metrics::inc_write_admission_rejected("hard_memtable");
-            return Err(ferrosa_common::Error::Overloaded {
-                reason: format!(
+            return Err(ferrosa_common::Error::from(
+                ferrosa_common::ErrorKind::Overloaded {
+                    reason: format!(
                     "memtable backpressure threshold exceeded: size={memtable_size} threshold={}",
                     self.config.memtable_backpressure_bytes
                 ),
-                table: table_id.to_string(),
-            });
+                    table: table_id.to_string(),
+                },
+            ));
         }
         Ok(())
     }
@@ -3812,14 +3814,16 @@ impl StorageEngine {
             } else {
                 "hard_flush_lag"
             });
-            return Err(ferrosa_common::Error::Overloaded {
-                reason: if memtable_pressure >= 1.0 {
-                    format!("memtable pressure reached hard limit ({memtable_size} bytes)")
-                } else {
-                    "write-pump blocked rate reached hard limit".to_owned()
+            return Err(ferrosa_common::Error::from(
+                ferrosa_common::ErrorKind::Overloaded {
+                    reason: if memtable_pressure >= 1.0 {
+                        format!("memtable pressure reached hard limit ({memtable_size} bytes)")
+                    } else {
+                        "write-pump blocked rate reached hard limit".to_owned()
+                    },
+                    table: table_id.to_string(),
                 },
-                table: table_id.to_string(),
-            });
+            ));
         }
 
         if pressure < self.write_admission.soft_pressure {
@@ -3855,14 +3859,16 @@ impl StorageEngine {
             } else {
                 "hard_flush_lag"
             });
-            return Err(ferrosa_common::Error::Overloaded {
-                reason: if memtable_pressure >= 1.0 {
-                    format!("memtable pressure reached hard limit ({memtable_size} bytes)")
-                } else {
-                    "write-pump blocked rate reached hard limit".to_owned()
+            return Err(ferrosa_common::Error::from(
+                ferrosa_common::ErrorKind::Overloaded {
+                    reason: if memtable_pressure >= 1.0 {
+                        format!("memtable pressure reached hard limit ({memtable_size} bytes)")
+                    } else {
+                        "write-pump blocked rate reached hard limit".to_owned()
+                    },
+                    table: table_id.to_string(),
                 },
-                table: table_id.to_string(),
-            });
+            ));
         }
         Ok(())
     }
@@ -5771,9 +5777,9 @@ impl StorageEngine {
     ) -> std::pin::Pin<
         Box<dyn futures::stream::Stream<Item = ferrosa_common::Result<Arc<Partition>>> + Send>,
     > {
-        let error = ferrosa_common::Error::NoSuchTable {
+        let error = ferrosa_common::Error::from(ferrosa_common::ErrorKind::NoSuchTable {
             table: table_id.to_string(),
-        };
+        });
         Box::pin(futures::stream::once(async move { Err(error) }))
     }
 

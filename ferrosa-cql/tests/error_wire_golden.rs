@@ -337,41 +337,41 @@ fn golden_storage_and_cluster_error_mapping() {
 
     let cases: Vec<(CqlError, u32, &str)> = vec![
         (
-            StorageError::Overloaded {
+            StorageError::from(ferrosa_common::ErrorKind::Overloaded {
                 reason: "hard memtable pressure".into(),
                 table: "ks.t".into(),
-            }
+            })
             .into(),
             0x1001,
             "table=ks.t reason=hard memtable pressure",
         ),
         (
-            StorageError::ReadTimeout {
+            StorageError::from(ferrosa_common::ErrorKind::ReadTimeout {
                 consistency: "LOCAL_QUORUM".into(),
                 received: 1,
                 required: 2,
                 data_present: false,
-            }
+            })
             .into(),
             0x1200,
             "read timeout: CL=LOCAL_QUORUM, received=1, required=2, data_present=false",
         ),
         (
-            StorageError::WriteTimeout {
+            StorageError::from(ferrosa_common::ErrorKind::WriteTimeout {
                 consistency: "QUORUM".into(),
                 received: 1,
                 required: 2,
-            }
+            })
             .into(),
             0x1100,
             "write timeout: CL=QUORUM, received=1, required=2",
         ),
         (
-            StorageError::Unavailable {
+            StorageError::from(ferrosa_common::ErrorKind::Unavailable {
                 consistency: "ALL".into(),
                 required: 3,
                 alive: 2,
-            }
+            })
             .into(),
             0x1000,
             "unavailable: CL=ALL, required=3, alive=2",
@@ -423,20 +423,20 @@ fn golden_storage_and_cluster_error_mapping() {
             "read timeout: CL=TWO, received=1, required=2, data_present=true",
         ),
         (
-            ClusterError::Storage(StorageError::Unavailable {
+            ClusterError::Storage(StorageError::from(ferrosa_common::ErrorKind::Unavailable {
                 consistency: "THREE".into(),
                 required: 3,
                 alive: 1,
-            })
+            }))
             .into(),
             0x1000,
             "unavailable: CL=THREE, required=3, alive=1",
         ),
         (
-            ClusterError::Storage(StorageError::Overloaded {
+            ClusterError::Storage(StorageError::from(ferrosa_common::ErrorKind::Overloaded {
                 reason: "r".into(),
                 table: "ks.t".into(),
-            })
+            }))
             .into(),
             0x1001,
             "table=ks.t reason=r",

@@ -19,7 +19,7 @@ use ferrosa_common::{CellValue, Error, Result, TableSchema};
 use ferrosa_sstable::types::{DeletionTime, Partition, Row};
 
 /// Fail-loud guard: validate every cell in `row` against the column's
-/// declared fixed-width type. Returns `Err(Error::InvalidData(_))` on
+/// declared fixed-width type. Returns `Err(ferrosa_common::ErrorKind::InvalidData(_))` on
 /// the first mismatch.
 ///
 /// Static columns are indexed first (`0..static_columns.len()`), then

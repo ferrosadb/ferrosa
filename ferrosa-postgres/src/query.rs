@@ -1956,11 +1956,11 @@ mod direct_row_tests {
 /// server sheds load it could have had the client pace instead.
 ///
 /// `Error::is_backpressure()` is the shared classifier (it covers
-/// `Error::Overloaded` and the disk-reserve refusal), so this stays in step with
+/// `ferrosa_common::ErrorKind::Overloaded` and the disk-reserve refusal), so this stays in step with
 /// the CQL front end rather than re-deciding what counts as backpressure.
 pub(crate) fn write_error_response(error: &ferrosa_common::Error) -> BackendMessage {
     if error.is_backpressure() {
-        // `is_backpressure()` has two branches: the typed `Error::Overloaded`,
+        // `is_backpressure()` has two branches: the typed `ferrosa_common::ErrorKind::Overloaded`,
         // and a legacy STRING match on `InvalidData` (`starts_with("overloaded:")`)
         // that exists only because the error type is flattened on some paths.
         // The string branch FAILS OPEN — if `Overloaded`'s Display ever changes,

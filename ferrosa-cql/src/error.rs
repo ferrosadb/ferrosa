@@ -880,10 +880,10 @@ mod tests {
 
     #[test]
     fn typed_storage_overload_maps_to_cql_overloaded() {
-        let error = ferrosa_common::Error::Overloaded {
+        let error = ferrosa_common::Error::from(ferrosa_common::ErrorKind::Overloaded {
             reason: "hard memtable pressure".into(),
             table: "ks.tbl".into(),
-        };
+        });
         let cql_error: CqlError = error.into();
         assert_eq!(cql_error.error_code(), 0x1001);
         assert!(matches!(cql_error, CqlError::Overloaded(message) if message.contains("ks.tbl")));

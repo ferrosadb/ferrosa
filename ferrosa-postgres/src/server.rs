@@ -1945,7 +1945,7 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
                 // too deep to widen in this change. Wrapping the reason in
                 // `InvalidData` at least reaches `is_backpressure()`'s
                 // documented string branch (`starts_with("overloaded:")`),
-                // which matches `Error::Overloaded`'s Display, so a
+                // which matches `ferrosa_common::ErrorKind::Overloaded`'s Display, so a
                 // distributed commit refused for pressure can still be
                 // classified. Best-effort by construction, not by accident.
                 Err(error) => Err(MvccCommitError::Storage(

@@ -481,8 +481,8 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         assert!(
             matches!(
-                SegmentReader::open(&path),
-                Err(ferrosa_common::Error::UnsupportedVersion(_))
+                SegmentReader::open(&path).map_err(ferrosa_common::Error::into_kind),
+                Err(ferrosa_common::ErrorKind::UnsupportedVersion(_))
             ),
             "a CRC-valid future WAL must not be interpreted as the current mutation format"
         );

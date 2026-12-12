@@ -4766,7 +4766,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// escape: a missing SSTable means missing rows, which reads as the rows
     /// not existing. So an SSTable that cannot be opened or read
     /// ([`Self::unreadable_sstable`], surfaced as a typed
-    /// [`ferrosa_common::Error::CorruptSstable`]) is retried against a freshly
+    /// [`ferrosa_common::ErrorKind::CorruptSstable`]) is retried against a freshly
     /// loaded view — the transient compaction window retires the input and the
     /// merged output serves the rows — and once the bound is exhausted the
     /// SSTable is quarantined for anti-entropy repair and the typed error is
@@ -5704,7 +5704,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// last-write-wins across overlapping memtable/SSTable sources.
     ///
     /// An SSTable covering the partition that cannot be opened or read fails
-    /// the visit (typed [`ferrosa_common::Error::CorruptSstable`]); a window
+    /// the visit (typed [`ferrosa_common::ErrorKind::CorruptSstable`]); a window
     /// recomputed from a subset of its sources would be silently wrong.
     pub fn visit_time_series_window_rows<Cb>(
         &self,
@@ -8777,7 +8777,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// stay on the hot path.
     ///
     /// An SSTable in the view that cannot be opened or read fails the walk
-    /// (typed [`ferrosa_common::Error::CorruptSstable`]) rather than hashing a
+    /// (typed [`ferrosa_common::ErrorKind::CorruptSstable`]) rather than hashing a
     /// partial range. Open-stage failures retry against a fresh view before
     /// any callback has run; once `cb` has been invoked a failure is final,
     /// since a retry would deliver partitions twice.
@@ -9365,7 +9365,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// order, merged across the memtables and every SSTable, each trimmed to
     /// `row_limit` rows when `row_limit > 0`. The caller's `limit` is the only
     /// bound. An SSTable in the view that cannot be opened or read fails the
-    /// read (typed [`ferrosa_common::Error::CorruptSstable`]) after the
+    /// read (typed [`ferrosa_common::ErrorKind::CorruptSstable`]) after the
     /// fresh-view retry bound; it never returns fewer rows as `Ok`.
     pub fn read_range_limited_rows(
         &self,
@@ -9805,15 +9805,17 @@ impl<F: FlushTarget> TableStore<F> {
             return Ok(());
         }
         let schema = self.schema.load();
-        Err(ferrosa_common::Error::Overloaded {
-            reason: format!(
-                "vector index {index_name} is being rebuilt for {} generation(s) (e.g. {}); \
+        Err(ferrosa_common::Error::from(
+            ferrosa_common::ErrorKind::Overloaded {
+                reason: format!(
+                    "vector index {index_name} is being rebuilt for {} generation(s) (e.g. {}); \
                  ANN would miss their rows, retry shortly",
-                pending.len(),
-                pending[0]
-            ),
-            table: format!("{}.{}", schema.keyspace, schema.table),
-        })
+                    pending.len(),
+                    pending[0]
+                ),
+                table: format!("{}.{}", schema.keyspace, schema.table),
+            },
+        ))
     }
 
     /// Delete every vector sidecar of `index_name` (global, scoped and

@@ -64,7 +64,7 @@ pub struct StandaloneOptions {
     /// Result-cursor tunables (TTL, cap, close grace).
     pub cursor_config: crate::result_cursor::ResultCursorConfig,
     /// Hard write-admission threshold: once the memtable reaches this, a write
-    /// is REFUSED with `Error::Overloaded` rather than accepted.
+    /// is REFUSED with `ferrosa_common::ErrorKind::Overloaded` rather than accepted.
     ///
     /// `u64::MAX` (the default) disables admission control, which is what every
     /// other test wants — they are not testing backpressure and an accidental

@@ -47,10 +47,18 @@ here — it lives in `ferrosa-cql` / `ferrosa-row-bridge`.
   and Cassandra marshal class, plus `kind_name` / `display_name` stringifiers.
   Every front-end resolves through it (T-022, FM-20); a new scalar is added in
   one place (the exhaustive `entry` match plus `SCALAR_TYPES`).
-- **Errors** — `Error` (`#[non_exhaustive]`) + `Result`; notable typed variant
-  `Error::CorruptSstable { gen, min_token, max_token }` with `corrupt_sstable()`
-  / `corrupt_sstable_range()` for failover + targeted repair, and
-  `is_backpressure()` for overload classification.
+- **Errors** — `Error` + `Result`. `Error` is one pointer (8 bytes), a boxed
+  `ErrorKind` (`#[non_exhaustive]`), so `Result<()>` is 8 bytes and a `Result`
+  with a register-sized `Ok` is at most 16 and returns in registers
+  (`error::tests::error_is_small`). Match with `err.kind()`
+  (`ferrosa_common::ErrorKind::X`; name it by path outside this crate, it
+  shares a name with `std::io::ErrorKind`). Build with the variant-named
+  constructors (`Error::InvalidData(msg)`, `.map_err(Error::Io)`) or
+  `ErrorKind::X { .. }.into()`. Display and `{:?}` are unchanged
+  (`error::tests::display_golden`). Notable typed variant
+  `ErrorKind::CorruptSstable { gen, min_token, max_token }` with
+  `corrupt_sstable()` / `corrupt_sstable_range()` for failover + targeted
+  repair, and `is_backpressure()` for overload classification.
 - **Accord primitives** — `Timestamp`, `TxnId`, `BallotNumber` /
   `AcceptedBallot` / `PromisedBallot` (type-safe role separation),
   `HybridLogicalClock` (coherent time/sequence locking, drift-rejecting `merge`), `BallotGenerator`,
@@ -188,7 +196,7 @@ back:
 | Keys | `PartitionKey`, `DecoratedKey`, `DecoratedKey::filter_hash` |
 | Cells | `CellValue::{live,expiring,tombstone,is_live,is_tombstone,is_expiring}` |
 | Types | `DataType`, `CqlType::type_id`, `CqlValue` |
-| Errors | `Error`, `Result`, `Error::{corrupt_sstable,corrupt_sstable_range,is_backpressure}` |
+| Errors | `Error`, `ErrorKind`, `Result`, `Error::{kind,into_kind,corrupt_sstable,corrupt_sstable_range,is_backpressure}` |
 | Accord | `Timestamp`, `TxnId`, `BallotNumber`/`AcceptedBallot`/`PromisedBallot`, `HybridLogicalClock`, `BallotGenerator`, `TxnPhase`, `TxnState` |
 | Schema | `TableSchema`, `ColumnDefinition`, `PinConfig`, `fixed_width_for_marshal_type`, `validate_cell_bytes`, `validate_clustering_shape` |
 | Geometry | `Geometry`, `marshal_wkb`, `parse_wkb` |

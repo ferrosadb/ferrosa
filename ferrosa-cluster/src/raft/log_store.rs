@@ -799,7 +799,7 @@ impl SledLogStore {
 
     /// True only for the transient "directory lock already held" condition,
     /// not a real corruption/IO fault. sled wraps the OS `EWOULDBLOCK` as
-    /// `Error::Io` whose message contains "could not acquire lock".
+    /// `ferrosa_common::ErrorKind::Io` whose message contains "could not acquire lock".
     ///
     /// `pub(crate)`: the controller's post-give-up recovery
     /// (`open_raft_log_store_with_recovery`) must tell a transient

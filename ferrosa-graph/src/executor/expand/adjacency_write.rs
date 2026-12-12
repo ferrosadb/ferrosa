@@ -230,7 +230,7 @@ async fn adjacency_write_with_retry(
 
 /// Distinguish a transient replica-schema-lag write timeout (retryable) from
 /// a real cluster failure (not retryable). The cluster coordinator surfaces a
-/// write timeout as the typed `Error::WriteTimeout` (t_43f70b3a; it was once
+/// write timeout as the typed `ferrosa_common::ErrorKind::WriteTimeout` (t_43f70b3a; it was once
 /// `InvalidData("cluster: write timeout: …")`, and that text is still accepted
 /// from a path that wraps it). Any other error (unavailable, validation,
 /// storage I/O) is final.
@@ -319,11 +319,13 @@ mod tests {
             let lagging = self.lagging.load(Ordering::SeqCst);
             if lagging > 0 {
                 self.lagging.store(lagging - 1, Ordering::SeqCst);
-                return Err(ferrosa_common::Error::WriteTimeout {
-                    consistency: "QUORUM".to_string(),
-                    received: 1,
-                    required: 2,
-                });
+                return Err(ferrosa_common::Error::from(
+                    ferrosa_common::ErrorKind::WriteTimeout {
+                        consistency: "QUORUM".to_string(),
+                        received: 1,
+                        required: 2,
+                    },
+                ));
             }
             GraphWrite::write(&self.inner, table_id, key, row, timestamp, cl, strategy).await
         }

@@ -374,10 +374,10 @@ pub fn read_statistics(data: &[u8]) -> Result<Statistics> {
     let count_crc_expected = u32_be(data, 4);
     let count_crc_actual = crc32_of_i32(component_count as i32);
     if count_crc_expected != count_crc_actual {
-        return Err(Error::ChecksumMismatch {
+        return Err(Error::from(ferrosa_common::ErrorKind::ChecksumMismatch {
             expected: count_crc_expected,
             actual: count_crc_actual,
-        });
+        }));
     }
 
     // TOC: component_count * (ordinal i32, offset i32), starting at byte 8.
@@ -401,10 +401,10 @@ pub fn read_statistics(data: &[u8]) -> Result<Statistics> {
         h.finalize()
     };
     if toc_crc_expected != toc_crc_actual {
-        return Err(Error::ChecksumMismatch {
+        return Err(Error::from(ferrosa_common::ErrorKind::ChecksumMismatch {
             expected: toc_crc_expected,
             actual: toc_crc_actual,
-        });
+        }));
     }
 
     // Parse TOC entries and sort by ordinal.
@@ -439,10 +439,10 @@ pub fn read_statistics(data: &[u8]) -> Result<Statistics> {
         let expected_crc = u32_be(data, comp_end);
         let actual_crc = crc32fast::hash(comp_data);
         if expected_crc != actual_crc {
-            return Err(Error::ChecksumMismatch {
+            return Err(Error::from(ferrosa_common::ErrorKind::ChecksumMismatch {
                 expected: expected_crc,
                 actual: actual_crc,
-            });
+            }));
         }
 
         components.push((ordinal, comp_data));
