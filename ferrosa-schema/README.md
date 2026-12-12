@@ -87,6 +87,10 @@ SSTable rows for `system_schema.*` / `system_auth.*` are written by
   `Schema::check_login_rate_limit` / `record_login_failure` / `complete_login`
   (t_e1c819ad), so a lockout is shared across protocols; `complete_login` also
   refuses `NOLOGIN` roles, whose SCRAM verifier is stored all the same.
+  `Schema::login_roles_configured()` answers whether any role can log in, and
+  `auth::bootstrap::NO_ROLES_REFUSAL` is the text every login listener
+  (PostgreSQL wire, Bolt) refuses with when none can (ADR-024). Both live here so
+  the listeners share one decision.
   Fresh installs do not create the historical `cassandra/cassandra` account.
   A legacy `cassandra` superuser is created only when the secrets provider
   supplies an explicit `superuser_password` (`FERROSA_SUPERUSER_PASSWORD` for

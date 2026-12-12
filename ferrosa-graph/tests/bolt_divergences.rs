@@ -16,7 +16,7 @@ use ferrosa_graph::bolt::server::{start_bolt_server, BoltConfig};
 use ferrosa_graph::engine::GraphEngine;
 use ferrosa_graph::executor::expand::GraphEngineConfig;
 use ferrosa_schema::auth::bootstrap::{
-    seed_default_roles_with_config, SeedConfig, SEED_ADMIN_USER,
+    seed_default_roles_with_config, SeedConfig, NO_ROLES_REFUSAL, SEED_ADMIN_USER,
 };
 use ferrosa_schema::auth::role::AuthContext;
 use ferrosa_schema::metadata::keyspace::{KeyspaceMetadata, ReplicationParams};
@@ -209,6 +209,12 @@ impl Node {
     /// `FERROSA_SEED_ADMIN_PASSWORD` boots one.
     async fn start() -> Self {
         Self::start_with(true).await
+    }
+
+    /// An unowned node: authentication disabled, so no role is seeded and the
+    /// registry holds no login role (ADR-024).
+    async fn start_unowned() -> Self {
+        Self::start_with(false).await
     }
 
     async fn start_with(owned: bool) -> Self {
@@ -465,6 +471,77 @@ fn ints(rows: &[Vec<PackValue>]) -> Vec<i64> {
             other => panic!("expected an integer column, got {other:?}"),
         })
         .collect()
+}
+
+// ── t_7ee4ab54: Bolt login on a node with no login role (ADR-024) ──────────
+
+/// The `code` and `message` of a FAILURE reply, or a panic naming the reply.
+fn failure_of(reply: &BoltMessage, ctx: &str) -> (String, String) {
+    let BoltMessage::Failure { metadata } = reply else {
+        panic!("{ctx}: expected a FAILURE, got {reply:?}");
+    };
+    let field = |key: &str| match metadata.iter().find(|(k, _)| k == key) {
+        Some((_, PackValue::String(v))) => v.clone(),
+        other => panic!("{ctx}: FAILURE has no string `{key}`: {other:?}"),
+    };
+    (field("code"), field("message"))
+}
+
+/// The Bolt status code for an authentication refusal.
+const UNAUTHORIZED: &str = "Neo.ClientError.Security.Unauthorized";
+
+/// An unowned node refuses a credential-less HELLO by name, at HELLO, with
+/// ADR-024's text and an authentication status code: the session never
+/// starts, so the refusal cannot surface later as a write denial.
+#[tokio::test]
+async fn an_unowned_node_refuses_a_credentialless_hello_by_name() {
+    let node = Node::start_unowned().await;
+    let (_client, reply) = node
+        .hello(vec![("scheme".into(), PackValue::String("none".into()))])
+        .await;
+    let (code, message) = failure_of(&reply, "credential-less HELLO");
+    assert_eq!(code, UNAUTHORIZED);
+    assert_eq!(message, NO_ROLES_REFUSAL);
+    node.stop().await;
+}
+
+/// Credentials do not change the answer: with no login role there is nothing
+/// to check them against, so no principal becomes a session.
+#[tokio::test]
+async fn an_unowned_node_refuses_a_credentialed_hello_by_name() {
+    let node = Node::start_unowned().await;
+    let (_client, reply) = node.hello(basic_auth("bench", "anything")).await;
+    let (code, message) = failure_of(&reply, "credentialed HELLO");
+    assert_eq!(code, UNAUTHORIZED);
+    assert_eq!(message, NO_ROLES_REFUSAL);
+    node.stop().await;
+}
+
+/// Positive control: on an owned node the same client, with the seeded
+/// administrator's credentials, logs in and writes.
+#[tokio::test]
+async fn an_owned_node_logs_in_with_credentials_and_writes() {
+    let node = Node::start().await;
+    node.declare_bench_schema();
+    let mut client = node.client().await;
+    client.ok("CREATE (n:BenchRow {pk: 1, bucket: 1})").await;
+    let rows = client.ok("MATCH (n:BenchRow) RETURN count(n) AS c").await;
+    assert_eq!(ints(&rows), vec![1], "the authenticated write landed");
+    node.stop().await;
+}
+
+/// Negative control: an owned node still refuses a wrong password, with the
+/// ordinary authentication failure, not the unowned-node text.
+#[tokio::test]
+async fn an_owned_node_refuses_a_wrong_password_without_the_unowned_text() {
+    let node = Node::start().await;
+    let (_client, reply) = node
+        .hello(basic_auth(SEED_ADMIN_USER, "not-the-password"))
+        .await;
+    let (code, message) = failure_of(&reply, "wrong-password HELLO");
+    assert_eq!(code, UNAUTHORIZED);
+    assert_ne!(message, NO_ROLES_REFUSAL);
+    node.stop().await;
 }
 
 // ── t_4fdfeb33: CREATE of an anonymous labelled node ─────────────────────────

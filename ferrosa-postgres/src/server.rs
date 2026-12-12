@@ -85,13 +85,10 @@ fn random_server_nonce() -> String {
 }
 
 /// Operator-facing text for the unowned-node posture: a node with no role that
-/// can authenticate over the PostgreSQL wire refuses every login with this
-/// message (ADR-024). Exported so the node's startup log and the wire `FATAL`
-/// cannot drift apart.
-pub const NO_ROLES_REFUSAL: &str =
-    "no roles are configured on this node, so no login can authenticate: \
-     enable CQL auth (FERROSA_AUTH_ENABLED=true) to seed the login roles, then set \
-     FERROSA_SEED_ADMIN_PASSWORD to choose the administrator password";
+/// can authenticate refuses every login with this message (ADR-024). Defined
+/// once in `ferrosa-schema` so this listener, Bolt and the startup logs cannot
+/// drift apart.
+pub use ferrosa_schema::auth::bootstrap::NO_ROLES_REFUSAL;
 
 /// SQLSTATE to report for a fatal connection error (fail loud to the client).
 fn sqlstate(err: &ConnError) -> &'static str {

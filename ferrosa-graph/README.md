@@ -38,6 +38,16 @@ matching environment variables, then supplies these config objects to the HTTP
 and Bolt servers. Bolt uses the resolved Graph HTTP host with its separately
 resolved port.
 
+**Login on a node with no login role (ADR-024).** When the schema registry has
+no role that can log in (`Schema::login_roles_configured()` is false, which is
+every node booted with auth disabled), Bolt refuses each HELLO by name, with or
+without credentials: a `FAILURE` with code
+`Neo.ClientError.Security.Unauthorized` and the shared
+`ferrosa_schema::auth::bootstrap::NO_ROLES_REFUSAL` text, then the connection
+closes. The listener logs the same text once at startup. The graph HTTP
+endpoint does not follow this yet: with `auth_disabled` it runs every request
+as a superuser (an open owner question).
+
 ## Current performance
 
 Bolt initializes scalar property indexes on first access to each permission-checked

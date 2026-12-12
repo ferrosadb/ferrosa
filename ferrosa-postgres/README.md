@@ -87,7 +87,8 @@ latest change have not yet been measured.
   live `ferrosa-schema` role store via [`SchemaVerifierStore`]. Fail loud: an
   unknown role / bad proof never authenticates, and a `NOLOGIN` role is refused
   even with a valid proof.
-- **Unowned-node posture** (ADR-024) — a node with `auth_enabled=false` seeds and
+- **Unowned-node posture** (ADR-024; the decision and text live in `ferrosa-schema`,
+  shared with Bolt) — a node with `auth_enabled=false` seeds and
   replays no roles, so no login can authenticate. The listener stays bound and
   refuses every login by name — `FATAL` `28000` "no roles are configured on this
   node, so no login can authenticate: enable CQL auth
