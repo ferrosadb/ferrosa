@@ -1165,6 +1165,11 @@ pub struct SSTableReader<R: ReadAt> {
     /// decoding any partition body — the cold-cache dominant cost
     /// (see bug-streaming-range-read-perf-50x-floor).
     partition_offsets: std::sync::OnceLock<std::sync::Arc<Vec<u64>>>,
+    /// Set when the walk that built `partition_offsets` stopped on a read
+    /// error, so the list ends before the last partition. A skip past its
+    /// last entry must then decode its way forward and meet that error,
+    /// never treat the end of the list as the end of the file.
+    partition_offsets_incomplete: AtomicBool,
     /// Lazily-populated `(token, byte-offset)` pairs in Data.db
     /// order (which is token-sorted). Built by walking the index
     /// with `peek_partition_key + skip_to_next_partition` once.
@@ -1209,6 +1214,7 @@ impl<R: ReadAt> SSTableReader<R> {
             digest_missing_warned: self.digest_missing_warned,
             rows: map(self.rows)?,
             partition_offsets: self.partition_offsets,
+            partition_offsets_incomplete: self.partition_offsets_incomplete,
             partition_token_offsets: self.partition_token_offsets,
             row_order: self.row_order,
             clustering_cmp: self.clustering_cmp,
@@ -1276,6 +1282,7 @@ impl<R: ReadAt> SSTableReader<R> {
             digest_missing_warned: AtomicBool::new(false),
             rows,
             partition_offsets: std::sync::OnceLock::new(),
+            partition_offsets_incomplete: AtomicBool::new(false),
             partition_token_offsets: std::sync::OnceLock::new(),
             row_order,
             clustering_cmp,
@@ -1541,16 +1548,19 @@ impl<R: ReadAt> SSTableReader<R> {
     /// `next_partition_metadata`) to one binary search + one pos
     /// assignment.
     ///
-    /// On error the offsets list is left empty and a warning is
-    /// logged; callers fall back to body-decode advancement.
+    /// A read error stops the walk: the list then holds only the partitions
+    /// before the error (possibly none), the reader is marked incomplete and
+    /// an error is logged once. `validate_data_extent` counts the list, and
+    /// `skip_to_next_partition` falls back to body-decode advancement past
+    /// its end, so the read error reaches the caller.
     pub fn partition_offsets(&self) -> std::sync::Arc<Vec<u64>> {
         self.partition_offsets
             .get_or_init(|| {
                 let mut offsets: Vec<u64> = Vec::new();
                 let mut iter = match self.partitions_iter() {
                     Ok(it) => it,
-                    Err(_) => {
-                        // Caller falls back to body-decode advance.
+                    Err(e) => {
+                        self.mark_partition_offsets_incomplete(0, &e);
                         return std::sync::Arc::new(offsets);
                     }
                 };
@@ -1559,12 +1569,29 @@ impl<R: ReadAt> SSTableReader<R> {
                     match iter.next_partition_count() {
                         Ok(Some(_)) => offsets.push(pos_before),
                         Ok(None) => break,
-                        Err(_) => break,
+                        Err(e) => {
+                            self.mark_partition_offsets_incomplete(offsets.len(), &e);
+                            break;
+                        }
                     }
                 }
                 std::sync::Arc::new(offsets)
             })
             .clone()
+    }
+
+    /// Record, once per reader, that the partition-offsets walk hit `error`
+    /// after `walked` partitions.
+    fn mark_partition_offsets_incomplete(&self, walked: usize, error: &ferrosa_common::Error) {
+        self.partition_offsets_incomplete
+            .store(true, Ordering::Release);
+        tracing::error!(
+            walked,
+            index_partitions = self.partition_index.key_count(),
+            %error,
+            "Data.db partition-offsets walk stopped on a read error; skips past the last \
+             walked partition decode forward instead of using the offsets"
+        );
     }
 
     /// Sorted `(token, byte-offset-in-Data.db)` pairs for every
@@ -1613,7 +1640,10 @@ impl<R: ReadAt> SSTableReader<R> {
         let mut out: Vec<(i64, u64)> = Vec::new();
         let mut iter = match self.partitions_iter() {
             Ok(it) => it,
-            Err(_) => return std::sync::Arc::new(out),
+            Err(error) => {
+                tracing::error!(%error, "token summary not built: Data.db could not be opened for a walk");
+                return std::sync::Arc::new(out);
+            }
         };
         let n = self.partition_index.key_count() as usize;
         let max = max_entries.max(1);
@@ -1631,15 +1661,34 @@ impl<R: ReadAt> SSTableReader<R> {
                     }
                 }
                 Ok(None) => break,
-                Err(_) => break,
+                Err(error) => {
+                    Self::log_token_summary_cut_short(i, &error);
+                    break;
+                }
             }
             i += 1;
             match iter.next_partition_metadata() {
                 Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
+                Ok(None) => break,
+                Err(error) => {
+                    Self::log_token_summary_cut_short(i, &error);
+                    break;
+                }
             }
         }
         std::sync::Arc::new(out)
+    }
+
+    /// The token summary holds only the samples before `error`. A seek still
+    /// anchors on an earlier sample and decodes forward, so it meets the same
+    /// error; this line is what says the summary is short.
+    fn log_token_summary_cut_short(walked: usize, error: &ferrosa_common::Error) {
+        tracing::error!(
+            walked,
+            %error,
+            "Data.db token-summary walk stopped on a read error; seeks past the last sample \
+             decode forward from it"
+        );
     }
 
     /// Look up a partition by its decorated key.
@@ -2788,6 +2837,17 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
         };
         self.pos = match offsets.get(next_idx) {
             Some(&p) => p,
+            None if self
+                .sst
+                .partition_offsets_incomplete
+                .load(Ordering::Acquire) =>
+            {
+                // The offsets end where their walk failed, not at the last
+                // partition. Decode forward so that failure is returned here
+                // or by the next read, and no partition is dropped.
+                self.next_partition_metadata()?;
+                return Ok(());
+            }
             None => self.sst.data_len, // past last partition → EOF
         };
         Ok(())
@@ -4348,6 +4408,168 @@ mod tests {
             .expect("restored file reads again");
         assert_eq!(partition.rows.len(), 2);
         assert_eq!(data.len_calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// One two-row partition per key over a [`MutableReadAt`] Data.db, with
+    /// the decompressed-chunk cache off. Returns the keys in file order.
+    fn mutable_reader(
+        keys: &[&[u8]],
+        compression: Option<crate::compression::Compression>,
+    ) -> (
+        SSTableReader<MutableReadAt>,
+        MutableReadAt,
+        Vec<DecoratedKey>,
+    ) {
+        use crate::types::{DeletionTime, LivenessInfo, Row};
+        use crate::writer::{SSTableWriter, WriteOptions};
+        use ferrosa_common::CellValue;
+
+        let mut keys: Vec<DecoratedKey> = keys
+            .iter()
+            .map(|key| DecoratedKey::new(PartitionKey::from(*key)))
+            .collect();
+        keys.sort();
+        let mut writer = SSTableWriter::new(
+            WriteOptions {
+                compression,
+                bloom_fp_chance: 0.01,
+                chunk_size: 512,
+                verify_output: false,
+            },
+            test_header(),
+        );
+        for key in &keys {
+            let rows = (0_i32..2)
+                .map(|idx| {
+                    Arc::new(Row {
+                        clustering: (idx + 1).to_be_bytes().to_vec(),
+                        cells: vec![(0, CellValue::live(vec![0x5a; 300], 1_000_000))],
+                        deletion: DeletionTime::LIVE,
+                        primary_key_liveness: LivenessInfo::with_timestamp(1_000_000),
+                    })
+                })
+                .collect();
+            writer
+                .add_partition(&Partition {
+                    key: key.clone(),
+                    deletion: DeletionTime::LIVE,
+                    static_row: None,
+                    rows,
+                })
+                .unwrap();
+        }
+        let output = writer.finish().unwrap();
+        let mutable = |bytes: Vec<u8>| MutableReadAt {
+            data: Arc::new(std::sync::Mutex::new(bytes)),
+            len_calls: Arc::new(AtomicU64::new(0)),
+        };
+        let data = mutable(output.data);
+        let mut reader = SSTableReader::open(SSTableComponents {
+            data: data.clone(),
+            partitions: mutable(output.partitions),
+            rows: mutable(output.rows),
+            filter: output.filter,
+            compression_info: output.compression_info,
+            statistics: output.statistics,
+        })
+        .unwrap();
+        reader.decompressed_chunks = ChunkCache::new(ChunkCacheConfig {
+            max_entries: 0,
+            max_bytes: 0,
+        });
+        (reader, data, keys)
+    }
+
+    /// Count the partitions an iterator yields, or its first error.
+    fn drain_partitions<R: crate::io::ReadAt>(iter: Result<PartitionIter<'_, R>>) -> Result<usize> {
+        let mut iter = iter?;
+        let mut seen = 0;
+        while iter.next_partition()?.is_some() {
+            seen += 1;
+        }
+        Ok(seen)
+    }
+
+    const CUT_KEYS: [&[u8]; 3] = [b"cut-a", b"cut-b", b"cut-c"];
+
+    /// Where the second partition starts in the uncompressed `CUT_KEYS` file.
+    /// Cutting there leaves a file that ends on a partition boundary: the cut
+    /// a length taken from the shortened file would mistake for a clean end.
+    fn second_partition_offset() -> usize {
+        let (probe, _, _) = mutable_reader(&CUT_KEYS, None);
+        let offsets = probe.partition_offsets();
+        assert_eq!(offsets.len(), 3);
+        offsets[1] as usize
+    }
+
+    /// Scans, iterators and clustering reads use the extent captured at open.
+    /// A Data.db cut short afterwards must fail them, never end them early.
+    #[test]
+    fn truncated_data_db_fails_scans_and_clustering_reads_until_restored() {
+        use crate::compression::Compression;
+        for compression in ["none", "lz4"] {
+            let codec = (compression == "lz4").then_some(Compression::Lz4);
+            let (reader, data, keys) = mutable_reader(&CUT_KEYS, codec);
+            let last = keys.last().unwrap();
+            let clustering = 1_i32.to_be_bytes();
+            let whole = data.data.lock().unwrap().clone();
+            let cut = if compression == "lz4" {
+                6
+            } else {
+                second_partition_offset()
+            };
+
+            data.data.lock().unwrap().truncate(cut);
+            let scan = drain_partitions(reader.scan_iter());
+            assert!(scan.is_err(), "{compression:?}: scan gave {scan:?}");
+            let iter = drain_partitions(reader.partitions_iter());
+            assert!(iter.is_err(), "{compression:?}: iterator gave {iter:?}");
+            let row = reader.get_clustering_row(last, &clustering);
+            assert!(
+                row.is_err(),
+                "{compression:?}: clustering read gave {row:?}"
+            );
+            assert_eq!(data.len_calls.load(Ordering::Relaxed), 1);
+
+            *data.data.lock().unwrap() = whole;
+            assert_eq!(drain_partitions(reader.scan_iter()).unwrap(), 3);
+            assert_eq!(drain_partitions(reader.partitions_iter()).unwrap(), 3);
+            let row = reader.get_clustering_row(last, &clustering).unwrap();
+            assert_eq!(row.expect("restored row").rows.len(), 1);
+            assert_eq!(data.len_calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    /// `skip_to_next_partition` moves by the cached partition offsets. On a
+    /// whole file it lands on the next partition and then on end of file.
+    #[test]
+    fn skip_to_next_partition_walks_a_whole_data_db() {
+        let (reader, _, keys) = mutable_reader(&CUT_KEYS, None);
+        let mut iter = reader.partitions_iter().unwrap();
+        iter.skip_to_next_partition().unwrap();
+        let second = iter.next_partition().unwrap().expect("second partition");
+        assert_eq!(second.key, keys[1]);
+        iter.skip_to_next_partition().unwrap();
+        assert!(iter.next_partition().unwrap().is_none());
+    }
+
+    /// The offsets walk stops at the first read error. A skip past the last
+    /// offset it reached must report that error, not jump to end of file and
+    /// drop the partitions the walk never saw.
+    #[test]
+    fn skip_to_next_partition_reports_a_data_db_cut_after_open() {
+        let cut = second_partition_offset();
+        let (reader, data, _) = mutable_reader(&CUT_KEYS, None);
+        data.data.lock().unwrap().truncate(cut);
+
+        let mut iter = reader.partitions_iter().unwrap();
+        let next = iter
+            .skip_to_next_partition()
+            .and_then(|()| iter.next_partition());
+        assert!(
+            next.is_err(),
+            "two partitions were cut off; the skip reported {next:?}"
+        );
     }
 
     /// Pinning the first chunk must never bypass validation of the next one.
