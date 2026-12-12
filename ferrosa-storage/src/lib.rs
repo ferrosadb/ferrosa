@@ -53,6 +53,8 @@ pub mod pin_config;
 pub mod quantized_range_cache;
 pub mod quarantine;
 pub mod range_merger;
+#[cfg(test)]
+mod read_span_level_tests;
 pub mod reader_pool;
 #[cfg(test)]
 mod replay_dedup_tests;
@@ -61,6 +63,7 @@ pub mod restore;
 pub mod row_watermark;
 pub mod rrd;
 pub(crate) mod runtime_tuning;
+pub use runtime_tuning::validate_env as validate_tunable_env;
 pub mod schema_snapshot;
 pub mod self_heal;
 pub mod size_units;
@@ -96,8 +99,9 @@ pub use compaction::{
 };
 pub use data_store::{DataStore, LocalDataStore};
 pub use engine::{
-    BatchOp, BatchTxn, IncrementalCompactionSchedule, IndexReloadOutcome, PersistedIndexRow,
-    StorageEngine, StorageEngineConfig, TempSortTableReservation, TimeSeriesWasmAggregateExecutor,
+    BatchOp, BatchTxn, IncrementalCompactionSchedule, IndexReloadOutcome, InlineRead, InlineWrite,
+    InlineWriteRefusal, PendingObserverDispatch, PersistedIndexRow, PointRead, StorageEngine,
+    StorageEngineConfig, TempSortTableReservation, TimeSeriesWasmAggregateExecutor,
     TimeSeriesWasmAggregateInvocation, FILTER_PREDICATE_OPTION_KEY,
 };
 pub use external_sort::{ExternalSorter, RowOrder, SortedRows};

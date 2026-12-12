@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[cfg(test)]
+#[path = "inline_write_tests.rs"]
+mod inline_write_tests;
+
 /// Whether a row write is admitted against its row's timestamp watermark
 /// (ADR-025, CL-90).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,6 +14,104 @@ enum WatermarkAdmission {
     PlainWrite,
     /// A copy from another replica: lands at its original timestamp.
     ReplicaCopy,
+}
+
+/// Whether a row write may do work that waits on the disk.
+#[derive(Clone, Copy)]
+enum BlockingWork<'a> {
+    /// The caller is on a thread that may block.
+    Allowed,
+    /// The caller is on an async runtime worker: stop before any such work.
+    Refused(&'a Arc<StorageEngine>),
+}
+
+/// Outcome of [`StorageEngine::try_write_inline`].
+#[derive(Debug)]
+#[must_use = "a pending write must be completed before acknowledgment"]
+pub enum InlineWrite {
+    /// The row is in the commit log and the memtable, exactly as after
+    /// [`StorageEngine::write`].
+    Applied,
+    /// The source row is applied, but observers registered during admission
+    /// must finish on a blocking thread. Do not replay the source write.
+    NeedsObserverDispatch(PendingObserverDispatch),
+    /// Nothing was written. Finishing the write may wait on the disk, so the
+    /// caller must run [`StorageEngine::write`] with `row` on a blocking thread.
+    NeedsBlockingThread {
+        /// The row, handed back unchanged.
+        row: Arc<Row>,
+        /// Why the write was not done inline.
+        reason: InlineWriteRefusal,
+    },
+}
+
+/// Owned, single-use completion bound to the engine that applied the source row.
+#[must_use = "complete observer dispatch before acknowledging the write"]
+pub struct PendingObserverDispatch {
+    engine: Arc<StorageEngine>,
+    mutation: Mutation,
+    total_start: Instant,
+    // Preserve the ordinary write's watermark-admission lifetime through dispatch.
+    admitted: Option<crate::row_watermark::Admitted>,
+}
+
+impl std::fmt::Debug for PendingObserverDispatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingObserverDispatch")
+            .field("keyspace", &self.mutation.keyspace)
+            .field("table", &self.mutation.table)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingObserverDispatch {
+    /// Finish exactly once on a thread allowed to block, using the original
+    /// engine. This never appends or applies the source mutation again.
+    pub fn complete(self) {
+        let Self {
+            engine,
+            mutation,
+            total_start,
+            admitted,
+        } = self;
+        // The mutation already owns these names. Construct the dispatch key
+        // here instead of carrying a second TableId through every InlineWrite.
+        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        engine.finish_row_write(&table_id, Some(mutation), total_start);
+        drop(admitted);
+    }
+}
+
+/// Why [`StorageEngine::try_write_inline`] did not write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InlineWriteRefusal {
+    /// The commit-log sync strategy (batch or group) holds the write until an
+    /// fsync covers it.
+    SyncWaitsForFsync,
+    /// The table has write observers; their derivation runs on the write path
+    /// and its cost is not bounded here.
+    TableHasObservers,
+    /// The active commit-log segment has no room: the append would rotate,
+    /// which creates a file and writes and fsyncs the old segment.
+    CommitLogSegmentFull,
+}
+
+impl InlineWriteRefusal {
+    /// Every refusal, for metrics that keep one counter per reason.
+    pub const ALL: [Self; 3] = [
+        Self::SyncWaitsForFsync,
+        Self::TableHasObservers,
+        Self::CommitLogSegmentFull,
+    ];
+
+    /// Stable label for metrics and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SyncWaitsForFsync => "sync_waits_for_fsync",
+            Self::TableHasObservers => "table_has_observers",
+            Self::CommitLogSegmentFull => "commit_log_segment_full",
+        }
+    }
 }
 
 impl StorageEngine {
@@ -74,13 +176,78 @@ impl StorageEngine {
         row: Arc<Row>,
         timestamp: i64,
     ) -> ferrosa_common::Result<()> {
+        let outcome = self.write_row(
+            table_id,
+            key,
+            row,
+            timestamp,
+            WatermarkAdmission::PlainWrite,
+            BlockingWork::Allowed,
+        )?;
+        Self::require_applied(outcome)
+    }
+
+    /// [`Self::write`] for a caller on an async runtime worker: the same
+    /// write, refusing known fsync waits and segment rotation.
+    ///
+    /// Returns [`InlineWrite::NeedsBlockingThread`], with nothing written,
+    /// when the commit-log sync strategy holds writes for an fsync, when the
+    /// table has write observers, or when the active commit-log segment is
+    /// full. Otherwise the write is the periodic-sync path: an append to the
+    /// in-memory segment, a wake of the sync thread and a memtable insert,
+    /// acknowledged before fsync. Admission (disk reserve, memtable
+    /// backpressure, row watermark) and every error are those of `write`.
+    ///
+    /// What can still take time here: the disk-reserve check runs `statvfs` at
+    /// most once a second (one caller per window), and contended memtable shard
+    /// locks may wait. An observer registered between eligibility and insertion
+    /// instead returns [`InlineWrite::NeedsObserverDispatch`]: the caller must
+    /// move that receipt to a blocking thread and complete it before acknowledgment,
+    /// without retrying the already applied source write.
+    pub fn try_write_inline(
+        self: &Arc<Self>,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        row: Arc<Row>,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<InlineWrite> {
+        if self.commit_log.append_waits_for_fsync() {
+            return Ok(InlineWrite::NeedsBlockingThread {
+                row,
+                reason: InlineWriteRefusal::SyncWaitsForFsync,
+            });
+        }
+        if self.has_observers_for_table(table_id) {
+            return Ok(InlineWrite::NeedsBlockingThread {
+                row,
+                reason: InlineWriteRefusal::TableHasObservers,
+            });
+        }
         self.write_row(
             table_id,
             key,
             row,
             timestamp,
             WatermarkAdmission::PlainWrite,
+            BlockingWork::Refused(self),
         )
+    }
+
+    /// A write that was allowed to block cannot come back unfinished.
+    fn require_applied(outcome: InlineWrite) -> ferrosa_common::Result<()> {
+        match outcome {
+            InlineWrite::Applied => Ok(()),
+            InlineWrite::NeedsObserverDispatch(pending) => {
+                pending.complete();
+                Ok(())
+            }
+            InlineWrite::NeedsBlockingThread { reason, .. } => {
+                Err(ferrosa_common::Error::InvalidData(format!(
+                    "storage write refused blocking work ({}) although it was allowed",
+                    reason.name()
+                )))
+            }
+        }
     }
 
     /// A row copied from another replica (Merkle repair, bootstrap or
@@ -104,13 +271,15 @@ impl StorageEngine {
         row: Arc<Row>,
         timestamp: i64,
     ) -> ferrosa_common::Result<()> {
-        self.write_row(
+        let outcome = self.write_row(
             table_id,
             key,
             row,
             timestamp,
             WatermarkAdmission::ReplicaCopy,
-        )
+            BlockingWork::Allowed,
+        )?;
+        Self::require_applied(outcome)
     }
 
     fn write_row(
@@ -120,7 +289,8 @@ impl StorageEngine {
         row: Arc<Row>,
         timestamp: i64,
         admission: WatermarkAdmission,
-    ) -> ferrosa_common::Result<()> {
+        blocking: BlockingWork<'_>,
+    ) -> ferrosa_common::Result<InlineWrite> {
         let total_start = Instant::now();
         // Per-write span emitted at DEBUG level so it is free at the
         // default INFO subscriber filter — every span allocation was
@@ -203,11 +373,29 @@ impl StorageEngine {
 
         // 1. Append to commit log for durability.
         let phase_start = Instant::now();
-        let cl_pos = match self
-            .commit_log
-            .append_single_row(table_id, key, &row, timestamp)
-        {
-            Ok(pos) => pos,
+        let appended = match blocking {
+            BlockingWork::Allowed => self
+                .commit_log
+                .append_single_row(table_id, key, &row, timestamp)
+                .map(Some),
+            BlockingWork::Refused(_) => self
+                .commit_log
+                .try_append_single_row_without_rotation(table_id, key, &row, timestamp),
+        };
+        let cl_pos = match appended {
+            Ok(Some(pos)) => pos,
+            Ok(None) => {
+                // Nothing reached the log. Dropping `_admitted` ends the
+                // watermark admission; the blocking retry admits again.
+                crate::metrics::observe_write_phase(
+                    crate::metrics::WritePhase::CommitLogAppend,
+                    phase_start.elapsed(),
+                );
+                return Ok(InlineWrite::NeedsBlockingThread {
+                    row,
+                    reason: InlineWriteRefusal::CommitLogSegmentFull,
+                });
+            }
             Err(e) => {
                 crate::metrics::observe_write_phase(
                     crate::metrics::WritePhase::CommitLogAppend,
@@ -278,7 +466,7 @@ impl StorageEngine {
                 );
                 return Err(e);
             }
-            state.last_commit_log_position.store(Arc::new(Some(cl_pos)));
+            state.last_commit_log_position.record(cl_pos);
             // Set the first-unflushed timestamp via CAS — succeeds at most once
             // per memtable epoch, no contention after the first write.
             if state
@@ -301,6 +489,32 @@ impl StorageEngine {
             phase_start.elapsed(),
         );
 
+        // A late registration must not execute a callback (including the async
+        // queue's blocking fallback) on the inline caller. The source is already
+        // applied: hand off only completion, never ask the caller to retry it.
+        let observer_mutation = match (blocking, observer_mutation) {
+            (BlockingWork::Refused(engine), Some(mutation)) => {
+                return Ok(InlineWrite::NeedsObserverDispatch(
+                    PendingObserverDispatch {
+                        engine: Arc::clone(engine),
+                        mutation,
+                        total_start,
+                        admitted: _admitted,
+                    },
+                ));
+            }
+            (_, mutation) => mutation,
+        };
+        self.finish_row_write(table_id, observer_mutation, total_start);
+        Ok(InlineWrite::Applied)
+    }
+
+    fn finish_row_write(
+        &self,
+        table_id: &TableId,
+        observer_mutation: Option<Mutation>,
+        total_start: Instant,
+    ) {
         // 3. Notify observers after successful commit log + memtable write.
         let phase_start = Instant::now();
         if let Some(mutation) = observer_mutation {
@@ -316,8 +530,6 @@ impl StorageEngine {
             total_start.elapsed(),
         );
         crate::metrics::inc_write_total();
-
-        Ok(())
     }
 
     /// Admit a plain write of `key` stamped `timestamp` against its row's

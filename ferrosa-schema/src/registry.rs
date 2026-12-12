@@ -1971,11 +1971,11 @@ impl Schema {
             .get_mut(&key)
             .ok_or_else(|| SchemaError::TypeNotFound(keyspace.to_string(), name.to_string()))?;
         if udt.fields.iter().any(|(n, _)| n == field_name) {
-            return Err(SchemaError::FieldExists(
+            return Err(SchemaError::FieldExists(crate::error::UdtField::boxed(
                 keyspace.to_string(),
                 name.to_string(),
                 field_name.to_string(),
-            ));
+            )));
         }
         ferrosa_common::cql_type::names::check_jsonb_nesting(&field_type).map_err(|rule| {
             SchemaError::InvalidSchema(format!(
@@ -2012,11 +2012,11 @@ impl Schema {
             .iter_mut()
             .find(|(n, _)| n == from)
             .ok_or_else(|| {
-                SchemaError::FieldNotFound(
+                SchemaError::FieldNotFound(crate::error::UdtField::boxed(
                     keyspace.to_string(),
                     type_name.to_string(),
                     from.to_string(),
-                )
+                ))
             })?;
         field.0 = to.to_string();
         snap.version = Uuid::new_v4();

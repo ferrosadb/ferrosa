@@ -21,7 +21,11 @@ ordering — the top FMEA risk for the SQL front-end — so it lives here once.
   Cassandra's signed leading-ones vint encoding and reject trailing bytes.
 - **CQL type-name parser** — `parse_cql_type` / `parse_cql_type_in_keyspace`.
 - **Write-direction row assembly** — `build_decorated_key` (single + composite
-  partition keys), `build_row`, `build_delete_row`, `encode_clustering`.
+  partition keys), `build_row`, `build_delete_row`, `encode_clustering`. A
+  single fixed-width key column is encoded on the stack, so the key is its one
+  allocation; `build_decorated_key_owned` takes the values by value and moves a
+  single blob column's buffer into the key (no copy after the frame decode,
+  t_7a1e2cc3).
 - **Collection (CRDT per-element) cells** — `build_collection_cells` encodes a
   `col = col ± {..}` collection assignment as read-free per-element cells
   (set element / map key / list TimeUUID paths); `assemble_collection` /
@@ -33,12 +37,16 @@ ordering — the top FMEA risk for the SQL front-end — so it lives here once.
   `partition_to_rows_with_storage_mapping`, `partition_to_rows_with_clustering`,
   `write_partition_raw_rows_with_storage_mapping`, plus `decode_pk` /
   `decode_clustering` and the liveness helpers `cell_is_live` / `ldt_is_expired`.
+  `pk_components` splits a key into slices borrowed from it; the two raw
+  writers use it, so a raw read never copies the partition key.
   A partition's `static_row` is overlaid on every clustered row
   (`overlay_static_cells`, cell last-write-wins by `(ordinal, path)`); cell
   ordinals are storage's flat space, statics first (t_65661473).
 - **`RowDecodeError`** — returned by every read-direction function when a stored
   key or cell is corrupt: carries column, partition key and reason, and the
   caller attaches the table (`in_table`). Reads fail; they never yield NULL.
+  Its fields sit behind one `Box`, so the per-row `Result<_, RowDecodeError>`
+  is pointer-sized (was 104 bytes); `row_decode_error_is_small` pins it.
 - **`RowBridgeError`** — a minimal stand-in error; `ferrosa-cql` provides
   `From<RowBridgeError> for CqlError` at its re-export boundary.
 
@@ -63,8 +71,8 @@ callers are unaffected. `ferrosa-postgres` calls them directly.
 | Area | Functions |
 |------|-----------|
 | Codec | `encode_value`, `decode_value`, `parse_cql_type`, `parse_cql_type_in_keyspace` |
-| Write rows | `build_decorated_key`, `build_row`, `build_delete_row`, `encode_clustering` |
-| Read rows | `partition_to_rows[_with_storage_mapping|_with_clustering]`, `decode_pk`, `decode_clustering` |
+| Write rows | `build_decorated_key`, `build_decorated_key_owned`, `build_row`, `build_delete_row`, `encode_clustering` |
+| Read rows | `partition_to_rows[_with_storage_mapping|_with_clustering]`, `decode_pk`, `pk_components`, `decode_clustering` |
 | Liveness | `cell_is_live`, `ldt_is_expired` |
 | Error | `RowBridgeError` |
 

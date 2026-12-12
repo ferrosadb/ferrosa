@@ -1,14 +1,15 @@
 //! Module: Select and configure SSTable compaction work.
 //! Correctness: Correct when strategy inputs stay bounded and retry settings normalize into safe ranges.
-//! Last revised: 2026-12-04
-//! Last changed: Keep disjoint flush shards apart while compacting bounded overlapping token runs.
+//! Last revised: 2026-12-10
+//! Last changed: Trigger on overlapping versions per token, not on the file count of a chained run of flush shards.
 //!
 //! Compaction strategy trait and Size-Tiered implementation.
 //!
 //! The [`CompactionStrategy`] trait defines how to select SSTables for
 //! compaction. [`SizeTieredStrategy`] groups SSTables by similar size
 //! (within a configurable ratio of the bucket median) and triggers
-//! compaction when an overlapping token run in a bucket reaches `min_threshold`.
+//! compaction when an overlapping token run in a bucket holds `min_threshold`
+//! versions of some token.
 
 use std::path::{Path, PathBuf};
 
@@ -56,39 +57,76 @@ pub struct CompactionConfig {
 
 impl CompactionConfig {
     /// Reads compaction config from `FERROSA_COMPACTION_*` environment variables.
+    ///
+    /// # Panics
+    /// A variable is set but malformed (the message names it). Startup calls
+    /// [`Self::try_from_env`] first, so a server reports it as a clean error.
     pub fn from_env(output_dir: PathBuf) -> Self {
-        let min_threshold = std::env::var("FERROSA_COMPACTION_MIN_THRESHOLD")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
-        let max_threshold = std::env::var("FERROSA_COMPACTION_MAX_THRESHOLD")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(32);
-        let max_compaction_bytes = std::env::var("FERROSA_COMPACTION_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(512 * 1024 * 1024);
-        let bucket_low = std::env::var("FERROSA_COMPACTION_BUCKET_LOW")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.5);
-        let bucket_high = std::env::var("FERROSA_COMPACTION_BUCKET_HIGH")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1.5);
-        let retry_backoff_initial = duration_from_env(
+        ferrosa_common::tunable::or_die(Self::try_from_env(output_dir))
+    }
+
+    /// [`Self::from_env`] that returns a malformed variable as an error.
+    ///
+    /// # Errors
+    /// A variable is set but is not a number in range; the message names it.
+    pub fn try_from_env(output_dir: PathBuf) -> Result<Self, String> {
+        Self::resolve(output_dir, &ferrosa_common::tunable::env_text)
+    }
+
+    /// Resolve from a lookup of variable name to its text. Pure.
+    ///
+    /// # Errors
+    /// See [`Self::try_from_env`].
+    pub fn resolve(
+        output_dir: PathBuf,
+        get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<Self, String> {
+        use ferrosa_common::tunable::resolve_num_in;
+        let min_threshold = resolve_num_in(
+            "FERROSA_COMPACTION_MIN_THRESHOLD",
+            get("FERROSA_COMPACTION_MIN_THRESHOLD")?.as_deref(),
+            4,
+            1,
+            1024,
+        )?;
+        let max_threshold = resolve_num_in(
+            "FERROSA_COMPACTION_MAX_THRESHOLD",
+            get("FERROSA_COMPACTION_MAX_THRESHOLD")?.as_deref(),
+            32,
+            1,
+            1024,
+        )?;
+        let max_compaction_bytes = resolve_num_in(
+            "FERROSA_COMPACTION_MAX_BYTES",
+            get("FERROSA_COMPACTION_MAX_BYTES")?.as_deref(),
+            512 * 1024 * 1024,
+            1,
+            u64::MAX,
+        )?;
+        let bucket_low = finite_ratio(
+            "FERROSA_COMPACTION_BUCKET_LOW",
+            get("FERROSA_COMPACTION_BUCKET_LOW")?.as_deref(),
+            0.5,
+        )?;
+        let bucket_high = finite_ratio(
+            "FERROSA_COMPACTION_BUCKET_HIGH",
+            get("FERROSA_COMPACTION_BUCKET_HIGH")?.as_deref(),
+            1.5,
+        )?;
+        let retry_backoff_initial = duration_from_value(
             "FERROSA_COMPACTION_RETRY_BACKOFF_INITIAL_MS",
+            get("FERROSA_COMPACTION_RETRY_BACKOFF_INITIAL_MS")?.as_deref(),
             1_000,
             1,
             60_000,
-        );
-        let retry_backoff_max = duration_from_env(
+        )?;
+        let retry_backoff_max = duration_from_value(
             "FERROSA_COMPACTION_RETRY_BACKOFF_MAX_MS",
+            get("FERROSA_COMPACTION_RETRY_BACKOFF_MAX_MS")?.as_deref(),
             60_000,
             1,
             600_000,
-        );
+        )?;
         let retry_backoff_max = if retry_backoff_max < retry_backoff_initial {
             tracing::warn!(
                 initial_ms = retry_backoff_initial.as_millis(),
@@ -99,10 +137,15 @@ impl CompactionConfig {
         } else {
             retry_backoff_max
         };
-        let retry_digest_failure_limit =
-            positive_u32_from_env("FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT", 3, 1, 100);
+        let retry_digest_failure_limit = positive_u32_from_value(
+            "FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT",
+            get("FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT")?.as_deref(),
+            3,
+            1,
+            100,
+        )?;
 
-        Self {
+        Ok(Self {
             min_threshold,
             max_threshold,
             max_compaction_bytes,
@@ -112,35 +155,30 @@ impl CompactionConfig {
             retry_backoff_initial,
             retry_backoff_max,
             retry_digest_failure_limit,
-        }
+        })
     }
 }
 
-fn duration_from_env(name: &str, default_ms: u64, min_ms: u64, max_ms: u64) -> std::time::Duration {
-    match std::env::var(name) {
-        Ok(value) => duration_from_value(name, &value, default_ms, min_ms, max_ms),
-        Err(std::env::VarError::NotPresent) => std::time::Duration::from_millis(default_ms),
-        Err(error) => {
-            tracing::error!(%error, variable = name, default_ms, "invalid compaction retry configuration; using default");
-            std::time::Duration::from_millis(default_ms)
-        }
+/// A finite, non-negative ratio; `default` when unset or blank.
+fn finite_ratio(name: &str, value: Option<&str>, default: f64) -> Result<f64, String> {
+    let parsed = ferrosa_common::tunable::resolve_num_in(name, value, default, 0.0, f64::MAX)?;
+    if parsed.is_finite() {
+        Ok(parsed)
+    } else {
+        Err(format!("{name} = {parsed} is not a finite number"))
     }
 }
 
+/// A millisecond count clamped into `min_ms..=max_ms` (the clamp is logged);
+/// `default_ms` when unset or blank. A malformed value is an error.
 fn duration_from_value(
     name: &str,
-    value: &str,
+    value: Option<&str>,
     default_ms: u64,
     min_ms: u64,
     max_ms: u64,
-) -> std::time::Duration {
-    let parsed = match value.parse::<u64>() {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            tracing::error!(%error, variable = name, value, default_ms, "invalid compaction retry configuration; using default");
-            return std::time::Duration::from_millis(default_ms);
-        }
-    };
+) -> Result<std::time::Duration, String> {
+    let parsed = ferrosa_common::tunable::resolve_num_in(name, value, default_ms, 0, u64::MAX)?;
     let normalized = parsed.clamp(min_ms, max_ms);
     if normalized != parsed {
         tracing::warn!(
@@ -150,28 +188,19 @@ fn duration_from_value(
             "compaction retry configuration was outside its supported range"
         );
     }
-    std::time::Duration::from_millis(normalized)
+    Ok(std::time::Duration::from_millis(normalized))
 }
 
-fn positive_u32_from_env(name: &str, default: u32, min: u32, max: u32) -> u32 {
-    match std::env::var(name) {
-        Ok(value) => positive_u32_from_value(name, &value, default, min, max),
-        Err(std::env::VarError::NotPresent) => default,
-        Err(error) => {
-            tracing::error!(%error, variable = name, default, "invalid compaction retry configuration; using default");
-            default
-        }
-    }
-}
-
-fn positive_u32_from_value(name: &str, value: &str, default: u32, min: u32, max: u32) -> u32 {
-    let parsed = match value.parse::<u32>() {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            tracing::error!(%error, variable = name, value, default, "invalid compaction retry configuration; using default");
-            return default;
-        }
-    };
+/// A count clamped into `min..=max` (the clamp is logged); `default` when
+/// unset or blank. A malformed value is an error.
+fn positive_u32_from_value(
+    name: &str,
+    value: Option<&str>,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> Result<u32, String> {
+    let parsed = ferrosa_common::tunable::resolve_num_in(name, value, default, 0, u32::MAX)?;
     let normalized = parsed.clamp(min, max);
     if normalized != parsed {
         tracing::warn!(
@@ -181,7 +210,7 @@ fn positive_u32_from_value(name: &str, value: &str, default: u32, min: u32, max:
             "compaction retry configuration was outside its supported range"
         );
     }
-    normalized
+    Ok(normalized)
 }
 
 /// A strategy for a table whose storage is already ordered.
@@ -285,8 +314,13 @@ impl CompactionStrategy for SizeTieredStrategy {
             // A sharded flush already wrote disjoint token ranges. Size alone
             // would immediately merge those shards back together, repeating
             // encoding/verification and replacing their newly warmed readers.
-            // Sort references in place and only compact connected overlap runs.
-            // No row data or additional per-run collection is materialized.
+            // Sort references in place and only compact connected overlap runs
+            // that hold `min_threshold` versions of some token. The length of
+            // a run is not its version count: shards of successive flushes
+            // split at different keys and chain into one run, so counting
+            // files compacted every second flush of a sharded table. No row
+            // data is materialized; the depth sweep keeps one token per
+            // SSTable open at the sweep point.
             bucket.sort_unstable_by(|left, right| {
                 conservative_token_bounds(left)
                     .cmp(&conservative_token_bounds(right))
@@ -297,7 +331,9 @@ impl CompactionStrategy for SizeTieredStrategy {
             while !remaining.is_empty() {
                 let (run, rest) = remaining.split_at(overlapping_run_end(remaining));
                 remaining = rest;
-                if run.len() < self.config.min_threshold {
+                if run.len() < self.config.min_threshold
+                    || max_overlap_depth(run) < self.config.min_threshold
+                {
                     continue;
                 }
                 let mut input_bytes = 0_u64;
@@ -377,6 +413,34 @@ fn overlapping_run_end(sorted: &[&SSTableMetadata]) -> usize {
         end = end.max(next_end);
     }
     sorted.len()
+}
+
+/// The largest number of SSTables in a start-token-sorted slice whose token
+/// ranges contain one common token: the most versions of a partition a read of
+/// that slice can have to merge.
+///
+/// A connected overlap run is not that number. One sharded flush writes
+/// disjoint ranges, and the next flush of the same token space splits at
+/// different keys, so two flushes of four shards chain into a single run of
+/// eight files that holds two versions of any token.
+///
+/// Bounds are inclusive, as in [`overlapping_run_end`]. The heap holds at most
+/// one entry per SSTable still open at the sweep point.
+fn max_overlap_depth(sorted: &[&SSTableMetadata]) -> usize {
+    let mut open_ends = std::collections::BinaryHeap::new();
+    let mut depth = 0;
+    for sstable in sorted {
+        let (start, end) = conservative_token_bounds(sstable);
+        while open_ends
+            .peek()
+            .is_some_and(|std::cmp::Reverse(open_end)| *open_end < start)
+        {
+            open_ends.pop();
+        }
+        open_ends.push(std::cmp::Reverse(end));
+        depth = depth.max(open_ends.len());
+    }
+    depth
 }
 
 /// Rewrite tasks for legacy-format SSTables, independent of the size-tier
@@ -537,6 +601,98 @@ mod tests {
         );
     }
 
+    /// One sharded flush as the engine writes it: `shards` disjoint token
+    /// ranges. A flush splits the memtable's partitions by count, so the shard
+    /// boundaries of two flushes of the same token space never line up; each
+    /// generation is shifted to model that.
+    fn staggered_flush(generation: i64, shards: i64) -> Vec<SSTableMetadata> {
+        let shift = generation * 7;
+        (0..shards)
+            .map(|shard| {
+                metadata_in_range(
+                    &format!("{generation}-{shard}"),
+                    shard * 100 + shift,
+                    shard * 100 + 99 + shift,
+                )
+            })
+            .collect()
+    }
+
+    fn select_after_flushes(flushes: i64, shards: i64) -> (usize, Vec<CompactionTask>) {
+        let sstables: Vec<SSTableMetadata> = (0..flushes)
+            .flat_map(|generation| staggered_flush(generation, shards))
+            .collect();
+        let tasks = SizeTieredStrategy::new(test_config()).select(
+            &sstables,
+            &test_table_schema(),
+            &test_table_id(),
+        );
+        (sstables.len(), tasks)
+    }
+
+    #[test]
+    fn staggered_flush_shards_wait_for_min_threshold_overlapping_versions() {
+        // min_threshold is 4. Two or three flushes put at most three versions
+        // of any token on disk, however many files their shards chain into.
+        for flushes in 1..4 {
+            let (files, tasks) = select_after_flushes(flushes, 4);
+            assert_eq!(files, (flushes * 4) as usize);
+            let selected: Vec<usize> = tasks.iter().map(|task| task.inputs.len()).collect();
+            assert_eq!(
+                selected,
+                Vec::<usize>::new(),
+                "{flushes} flushes of 4 shards hold at most {flushes} versions per token; \
+                 selected input counts {selected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn staggered_flush_shards_compact_once_min_threshold_versions_overlap() {
+        // Control through the same path: the fourth flush makes four versions.
+        let (files, tasks) = select_after_flushes(4, 4);
+        assert_eq!(files, 16);
+        assert_eq!(tasks.len(), 1, "one connected token run, under both caps");
+        let mut selected: Vec<&str> = tasks[0].inputs.iter().map(|s| s.id.as_str()).collect();
+        selected.sort_unstable();
+        selected.dedup();
+        assert_eq!(
+            selected.len(),
+            16,
+            "every shard of every flush is merged once"
+        );
+    }
+
+    #[test]
+    fn overlap_depth_counts_versions_not_files() {
+        let refs = |sstables: &[SSTableMetadata]| -> usize {
+            let mut sorted: Vec<&SSTableMetadata> = sstables.iter().collect();
+            sorted.sort_unstable_by_key(|s| conservative_token_bounds(s));
+            max_overlap_depth(&sorted)
+        };
+        assert_eq!(refs(&[]), 0);
+        assert_eq!(refs(&staggered_flush(0, 4)), 1);
+        let two: Vec<_> = (0..2).flat_map(|g| staggered_flush(g, 4)).collect();
+        assert_eq!(refs(&two), 2);
+        // Inclusive bounds: two keys can share the boundary token.
+        assert_eq!(
+            refs(&[
+                metadata_in_range("l", 0, 100),
+                metadata_in_range("r", 100, 200)
+            ]),
+            2
+        );
+        // A wrapped or unknown range counts against every token.
+        assert_eq!(
+            refs(&[
+                metadata_in_range("wrapped", 50, -50),
+                metadata_in_range("a", 0, 10),
+                metadata_in_range("b", 20, 30),
+            ]),
+            2
+        );
+    }
+
     #[test]
     fn overlapping_versions_across_flushes_still_compact_per_token_run() {
         let mut sstables = Vec::new();
@@ -570,13 +726,18 @@ mod tests {
 
     #[test]
     fn nested_token_bounds_keep_the_whole_overlapping_run() {
+        // The outer range holds two versions of each inner range, so the
+        // threshold is two: this pins that the run is not cut at the first
+        // inner range, not how many versions trigger.
+        let mut config = test_config();
+        config.min_threshold = 2;
         let sstables = vec![
             metadata_in_range("outer", 0, 100),
             metadata_in_range("inner-a", 10, 20),
             metadata_in_range("inner-b", 30, 40),
             metadata_in_range("inner-c", 50, 60),
         ];
-        let tasks = SizeTieredStrategy::new(test_config()).select(
+        let tasks = SizeTieredStrategy::new(config).select(
             &sstables,
             &test_table_schema(),
             &test_table_id(),
@@ -1054,21 +1215,82 @@ mod tests {
     }
 
     #[test]
-    fn compaction_backoff_config_invalid_values_use_defaults() {
+    fn compaction_backoff_config_invalid_values_are_errors_naming_the_variable() {
+        let err =
+            duration_from_value("FERROSA_X_MS", Some("broken"), 1_000, 1, 60_000).unwrap_err();
+        assert!(err.contains("FERROSA_X_MS"), "{err}");
+        let err = positive_u32_from_value("FERROSA_X_N", Some("broken"), 3, 1, 100).unwrap_err();
+        assert!(err.contains("FERROSA_X_N"), "{err}");
         assert_eq!(
-            duration_from_value("test", "broken", 1_000, 1, 60_000),
-            std::time::Duration::from_millis(1_000)
+            duration_from_value("X", None, 1_000, 1, 60_000),
+            Ok(std::time::Duration::from_millis(1_000))
         );
-        assert_eq!(positive_u32_from_value("test", "broken", 3, 1, 100), 3);
+        assert_eq!(positive_u32_from_value("X", Some(""), 3, 1, 100), Ok(3));
     }
 
     #[test]
     fn compaction_backoff_config_normalizes_out_of_range_values() {
         assert_eq!(
-            duration_from_value("test", "0", 1_000, 10, 60_000),
-            std::time::Duration::from_millis(10)
+            duration_from_value("test", Some("0"), 1_000, 10, 60_000),
+            Ok(std::time::Duration::from_millis(10))
         );
-        assert_eq!(positive_u32_from_value("test", "0", 3, 1, 100), 1);
-        assert_eq!(positive_u32_from_value("test", "200", 3, 1, 100), 100);
+        assert_eq!(positive_u32_from_value("test", Some("0"), 3, 1, 100), Ok(1));
+        assert_eq!(
+            positive_u32_from_value("test", Some("200"), 3, 1, 100),
+            Ok(100)
+        );
+    }
+
+    fn resolve_compaction(pairs: &[(&str, &str)]) -> Result<CompactionConfig, String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        CompactionConfig::resolve(PathBuf::from("/tmp/x"), &|name| Ok(map.get(name).cloned()))
+    }
+
+    #[test]
+    fn compaction_config_keeps_its_defaults_when_nothing_is_set() {
+        let c = resolve_compaction(&[]).unwrap();
+        assert_eq!((c.min_threshold, c.max_threshold), (4, 32));
+        assert_eq!(c.max_compaction_bytes, 512 * 1024 * 1024);
+        assert_eq!((c.bucket_low, c.bucket_high), (0.5, 1.5));
+        assert_eq!(c.retry_backoff_initial, std::time::Duration::from_secs(1));
+        assert_eq!(c.retry_backoff_max, std::time::Duration::from_secs(60));
+        assert_eq!(c.retry_digest_failure_limit, 3);
+    }
+
+    #[test]
+    fn compaction_config_takes_each_variable() {
+        let c = resolve_compaction(&[
+            ("FERROSA_COMPACTION_MIN_THRESHOLD", "6"),
+            ("FERROSA_COMPACTION_MAX_THRESHOLD", "20"),
+            ("FERROSA_COMPACTION_MAX_BYTES", "4096"),
+            ("FERROSA_COMPACTION_BUCKET_LOW", "0.25"),
+            ("FERROSA_COMPACTION_BUCKET_HIGH", "2.5"),
+        ])
+        .unwrap();
+        assert_eq!((c.min_threshold, c.max_threshold), (6, 20));
+        assert_eq!(c.max_compaction_bytes, 4096);
+        assert_eq!((c.bucket_low, c.bucket_high), (0.25, 2.5));
+    }
+
+    #[test]
+    fn a_malformed_compaction_variable_is_an_error_not_the_default() {
+        for name in [
+            "FERROSA_COMPACTION_MIN_THRESHOLD",
+            "FERROSA_COMPACTION_MAX_THRESHOLD",
+            "FERROSA_COMPACTION_MAX_BYTES",
+            "FERROSA_COMPACTION_BUCKET_LOW",
+            "FERROSA_COMPACTION_BUCKET_HIGH",
+            "FERROSA_COMPACTION_RETRY_BACKOFF_INITIAL_MS",
+            "FERROSA_COMPACTION_RETRY_BACKOFF_MAX_MS",
+            "FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT",
+        ] {
+            for bad in ["lots", "-1", "NaN"] {
+                let err = resolve_compaction(&[(name, bad)]).unwrap_err();
+                assert!(err.contains(name), "{name}={bad}: {err}");
+            }
+        }
     }
 }

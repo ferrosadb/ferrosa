@@ -55,7 +55,8 @@ RELEASE_SHAPED_JOBS = {
 SCRIPT_COMPILES = {
     ("install-smoke.yml", "memory-smoke"): "workspaces: ferrosa-memory -> target",
     # scripts/ci/pr-test-suite.sh: `cargo nextest list|run` of SELECTION.
-    ("ci.yml", "test"): "shared-key: workspace-test-all-features-debug1",
+    # Instrumented (cargo llvm-cov show-env): the shards' runs are the coverage.
+    ("ci.yml", "test"): "shared-key: workspace-test-all-features-debug1-instrumented",
 }
 
 CARGO_COMPILE = re.compile(
@@ -68,17 +69,15 @@ CARGO_COMPILE = re.compile(
 # every PR rebuilt 358 of 387 crates (F3, specs/ci-speed in ferrosa-suite).
 # nightly-fuzz `fuzz` compiles a near-identical graph, so it restores the key,
 # but never saves it.
-SHARED_TEST_KEY = "workspace-test-all-features-debug1"
+# The shards build instrumented, so nightly-fuzz (uninstrumented) has its own key.
+SHARED_TEST_KEY = "workspace-test-all-features-debug1-instrumented"
 SHARED_TEST_JOBS = {
     ("ci.yml", "test"),
-    ("nightly-fuzz.yml", "fuzz"),
 }
 SHARED_TEST_SAVER = ("ci.yml", "test")
 
 # Jobs whose rust-cache restores and never saves, and why.
-RESTORE_ONLY = {
-    ("nightly-fuzz.yml", "fuzz"): "restores the PR test cache; its graph differs, so it must not save the key",
-}
+RESTORE_ONLY: dict[tuple[str, str], str] = {}
 
 
 def workflow_files():

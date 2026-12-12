@@ -147,12 +147,12 @@ fn configured_max_concurrent_compactions() -> usize {
         tuning.max_auto_compaction_parallelism,
         tuning.per_compaction_mem_budget_bytes,
     );
-    crate::runtime_tuning::read_usize(
+    ferrosa_common::tunable::or_die(crate::runtime_tuning::read_usize(
         "FERROSA_MAX_CONCURRENT_COMPACTIONS",
         default,
         1,
         tuning.max_auto_compaction_parallelism,
-    )
+    ))
 }
 
 /// Resolve the compaction worker-thread count: explicit env override, else
@@ -160,12 +160,12 @@ fn configured_max_concurrent_compactions() -> usize {
 fn configured_compaction_workers() -> usize {
     let tuning = crate::runtime_tuning::storage_runtime_tuning();
     let default = auto_tuned_workers(available_cpus(), tuning.max_auto_compaction_parallelism);
-    crate::runtime_tuning::read_usize(
+    ferrosa_common::tunable::or_die(crate::runtime_tuning::read_usize(
         "FERROSA_COMPACTION_WORKERS",
         default,
         1,
         tuning.max_auto_compaction_parallelism,
-    )
+    ))
 }
 
 /// A counting semaphore that caps the number of compaction merges running at
@@ -834,6 +834,11 @@ impl CompactionExecutor {
                                 tracing::debug!(
                                     inputs = task.inputs.len(),
                                     pool_input_opens = output.pool_input_opens,
+                                    input_passes = output.read_passes.input_passes,
+                                    input_data_bytes = output.read_passes.input_data_bytes,
+                                    input_direct = output.read_passes.input_direct,
+                                    output_verify_passes = output.read_passes.output_verify_passes,
+                                    output_verify_bytes = output.read_passes.output_verify_bytes,
                                     elapsed_ms = task_start.elapsed().as_millis() as u64,
                                     "compaction: task finished"
                                 );
@@ -1347,6 +1352,8 @@ impl CompactionExecutor {
         // This task's own count of inputs opened through the reader pool: a local,
         // so nothing running beside it can change it.
         let mut pool_input_opens = 0usize;
+        // Stored size of each input `Data.db`; the merge reads every one whole.
+        let mut input_data_sizes: Vec<u64> = Vec::with_capacity(task.inputs.len());
         let pool_table_key = task.table_id.to_string();
         for input in &task.inputs {
             cancel_point!(&pool_table_key, CancelPoint::InputOpen);
@@ -1361,6 +1368,7 @@ impl CompactionExecutor {
             let data_file_size = ensure_compaction_component(&data_path, true, true)?
                 .expect("required component returns size");
             input_size_bytes = input_size_bytes.saturating_add(data_file_size);
+            input_data_sizes.push(data_file_size);
             tracing::info!(
                 %gen,
                 data_file_size,
@@ -1368,7 +1376,24 @@ impl CompactionExecutor {
                 "compaction: opening input SSTable"
             );
 
-            let data = open_input_data(&data_path, read_mode)
+            // Cache identity belongs to the pooled immutable reader, not its path.
+            // Never publish a task-owned DirectScan reader into the live pool.
+            let resident_reader = if matches!(read_mode, InputReadMode::DirectScan { .. }) {
+                reader_pool.and_then(|pool| {
+                    pool.get(&(
+                        pool_table_key.clone(),
+                        crate::store::SstableDescriptor::gen_num_for(gen),
+                    ))
+                })
+            } else {
+                None
+            };
+            let data_mode = if resident_reader.is_some() {
+                InputReadMode::Cached
+            } else {
+                read_mode
+            };
+            let data = open_input_data(&data_path, data_mode)
                 .map_err(|e| format!("aborting compaction: SSTable {gen}: {e}"))?;
             let partitions_path = dir.join(format!("{gen}-Partitions.db"));
             input_size_bytes = input_size_bytes.saturating_add(
@@ -1429,11 +1454,11 @@ impl CompactionExecutor {
                 is_compressed,
             );
 
-            // A DirectScan reader is private to this task: parked in the shared pool
-            // it would be handed to the live read path, which does point reads that
-            // a one-pass window cannot serve. Its residency is bounded by
-            // `task.inputs.len()` x two windows for the life of the merge instead of
-            // by the pool (FMEA #11 covers only the pooled, cached mode).
+            // Cold DirectScan readers stay private: never hand their one-pass
+            // windows to foreground point reads. Existing pooled readers retain
+            // their cache identity and get an independent compaction cursor.
+            // Cold-reader residency is bounded by inputs x two windows for the
+            // merge lifetime; existing readers retain the pool's bound.
             let pool_for_input = match read_mode {
                 InputReadMode::Cached => reader_pool,
                 InputReadMode::DirectScan { .. } => None,
@@ -1454,7 +1479,14 @@ impl CompactionExecutor {
                     // the cached reader is returned and this one is dropped.
                     pool.get_or_open(key, move || Ok::<_, String>(reader))?
                 }
-                None => Arc::new(reader),
+                None => match resident_reader {
+                    Some(resident) => {
+                        crate::metrics::inc_compaction_pool_input_opens();
+                        pool_input_opens += 1;
+                        resident
+                    }
+                    None => Arc::new(reader),
+                },
             };
 
             readers.push(reader);
@@ -1517,6 +1549,10 @@ impl CompactionExecutor {
                 task,
                 readers: &readers,
                 mappings: &mappings,
+                direct_window: match read_mode {
+                    InputReadMode::Cached => None,
+                    InputReadMode::DirectScan { window } => Some(window),
+                },
             },
             &output_header,
             &mut writer,
@@ -1532,6 +1568,20 @@ impl CompactionExecutor {
                 "compaction: dropped deletion markers and expired TTL data past gc_grace_seconds"
             );
         }
+        // The merge consumed every input to its end. Counted here, not at open,
+        // so a cancelled or failed merge does not report bytes it never read.
+        let input_pass = match read_mode {
+            InputReadMode::Cached => crate::metrics::SstableReadPass::CompactionInputCached,
+            InputReadMode::DirectScan { .. } => {
+                crate::metrics::SstableReadPass::CompactionInputDirect
+            }
+        };
+        for bytes in &input_data_sizes {
+            crate::metrics::observe_sstable_read_pass(input_pass, *bytes);
+        }
+        let input_data_bytes: u64 = input_data_sizes.iter().sum();
+        let input_fetch = scan_fetch_totals(&readers);
+        crate::metrics::observe_compaction_scan_fetch(input_fetch);
         let merged_partition_count = tally.partitions;
         let merged_row_count = tally.rows;
         let (min_token, max_token) = (tally.min_token, tally.max_token);
@@ -1574,7 +1624,7 @@ impl CompactionExecutor {
         }
         let finish_start = Instant::now();
         let output = writer
-            .finish_to_directory_deferred_sync(&staging_dir)
+            .finish_for_publication(&staging_dir)
             .map_err(|e| format!("finish: {e}"))?;
         crate::metrics::observe_compaction_phase(
             crate::metrics::CompactionPhase::WriterFinish,
@@ -1601,73 +1651,36 @@ impl CompactionExecutor {
             return Err(c.to_string());
         }
         let local_write_start = Instant::now();
-        let reader = flush_target
-            .flush_deferred_files(output)
+        flush_target
+            .flush_deferred_files_checked(output, |reader| {
+                use ferrosa_sstable::reader::verification::{VerificationError, VerificationEvent, VerificationMode};
+                let verify_start = Instant::now();
+                let mode = if verify_output { VerificationMode::DecodeRows } else { VerificationMode::Framing };
+                let counts = reader.verify_integrity(mode, |event| {
+                    if matches!(event, VerificationEvent::Partition) && verify_output {
+                        cancel_point!(&pool_table_key, CancelPoint::VerifyPartition);
+                    }
+                    cancel.check().map_err(|e| ferrosa_common::Error::InvalidData(e.to_string()))
+                })?;
+                if verify_output {
+                    crate::metrics::observe_compaction_phase(
+                        crate::metrics::CompactionPhase::OutputVerify, verify_start.elapsed());
+                    if counts.partitions() != merged_partition_count || counts.rows() != merged_row_count {
+                        return Err(VerificationError::Readback(ferrosa_common::Error::InvalidData(format!(
+                            "compaction output SSTable is corrupt: expected {} partitions/{} rows, readback got {} partitions/{} rows",
+                            merged_partition_count, merged_row_count, counts.partitions(), counts.rows()))));
+                    }
+                    tracing::info!(partitions = counts.partitions(), rows = counts.rows(),
+                        "compaction: output verified (streaming readback matches merge)");
+                }
+                cancel.check().map_err(|e| VerificationError::Readback(ferrosa_common::Error::InvalidData(e.to_string())))?;
+                Ok(counts)
+            })
             .map_err(|e| format!("flush output: {e}"))?;
         crate::metrics::observe_compaction_phase(
             crate::metrics::CompactionPhase::LocalWriteSstable,
             local_write_start.elapsed(),
         );
-
-        if verify_output {
-            // 5. Streaming readback verification — count partitions and rows
-            //    without materializing the output back into a Vec.  Catches
-            //    Data.db / Partitions.db inconsistencies that would corrupt
-            //    later reads.
-            let mut readback_partitions: u64 = 0;
-            let mut readback_rows: usize = 0;
-            let verify_start = Instant::now();
-            {
-                let mut iter = reader
-                    .scan_iter()
-                    .map_err(|e| format!("CORRUPTION: output partitions_iter failed: {e}"))?;
-                let mut row = ferrosa_sstable::types::Row {
-                    clustering: Vec::new(),
-                    cells: Vec::new(),
-                    deletion: ferrosa_sstable::types::DeletionTime::LIVE,
-                    primary_key_liveness: ferrosa_sstable::types::LivenessInfo::NONE,
-                };
-                while iter
-                    .next_partition_header_only()
-                    .map_err(|e| format!("CORRUPTION: output read failed: {e}"))?
-                    .is_some()
-                {
-                    cancel_point!(&pool_table_key, CancelPoint::VerifyPartition);
-                    cancel.check().map_err(|e| e.to_string())?;
-                    readback_partitions += 1;
-                    while iter
-                        .next_clustered_row_into(&mut row)
-                        .map_err(|e| format!("CORRUPTION: output read failed: {e}"))?
-                    {
-                        cancel.check().map_err(|e| e.to_string())?;
-                        readback_rows += 1;
-                    }
-                }
-            }
-            crate::metrics::observe_compaction_phase(
-                crate::metrics::CompactionPhase::OutputVerify,
-                verify_start.elapsed(),
-            );
-            if readback_partitions != merged_partition_count || readback_rows != merged_row_count {
-                tracing::error!(
-                    written_partitions = merged_partition_count,
-                    written_rows = merged_row_count,
-                    readback_partitions,
-                    readback_rows,
-                    "compaction: CORRUPTION DETECTED in output SSTable"
-                );
-                return Err(format!(
-                    "compaction output SSTable is corrupt: expected {} partitions/{} rows, \
-                     readback got {} partitions/{} rows",
-                    merged_partition_count, merged_row_count, readback_partitions, readback_rows
-                ));
-            }
-            tracing::info!(
-                partitions = readback_partitions,
-                rows = readback_rows,
-                "compaction: output verified (streaming readback matches merge)"
-            );
-        }
 
         let gen = flush_target.generation();
         let output_id = format!("{gen}");
@@ -1720,6 +1733,14 @@ impl CompactionExecutor {
             },
             direct_upload,
             pool_input_opens,
+            read_passes: CompactionReadPasses {
+                input_passes: input_data_sizes.len() as u64,
+                input_data_bytes,
+                input_direct: matches!(read_mode, InputReadMode::DirectScan { .. }),
+                input_fetch,
+                output_verify_passes: flush_target.verify_read_passes(),
+                output_verify_bytes: flush_target.verify_read_bytes(),
+            },
         })
     }
 }
@@ -1733,6 +1754,46 @@ pub(crate) struct ExecutedCompaction {
     /// every task in the process, so a test (or anything else) that wants to know
     /// what one task did cannot read it while other tasks run in parallel.
     pub pool_input_opens: usize,
+    /// Whole-file `Data.db` reads THIS task made. Per task for the same reason
+    /// as `pool_input_opens`: the process-wide
+    /// `sstable_read_pass_bytes_total` counts every task in the process.
+    pub read_passes: CompactionReadPasses,
+}
+
+/// Sum what every direct scan reader among `readers` fetched from its file.
+fn scan_fetch_totals(
+    readers: &[Arc<ferrosa_sstable::reader::SSTableReader<ferrosa_sstable::io::FileReadAt>>],
+) -> ferrosa_sstable::scan::ScanReadStats {
+    let mut total = ferrosa_sstable::scan::ScanReadStats::default();
+    for stats in readers
+        .iter()
+        .filter_map(|reader| reader.data_source_file().scan_read_stats())
+    {
+        total.window_bytes += stats.window_bytes;
+        total.sparse_bytes += stats.sparse_bytes;
+        total.discarded_prefetch_bytes += stats.discarded_prefetch_bytes;
+    }
+    total
+}
+
+/// The whole-file `Data.db` reads of one compaction task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompactionReadPasses {
+    /// Inputs the merge read to their end: one pass each.
+    pub input_passes: u64,
+    /// Stored bytes of those inputs.
+    pub input_data_bytes: u64,
+    /// Whether the inputs were read with direct I/O (from the device) or
+    /// through the page cache.
+    pub input_direct: bool,
+    /// What the direct scan readers fetched from the device for those inputs,
+    /// by cause. All zero when the inputs were read through the page cache.
+    /// `fetched_bytes()` above `input_data_bytes` is input read more than once.
+    pub input_fetch: ferrosa_sstable::scan::ScanReadStats,
+    /// Verification reads of the staged output before it was promoted.
+    pub output_verify_passes: u64,
+    /// Stored bytes of the output those verification reads took.
+    pub output_verify_bytes: u64,
 }
 
 /// Build an output `SerializationHeader` from the inputs' own headers
@@ -3226,6 +3287,170 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn compaction_reads_each_input_once_and_its_output_once() {
+        use crate::metrics::SstableReadPass;
+        use crate::metrics::{sstable_read_pass_bytes_total, sstable_read_passes_total};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = test_schema_with_columns();
+        let inputs = two_inputs_for_scan(tmp.path(), &schema);
+        let input_data_bytes: u64 = inputs
+            .iter()
+            .map(|input| {
+                let dir = crate::flush::generation_files_dir(&input.path, &input.id);
+                std::fs::metadata(dir.join(format!("{}-Data.db", input.id)))
+                    .expect("input Data.db")
+                    .len()
+            })
+            .sum();
+        assert!(input_data_bytes > 0, "fixture inputs hold data");
+
+        for (mode, direct, purpose, name) in [
+            (
+                InputReadMode::Cached,
+                false,
+                SstableReadPass::CompactionInputCached,
+                "out_cached",
+            ),
+            (
+                InputReadMode::DirectScan { window: 4096 },
+                true,
+                SstableReadPass::CompactionInputDirect,
+                "out_direct",
+            ),
+        ] {
+            let output_dir = tmp.path().join(name);
+            std::fs::create_dir_all(&output_dir).unwrap();
+            let task = CompactionTask {
+                inputs: inputs.clone(),
+                output_dir: output_dir.clone(),
+                schema: schema.clone(),
+                table_id: test_table_id(),
+                purge: None,
+            };
+            // Process-wide counters move under other tests too: only a lower
+            // bound holds for them. The exact figures are the task's own.
+            let input_bytes_before = sstable_read_pass_bytes_total(purpose);
+            let input_passes_before = sstable_read_passes_total(purpose);
+            let verify_bytes_before =
+                sstable_read_pass_bytes_total(SstableReadPass::CompactionVerify);
+            let cancel = ferrosa_common::CancelToken::new();
+            let done = CompactionExecutor::execute_task_with_policy(
+                &task,
+                None,
+                mode,
+                true,
+                &cancel,
+                |_| {},
+            )
+            .expect("compaction");
+            let output_data_bytes =
+                std::fs::metadata(output_dir.join(format!("{}-Data.db", done.metadata.id)))
+                    .expect("output Data.db")
+                    .len();
+            assert_eq!(
+                done.read_passes,
+                CompactionReadPasses {
+                    input_passes: 2,
+                    input_data_bytes,
+                    input_direct: direct,
+                    // Pinned in `direct_scan_fetches_each_input_byte_about_once`.
+                    input_fetch: done.read_passes.input_fetch,
+                    output_verify_passes: 1,
+                    output_verify_bytes: output_data_bytes,
+                },
+                "{name}: each input is read whole once, the output is read back once"
+            );
+            assert!(
+                sstable_read_pass_bytes_total(purpose) >= input_bytes_before + input_data_bytes
+            );
+            assert!(sstable_read_passes_total(purpose) >= input_passes_before + 2);
+            assert!(
+                sstable_read_pass_bytes_total(SstableReadPass::CompactionVerify)
+                    >= verify_bytes_before + output_data_bytes
+            );
+        }
+    }
+
+    /// A value that does not compress away, so the fixture's `Data.db` spans
+    /// many read-ahead windows and many compression chunks.
+    fn noisy_value(seed: u64, len: usize) -> String {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from(b'!' + (state % 90) as u8)
+            })
+            .collect()
+    }
+
+    /// The device bytes a direct compaction scan fetches are its input bytes,
+    /// once. Each input here spans dozens of 64 KiB windows.
+    #[cfg(unix)]
+    #[test]
+    fn direct_scan_fetches_each_input_byte_about_once() {
+        const WINDOW: usize = 64 * 1024;
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = test_schema_with_columns();
+        let mut inputs = Vec::new();
+        for (name, range, ts) in [("a", 0..12_000u64, 1000i64), ("b", 6_000..18_000u64, 2000)] {
+            let dir = tmp.path().join(format!("sstable_{name}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let partitions: Vec<_> = range
+                .map(|i| {
+                    make_test_partition(
+                        &format!("key_{i:06}"),
+                        &noisy_value(i + ts as u64, 150),
+                        ts,
+                    )
+                })
+                .collect();
+            inputs.push(write_sstable_to_dir(&dir, &partitions, &schema));
+        }
+        let output_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let task = CompactionTask {
+            inputs,
+            output_dir,
+            schema,
+            table_id: test_table_id(),
+            purge: None,
+        };
+        let cancel = ferrosa_common::CancelToken::new();
+        let done = CompactionExecutor::execute_task_with_policy(
+            &task,
+            None,
+            InputReadMode::DirectScan { window: WINDOW },
+            true,
+            &cancel,
+            |_| {},
+        )
+        .expect("compaction");
+        let passes = done.read_passes;
+        assert!(
+            passes.input_data_bytes > 20 * WINDOW as u64,
+            "fixture must span many windows, holds {} bytes",
+            passes.input_data_bytes
+        );
+        let fetched = passes.input_fetch.fetched_bytes();
+        // Positive control through the same counters: the scan did fetch the input.
+        assert!(
+            fetched >= passes.input_data_bytes,
+            "the merge read every input to its end: fetched {fetched} of {}",
+            passes.input_data_bytes
+        );
+        assert!(
+            fetched <= passes.input_data_bytes + passes.input_data_bytes / 20,
+            "direct scan fetched {fetched} bytes for {} input bytes ({:?})",
+            passes.input_data_bytes,
+            passes.input_fetch
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn input_data_open_honours_the_read_mode() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("x-Data.db");
@@ -3268,6 +3493,73 @@ mod tests {
         // nothing else running in the process can move them.
         assert_eq!(pool.resident(), 0);
         assert_eq!(result.pool_input_opens, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_compaction_reuses_pooled_generation_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = test_schema_with_columns();
+        let inputs = two_inputs_for_scan(tmp.path(), &schema);
+        let first_dir = tmp.path().join("first");
+        let second_dir = tmp.path().join("second");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        let mut task = CompactionTask {
+            inputs,
+            output_dir: first_dir,
+            schema,
+            table_id: test_table_id(),
+            purge: None,
+        };
+        let pool: CompactionReaderPool = Arc::new(crate::reader_pool::ReaderPool::new(256));
+        let cancel = ferrosa_common::CancelToken::new();
+        let first = CompactionExecutor::execute_task_with_policy(
+            &task,
+            Some(&pool),
+            InputReadMode::Cached,
+            true,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let mut held = Vec::new();
+        for input in &task.inputs {
+            let key = (
+                task.table_id.to_string(),
+                crate::store::SstableDescriptor::gen_num_for(&input.id),
+            );
+            let reader = pool.get(&key).expect("cached input reader");
+            let mut iter = reader.partitions_iter().unwrap();
+            while iter.next_partition().unwrap().is_some() {}
+            drop(iter);
+            held.push((key, reader));
+        }
+        task.output_dir = second_dir;
+        let second = CompactionExecutor::execute_task_with_policy(
+            &task,
+            Some(&pool),
+            InputReadMode::DirectScan { window: 4096 },
+            true,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            second.pool_input_opens,
+            task.inputs.len(),
+            "direct compaction must find live cache owners"
+        );
+        assert_eq!(
+            first.metadata.partition_count,
+            second.metadata.partition_count
+        );
+        for (key, reader) in held {
+            assert!(
+                Arc::ptr_eq(&reader, &pool.get(&key).unwrap()),
+                "must not replace foreground readers with scan readers"
+            );
+        }
     }
 
     const PURGE_OLD_LDT: u32 = 1_000_000_000; // long past any test grace period

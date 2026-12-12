@@ -33,7 +33,7 @@ The rule itself, and the definition of evidence, is `docs/unsafe-policy.md`.
 
 | Scope | Sites |
 | --- | --- |
-| Production code (`src/`, outside `#[cfg(test)]`) | **71** |
+| Production code (`src/`, outside `#[cfg(test)]`) | **75** |
 | `#[cfg(test)]` modules inside `src/` | 65 |
 | `tests/` and `examples/` | 299 |
 | WASM example bindings (`examples/**/src/`) | 58 |
@@ -47,7 +47,7 @@ Production sites by crate:
 | `ferrosa-sstable/src/direct.rs` | 3 | `F_NOCACHE`, `posix_fadvise`, one `ioctl` | the fd is open for the duration of the call; each call is a hint the kernel may ignore | audited |
 | `ferrosa-sstable/src/pump.rs` | 5 | `preadv`/`pwritev` scatter-gather, raw slice | `iov_base`/`iov_len` describe the same allocation for the whole call | queued |
 | `ferrosa/src/main.rs` | 5 | `GlobalAlloc` implementation over jemalloc | every method forwards the layout unchanged; no double free | queued |
-| `ferrosa/src/jemalloc_tuning.rs` | 4 | `mallctl` FFI | the `name` is NUL-terminated and the out-param matches the type jemalloc expects | queued |
+| `ferrosa/src/jemalloc_tuning.rs` | 8 | `mallctl` FFI | the `name` is NUL-terminated and the out-param matches the type jemalloc expects | queued |
 | `ferrosa-storage/src/store.rs` | 4 | `&'static` lifetime laundering from `Arc::as_ptr` | the `Arc` guard outlives every reference derived from it | queued |
 | `ferrosa-cql/src/prometheus.rs` | 3 | `libc::getrlimit`/`sysconf` | the return code is checked before the out-param is read | queued |
 | `ferrosa-storage/src/range_merger.rs` | 3 | self-referential borrow across an await | the owner is pinned and outlives the stream | queued |

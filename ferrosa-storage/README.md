@@ -48,6 +48,15 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
 
 ## What's implemented
 
+- **Resident-first direct compaction inputs** — direct compaction reuses an
+  existing generation reader from the engine reader pool after strict component
+  checks. Its private cursor borrows resident verified chunks and opens a bounded
+  direct source only on a miss, without admitting scan data or promoting cache
+  eviction age. Inputs absent from the pool keep private direct scan readers;
+  those readers are never installed into the foreground pool. Output verification,
+  publication, purge and durability rules remain unchanged. Explicit buffered
+  compaction mode retains its existing scan behavior.
+
 - **Write observers** — synchronous derivation borrows the write's mutation;
   asynchronous queues share one `Arc<Mutation>` per write instead of copying
   rows and cells for every observer. A full or closed async queue derives inline
@@ -60,7 +69,9 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
 - **Memtable** — sharded write buffer behind the `Memtable` trait. Default build
   uses `SkipListMemtable` (crossbeam skiplist, feature `skiplist-memtable`);
   `ShardedBTreeMemtable` (64 `parking_lot::RwLock` shards) is the alternative.
-  Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
+  `SkipListMemtable::get` answers the per-read table-tombstone probe from a
+  flag, without a skiplist search, until a truncate writes the reserved key
+  into that memtable. Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
   size accounting comes from the rows the merge touched, never a walk of the
   whole partition, so a write costs the same at any partition size
   (`tests/memtable_write_cost_scale.rs`, t_32b6670b). Two
@@ -95,7 +106,14 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   replay unchanged. Forced syncs group-commit: a `force_sync` closes its
   section only once it holds the flush lock, so one fsync covers every caller
   queued behind it, and a caller whose entries an earlier flush already made
-  durable returns without I/O (FMEA ST-113). Three sync strategies
+  durable returns without I/O (FMEA ST-113). Flushes overlap: the flush
+  lock is held only to choose the range and write it to the page cache in
+  order; the device sync runs outside it, and durability is published in
+  order, so a write that arrives while another sync is in flight waits for
+  one device sync, not two. A caller whose entries already sit in a claimed
+  range joins that sync. A failed sync fails its own range, every later
+  unpublished range and their waiters, and the next flush rewrites the
+  bytes (FMEA ST-115). Three sync strategies
   (`Batch`, `Periodic`, `Group`); **default is `Periodic`** → a bounded
   durability window (see FMEA). Open-time replay re-logs every mutation it
   keeps only in memory into the new log generation (`ReplayRelog`) and fsyncs
@@ -661,6 +679,16 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   default (the precedence every bridged key follows); a TOML value that is not a
   whole number aborts startup. Size the cache well below the data so eviction
   stays exercised: dev and test clusters use 1 GiB.
+- **Flush, compaction, inline-read and index tunables** — the flush
+  (`flush_threshold_bytes`, `flush_max_age_secs`, `flush_parallelism`) and
+  compaction (`compaction_*`) knobs, the inline read budget
+  (`inline_read_*`) and the index ceilings (`index_buffer_max_bytes`,
+  `index_mmap_max_bytes`) are settable under `[storage]` in the `ferrosa` TOML
+  (full list with env names and defaults in `PROFILE.md`). A set-but-malformed
+  value is an error naming the variable: `CompactionConfig::try_from_env`,
+  `runtime_tuning::validate_env` (re-exported as `validate_tunable_env`) and the
+  flush reads return it, and startup refuses to run. The compaction read-ahead
+  window and the compression selectors keep their logged default.
 - **NVMe pinning** (`pin_config.rs`) — `PinMode::NvMe` keeps a table local and
   skips S3 upload; pin/unpin transitions reconcile the S3 lifecycle.
   `storage.pin_max_bytes` takes the same size literals as `rrd.block_bytes`
@@ -1332,8 +1360,9 @@ replayed commit log or in-process writes.
 | Area | Items |
 |------|-------|
 | Engine | `StorageEngine`, `StorageEngineConfig`, `new`/`open`, `register_table[_with_indexes]`, `add_index[_with_predicate]`, `add_btree_index` (declare an ordered BTree index over one column — the declaration half of `read_by_index_exists`), `add_clustering_index` (clustering-column indexes, t_430c4188), `shutdown` |
-| Write | `write`, `batch_write`, `write_atomic_batch`, `apply_batch`, `begin_batch`/`BatchTxn`/`BatchOp`, `replay_mutations` |
-| Read | `read`, `read_range`, `read_token_range[_bounded]`, `range_iter[_projected|_fragmented]`, `count_range`, streaming `read_by_index_each`/`read_by_index_stream` (global lookups visit postings incrementally), `read_by_index_exists` (whether ANY row carries an index posting for a key — stops at the first match, one lookup, never O(result); fails loud on an undeclared/not-current index), `read_by_index_in_partition` (keyed consult restricted to one partition and fail-loud bounded), `ann_search`, `fulltext_search`, `walk_token_range[_for_digest]` |
+| Write | `write`, `try_write_inline` (on `Arc<StorageEngine>`, returns `Applied`, untouched `NeedsBlockingThread { row, reason }` for known fsync/observer/rotation waits, or `NeedsObserverDispatch` if observers appeared during the write; consume that engine-bound receipt on a blocking thread before acknowledgment without repeating the source write; disk-space refresh and memtable contention remain synchronous; tests in `src/engine/inline_write_tests.rs`), `batch_write`, `write_atomic_batch`, `apply_batch`, `begin_batch`/`BatchTxn`/`BatchOp`, `replay_mutations` |
+| Read | `read`, `read_point` (one of the three point-read shapes, `PointRead`), `try_read_inline` (the same read under a resident-only scope: returns `Done` when memtables, pooled readers, memory-held indexes and cached chunks suffice within the `ReadBudget`, else `NeedsBlockingThread { reason }` before any file open, device read, held-lock wait or rehydration; a refusal is never counted as an SSTable read error, never quarantines and never enters the known-missing cache; the caller reruns `read_point` on a blocking thread; tests in `src/engine/inline_read_tests.rs`), `try_read_off_worker` (for a CPU-only refusal, on the coordinator's CPU read pool: the same resident-only read with no budget, waiting for a busy memtable partition's lock instead of refusing; it still refuses anything that needs I/O, and the caller moves that read to the I/O pool), `read_range`, `read_token_range[_bounded]`, `range_iter[_projected|_fragmented]`, `count_range`, streaming `read_by_index_each`/`read_by_index_stream` (global lookups visit postings incrementally), `read_by_index_exists` (whether ANY row carries an index posting for a key — stops at the first match, one lookup, never O(result); fails loud on an undeclared/not-current index), `read_by_index_in_partition` (keyed consult restricted to one partition and fail-loud bounded), `ann_search`, `fulltext_search`, `walk_token_range[_for_digest]` |
+| Warming | A flushed or compacted generation's data chunks are loaded into the resident cache before its view install (`TableStore::seed_new_reader` → `SSTableReader::warm_resident_cache`), so its first reads do not miss to the device; rate-capped, paused for foreground misses, skipped when it does not fit, bounded in time, every shortfall warn-logged and counted (`FERROSA_SSTABLE_WARM*`, see `ferrosa-sstable` README; FMEA ST-116). `set_sstable_warm_enabled(table, bool)` turns it off per table (tests of cold reads). Recovered and S3-rehydrated generations are not warmed. |
 | Maintenance | `flush`, `flush_if_needed`, `flush_all`, `poll_compactions`, `truncate`, `sync_sstables_to_s3` |
 | Snapshot/PITR | `create_snapshot_with_store`, `open_from_snapshot_with_store`, `open_from_snapshot` (builds the object store from `config.object_store`; the restore-on-boot entry point), `list/delete_snapshot_with_store` |
 | Restore intent | `restore::RestoreIntent` (`from_env`, `from_vars`, `point_in_time_micros`, `already_applied`, `mark_applied`), `restore::parse_rfc3339_micros`, `ENV_RESTORE_SNAPSHOT` / `ENV_RESTORE_POINT_IN_TIME` / `ENV_RESTORE_FORCE` |
@@ -1623,10 +1652,67 @@ so they are deferred rather than removed unsafely. They are tracked here and in
 | RRD ring memory budget | `timeseries/aggregator.rs` | a rollup ring is SKIPPED when the budget is exhausted | spill rollups to disk instead of skipping the ring |
 | u32 staging bounds | `write_set_spill.rs`, `external_sort.rs` | a payload above 4 GiB is REFUSED | a `u64` length prefix in the spill format |
 
+## Point-read early exit
+
+`read_limited_rows` on a table with no clustering and no static columns does
+not read every SSTable that holds the key. SSTables are visited newest-first
+by the maximum timestamp their writer recorded
+(`ferrosa_sstable::statistics::WriteTimeBounds`), and an SSTable is skipped
+without being opened when the sources already read (memtable, flushing
+memtables, SSTables) hold a primary-key liveness and a simple cell for every
+column that are strictly newer than everything in it, and it holds no row or
+partition deletion they do not supersede. The result equals the full merge;
+`early_exit_read_equals_full_merge_read` checks that on random histories.
+
+- Not covered, and read in full as before: clustered tables, tables with
+  static columns, collections, UDTs, counters, rows written only by UPDATE,
+  deleted keys, resumed (`_from`) and projection reads, and SSTables written
+  before the bounds existed (until compaction rewrites them).
+- A quarantined generation over the key still fails the read. An SSTable that
+  is skipped is not opened, so it cannot fail the read.
+- `FERROSA_POINT_READ_EARLY_EXIT=0` (or `false`, `off`) disables it for the
+  process; `TableStore::set_point_read_early_exit` for one store.
+- Metrics: `ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total`,
+  `ferrosa_storage_read_limited_rows_sstable_unbounded_total`,
+  `ferrosa_storage_read_limited_rows_early_exit_ineligible_total`.
+- Bench: `PATH_HANDOFF_OVERWRITE_DEPTH=1 cargo bench -p ferrosa-storage --bench path_handoff`.
+
+Invariants and the proof: [specs/point-read-early-exit.md](specs/point-read-early-exit.md).
+
+## Bench: a request crossing runtimes
+
+`benches/runtime_hop.rs` prices a request leaving the runtime it arrived on, the
+hop a client write makes from `cql-rt` to the `data-rt` lane actors. Per request
+it runs a small fixed unit of work (FNV-1a over 256 bytes) inline, or spawns it
+on a second multi-thread runtime and awaits a oneshot reply; the third case
+sizes both runtimes to `6 × cores` workers in all (the lab's 26 workers on 4
+vCPU), and `inline_oversubscribed` is its control. `path_handoff` prices the
+worker-to-blocking-pool hop and is not repeated here.
+
+```bash
+cargo bench -p ferrosa-storage --bench runtime_hop                       # criterion
+RUNTIME_HOP_CPU=1 RUNTIME_HOP_CORES=4 cargo bench -p ferrosa-storage --bench runtime_hop  # CPU/op
+```
+
+`RUNTIME_HOP_CORES` sizes the runtimes only; it does not restrict the CPUs the
+process may use, so on a large machine the oversubscribed case measures extra
+workers, not a CPU shortage.
+
+## Read spans are DEBUG
+
+`read_limited_rows` (`storage.read`), `read_clustering_row` and
+`read_clustering_rows_batch` run once per request, so their tracing spans open at
+DEBUG. At INFO, which nodes run at, the read span cost 4.5% of node CPU at
+saturation: a registry span per read, the `TableId` formatted for the fmt layer,
+and a Sentry transaction. `read_span_level_tests` pins both sides: no span at
+INFO, all three at DEBUG.
+
 ## Specs
 
 - [Architecture overview](specs/overview.md) — module map, invariants, position
 - [Data flow](specs/data-flow.md) — write path and read path (mermaid)
+- [Point-read early exit](specs/point-read-early-exit.md) — when a point read
+  stops before reading every SSTable, the invariants, what is excluded
 - [FMEA / known issues](specs/fmea.md) — failure modes ranked by RPN
 - [Roadmap](specs/roadmap.md) — Now / Next / Later
 
@@ -1996,17 +2082,108 @@ Both mutation-envelope and single-row append paths have replay/value regressions
 ## Overlap-aware size-tier planning (2026-12-04)
 
 Ordinary size-tier planning sorts references within each size bucket into
-connected, inclusive token-overlap runs. A run must meet `min_threshold` before
-it produces work. Disjoint shards from one flush are retained independently;
-subsequent overlapping versions remain eligible. Nested token ranges retain
-the complete connected run, shared boundary tokens count as overlap, and
-invalid/wrapped bounds are conservatively treated as the full ring.
+connected, inclusive token-overlap runs. A run produces work when some token
+in it is covered by `min_threshold` SSTables (2026-12-10: its overlap depth,
+`max_overlap_depth`), not when it merely holds that many files. Disjoint
+shards from one flush are retained independently; subsequent overlapping
+versions remain eligible. Nested token ranges retain the complete connected
+run, shared boundary tokens count as overlap, and invalid/wrapped bounds are
+conservatively treated as the full ring.
+
+Why depth and not length: a flush splits by partition count, so the shards of
+two flushes of one token space have different boundaries and chain into a
+single connected run. Two flushes of four shards are eight files and two
+versions of any token; counting files compacted a sharded table on every
+second flush. A table whose flushes are not sharded behaves as before, since
+each of its files spans the flushed range and depth equals file count.
 
 Existing input-count/byte bounds, legacy rewrites and the engine's bounded
 backlog fallback remain in force. The fallback can still consolidate disjoint
-files when protecting the backlog bound. More physical files can remain live
-under the ordinary policy; foreground reads prune their cached token bounds.
-The change introduces no row materialization or new synchronization on reads.
+files when protecting the backlog bound: it takes the smallest files once a
+table holds more than `max_threshold` (32) of them, whatever their ranges, so
+a host with more than eight flush shards reaches it before four versions
+overlap. More physical files can remain live under the ordinary policy;
+foreground reads prune their cached token bounds. The change introduces no
+row materialization or new synchronization on reads.
+
+## Whole-file read passes are counted (2026-12-10)
+
+Every `Data.db` is read whole three times in its life: once to verify it
+before a flush promotes it, once as compaction input, and once more as the
+verification of the compaction output it is merged into. SSTable output is
+written with direct I/O, so none of those bytes are in the page cache when
+they are first read back, and compaction input is read with direct I/O by
+default. The storage metrics text reports each pass:
+
+- `ferrosa_storage_sstable_read_pass_bytes_total{purpose}`: stored bytes read.
+- `ferrosa_storage_sstable_read_passes_total{purpose}`: passes completed.
+
+`purpose` is `flush_verify`, `compaction_verify`, `compaction_input_direct`
+(always a device read) or `compaction_input_cached`. Only completed passes
+count: a refused publication or a cancelled merge adds nothing, so the totals
+never overstate. `FileFlushTarget::verify_read_passes`/`verify_read_bytes` and
+`ExecutedCompaction::read_passes` give the same figures for one target or one
+task, for callers and tests that share the process with other work.
+`benches/write_amplification.rs` prints them per payload byte beside
+`/proc/self/io`.
+
+### What the direct input scan fetches (2026-12-12)
+
+`ferrosa_storage_compaction_scan_fetch_bytes_total{cause}` reports the device
+bytes a direct compaction scan fetched: `window` (whole read-ahead windows),
+`sparse` (reads around the window) and `discarded_prefetch` (windows fetched
+and not used, a subset of `window`). `window` plus `sparse` above the
+`compaction_input_direct` bytes is input fetched more than once.
+`ExecutedCompaction::read_passes.input_fetch` carries the same per task.
+
+The merge reads a row's metadata before its values. When the metadata ends in
+the next compression chunk the value is back in the previous one, and the
+cursor used to reload that chunk: a second decompression every time, and a
+second device read whenever the window had moved on. The scan cursor now keeps
+the previous verified chunk beside the current one (one more chunk of memory
+per input), so the step back is a buffer swap.
+
+## Memtable size is resident bytes (2026-12-12)
+
+`Memtable::size_bytes` is compared with the flush threshold
+(`FERROSA_FLUSH_THRESHOLD_BYTES`), the write backpressure limit and the
+retained-memory metrics. It now charges what the memtable holds:
+
+- per row: the `Arc<Row>` allocation, the clustering bytes, the cell buffer
+  and each value's backing allocation, at reserved capacity;
+- per partition: its own allocation, the key once (`retained_heap_bytes`: its
+  bytes and shared owner; the map's key and the partition's are clones sharing
+  them, t_7a1e2cc3), the `rows` buffer at reserved capacity, and the map
+  entry (a skip-list node with its mean tower, or a B-tree slot at two-thirds
+  fill).
+
+Before this it charged the row struct, one cell slot and the value, and
+nothing for a new partition, so a key-value table (12-byte key, 150-byte
+value) was accounted at 350 bytes per row while holding 662. Measured against
+a counting allocator the estimate is now within 0.5% for one-row partitions,
+overwrites and wide partitions, on both backends;
+`tests/memtable_accounting_tracks_resident_bytes.rs` holds it to 3%.
+
+**This changes when a table flushes.** A threshold now means that many bytes
+of memory: 64 MiB counted the old way held about 121 MiB. A key-value table
+flushes after roughly half as many rows per configured byte as before.
+Operators who set the threshold by observed flush volume should raise it.
+Allocator size-class rounding is not included.
+
+### Default limits (2026-12-12)
+
+| Setting | Env / TOML `[storage]` | Default |
+|---|---|---|
+| Flush threshold | `FERROSA_FLUSH_THRESHOLD_BYTES` / `flush_threshold_bytes` | 128 MiB (`DEFAULT_FLUSH_THRESHOLD_BYTES`) |
+| Write-refusal limit | `FERROSA_MEMTABLE_BACKPRESSURE_BYTES` / `memtable_backpressure_bytes` | `max(4 × flush threshold, 64 MiB)`: 512 MiB at the default |
+
+The flush default was 64 MiB and the refusal limit 256 MiB. Counted the old
+way those held about 121 MiB and 484 MiB, so the new defaults keep a node's
+memtable memory where it was (flush 6% higher, refusal 6% higher) while the
+numbers now state bytes held. Both are read by `resolve_memtable_limits`. A
+value that is set but not a whole number of bytes is a startup error naming the
+variable; before this change a malformed refusal limit fell back to the default
+without a log line.
 
 ## Seeded automatic maintenance
 
@@ -2052,3 +2229,9 @@ This removes one allocation per emitted row, not all compaction allocations.
 doc-key tie-break. `fulltext_search` remains as the key-only compatibility
 wrapper. Cross-source hits are deduplicated by doc key with the maximum score
 before ordering/truncation. The key-only wrapper preserves the new order.
+
+## Single-pass file publication validation
+
+File-backed flushes sync staged components, independently validate the stored Data.db digest and enabled framing/decoding checks in one forward pass, then promote and sync the directory. The gate checks any writer-delegated partition count and matches the verification receipt to its reader. Staged component identities are checked again before promotion under the existing exclusive generation-namespace ownership contract. Failed validation is quarantined.
+
+Compaction's optional full row/partition count verification runs inside that pre-promotion pass, with its cancellation checks, rather than rereading the output after promotion. Disabling the optional full decode retains mandatory digest and framing verification. Parsed metadata moves to the returned reader after the controlled rename; independent validation does not warm its shared point-read chunks. WAL synchronization, acknowledgment and cache-budget policies are unchanged.

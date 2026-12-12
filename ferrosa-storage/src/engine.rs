@@ -69,6 +69,9 @@ use crate::upload::{ObjectStoreConfig, UploadManager};
 use crate::write_set_stage::WriteSetSource;
 mod index_read;
 mod write;
+pub use write::{InlineWrite, InlineWriteRefusal, PendingObserverDispatch};
+mod inline_read;
+pub use inline_read::{InlineRead, PointRead};
 
 // T-023 crash injection belongs to the poll future that explicitly opts in.
 // Task-local scope follows Tokio task migration and resets on unwind/drop;
@@ -636,6 +639,59 @@ const SSTABLE_BASE_COMPONENTS: [&str; 9] = [
     "CRC.db",
 ];
 
+const FLUSH_THRESHOLD_ENV: &str = "FERROSA_FLUSH_THRESHOLD_BYTES";
+const MEMTABLE_BACKPRESSURE_ENV: &str = "FERROSA_MEMTABLE_BACKPRESSURE_BYTES";
+
+/// Resident memtable bytes at which a flush is scheduled, when
+/// `FERROSA_FLUSH_THRESHOLD_BYTES` (TOML `[storage] flush_threshold_bytes`) is
+/// unset. 128 MiB since 2026-12-12: the memtable is now accounted at the bytes
+/// it holds, and the previous 64 MiB default, counted the old way, held about
+/// 121 MiB.
+pub const DEFAULT_FLUSH_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The write-refusal limit is this many flush thresholds unless
+/// `FERROSA_MEMTABLE_BACKPRESSURE_BYTES` (TOML `[storage]
+/// memtable_backpressure_bytes`) sets it.
+pub const MEMTABLE_BACKPRESSURE_FLUSH_MULTIPLE: u64 = 4;
+
+/// Lowest derived write-refusal limit, so a deliberately tiny flush threshold
+/// does not also refuse writes.
+const MIN_DERIVED_MEMTABLE_BACKPRESSURE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The write-refusal limit derived from a flush threshold.
+pub fn derived_memtable_backpressure_bytes(flush_threshold_bytes: u64) -> u64 {
+    flush_threshold_bytes
+        .saturating_mul(MEMTABLE_BACKPRESSURE_FLUSH_MULTIPLE)
+        .max(MIN_DERIVED_MEMTABLE_BACKPRESSURE_BYTES)
+}
+
+/// The flush threshold and the write-refusal limit from their raw settings
+/// (`None` when unset), in that order.
+///
+/// # Errors
+/// Either value is set but is not a whole number of bytes. The message names
+/// the variable; the default never stands in for a malformed value.
+pub fn resolve_memtable_limits(
+    flush_threshold_raw: Option<&str>,
+    backpressure_raw: Option<&str>,
+) -> Result<(u64, u64), String> {
+    let flush_threshold_bytes = ferrosa_common::tunable::resolve_num_in(
+        FLUSH_THRESHOLD_ENV,
+        flush_threshold_raw,
+        DEFAULT_FLUSH_THRESHOLD_BYTES,
+        0,
+        u64::MAX,
+    )?;
+    let backpressure_bytes = ferrosa_common::tunable::resolve_num_in(
+        MEMTABLE_BACKPRESSURE_ENV,
+        backpressure_raw,
+        derived_memtable_backpressure_bytes(flush_threshold_bytes),
+        0,
+        u64::MAX,
+    )?;
+    Ok((flush_threshold_bytes, backpressure_bytes))
+}
+
 /// Composes sub-configurations for each component. Use `from_env()` for
 /// production (reads `FERROSA_*` env vars) or `test_config()` for tests.
 pub struct StorageEngineConfig {
@@ -659,7 +715,9 @@ pub struct StorageEngineConfig {
     /// trigger. The backpressure trigger is much higher so it only fires under
     /// sustained-write pressure where writes outpace the maintenance loop's
     /// drain rate.
-    /// Default: `max(flush_threshold_bytes * 4, 64 MB)`.
+    /// Default: `max(flush_threshold_bytes * 4, 64 MiB)`, which is 512 MiB at
+    /// the default 128 MiB flush threshold
+    /// ([`derived_memtable_backpressure_bytes`]).
     pub memtable_backpressure_bytes: u64,
     /// Maximum age (seconds) of unflushed memtable data before a time-based
     /// flush is triggered, regardless of size. Protects small/infrequent
@@ -899,7 +957,8 @@ impl StorageEngineConfig {
         commit_log.batch.sync_mode = crate::commitlog::config::CommitLogSyncMode::from_env()
             .map_err(ferrosa_common::Error::InvalidFormat)?;
 
-        let compaction = CompactionConfig::from_env(data_dir.join("compaction"));
+        let compaction = CompactionConfig::try_from_env(data_dir.join("compaction"))
+            .map_err(ferrosa_common::Error::InvalidFormat)?;
 
         // A missing S3 configuration used to become `None` (local-only storage)
         // with no message. It is now logged, and an error when FERROSA_S3_REQUIRED
@@ -943,27 +1002,24 @@ impl StorageEngineConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(512 * 1024 * 1024); // 512 MB default
 
-        let flush_threshold_bytes: u64 = std::env::var("FERROSA_FLUSH_THRESHOLD_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(64 * 1024 * 1024); // 64 MB default
+        // A set-but-malformed value is an error naming the variable, never the
+        // default: a typo must not leave a node flushing at a size the
+        // operator believes they changed.
+        let flush_raw = ferrosa_common::tunable::env_text(FLUSH_THRESHOLD_ENV)
+            .map_err(ferrosa_common::Error::InvalidFormat)?;
+        let backpressure_raw = ferrosa_common::tunable::env_text(MEMTABLE_BACKPRESSURE_ENV)
+            .map_err(ferrosa_common::Error::InvalidFormat)?;
+        let (flush_threshold_bytes, memtable_backpressure_bytes) =
+            resolve_memtable_limits(flush_raw.as_deref(), backpressure_raw.as_deref())
+                .map_err(ferrosa_common::Error::InvalidFormat)?;
 
-        let memtable_backpressure_bytes: u64 = std::env::var("FERROSA_MEMTABLE_BACKPRESSURE_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| {
-                // Default: max(threshold × 4, 64 MB) so tests
-                // with intentionally tiny thresholds (for testing
-                // flush behaviour) don't trip the production
-                // backpressure path. Production deployments with
-                // the default 64 MB threshold land on 256 MB.
-                std::cmp::max(flush_threshold_bytes.saturating_mul(4), 64 * 1024 * 1024)
-            });
-
-        let flush_max_age_secs = std::env::var("FERROSA_FLUSH_MAX_AGE_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(30); // 30 seconds default
+        let flush_max_age_secs: u64 = ferrosa_common::tunable::read_num_in(
+            "FERROSA_FLUSH_MAX_AGE_SECS",
+            30, // 30 seconds default
+            0,
+            u64::MAX,
+        )
+        .map_err(ferrosa_common::Error::InvalidFormat)?;
 
         // FERROSA_AUTH_WARN=true|false (default false). When auth is
         // enabled and warn mode is on, CQL permission denials are logged
@@ -1856,10 +1912,94 @@ impl PinState {
     }
 }
 
+/// The highest commit-log position recorded for a table.
+///
+/// Every write records its position here and flush reads it, so recording must
+/// cost no allocation. An `ArcSwap<Option<_>>` once held it: each write built a
+/// new `Arc` and its store scanned every thread's debt slots, 4.7% of node CPU
+/// at the lab peak (c68a001d7, 2026-12-11). A position is two `u64`s, too wide
+/// for one atomic, so an uncontended mutex holds it; the critical section is
+/// one comparison and one copy.
+///
+/// Recording keeps the maximum, so a writer that records late cannot move the
+/// position backwards. (Last-writer-wins could; that only made the checkpoint
+/// cover less.)
+#[derive(Debug, Default)]
+struct PositionHighWater(parking_lot::Mutex<Option<CommitLogPosition>>);
+
+impl PositionHighWater {
+    /// Raise the recorded position to `position` if it is higher.
+    fn record(&self, position: CommitLogPosition) {
+        let mut current = self.0.lock();
+        if current.is_none_or(|recorded| position > recorded) {
+            *current = Some(position);
+        }
+    }
+
+    /// The highest position recorded so far, if any.
+    fn get(&self) -> Option<CommitLogPosition> {
+        *self.0.lock()
+    }
+}
+
+#[cfg(test)]
+mod position_high_water_tests {
+    use super::{CommitLogPosition, PositionHighWater};
+
+    fn at(segment_id: u64, offset: u64) -> CommitLogPosition {
+        CommitLogPosition { segment_id, offset }
+    }
+
+    #[test]
+    fn nothing_recorded_reads_as_none() {
+        assert_eq!(PositionHighWater::default().get(), None);
+    }
+
+    /// Two writers can record out of order: the one with the later position
+    /// may finish first. The earlier position arriving last must not lower
+    /// the recorded one, within a segment or across segments.
+    #[test]
+    fn a_late_lower_position_does_not_move_it_backwards() {
+        let high = PositionHighWater::default();
+        high.record(at(3, 200));
+        high.record(at(3, 150));
+        assert_eq!(high.get(), Some(at(3, 200)));
+        high.record(at(2, 9_000));
+        assert_eq!(high.get(), Some(at(3, 200)));
+        high.record(at(4, 0));
+        assert_eq!(high.get(), Some(at(4, 0)));
+    }
+
+    /// Concurrent writers each record their own positions; the result is the
+    /// maximum of all of them, whatever the interleaving.
+    #[test]
+    fn concurrent_records_keep_the_maximum() {
+        let high = std::sync::Arc::new(PositionHighWater::default());
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                let high = std::sync::Arc::clone(&high);
+                std::thread::spawn(move || {
+                    for i in 0..1_000u64 {
+                        // Interleave segments so threads race across them.
+                        high.record(at(i % 7, t * 1_000 + i));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        // Segment 6 is the highest any thread wrote; within it the largest
+        // offset is thread 7's last i with i % 7 == 6, which is i = 993.
+        assert_eq!(high.get(), Some(at(6, 7_000 + 993)));
+    }
+}
+
 /// Per-table state: store (which owns the schema) + optional NVMe pin.
 ///
 /// Shared as `Arc<TableState>` and never mutated through `&mut`: every field
-/// that changes after registration is atomic or `ArcSwap`-published.
+/// that changes after registration is atomic, `ArcSwap`-published or behind
+/// its own lock.
 struct TableState {
     /// Soft scheduling threshold derived once from node seed and table identity.
     /// Stored as a scalar so request tasks never hash, allocate, sleep or wait.
@@ -1874,14 +2014,10 @@ struct TableState {
     /// `compare_exchange(0, now)` that succeeds at most once per memtable
     /// epoch, no contention thereafter.
     first_unflushed_write_at_nanos: std::sync::atomic::AtomicI64,
-    /// Latest commit-log position written for this table. Updated on every
+    /// Highest commit-log position written for this table. Advanced on every
     /// write; passed to `commit_log.discard_completed()` after flush so that
-    /// fully-flushed segments can be GC'd.
-    ///
-    /// `ArcSwap` keeps the hot-path update lock-free — one `Arc::new` (~30ns)
-    /// plus an atomic pointer swap, with no mutex contention even when
-    /// many threads write to the same table concurrently.
-    last_commit_log_position: ArcSwap<Option<CommitLogPosition>>,
+    /// fully-flushed segments can be GC'd. See [`PositionHighWater`].
+    last_commit_log_position: PositionHighWater,
     /// Set before recording rejected replay. Also protects the WAL if the
     /// durable status write itself fails. Never reset by successful replay.
     recovery_incomplete: AtomicBool,
@@ -3041,6 +3177,7 @@ impl StorageEngine {
     where
         F: Future<Output = T>,
     {
+        ferrosa_common::read_scope::assert_may_block("object-store rehydration");
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if matches!(
                 handle.runtime_flavor(),
@@ -5384,9 +5521,7 @@ impl StorageEngine {
         let applied = Self::apply_replay_mutation_strict(data_dir, tables, mutation)?;
         debug_assert!(applied, "table {table_id} vanished during open-time replay");
         if !state.recovery_incomplete.load(Ordering::Acquire) {
-            state
-                .last_commit_log_position
-                .store(Arc::new(Some(position)));
+            state.last_commit_log_position.record(position);
         }
         Ok(true)
     }
@@ -5653,6 +5788,27 @@ impl StorageEngine {
         })
     }
 
+    /// The read-contract counterpart of [`Self::require_table`]: a table that is
+    /// not registered on this node is an error, not an empty result.
+    ///
+    /// A range scan returns a stream rather than a `Result`, so the error rides
+    /// as that stream's single item and the scan ends. `table_state` returning
+    /// `None` is the *table-absent* case; a registered table with no rows takes
+    /// the `Some` arm and legitimately yields nothing, which is the distinction
+    /// the contract exists to preserve.
+    ///
+    /// See `specs/todo/postgres-frontend/todo/storage-scan-fail-loud.md`.
+    fn missing_table_scan(
+        table_id: &TableId,
+    ) -> std::pin::Pin<
+        Box<dyn futures::stream::Stream<Item = ferrosa_common::Result<Arc<Partition>>> + Send>,
+    > {
+        let error = ferrosa_common::Error::NoSuchTable {
+            table: table_id.to_string(),
+        };
+        Box::pin(futures::stream::once(async move { Err(error) }))
+    }
+
     /// Run one index DDL `ddl` on `state`'s store, which rotates its memtable
     /// (see `TableStore::flush_applying_catalog_edit`), then do the engine's
     /// post-flush bookkeeping for that rotation's flush like any other flush.
@@ -5665,7 +5821,7 @@ impl StorageEngine {
         let _recovery = self.recovery_checkpoint_gate.read();
         // Read before the rotation: the checkpoint may cover only mutations
         // already in the memtable the rotation flushes.
-        let cl_position = **state.last_commit_log_position.load();
+        let cl_position = state.last_commit_log_position.get();
         let (result, outcome) = ddl(&state.store)?;
         // A rotation of an empty memtable flushed nothing, so there is nothing
         // to account for. An index DDL changes no table schema, so the local
@@ -5898,7 +6054,7 @@ impl StorageEngine {
             store,
             pin: ArcSwap::from_pointee(PinState::default()),
             first_unflushed_write_at_nanos: std::sync::atomic::AtomicI64::new(0),
-            last_commit_log_position: ArcSwap::from_pointee(None),
+            last_commit_log_position: PositionHighWater::default(),
             recovery_incomplete: AtomicBool::new(recovery_incomplete),
             write_pressure_notify: Arc::new(tokio::sync::Notify::new()),
             write_pressure_percent: Arc::new(AtomicU64::new(0)),
@@ -6121,7 +6277,7 @@ impl StorageEngine {
         // window (t_237efb08), unchanged by this: the write path appends to
         // the commit log BEFORE its memtable put, so a row appended under the
         // old ordinals can still be put after the swap.
-        let cl_position = **state.last_commit_log_position.load();
+        let cl_position = state.last_commit_log_position.get();
         let pressure_notify = Arc::clone(&state.write_pressure_notify);
         // CREATE TABLE runs this as its durability barrier with the schema it
         // just registered; that changes nothing on disk and must not cost a
@@ -10029,8 +10185,21 @@ impl StorageEngine {
                     let tables = self.tables.load();
                     if let Some(state) = tables.get(&dtid) {
                         for row in &dm.rows {
-                            let _ = state.store.write(&dm.key, row.clone());
+                            if let Err(e) = state.store.write(&dm.key, row.clone()) {
+                                tracing::error!(
+                                    %e,
+                                    keyspace = %dm.keyspace,
+                                    table = %dm.table,
+                                    "observer: memtable write failed for derived mutation"
+                                );
+                            }
                         }
+                    } else {
+                        tracing::error!(
+                            keyspace = %dm.keyspace,
+                            table = %dm.table,
+                            "observer: target table not registered; derived mutation dropped"
+                        );
                     }
                 }
             }
@@ -10512,7 +10681,7 @@ impl StorageEngine {
                     ))
                 })?;
                 state.store.write(&mutation.key, row)?;
-                state.last_commit_log_position.store(Arc::new(Some(cl_pos)));
+                state.last_commit_log_position.record(cl_pos);
                 if state
                     .first_unflushed_write_at_nanos
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -10706,7 +10875,7 @@ impl StorageEngine {
                 state.store.write(&m.key, row.clone())?;
             }
             if let Some(&cl_pos) = positions.get(&table_id) {
-                state.last_commit_log_position.store(Arc::new(Some(cl_pos)));
+                state.last_commit_log_position.record(cl_pos);
                 if state
                     .first_unflushed_write_at_nanos
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -10785,7 +10954,9 @@ impl StorageEngine {
         key: &DecoratedKey,
         row_limit: usize,
     ) -> ferrosa_common::Result<Option<Partition>> {
-        let _span = tracing::info_span!(
+        // DEBUG, not INFO: one per request. At INFO this span cost 4.5% of
+        // node CPU at saturation (read_span_level_tests).
+        let _span = tracing::debug_span!(
             "storage.read",
             table = %table_id,
         )
@@ -10890,7 +11061,7 @@ impl StorageEngine {
         key: &DecoratedKey,
         clustering: &[u8],
     ) -> ferrosa_common::Result<Option<Partition>> {
-        let _span = tracing::info_span!(
+        let _span = tracing::debug_span!(
             "storage.read_clustering_row",
             table = %table_id,
         )
@@ -10920,7 +11091,7 @@ impl StorageEngine {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let _span = tracing::info_span!(
+        let _span = tracing::debug_span!(
             "storage.read_clustering_rows_batch",
             table = %table_id,
             requests = requests.len(),
@@ -11136,8 +11307,9 @@ impl StorageEngine {
     /// Projection-aware variant of `range_iter`. Only the cells whose
     /// ordinals are in `wanted` are decoded; SSTable cells outside
     /// the projection are byte-skipped via
-    /// `range_merger::merger_for_projected_sources`. Returns an
-    /// empty stream when the table is not registered.
+    /// `range_merger::merger_for_projected_sources`. An unregistered
+    /// table is `Err(NoSuchTable)` as the stream's only item; a
+    /// registered table with no rows yields an empty stream.
     pub fn range_iter_projected(
         &self,
         table_id: &TableId,
@@ -11155,7 +11327,7 @@ impl StorageEngine {
                     .store
                     .range_iter_projected(wanted, partition_limit, start, end)
             }
-            None => Box::pin(futures::stream::empty()),
+            None => Self::missing_table_scan(table_id),
         }
     }
 
@@ -11165,9 +11337,10 @@ impl StorageEngine {
     /// the per-source k-way merge in
     /// `crate::range_merger::RangeMerger`.
     ///
-    /// Returns `Ok` with an empty stream when the table is not
-    /// registered (matches the semantics of `read_range_limited_rows`,
-    /// which returns Ok(vec![])).
+    /// Returns an `Err(NoSuchTable)` as the stream's only item when the
+    /// table is not registered — the fail-loud half of the scan
+    /// contract. A registered table with no rows yields an empty
+    /// stream, so table-absent and table-empty stay distinct.
     pub fn range_iter(
         &self,
         table_id: &TableId,
@@ -11181,7 +11354,7 @@ impl StorageEngine {
                 state.note_foreground_read();
                 state.store.range_iter(start, end)
             }
-            None => Box::pin(futures::stream::empty()),
+            None => Self::missing_table_scan(table_id),
         }
     }
 
@@ -11203,7 +11376,7 @@ impl StorageEngine {
                 state.note_foreground_read();
                 state.store.range_iter_fragmented(start, end)
             }
-            None => Box::pin(futures::stream::empty()),
+            None => Self::missing_table_scan(table_id),
         }
     }
 
@@ -11225,7 +11398,7 @@ impl StorageEngine {
                     .store
                     .range_iter_projected_fragmented(wanted, start, end)
             }
-            None => Box::pin(futures::stream::empty()),
+            None => Self::missing_table_scan(table_id),
         }
     }
 
@@ -12272,10 +12445,33 @@ impl StorageEngine {
         self.commit_log.with_flush_held_for_test(hold);
     }
 
+    /// Inject commit-log sync delays and failures (see `SyncFaults`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn commit_log_sync_faults_for_test(&self) -> Arc<crate::commitlog::SyncFaults> {
+        self.commit_log.sync_faults_for_test()
+    }
+
     /// Make the commit-log sync thread panic at its next sync attempt.
     #[cfg(any(test, feature = "test-support"))]
     pub fn inject_commit_log_sync_panic(&self) {
         self.commit_log.inject_sync_panic();
+    }
+
+    /// Turn pre-publication warming of `table_id`'s new SSTables on or off
+    /// (on by default, subject to `FERROSA_SSTABLE_WARM*`). Tests that need a
+    /// just-flushed generation to be cold turn it off.
+    ///
+    /// # Errors
+    /// The table is not registered.
+    pub fn set_sstable_warm_enabled(
+        &self,
+        table_id: &TableId,
+        enabled: bool,
+    ) -> ferrosa_common::Result<()> {
+        self.require_table(table_id)?
+            .store
+            .set_sstable_warm_enabled(enabled);
+        Ok(())
     }
 
     /// Flushes the active memtable for a table to an SSTable on disk.
@@ -12306,7 +12502,7 @@ impl StorageEngine {
 
         // Snapshot the commit log position before flushing. All mutations
         // up to this position are in the memtable we're about to flush.
-        let cl_position = **state.last_commit_log_position.load();
+        let cl_position = state.last_commit_log_position.get();
 
         // DURABILITY BARRIER (do not reorder): `store.flush()` only returns
         // Ok after the SSTable's component files AND their directory entries
@@ -17961,6 +18157,56 @@ mod tests {
             cfg.commit_log.log_dir.starts_with(dir.path()),
             "commit-log dir must be derived from the configured data_dir, got {:?}",
             cfg.commit_log.log_dir
+        );
+    }
+
+    /// The defaults Ben approved on 2026-12-12: flush at 128 MiB of resident
+    /// memtable, refuse writes at four times that.
+    #[test]
+    fn memtable_limits_default_to_128_mib_flush_and_512_mib_refusal() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            resolve_memtable_limits(None, None),
+            Ok((128 * MIB, 512 * MIB))
+        );
+        assert_eq!(DEFAULT_FLUSH_THRESHOLD_BYTES, 128 * MIB);
+    }
+
+    /// The refusal limit follows a configured flush threshold, and an explicit
+    /// limit wins over the derived one.
+    #[test]
+    fn memtable_refusal_limit_scales_with_the_flush_threshold() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            resolve_memtable_limits(Some("268435456"), None),
+            Ok((256 * MIB, 1024 * MIB))
+        );
+        assert_eq!(
+            resolve_memtable_limits(Some("268435456"), Some("300000000")),
+            Ok((256 * MIB, 300_000_000))
+        );
+        // A test-sized threshold must not also refuse writes.
+        assert_eq!(
+            resolve_memtable_limits(Some("4096"), None),
+            Ok((4096, 64 * MIB))
+        );
+    }
+
+    /// A set-but-malformed value names its variable and is never replaced by
+    /// the default.
+    #[test]
+    fn malformed_memtable_limits_fail_loud() {
+        let flush = resolve_memtable_limits(Some("128MiB"), None).unwrap_err();
+        assert!(flush.contains("FERROSA_FLUSH_THRESHOLD_BYTES"), "{flush}");
+        let refusal = resolve_memtable_limits(None, Some("512MiB")).unwrap_err();
+        assert!(
+            refusal.contains("FERROSA_MEMTABLE_BACKPRESSURE_BYTES"),
+            "{refusal}"
+        );
+        // Positive control: the same shape parses when well formed.
+        assert_eq!(
+            resolve_memtable_limits(None, Some("536870912")),
+            Ok((128 * 1024 * 1024, 536_870_912))
         );
     }
 
@@ -26018,6 +26264,9 @@ mod tests {
         let engine = StorageEngine::new(config, None).unwrap();
         engine.register_table(test_schema()).unwrap();
         let tid = table_id();
+        // The subject is a scan that must re-open a retired Data.db; a warm
+        // resident cache would serve it without touching the file.
+        engine.set_sstable_warm_enabled(&tid, false).unwrap();
 
         // Two SSTables big enough that each Data.db spans many read chunks.
         let value = vec![b'v'; 200];
@@ -31714,6 +31963,9 @@ mod tests {
         };
         engine.register_table(schema).unwrap();
         let tid = TableId::new("test_ks", "resilience");
+        // The subject is on-disk corruption; a warm cache would serve the
+        // bytes as written without reading the damaged file.
+        engine.set_sstable_warm_enabled(&tid, false).unwrap();
 
         // Write and flush to SSTable
         let key = DecoratedKey::new(PartitionKey::new(1i32.to_be_bytes().to_vec()));
@@ -31780,6 +32032,9 @@ mod tests {
         };
         engine.register_table(schema).unwrap();
         let tid = TableId::new("test_ks", "zero_data");
+        // The subject is on-disk corruption; a warm cache would serve the
+        // bytes as written without reading the damaged file.
+        engine.set_sstable_warm_enabled(&tid, false).unwrap();
 
         let key = DecoratedKey::new(PartitionKey::new(1i32.to_be_bytes().to_vec()));
         let row = Row {
@@ -32031,6 +32286,9 @@ mod tests {
         };
         engine.register_table(schema).unwrap();
         let tid = TableId::new("test_ks", "survive");
+        // The subject is on-disk corruption; a warm cache would serve the
+        // bytes as written without reading the damaged file.
+        engine.set_sstable_warm_enabled(&tid, false).unwrap();
 
         // Write old data and flush
         let key_old = DecoratedKey::new(PartitionKey::new(1i32.to_be_bytes().to_vec()));

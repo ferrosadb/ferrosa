@@ -731,6 +731,9 @@ fn replica_response_near_the_frame_limit_is_delivered_and_over_it_fails_the_quer
 fn repair_source_that_cannot_read(dir: &std::path::Path) -> Arc<StorageEngine> {
     let engine = engine(dir);
     let table = TableId::new(KS, TBL);
+    // Keep the generation cold: warming would cache its chunks before
+    // install, and the damaged `Data.db` below would never be read.
+    engine.set_sstable_warm_enabled(&table, false).unwrap();
     engine
         .write(&table, &doc_key(0), Arc::new(row("unreadable", 1)), 1)
         .unwrap();

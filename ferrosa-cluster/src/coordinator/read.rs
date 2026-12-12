@@ -406,14 +406,53 @@ fn encode_partition_read_request(
     }
 }
 
+/// Which storage read a local partition read is.
+fn local_point_read<'a>(
+    row_limit: usize,
+    clustering: Option<&'a [u8]>,
+    start_clustering: Option<&'a [u8]>,
+) -> ferrosa_storage::PointRead<'a> {
+    use ferrosa_storage::PointRead;
+    match (clustering, start_clustering) {
+        (Some(clustering), _) => PointRead::Row { clustering },
+        (None, Some(start_clustering)) => PointRead::After {
+            start_clustering,
+            row_limit,
+        },
+        (None, None) => PointRead::Prefix { row_limit },
+    }
+}
+
+/// Whether the coordinator tries its local read inline. Read once.
+fn inline_reads_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled =
+            ferrosa_common::tunable::or_die(ferrosa_common::read_scope::inline_reads_from_env());
+        if !enabled {
+            tracing::warn!(
+                "FERROSA_READ_INLINE disables inline local reads: every local point read \
+                 goes to the coordinator-local-read-io blocking pool"
+            );
+        }
+        enabled
+    })
+}
+
 /// Read a partition from the local storage engine.
 ///
-/// The storage read is synchronous and, on an evicted-SSTable miss, performs
-/// blocking I/O (S3 rehydration, `std::fs`, a `std::sync::Mutex` guard). It is
-/// offloaded to a blocking thread via [`TaskPool::spawn_blocking`] — mirroring
-/// the range-scan path in `ferrosa-storage`'s `TableStore` — so it never parks
-/// an async worker thread (raft apply, coordinator, CQL handler). Args are
-/// owned so they can move into the `'static` blocking closure.
+/// The read runs inline on the calling task when storage can finish it from
+/// memory: memtables, pooled SSTable readers, buffered indexes and resident
+/// data chunks, within the inline work budget
+/// ([`ferrosa_storage::StorageEngine::try_read_inline`]). That is the common
+/// case, and a blocking-thread hand-off costs several times the read itself.
+///
+/// Otherwise storage stops before the step that could wait (a file open, a
+/// device read, a held lock, an S3 rehydration) and the same read goes to a
+/// blocking thread via [`TaskPool::spawn_blocking`], so it never parks an
+/// async worker thread (raft apply, coordinator, CQL handler). Each hand-off
+/// is counted by reason. Args are owned so they can move into the `'static`
+/// blocking closure.
 ///
 /// A `JoinError` from the blocking pool is mapped to a loud `Storage` error
 /// rather than swallowed, so a panicked read surfaces instead of masquerading
@@ -426,22 +465,133 @@ async fn read_local_partition(
     clustering: Option<Vec<u8>>,
     start_clustering: Option<Vec<u8>>,
 ) -> ferrosa_common::Result<Option<Partition>> {
-    let storage = std::sync::Arc::clone(storage);
-    ferrosa_common::task_pool::TaskPool::current("coordinator-local-read")
-        .spawn_blocking(move || match (clustering, start_clustering) {
-            (Some(clustering), _) => storage.read_clustering_row(&table_id, &key, &clustering),
-            (None, Some(start)) => {
-                storage.read_limited_rows_from(&table_id, &key, &start, row_limit)
+    read_local_partition_with(
+        inline_reads_enabled().then(ferrosa_common::read_scope::ReadBudget::configured),
+        storage,
+        table_id,
+        key,
+        row_limit,
+        clustering,
+        start_clustering,
+    )
+    .await
+}
+
+/// [`read_local_partition`] with the inline budget as an argument; `None`
+/// turns inline reads off (`FERROSA_READ_INLINE=0`).
+async fn read_local_partition_with(
+    inline: Option<ferrosa_common::read_scope::ReadBudget>,
+    storage: &std::sync::Arc<ferrosa_storage::StorageEngine>,
+    table_id: TableId,
+    key: DecoratedKey,
+    row_limit: usize,
+    clustering: Option<Vec<u8>>,
+    start_clustering: Option<Vec<u8>>,
+) -> ferrosa_common::Result<Option<Partition>> {
+    use ferrosa_common::read_scope::ReadRefusal;
+    use ferrosa_storage::InlineRead;
+
+    let reason = if let Some(budget) = inline {
+        let shape = local_point_read(
+            row_limit,
+            clustering.as_deref(),
+            start_clustering.as_deref(),
+        );
+        let outcome = storage.try_read_inline_within(budget, &table_id, &key, shape);
+        match outcome {
+            Ok(InlineRead::NeedsBlockingThread { reason }) => reason,
+            // Finished on this task, with a partition or with the error the
+            // blocking read would return.
+            Ok(InlineRead::Done(partition)) => {
+                super::metrics::inc_local_read_inline();
+                return Ok(partition);
             }
-            (None, None) => storage.read_limited_rows(&table_id, &key, row_limit),
+            Err(e) => {
+                super::metrics::inc_local_read_inline();
+                return Err(e);
+            }
+        }
+    } else {
+        ReadRefusal::Disabled
+    };
+    super::metrics::inc_local_read_handoff(reason);
+
+    if !reason.needs_io() {
+        // CPU refusal: rerun off the worker with no budget, on a pool no
+        // I/O-stalled read can occupy. If it then needs the device it moves
+        // to the I/O pool instead of waiting there with a CPU slot.
+        let storage_cpu = std::sync::Arc::clone(storage);
+        let (table_cpu, key_cpu) = (table_id.clone(), key.clone());
+        let (clustering_cpu, start_cpu) = (clustering.clone(), start_clustering.clone());
+        let outcome = local_read_pool(LOCAL_READ_CPU_POOL)
+            .spawn_blocking(move || {
+                let shape =
+                    local_point_read(row_limit, clustering_cpu.as_deref(), start_cpu.as_deref());
+                storage_cpu.try_read_off_worker(&table_cpu, &key_cpu, shape)
+            })
+            .await
+            .await
+            .map_err(local_read_join_error)?;
+        match outcome? {
+            InlineRead::Done(partition) => return Ok(partition),
+            InlineRead::NeedsBlockingThread { reason } => {
+                super::metrics::inc_local_read_cpu_to_io(reason);
+            }
+        }
+    }
+
+    let storage = std::sync::Arc::clone(storage);
+    local_read_pool(LOCAL_READ_IO_POOL)
+        .spawn_blocking(move || {
+            let shape = local_point_read(
+                row_limit,
+                clustering.as_deref(),
+                start_clustering.as_deref(),
+            );
+            storage.read_point(&table_id, &key, shape)
         })
         .await
         .await
-        .map_err(|e| {
-            ferrosa_common::Error::Io(std::io::Error::other(format!(
-                "local partition read task failed: {e}"
-            )))
-        })?
+        .map_err(local_read_join_error)?
+}
+
+/// Hand-off pool for local point reads that need the device (t_2aa63e9e).
+const LOCAL_READ_IO_POOL: &str = "coordinator-local-read-io";
+/// Hand-off pool for local point reads refused for CPU reasons.
+const LOCAL_READ_CPU_POOL: &str = "coordinator-local-read-cpu";
+
+/// One of the two local-read pools, sized from
+/// [`ferrosa_common::read_scope::ReadPools`] before its first use.
+fn local_read_pool(name: &'static str) -> ferrosa_common::task_pool::TaskPool {
+    static SIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    SIZED.get_or_init(|| {
+        let pools = ferrosa_common::read_scope::ReadPools::configured();
+        for (pool, size) in [
+            (LOCAL_READ_IO_POOL, pools.io_threads),
+            (LOCAL_READ_CPU_POOL, pools.cpu_threads),
+        ] {
+            let size = std::num::NonZeroUsize::new(size).expect("ReadPools sizes are >= 1");
+            if let Err(error) = ferrosa_common::task_pool::configure_blocking_capacity(pool, size) {
+                // Only possible if something used the pool name before this
+                // ran; the pool keeps its earlier size, which is a bug.
+                panic!("local read pool sizing: {error}");
+            }
+        }
+        tracing::info!(
+            io_threads = pools.io_threads,
+            cpu_threads = pools.cpu_threads,
+            "local point-read hand-off pools sized"
+        );
+    });
+    ferrosa_common::task_pool::TaskPool::current(name)
+}
+
+/// A panicked or cancelled read surfaces as a loud storage error, never as a
+/// missing partition.
+fn local_read_join_error(e: tokio::task::JoinError) -> ferrosa_common::Error {
+    ferrosa_common::Error::Io(std::io::Error::other(format!(
+        "local partition read task failed: {e}"
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1539,16 +1689,17 @@ impl ClusterCoordinator {
             let host = host.ok_or_else(|| {
                 ClusterError::Internal("mismatched digest has no replica identity".into())
             })?;
-            match self
-                .full_refetch_limited_rows(
-                    table_id,
-                    key,
-                    host,
-                    row_limit,
-                    clustering.as_deref(),
-                    start_clustering.as_deref(),
-                )
-                .await
+            // Read repair is the cold path; its futures are boxed so they do
+            // not size every read's future (t_7cba4b23).
+            match Box::pin(self.full_refetch_limited_rows(
+                table_id,
+                key,
+                host,
+                row_limit,
+                clustering.as_deref(),
+                start_clustering.as_deref(),
+            ))
+            .await
             {
                 Ok(Some(partition)) => {
                     targets.push(RepairTarget {
@@ -1609,8 +1760,7 @@ impl ClusterCoordinator {
                     "read repair: the full read left out data another replica's older live \
                      data sits under; reading it again in full"
                 );
-                match self
-                    .full_refetch_limited_rows(table_id, key, host, 0, None, None)
+                match Box::pin(self.full_refetch_limited_rows(table_id, key, host, 0, None, None))
                     .await
                 {
                     Ok(partition) => {
@@ -1671,7 +1821,7 @@ impl ClusterCoordinator {
         // stale data because the repair hasn't landed yet.
         if !targets.is_empty() {
             if let Some(ref partition) = result_partition {
-                send_repair_writes(
+                Box::pin(send_repair_writes(
                     &self.peer_manager,
                     self.storage.as_ref(),
                     &self.repair_metrics,
@@ -1682,7 +1832,7 @@ impl ClusterCoordinator {
                         gc_before,
                     },
                     &targets,
-                )
+                ))
                 .await;
             }
         }
@@ -3702,6 +3852,16 @@ mod tests {
         storage.register_table(schema).unwrap();
     }
 
+    /// [`register_test_table`] with pre-publication warming off, for tests
+    /// whose subject is a read of a generation that is not in the resident
+    /// cache (a just-flushed generation is otherwise warm before it serves).
+    fn register_cold_test_table(storage: &StorageEngine) {
+        register_test_table(storage);
+        storage
+            .set_sstable_warm_enabled(&TableId::new("test_ks", "test_tbl"), false)
+            .unwrap();
+    }
+
     struct NoopListener;
     impl PeerEventListener for NoopListener {
         fn on_peer_connected(&self, _peer: PeerId) {}
@@ -4252,6 +4412,8 @@ mod tests {
         );
     }
 
+    include!("read_local_inline_tests.rs");
+
     // -----------------------------------------------------------------------
     // Task 6 tests
     // -----------------------------------------------------------------------
@@ -4274,7 +4436,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let storage = test_storage(dir.path());
-        register_test_table(&storage);
+        register_cold_test_table(&storage);
 
         let table_id = TableId::new("test_ks", "test_tbl");
         let key = test_key();
@@ -4921,7 +5083,7 @@ mod tests {
     async fn coordinate_read_at_one_requests_repair_on_local_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let storage = test_storage(dir.path());
-        register_test_table(&storage);
+        register_cold_test_table(&storage);
 
         let table_id = TableId::new("test_ks", "test_tbl");
         let key = test_key();
@@ -7888,11 +8050,38 @@ mod tests {
     // Additional coverage: empty ring range read
     // -----------------------------------------------------------------------
 
-    /// Range read on an empty ring returns an error (no nodes at all).
+    /// Range read of a table that is not registered on this node is an error,
+    /// not an empty result: table-absent stays distinct from table-empty.
+    #[tokio::test]
+    async fn coordinate_range_read_of_unregistered_table_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(dir.path());
+
+        let coordinator = make_coordinator(
+            TokenRing::new(),
+            noop_peer_manager(),
+            1u64,
+            storage,
+            1,
+            ConsistencyLevel::One,
+        );
+
+        let table_id = TableId::new("test_ks", "test_tbl");
+        let result = coordinator.coordinate_range_read(&table_id).await;
+        let error = result.expect_err("an unregistered table must not read as empty");
+        assert!(
+            error.to_string().contains("table not registered"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Range read of a registered, empty table on an empty ring is `Ok` with no
+    /// rows: there are no nodes to contact and nothing stored locally.
     #[tokio::test]
     async fn coordinate_range_read_empty_ring_returns_empty() {
         let dir = tempfile::tempdir().unwrap();
         let storage = test_storage(dir.path());
+        register_test_table(&storage);
 
         let coordinator = make_coordinator(
             TokenRing::new(),

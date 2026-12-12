@@ -42,6 +42,8 @@ that is wrong — see `Cargo.toml` and `src/task_pool.rs`.)
 | `reconnect` | `LaneState`, backoff constants, `connect_with_retry_cancelable`, alive watcher, dormant counters |
 | `rpc/server` | `RpcServer`: accept loop, acceptor handshake, dispatch (panic-catching `run_handler`; every request answered or failed via `ReplyRoute`), graceful drain, TLS acceptor |
 | `rpc/client` | `RpcClient`: outbound connection, frame reader/writer loops, error-reply decoding, fails pending requests on close, bandwidth metrics |
+| `rpc/write_batch` | `write_ready_frames`: the one writer both ends use. Encodes every frame already queued (at most `MAX_COALESCED_FRAMES` = 64, flushing early at `MAX_COALESCED_BYTES` = 64 KiB) and flushes once; never waits for a frame that is not queued |
+| `bench_support` | Feature `bench-support` only: `CountedLane`, a data lane (real actor and RPC client) over an in-memory socket that counts writes, for `benches/lane_write_packing.rs` |
 | `rpc/error_reply` | `RpcErrorReply` / `RemoteFailureKind`: the error-reply frame body (`FLAG_RPC_ERROR`), gated on `CAP_RPC_ERROR_REPLY` |
 | `rpc/handler` | `HandlerRegistry` (`MsgType`→handler, dynamic), `RpcHandler` trait, `PingHandler` |
 | `tls` | rustls (ring) `TlsAcceptor`/`TlsConnector` from PEM paths; `require_tls` enforcement |
@@ -76,6 +78,13 @@ and rejects frames whose version does not match. `length` is bounded by
 - **Send**: a caller calls `pool.send(msg, lane)`; the `LaneHandle` reserves an
   mpsc slot (cancel-safe), the actor enforces the per-lane stream window and the
   process-wide Data-lane in-flight cap, then dispatches on the `RpcClient`.
+  A dispatched request is a future the actor polls beside its mailbox
+  (`StreamWindow`), not a task: a request crosses caller -> actor -> write
+  loop, and its reply read loop -> actor -> caller (four hand-offs; six when
+  each request had its own task and reported back through the mailbox). The
+  actor stays the only owner of the window, health and connection state.
+  Requests still in flight when the actor stops are finished on a task, and a
+  panic in one request is answered as that request's error.
 - **Receive**: `RpcServer` accepts, runs `accept_handshake`, then reads frames
   and routes each through `HandlerRegistry::dispatch`; streaming responses are
   fanned out by `StreamRouter` keyed on `request_id`.
@@ -101,6 +110,29 @@ and rejects frames whose version does not match. `length` is bounded by
 6. **Reconnect targets a re-resolvable hostname, not a frozen IP.** Lanes prefer
    the peer's advertised internode-broadcast hostname so a peer that restarts on
    a new container IP is reconnected (P3 fix in `pool::pick_reconnect_host`).
+8. **Frames ready together share one socket write, and none waits.** The
+   client write loop and the server response writer encode the frames already
+   queued and flush once (`rpc/write_batch`). The batch ends when the queue is
+   empty, so a lone frame is written at once; there is no timer. Order and
+   bytes are those of per-frame sends. A stalled socket still blocks the
+   writer after one batch, so the bounded channel behind it fills and applies
+   backpressure. A failed request write closes the client connection, which
+   fails the requests pending on it at once instead of at their lane timeouts.
+   It holds through the lane actor: the actor hands queued requests to the
+   writer before the writer runs (lane-actor tests
+   `data_lane_requests_queued_together_share_a_socket_write` and
+   `a_lone_data_lane_request_is_written_at_once`; bench
+   `benches/lane_write_packing.rs`, 0.245 writes/frame at 8 senders, 0.164 at
+   64).
+9. **A frame that arrives alone costs one socket read; frames that arrive
+   together share reads.** `InternodeCodec::decode` refills the read buffer's
+   room to `READ_CHUNK` (64 KiB) when it needs more bytes and less than
+   `MIN_READ_ROOM` (16 KiB) is left; `Framed` alone lets the room shrink to
+   one byte. The refill runs only when no complete frame is buffered (no
+   added wait, no timer) and changes nothing that is decoded: frames, the
+   body limit, format errors and end of stream inside a frame are as before
+   at every split of the bytes. The read buffer of one connection is at most
+   `4 * (HEADER_SIZE + max_frame_body_size) + 2 * READ_CHUNK` bytes.
 7. **Fail loud on bad auth / require_tls.** PSK mismatch rejects the handshake;
    `require_tls` with no cert errors at startup rather than silently running
    plaintext.
@@ -134,3 +166,13 @@ not observe the new capability fails handoff before withdrawing its writer.
 response carries `(doc_key, BM25 score)` pairs. Senders must check the peer
 capability before using the new types, because an unknown message type byte
 drops the internode connection.
+
+## Dead-peer detection on internode sockets (2026-12-10)
+
+Both ends of an internode connection arm two kernel timers (`rpc::liveness`):
+TCP keepalive (30 s idle, a probe every 10 s, 3 probes) closes an idle
+connection to a peer that vanished without closing, and on Linux
+`TCP_USER_TIMEOUT` (30 s) closes one whose sent data stays unacknowledged. The
+dialing side also has the lane health probe; the accepting side has only these
+timers. A socket that refuses the options still carries traffic and logs a
+WARN. This adds the `socket2` dependency.

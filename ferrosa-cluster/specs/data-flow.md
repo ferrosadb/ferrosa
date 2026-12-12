@@ -50,7 +50,7 @@ flowchart TD
     THRESH -->|no| UNAVAIL2["return Unavailable"]
     THRESH -->|yes| FAN["fan out: local write + remote MutationForward"]
 
-    FAN --> L["local StorageEngine.apply"]
+    FAN --> L["local StorageEngine write<br/>(inline; blocking pool if it may wait on disk)"]
     FAN --> R1["replica 2 (remote peer)"]
     FAN --> R2["replica 3 (remote peer)"]
 

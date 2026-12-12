@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::BytesMut;
 use dashmap::DashMap;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::codec::Framed;
@@ -17,6 +17,7 @@ use crate::error::{NetError, Result};
 use crate::handshake::initiate_handshake;
 use crate::message::Message;
 use crate::rpc::error_reply::RpcErrorReply;
+use crate::rpc::write_batch::{split_coalescing, write_ready_frames};
 use crate::task_pool::TaskPool;
 
 /// Process-wide counter of orphan RPC responses — replies that arrived after
@@ -287,7 +288,7 @@ impl RpcClient {
 
     /// Connect over an already-open byte stream (an in-memory duplex in
     /// tests), so a test can run on tokio's paused clock without real sockets.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-support"))]
     pub(crate) async fn connect_over_stream<S>(
         config: Arc<NetConfig>,
         local_host_id: uuid::Uuid,
@@ -336,11 +337,12 @@ impl RpcClient {
 
         let (alive_tx, _alive_rx_init) = watch::channel(true);
 
-        let (mut sink, mut stream) = framed.split();
+        let (mut sink, mut stream) = split_coalescing(framed);
         let closing = CancellationToken::new();
 
         // Write loop
         let write_closing = closing.clone();
+        let write_loop_peer = peer_addr;
         task_pool.spawn(async move {
             loop {
                 let frame = tokio::select! {
@@ -350,14 +352,30 @@ impl RpcClient {
                         None => break,
                     },
                 };
+                // Requests that are queued together share one socket write; a
+                // request never waits for one that is not queued yet (see
+                // `write_batch`).
+                //
                 // A peer that stops reading blocks this write forever; a
                 // local close (the lane condemning the connection) must still
                 // end the task and release the socket, not leak it.
                 let written = tokio::select! {
                     _ = write_closing.cancelled() => break,
-                    written = sink.send(frame) => written,
+                    written = write_ready_frames(&mut sink, &mut rx, frame, |_| {}) => written,
                 };
-                if written.is_err() {
+                if let Err(error) = written {
+                    // The requests in this batch, and any still waiting for a
+                    // reply, can no longer be served by this connection.
+                    // Closing it makes the read loop fail them now; left
+                    // open, a peer that still reads would hold them until
+                    // their lane timeouts with nothing logged.
+                    tracing::warn!(
+                        peer = %write_loop_peer,
+                        %error,
+                        "RPC request write failed; closing the connection and failing \
+                         the requests pending on it"
+                    );
+                    write_closing.cancel();
                     break;
                 }
             }
@@ -618,6 +636,14 @@ async fn dial_tcp(
              overlap on this connection will wait for each other's responses"
         );
     }
+    if let Err(error) = super::liveness::arm_dead_peer_detection(&stream) {
+        tracing::warn!(
+            %peer_addr,
+            %error,
+            "could not arm dead-peer detection on the internode socket; a peer \
+             that vanishes without closing is found only by the lane health probe"
+        );
+    }
     Ok(stream)
 }
 
@@ -785,6 +811,35 @@ mod tests {
             stream.nodelay().unwrap(),
             "the dialed internode socket left Nagle on: a second request on the \
              connection waits for the first one's response before it is sent"
+        );
+    }
+
+    /// A peer that vanishes without closing (power loss, partition, a dropped
+    /// NAT entry) never signals its own death. Without keepalive an idle
+    /// socket to it lives forever; without a send deadline a stalled write
+    /// waits out the kernel's retransmission limit (about 15 minutes on
+    /// Linux defaults).
+    #[tokio::test]
+    async fn dialed_peer_sockets_detect_a_silent_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.map(|(s, _)| s) });
+        let stream = dial_tcp(addr, std::time::Duration::from_secs(5))
+            .await
+            .expect("dial the local listener");
+        let _peer = accept.await.unwrap().unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(
+            socket.keepalive().unwrap(),
+            "the dialed internode socket has no keepalive: an idle connection \
+             to a peer that vanished is never closed"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            socket.tcp_user_timeout().unwrap(),
+            Some(crate::rpc::liveness::UNACKED_SEND_DEADLINE),
+            "the dialed internode socket has no send deadline: a write to a \
+             peer that vanished stalls for the kernel's retransmission limit"
         );
     }
 

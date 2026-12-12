@@ -108,6 +108,18 @@ filter = "binary(bulk_write_stability)"
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
+# Same class as `bulk_write_stability` above: this commit-log test injects a
+# 200 ms delay ON TOP OF a real `fdatasync` and bounds each probe at 300 ms (a
+# correct build waits one sync, ~200 ms; the defect it guards waits two, 400 ms
+# or more). PR #732 coverage run 48881503803 ran it beside the rest of the shard
+# and the probe max reached 337.6 ms with p50 203.5 ms: the extra was the
+# runner disk's own fsync under fsync-heavy neighbours, not a second queued
+# sync. Reserving every slot keeps those neighbours off the disk while it runs;
+# the bound is unchanged. The test takes about 3.5 s.
+filter = "test(=commitlog::tests::a_durable_write_does_not_queue_behind_an_in_flight_sync)"
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
 # Tests asserting absolute wall-clock bounds (accord perf) measure contention.
 # Keep them off the wide parallel run; they are already skipped on PR CI.
 filter = "test(/accord::perf/)"
@@ -193,13 +205,22 @@ slow-timeout = { period = "300s", terminate-after = 2 }
 final-status-level = "slow"
 fail-fast = false
 
-# PR CI (scripts/ci/pr-test-suite.sh). Both inherit everything above from the
-# default profile; they add only a JUnit report, which the `Tests` job reads to
-# prove the three shards ran the whole selection, each test once
-# (scripts/ci/check-test-shards.py). Two profiles so the harness run in shard 1
-# does not overwrite the main run's report.
+# PR CI (scripts/ci/pr-test-suite.sh). All three inherit everything above from
+# the default profile and add a JUnit report, which `Tests` and `Differential
+# Oracle (vs PostgreSQL)` read to prove the shards ran the whole selection, each
+# test once (scripts/ci/check-test-shards.py). One profile per run so no run
+# overwrites another's report.
 [profile.ci.junit]
 path = "junit.xml"
 
 [profile.ci-harness.junit]
+path = "junit.xml"
+
+# The differential oracle against a real PostgreSQL container. It ran under
+# libtest with --test-threads=1 in its own job; it now runs in the shard that
+# builds it, still one test at a time.
+[profile.ci-oracle]
+test-threads = 1
+
+[profile.ci-oracle.junit]
 path = "junit.xml"

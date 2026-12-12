@@ -22,6 +22,7 @@ use crate::message::Message;
 use crate::metrics;
 use crate::rpc::error_reply::{RemoteFailureKind, RpcErrorReply};
 use crate::rpc::handler::{HandlerOutcome, HandlerRegistry, PeerId};
+use crate::rpc::write_batch::{split_coalescing, write_ready_frames};
 use crate::task_pool::TaskPool;
 
 /// Callback invoked when the server accepts an inbound peer connection.
@@ -337,6 +338,17 @@ impl RpcServer {
             if let Err(error) = stream.set_nodelay(true) {
                 tracing::debug!(%peer_addr, %error, "could not set TCP_NODELAY on RPC socket");
             }
+            // The accepting side has no health probe of its own: without these
+            // timers a peer that vanishes without closing leaks this socket
+            // and its tasks (see `liveness`).
+            if let Err(error) = super::liveness::arm_dead_peer_detection(&stream) {
+                tracing::warn!(
+                    %peer_addr,
+                    %error,
+                    "could not arm dead-peer detection on the accepted internode socket; \
+                     if this peer vanishes without closing, the connection is never reclaimed"
+                );
+            }
             if current >= self.config.max_connections {
                 tracing::warn!(%peer_addr, "rejecting: max connections reached");
                 let config = self.config.clone();
@@ -450,7 +462,7 @@ impl RpcServer {
 
         // Concurrent frame handling: split read/write, dispatch handlers
         // to the Data runtime so they don't block frame reading.
-        let (sink, mut stream) = framed.split();
+        let (sink, mut stream) = split_coalescing(framed);
         let registry = self.registry.clone();
         let bandwidth = self.bandwidth.clone();
 
@@ -535,7 +547,7 @@ impl RpcServer {
 }
 
 /// Drain one connection's response frames onto its socket.
-async fn write_responses<S>(
+pub(super) async fn write_responses<S>(
     mut sink: SplitSink<Framed<S, InternodeCodec>, Frame>,
     mut resp_rx: mpsc::Receiver<Frame>,
     bandwidth: Arc<super::client::BandwidthMetrics>,
@@ -543,11 +555,16 @@ async fn write_responses<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    while let Some(frame) = resp_rx.recv().await {
-        bandwidth
-            .bytes_sent
-            .fetch_add(frame.body.len() as u64, Ordering::Relaxed);
-        if let Err(e) = sink.send(frame).await {
+    // Responses that are ready together share one socket write; a response
+    // never waits for one that is not queued yet (see `write_batch`).
+    while let Some(first) = resp_rx.recv().await {
+        let written = write_ready_frames(&mut sink, &mut resp_rx, first, |frame| {
+            bandwidth
+                .bytes_sent
+                .fetch_add(frame.body.len() as u64, Ordering::Relaxed);
+        })
+        .await;
+        if let Err(e) = written {
             // Handlers still running for this connection see their send fail
             // and log it; the requester sees the connection close.
             tracing::warn!(?peer_id, %e, "internode response write failed; closing the writer");
@@ -716,6 +733,36 @@ mod tests {
     use std::sync::Arc;
     use tokio::net::TcpStream;
     use tokio_util::codec::Framed;
+
+    /// t_7cba4b23: the task spawned per inbound internode request is
+    /// `run_handler`'s future; report its size next to the CQL-side probes.
+    #[tokio::test]
+    async fn report_inbound_rpc_task_size() {
+        let (resp_tx, _resp_rx) = tokio::sync::mpsc::channel(1);
+        let route = ReplyRoute {
+            peer_id: (uuid::Uuid::nil(), "127.0.0.1:7000".parse().unwrap()),
+            msg_type: MsgType::Ping,
+            lane: Lane::Data,
+            stream_id: 1,
+            fire_and_forget: false,
+            error_replies: true,
+            max_frame_body_size: 1024,
+            resp_tx,
+        };
+        let task = run_handler(
+            Arc::new(HandlerRegistry::new()),
+            route,
+            Message::Ping {
+                nonce: 1,
+                sent_at: 0,
+            },
+        );
+        eprintln!(
+            "future size: {:<36} {:>7} bytes",
+            "run_handler (spawned)",
+            std::mem::size_of_val(&task)
+        );
+    }
 
     struct EchoPingHandler;
 
@@ -2329,3 +2376,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "read_buffering_tests.rs"]
+pub(crate) mod read_buffering_tests;

@@ -4049,10 +4049,8 @@ async fn await_open_transaction_fence(
     wait: std::time::Duration,
 ) -> Result<(), CqlError> {
     use ferrosa_cluster::txn_fence::{FenceState, TRANSACTION_FENCE_POLL};
-    let closed = |reason: String| CqlError::TransactionFenceClosed {
-        keyspace: ks.to_string(),
-        table: table.to_string(),
-        reason,
+    let closed = |reason: String| {
+        CqlError::transaction_fence_closed(ks.to_string(), table.to_string(), reason)
     };
     let polls = wait.as_millis() / TRANSACTION_FENCE_POLL.as_millis().max(1);
     let mut proposed = false;
@@ -5079,10 +5077,18 @@ pub async fn route(
                     // A read-only SELECT takes the linearizable-read path (read at a
                     // timestamp after dep-wait); LWT writes take the write path.
                     if let Statement::Select(sel) = &stmt {
-                        return route_accord_read(state, ctx, sel).await;
+                        // Boxed, as the schema statements are: serial reads
+                        // and LWTs are rare and their futures are several KiB.
+                        return Box::pin(route_accord_read(state, ctx, sel)).await;
                     }
-                    return route_lwt_via_accord(state, ctx, &stmt, peers.clone(), clock.clone())
-                        .await;
+                    return Box::pin(route_lwt_via_accord(
+                        state,
+                        ctx,
+                        &stmt,
+                        peers.clone(),
+                        clock.clone(),
+                    ))
+                    .await;
                 }
                 _ => {
                     return Err(CqlError::ServerError(
@@ -5106,6 +5112,113 @@ pub async fn route(
         Statement::Update(u) => route_update(state, ctx, u).await.map(RouteResult::Result),
         Statement::Delete(d) => route_delete(state, ctx, d).await.map(RouteResult::Result),
         Statement::Batch(b) => route_batch(state, ctx, b).await.map(RouteResult::Result),
+        Statement::Use(u) => {
+            validate_keyspace_exists(&state.schema, &u.keyspace)?;
+            let body = result::encode_set_keyspace(&u.keyspace);
+            Ok(RouteResult::SetKeyspace(u.keyspace, body))
+        }
+        Statement::Subscribe(spec) => {
+            let crate::ast::SubscribeSpec {
+                inner,
+                interval,
+                delta,
+                streams,
+            } = spec;
+            // Validate: inner must be a Select
+            match inner.as_ref() {
+                Statement::Select(s) => {
+                    let ks = s
+                        .keyspace
+                        .as_deref()
+                        .or(ctx.current_keyspace.as_deref())
+                        .ok_or_else(|| CqlError::Invalid("no keyspace specified".into()))?;
+                    state.schema.check_permission_borrowed(
+                        ctx.auth,
+                        Permission::Select,
+                        BorrowedResource::Table(ks, &s.table),
+                    )?;
+                }
+                _ => {
+                    return Err(CqlError::Invalid(
+                        "SUBSCRIBE requires a SELECT statement".into(),
+                    ))
+                }
+            }
+            // Snapshot mode re-executes the SELECT on an interval; CDC mode
+            // (ON LOCAL|COMMITTED) streams change events from the engine's CDC
+            // bus. The connection layer spawns the right delivery task per
+            // `streams`.
+            Ok(RouteResult::Subscribe {
+                inner,
+                interval,
+                delta,
+                streams,
+            })
+        }
+        Statement::Unsubscribe { stream_id } => Ok(RouteResult::Unsubscribe { stream_id }),
+        // Schema, role, permission and function statements: boxed so their
+        // futures (several KiB each) do not size the future of every
+        // request that routes here (t_7cba4b23; `spawned_request_task_stays_small`).
+        cold @ (Statement::CreateKeyspace(_)
+        | Statement::CreateTable(_)
+        | Statement::AlterTable(_)
+        | Statement::DropTable(_)
+        | Statement::AlterKeyspace(_)
+        | Statement::DropKeyspace(_)
+        | Statement::CreateRole(_)
+        | Statement::AlterRole(_)
+        | Statement::DropRole(_)
+        | Statement::ListRoles { .. }
+        | Statement::ListPermissions { .. }
+        | Statement::Grant(_)
+        | Statement::Revoke(_)
+        | Statement::GrantRole { .. }
+        | Statement::RevokeRole { .. }
+        | Statement::Truncate(_)
+        | Statement::Compact(_)
+        | Statement::CreateIndex(_)
+        | Statement::DropIndex(_)
+        | Statement::CreateType { .. }
+        | Statement::AlterType { .. }
+        | Statement::DropType { .. }
+        | Statement::CreateFunction { .. }
+        | Statement::DropFunction { .. }
+        | Statement::CreateAggregate { .. }
+        | Statement::DropAggregate { .. }) => {
+            Box::pin(route_schema_statement(state, ctx, cold)).await
+        }
+        Statement::Explain(s) => route_explain(state, ctx, *s).map(RouteResult::Result),
+        // Accord transaction control statements are handled by route_transactional
+        // (the connection layer) before reaching here. If one arrives, return void.
+        Statement::BeginTransaction { .. }
+        | Statement::TransactionBlock { .. }
+        | Statement::Commit { .. }
+        | Statement::Rollback { .. } => Ok(RouteResult::Result(crate::result::encode_void())),
+        // A transaction-scoped statement must be handled by route_transactional; if
+        // it reaches the normal router it is an internal routing bug — fail loud.
+        Statement::InTransaction { .. } => Err(CqlError::Invalid(
+            "transaction-scoped statement reached the normal router (internal error)".to_string(),
+        )),
+    };
+
+    // Track CQL metrics: increment per-opcode counter, and error counter on failure.
+    state.cql_metrics.inc_request(opcode);
+    if result.is_err() {
+        state.cql_metrics.inc_error();
+    }
+
+    result
+}
+
+/// [`route`] for schema, role, permission and function statements. A separate
+/// function so `route` can box it: these are rare, and their futures are
+/// several KiB that would otherwise be copied with every request's task.
+async fn route_schema_statement(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    stmt: Statement,
+) -> Result<RouteResult, CqlError> {
+    match stmt {
         Statement::CreateKeyspace(ck) => route_create_keyspace(state, ctx, ck)
             .await
             .map(RouteResult::Result),
@@ -5156,11 +5269,6 @@ pub async fn route(
         Statement::RevokeRole { role, member } => route_grant_role(state, ctx, role, member, false)
             .await
             .map(RouteResult::Result),
-        Statement::Use(u) => {
-            validate_keyspace_exists(&state.schema, &u.keyspace)?;
-            let body = result::encode_set_keyspace(&u.keyspace);
-            Ok(RouteResult::SetKeyspace(u.keyspace, body))
-        }
         Statement::Truncate(t) => route_truncate(state, ctx, t).await.map(RouteResult::Result),
         Statement::Compact(c) => route_compact(state, ctx, c).await.map(RouteResult::Result),
         Statement::CreateIndex(ci) => route_create_index(state, ctx, ci)
@@ -5169,45 +5277,6 @@ pub async fn route(
         Statement::DropIndex(di) => route_drop_index(state, ctx, di)
             .await
             .map(RouteResult::Result),
-        Statement::Subscribe(spec) => {
-            let crate::ast::SubscribeSpec {
-                inner,
-                interval,
-                delta,
-                streams,
-            } = spec;
-            // Validate: inner must be a Select
-            match inner.as_ref() {
-                Statement::Select(s) => {
-                    let ks = s
-                        .keyspace
-                        .as_deref()
-                        .or(ctx.current_keyspace.as_deref())
-                        .ok_or_else(|| CqlError::Invalid("no keyspace specified".into()))?;
-                    state.schema.check_permission_borrowed(
-                        ctx.auth,
-                        Permission::Select,
-                        BorrowedResource::Table(ks, &s.table),
-                    )?;
-                }
-                _ => {
-                    return Err(CqlError::Invalid(
-                        "SUBSCRIBE requires a SELECT statement".into(),
-                    ))
-                }
-            }
-            // Snapshot mode re-executes the SELECT on an interval; CDC mode
-            // (ON LOCAL|COMMITTED) streams change events from the engine's CDC
-            // bus. The connection layer spawns the right delivery task per
-            // `streams`.
-            Ok(RouteResult::Subscribe {
-                inner,
-                interval,
-                delta,
-                streams,
-            })
-        }
-        Statement::Unsubscribe { stream_id } => Ok(RouteResult::Unsubscribe { stream_id }),
         Statement::CreateType {
             keyspace,
             name,
@@ -5296,27 +5365,12 @@ pub async fn route(
         } => route_drop_aggregate(state, ctx, keyspace, name, arg_types, if_exists)
             .await
             .map(RouteResult::Result),
-        Statement::Explain(s) => route_explain(state, ctx, *s).map(RouteResult::Result),
-        // Accord transaction control statements are handled by route_transactional
-        // (the connection layer) before reaching here. If one arrives, return void.
-        Statement::BeginTransaction { .. }
-        | Statement::TransactionBlock { .. }
-        | Statement::Commit { .. }
-        | Statement::Rollback { .. } => Ok(RouteResult::Result(crate::result::encode_void())),
-        // A transaction-scoped statement must be handled by route_transactional; if
-        // it reaches the normal router it is an internal routing bug — fail loud.
-        Statement::InTransaction { .. } => Err(CqlError::Invalid(
-            "transaction-scoped statement reached the normal router (internal error)".to_string(),
+        // `route` sends only the statements matched above; anything else is
+        // a routing bug, reported to the client instead of executed.
+        _ => Err(CqlError::ServerError(
+            "internal: a non-schema statement reached route_schema_statement".into(),
         )),
-    };
-
-    // Track CQL metrics: increment per-opcode counter, and error counter on failure.
-    state.cql_metrics.inc_request(opcode);
-    if result.is_err() {
-        state.cql_metrics.inc_error();
     }
-
-    result
 }
 
 fn statement_query_label(stmt: &Statement, opcode: CqlOpcode) -> String {
@@ -6430,19 +6484,25 @@ async fn route_select(
     }
 }
 
-fn next_prepared_select_term<'a>(
+/// The term a prepared statement's template slot resolves to, taken rather
+/// than borrowed: a bind marker's value moves out of `bound_terms` (which keeps
+/// `Term::Null` in its place), so a blob bind moves into its `CqlValue`, and
+/// a partition key into its key, without a copy (t_7a1e2cc3). A literal in the
+/// template is borrowed. A fast path takes terms only once it can no longer
+/// return `None`, so the general path never sees a taken slot.
+fn take_prepared_term<'a>(
     template: &'a Term,
-    bound_terms: &'a [Term],
+    bound_terms: &mut [Term],
     bind_idx: &mut usize,
-) -> Option<&'a Term> {
+) -> Option<std::borrow::Cow<'a, Term>> {
     match template {
         Term::BindMarker(_) => {
-            let term = bound_terms.get(*bind_idx)?;
+            let term = bound_terms.get_mut(*bind_idx)?;
             *bind_idx += 1;
-            Some(term)
+            Some(std::borrow::Cow::Owned(std::mem::replace(term, Term::Null)))
         }
         other if term_has_bind_marker(other) => None,
-        other => Some(other),
+        other => Some(std::borrow::Cow::Borrowed(other)),
     }
 }
 
@@ -6489,14 +6549,14 @@ pub async fn route_prepared_select_fast(
     s: &SelectStatement,
     bound_terms: &[Term],
 ) -> Option<Result<RouteResult, CqlError>> {
-    route_prepared_select_fast_with_id(state, ctx, s, bound_terms, None).await
+    route_prepared_select_fast_with_id(state, ctx, s, &mut bound_terms.to_vec(), None).await
 }
 
 async fn route_prepared_select_fast_with_id(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
-    bound_terms: &[Term],
+    bound_terms: &mut [Term],
     id: Option<&[u8; 16]>,
 ) -> Option<Result<RouteResult, CqlError>> {
     let outcome = route_prepared_select_fast_inner(state, ctx, s, bound_terms, id).await?;
@@ -6511,12 +6571,28 @@ async fn route_prepared_select_fast_with_id(
     }))
 }
 
-/// Prepared EXECUTE entry point retaining immutable storage mappings by plan ID.
+/// Prepared EXECUTE entry point retaining immutable storage mappings by plan ID,
+/// for callers that keep their bind values: it copies them. Only tests call it;
+/// the EXECUTE handler uses [`route_prepared_select_fast_cached_taking`].
+#[cfg(test)]
 pub(crate) async fn route_prepared_select_fast_cached(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
     bound_terms: &[Term],
+    id: &[u8; 16],
+) -> Option<Result<RouteResult, CqlError>> {
+    route_prepared_select_fast_with_id(state, ctx, s, &mut bound_terms.to_vec(), Some(id)).await
+}
+
+/// [`route_prepared_select_fast_cached`] that takes its bind values instead of
+/// copying them: the EXECUTE handler's entry point. A `None` return leaves
+/// `bound_terms` untouched for the general path.
+pub(crate) async fn route_prepared_select_fast_cached_taking(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    s: &SelectStatement,
+    bound_terms: &mut [Term],
     id: &[u8; 16],
 ) -> Option<Result<RouteResult, CqlError>> {
     route_prepared_select_fast_with_id(state, ctx, s, bound_terms, Some(id)).await
@@ -6526,7 +6602,7 @@ async fn route_prepared_select_fast_inner(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
-    bound_terms: &[Term],
+    bound_terms: &mut [Term],
     prepared_id: Option<&[u8; 16]>,
 ) -> Option<Result<RouteResult, CqlError>> {
     // `allow_filtering` is deliberately NOT disqualifying.
@@ -6642,14 +6718,14 @@ async fn route_prepared_select_fast_inner(
                 .columns
                 .get(&wc.column)
                 .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", wc.column)))?;
-            let term = next_prepared_select_term(&wc.value, bound_terms, &mut bind_idx)
-                .ok_or_else(|| {
+            let term =
+                take_prepared_term(&wc.value, bound_terms, &mut bind_idx).ok_or_else(|| {
                     CqlError::Invalid("unsupported prepared SELECT bind shape".into())
                 })?;
             let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
             pk_values_by_position.push((
                 col_meta.position,
-                bridge::term_to_cql_value(term, &cql_type)?,
+                bridge::term_into_cql_value(term, &cql_type)?,
             ));
         }
         let limit =
@@ -6674,7 +6750,7 @@ async fn route_prepared_select_fast_inner(
             .iter()
             .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, &state.schema))
             .collect::<Result<Vec<_>, _>>()?;
-        let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
+        let decorated_key = bridge::build_decorated_key_owned(pk_values, &pk_types)?;
         let table_id = TableId::new(&table_meta.keyspace, &table_meta.name);
         let read_strategy = keyspace_strategy(&state.schema, ks);
         let row_limit = limit.unwrap_or(0).max(0) as usize;
@@ -10391,6 +10467,18 @@ pub async fn route_prepared_insert_fast(
     s: &InsertStatement,
     bound_terms: &[Term],
 ) -> Option<Result<RouteResult, CqlError>> {
+    route_prepared_insert_fast_taking(state, ctx, s, &mut bound_terms.to_vec()).await
+}
+
+/// [`route_prepared_insert_fast`] that takes its bind values instead of
+/// copying them: the EXECUTE handler's entry point. A `None` return leaves
+/// `bound_terms` untouched for the general path.
+pub async fn route_prepared_insert_fast_taking(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    s: &InsertStatement,
+    bound_terms: &mut [Term],
+) -> Option<Result<RouteResult, CqlError>> {
     if let Some(error) = replica_write_error(state) {
         return Some(Err(error));
     }
@@ -10459,8 +10547,8 @@ pub async fn route_prepared_insert_fast(
         let mut bind_idx = 0usize;
 
         for (i, col_name) in s.columns.iter().enumerate() {
-            let term = next_prepared_insert_term(&s.values[i], bound_terms, &mut bind_idx)
-                .ok_or_else(|| {
+            let term =
+                take_prepared_term(&s.values[i], bound_terms, &mut bind_idx).ok_or_else(|| {
                     CqlError::Invalid("unsupported prepared INSERT bind shape".into())
                 })?;
             let col_meta = table_meta
@@ -10468,7 +10556,7 @@ pub async fn route_prepared_insert_fast(
                 .get(col_name)
                 .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", col_name)))?;
             let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
-            let value = bridge::term_to_cql_value(term, &cql_type)?;
+            let value = bridge::term_into_cql_value(term, &cql_type)?;
 
             match col_meta.kind {
                 ColumnKind::PartitionKey => pk_vals.push((col_meta.position, value)),
@@ -10540,7 +10628,7 @@ pub async fn route_prepared_insert_fast(
             .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, &state.schema))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
+        let decorated_key = bridge::build_decorated_key_owned(pk_values, &pk_types)?;
         let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
         if !collection_cells.is_empty() {
             row.cells.extend(collection_cells);
@@ -11052,9 +11140,7 @@ async fn read_lwt_row(
         &ck_idx,
         &storage_to_table_indices(meta),
     )
-    .map_err(|e| {
-        CqlError::CorruptCell(e.in_table(format!("{}.{}", target.ks, target.table_id.table)))
-    })?;
+    .map_err(|e| CqlError::from(e.in_table(format!("{}.{}", target.ks, target.table_id.table))))?;
     Ok(rows.into_iter().find(|row| {
         ck_idx
             .iter()
@@ -19118,6 +19204,7 @@ fn term_has_udf_call(term: &Term) -> bool {
 mod tests {
     mod conditional_schema_tests;
     mod forming_ddl_tests;
+    mod future_size_tests;
     use super::*;
     use crate::virtual_tables::active_queries::ActiveQueriesTable;
     use crate::virtual_tables::connections::ConnectionsTable;

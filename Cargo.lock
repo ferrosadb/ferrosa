@@ -2332,6 +2332,7 @@ dependencies = [
  "bytes",
  "capnp",
  "crc32fast",
+ "criterion",
  "dashmap",
  "ferrosa-cdc",
  "ferrosa-common",
@@ -2352,6 +2353,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sled",
+ "smallvec",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -2388,6 +2390,7 @@ name = "ferrosa-cql"
 version = "0.40.7"
 dependencies = [
  "ahash 0.8.12",
+ "allocation-counter",
  "arc-swap",
  "async-trait",
  "bytes",
@@ -2648,6 +2651,7 @@ dependencies = [
  "bytes",
  "capnp",
  "capnpc",
+ "criterion",
  "dashmap",
  "ferrosa-common",
  "futures",
@@ -2661,6 +2665,7 @@ dependencies = [
  "serial_test",
  "sha2 0.10.9",
  "snap",
+ "socket2 0.6.3",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -4820,7 +4825,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "openraft"
 version = "0.9.25+ferrosadb.1"
-source = "git+https://github.com/ferrosadb/openraft.git?rev=f2ede905#f2ede9052e92ced0315e6cfbe452ec2a668cfcba"
+source = "git+https://github.com/ferrosadb/openraft.git?rev=3466893c#3466893c2118fa43b48dd0a3dbbbd05577afd738"
 dependencies = [
  "anyerror",
  "byte-unit",
@@ -4842,7 +4847,7 @@ dependencies = [
 [[package]]
 name = "openraft-macros"
 version = "0.9.25+ferrosadb.1"
-source = "git+https://github.com/ferrosadb/openraft.git?rev=f2ede905#f2ede9052e92ced0315e6cfbe452ec2a668cfcba"
+source = "git+https://github.com/ferrosadb/openraft.git?rev=3466893c#3466893c2118fa43b48dd0a3dbbbd05577afd738"
 dependencies = [
  "jiff",
  "proc-macro2",

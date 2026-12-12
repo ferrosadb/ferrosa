@@ -130,9 +130,9 @@ fn basic_auth_header() -> String {
     format!("Basic {encoded}")
 }
 
-/// Register graph tables with the storage engine so that write operations
-/// (CREATE, MERGE) can locate the memtable. Must be called after
-/// `create_social_graph_schema` for any test that writes to storage.
+/// Register graph tables with storage before reads or writes, matching DDL.
+/// Must be called after
+/// `create_social_graph_schema` for tests that read or write storage.
 fn register_social_tables_with_storage(storage: &StorageEngine) {
     storage
         .register_table(TableSchema {
@@ -843,6 +843,7 @@ async fn explain_returns_query_plan() {
 async fn query_vertex_scan() {
     let (schema, storage, _dir) = setup();
     create_social_graph_schema(&schema);
+    register_social_tables_with_storage(&storage);
     let app = build_app(schema, storage);
 
     let req = json_request(
@@ -923,6 +924,7 @@ async fn schema_empty_keyspace() {
 async fn graph_full_workflow() {
     let (schema, storage, _dir) = setup();
     create_social_graph_schema(&schema);
+    register_social_tables_with_storage(&storage);
 
     // Phase 1: Health check (no auth)
     let app = build_app(Arc::clone(&schema), Arc::clone(&storage));
@@ -5804,6 +5806,17 @@ fn temporal_vertex_fixture() -> (Arc<Schema>, Arc<StorageEngine>, TempDir) {
     }
     let (schema, storage, directory) = setup();
     create_agent_memory_real_graph_schema(&schema);
+    for name in ["entity_store", "typed_edges", "co_occurs_with"] {
+        let metadata = schema
+            .snapshot()
+            .tables
+            .get(&("agent_memory".to_owned(), name.to_owned()))
+            .cloned()
+            .unwrap();
+        storage
+            .register_table(metadata.to_storage_schema())
+            .unwrap();
+    }
     for metadata in [
         table(
             "temporal_events",

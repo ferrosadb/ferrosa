@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-cluster
 doc: roadmap
-last_updated: 2026-12-06
+last_updated: 2026-12-11
 ---
 
 # ferrosa-cluster — Roadmap
@@ -10,6 +10,23 @@ Sourced from the FMEA gaps ([fmea.md](fmea.md)), in-code deprecation markers,
 reference/decision specs, and the dependency/usage review. Ordered by value.
 
 ## Recently addressed
+
+- **Request futures sized by cold paths (2026-12-11, t_7cba4b23).** Every CQL
+  request's spawned task holds the write or read future it awaits, and those
+  were sized by paths a request rarely takes: `WritePath::write` 6352 B (the
+  pair arm inline), the coordinator reads 7072-7248 B (peer dials and read
+  repair inline), each remote replica write 5728 B (boxed once per replica
+  per write). Boxing the pair arm, the full refetch, read repair and (in
+  ferrosa-net) the dial: `WritePath::write` 688 B, reads 3800-3976 B, remote
+  replica write 2456 B (`cluster_request_futures_stay_small`,
+  `remote_replica_write_future_stays_small`). **Next:** the reads are still
+  near one page; the CL=ONE and quorum gather share one future.
+- **Per-request replica lookup allocated and SipHashed (2026-12-11).** The lab
+  profile put `TokenRing::nts_replicas` at 2.2% of node CPU (9 allocations per
+  call on the 3-node RF3 ring, 13 on a two-DC ring). Its scratch state moved to
+  inline vectors; the result `Vec` is the only allocation. Pinned by
+  `tests/nts_replicas_alloc.rs`, equivalence to the old algorithm by the
+  `nts_replicas_matches_the_hashmap_reference` proptest.
 
 - **A caller that stopped waiting stranded its Accord transaction (CL-93,
   t_7f4b2649).** `run_transaction` now runs the protocol on its own task, so a

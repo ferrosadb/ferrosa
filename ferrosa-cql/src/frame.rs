@@ -254,6 +254,7 @@ impl CqlCodec {
         src: &mut BytesMut,
     ) -> std::result::Result<Option<CqlFrame>, CqlError> {
         if src.len() < HEADER_SIZE {
+            crate::read_room::reserve_read_room(src, HEADER_SIZE - src.len());
             return Ok(None);
         }
         let header = FrameHeader::decode(&src[..HEADER_SIZE])?;
@@ -265,7 +266,7 @@ impl CqlCodec {
         }
         let total = HEADER_SIZE + header.length as usize;
         if src.len() < total {
-            src.reserve(total - src.len());
+            crate::read_room::reserve_read_room(src, total - src.len());
             return Ok(None);
         }
         src.advance(HEADER_SIZE);
@@ -316,6 +317,7 @@ impl CqlCodec {
             };
 
             if src.len() < header_len + V5_CRC24_SIZE {
+                crate::read_room::reserve_read_room(src, header_len + V5_CRC24_SIZE - src.len());
                 return Ok(None);
             }
 
@@ -348,7 +350,7 @@ impl CqlCodec {
 
             let total = crc24_end + payload_len + V5_CRC32_SIZE;
             if src.len() < total {
-                src.reserve(total - src.len());
+                crate::read_room::reserve_read_room(src, total - src.len());
                 return Ok(None);
             }
 
@@ -1539,12 +1541,12 @@ mod tests {
         let mut encoder = CqlCodec::new(DEFAULT_MAX_FRAME_SIZE);
         encoder.set_compression(Compression::Lz4);
 
-        let body = crate::error::CqlError::WriteTimeout {
-            consistency: ferrosa_cluster::consistency::ConsistencyLevel::LocalQuorum,
-            received: 1,
-            required: 2,
-            write_type: "SIMPLE",
-        }
+        let body = crate::error::CqlError::write_timeout(
+            ferrosa_cluster::consistency::ConsistencyLevel::LocalQuorum,
+            1,
+            2,
+            "SIMPLE",
+        )
         .encode_body();
 
         let frame = CqlFrame {
@@ -1812,6 +1814,79 @@ mod tests {
             .expect("every compressed slice is buffered, yet decode returned None");
         assert_eq!(&frame.body[..], &body[..]);
         assert!(buf.is_empty());
+    }
+
+    /// The connection loop encodes several responses into one write buffer
+    /// and flushes once. Each response must still be framed on its own: the
+    /// bytes are those of separate sends, no segment exceeds the v5 payload
+    /// limit (the encoder's debug assertions and the decoder both check it),
+    /// and a response larger than one segment is still split.
+    ///
+    /// This held before responses were coalesced (the encoder appends to
+    /// whatever the buffer holds); it pins that the batch relies on it.
+    #[tokio::test]
+    async fn frames_fed_into_one_buffer_keep_their_own_v5_segments() {
+        use futures::SinkExt;
+        use tokio::io::AsyncReadExt;
+        use tokio_util::codec::Framed;
+
+        let bodies = [
+            patterned(48),
+            patterned(V5_MAX_PAYLOAD * 2 + 17),
+            patterned(96),
+        ];
+        let v5_lz4 = || {
+            let mut codec = CqlCodec::new(DEFAULT_MAX_FRAME_SIZE);
+            codec.set_compression(Compression::Lz4);
+            codec.enable_v5_framing();
+            codec
+        };
+        let frames = || {
+            bodies.iter().enumerate().map(|(i, body)| CqlFrame {
+                header: request_header(body.len(), i as i16 + 1),
+                body: Bytes::copy_from_slice(body),
+            })
+        };
+
+        let mut unbatched = BytesMut::new();
+        let mut codec = v5_lz4();
+        for frame in frames() {
+            codec.encode(frame, &mut unbatched).unwrap();
+        }
+
+        let (server, mut client) = tokio::io::duplex(4 << 20);
+        let mut framed = Framed::new(server, v5_lz4());
+        for frame in frames() {
+            framed.feed(frame).await.unwrap();
+        }
+        framed.flush().await.unwrap();
+        drop(framed);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire, unbatched.to_vec());
+
+        let mut decoder = v5_lz4();
+        let mut buf = BytesMut::from(&wire[..]);
+        let mut decoded = Vec::new();
+        for _ in 0..10_000 {
+            if buf.is_empty() {
+                break;
+            }
+            if let Some(frame) = decoder.decode(&mut buf).expect("decode must not error") {
+                decoded.push(frame);
+            }
+        }
+        assert!(buf.is_empty(), "decode made no progress");
+        assert_eq!(
+            decoded
+                .iter()
+                .map(|f| f.header.stream_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        for (frame, body) in decoded.iter().zip(&bodies) {
+            assert_eq!(&frame.body[..], &body[..]);
+        }
     }
 
     #[test]

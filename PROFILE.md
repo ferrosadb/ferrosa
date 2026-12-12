@@ -248,8 +248,8 @@ default, and a TOML value that is not a whole number aborts startup.
 
 | Setting | What it changes | Default |
 |---|---|---|
-| `FERROSA_FLUSH_THRESHOLD_BYTES` | Memtable size that triggers a flush | `67108864` (64 MiB) |
-| `FERROSA_MEMTABLE_BACKPRESSURE_BYTES` | Active memtable limit before writes are backpressured/rejected; defaults to `max(4 × flush threshold, 64 MiB)` | `268435456` (256 MiB with the default flush threshold) |
+| `FERROSA_FLUSH_THRESHOLD_BYTES` | Resident memtable size that triggers a flush | `134217728` (128 MiB) |
+| `FERROSA_MEMTABLE_BACKPRESSURE_BYTES` (TOML `[storage] memtable_backpressure_bytes`) | Active memtable limit before writes are backpressured/rejected; defaults to `max(4 × flush threshold, 64 MiB)`. A malformed value is a startup error | `536870912` (512 MiB with the default flush threshold) |
 | `FERROSA_MEMTABLE_NUM_SHARDS` | Number of memtable shards | `64` |
 | `FERROSA_FLUSH_MAX_AGE_SECS` | Maximum age before a memtable is flushed | `30` |
 | `FERROSA_MAX_DEFERRED_REPLAY_MUTATIONS` | Startup commit-log replay: most mutations held in memory for tables that are absent while a schema exists. Overflow is written to `<data_dir>/commitlog-unreplayed/` and logged at ERROR with table ids and counts. Must be a positive integer; an invalid value fails startup. | `10000` |
@@ -261,6 +261,42 @@ default, and a TOML value that is not a whole number aborts startup.
 | `FERROSA_S3_MAX_CONCURRENT_REQUESTS` | The in-flight target: the cap on concurrent object-store requests (one permit pool in `ThrottledStore` shared by uploads, deletes, restore and reads; a wait over 5 s for a permit is logged naming this variable) and the floor for the connection pool. It is a property of the link, not of this machine: in-flight data to fill a wire is bandwidth x round-trip time, so `requests = bandwidth x RTT / request size`. Never derived from cores or worker counts. Positive integer | `64` (WAN: assumes 1 Gbit/s to R2/S3 at 100 ms RTT = 12.5 MB in flight / ~256 KiB per request ~ 50, rounded up). Counted in requests, not bytes, because `object_store` exposes no byte limiter; convert with the formula. Read observed RTT and throughput from `ferrosa_s3_request_duration_seconds` and `system_observability.object_store_stats` (`FERROSA_S3_STATS=1`) to tune it. **Raising this alone does nothing for downloads:** they put at most `FERROSA_S3_DOWNLOAD_PART_CONCURRENCY` x `FERROSA_RESTORE_CONCURRENCY` (default 4 x 4 = 16) requests in flight, so the target is unreachable until those two are raised too |
 | `FERROSA_S3_POOL_MAX_IDLE_PER_HOST` | Idle connections kept per host. Overrides the derived value, which is the in-flight target above. Rejected at startup if below the in-flight target (a smaller pool reconnects on every burst). Effective value is logged at store construction ("object store client built") and exported as `ferrosa_s3_pool_max_idle_per_host` and `ferrosa_s3_max_in_flight` when `FERROSA_S3_STATS=1` | the in-flight target (`64`) |
 | `FERROSA_S3_POOL_IDLE_TIMEOUT_SECS` | How long an idle pooled connection is kept | `90` |
+| `FERROSA_READ_INLINE` (TOML `[storage] inline_read_enabled`) | Kill switch for inline local point reads on the coordinator. `false` sends every local read to the blocking pool. Boolean (`true/false`, `1/0`, `on/off`, `yes/no`) | `true` |
+| `FERROSA_READ_INLINE_MAX_CHUNKS` (TOML `[storage] inline_read_max_chunks`) | Most resident data chunks one inline read may resolve before it is handed off. `1..=4096` | `8` |
+| `FERROSA_READ_INLINE_MAX_SSTABLES` (TOML `[storage] inline_read_max_sstables`) | Most SSTable readers one inline read may take from the pool. `1..=4096` | `32` |
+| `FERROSA_READ_INLINE_MAX_MEMTABLE_ROWS` (TOML `[storage] inline_read_max_memtable_rows`) | Most rows of one memtable partition an inline read may copy. `1..=1000000` | `1024` |
+| `FERROSA_READ_IO_POOL_THREADS` (TOML `[storage] read_io_pool_threads`) | Threads for local reads an inline read handed off because they need the disk (pool `coordinator-local-read-io`). A read there may block on I/O; it blocks only itself. Wait time: `ferrosa_blocking_pool_wait_seconds_total` / `_max`. `1..=1024` | `32` |
+| `FERROSA_READ_CPU_POOL_THREADS` (TOML `[storage] read_cpu_pool_threads`) | Threads for handed-off local reads that need no I/O (busy memtable partition, inline budget used up), pool `coordinator-local-read-cpu`, so they never queue behind disk reads. One that turns out to need the disk moves to the I/O pool, counted in `ferrosa_coordinator_local_read_cpu_to_io_total{reason}`. `1..=1024` | cores, at least 2 |
+| `FERROSA_READ_COALESCE_MAX_WAITERS` (TOML `[storage] read_coalesce_max_waiters`) | Data-cache single-flight: callers that may wait on one in-flight chunk load (one device read per chunk at a time, always on). More read uncached, counted in `ferrosa_sstable_data_cache_waiter_overflows_total`, logged at the first overflow and at recovery. `1..=1000000` | `1024` |
+| `FERROSA_READ_COALESCE_MAX_SPAN_BYTES` (TOML `[storage] read_coalesce_max_span_bytes`) | Largest merged read of adjacent chunk misses (memory bound per merged read). `0` turns merging off. Merging measured slower at p99 on the Mac (one leader decodes the whole run), so it is off. `0..=67108864` | `0` |
+| `FERROSA_READ_COALESCE_MAX_GAP_BYTES` (TOML `[storage] read_coalesce_max_gap_bytes`) | Unrequested bytes one merged read may cover between two requested chunks; they are published, never fetched twice. Must not exceed the span. `0..=67108864` | `0` |
+| `FERROSA_READ_COALESCE_WINDOW_MICROS` (TOML `[storage] read_coalesce_window_micros`) | How long a leading chunk miss waits for adjacent misses to join its merged read. Only matters with a span > one chunk. `0..=10000` | `0` |
+| `FERROSA_READ_AHEAD_CHUNKS` (TOML `[storage] read_ahead_chunks`) | Chunks after a missed one loaded in the same device read (published unread; bytes dropped unread are counted in `ferrosa_sstable_data_cache_unused_dropped_bytes_total`). `0..=1024` | `0` |
+| `FERROSA_SSTABLE_WARM` (TOML `[storage] sstable_warm_enabled`) | Load a flushed or compacted SSTable's data chunks into the resident cache before the view install publishes it, so its first reads do not miss to the device (its files were written `O_DIRECT`). Rate-capped and paused while any foreground miss loads. Delays publication of the new generation (the ones it replaces keep serving). Bool | `true` |
+| `FERROSA_SSTABLE_WARM_RATE_MB_S` (TOML `[storage] sstable_warm_rate_mb_s`) | Warming I/O cap, decoded MB/s. `1..=100000` | `400` |
+| `FERROSA_SSTABLE_WARM_MAX_BYTES` (TOML `[storage] sstable_warm_max_bytes`) | Largest SSTable warmed; larger, or larger than the cache's free room, is skipped (`ferrosa_sstable_data_cache_warm_skipped_total`, warn log). Bytes | `4294967296` (4 GiB) |
+| `FERROSA_SSTABLE_WARM_MAX_MILLIS` (TOML `[storage] sstable_warm_max_millis`) | Longest one warm may delay publication; past it the SSTable is published partly warm (`ferrosa_sstable_data_cache_warm_incomplete_total`, warn log). `1..=600000` | `10000` |
+| `FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES` (TOML `[storage] index_buffer_max_bytes`) | Largest index component loaded once into a shared heap buffer; bigger ones are mapped. Bytes | `16777216` (16 MiB) |
+| `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES` (TOML `[storage] index_mmap_max_bytes`) | Largest index component served from a whole-file map; bigger ones use positional reads. Bytes | half of effective memory |
+| `FERROSA_FLUSH_THRESHOLD_BYTES` / `FERROSA_FLUSH_MAX_AGE_SECS` / `FERROSA_FLUSH_PARALLELISM` (TOML `[storage] flush_threshold_bytes`, `flush_max_age_secs`, `flush_parallelism`) | The flush rows above, settable from the file. Bytes, seconds, count (`1..=256`) | as above |
+| `FERROSA_COMPACTION_MIN_THRESHOLD` / `_MAX_THRESHOLD` (TOML `[storage] compaction_min_threshold`, `compaction_max_threshold`) | SSTables per bucket that trigger a compaction, and the most per task. `1..=1024` | `4` / `32` |
+| `FERROSA_COMPACTION_MAX_BYTES` (TOML `[storage] compaction_max_bytes`) | Most input bytes for one compaction task | `536870912` (512 MiB) |
+| `FERROSA_COMPACTION_BUCKET_LOW` / `_HIGH` (TOML `[storage] compaction_bucket_low`, `compaction_bucket_high`) | Size-ratio bounds for bucket membership. Finite, non-negative decimals | `0.5` / `1.5` |
+| `FERROSA_COMPACTION_RETRY_BACKOFF_INITIAL_MS` / `_MAX_MS` (TOML `[storage] compaction_retry_backoff_initial_ms`, `compaction_retry_backoff_max_ms`) | Delay before retrying a digest or verification failure, and its cap. Out-of-range values are clamped and logged | `1000` / `60000` |
+| `FERROSA_COMPACTION_DIGEST_FAILURE_LIMIT` (TOML `[storage] compaction_digest_failure_limit`) | Consecutive digest or verification failures that pause a table's compaction. Clamped to `1..=100` | `3` |
+| `FERROSA_COMPACTION_WORKERS` (TOML `[storage] compaction_workers`) | Compaction worker threads | auto from CPU count |
+| `FERROSA_COMPACTION_TASK_QUEUE_CAPACITY_PER_WORKER` / `_RESULT_QUEUE_CAPACITY_PER_WORKER` (TOML `[storage] compaction_task_queue_capacity_per_worker`, `compaction_result_queue_capacity_per_worker`) | Compaction pipeline queue depth per worker. `1..=32` | `1` / `2` |
+| `FERROSA_COMPACTION_BACKPRESSURE_PRESSURE` (TOML `[storage] compaction_backpressure_pressure`) | Pipeline saturation at which the planner skips a round. `0.0..=1.0`; `0` disables the gate | `1.0` |
+| `FERROSA_COMPACTION_READAHEAD_BYTES` (TOML `[storage] compaction_readahead_bytes`) | Direct-scan read-ahead window for compaction inputs. An invalid value is logged at ERROR and the default window is used | `4194304` |
+| `FERROSA_NET_WRITE_BATCH_MAX_FRAMES` / `_MAX_BYTES` (TOML `[internode] write_batch_max_frames`, `write_batch_max_bytes`) | Frames and bytes one internode socket write carries. `1..=4096`; `1024..=67108864` | `64` / `65536` |
+| `FERROSA_NET_READ_CHUNK_BYTES` / `_MIN_READ_ROOM_BYTES` (TOML `[internode] read_chunk_bytes`, `min_read_room_bytes`) | Room an internode read buffer is refilled to, and the least room offered to a read (at most the chunk). `1024..=16777216` | `65536` / a quarter of the chunk |
+| `FERROSA_NET_KEEPALIVE_IDLE_SECS` / `_INTERVAL_SECS` / `_PROBES` (TOML `[internode] keepalive_idle_secs`, `keepalive_interval_secs`, `keepalive_probes`) | Dead-peer keepalive: idle seconds before the first probe, seconds between probes, unanswered probes before close | `30` / `10` / `3` |
+| `FERROSA_NET_UNACKED_SEND_DEADLINE_SECS` (TOML `[internode] unacked_send_deadline_secs`) | Seconds sent data may stay unacknowledged before the kernel closes the connection (Linux `TCP_USER_TIMEOUT`) | `30` |
+| `FERROSA_CQL_WRITE_BATCH_MAX_RESPONSES` / `_MAX_BYTES` (TOML `[cql] write_batch_max_responses`, `write_batch_max_bytes`) | Responses and bytes one client socket write carries. `1..=4096`; `1024..=67108864` | `64` / `65536` |
+| `FERROSA_CQL_WRITE_BATCH_YIELDS` (TOML `[cql] write_batch_yields`) | Times a client response batch requeues behind its worker's queued handlers before flushing, only while other requests on the connection are in flight. `0` flushes as soon as nothing is queued. `0..=64` | `1` |
+| `FERROSA_CQL_READ_CHUNK_BYTES` / `_MIN_READ_ROOM_BYTES` (TOML `[cql] read_chunk_bytes`, `min_read_room_bytes`) | Room a client read buffer is refilled to, and the least room offered to a read. `1024..=16777216` | `32768` / a quarter of the chunk |
+
+Every key above follows the bridge rules: the TOML value wins over the environment variable (a differing environment value is logged at WARN), and a value that is set but malformed aborts startup with the key or variable named. It is never replaced by the default. A blank environment value counts as unset.
 | `FERROSA_S3_CONNECT_TIMEOUT_SECS` | Object-store TCP+TLS dial timeout. This is NOT `FERROSA_CONNECT_TIMEOUT_MS`, which governs internode connections; the two are unrelated | `10` |
 | `FERROSA_S3_DOWNLOAD_PART_BYTES` | Size of one ranged GET when downloading a component; objects at or below it use a single GET. Positive integer; invalid values stop startup | `16777216` (16 MiB) |
 | `FERROSA_S3_DOWNLOAD_PART_CONCURRENCY` | Ranged parts in flight per object. All parts share the one store, so `FERROSA_S3_MAX_*` caps still apply. A 429 shrinks that object's concurrency by one slot | `4` |
@@ -288,10 +324,23 @@ default, and a TOML value that is not a whole number aborts startup.
 | `FERROSA_MAX_CONCURRENT_COMPACTIONS` | Number of compactions allowed to execute concurrently | Auto-tuned from CPU and memory limits |
 | `FERROSA_COMPACTION_READAHEAD_BYTES` | Read-ahead window for direct compaction scans | SSTable scan default |
 | `FERROSA_INDEX_SIDECAR_TIMEOUT_MS` | Timeout for a remote index-sidecar request | `30000` (30 s) |
-| `FERROSA_BACKGROUND_MAX_BLOCKING` | Blocking-task thread cap for the background runtime | Runtime default |
-| `FERROSA_DATA_RUNTIME_THREADS` | Data runtime worker threads | `8` |
-| `FERROSA_CQL_RUNTIME_THREADS` | CQL runtime worker threads | `8` |
-| `FERROSA_BACKGROUND_RUNTIME_THREADS` | Background runtime worker threads | `2` |
+| `FERROSA_RAFT_RUNTIME_THREADS` (TOML `[runtime] raft_worker_threads`) | Raft runtime worker threads. Its blocking pool is deliberately not capped | `8` |
+| `FERROSA_DATA_RUNTIME_THREADS` (TOML `[runtime] data_worker_threads`) | Data runtime worker threads (internode lanes, forwarding, streaming, repair) | `8` |
+| `FERROSA_CQL_RUNTIME_THREADS` (TOML `[runtime] cql_worker_threads`) | CQL runtime worker threads (accept loop, connections, request dispatch) | `8` |
+| `FERROSA_BACKGROUND_RUNTIME_THREADS` (TOML `[runtime] background_worker_threads`) | Background runtime worker threads | `2` |
+| `FERROSA_DATA_MAX_BLOCKING` (TOML `[runtime] data_max_blocking_threads`) | Blocking-task thread cap for the data runtime | `max(cores × 8, 8)` |
+| `FERROSA_CQL_MAX_BLOCKING` (TOML `[runtime] cql_max_blocking_threads`) | Blocking-task thread cap for the CQL runtime (bcrypt logins run here) | `max(cores × 2, 4)` |
+| `FERROSA_BACKGROUND_MAX_BLOCKING` (TOML `[runtime] background_max_blocking_threads`) | Blocking-task thread cap for the background runtime | `max(cores × 2, 4)` |
+| `FERROSA_CQL_BLOCKING_KEEP_ALIVE_SECS` (TOML `[runtime] cql_blocking_keep_alive_secs`) | Seconds an idle CQL blocking-pool thread is kept for reuse | `10` |
+
+The eight runtime keys above follow the bridge rules: TOML wins over the environment
+(a differing environment value is logged at WARN), and a value that is zero, negative or
+not a whole number aborts startup naming the key or variable. They used to fall back to
+the default silently, so a typo ran the node with a thread count nobody chose. The
+resolved sizes are logged once at startup (`subsystem runtime sizes`). With the defaults a
+node runs 26 runtime workers whatever its core count; on a 4-vCPU host, set them
+explicitly. `ferrosa-storage/benches/runtime_hop.rs` prices a request crossing from one
+runtime to another, with and without that oversubscription.
 | `FERROSA_CQL_MAX_CONNECTIONS` | Maximum concurrent CQL client connections accepted (`[cql] max_connections`) | `1024` |
 | `FERROSA_CQL_MAX_CONNECTIONS_PER_IP` | Maximum concurrent CQL connections from one peer address (`[cql] max_connections_per_ip`) | `64` |
 | `FERROSA_CQL_MAX_IN_FLIGHT_PER_CONNECTION` | Concurrent CQL requests admitted per client connection before the node replies `Overloaded` (`"request backpressure"`). Also settable as `[cql] max_in_flight_per_connection`. **Raise only alongside a latency win:** sustained throughput is bounded by `in-flight ÷ service time`, so exceeding this valve converts a clean shed into unbounded queueing and tail latency. Values must be positive integers; an unparsable or zero value stops startup rather than silently defaulting | `128` |
@@ -334,24 +383,27 @@ runs.
 
 The binary ships a compile-time `malloc_conf` of `dirty_decay_ms:0,
 muzzy_decay_ms:0`, which returns freed pages to the OS as soon as they are
-released — the right default under a memory cap, but a trade against allocation
-throughput. `malloc_conf` is consumed by jemalloc **before `main` runs**, so it
-cannot be overridden from TOML or from ferrosa's own environment plumbing.
-These two knobs are applied through jemalloc's runtime control API (`mallctl`)
-as the first thing `main` does, before any tokio runtime is built.
+released — the right default under a memory cap, but a trade against
+allocation throughput: in the 2026-12-11 lab profile (KeyValue 50/50, RF3) 2.9%
+of node CPU was `madvise` from the decay purge, run inline on request threads.
+`malloc_conf` is consumed by jemalloc **before `main` runs**, so the config file
+cannot reach it. These knobs are applied through jemalloc's runtime control API
+(`mallctl`) once the config file has been read and validated, to the default
+for new arenas and to every arena already initialized.
 
-| Setting | What it changes | Default |
-|---|---|---|
-| `FERROSA_JEMALLOC_DIRTY_DECAY_MS` | `arenas.dirty_decay_ms`: how long a freed dirty page is retained for reuse before being purged | unset — leaves jemalloc's `malloc_conf` value (`0`, purge immediately) |
-| `FERROSA_JEMALLOC_MUZZY_DECAY_MS` | `arenas.muzzy_decay_ms`: the same for muzzy (already returned to the OS, still mapped) pages | unset — leaves `malloc_conf` (`0`) |
+| Config file | Env var | What it changes | Default |
+|---|---|---|---|
+| `[memory] jemalloc_dirty_decay_ms` | `FERROSA_JEMALLOC_DIRTY_DECAY_MS` | how long a freed dirty page is retained for reuse before being purged | unset — keeps the `malloc_conf` value (`0` on Linux) |
+| `[memory] jemalloc_muzzy_decay_ms` | `FERROSA_JEMALLOC_MUZZY_DECAY_MS` | the same for muzzy pages | unset — keeps the `malloc_conf` value (`0` on Linux) |
 
-A negative value means **never purge** (favours throughput and retains RSS); `0`
-purges immediately. Unset or empty leaves jemalloc untouched, so these are no-ops
-until set. Each write is read back and the effective value is logged; the root
-`opt.*` mallctl names look like the obvious targets but are read-only and return
-`EPERM`, which is the silent-no-op failure mode these knobs guard against.
-`background_thread` is deliberately **not** exposed: this jemalloc build lacks
-background-thread runtime support, so the mallctl node does not exist at all.
+The config file wins over the env var. `-1` means **never purge** (favours
+throughput and retains RSS); `0` purges immediately. A value that is not a
+whole number of `-1` or more refuses startup, by name. Each write is read back
+per arena and logged; a mismatch refuses startup. The root `opt.*` mallctl
+names are read-only and return `EPERM`. On macOS jemalloc is built prefixed,
+so `malloc_conf` is not read there and the arenas start at jemalloc's own
+default (10 s). `background_thread` (purging off request threads) is not
+exposed yet.
 
 ### PostgreSQL MVCC and SQL
 

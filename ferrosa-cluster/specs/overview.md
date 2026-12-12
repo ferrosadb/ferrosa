@@ -76,12 +76,12 @@ repair or prove legacy/mixed-version peer receipts.
 
 | Module | Responsibility |
 |--------|----------------|
-| `raft/` | openraft type config, `FerrosStateMachine`/`RaftState`, `SledLogStore`, network, handlers, `election_guard`, `snapshot_pusher`, `snapshot_transport`, `multi_dc_apply`, `group_id` |
+| `raft/` | openraft type config, `FerrosStateMachine`/`RaftState`, `SledLogStore` (log appends and vote saves report durability from the `raft-log-flush` thread, off the Raft core loop; CL-95), network, handlers, `election_guard`, `snapshot_pusher`, `snapshot_transport`, `multi_dc_apply`, `group_id` |
 | `coordinator/` | `ClusterCoordinator`: `write`, `read`, `batch` (batchlog), `cl_routing`, `truncate`, streaming range reads (`range_read_stream`, `stream_*`) |
 | `consistency.rs` | `ConsistencyLevel` enum, `block_for`/`block_for_dc`, wire + string codecs |
 | `controller/` | `ModeController`, `ClusterStateHolder`, `bootstrap/` 8-phase pipeline, `membership` (`MembershipChanger`), `cluster_rejoin`, `invite`, `operator`, `peer_*` |
 | `mode.rs` | `DeploymentMode` enum + transition rules |
-| `ring/` | `TokenRing`, SimpleStrategy + NetworkTopologyStrategy replica selection |
+| `ring/` | `TokenRing`, SimpleStrategy + NetworkTopologyStrategy replica selection (per-request NTS lookup allocates only its result) |
 | `pair/` | two-node primary/secondary coordination, switchover, catch-up |
 | `rebalance.rs` | token-skew rebalancing with data streaming |
 | `repair/` | Merkle trees, repair coordinator/executor, scheduler, quarantine→refill trigger, RPC, cluster view |
@@ -96,8 +96,18 @@ repair or prove legacy/mixed-version peer receipts.
 The coordinator acquires a `write_semaphore` permit (cap 128, backpressure),
 resolves replicas from the `TokenRing`, computes the ack threshold
 `cl.block_for(rf)`, writes locally and fans out to remotes, and returns once the
-threshold is met. Failed replicas get hints; post-quorum stragglers are drained in
-a detached task. See [data-flow.md](data-flow.md).
+threshold is met. The local write runs inline on the async task when it avoids
+known fsync and rotation waits (periodic commit-log sync, no observers, room in
+the commit-log segment) and on the `coordinator-local-write` blocking pool
+otherwise; both are counted as the same local acknowledgment. Failed replicas get hints; post-quorum stragglers are drained in
+a detached task. Remote replica writes are futures polled by the coordinator's
+own task (`ReplicaFanOut`), not a spawned task each: a write the local replica
+acknowledges at `ONE`/`LOCAL_ONE` spawns one task, the drain, for the remote
+writes still pending. If the coordinator's future is dropped before the
+threshold is met, the fan-out hands its unfinished writes to a task so they
+still reach their replicas, and a panic in one replica's write counts as that
+replica not acknowledging. `coordinate_all_serving_write` (TRUNCATE markers)
+still spawns a task per remote node. See [data-flow.md](data-flow.md).
 
 **Tunable-CL read.** `coordinate_read*` issues one full read + (block_for − 1)
 digest reads, then resolves. Every digest (`raft::handlers::read_digest`) is taken

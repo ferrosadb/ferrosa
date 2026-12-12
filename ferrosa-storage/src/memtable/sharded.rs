@@ -220,7 +220,7 @@ impl Memtable for ShardedBTreeMemtable {
                 rows: Vec::with_capacity(1),
             };
             merge_row_into_partition(&mut partition, row, schema)?;
-            let size = estimate_partition_size(&partition);
+            let size = estimate_partition_size(&partition) + btree_entry_bytes();
             shard.insert(key.clone(), Arc::new(partition));
             self.count.fetch_add(1, Ordering::Relaxed);
             self.size.fetch_add(size, Ordering::Relaxed);
@@ -235,6 +235,26 @@ impl Memtable for ShardedBTreeMemtable {
 
     fn get(&self, key: &DecoratedKey) -> Result<Option<Arc<Partition>>> {
         let idx = self.shard_index(key);
+        if ferrosa_common::read_scope::active() {
+            // A resident-only read does not wait for a writer holding the shard.
+            // Off the runtime worker (CPU hand-off pool) the read waits for
+            // the writer instead of refusing again.
+            let shard = match self.shards[idx].try_read() {
+                Some(shard) => shard,
+                None if ferrosa_common::read_scope::waits_for_locks() => self.shards[idx].read(),
+                None => {
+                    return Err(ferrosa_common::read_scope::refuse(
+                        ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
+                    ))
+                }
+            };
+            let partition = shard.get(key).cloned();
+            drop(shard);
+            if let Some(partition) = &partition {
+                ferrosa_common::read_scope::check_memtable_rows(partition.rows.len())?;
+            }
+            return Ok(partition);
+        }
         let shard = self.shards[idx].read();
         Ok(shard.get(key).cloned())
     }
@@ -395,12 +415,37 @@ impl Memtable for ShardedBTreeMemtable {
     }
 }
 
-/// Estimate the in-memory size of a partition in bytes. Walks every row: use
-/// it for a partition being built, never per write into an existing one.
+/// The strong and weak counts in front of every `Arc` allocation.
+pub(crate) const ARC_HEADER_BYTES: usize = 2 * std::mem::size_of::<usize>();
+
+/// What one more partition costs a `BTreeMap<DecoratedKey, Arc<Partition>>`:
+/// the key and pointer slots. The map's key shares its bytes with the
+/// partition's, which [`estimate_partition_size`] charges. A B-tree node filled
+/// by inserts in arbitrary order is about two thirds full, so each stored entry
+/// carries half an empty one.
+fn btree_entry_bytes() -> usize {
+    let slot = std::mem::size_of::<DecoratedKey>() + std::mem::size_of::<Arc<Partition>>();
+    slot * 3 / 2
+}
+
+/// One slot of `Partition::rows`.
+const ROW_SLOT_BYTES: usize = std::mem::size_of::<Arc<Row>>();
+
+/// Heap bytes held by a partition stored behind an `Arc`: the allocation
+/// itself, its key (bytes and shared owner, charged once: the map's key is a
+/// clone sharing them), its static row, the `rows` buffer at its reserved
+/// capacity, and every row. The map entry that points at it is the memtable's
+/// to charge (see each backend's `put`).
+///
+/// Walks every row: use it for a partition being built, never per write into
+/// an existing one. The accounting is checked against a counting allocator in
+/// `tests/memtable_accounting_tracks_resident_bytes.rs`.
 pub(crate) fn estimate_partition_size(partition: &Partition) -> usize {
-    std::mem::size_of::<Partition>()
-        + partition.key.key.as_bytes().len()
-        + partition.static_row.as_ref().map_or(0, estimate_row_size)
+    ARC_HEADER_BYTES
+        + std::mem::size_of::<Partition>()
+        + partition.key.key.retained_heap_bytes()
+        + partition.static_row.as_ref().map_or(0, row_heap_bytes)
+        + partition.rows.capacity() * ROW_SLOT_BYTES
         + partition
             .rows
             .iter()
@@ -408,16 +453,25 @@ pub(crate) fn estimate_partition_size(partition: &Partition) -> usize {
             .sum::<usize>()
 }
 
-/// Estimate the in-memory size of one row in bytes.
+/// Heap bytes held by one clustered row: its `Arc` allocation and everything
+/// that allocation points at. Its slot in `Partition::rows` is charged with
+/// that buffer's capacity.
 pub(crate) fn estimate_row_size(row: &Row) -> usize {
-    let mut size = std::mem::size_of::<Row>() + row.clustering.len();
+    ARC_HEADER_BYTES + std::mem::size_of::<Row>() + row_heap_bytes(row)
+}
+
+/// Heap bytes a row points at, without the row struct: its clustering bytes,
+/// its cell buffer at reserved capacity, and each cell's value and path. This
+/// alone is the cost of the static row, which lives inline in the partition.
+fn row_heap_bytes(row: &Row) -> usize {
+    let mut size = row.clustering.capacity()
+        + row.cells.capacity() * std::mem::size_of::<(u16, ferrosa_common::cell::CellValue)>();
     for (_, cell) in &row.cells {
-        size += std::mem::size_of::<(u16, ferrosa_common::cell::CellValue)>();
         size += cell
             .value
             .as_ref()
             .map_or(0, |value| value.retained_heap_bytes());
-        size += cell.path.as_ref().map_or(0, Vec::len);
+        size += cell.path.as_ref().map_or(0, Vec::capacity);
     }
     size
 }
@@ -432,7 +486,7 @@ pub(crate) fn apply_size_delta(size: &AtomicUsize, delta: isize) {
 }
 
 fn static_row_size(partition: &Partition) -> isize {
-    partition.static_row.as_ref().map_or(0, estimate_row_size) as isize
+    partition.static_row.as_ref().map_or(0, row_heap_bytes) as isize
 }
 
 /// Merge a row into an existing partition using cell-level last-write-wins.
@@ -510,8 +564,12 @@ pub(crate) fn merge_row_into_partition(
         Err(idx) => {
             // No row with this clustering key — insert at sorted position
             let added = estimate_row_size(&new_row) as isize;
+            let slots_before = partition.rows.capacity();
             partition.rows.insert(idx, new_row);
-            added
+            // The buffer grows by doubling: charge the slots it reserved, not
+            // one slot per row.
+            let slots = (partition.rows.capacity() - slots_before) * ROW_SLOT_BYTES;
+            added + slots as isize
         }
     };
     Ok(static_delta + row_delta)

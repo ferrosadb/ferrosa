@@ -37,6 +37,9 @@ pub mod parser;
 pub mod planner;
 pub mod prepared;
 pub mod prometheus;
+#[cfg(test)]
+mod read_buffering_tests;
+mod read_room;
 pub mod request_metrics;
 pub mod result;
 pub mod result_cursor;
@@ -50,6 +53,7 @@ pub mod test_util;
 pub mod topology;
 pub mod transaction_keys;
 pub mod transaction_limits;
+pub mod tunables;
 pub mod txn_registry;
 pub mod types;
 pub mod virtual_tables;

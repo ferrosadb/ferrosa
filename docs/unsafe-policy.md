@@ -114,7 +114,7 @@ now zero tree-wide.
 | `ferrosa-udf/src/asc.rs` | 10 | `unknown` 5, `ffi` 5 |
 | `ferrosa/src/main.rs` | 5 | `allocator` 5 |
 | `ferrosa-sstable/src/pump.rs` | 5 | `syscall` 3, `unknown` 2 |
-| `ferrosa/src/jemalloc_tuning.rs` | 4 | `ffi` 4 |
+| `ferrosa/src/jemalloc_tuning.rs` | 8 | `ffi` 8 |
 | `ferrosa-storage/src/store.rs` | 4 | `unknown` 4 |
 | `ferrosa-cql/src/prometheus.rs` | 3 | `syscall` 3 |
 | `ferrosa-sstable/src/direct.rs` | 3 | `syscall` 3 |

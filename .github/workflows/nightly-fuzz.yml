@@ -16,12 +16,8 @@ permissions:
   contents: write
   pull-requests: write
   # A red scheduled run must be VISIBLE. On 2026-09-30 this workflow failed and
-  # nobody noticed for a day: the run's red dot is not a notification, and the
-  # only escalation here (the regression-file PR) fires on a different
-  # condition. The `fuzz` job therefore files a tracking issue when it fails,
-  # the same mechanism nightly-sim and the Elle cert already use. `issues:
-  # write` is the whole added surface — no new secret, no new service.
-  issues: write
+  # nobody noticed for a day. The `alert` job at the end files it, through
+  # scheduled-failure-alert.yml, and holds the only `issues: write`.
 
 jobs:
   fuzz:
@@ -54,13 +50,31 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: workspace-test-all-features-debug1
-          # Restore only. This job compiles a different graph from ci.yml's
-          # build-tests (ferrosa-loadgen is in it, and a second `-p
-          # ferrosa-storage` build), so a save here could win the shared key
-          # for a lockfile and leave every PR build restoring the wrong
-          # dependencies, which is what `integration` did until F3.
-          save-if: false
+          # Its own key. It restored the PR test shards' key, but those now
+          # build instrumented for coverage, and an instrumented cache is no
+          # use to this uninstrumented build. Scheduled runs are on main, so
+          # this saves; nothing else uses the key.
+          shared-key: nightly-fuzz-all-features-debug1
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
+
+      - name: Free disk space
+        # This job builds the whole workspace with --all-features in debug —
+        # ci.yml records that build as ">30GB of target artifacts" — on a
+        # GitHub-hosted runner that starts with ~14GB free. Without the reclaim
+        # the runner itself dies ~14 minutes in, mid-fuzz, unable to write its
+        # own diag log:
+        #   System.IO.IOException: No space left on device :
+        #   /home/runner/actions-runner/cached/<v>/_diag/Worker_<ts>-utc.log
+        # That is how runs 47601412109, 47975928763, 48218248255 and
+        # 48461658564 failed, with no failed step recorded. Same commands and
+        # the same position relative to the build as ci.yml's `test` job.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost \
+            /usr/share/swift || true
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          df -h /
 
       - name: Build AssemblyScript UDF toolchain bundle
         # --all-features enables `asc-udf` + `live-infra-tests`, which run the
@@ -254,32 +268,6 @@ jobs:
             echo "::error::Property test command failed with exit status $status — check test-output artifact and regression files"
             exit "$status"
           fi
-
-      - name: File an issue on failure
-        # The visible signal, on the path the verdict step above just failed.
-        # A failed scheduled run otherwise announces itself only by a red dot
-        # nobody is watching — which is how the 2026-09-30 failure went
-        # unnoticed for a day. Same shape as nightly-sim's and the Elle cert's
-        # escalation: a tracking issue naming the artifacts and the run.
-        if: failure()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          gh issue create \
-            --title "Nightly fuzz FAILED ($(date -u +%F))" \
-            --label bug \
-            --body "The nightly property-fuzz session failed (see the 'Fail if tests failed' step for the exit status).
-
-          Run: ${run_url}
-
-          Artefacts on that run: \`test-output\` (ranked test log) and
-          \`proptest-regressions\` if any regression files were found.
-
-          This is the scheduled signal for \`nightly-fuzz.yml\`; it is not a
-          per-PR gate. Investigate the named failing property test, fix it, and
-          keep any regression files the run committed." \
-            || echo "::warning::could not file the tracking issue (gh issue create failed); the red run itself stands"
 
   smoke-test:
     name: Docker Smoke Test (Pair Mode)
@@ -477,3 +465,9 @@ jobs:
     uses: ./.github/workflows/scheduled-failure-alert.yml
     with:
       needs-json: ${{ toJSON(needs) }}
+      labels: bug
+      details: >-
+        For `fuzz`, the 'Fail if tests failed' step gives the exit status. Its
+        artifacts are `test-output` (ranked test log) and `proptest-regressions`
+        if regression files were found. Investigate the named failing property
+        test, fix it, and keep any regression files the run committed.

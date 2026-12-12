@@ -1,8 +1,8 @@
 //! Module: Per-connection CQL native-protocol handler.
 //! Correctness: Correct when protocol state transitions, prepared metadata, and bound-value
 //! substitution preserve the CQL wire contract, and bounded admission can pause input while responses drain.
-//! Last revised: 2026-12-04
-//! Last changed: Default to connection backpressure with STARTUP overload rejection as an opt-in.
+//! Last revised: 2026-12-11
+//! Last changed: A response batch steps aside once for its worker's queued handlers before flushing, while other requests are in flight.
 //!
 //! Per-connection CQL protocol handler.
 //!
@@ -54,8 +54,71 @@ use ferrosa_schema::AuthContext;
 
 use futures::SinkExt;
 
+#[cfg(test)]
+#[path = "request_task_size_tests.rs"]
+mod request_task_size_tests;
+
 /// Idle timeout: drop connection if no complete frame arrives within this duration (M11).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Most responses encoded into the write buffer before it is flushed.
+///
+/// Responses from concurrently dispatched requests reach the connection loop
+/// on a channel. The loop encodes every response already queued there and
+/// flushes once, so responses that are ready together cost one socket write
+/// instead of one each. It never waits for a response that is not queued.
+///
+/// The bound keeps one batch from holding the loop: after it the loop goes
+/// back to its `select!`, which also reads client frames and events. 64 is
+/// half of the default 128 requests in flight per connection, so a full
+/// connection drains in two writes while input is still polled between them.
+pub(crate) const MAX_COALESCED_RESPONSES: usize = 64;
+
+/// Most response bytes held in the write buffer before it is flushed.
+///
+/// 64 KiB is about one socket send buffer; a larger batch would be split by
+/// the kernel into several writes anyway. A response is always encoded
+/// whole, so the buffer can pass this by one response; the next response
+/// then waits for the flush. `Framed` enforces it as its backpressure
+/// boundary (its default, 8 KiB, would split a batch of small responses).
+pub(crate) const MAX_COALESCED_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Times one response batch steps aside for the tasks queued on its worker
+/// before it is flushed, while other requests on the connection are in
+/// flight.
+///
+/// The loop and its request handlers share the `cql` runtime. A handler that
+/// finishes wakes the loop into its worker's LIFO slot, so the loop runs
+/// before the handlers queued behind it and, with only `try_recv`, writes one
+/// response per socket write (16 pipelined requests took 16 writes; see
+/// `connection_write_coalescing_tests`). One step aside requeues the loop at
+/// the back of the worker's run queue: the handlers already queued run, their
+/// responses join the batch, and the batch is written once. No timer is
+/// involved, and a connection with no other request in flight flushes at
+/// once. `0` restores the previous behaviour.
+pub(crate) const COALESCE_YIELDS: usize = 1;
+
+/// Requeue the current task at the back of its worker's run queue, once.
+///
+/// Unlike `tokio::task::yield_now`, which defers the wake-up until the worker
+/// next parks or does maintenance (up to a whole scheduler tick under load),
+/// a task that wakes itself is rescheduled behind the tasks already queued.
+struct StepAside(bool);
+
+impl std::future::Future for StepAside {
+    type Output = ();
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0 {
+            return std::task::Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
+}
 
 const CONSENSUS_UNAVAILABLE_MESSAGE: &str =
     "node unavailable: consensus runtime failed; retry another node";
@@ -406,6 +469,9 @@ pub(crate) async fn handle_connection<S>(
 
     let codec = CqlCodec::new(max_frame_size);
     let mut framed = Framed::new(stream, codec);
+    // See `MAX_COALESCED_RESPONSE_BYTES`: the write buffer is flushed by the
+    // response batch below, or by `Framed` itself at this size.
+    framed.set_backpressure_boundary(crate::tunables::cql_tunables().write_batch_max_bytes);
     let mut phase = ConnectionPhase::AwaitingStartup;
     let mut auth_context: Option<AuthContext> = None;
     let mut current_keyspace: Option<String> = None;
@@ -488,7 +554,9 @@ pub(crate) async fn handle_connection<S>(
                             },
                             body: body.freeze(),
                         };
-                        let _ = framed.send(resp).await;
+                        if let Err(e) = framed.send(resp).await {
+                            debug!("could not send the version-mismatch error to {peer}: {e}");
+                        }
                         break;
                     }
                     Ok(Some(Err(e))) => {
@@ -515,31 +583,82 @@ pub(crate) async fn handle_connection<S>(
 
         match frame_or_push {
             FrameOrPush::CapacityAvailable => continue,
-            FrameOrPush::Response(resp) => {
-                // Apply any keyspace mutation that the spawned handler
-                // observed (e.g. a `USE` statement). Mutations land here in
-                // spawn-completion order, not request-arrival order — same
-                // semantics as Cassandra under concurrent USE issuance.
-                if let Some(ks) = resp.keyspace_after {
-                    current_keyspace = ks;
+            FrameOrPush::Response(first) => {
+                // Encode this response and every response already queued
+                // behind it, then flush once: responses that are ready
+                // together share one socket write. `try_recv` never waits, so
+                // a lone response is flushed at once. Responses keep their
+                // queue order. See `MAX_COALESCED_RESPONSES` and
+                // `COALESCE_YIELDS`.
+                let tunables = crate::tunables::cql_tunables();
+                let mut keep_open = true;
+                let mut batched = 0usize;
+                let mut steps_left = tunables.write_batch_yields;
+                let mut steps_taken = 0usize;
+                let mut next = Some(first);
+                loop {
+                    while let Some(resp) = next.take() {
+                        // Apply any keyspace mutation that the spawned handler
+                        // observed (e.g. a `USE` statement). Mutations land here in
+                        // spawn-completion order, not request-arrival order — same
+                        // semantics as Cassandra under concurrent USE issuance.
+                        if let Some(ks) = resp.keyspace_after {
+                            current_keyspace = ks;
+                        }
+                        if resp.bump_request_counter {
+                            state.connection_tracker.increment_requests(&peer);
+                        }
+                        keep_open = apply_handle_result(
+                            resp.result,
+                            resp.stream_id,
+                            resp.response_version,
+                            &mut framed,
+                            &state,
+                            peer,
+                            &auth_context,
+                            &current_keyspace,
+                            &sub_tx,
+                            &mut subscription_state,
+                        )
+                        .await;
+                        batched += 1;
+                        if !keep_open || batched >= tunables.write_batch_max_responses {
+                            break;
+                        }
+                        // `Err` is not a failure: `Empty` means nothing else is
+                        // ready. The channel cannot disconnect while this loop
+                        // holds `resp_tx`.
+                        next = resp_rx.try_recv().ok();
+                    }
+                    // Nothing else is queued. If other requests on this
+                    // connection are still in flight, let the tasks queued on
+                    // this worker run once and take what they produced; see
+                    // `COALESCE_YIELDS`. Consumed responses have released their
+                    // permits, so a lone request never steps aside.
+                    let others_in_flight = in_flight.available_permits() < max_in_flight;
+                    if !keep_open
+                        || batched >= tunables.write_batch_max_responses
+                        || steps_left == 0
+                        || !others_in_flight
+                    {
+                        break;
+                    }
+                    steps_left -= 1;
+                    steps_taken += 1;
+                    StepAside(false).await;
+                    next = resp_rx.try_recv().ok();
+                    if next.is_none() {
+                        break;
+                    }
                 }
-                if resp.bump_request_counter {
-                    state.connection_tracker.increment_requests(&peer);
+                crate::request_metrics::record_response_flush(batched, steps_taken);
+                // The loop does not read another request until this returns,
+                // so a client that stops reading still stops the reader.
+                if let Err(e) = framed.flush().await {
+                    debug!("response write to {peer} failed, closing connection: {e}");
+                    break;
                 }
-                if !apply_handle_result(
-                    resp.result,
-                    resp.stream_id,
-                    resp.response_version,
-                    &mut framed,
-                    &state,
-                    peer,
-                    &auth_context,
-                    &current_keyspace,
-                    &sub_tx,
-                    &mut subscription_state,
-                )
-                .await
-                {
+                if !keep_open {
                     break;
                 }
             }
@@ -652,97 +771,21 @@ pub(crate) async fn handle_connection<S>(
                 // multiplexed one (matching CQL native protocol semantics).
                 if was_ready && dispatches_concurrently(maybe_frame.header.opcode) {
                     let permit = acquired_permit.expect("permit acquired above for request opcode");
-                    // Snapshot the negotiated response version for the spawned task.
-                    let response_version_for_spawn = response_version;
-                    let opcode = maybe_frame.header.opcode;
-                    let proto_version = client_protocol_version;
-                    let body = maybe_frame.body.clone();
-                    let state_clone = state.clone();
-                    let resp_tx = resp_tx.clone();
-                    let ks_at_spawn = current_keyspace.clone();
-                    let mut auth_for_handler = auth_context.clone();
-                    let mut ks_for_handler = ks_at_spawn.clone();
-                    let peer_addr = peer;
-                    let request_task_pool = task_pool.clone();
-                    let conn_txn_for_handler = conn_txn.clone();
-                    request_task_pool.spawn(async move {
-                        let request_span = cql_request_span(opcode, peer_addr);
-                        // Dropped before `finish` (the task is aborted, the client
-                        // goes away) it records the request as cancelled.
-                        let request_timer =
-                            RequestKind::from_opcode(opcode).map(request_metrics::start);
-                        let result = (async {
-                            match opcode {
-                                Opcode::Query => {
-                                    handle_query(
-                                        &mut auth_for_handler,
-                                        &mut ks_for_handler,
-                                        &state_clone,
-                                        &body,
-                                        peer_addr,
-                                        proto_version,
-                                        &conn_txn_for_handler,
-                                    )
-                                    .await
-                                }
-                                Opcode::Prepare => {
-                                    handle_prepare(
-                                        &mut auth_for_handler,
-                                        &mut ks_for_handler,
-                                        &state_clone,
-                                        &body,
-                                        proto_version,
-                                    )
-                                    .await
-                                }
-                                Opcode::Execute => {
-                                    handle_execute(
-                                        &mut auth_for_handler,
-                                        &mut ks_for_handler,
-                                        &state_clone,
-                                        &body,
-                                        peer_addr,
-                                        proto_version,
-                                        &conn_txn_for_handler,
-                                    )
-                                    .await
-                                }
-                                Opcode::Batch => {
-                                    handle_batch(
-                                        &mut auth_for_handler,
-                                        &mut ks_for_handler,
-                                        &state_clone,
-                                        &body,
-                                        peer_addr,
-                                        proto_version,
-                                    )
-                                    .await
-                                }
-                                _ => unreachable!(
-                                    "concurrent dispatch only entered for ready request opcodes"
-                                ),
-                            }
-                        })
-                        .instrument(request_span)
-                        .await;
-                        if let Some(timer) = request_timer {
-                            timer.finish(request_outcome(&result));
-                        }
-                        let _ = resp_tx
-                            .send(SpawnedResponse {
-                                result,
-                                stream_id,
-                                response_version: response_version_for_spawn,
-                                keyspace_after: if ks_for_handler != ks_at_spawn {
-                                    Some(ks_for_handler)
-                                } else {
-                                    None
-                                },
-                                bump_request_counter: true,
-                                _permit: permit,
-                            })
-                            .await;
-                    });
+                    task_pool.spawn(concurrent_request(ConcurrentRequest {
+                        opcode: maybe_frame.header.opcode,
+                        stream_id,
+                        proto_version: client_protocol_version,
+                        // Snapshot the negotiated response version for the task.
+                        response_version,
+                        body: maybe_frame.body.clone(),
+                        state: state.clone(),
+                        resp_tx: resp_tx.clone(),
+                        keyspace: current_keyspace.clone(),
+                        auth_context: auth_context.clone(),
+                        peer,
+                        conn_txn: conn_txn.clone(),
+                        permit,
+                    }));
                     continue;
                 }
 
@@ -1010,7 +1053,9 @@ pub(crate) async fn handle_connection<S>(
                             },
                             body: body_bytes,
                         };
-                        let _ = framed.send(frame).await;
+                        if let Err(e) = framed.send(frame).await {
+                            debug!("could not send the closing frame to {peer}: {e}");
+                        }
                         break;
                     }
                     HandleResult::CloseNow => {
@@ -1046,6 +1091,10 @@ fn dispatches_concurrently(opcode: Opcode) -> bool {
 /// kicks off / cancels subscriptions if requested. Returns `false` if the
 /// caller should break out of the connection loop (e.g. socket send
 /// failure or `HandleResult::Close*`).
+///
+/// A plain `Reply` is only encoded into the write buffer. The caller must
+/// flush `framed` after its batch of results; every other arm flushes
+/// itself (and with it anything buffered before it).
 ///
 /// Only handles cases reachable from `Query` / `Execute` / `Batch` —
 /// handshake-driven codec changes (compression, v5-framing) stay on the
@@ -1083,8 +1132,15 @@ where
                 },
                 body: body.clone(),
             };
-            let send_ok = framed.send(frame).await.is_ok();
-            send_ok
+            // Buffered, not flushed: the caller flushes once for the whole
+            // batch of ready responses.
+            match framed.feed(frame).await {
+                Ok(()) => true,
+                Err(e) => {
+                    debug!("response write to {peer} failed, closing connection: {e}");
+                    false
+                }
+            }
         }
         HandleResult::StartSubscription {
             inner,
@@ -1213,7 +1269,9 @@ where
                 },
                 body: body.freeze(),
             };
-            let _ = framed.send(frame).await;
+            if let Err(e) = framed.send(frame).await {
+                debug!("could not send the closing frame to {peer}: {e}");
+            }
             false
         }
         HandleResult::CloseNow => false,
@@ -1254,6 +1312,128 @@ pub(crate) struct SpawnedResponse {
     /// Held until the handler responds so the in-flight permit is only
     /// released after the response is buffered on the channel.
     _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Everything one concurrently dispatched request (QUERY, PREPARE, EXECUTE,
+/// BATCH on a Ready connection) takes from the connection loop.
+pub(crate) struct ConcurrentRequest {
+    opcode: Opcode,
+    stream_id: i16,
+    proto_version: u8,
+    response_version: u8,
+    body: Bytes,
+    state: Arc<SharedState>,
+    resp_tx: tokio::sync::mpsc::Sender<SpawnedResponse>,
+    keyspace: Option<String>,
+    auth_context: Option<AuthContext>,
+    peer: SocketAddr,
+    conn_txn: Arc<ConnTxnShim>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// The task spawned for one concurrently dispatched request: run its handler,
+/// record its metrics, and hand the response back to the connection loop.
+pub(crate) async fn concurrent_request(req: ConcurrentRequest) {
+    let ConcurrentRequest {
+        opcode,
+        stream_id,
+        proto_version,
+        response_version,
+        body,
+        state,
+        resp_tx,
+        keyspace: ks_at_spawn,
+        auth_context: mut auth_for_handler,
+        peer,
+        conn_txn,
+        permit,
+    } = req;
+    let mut ks_for_handler = ks_at_spawn.clone();
+    let request_span = cql_request_span(opcode, peer);
+    // Dropped before `finish` (the task is aborted, the client goes away)
+    // it records the request as cancelled.
+    let request_timer = RequestKind::from_opcode(opcode).map(request_metrics::start);
+    let result = (async {
+        match opcode {
+            // QUERY and BATCH parse and route through the general router,
+            // whose future is several KiB; boxed, they do not size the task
+            // spawned for every EXECUTE (t_7cba4b23;
+            // `spawned_request_task_stays_small`).
+            Opcode::Query => {
+                Box::pin(handle_query(
+                    &mut auth_for_handler,
+                    &mut ks_for_handler,
+                    &state,
+                    &body,
+                    peer,
+                    proto_version,
+                    &conn_txn,
+                ))
+                .await
+            }
+            Opcode::Prepare => {
+                handle_prepare(
+                    &mut auth_for_handler,
+                    &mut ks_for_handler,
+                    &state,
+                    &body,
+                    proto_version,
+                )
+                .await
+            }
+            Opcode::Execute => {
+                handle_execute(
+                    &mut auth_for_handler,
+                    &mut ks_for_handler,
+                    &state,
+                    &body,
+                    peer,
+                    proto_version,
+                    &conn_txn,
+                )
+                .await
+            }
+            Opcode::Batch => {
+                Box::pin(handle_batch(
+                    &mut auth_for_handler,
+                    &mut ks_for_handler,
+                    &state,
+                    &body,
+                    peer,
+                    proto_version,
+                ))
+                .await
+            }
+            _ => unreachable!("concurrent dispatch only entered for ready request opcodes"),
+        }
+    })
+    .instrument(request_span)
+    .await;
+    if let Some(timer) = request_timer {
+        timer.finish(request_outcome(&result));
+    }
+    let delivered = resp_tx
+        .send(SpawnedResponse {
+            result,
+            stream_id,
+            response_version,
+            keyspace_after: if ks_for_handler != ks_at_spawn {
+                Some(ks_for_handler)
+            } else {
+                None
+            },
+            bump_request_counter: true,
+            _permit: permit,
+        })
+        .await;
+    if delivered.is_err() {
+        // The connection loop has ended (client gone or a write failed);
+        // the request ran, its response has nowhere to go.
+        debug!(
+            "response for stream {stream_id} dropped: \
+                 connection from {peer} already closed"
+        );
+    }
 }
 
 /// Outcome of processing a single frame.
@@ -1891,13 +2071,16 @@ async fn handle_query(
     // statements still take it.
     let txn_result = if conn_txn.active() || is_txn_control_stmt(&stmt) {
         let mut shim = conn_txn.lock().await;
-        let result = crate::router::route_transactional(
+        // Boxed: only BEGIN/COMMIT and statements inside a transaction get
+        // here, and the transactional router's future would otherwise size
+        // every QUERY task (t_7cba4b23; `spawned_request_task_stays_small`).
+        let result = Box::pin(crate::router::route_transactional(
             state,
             &ctx,
             &stmt,
             &mut shim,
             std::time::Instant::now(),
-        )
+        ))
         .await;
         // `route_transactional` may have opened/closed the shim; publish the
         // post-call state before the guard drops.
@@ -2171,7 +2354,7 @@ async fn handle_execute(
     // complex statements fall back to the generic AST substitution path.
     // t_a0f922a3 (LIVE): a paged prepared SELECT sends fetch_size / paging_state
     // in this same section — decoding only values dropped them, wedging paging.
-    let (bound_terms, paging) = match decode_query_params(&plan, cursor, protocol_version) {
+    let (mut bound_terms, paging) = match decode_query_params(&plan, cursor, protocol_version) {
         Ok(parsed) => parsed,
         Err(e) => {
             return HandleResult::Reply(Opcode::Error, e.encode_body());
@@ -2191,10 +2374,12 @@ async fn handle_execute(
     // only when no compat-shim transaction is open on this connection: a bare
     // prepared INSERT inside `BEGIN ... COMMIT` must stage, not apply. QUERY's
     // param-cache fast path has the same guard.
-    if let (Some(bound_terms), false) = (bound_terms.as_ref(), conn_txn.active()) {
+    // They take the bind values (a blob key moves into the partition key, not
+    // a copy), and leave them untouched whenever they decline with `None`.
+    if let (Some(bound_terms), false) = (bound_terms.as_mut(), conn_txn.active()) {
         let fast_result = match &plan.statement {
             Statement::Select(select) => {
-                crate::router::route_prepared_select_fast_cached(
+                crate::router::route_prepared_select_fast_cached_taking(
                     state,
                     &ctx,
                     select,
@@ -2204,7 +2389,8 @@ async fn handle_execute(
                 .await
             }
             Statement::Insert(insert) => {
-                crate::router::route_prepared_insert_fast(state, &ctx, insert, bound_terms).await
+                crate::router::route_prepared_insert_fast_taking(state, &ctx, insert, bound_terms)
+                    .await
             }
             _ => None,
         };
@@ -2237,13 +2423,13 @@ async fn handle_execute(
     // (t_3560e6bf).
     let txn_result = if conn_txn.active() || is_txn_control_stmt(&stmt) {
         let mut shim = conn_txn.lock().await;
-        let result = crate::router::route_transactional(
+        let result = Box::pin(crate::router::route_transactional(
             state,
             &ctx,
             &stmt,
             &mut shim,
             std::time::Instant::now(),
-        )
+        ))
         .await;
         conn_txn.refresh(&shim);
         result
@@ -2258,7 +2444,10 @@ async fn handle_execute(
         };
     }
 
-    match crate::router::route(state, &ctx, stmt).await {
+    // Boxed: the prepared fast paths above serve the hot EXECUTEs, and the
+    // general router's future (8.5 KiB) inline would size the task spawned
+    // for every EXECUTE (t_7cba4b23; `spawned_request_task_stays_small`).
+    match Box::pin(crate::router::route(state, &ctx, stmt)).await {
         Ok(RouteResult::Result(body)) => HandleResult::Reply(Opcode::Result, body),
         Ok(RouteResult::SetKeyspace(ks, body)) => {
             *current_keyspace = Some(ks);
@@ -3079,6 +3268,17 @@ fn build_result_columns(
     result
 }
 
+/// [`cql_value_to_term`] for a value the caller owns: a blob moves its decoded
+/// buffer into the term instead of copying it. A bind value's bytes were just
+/// decoded from the frame; for a partition key they become the key, so a copy
+/// here was one key allocation per request (t_7a1e2cc3).
+fn cql_value_into_term(v: CqlValue) -> Term {
+    match v {
+        CqlValue::Blob(b) => Term::BlobLiteral(b.into_vec()),
+        other => cql_value_to_term(&other),
+    }
+}
+
 /// Convert a decoded `CqlValue` back into a parser-level `Term` for AST substitution.
 ///
 /// This is the reverse of `bridge::term_to_cql_value`. We only need to cover the
@@ -3176,7 +3376,7 @@ fn raw_bytes_to_term(cql_type: &CqlType, bytes: &[u8]) -> Term {
         | CqlType::Duration
         | CqlType::Tuple(_)
         | CqlType::Udt { .. } => match decode_value(cql_type, bytes) {
-            Ok(cql_value) => cql_value_to_term(&cql_value),
+            Ok(cql_value) => cql_value_into_term(cql_value),
             Err(_) => Term::BlobLiteral(bytes.to_vec()),
         },
     }

@@ -82,6 +82,19 @@ pub enum Error {
         required: usize,
         alive: usize,
     },
+    /// A read or scan was asked for a table that is not registered on this
+    /// node — present in the catalog but absent from storage (timing, a partial
+    /// DDL broadcast, the D8 keyspace/database mapping race), or dropped here.
+    ///
+    /// A typed signal, never string-matched, for the same reason as
+    /// [`Error::ReadTimeout`]: the scan contract has to keep *table-absent*
+    /// distinguishable from *table-empty* (`Ok`, zero rows), and a front end
+    /// maps this to the protocol's undefined-relation class (`42P01` /
+    /// `3D000`) instead of an empty result set.
+    NoSuchTable {
+        /// The table as `keyspace.table`, for the message and that mapping.
+        table: String,
+    },
 }
 
 impl Error {
@@ -184,6 +197,9 @@ impl fmt::Display for Error {
                 f,
                 "unavailable: CL={consistency}, required={required}, alive={alive}"
             ),
+            // Same wording as the engine's `require_table` refusal, so a log
+            // line reads the same whichever helper raised it.
+            Error::NoSuchTable { table } => write!(f, "table not registered: {table}"),
         }
     }
 }
@@ -216,6 +232,103 @@ mod tests {
         let err: Error = io_err.into();
         assert!(matches!(err, Error::Io(_)));
         assert!(err.to_string().contains("gone"));
+    }
+
+    /// Golden: every variant's exact Display text. The CQL and Postgres front
+    /// ends embed these strings in client-visible messages, so a change to the
+    /// type's layout must not change them.
+    #[test]
+    fn display_golden() {
+        let cases: Vec<(Error, &str)> = vec![
+            (Error::Io(std::io::Error::other("disk")), "I/O error: disk"),
+            (Error::InvalidData("x".into()), "invalid data: x"),
+            (
+                Error::Overloaded {
+                    reason: "r".into(),
+                    table: "ks.t".into(),
+                },
+                "overloaded: table=ks.t reason=r",
+            ),
+            (Error::InvalidFormat("f".into()), "invalid format: f"),
+            (
+                Error::ChecksumMismatch {
+                    expected: 0xab,
+                    actual: 0xcd,
+                },
+                "checksum mismatch: expected 0xab, got 0xcd",
+            ),
+            (
+                Error::UnsupportedVersion("v9".into()),
+                "unsupported version: v9",
+            ),
+            (
+                Error::UnsupportedCompression("lz9".into()),
+                "unsupported compression: lz9",
+            ),
+            (
+                Error::corrupt_sstable("g1", -5, 7),
+                "corrupt SSTable made the read unresolvable [gen=g1 tokens=[-5,7]]; \
+                 quarantined and scheduled for anti-entropy repair",
+            ),
+            (
+                Error::CommitLogNotDurable {
+                    reason: "fsync".into(),
+                },
+                "commit log not durable, write not acknowledged: fsync",
+            ),
+            (
+                Error::ReadTimeout {
+                    consistency: "QUORUM".into(),
+                    received: 1,
+                    required: 2,
+                    data_present: false,
+                },
+                "read timeout: CL=QUORUM, received=1, required=2, data_present=false",
+            ),
+            (
+                Error::WriteTimeout {
+                    consistency: "ONE".into(),
+                    received: 0,
+                    required: 1,
+                },
+                "write timeout: CL=ONE, received=0, required=1",
+            ),
+            (
+                Error::Unavailable {
+                    consistency: "ALL".into(),
+                    required: 3,
+                    alive: 2,
+                },
+                "unavailable: CL=ALL, required=3, alive=2",
+            ),
+            (
+                Error::NoSuchTable {
+                    table: "ks.t".into(),
+                },
+                "table not registered: ks.t",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected, "{err:?}");
+        }
+    }
+
+    /// Hot-path size ratchet: every storage `Result` carries an `Error`, moved
+    /// through async state machines on each request. Pinned at today's 56 bytes
+    /// so it cannot grow; the target is 16 (a boxed newtype), see forge task
+    /// t_6e068600.
+    #[test]
+    fn error_is_small() {
+        assert!(
+            std::mem::size_of::<Error>() <= 56,
+            "Error is {} bytes",
+            std::mem::size_of::<Error>()
+        );
+        assert!(
+            std::mem::size_of::<Result<()>>() <= 56,
+            "Result<()> is {} bytes",
+            std::mem::size_of::<Result<()>>()
+        );
     }
 
     #[test]

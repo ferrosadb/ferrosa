@@ -132,6 +132,19 @@ re-read — via `ChecksummedDataDbWriter`/`checksum::ChunkCrc`; for the
 uncompressed file-backed rename path the accumulator lives on `DataBuffer`
 itself, since that path never touches `ChecksummedDataDbWriter`.
 
+**Write-time bounds.** The writer records what it encoded
+(`statistics::WriteTimeBounds`): the largest timestamp of any cell,
+primary-key liveness, row deletion or partition deletion, and whether it wrote
+any partition deletion, row deletion or static row. It is observed in
+`serialize_row` and where a partition deletion is encoded, so it describes the
+file whatever header the caller passed, and is stored as a 14-byte trailer of
+the SerializationHeader component (`FWTB`, version, flags, `i64` maximum) after
+the `max_timestamp` and `complex_collections` extensions. A file with a
+trailer always writes both of those. `SSTableReader::write_time_bounds()`
+returns it, or `None` for a file without a well-formed trailer of a known
+version (older ferrosa files, Cassandra files) or with legacy nanosecond
+timestamps. `ferrosa-storage` uses it to skip SSTables on point reads.
+
 **Read path** (disk → engine): `SSTableReader::open` parses the bloom filter,
 compression info, and statistics header, and opens the partition trie.
 `get_partition` checks the bloom filter, walks the trie to a Data.db offset, and
@@ -176,6 +189,26 @@ skips the opt-in) keeps working.
    trailers for a compressed table, raw bytes for an uncompressed one —
    matching Cassandra's contract. `CRC.db`'s chunk size is the table's
    `WriteOptions.chunk_size`, independent of any compression chunking.
+7. **One device read per chunk at a time (t_2aa63e9e).** A resident-cache
+   miss joins the reader's flight table (`resident_cache/flight.rs`): the
+   first caller leads the load, the rest wait and get its bytes or its error.
+   A leader that unwinds abandons the flight and one follower takes over. No
+   lock spans the device read. Optional merging of adjacent misses
+   (`read_coalesce_max_span_bytes`, `_max_gap_bytes`, `_window_micros`) and
+   read-ahead (`read_ahead_chunks`) read one span and decode and publish each
+   chunk on its own; both are off by default (see the README for the
+   measurement). Waiters per load are capped (`read_coalesce_max_waiters`);
+   overflow reads uncached and is counted.
+8. **A new SSTable is warm before it serves (t_2aa63e9e step 4).**
+   `SSTableReader::warm_resident_cache` loads every data chunk into the
+   resident cache in 1 MiB reads through the same flight table, published
+   speculative. It is rate-capped (`FERROSA_SSTABLE_WARM_RATE_MB_S`), waits
+   while any foreground miss is loading, skips a file larger than
+   `FERROSA_SSTABLE_WARM_MAX_BYTES` or than the cache's free room (never
+   evicts to warm), and stops at `FERROSA_SSTABLE_WARM_MAX_MILLIS`, a refused
+   admission or a failed read. Every skip and stop is returned and counted;
+   `ferrosa-storage` calls it before the view install of a flushed or
+   compacted generation.
 
 ## Compression into caller-owned buffers (T-036)
 
@@ -418,6 +451,44 @@ exclusive ownership. Payloads remain shared immutable Arcs; no whole-map clone
 or cache-writer mutex participates in admission. Direct mapping changes collision
 behavior relative to LRU; measure workload hit rates before throughput claims.
 
+## Point-read probe cost (2026-12-10)
+
+Data.db and Partitions.db extents are captured when the immutable reader opens.
+Point reads, scans and clustering reads reuse those extents; mapping a reader
+preserves them. Every chunk extent remains bounds-checked. Truncated backing
+reads still fail even when the cached extent is larger than the current file.
+Restoring the original bytes lets a fresh read succeed without another metadata
+probe. Mutating a published generation in place is not a supported update path.
+
+End of file is judged against the captured extent, so a Data.db cut short after
+open fails a scan, an iterator or a clustering read instead of ending it early,
+including a cut that falls on a partition boundary. The partition-offsets walk
+(`partition_offsets`, used by `skip_to_next_partition` in the range merger)
+stops at the first read error; the reader then marks the list incomplete and
+logs one error line. A skip past the last walked partition decodes forward
+instead of jumping to end of file, so the read error reaches the caller and no
+later partition is dropped. The token-summary walk logs the same condition; a
+seek already decodes forward from an earlier sample.
+
+A read that probes several SSTables prepares its key once as a
+`reader::PointKey`. The key's Murmur3 filter hash and its byte-comparable
+encoding depend only on the key, so each is computed at most once per read, on
+first use, and shared by every SSTable: `may_contain_point_key` (bloom filter,
+then key bounds) and `read_admitted_partition` /
+`read_admitted_partition_from` (partition index walk and hash-byte check, with
+no second bloom probe). `may_contain_key`, `get_partition*` and
+`PartitionIndex::lookup` keep their behaviour and are now thin wrappers. The
+bloom filter only prunes, so skipping the second probe cannot change a result.
+
+The data decoder reads a partition as many small `read_exact_at` calls (lengths,
+flags, varints). A point read's data source now resolves the first chunk it
+touches once and holds it until the read returns, the same operation-scoped
+hold `read_exact_slice` already used; later small reads inside that chunk borrow
+it with no cache lookup and no extra reference count. A partition that spills
+into further chunks resolves those per read, as before. Scans and iterators do
+not hold a chunk. The hold lasts for one `get_partition*` call, so it does not
+change what the caches admit or evict beyond that call.
+
 ## Native data cache (2026-12-05)
 
 The shared data cache uses lazily mapped reusable arenas, bounded sampled-LRU
@@ -447,3 +518,29 @@ change or forced 2 MiB point-read/decompression is introduced. Metrics expose
 used_bytes and metadata_bytes alongside mapped_bytes. Local Criterion measures
 directory hits; database throughput and Linux huge-page realization require live
 validation of this candidate.
+
+## Resident-first compaction input
+
+**Resident-first compaction cursor** — `compaction_scan_iter` borrows verified
+  native-arena or legacy shared chunks without copying their payload or changing
+  their eviction age. A miss lazily opens the same generation's bounded direct
+  source, validates/decompresses into reusable cursor-owned buffers, and does not
+  admit scan data into the shared cache. Deferred value spans use this cursor too.
+  Requested decoder/writer spans still copy through the existing `ReadAt` API.
+
+
+## Immutable generation extent and verification contracts
+
+Data and partition-index extents are established when opening a sealed SSTable and reused by lookup adapters. File descriptor acquisition and remote rehydration remain the backing reader's responsibility. Growing raw files use the existing dynamic `FileReadAt` contract.
+
+Independent integrity verification uses a forward physical stream and task-private decoding state. Digest calculation covers every raw byte once, including skipped payloads and the final tail; chunk CRC and enabled framing/full-decoding checks operate on the same stream. Bounded logical replay handles legacy parser probes without a physical reread. Digest failures retain precedence over parse or cancellation failures, so a failed parse still drains the raw tail for the digest check.
+
+A successful receipt has private fields, borrows the exact reader and reports verified counts. A publisher must match its owner and discharge any writer-delegated partition count. Full decoding counts clustered rows; framing counts static and clustered rows according to the existing parser. Scratch is per attempt and reused across chunks, never a whole-file materialization or a shared mutable row payload.
+
+The receipt also reports `raw_bytes()`, the stored bytes the forward stream read from the backing file, which equals the file length for a completed pass. The storage engine exports it as read I/O per purpose.
+
+Compaction cache peeks export separate relaxed-atomic hit/miss counters and
+logical resident bytes. They do not inflate foreground cache-hit totals. These
+are logical chunk observations, not physical device reads or compressed bytes.
+
+The sequential scan cursor keeps the previous verified chunk beside the current one (2026-12-12), so a one-chunk step back is a buffer swap. `ScanReadStats` reports what a `ReadAheadReader` fetched from its file by cause (whole windows, reads around the window, discarded prefetches); a one-pass scan fetches each stored byte about once.

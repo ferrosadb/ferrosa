@@ -164,6 +164,13 @@ fn ledger_row() -> Row {
 /// Write the ledger row and flush it, so the partition lives only in an
 /// SSTable (as the evicted generation did on node1).
 fn seed(storage: &StorageEngine) {
+    // Warming would load the flushed chunks into memory before install, and
+    // `make_unreadable` damages only the file: the "unreadable" replica would
+    // then answer from cache. Keep the generation cold so every read of it
+    // goes to the damaged `Data.db`, as node1's did.
+    storage
+        .set_sstable_warm_enabled(&table_id(), false)
+        .unwrap();
     storage
         .write(&table_id(), &ledger_key(), Arc::new(ledger_row()), WRITE_TS)
         .unwrap();

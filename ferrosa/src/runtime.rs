@@ -10,16 +10,98 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Resolve a positive-`usize` runtime tunable from an env value, falling back to
-/// `default` when unset, unparseable, or non-positive.
+/// Resolve a positive-`usize` runtime tunable: `default` when unset, the value
+/// when it is a whole number of at least one, and an error naming `env_key`
+/// otherwise.
 ///
-/// Pure (the env read happens at the call site) so it is testable without racy
+/// A zero, negative or non-numeric value used to fall back to the default
+/// silently, so a typo left a node running with a thread count nobody chose.
+/// Pure (the lookup happens at the call site) so it is testable without racy
 /// `set_var` in parallel tests.
-fn resolve_positive_usize(env_val: Option<String>, default: usize) -> usize {
-    env_val
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|threads| *threads > 0)
-        .unwrap_or(default)
+fn resolve_positive_usize(
+    env_key: &str,
+    env_val: Option<String>,
+    default: usize,
+) -> Result<usize, String> {
+    let Some(raw) = env_val else {
+        return Ok(default);
+    };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!(
+            "{env_key} = {raw:?} is not a whole number of at least one"
+        )),
+    }
+}
+
+/// Worker-thread and blocking-pool sizes for every subsystem runtime.
+///
+/// Each value comes from its `FERROSA_*` environment variable, which the
+/// `[runtime]` section of `ferrosa.toml` pins at startup (TOML wins). Unset
+/// values keep the defaults below; a malformed one is an error naming its
+/// variable, so startup refuses it instead of running with a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    /// `FERROSA_RAFT_RUNTIME_THREADS`, default 8.
+    pub raft_threads: usize,
+    /// `FERROSA_DATA_RUNTIME_THREADS`, default 8.
+    pub data_threads: usize,
+    /// `FERROSA_CQL_RUNTIME_THREADS`, default 8.
+    pub cql_threads: usize,
+    /// `FERROSA_BACKGROUND_RUNTIME_THREADS`, default 2.
+    pub background_threads: usize,
+    /// `FERROSA_DATA_MAX_BLOCKING`, default `max(cores * 8, 8)`.
+    pub data_max_blocking: usize,
+    /// `FERROSA_CQL_MAX_BLOCKING`, default `max(cores * 2, 4)`.
+    pub cql_max_blocking: usize,
+    /// `FERROSA_BACKGROUND_MAX_BLOCKING`, default `max(cores * 2, 4)`.
+    pub background_max_blocking: usize,
+    /// `FERROSA_CQL_BLOCKING_KEEP_ALIVE_SECS`, default 10 s (tokio's own).
+    pub cql_blocking_keep_alive: Duration,
+}
+
+impl RuntimeConfig {
+    /// Resolve every runtime tunable through `lookup` (an env reader in
+    /// production, a map in tests). `cores` sizes the blocking-pool defaults.
+    pub fn resolve(lookup: impl Fn(&str) -> Option<String>, cores: usize) -> Result<Self, String> {
+        assert!(cores > 0, "detected core count must be at least one");
+        let get = |key: &str, default: usize| resolve_positive_usize(key, lookup(key), default);
+        // Explicit blocking-pool ceilings (t_88223ad0). Left unset, tokio
+        // defaults to 512 blocking threads per runtime; a full-table ALLOW
+        // FILTERING scan then admits hundreds of blocking producers that
+        // oversubscribe the cores and starve raft heartbeats into a CheckQuorum
+        // step-down. These ceilings are a cores-derived BACKSTOP; the tight
+        // per-scan CPU bound is the ferrosa-sched pool (cores - reserved),
+        // which scan producers route through (T0.3). The raft runtime is
+        // intentionally NOT capped — consensus must never be throttled.
+        //
+        // cql IS capped. CQL login offloads cost-12 bcrypt (~200 ms of pure
+        // CPU) to this pool via `connection.rs::authenticate_off_runtime`, so
+        // a burst of concurrent logins would otherwise admit up to 512
+        // CPU-bound threads that starve the very workers serving them.
+        Ok(Self {
+            raft_threads: get("FERROSA_RAFT_RUNTIME_THREADS", 8)?,
+            data_threads: get("FERROSA_DATA_RUNTIME_THREADS", 8)?,
+            cql_threads: get("FERROSA_CQL_RUNTIME_THREADS", 8)?,
+            background_threads: get("FERROSA_BACKGROUND_RUNTIME_THREADS", 2)?,
+            data_max_blocking: get("FERROSA_DATA_MAX_BLOCKING", (cores * 8).max(8))?,
+            cql_max_blocking: get("FERROSA_CQL_MAX_BLOCKING", (cores * 2).max(4))?,
+            background_max_blocking: get("FERROSA_BACKGROUND_MAX_BLOCKING", (cores * 2).max(4))?,
+            // Tokio's default is 10 s, so the default here is a no-op unless
+            // the knob is set — but it makes the reuse window tunable. A bursty
+            // blocking workload (CQL auth's bcrypt) reuses its threads across a
+            // shorter gap instead of re-creating them after every one.
+            cql_blocking_keep_alive: Duration::from_secs(get(
+                "FERROSA_CQL_BLOCKING_KEEP_ALIVE_SECS",
+                10,
+            )? as u64),
+        })
+    }
+
+    /// Resolve from the process environment and the detected core count.
+    pub fn from_env() -> Result<Self, String> {
+        Self::resolve(|key| std::env::var(key).ok(), detected_cores())
+    }
 }
 
 /// Detected CPU parallelism, falling back to a single core.
@@ -74,52 +156,11 @@ fn build_cql_runtime(
 }
 
 impl RuntimeManager {
-    /// Build all subsystem runtimes.
-    pub fn new() -> Self {
-        fn worker_threads(env_key: &str, default: usize) -> usize {
-            resolve_positive_usize(std::env::var(env_key).ok(), default)
-        }
-        fn max_blocking(env_key: &str, default: usize) -> usize {
-            resolve_positive_usize(std::env::var(env_key).ok(), default)
-        }
-
-        // Explicit blocking-pool ceilings (t_88223ad0). Left unset, tokio defaults
-        // to 512 blocking threads per runtime; a full-table ALLOW FILTERING scan
-        // then admits hundreds of blocking producers that oversubscribe the cores
-        // and starve raft heartbeats into a CheckQuorum step-down. These ceilings
-        // are a cores-derived BACKSTOP; the tight per-scan CPU bound is the
-        // ferrosa-sched pool (cores - reserved), which scan producers route
-        // through (T0.3). The raft runtime is intentionally NOT capped — consensus
-        // must never be throttled.
-        //
-        // cql IS capped now. It was left at the default on the grounds that
-        // "client handlers are not the scan-blocking offenders" — true for scans,
-        // but CQL login offloads cost-12 bcrypt (~200 ms of pure CPU) to this
-        // pool via `connection.rs::authenticate_off_runtime`, so a burst of
-        // concurrent logins would otherwise admit up to 512 CPU-bound threads
-        // that oversubscribe the cores and starve the very workers serving them.
-        let cores = detected_cores();
-        let data_max_blocking = (cores * 8).max(8);
-        let background_max_blocking = (cores * 2).max(4);
-        let cql_max_blocking = (cores * 2).max(4);
-
-        /// How long an idle CQL blocking-pool thread is kept before it exits.
-        ///
-        /// Tokio's default is 10 s, so the default here is a no-op unless the
-        /// knob is set — but it makes the reuse window tunable. A bursty blocking
-        /// workload (CQL auth's bcrypt) reuses its threads across a shorter gap
-        /// instead of re-creating them after every one.
-        fn cql_blocking_keep_alive() -> std::time::Duration {
-            let secs = resolve_positive_usize(
-                std::env::var("FERROSA_CQL_BLOCKING_KEEP_ALIVE_SECS").ok(),
-                10,
-            );
-            std::time::Duration::from_secs(secs as u64)
-        }
-
+    /// Build all subsystem runtimes from a resolved [`RuntimeConfig`].
+    pub fn new(config: &RuntimeConfig) -> Self {
         let raft = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(worker_threads("FERROSA_RAFT_RUNTIME_THREADS", 8))
+                .worker_threads(config.raft_threads)
                 .thread_name("raft-rt")
                 .enable_all()
                 .build()
@@ -128,8 +169,8 @@ impl RuntimeManager {
 
         let data = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(worker_threads("FERROSA_DATA_RUNTIME_THREADS", 8))
-                .max_blocking_threads(max_blocking("FERROSA_DATA_MAX_BLOCKING", data_max_blocking))
+                .worker_threads(config.data_threads)
+                .max_blocking_threads(config.data_max_blocking)
                 .thread_name("data-rt")
                 .enable_all()
                 .build()
@@ -137,18 +178,15 @@ impl RuntimeManager {
         );
 
         let cql = Arc::new(build_cql_runtime(
-            worker_threads("FERROSA_CQL_RUNTIME_THREADS", 8),
-            max_blocking("FERROSA_CQL_MAX_BLOCKING", cql_max_blocking),
-            cql_blocking_keep_alive(),
+            config.cql_threads,
+            config.cql_max_blocking,
+            config.cql_blocking_keep_alive,
         ));
 
         let background = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(worker_threads("FERROSA_BACKGROUND_RUNTIME_THREADS", 2))
-                .max_blocking_threads(max_blocking(
-                    "FERROSA_BACKGROUND_MAX_BLOCKING",
-                    background_max_blocking,
-                ))
+                .worker_threads(config.background_threads)
+                .max_blocking_threads(config.background_max_blocking)
                 .thread_name("background-rt")
                 .enable_all()
                 .build()
@@ -444,26 +482,66 @@ mod tests {
     }
 
     /// T0.2 (t_88223ad0): the runtime tunable parser prefers a valid env value
-    /// over the default and falls back safely on unset / non-positive /
-    /// unparseable input. Pure — no `set_var`, so no cross-test env races.
+    /// over the default, uses the default only when unset, and refuses a
+    /// zero, negative or non-numeric value with the variable named (it used
+    /// to fall back to the default silently). Pure — no `set_var`.
     #[test]
-    fn resolve_positive_usize_prefers_valid_env_over_default() {
-        assert_eq!(resolve_positive_usize(Some("16".into()), 8), 16);
-        assert_eq!(resolve_positive_usize(None, 8), 8, "unset uses default");
+    fn resolve_positive_usize_takes_a_valid_value_and_refuses_a_malformed_one() {
+        const KEY: &str = "FERROSA_CQL_RUNTIME_THREADS";
+        assert_eq!(resolve_positive_usize(KEY, Some("16".into()), 8), Ok(16));
+        assert_eq!(resolve_positive_usize(KEY, None, 8), Ok(8), "unset");
         assert_eq!(
-            resolve_positive_usize(Some("0".into()), 8),
-            8,
-            "non-positive falls back to default"
-        );
-        assert_eq!(
-            resolve_positive_usize(Some("garbage".into()), 8),
-            8,
-            "unparseable falls back to default"
-        );
-        assert_eq!(
-            resolve_positive_usize(Some("  4  ".into()), 8),
-            4,
+            resolve_positive_usize(KEY, Some("  4  ".into()), 8),
+            Ok(4),
             "surrounding whitespace is trimmed"
+        );
+        for bad in ["0", "-1", "garbage", "1.5", ""] {
+            let err = resolve_positive_usize(KEY, Some(bad.into()), 8).unwrap_err();
+            assert!(err.contains(KEY), "{bad:?}: {err}");
+        }
+    }
+
+    /// Every runtime variable is checked, not only the worker counts: a
+    /// malformed value anywhere fails the whole resolve with its name.
+    #[test]
+    fn runtime_config_refuses_a_malformed_value_in_any_variable() {
+        const KEYS: [&str; 8] = [
+            "FERROSA_RAFT_RUNTIME_THREADS",
+            "FERROSA_DATA_RUNTIME_THREADS",
+            "FERROSA_CQL_RUNTIME_THREADS",
+            "FERROSA_BACKGROUND_RUNTIME_THREADS",
+            "FERROSA_DATA_MAX_BLOCKING",
+            "FERROSA_CQL_MAX_BLOCKING",
+            "FERROSA_BACKGROUND_MAX_BLOCKING",
+            "FERROSA_CQL_BLOCKING_KEEP_ALIVE_SECS",
+        ];
+        for key in KEYS {
+            let err =
+                RuntimeConfig::resolve(|k| (k == key).then(|| "0".to_string()), 4).unwrap_err();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+        // Positive control: the same lookup with a valid value resolves.
+        for key in KEYS {
+            assert!(RuntimeConfig::resolve(|k| (k == key).then(|| "3".to_string()), 4).is_ok());
+        }
+    }
+
+    /// Unset variables keep today's defaults; this change sets none.
+    #[test]
+    fn runtime_config_defaults_are_unchanged() {
+        let config = RuntimeConfig::resolve(|_| None, 4).unwrap();
+        assert_eq!(
+            config,
+            RuntimeConfig {
+                raft_threads: 8,
+                data_threads: 8,
+                cql_threads: 8,
+                background_threads: 2,
+                data_max_blocking: 32,
+                cql_max_blocking: 8,
+                background_max_blocking: 8,
+                cql_blocking_keep_alive: Duration::from_secs(10),
+            }
         );
     }
 
@@ -471,10 +549,10 @@ mod tests {
     /// below their floors, so a small node still admits enough blocking I/O.
     #[test]
     fn blocking_ceilings_scale_with_cores_and_have_floors() {
-        // Mirrors the derivation in `new()`.
         for cores in [1usize, 2, 4, 8, 16] {
-            let data = (cores * 8).max(8);
-            let background = (cores * 2).max(4);
+            let config = RuntimeConfig::resolve(|_| None, cores).unwrap();
+            let data = config.data_max_blocking;
+            let background = config.background_max_blocking;
             assert!(data >= 8, "data ceiling floors at 8 (cores={cores})");
             assert!(
                 background >= 4,
@@ -509,21 +587,12 @@ mod tests {
     #[tokio::test]
     async fn dropping_manager_in_async_context_does_not_panic_after_leak() {
         // Keep the runtimes tiny — we only care about the drop behavior.
-        std::env::set_var("FERROSA_RAFT_RUNTIME_THREADS", "1");
-        std::env::set_var("FERROSA_DATA_RUNTIME_THREADS", "1");
-        std::env::set_var("FERROSA_CQL_RUNTIME_THREADS", "1");
-        std::env::set_var("FERROSA_BACKGROUND_RUNTIME_THREADS", "1");
-
-        let rm = RuntimeManager::new();
+        let config = RuntimeConfig::resolve(|_| Some("1".to_string()), 1).unwrap();
+        let rm = RuntimeManager::new(&config);
         rm.leak_for_process_lifetime();
         // Would panic in this async context if the leak did not keep a strong
         // ref alive; reaching the assertion means no panic occurred.
         drop(rm);
-
-        std::env::remove_var("FERROSA_RAFT_RUNTIME_THREADS");
-        std::env::remove_var("FERROSA_DATA_RUNTIME_THREADS");
-        std::env::remove_var("FERROSA_CQL_RUNTIME_THREADS");
-        std::env::remove_var("FERROSA_BACKGROUND_RUNTIME_THREADS");
     }
 
     /// The CQL blocking pool honors its ceiling. CQL login runs cost-12 bcrypt

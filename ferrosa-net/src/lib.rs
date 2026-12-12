@@ -6,6 +6,10 @@
 #![forbid(unsafe_code)]
 
 pub mod accord_messages;
+/// A counted in-memory data lane for `benches/` (feature `bench-support`).
+#[cfg(feature = "bench-support")]
+#[doc(hidden)]
+pub mod bench_support;
 pub mod codec;
 pub mod config;
 pub mod discovery;
@@ -25,6 +29,7 @@ pub mod skew;
 pub mod stream_router;
 pub mod task_pool;
 pub mod tls;
+pub mod tunables;
 
 #[cfg(test)]
 mod mem_net;

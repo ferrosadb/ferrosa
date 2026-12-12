@@ -62,6 +62,14 @@ same encode/decode without depending on this large crate.
 ## Concurrency model
 
 Each TCP connection gets its own Tokio task owning a `Framed<TcpStream, CqlCodec>`.
+The decoder keeps room in that `Framed`'s read buffer (`read_room.rs`): when it
+needs more bytes and less than `MIN_READ_ROOM` (8 KiB) is left it refills the
+room to `READ_CHUNK` (32 KiB). A request that arrives alone costs one socket
+read, and a pipelined burst is taken a chunk per read. The refill runs only when
+no complete frame is buffered, has no timer, and changes nothing that is
+decoded; the read buffer of one connection is at most `4 * F + 2 * READ_CHUNK`
+bytes, `F` being the largest frame the limits admit on the wire. Reading ahead
+admits nothing: a frame is decoded only when the connection polls for one.
 Hot paths are lock-free: schema reads via `ArcSwap::load()`, prepared-statement
 lookups via `moka` (W-TinyLFU), storage via `Arc<StorageEngine>`. `SharedState`
 holds the shared engine state (`Arc<SessionCore>` via `Deref`) plus the trackers,
@@ -73,6 +81,33 @@ a borrowed semaphore waiter wakes the connection in that case. There is no
 additional decoded-request queue. STARTUP `THROW_ON_OVERLOAD=1` (or `true`)
 opts into the previous immediate `Overloaded` response. The limit bounds
 concurrent dispatched requests, not total process memory or inline queries.
+
+Responses from dispatched requests are written in batches. When the connection
+loop takes a response from its channel it also encodes every response already
+queued behind it (at most `MAX_COALESCED_RESPONSES` = 64, with the write
+buffer flushed early at `MAX_COALESCED_RESPONSE_BYTES` = 64 KiB) and flushes
+once, so responses that are ready together share one socket write. It never
+waits for a response that is not queued: a lone response is flushed at once,
+and there is no timer. Each response keeps its own v5 segments, and bytes and
+order on the wire are those of separate sends. The loop reads no further
+request until the flush returns, so a client that stops reading still stops
+the reader. Pinned by `connection_write_coalescing_tests.rs`.
+
+The loop and its request handlers run on the same `cql` runtime. A handler
+that finishes wakes the loop into its worker's LIFO slot, so the loop used to
+run before the handlers queued behind it and wrote one response per socket
+write even for a pipelined burst (16 pipelined PREPAREs: 16 writes). When the
+channel is empty but other requests on the connection are still in flight, the
+loop now steps aside once (`COALESCE_YIELDS`, `[cql] write_batch_yields`,
+default 1): it requeues itself at the back of the worker's run queue, the
+queued handlers run, and their responses join the batch (the same burst: 1
+write). It is a requeue, not a timer. A request alone on its connection never
+steps aside. `0` restores the previous behaviour.
+
+`/metrics` exposes `ferrosa_cql_response_flushes_total`,
+`ferrosa_cql_responses_flushed_total` and
+`ferrosa_cql_response_steps_aside_total`; responses over flushes is the
+responses per socket write a run achieved.
 
 ## Data flow
 

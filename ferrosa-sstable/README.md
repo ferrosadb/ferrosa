@@ -21,6 +21,13 @@ resolution beyond the serialization header, or cluster routing.
 
 ## What's implemented
 
+- **Resident-first compaction cursor** — `compaction_scan_iter` borrows verified
+  native-arena or legacy shared chunks without copying their payload or changing
+  their eviction age. A miss lazily opens the same generation's bounded direct
+  source, validates/decompresses into reusable cursor-owned buffers, and does not
+  admit scan data into the shared cache. Deferred value spans use this cursor too.
+  Requested decoder/writer spans still copy through the existing `ReadAt` API.
+
 - **Payload ownership boundary** — cell decoding uses caller-owned
   `CellBytesMut` scratch and publishes immutable `CellBytes`. Deferred-value
   readers accept `CellReadBuffer`, retaining the same corrupt-length checks for
@@ -35,7 +42,9 @@ resolution beyond the serialization header, or cluster routing.
   reopens the finished table and checks the partition count.
 - **BTI read** — `SSTableReader` opens a table from component handles and serves
   point lookups (`get_partition`, `get_partition_limited_rows`,
-  `get_clustering_row`), bloom/bounds pre-checks (`may_contain_key`), and
+  `get_clustering_row`), bloom/bounds pre-checks (`may_contain_key`), the
+  prepared-key forms that hash and encode a key once for a multi-SSTable read
+  (`PointKey`, `may_contain_point_key`, `read_admitted_partition`), and
   streaming iteration in token order (`partitions_iter` → `PartitionIter`) with
   token-seek (`seek_to_token`) and projection variants. `Partition.rows` is
   `Vec<Arc<Row>>`: rows are shared, not copied, between the reader, the
@@ -85,6 +94,15 @@ resolution beyond the serialization header, or cluster routing.
 - **Trie index** — on-disk trie walker + builder (`trie/`) backing the partition
   index (Partitions.db) and the row index (Rows.db) for wide clustered
   partitions.
+- **Resident-only reads** — under `ferrosa_common::read_scope`, `FileReadAt`
+  serves memory-held index buffers and refuses file-backed reads (`file_io`)
+  and mapped indexes (`index_mapped`); a data chunk absent from the resident
+  cache refuses (`chunk_not_resident`) before any device read, and each
+  distinct chunk resolved is charged to the read's budget. Index components
+  opened under their staged name (`{gen}-Partitions.db.{pid}.tmp`, the reader
+  flush and compaction publish) are memory-held like any other; before this
+  they were opened as plain files, so lookups through a freshly flushed reader
+  did positional file reads until the reader was reopened.
 - **Compression** — `Compression::{None, Lz4, Zstd { level }}` with per-chunk
   CRC32 validation on read. `compress_bound(len)` / `compress_into(src, dst)`
   (T-036) compress into a caller-owned buffer instead of returning a fresh
@@ -235,6 +253,68 @@ cache or a counter cache, and does not add a BTI key cache or index summary.
 native mapped bytes, resident payload capacity, hits/misses, loads/bytes loaded, evictions and
 admission refusals. These differ from the local S3 disk-cache metrics.
 
+#### Chunk-load coalescing (t_2aa63e9e)
+
+A miss goes through a per-reader flight table (`resident_cache/flight.rs`):
+one load per chunk at a time (**single-flight**, always on). Concurrent misses
+on the same chunk wait for the leader's load and get its bytes, or its error,
+never empty data. A leader that unwinds abandons its flight, and one follower
+takes over. The table mutex covers only the map; a flight's mutex and condvar
+exist only once a follower arrives, so an uncontended miss allocates nothing
+extra. No lock is held across the device read.
+
+Optional, configured once per process (TOML `[storage]`, bridged to env):
+
+| Key | Meaning | Default |
+|---|---|---|
+| `read_coalesce_max_waiters` | callers per in-flight load; more read uncached, counted (`waiter_overflows_total`) and logged at the edges | `1024` |
+| `read_coalesce_max_span_bytes` | largest merged read of adjacent misses (`0`: merging off) | `0` |
+| `read_coalesce_max_gap_bytes` | unrequested bytes a merged read may cover; they are published, not refetched; ≤ span | `0` |
+| `read_coalesce_window_micros` | how long a leading miss waits for neighbours to join (≤ 10 ms) | `0` |
+| `read_ahead_chunks` | chunks after a miss loaded in the same read, published unread | `0` |
+
+Merging is off by default because it measured slower: with 16 concurrent
+misses on adjacent 16 KiB chunks and a 200 µs device on the Mac, a 256 KiB span
+cut device reads per burst from 16 to 13.2 but raised p99 from 409 µs to
+978 µs, because one leader decodes and publishes the whole run while unmerged
+readers fill in parallel.
+
+New counters: `device_reads`, `coalesced_waits`, `merged_reads`,
+`merged_chunks`, `read_ahead_chunks`, `waiter_overflows`, `duplicate_loads`
+(and bytes), `used_loaded_bytes`, `unused_dropped_bytes`, `load_seconds`, all
+`ferrosa_sstable_data_cache_*_total`. Tests: `resident_cache::chunks::coalesce_tests`
+(including a proptest against a reference read), the `loom` model
+`tests/coalesce_loom.rs` (`--release --features test-support,loom`), and
+`reader::tests::merged_chunk_reads_decode_each_chunk_exactly_and_isolate_a_corrupt_one`.
+Bench: `benches/chunk_cache.rs` (`concurrent_misses`, allocations per op).
+
+#### Warming new SSTables (t_2aa63e9e step 4)
+
+`SSTableReader::warm_resident_cache(&WarmConfig)` loads a new file's data
+chunks into the resident cache before it serves reads. Flush and compaction
+write with `O_DIRECT`, so a new file is in no cache and, without warming,
+every first read of it misses to the device. Warming reads 1 MiB runs through
+the flight table (a concurrent read of the same chunk waits for it, never
+reads twice), publishes them speculative, caps its rate, and pauses whenever a
+foreground miss is loading anywhere in the process.
+
+| Key (TOML `[storage]`) | Env | Meaning | Default |
+|---|---|---|---|
+| `sstable_warm_enabled` | `FERROSA_SSTABLE_WARM` | warm new flushed/compacted SSTables before publication | `true` |
+| `sstable_warm_rate_mb_s` | `FERROSA_SSTABLE_WARM_RATE_MB_S` | decoded MB/s cap, `1..=100000` | `400` |
+| `sstable_warm_max_bytes` | `FERROSA_SSTABLE_WARM_MAX_BYTES` | larger SSTables are not warmed (counted) | `4294967296` |
+| `sstable_warm_max_millis` | `FERROSA_SSTABLE_WARM_MAX_MILLIS` | longest one warm may delay publication, `1..=600000` | `10000` |
+
+A file larger than the cache's free room is skipped, so warming never evicts.
+Counters: `warmed_chunks_total`, `warm_skipped_total`, `warm_incomplete_total`
+(`ferrosa_sstable_data_cache_*`). Why warming and not read-ahead: on the
+Linux lab host (NVMe, page cache bypassed, 14 × 128 MiB files, uniform 16 KiB
+reads at 20k/s), point reads left the set 92.6% resident after 15 s with miss
+p99 418 µs; read-ahead of 1–15 chunks raised miss p99 to 1.3–2.5 ms and read
+0.4–2.1 GiB that was never used; background warming at 200 MB/s reached 100%
+in 9.4 s with miss p99 466 µs. Harness: `examples/read_ahead_eval.rs`. Tests:
+`coalesce_tests::warming_*`.
+
 Explicit legacy `FERROSA_SSTABLE_CHUNK_CACHE_ENTRIES` or
 `FERROSA_SSTABLE_CHUNK_CACHE_BYTES` retain the per-reader direct-mapped policy
 unless `FERROSA_STORAGE_CACHE_BYTES` is also set. Legacy defaults are 128 entries
@@ -260,7 +340,12 @@ local evidence does not establish an end-to-end throughput improvement.
   flows to every `DataReader`/`SSTableWriter` uniformly (a per-SSTable format
   switch), and is **persisted** in Statistics.db (a trailing byte after the
   `max_timestamp` Ferrosa extension; a Cassandra header lacks it → `false`), so a
-  complex SSTable round-trips across reopen (`verify_output` included). Still
+  complex SSTable round-trips across reopen (`verify_output` included). The
+  writer also appends its observed **write-time bounds**
+  (`statistics::WriteTimeBounds`: largest timestamp written, and whether any
+  partition deletion, row deletion or static row was written) as a trailer
+  after that byte; `SSTableReader::write_time_bounds()` returns `None` for a
+  file without it, and point reads in `ferrosa-storage` skip SSTables by it. Still
   deferred: **tuple** complex columns; the engine setting it `true` on flush
   (D-write emits per-element cells); and deriving `true` when importing a
   Cassandra *BTI* SSTable with collections via `SSTableReader` (its header has no
@@ -300,7 +385,10 @@ and (by default) self-verifies.
 **Read path**: `get_partition` checks the bloom filter, walks the partition trie
 to a Data.db offset, then decodes the partition (decompressing chunks through a
 bounded immutable chunk cache when compressed). Streaming reads walk Data.db directly with
-constant per-partition memory.
+constant per-partition memory. The reader measures the immutable Data.db once,
+when it opens; point reads, scans and clustering reads all use that length and
+never measure the file again, so a file cut short afterwards fails the read
+instead of ending it early (`specs/overview.md`, "Point-read probe cost").
 
 ## Legacy nanosecond timestamps (t_cf637b6e)
 
@@ -768,3 +856,23 @@ mapping limit, or bounded positional reads. A reader retained in the recovery
 pool keeps that policy when reused by queries. Ordinary query opens retain the
 small-index buffer policy above. Bloom/compression/checksum metadata retain their
 existing representations; this does not claim constant memory for all metadata.
+
+## Immutable extents and independent verification
+
+SSTable readers capture the generation's data and partition-index lengths once. Point-read adapters reuse those logical extents, including after local-file rehydration; generic `FileReadAt` length queries retain their dynamic behavior.
+
+`SSTableReader::verify_integrity` hashes independently read stored bytes while validating chunk checksums and framing or full row decoding. It bypasses shared chunk caches, traverses skipped bytes, reuses chunk scratch, and retains at most 19 bytes of parser lookbehind in addition to the current decoded chunk. Supported chunk sizes remain bounded by the writer's working-unit limit and codec output bound. Successful validation returns a private-constructor receipt borrowed from the exact reader; it cannot outlive that owner. Explicit legacy digest-only APIs remain available.
+
+File-backed writers can use `finish_for_publication` to delegate their enabled partition-count check to the publisher's mandatory independent pass. The output retains that required count. Standalone finish methods keep their existing immediate check. `map_readers` moves parsed metadata and caches when the caller preserves component bytes, such as a controlled rename; it does not validate different replacement data.
+
+The receipt also reports `raw_bytes()`, the stored `Data.db` bytes the pass read from the backing file. A completed pass reads each stored byte once, so the value equals the file length; the storage engine reports it as read I/O per purpose (`ferrosa_storage_sstable_read_pass_bytes_total`).
+
+A sequential scan cursor (`PartitionIter` over a scan source) holds two verified chunks: the current one and the one before it. A consumer that reads a row's metadata ahead of its values, as the compaction merge does, steps back one chunk whenever the metadata ends in the next chunk; that step is a buffer swap, not a second read and decompression. `ReadAheadReader::read_stats` (`ScanReadStats`: `window_bytes`, `sparse_bytes`, `discarded_prefetch_bytes`) and `FileReadAt::scan_read_stats` report what a scan reader fetched from its file, and `SSTableReader::data_source_file` gives a caller access to that accounting.
+
+Compaction cache peeks export separate relaxed-atomic hit/miss counters and
+logical resident bytes. They do not inflate foreground cache-hit totals. These
+are logical chunk observations, not physical device reads or compressed bytes.
+
+## Index buffer and mapping ceilings
+
+`FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES` (default 16 MiB; TOML `[storage] index_buffer_max_bytes`) is the largest index component loaded once into a shared heap buffer. `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES` (default half of effective memory; TOML `[storage] index_mmap_max_bytes`) is the largest served from a whole-file map. A value that is set but not a whole number of bytes is an error naming the variable: `io::validate_index_env` reports it at startup and an index open returns it as `InvalidData`. It is never replaced by the default.

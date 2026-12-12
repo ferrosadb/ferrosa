@@ -36,6 +36,12 @@ here — it lives in `ferrosa-cql` / `ferrosa-row-bridge`.
   including the deliberate tail sign-extension bug).
 - **Keys** — `PartitionKey` (raw bytes) and `DecoratedKey` (key + cached token,
   ordered by token then key bytes, with `filter_hash` for Bloom double-hashing).
+  The key bytes are immutable and shared on a `CellBytes` owner, so cloning a
+  key (memtable index and partition, read results, replica fan-out) bumps a
+  reference count and never copies; `PartitionKey::new(Vec)` adopts the
+  vector's buffer and `From<&[u8]>` copies once, inline for keys up to 32
+  bytes. Hash, Eq/Ord and Debug are byte-identical to the former `Vec<u8>`
+  form, pinned by goldens (t_7a1e2cc3).
 - **Storage cell** — `CellValue` with live / expiring / tombstone constructors
   and `is_live`/`is_tombstone`/`is_expiring`; sentinels `NO_TIMESTAMP`,
   `NO_TTL`, `NO_DELETION_TIME`.
@@ -375,5 +381,44 @@ bound. Exhaustion returns an error without changing the original sequence. Its
 zero-allocation guarantee requires payload handles whose Clone does not allocate.
 This is a memtable prerequisite, not an integrated memtable replacement.
 
+`read_scope` marks a read that must not wait. `resident_only(budget, read)`
+runs a synchronous read on the calling thread with a thread-local scope set.
+Code that would open a file, read a device, wait on a held lock or fetch from
+object storage calls `gate(reason)` (or `refuse(reason)`) first: inside a scope
+that records the first `ReadRefusal` and returns a `WouldBlock` I/O error that
+unwinds the read; outside a scope it is a no-op. `charge_chunk`,
+`charge_sstable` and `check_memtable_rows` bound the work (`ReadBudget`,
+default 8 chunks, 32 SSTables, 1,024 memtable rows). The caller decides from
+the scope's refusal, not from the returned error. `assert_may_block(site)` sits
+at blocking primitives: reached inside a scope it counts
+(`violations_total()`), logs once, and panics in debug and test builds, because
+it means a gate is missing. A refusal is not an SSTable fault; callers that
+blame SSTables for read errors must check `refused()` first.
+
 Allocation-probe unit tests serialize their process-global counter fixtures;
 production allocation recording remains atomic and gains no mutex.
+
+## Tunables
+
+`tunable.rs` is the strict parser every operator tunable uses: `parse_num`,
+`parse_num_in`, `parse_bool`, the pure `resolve_*` forms and the `read_*` forms
+that read the environment. Unset or blank takes the default; a value that is
+set but malformed or out of range is an `Err` naming the variable, and `or_die`
+turns it into a panic for code with no `Result`. `ReadBudget::configured()`
+reads the inline-read budget once (`FERROSA_READ_INLINE_MAX_CHUNKS`,
+`_MAX_SSTABLES`, `_MAX_MEMTABLE_ROWS`; TOML `[storage] inline_read_max_chunks`,
+`inline_read_max_sstables`, `inline_read_max_memtable_rows`; defaults 8, 32,
+1024) and `read_scope::validate_env` checks them with `FERROSA_READ_INLINE`
+(TOML `[storage] inline_read_enabled`, default true) at startup.
+
+`ReadRefusal::needs_io()` splits refusals into I/O (chunk not resident, file
+not open, index not mapped, ...) and CPU (`MemtableBusy`, `BudgetExceeded`)
+so the coordinator can hand them to separate pools. `ReadPools::configured()`
+reads their sizes (`FERROSA_READ_IO_POOL_THREADS`, default 32;
+`FERROSA_READ_CPU_POOL_THREADS`, default cores and at least 2; `1..=1024`;
+TOML `[storage] read_io_pool_threads`, `read_cpu_pool_threads`), checked by
+`validate_env`. `resident_only_off_worker()` is the scope a CPU-pool read runs
+under: still resident-only, but with no budget and allowed to wait for
+memtable locks (`waits_for_locks()`). `TaskPool` blocking stats now include
+`wait_nanos_total` and `wait_nanos_max` (cancelled waits included), exported as
+`ferrosa_blocking_pool_wait_seconds_total` / `_max`.

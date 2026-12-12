@@ -49,6 +49,17 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
 - **Frame codec** (`frame.rs`) — `tokio_util::codec` `Framed` decoder/encoder for
   the 9-byte CQL header + body, opcode table, LZ4/Snappy body compression, and a
   custom `STREAMING_FLAG` (bit 0x10) for SUBSCRIBE response frames.
+  **Read buffer refill (2026-12-10, `read_room.rs`).** `Framed` tops its read
+  buffer up to one byte of room only, and every decoded frame takes its bytes
+  out of that room, so over each 8 KiB a request was split across two reads and
+  a burst was taken 8 KiB at a time. The decoder now refills the room to 32 KiB
+  when it needs more bytes and less than 8 KiB is left. Reads that returned
+  bytes on loopback, v4 and v5 alike, before and after: 64 requests of 1 KiB
+  written at once 10 -> 3; the same one at a time 73 -> 64
+  (`read_buffering_tests.rs`, which also decodes every stream in pieces and
+  whole and compares; `benches/read_buffering_bench.rs`). A request that arrives
+  alone never cost a header read plus a body read. A connection that has
+  decoded a frame holds a 32 KiB read buffer where it held 8 KiB.
   On a v5 connection the envelope is additionally wrapped in the modern frame
   format (3-byte length/flag header + CRC24, payload, CRC32).
   Auth-enabled connections switch at the `AUTHENTICATE` response boundary, so
@@ -369,6 +380,24 @@ in-crate callers see no behavioural change. The rule: **there is exactly one row
 encoder, and it lives in `ferrosa-row-bridge`** — a divergent copy is the top
 SQL-front-end FMEA risk.
 
+## Error size and the wire contract
+
+Every `Result` on the request path is at least as large as its error and is
+moved through async state machines per request, so `CqlError` is kept small:
+variants whose payload is larger than a `String` (`DdlProposalNotAgreed`,
+`WriteTimeout`, `AlreadyExists`, `TransactionFenceClosed`) carry it boxed
+(`*Info` structs, built with `CqlError::write_timeout(..)` and friends), and
+`RowDecodeError` is itself one pointer. `CqlError` is 32 bytes (was 104);
+`cql_error_is_small` pins it, and the workspace `clippy.toml`
+`large-error-threshold` (65) stops any returned error from growing past the
+largest hot-path type. The target is 16 bytes (a boxed newtype); see forge task
+t_6e068600 for the call-site census.
+
+The code, message and trailer each variant puts on the wire are pinned by
+`tests/error_wire_golden.rs`, including the mappings from `SchemaError`,
+`ferrosa_common::Error` and `ClusterError`. Never regenerate those expected
+bytes to make a refactor pass.
+
 ## USING TIMESTAMP range (t_cf637b6e)
 
 `USING TIMESTAMP` (INSERT, UPDATE, DELETE, BATCH) at or above 1e18 is refused
@@ -459,6 +488,34 @@ which is false: no peer was lost. If formation does not finish within the bound
 the client gets a `ServerError` naming formation, saying the DDL was not applied
 and should be retried. "peer lost" is now only the answer for `Unavailable`, a
 pair whose peer is gone. Test: `router::tests::forming_ddl_tests`.
+
+### Per-request task size and allocation bench (t_7cba4b23)
+
+`spawned_request_task_stays_small` (`request_task_size_tests.rs`) bounds the
+future spawned per request at 6144 B (13984 B before, 5320 B now). Schema,
+role and function statements route through `route_schema_statement`, boxed;
+serial reads, LWTs, `route_transactional`, QUERY, BATCH and EXECUTE's
+general-router fallback are boxed too, so the prepared fast paths size the
+task. `router/tests/future_size_tests.rs` reports the router arm sizes.
+`benches/request_path_alloc.rs` drives prepared INSERT and SELECT through a
+real connection over an in-memory pipe (`test_util::serve_connection`) and
+prints allocations, bytes and peak live bytes per op from a counting
+allocator, plus criterion times:
+
+```bash
+cargo bench -p ferrosa-cql --bench request_path_alloc
+```
+
+A request's partition key is decoded from the frame once and never copied
+after that (t_7a1e2cc3). EXECUTE hands the prepared fast paths its bind values
+to take (`route_prepared_insert_fast_taking`,
+`route_prepared_select_fast_cached_taking`; a `None` return leaves them for
+the general path), so a blob bind moves from the decoded value into the term,
+the `CqlValue` and the key (`bridge::term_into_cql_value`,
+`bridge::build_decorated_key_owned`); the raw read writers borrow the key's
+components. `tests/partition_key_alloc.rs` counts allocations of exactly the
+key's length per request: 1 (the decode) for a new-partition write, an
+overwrite and a read, where it was 5, 3 and 6.
 
 ## Specs
 
@@ -588,3 +645,17 @@ A no-LIMIT `fts_score()` query materializes the complete scored match set;
 key-only no-LIMIT queries keep the bounded streaming path. `fts_score()` is
 rejected without an `fts_match` predicate. The parser does not accept
 `SELECT *, fts_score(...)`; project columns explicitly.
+
+## Socket tunables
+
+`tunables.rs` resolves the client-socket numbers once from the environment.
+The server TOML sets them under `[cql]`, and a value that is set but malformed
+aborts startup naming the variable (`tunables::validate_env`).
+
+| TOML key | Environment variable | Default | Controls |
+|---|---|---|---|
+| `write_batch_max_responses` | `FERROSA_CQL_WRITE_BATCH_MAX_RESPONSES` | 64 | responses per socket write (`1..=4096`) |
+| `write_batch_max_bytes` | `FERROSA_CQL_WRITE_BATCH_MAX_BYTES` | 65536 | bytes buffered before a write (`1024..=67108864`) |
+| `write_batch_yields` | `FERROSA_CQL_WRITE_BATCH_YIELDS` | 1 | times a response batch lets its worker's queued handlers run before flushing, while other requests on the connection are in flight; `0` flushes as soon as the channel is empty (`0..=64`) |
+| `read_chunk_bytes` | `FERROSA_CQL_READ_CHUNK_BYTES` | 32768 | room a read buffer is refilled to (`1024..=16777216`) |
+| `min_read_room_bytes` | `FERROSA_CQL_MIN_READ_ROOM_BYTES` | a quarter of the chunk | least room offered to a read (at most the chunk) |

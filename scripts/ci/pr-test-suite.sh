@@ -1,22 +1,42 @@
 #!/usr/bin/env bash
 # The PR test suite in one place: what CI compiles, and which of those tests
-# each PR runs. ci.yml's `Tests (shard N/3)` jobs call it:
+# each PR runs. ci.yml's `Tests (shard N/3)` jobs call it, each with its N:
 #
-#   list-main <out.json>     shard 1: the whole selection, unpartitioned
-#   run-main <N>             run shard N of 3 of that selection
-#   list-harness <out.json>  shard 1: the real-process harnesses
-#   run-harness              shard 1: run them, alone on the machine
+#   list <N> <dir>         compile shard N's test binaries (with --timings) and
+#                          write its lists: expected-{main,harness,oracle}-N.json
+#   run-main <N>           run shard N's tests
+#   run-harness <N>        run its real-process harnesses, alone on the machine
+#   run-oracle <N>         run the differential oracle against real PostgreSQL
+#   export-bins <N> <list.json> <dir> <binary-id>...
+#                          copy the named binaries this shard built (per its
+#                          `list` output) into <dir>
+#                          for a later job (the live-cluster tests)
+#   report <N> <out>       shard N's line coverage, lcov to <out>
 #
-# Each shard compiles the selection itself (the dependency cache makes that
-# mostly a link) and runs its third. Building once and shipping a nextest
-# archive was measured and rejected: the archive of this selection is 14.8 GB
-# zstd (85 GB unpacked, 339 statically linked binaries), 9.2 GB with
-# dependency debuginfo off, and took 3m18s to write on 16 cores; moving it to
-# three runners cost more than the compile it saved (specs/ci-speed, D11).
+# Every command builds and runs INSTRUMENTED (cargo llvm-cov show-env), so the
+# tests run once and the same run measures coverage: no second, instrumented
+# copy of the shards compiles the selection again and reruns every test. The
+# `Coverage` job merges the three lcov files and applies the floor
+# (scripts/ci/coverage-gate.py). The harnesses and the oracle run instrumented
+# too, so what they exercise counts.
 #
-# The shards' JUnit reports and shard 1's lists go to the `Tests` job, where
-# scripts/ci/check-test-shards.py fails unless the shards ran exactly the
-# unpartitioned selection, each test once.
+# The shards are partitioned by test BINARY, not by test: each shard compiles
+# and runs only its own binaries, so every test binary is built once per run.
+# scripts/ci/test-shards.json assigns each one to a shard and
+# scripts/ci/plan-test-shards.py checks and regenerates it. Every shard selects
+# with `--workspace --all-features` plus its target flags (`--lib --bins`,
+# `--test NAME`), so cargo resolves features over the whole workspace and builds
+# each unit exactly as the full build does; a `-p` subset would resolve features
+# over the subset and build different artifacts.
+#
+# Building once and shipping a nextest archive was measured and rejected: the
+# archive of this selection is 14.8 GB zstd (85 GB unpacked, 339 statically
+# linked binaries), 9.2 GB with dependency debuginfo off, and took 3m18s to
+# write on 16 cores (specs/ci-speed, D11).
+#
+# The shards' JUnit reports and lists go to the `Tests` job, where
+# scripts/ci/check-test-shards.py fails unless the shards' lists add up to the
+# whole selection, each binary in one shard, and each listed test ran once.
 #
 # Contract tests that read this file: tests/ci/test_ci_build_once.py,
 # tests/ci/test_ignored_test_partition.py, tests/ci/test_cluster_data_loss_workflow.py,
@@ -26,8 +46,9 @@ set -euo pipefail
 
 SHARDS=3
 
-# What CI compiles. Every --all-features --workspace test lane uses this set.
-SELECTION=(--all-features --workspace --lib --tests --exclude ferrosa-jepsen --exclude ferrosa-loadgen)
+# What CI compiles. Every --all-features --workspace test lane uses this set;
+# the shard plan adds the targets (scripts/ci/plan-test-shards.py targets N).
+SELECTION=(--all-features --workspace --exclude ferrosa-jepsen --exclude ferrosa-loadgen)
 
 # The trailing `--skip <fuzz prop>` flags exclude the file-IO-heavy
 # repair fuzz harness (ferrosa-storage `fuzz-fileio` feature, on under
@@ -170,30 +191,91 @@ SKIPS=(
 # filterset selects these binaries and nothing else.
 HARNESS_FILTER='package(ferrosa) and (binary(commit_guarantee_replica_process) or binary(data_center_process) or binary(data_dir_lock_process) or binary(drop_table_replica_process) or binary(formation_late_node_first_ddl_process) or binary(jsonb_first_class_cluster_process) or binary(pg_advisory_cluster_process) or binary(pg_public_keyspace_rf_process) or binary(pg_select_cluster_read_process) or binary(pg_txn_value_process) or binary(raft_repair_process) or binary(role_replay_failure_process) or binary(sentry_dsn_startup_process))'
 
+# The differential oracle compares the PostgreSQL front end with a real
+# PostgreSQL in a container (FERROSA_TEST_CONTAINERS). The main run skips it
+# (`--skip differential_oracle`); the shard that builds it runs it here.
+ORACLE_FILTER='package(ferrosa-postgres) and binary(differential_oracle)'
+
 usage() {
-  sed -n '2,9p' "$0" >&2
+  sed -n '2,21p' "$0" >&2
   exit 2
 }
 
-[ $# -ge 1 ] || usage
+[ $# -ge 2 ] || usage
 command=$1
-shift
+shard=$2
+shift 2
+[[ "$shard" =~ ^[0-9]+$ ]] && [ "$shard" -ge 1 ] && [ "$shard" -le "$SHARDS" ] || usage
+mapfile -t TARGETS < <(python3 scripts/ci/plan-test-shards.py targets "$shard")
+[ "${#TARGETS[@]}" -gt 0 ] || { echo "::error::shard $shard has no targets" >&2; exit 1; }
+# One instrumented build for every command below: show-env exports the
+# instrumentation RUSTFLAGS and LLVM_PROFILE_FILE, and leaves the target dir
+# where the nextest JUnit paths expect it.
+eval "$(cargo llvm-cov show-env --export-prefix)"
+
 case "$command" in
-  list-main)
+  list)
     [ $# -eq 1 ] || usage
-    cargo nextest list "${SELECTION[@]}" --message-format json -E "$MAIN_FILTER" -- "${SKIPS[@]}" > "$1"
+    mkdir -p "$1"
+    # The first list compiles the shard; the other two reuse that build.
+    # --timings writes target/cargo-timings/cargo-timing.html: measured compile
+    # seconds per binary, which plan-test-shards.py rebalances from.
+    cargo nextest list "${SELECTION[@]}" "${TARGETS[@]}" --timings --message-format json -E "$MAIN_FILTER" -- "${SKIPS[@]}" > "$1/expected-main-$shard.json"
+    cp "${CARGO_TARGET_DIR:-target}/cargo-timings/cargo-timing.html" "$1/cargo-timing-$shard.html"
+    cargo nextest list "${SELECTION[@]}" "${TARGETS[@]}" --message-format json -E "$HARNESS_FILTER" > "$1/expected-harness-$shard.json"
+    cargo nextest list "${SELECTION[@]}" "${TARGETS[@]}" --message-format json -E "$ORACLE_FILTER" > "$1/expected-oracle-$shard.json"
     ;;
   run-main)
-    [ $# -eq 1 ] && [ "$1" -ge 1 ] && [ "$1" -le "$SHARDS" ] || usage
-    cargo nextest run "${SELECTION[@]}" --profile ci --partition "hash:$1/$SHARDS" -E "$MAIN_FILTER" -- "${SKIPS[@]}"
-    ;;
-  list-harness)
-    [ $# -eq 1 ] || usage
-    cargo nextest list "${SELECTION[@]}" --message-format json -E "$HARNESS_FILTER" > "$1"
+    [ $# -eq 0 ] || usage
+    cargo nextest run "${SELECTION[@]}" "${TARGETS[@]}" --profile ci -E "$MAIN_FILTER" -- "${SKIPS[@]}"
     ;;
   run-harness)
+    # Only the shard that builds package `ferrosa`'s tests has harnesses; the
+    # others select none, say so, and `Tests` checks the lists add up.
     [ $# -eq 0 ] || usage
-    cargo nextest run "${SELECTION[@]}" --profile ci-harness -E "$HARNESS_FILTER"
+    cargo nextest run "${SELECTION[@]}" "${TARGETS[@]}" --profile ci-harness --no-tests=warn -E "$HARNESS_FILTER"
+    ;;
+  run-oracle)
+    [ $# -eq 0 ] || usage
+    owner=$(python3 scripts/ci/plan-test-shards.py owner differential_oracle)
+    if [ "$owner" != "$shard" ]; then
+      echo "differential_oracle is built and run by shard $owner, not shard $shard"
+      exit 0
+    fi
+    : "${FERROSA_POSTGRES_IMAGE:?the oracle needs FERROSA_POSTGRES_IMAGE}"
+    scripts/pull-images.sh "$FERROSA_POSTGRES_IMAGE"
+    FERROSA_TEST_CONTAINERS=1 FERROSA_CONTAINER_RUNTIME=docker \
+      cargo nextest run "${SELECTION[@]}" "${TARGETS[@]}" --profile ci-oracle -E "$ORACLE_FILTER"
+    ;;
+  export-bins)
+    # The binaries come from this shard's own list, so they are the ones it
+    # built and ran. Each goes with the directory cargo would run it in.
+    [ $# -ge 3 ] || usage
+    listing=$1
+    out=$2
+    shift 2
+    mkdir -p "$out"
+    python3 - "$listing" "$out" "$@" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+listing, out, wanted = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:]
+suites = json.loads(listing.read_text())["rust-suites"]
+for binary_id in wanted:
+    suite = suites.get(binary_id)
+    if suite is None:
+        print(f"{binary_id}: built by another shard")
+        continue
+    name = binary_id.split("::", 1)[1]
+    shutil.copy2(suite["binary-path"], out / name)
+    (out / f"{name}.cwd").write_text(suite["cwd"] + "\n")
+    print(f"{binary_id}: exported from {suite['binary-path']}")
+PY
+    ;;
+  report)
+    # The profiles every run above wrote, merged into one lcov for this shard.
+    [ $# -eq 1 ] || usage
+    mkdir -p "$(dirname "$1")"
+    cargo llvm-cov report --lcov --output-path "$1"
     ;;
   *)
     usage

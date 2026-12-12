@@ -23,6 +23,7 @@ use rayon::prelude::*;
 use ferrosa_common::schema::TableSchema;
 use ferrosa_common::{Result, NO_DELETION_TIME, NO_TIMESTAMP, NO_TTL};
 use ferrosa_sstable::io::{FileReadAt, ReadAt};
+use ferrosa_sstable::reader::verification::{VerificationError, VerificationMode, VerifiedData};
 use ferrosa_sstable::reader::{SSTableComponents, SSTableReader};
 use ferrosa_sstable::statistics::SerializationHeader;
 use ferrosa_sstable::types::Partition;
@@ -897,6 +898,12 @@ pub struct FileFlushTarget {
     base_dir: PathBuf,
     /// Monotonically increasing generation counter.
     generation: AtomicU64,
+    /// Whole-file verification reads this target completed before promoting,
+    /// and the stored `Data.db` bytes they read. Per target, so a caller (or a
+    /// test) can state what its own publications read while other targets in
+    /// the process publish; the process-wide totals are in `crate::metrics`.
+    verify_read_passes: AtomicU64,
+    verify_read_bytes: AtomicU64,
 }
 
 /// Test-only durability observation seam.
@@ -1337,12 +1344,31 @@ impl FileFlushTarget {
         Ok(Self {
             base_dir,
             generation: AtomicU64::new(0),
+            verify_read_passes: AtomicU64::new(0),
+            verify_read_bytes: AtomicU64::new(0),
         })
     }
 
     /// Returns the current generation counter value (the last generation written).
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+
+    /// Whole-file verification reads this target completed before promoting.
+    pub fn verify_read_passes(&self) -> u64 {
+        self.verify_read_passes.load(Ordering::Relaxed)
+    }
+
+    /// Stored `Data.db` bytes those verification reads took from the file.
+    pub fn verify_read_bytes(&self) -> u64 {
+        self.verify_read_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Count one completed verification read, here and process-wide.
+    fn note_verify_read(&self, purpose: crate::metrics::SstableReadPass, bytes: u64) {
+        self.verify_read_passes.fetch_add(1, Ordering::Relaxed);
+        self.verify_read_bytes.fetch_add(bytes, Ordering::Relaxed);
+        crate::metrics::observe_sstable_read_pass(purpose, bytes);
     }
 
     /// Create a file flush target that starts after the highest existing generation.
@@ -1360,6 +1386,8 @@ impl FileFlushTarget {
         Ok(Self {
             base_dir,
             generation: AtomicU64::new(max_gen.max(node_offset)),
+            verify_read_passes: AtomicU64::new(0),
+            verify_read_bytes: AtomicU64::new(0),
         })
     }
 
@@ -2303,6 +2331,7 @@ fn component_expectations<'a>(
     v
 }
 
+#[cfg(test)]
 fn verify_promoted_sstable(reader: &SSTableReader<FileReadAt>) -> Result<()> {
     let mut iter = reader.partitions_iter()?;
     while iter.next_partition_count()?.is_some() {
@@ -2316,12 +2345,72 @@ fn write_legacy_component(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Resu
     std::fs::write(path, bytes)
 }
 
+/// A private staging manifest. Generation names are exclusively owned by this
+/// publisher; external concurrent mutation of the staging namespace is unsupported.
+/// Recheck all opened/parsed components before promotion to reject replacements.
+struct StagedIdentity(Vec<(PathBuf, std::fs::Metadata)>);
+impl StagedIdentity {
+    fn capture(paths: &FileComponentPaths, compressed: bool, crc: bool) -> Result<Self> {
+        let mut files = vec![
+            &paths.data,
+            &paths.partitions,
+            &paths.rows,
+            &paths.filter,
+            &paths.statistics,
+            &paths.toc,
+            &paths.digest,
+        ];
+        if compressed {
+            files.push(&paths.compression_info);
+        }
+        if crc {
+            files.push(&paths.crc);
+        }
+        Ok(Self(
+            files
+                .into_iter()
+                .map(|path| Ok((path.clone(), std::fs::metadata(path)?)))
+                .collect::<Result<Vec<_>>>()?,
+        ))
+    }
+    fn check(&self) -> Result<()> {
+        for (path, original) in &self.0 {
+            let now = std::fs::metadata(path)?;
+            #[cfg(unix)]
+            let same_object = {
+                use std::os::unix::fs::MetadataExt;
+                now.dev() == original.dev() && now.ino() == original.ino()
+            };
+            #[cfg(not(unix))]
+            let same_object = now.created().ok() == original.created().ok();
+            if !same_object
+                || now.len() != original.len()
+                || now.modified().ok() != original.modified().ok()
+            {
+                return Err(ferrosa_common::Error::InvalidData(format!(
+                    "staged component changed during verification: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl FileFlushTarget {
     fn flush_files_inner(
         &self,
         output: SSTableOutputFiles,
         drop_cache_after_verify: bool,
+        purpose: crate::metrics::SstableReadPass,
+        verify: impl for<'a> FnOnce(
+            &'a SSTableReader<FileReadAt>,
+        ) -> std::result::Result<
+            VerifiedData<'a, FileReadAt>,
+            VerificationError,
+        >,
     ) -> Result<SSTableReader<FileReadAt>> {
+        let required_partition_count = output.required_partition_count();
         let gen = self.next_generation();
         let paths = self.component_paths(gen);
         let has_compression_info = output.compression_info.is_some();
@@ -2400,46 +2489,89 @@ impl FileFlushTarget {
             ));
         }
 
-        // Recompute Digest.crc32 from the now-durable staged bytes and compare
-        // it with the producer's value (`publication-safety.md` M2 step 4 / M3,
-        // T-012). Unconditional -- flush and compaction (which calls this same
-        // function) both get it, and there is no environment variable that can
-        // disable it, unlike the row/partition count walk compaction runs
-        // separately. This runs BEFORE the structural readback walk below: a
-        // length-preserving content corruption changes the CRC32, so this is
-        // the check that actually catches it, not the decode walk.
-        if let Err(detail) = Self::verify_staged_data_digest(gen, &paths) {
-            return Err(self.quarantine_staged_components(
-                gen,
-                crate::metrics::PublicationRefusedReason::DigestMismatch,
-                &format!("FLUSH CORRUPTION: {detail}"),
-            ));
-        }
-
-        // Read back the STAGED file, not a promised promotion of it.
-        //
-        // On 2026-08-20 node2's compaction of agent_memory.session_task_focus_stack
-        // verified its output in the compaction staging directory -- "output
-        // verified (streaming readback matches merge) partitions=13 rows=17" --
-        // and nine seconds later the swap published it into the table directory
-        // under a different generation. That published file was corrupt:
-        //
-        //     read_exact_at: wanted 17063 bytes, got 818
-        //
-        // Nothing checked the published file itself. Verifying staged bytes
-        // and then promoting something else was not verification -- this now
-        // walks the exact `.tmp` bytes that promote will rename into place, on
-        // a THROWAWAY reader (the engine keeps the reader this function
-        // returns; verifying through it would leave cached state that a later
-        // corruption could hide behind).
         let tmp_paths = Self::tmp_component_paths(&paths);
-        let readback =
-            Self::open_reader_from_paths(&tmp_paths, has_compression_info).and_then(|probe| {
-                let result = verify_promoted_sstable(&probe);
-                drop(probe);
-                result
-            });
-        if let Err(e) = readback {
+        let identity =
+            StagedIdentity::capture(&tmp_paths, has_compression_info, output.crc.is_some())
+                .map_err(|e| {
+                    self.quarantine_staged_components(gen,
+                crate::metrics::PublicationRefusedReason::ReadbackFailed,
+                &format!("FLUSH CORRUPTION: staged SSTable gen={gen} could not be read back: {e}."))
+                })?;
+        // Preserve the existing test seam before independent backing-file reads.
+        #[cfg(test)]
+        if let Some(hook) = readback_test_support::for_path(&tmp_paths.data) {
+            hook().map_err(|e| {
+                self.quarantine_staged_components(
+                    gen,
+                    crate::metrics::PublicationRefusedReason::DigestMismatch,
+                    &format!("gated digest readback failed: {e}"),
+                )
+            })?;
+        }
+        let probe = match Self::open_reader_from_paths(&tmp_paths, has_compression_info) {
+            Ok(probe) => probe,
+            Err(e) => {
+                // Metadata may fail before a streaming parser can be constructed.
+                // Still perform the mandatory digest gate, preserving error priority.
+                if let Err(detail) = Self::verify_staged_data_digest(gen, &paths) {
+                    return Err(self.quarantine_staged_components(
+                        gen,
+                        crate::metrics::PublicationRefusedReason::DigestMismatch,
+                        &format!("FLUSH CORRUPTION: {detail}"),
+                    ));
+                }
+                return Err(self.quarantine_staged_components(
+                    gen,
+                    crate::metrics::PublicationRefusedReason::ReadbackFailed,
+                    &format!(
+                        "FLUSH CORRUPTION: staged SSTable gen={gen} could not be read back: {e}."
+                    ),
+                ));
+            }
+        };
+        let verified = verify(&probe).and_then(|counts| {
+            if !counts.belongs_to(&probe) {
+                return Err(VerificationError::Readback(
+                    ferrosa_common::Error::InvalidData(
+                        "verification belongs to a different reader".into(),
+                    ),
+                ));
+            }
+            if let Some(expected) = required_partition_count {
+                if counts.partitions() != expected {
+                    return Err(VerificationError::Readback(
+                        ferrosa_common::Error::InvalidData(format!(
+                            "writer partition count mismatch: expected {expected}, read back {}",
+                            counts.partitions()
+                        )),
+                    ));
+                }
+            }
+            Ok(counts)
+        });
+        // A refused publication also read the file, in part or in full; only
+        // completed passes are counted, so the counters never overstate.
+        if let Ok(counts) = &verified {
+            self.note_verify_read(purpose, counts.raw_bytes());
+        }
+        if let Err(error) = verified {
+            let reason = match &error {
+                VerificationError::Digest(_) => {
+                    crate::metrics::PublicationRefusedReason::DigestMismatch
+                }
+                VerificationError::Readback(_) => {
+                    crate::metrics::PublicationRefusedReason::ReadbackFailed
+                }
+            };
+            let detail = match &error {
+                VerificationError::Readback(_) => format!(
+                    "FLUSH CORRUPTION: staged SSTable gen={gen} could not be read back: {error}."
+                ),
+                VerificationError::Digest(_) => format!("FLUSH CORRUPTION: {error}"),
+            };
+            return Err(self.quarantine_staged_components(gen, reason, &detail));
+        }
+        if let Err(e) = identity.check() {
             return Err(self.quarantine_staged_components(
                 gen,
                 crate::metrics::PublicationRefusedReason::ReadbackFailed,
@@ -2472,7 +2604,31 @@ impl FileFlushTarget {
             "flush: staged SSTable verified, promoted, and fsynced"
         );
 
-        Self::open_reader_from_paths(&paths, has_compression_info)
+        probe.map_readers(|reader| {
+            Ok(reader
+                .after_rename(&tmp_paths.data, &paths.data)
+                .after_rename(&tmp_paths.partitions, &paths.partitions)
+                .after_rename(&tmp_paths.rows, &paths.rows))
+        })
+    }
+
+    /// Verify optional full compaction decoding inside the mandatory pre-promotion pass.
+    pub(crate) fn flush_deferred_files_checked(
+        &self,
+        output: SSTableOutputFiles,
+        verify: impl for<'a> FnOnce(
+            &'a SSTableReader<FileReadAt>,
+        ) -> std::result::Result<
+            VerifiedData<'a, FileReadAt>,
+            VerificationError,
+        >,
+    ) -> Result<SSTableReader<FileReadAt>> {
+        self.flush_files_inner(
+            output,
+            true,
+            crate::metrics::SstableReadPass::CompactionVerify,
+            verify,
+        )
     }
 }
 
@@ -2669,14 +2825,24 @@ impl FlushTarget for FileFlushTarget {
     }
 
     fn flush_files(&self, output: SSTableOutputFiles) -> Result<SSTableReader<FileReadAt>> {
-        self.flush_files_inner(output, false)
+        self.flush_files_inner(
+            output,
+            false,
+            crate::metrics::SstableReadPass::FlushVerify,
+            |reader| reader.verify_integrity(VerificationMode::Framing, |_| Ok(())),
+        )
     }
 
     fn flush_deferred_files(
         &self,
         output: SSTableOutputFiles,
     ) -> Result<SSTableReader<FileReadAt>> {
-        self.flush_files_inner(output, true)
+        self.flush_files_inner(
+            output,
+            true,
+            crate::metrics::SstableReadPass::FlushVerify,
+            |reader| reader.verify_integrity(VerificationMode::Framing, |_| Ok(())),
+        )
     }
 
     fn last_generation(&self) -> u64 {
@@ -4864,6 +5030,127 @@ mod tests {
         }
         assert_eq!(actual, expected);
         verify_promoted_sstable(&reader).unwrap();
+    }
+
+    fn partitions_for_read_pass_tests() -> Vec<Partition> {
+        let mut partitions: Vec<Partition> = (0..300)
+            .map(|i| {
+                make_partition(
+                    &format!("key-{i:04}"),
+                    format!("value-{i:04}").as_bytes(),
+                    5000,
+                )
+            })
+            .collect();
+        // The writer takes partitions in token order.
+        partitions.sort_by(|a, b| a.key.cmp(&b.key));
+        partitions
+    }
+
+    #[test]
+    fn publication_reads_the_staged_data_once_and_reports_the_bytes() {
+        use crate::metrics::{
+            render_prometheus, sstable_read_pass_bytes_total, sstable_read_passes_total,
+            SstableReadPass,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let partitions = partitions_for_read_pass_tests();
+        let (target, output) = staged_output_for_digest_tests(dir.path(), &partitions);
+        let data_len = output.data_len;
+        assert!(data_len > 0, "fixture writes data");
+        assert_eq!(
+            (target.verify_read_passes(), target.verify_read_bytes()),
+            (0, 0)
+        );
+        // Process-wide counters move under other tests too: lower bounds only.
+        let bytes_before = sstable_read_pass_bytes_total(SstableReadPass::FlushVerify);
+        let passes_before = sstable_read_passes_total(SstableReadPass::FlushVerify);
+
+        let reader = FlushTarget::flush_deferred_files(&target, output).unwrap();
+
+        assert_eq!(
+            (target.verify_read_passes(), target.verify_read_bytes()),
+            (1, data_len),
+            "one forward pass over exactly the stored Data.db bytes"
+        );
+        let live = target.component_paths(target.generation()).data;
+        assert_eq!(std::fs::metadata(&live).unwrap().len(), data_len);
+        let mut published = reader.partitions_iter().unwrap();
+        let mut published_partitions = 0;
+        while published.next_partition_count().unwrap().is_some() {
+            published_partitions += 1;
+        }
+        assert_eq!(published_partitions, partitions.len());
+        assert!(
+            sstable_read_pass_bytes_total(SstableReadPass::FlushVerify) >= bytes_before + data_len
+        );
+        assert!(sstable_read_passes_total(SstableReadPass::FlushVerify) > passes_before);
+        let text = render_prometheus();
+        for series in [
+            "ferrosa_storage_sstable_read_pass_bytes_total{purpose=\"flush_verify\"} ",
+            "ferrosa_storage_sstable_read_pass_bytes_total{purpose=\"compaction_verify\"} ",
+            "ferrosa_storage_sstable_read_pass_bytes_total{purpose=\"compaction_input_direct\"} ",
+            "ferrosa_storage_sstable_read_pass_bytes_total{purpose=\"compaction_input_cached\"} ",
+            "ferrosa_storage_sstable_read_passes_total{purpose=\"flush_verify\"} ",
+        ] {
+            assert!(text.contains(series), "storage metrics text lacks {series}");
+        }
+    }
+
+    #[test]
+    fn refused_publication_fails_loudly_and_counts_no_completed_read_pass() {
+        // Same path as the test above, with one stored byte flipped after the
+        // writer finished: the single pass must still refuse it by digest.
+        let dir = tempfile::tempdir().unwrap();
+        let partitions = partitions_for_read_pass_tests();
+        let (target, output) = staged_output_for_digest_tests(dir.path(), &partitions);
+        let mut data = std::fs::read(&output.data).unwrap();
+        let middle = data.len() / 2;
+        data[middle] ^= 0x01;
+        std::fs::write(&output.data, &data).unwrap();
+
+        let error = match FlushTarget::flush_deferred_files(&target, output) {
+            Ok(_) => panic!("a flipped Data.db byte must not publish"),
+            Err(e) => e.to_string(),
+        };
+        assert!(error.contains("Digest.crc32 mismatch"), "{error}");
+        assert_eq!(
+            (target.verify_read_passes(), target.verify_read_bytes()),
+            (0, 0),
+            "a refused publication is not a completed pass"
+        );
+        assert!(
+            !target.component_paths(target.generation()).data.exists(),
+            "refused output must not take a live name"
+        );
+    }
+
+    #[test]
+    fn verified_component_replacement_before_promotion_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let partitions = vec![make_partition("k1", b"v1", 5000)];
+        let (target, output) = staged_output_for_digest_tests(dir.path(), &partitions);
+        let result = target.flush_deferred_files_checked(output, |reader| {
+            let proof = reader.verify_integrity(VerificationMode::Framing, |_| Ok(()))?;
+            // Replace a companion with identical bytes but a different opened object.
+            let paths = target.component_paths(target.generation());
+            let path = FileFlushTarget::tmp_component_path(&paths.statistics);
+            let replacement = dir.path().join("replacement");
+            std::fs::write(&replacement, std::fs::read(&path).unwrap()).unwrap();
+            std::fs::rename(replacement, path).unwrap();
+            Ok(proof)
+        });
+        let error = match result {
+            Ok(_) => panic!("replaced metadata must not publish"),
+            Err(e) => e.to_string(),
+        };
+        assert!(error.contains("changed during verification"), "{error}");
+        let live_data = target.component_paths(target.generation()).data;
+        assert!(
+            !live_data.exists(),
+            "no unverified component may acquire a live name"
+        );
+        assert!(dir.path().join("quarantine").exists());
     }
 
     #[test]

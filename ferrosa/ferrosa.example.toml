@@ -57,7 +57,9 @@ cluster_name = "ferrosa"
 
 [storage]
 data_dir = "/var/lib/ferrosa"
-flush_threshold_bytes = 67108864  # 64 MB
+flush_threshold_bytes = 134217728  # 128 MiB of resident memtable
+# Writes are refused above this. Default: 4 x flush_threshold_bytes (512 MiB).
+# memtable_backpressure_bytes = 536870912
 flush_interval_secs = 30          # How often to flush memtables + sync to S3
 commit_log_segment_size = 33554432  # 32 MB
 # Number of sharded memtable buckets. Each bucket has its own RwLock,

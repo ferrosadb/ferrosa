@@ -149,7 +149,14 @@ cluster view, the `SharedState` before the CQL/Flight servers). See
   manager + Accord HLC; the CQL router and the Flight service share one instance.
 - **Per-subsystem runtimes.** `RuntimeManager` gives raft / data / cql /
   background their own tokio runtimes; the main runtime stays supervisor-only so
-  bulk CQL writes can't starve Raft heartbeats.
+  bulk CQL writes can't starve Raft heartbeats. Their worker counts and
+  blocking-pool caps come from `RuntimeConfig`: `[runtime]` in `ferrosa.toml`
+  (`raft_worker_threads`, `data_worker_threads`, `cql_worker_threads`,
+  `background_worker_threads`, `data_max_blocking_threads`,
+  `cql_max_blocking_threads`, `background_max_blocking_threads`,
+  `cql_blocking_keep_alive_secs`) or the matching `FERROSA_*` variables (see
+  `PROFILE.md`). A zero, negative or non-numeric value aborts startup naming
+  the key; it no longer falls back to the default.
 
 ## Feature flags
 
@@ -161,6 +168,11 @@ cluster view, the `SharedState` before the CQL/Flight servers). See
 Allocator: on non-MSVC targets the binary links **jemalloc** with
 `dirty_decay_ms:0,muzzy_decay_ms:0` (immediate page return to the OS — keeps RSS
 flat under tight cgroups; override at process startup with `_RJEM_MALLOC_CONF`.
+The decay windows are also config-file tunables, `[memory]
+jemalloc_dirty_decay_ms` / `jemalloc_muzzy_decay_ms` (env
+`FERROSA_JEMALLOC_DIRTY_DECAY_MS` / `FERROSA_JEMALLOC_MUZZY_DECAY_MS`), applied
+to every arena after the config is validated; a malformed value refuses
+startup (see `PROFILE.md`, "jemalloc page decay").
 
 ## Key environment variables
 
