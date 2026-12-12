@@ -2545,11 +2545,12 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
         _ => (None, lifecycle::non_blocking(std::io::stdout())),
     };
 
-    // Before the subscriber. The Sentry layer is inert without a client, and
-    // the errors most worth having from a database are the ones raised while
-    // it is still starting. Bound here so it lives until the process exits:
-    // dropping the guard stops sending.
+    // Before the subscriber: the errors most worth having from a database are
+    // the ones raised while it is still starting. Bound here so it lives until
+    // the process exits: dropping the guard stops sending. Without a DSN no
+    // Sentry layer is installed at all.
     let _sentry = sentry_reporting::start();
+    let sentry_configured = _sentry.is_some();
 
     if std::env::var("FERROSA_TELEMETRY_ENABLED").as_deref() == Ok("true") {
         use tracing_subscriber::layer::SubscriberExt;
@@ -2581,7 +2582,7 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
                     .with_writer(non_blocking_writer),
             )
             .with(telemetry_layer)
-            .with(sentry_reporting::layer())
+            .with(sentry_reporting::layer(sentry_configured))
             .init();
     } else {
         // Registry rather than the fmt() builder, so the Sentry layer can sit
@@ -2596,7 +2597,7 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
                     .with_ansi(log_ansi_from_env())
                     .with_writer(non_blocking_writer),
             )
-            .with(sentry_reporting::layer())
+            .with(sentry_reporting::layer(sentry_configured))
             .init();
     }
 

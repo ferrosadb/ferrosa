@@ -127,6 +127,17 @@ holds `/readyz` at 503, and past the intensity the process syncs the commit log
 and aborts (FMEA FE-9). Shutdown
 drains cluster tasks → internode → memtables → schema in a 30 s timeout window.
 
+## Error reporting (Sentry)
+
+`sentry_reporting.rs` installs the Sentry layer only when `FERROSA_SENTRY_DSN`
+is a usable `https://` DSN; without one there is no layer at all. When
+installed, the layer sits behind a per-layer WARN filter, so INFO and DEBUG
+callsites are disabled for it and no request path calls into Sentry: ERROR
+becomes an event, WARN a breadcrumb, and spans never become Sentry spans
+(`span_filter` refuses all). Before this, the default span filter turned the
+storage engine's per-read INFO span into a Sentry transaction on every read,
+with or without a DSN (4.5% of node CPU at saturation, lab 2026-12-12).
+
 ## Position in the dependency graph
 
 **Root.** Depends on `ferrosa-cdc`, `ferrosa-cluster`, `ferrosa-common`,
