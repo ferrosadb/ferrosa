@@ -307,6 +307,9 @@ See [data-flow.md](data-flow.md) for the sequence diagrams.
   (`validate_counter_columns`, CREATE TABLE), and every INSERT path refuses it
   (`refuse_insert_into_counter_table`); counters change only by UPDATE
   (FMEA CQL-35, t_09812803).
+- **Column types resolve at DDL time.** CREATE TABLE and ALTER TABLE ADD
+  resolve every column type (`refuse_unknown_column_types`) and refuse an
+  unknown one with `Unknown type ks.name` (FMEA CQL-36, t_e3ba3c8b).
 - Remaining v5-only features not yet complete are tracked in
   [roadmap.md](roadmap.md).
 

@@ -13157,6 +13157,8 @@ async fn route_create_table(
         ));
     }
 
+    refuse_unknown_column_types(&s.columns, ks, &state.schema)?;
+
     // Build column metadata
     let mut columns = IndexMap::new();
     let pk_set: HashSet<&str> = s.partition_key.iter().map(|s| s.as_str()).collect();
@@ -13636,6 +13638,7 @@ async fn route_alter_table(
         ));
     }
 
+    refuse_unknown_column_types(&s.add_columns, ks, &state.schema)?;
     let add_columns: Vec<ColumnMetadata> = s
         .add_columns
         .iter()
@@ -17862,6 +17865,21 @@ fn parse_permissions(perm_strings: &[String]) -> Result<HashSet<Permission>, Cql
 ///
 /// Wrapper around `bridge::parse_cql_type_in_keyspace` that provides
 /// the keyspace and schema needed to resolve user-defined type names.
+/// Refuse a column whose type names neither a built-in type nor a user type
+/// that exists in `ks` (CQL-36). Without this, CREATE TABLE and ALTER TABLE
+/// ADD stored the type name as an opaque string, so `x notatype` created a
+/// table Cassandra refuses with "Unknown type ks.notatype".
+fn refuse_unknown_column_types(
+    columns: &[(String, CqlTypeName)],
+    ks: &str,
+    schema: &Schema,
+) -> Result<(), CqlError> {
+    for (_, type_name) in columns {
+        bridge::resolve_type_name(type_name, ks, schema)?;
+    }
+    Ok(())
+}
+
 fn resolve_col_type(col_type: &str, ks: &str, schema: &Schema) -> Result<CqlType, CqlError> {
     bridge::parse_cql_type_in_keyspace(col_type, ks, schema)
 }

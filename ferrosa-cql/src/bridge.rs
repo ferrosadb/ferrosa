@@ -1012,7 +1012,13 @@ pub fn resolve_type_name(
                     fields: udt.fields,
                 });
             }
-            Err(CqlError::Invalid(format!("unknown type: '{name}'")))
+            // Cassandra's wording, with the keyspace the name resolved in.
+            let qualified = if name.contains('.') {
+                name.clone()
+            } else {
+                format!("{keyspace}.{name}")
+            };
+            Err(CqlError::Invalid(format!("Unknown type {qualified}")))
         }
         CqlTypeName::Frozen(inner) => {
             // frozen is a storage hint, not a separate type

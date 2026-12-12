@@ -301,6 +301,9 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   **Counter tables follow Cassandra's rules (CQL-35).** INSERT into a counter
   table is refused on every path (QUERY, prepared EXECUTE, BATCH), and CREATE
   TABLE refuses mixing counter with non-counter columns and a counter key.
+  **Every column type must resolve (CQL-36).** CREATE TABLE and ALTER TABLE
+  ADD refuse a type that names neither a built-in type nor a user type in the
+  keyspace, nested types included, with Cassandra's `Unknown type ks.name`.
   **Every conditional write is evaluated, never dropped (t_cd5142b5).**
   Standalone `UPDATE`/`DELETE ... IF <cond>`, `IF EXISTS` and `INSERT ... IF NOT
   EXISTS` read the current row and evaluate the clause with the same
