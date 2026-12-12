@@ -817,7 +817,7 @@ impl FrameGate {
 
 /// Production sink: fires every chunk back to the originating peer
 /// via `PeerManager::fire` on `Lane::Bulk`. A frame fired while the lane is
-/// reconnecting waits for it ([`fire_through_reconnect`]). A frame that is
+/// reconnecting waits for it (`fire_through_reconnect`). A frame that is
 /// lost all the same is reported once and ends the stream: nothing is sent
 /// after it, and the coordinator's `IdleTimeoutWatchdog` fails the read.
 ///
