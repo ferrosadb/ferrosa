@@ -263,6 +263,13 @@ fn resolve_udf_sandbox_config(config: &toml::Value) -> Result<ferrosa_udf::Sandb
 /// The TOML value is pinned into the env before `StorageEngineConfig::from_env`
 /// runs, the same way `[storage].data_dir` and `[s3].local_path` are bridged.
 const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
+    // Data file format for tables that do not name one (ADR-022). BTI unless set.
+    (
+        "FERROSA_SSTABLE_FORMAT",
+        "storage",
+        "sstable_format",
+        TunableKind::SstableFormat,
+    ),
     (
         "FERROSA_CACHE_MAX_BYTES",
         "storage",
@@ -644,6 +651,8 @@ enum TunableKind {
     DecayMillis,
     /// A whole number of at least one (a thread count, a pool size).
     Positive,
+    /// A data file format name: `bti` or `fnf`.
+    SstableFormat,
 }
 
 fn bridged_value(
@@ -683,6 +692,11 @@ fn bridged_value(
                 "[{section}] {key} = {raw:?} is not a whole number of at least one"
             )),
         },
+        TunableKind::SstableFormat => ferrosa_sstable::fnf::SstableFormat::parse(&raw)
+            .map(|format| format.name().to_string())
+            .ok_or_else(|| {
+                format!("[{section}] {key} = {raw:?} is not a data file format; expected \"bti\" or \"fnf\"")
+            }),
     }
 }
 
@@ -5385,6 +5399,24 @@ mod tests {
         assert!(storage_tunables_from_toml(&empty_config())
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn storage_sstable_format_in_the_config_file_sets_the_node_default() {
+        for (toml_value, pinned) in [("\"fnf\"", "fnf"), ("\"BTI\"", "bti"), ("\" fnf \"", "fnf")] {
+            let cfg: toml::Value =
+                toml::from_str(&format!("[storage]\nsstable_format = {toml_value}\n")).unwrap();
+            assert_eq!(
+                storage_tunables_from_toml(&cfg).unwrap(),
+                vec![("FERROSA_SSTABLE_FORMAT", pinned.to_string())]
+            );
+        }
+        for bad in ["\"parquet\"", "1", "true", "\"\""] {
+            let cfg: toml::Value =
+                toml::from_str(&format!("[storage]\nsstable_format = {bad}\n")).unwrap();
+            let err = storage_tunables_from_toml(&cfg).unwrap_err();
+            assert!(err.contains("sstable_format"), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sstable
 doc: roadmap
-last_updated: 2026-11-15
+last_updated: 2026-12-11
 ---
 
 # ferrosa-sstable — Roadmap
@@ -183,3 +183,31 @@ growth, budget pressure and retirement tests accompany the change. Next: matched
 Linux end-to-end run with backing-page verification, retained OS/network/profiling
 metrics and final cache counters. No new database speedup is claimed from the
 local microbenchmark. Disk-cache extent/layout changes remain separate work.
+
+## `fnf` native format (2026-12-11)
+
+Plan: `specs/proposed/fnf-format/project-plan.md`.
+
+Done (2026-12-12): the framing layer, and version 1 of the data file: the
+writer and reader produce and read `fnf` when a table selects it, with the BTI
+partition encoding inside the frames and a slot directory for positions. A
+table can be created as `fnf`, altered between `fnf` and `bti`, flushed,
+compacted and reopened.
+
+Next, in order of what a user of version 1 will feel first:
+
+1. The cluster feature gate (t_ac228e4d), before any multi-node use, and a
+   run of the object-store and multi-node paths with `fnf` (t_339e6c0f).
+2. Compress frame bodies with the table's codec (t_e2c2fa91).
+3. Decoded slots in the resident chunk cache and the inline read path
+   (t_57c62868).
+4. A salvage tool, and a windowed scan over `ReadAt` with a resync budget
+   (FNF-6, FNF-7; t_42b6a92d, t_91c7c2dd).
+5. One-pass `verify_integrity` (t_bbdead52); no `CRC.db` for `fnf`
+   (t_f9ab0ae7).
+6. The record body of ADR-022 (t_4c3d3270), which changes what a frame holds
+   and so needs format version 2.
+
+Not started: ranged reads against object storage, index components,
+encryption, integrity evidence. `fnf` stays opt-in per table; BTI is the
+default.

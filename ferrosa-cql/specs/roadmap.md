@@ -227,3 +227,10 @@ Done: type threading. Remaining: T-170/T-171: CQL jsonb literals, bind values an
 ## Now
 
 - Validate scored full-text search end-to-end: engine, CQL projection, cluster merge, and memory RRF consumption.
+
+## `sstable_format` table option (2026-12-12)
+
+Done: `CREATE TABLE` and `ALTER TABLE ... WITH sstable_format = 'bti' | 'fnf'`,
+stored as a table extension and validated in both statements. Not done:
+refusing `'fnf'` until every node reports a build that reads it (the cluster
+feature gate, t_ac228e4d); `DESCRIBE TABLE` does not print the option.

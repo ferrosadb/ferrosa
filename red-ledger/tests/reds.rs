@@ -71,7 +71,7 @@ fn red_and_met_tables_are_disjoint() {
 fn met_count_is_pinned() {
     assert_eq!(
         METS.len(),
-        356,
+        384,
         "the number of discharged claims changed; update this pin and say why"
     );
 }
@@ -107,7 +107,7 @@ fn both_claim_kinds_are_represented() {
 fn red_count_is_pinned() {
     assert_eq!(
         REDS.len(),
-        115,
+        126,
         "the number of reds changed; update this pin and say why"
     );
 }

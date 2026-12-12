@@ -150,7 +150,7 @@ fn backpressure_codec_and_data_sink_are_independent_bounded_stages() {
     let expected = baseline.finish().unwrap();
     let mut writer =
         SSTableWriter::new_file_backed(options, test_header(), dir.path().join("Data.db")).unwrap();
-    let DataSink::Stream(stream) = &mut writer.data_buf else {
+    let DataStore::Stream(stream) = &mut writer.data_buf.store else {
         panic!("file-backed writer must stream")
     };
     let compressor = stream.compressor.as_mut().unwrap();
@@ -172,7 +172,7 @@ fn backpressure_codec_and_data_sink_are_independent_bounded_stages() {
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
     let worker = std::thread::spawn(move || {
         writer.add_partition(&partition).unwrap();
-        let DataSink::Stream(stream) = &writer.data_buf else {
+        let DataStore::Stream(stream) = &writer.data_buf.store else {
             unreachable!()
         };
         let compressor = stream.compressor.as_ref().unwrap();

@@ -31,6 +31,7 @@ import Ferrosa.Cql.Batch
 import Ferrosa.Storage.Recovery
 import Ferrosa.Storage.Tombstone
 import Ferrosa.Storage.Format
+import Ferrosa.Storage.ObjectFormat
 import Ferrosa.Sql.Semantics
 import Ferrosa.Bolt.Session
 import Ferrosa.Sparql.Semantics
@@ -86,6 +87,8 @@ def areas : List Area := [
   ⟨"Ferrosa.Storage.Recovery", Ferrosa.Storage.Recovery.ledger, Ferrosa.Storage.Recovery.main⟩,
   ⟨"Ferrosa.Storage.Tombstone", Ferrosa.Storage.Tombstone.ledger, Ferrosa.Storage.Tombstone.main⟩,
   ⟨"Ferrosa.Storage.Format", Ferrosa.Storage.Format.ledger, Ferrosa.Storage.Format.main⟩,
+  ⟨"Ferrosa.Storage.ObjectFormat", Ferrosa.Storage.ObjectFormat.ledger,
+   Ferrosa.Storage.ObjectFormat.main⟩,
   ⟨"Ferrosa.Sql.Semantics", Ferrosa.Sql.ledger, Ferrosa.Sql.main⟩,
   ⟨"Ferrosa.Bolt.Session", Ferrosa.Bolt.ledger, Ferrosa.Bolt.main⟩,
   ⟨"Ferrosa.Sparql.Semantics", Ferrosa.Sparql.ledger, Ferrosa.Sparql.main⟩,
@@ -140,7 +143,7 @@ theorem area_keys_are_distinct : (areas.map (·.key)).Nodup := by decide
 
 /-- Pinned so that dropping a ledger with no reds — which the total cannot see — is still a build
     failure rather than a quietly smaller registry. -/
-theorem registered_ledger_count : areas.length = 27 := by decide
+theorem registered_ledger_count : areas.length = 28 := by decide
 
 /-! ## The total, derived
 
@@ -162,7 +165,7 @@ theorem ledgerTotal_is_the_registry_sum :
     two, the grant projection one, `6c270518` closed one, the projection layer added seven, the
     quarantine design added six, the memory-discipline audit added an area of thirty-six items
     with fourteen reds, and removing the SSTable reader's vector-returning scan closed one. -/
-theorem ledgerTotal_pinned : ledgerTotal = 115 := by decide
+theorem ledgerTotal_pinned : ledgerTotal = 126 := by decide
 
 /-- Print every registered ledger, with the header its area module prints. -/
 def printAllLedgers : IO Unit := do
@@ -211,6 +214,36 @@ def unimplemented : List Item := [
    "Ferrosa.Storage.Format", "a flush can resume at the last verified record"⟩,
   ⟨"fnf", "a table can be exported to BTI for Cassandra by compaction",
    "Ferrosa.Storage.Format", "a table can be exported to BTI for Cassandra by compaction"⟩,
+  ⟨"fnf object storage", "a partition larger than one frame is stored as a chain of bounded frames",
+   "Ferrosa.Storage.ObjectFormat",
+   "a partition larger than one frame is stored as a chain of bounded frames"⟩,
+  ⟨"fnf object storage", "every manifest version is signed, names its predecessor, and is anchored outside the bucket",
+   "Ferrosa.Storage.ObjectFormat",
+   "every manifest version is signed, names its predecessor, and is anchored outside the bucket"⟩,
+  ⟨"fnf object storage", "the index under construction is durable before each part is shipped",
+   "Ferrosa.Storage.ObjectFormat",
+   "the index under construction is durable before each part is shipped"⟩,
+  ⟨"fnf object storage", "the wrapped file key is durable before the first encrypted unit",
+   "Ferrosa.Storage.ObjectFormat",
+   "the wrapped file key is durable before the first encrypted unit"⟩,
+  ⟨"fnf object storage", "fnf components are read by range through a chunk directory",
+   "Ferrosa.Storage.ObjectFormat", "fnf components are read by range through a chunk directory"⟩,
+  ⟨"fnf object storage", "an object may be as large as the store accepts",
+   "Ferrosa.Storage.ObjectFormat", "an object may be as large as the store accepts"⟩,
+  ⟨"fnf object storage", "a scalar secondary index is a component of the file, with locators",
+   "Ferrosa.Storage.ObjectFormat",
+   "a scalar secondary index is a component of the file, with locators"⟩,
+  ⟨"fnf object storage", "SSTable components are encrypted per unit under a customer-held key",
+   "Ferrosa.Storage.ObjectFormat",
+   "SSTable components are encrypted per unit under a customer-held key"⟩,
+  ⟨"fnf object storage",
+   "an encrypted unit is bound to its record and ordinal, not only to its offset",
+   "Ferrosa.Storage.ObjectFormat",
+   "an encrypted unit is bound to its record and ordinal, not only to its offset"⟩,
+  ⟨"fnf object storage",
+   "every setting that shaped a file is recorded in the file or its manifest entry",
+   "Ferrosa.Storage.ObjectFormat",
+   "every setting that shaped a file is recorded in the file or its manifest entry"⟩,
   ⟨"SQL", "a multi-statement transaction is atomic",
    "Ferrosa.Sql.Semantics", "a multi-statement transaction is atomic"⟩,
   ⟨"Bolt", "queued result streams are bounded",
@@ -296,6 +329,10 @@ def nonDefects : List Other := [
   ⟨"fnf", "record CRCs cost less than 5% of point-read p99",
    "measurement: needs the harness, not a theorem",
    "Ferrosa.Storage.Format", "record CRCs cost less than 5% of point-read p99"⟩,
+  ⟨"fnf object storage", "a cold point read issues at most two requests against the data component",
+   "measurement: needs a real object store, not a theorem",
+   "Ferrosa.Storage.ObjectFormat",
+   "a cold point read issues at most two requests against the data component"⟩,
   ⟨"Bolt", "replies can be paired to messages by index",
    "inherited: Bolt pairs them by arrival, and a FAILURE carries no statement identity",
    "Ferrosa.Bolt.Session", "replies can be paired to messages by index"⟩,
@@ -404,7 +441,7 @@ theorem every_red_is_classified_exactly_once (a : Area) (ha : a ∈ areas) :
     (a.ledger.filter isRed).all (fun i => rows.count (a.key, i.name) == 1) = true := by
   obtain ⟨k, l, p⟩ := a
   simp only [areas, List.mem_cons, List.not_mem_nil, or_false] at ha
-  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
   all_goals decide
 
 /-- **(c)** Each area's rows number exactly that area's reds. -/
@@ -412,7 +449,7 @@ theorem per_area_counts (a : Area) (ha : a ∈ areas) :
     (rows.filter fun r => r.1 == a.key).length = redCount a.ledger := by
   obtain ⟨k, l, p⟩ := a
   simp only [areas, List.mem_cons, List.not_mem_nil, or_false] at ha
-  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
   all_goals decide
 
 /-- The pairs the discharged rows name: not part of the classification, but still checked. -/
@@ -444,7 +481,7 @@ theorem every_ledger_item_is_classified :
     Ferrosa.Broken.broken.length + unimplemented.length + nonDefects.length = ledgerTotal := by
   native_decide
 
-/-- Forty-five items have no code path yet, and the count is pinned so a row cannot disappear
+/-- Fifty-five items have no code path yet, and the count is pinned so a row cannot disappear
     between commits without this failing. The local-read Jepsen row left for `discharged`; the
     Jepsen-evidence spec added three (the indeterminate split, the final read, and Elle's exit
     code), packet JE-2 closed the exit-code row, and the memory-discipline audit added five:
@@ -452,15 +489,20 @@ theorem every_ledger_item_is_classified :
     check that the spill medium is not memory, and no PITR rewrap to hold to the transform rule.
     The BATCH contract added two: Accord-backed Batch CAS, and a condition inside a
     `BEGIN TRANSACTION` block. Both are now REFUSED loudly — the reds record that the feature the
-    documentation promises is absent, not that a client can be misled by it. -/
-theorem unimplemented_has_the_right_length : unimplemented.length = 45 := by native_decide
+    documentation promises is absent, not that a client can be misled by it. The object-storage
+    design for `fnf` added six: the ranged reader, the upload path for objects past 78 GiB, index
+    components with locators, per-unit encryption, the binding of an encrypted unit to its record,
+    and settings recorded in the file. Its design review added four: a partition as a chain of
+    frames, a signed and anchored manifest, a durable index checkpoint before each shipped part, and the file key durable before
+    the data. -/
+theorem unimplemented_has_the_right_length : unimplemented.length = 55 := by native_decide
 
-/-- Eight, not seven: two rows were discharged into the ledger itself (see `discharged`), one new
+/-- Nine: two rows were discharged into the ledger itself (see `discharged`), one new
     row records the refuted constant-probe claim in the MVCC ledger, and one records the staging
     requirement the staged apply does not meet. -/
-theorem eight_are_not_defects : nonDefects.length = 8 := by native_decide
+theorem nine_are_not_defects : nonDefects.length = 9 := by native_decide
 
-/-- **Live defects now outnumber everything else.**  Forty-six reds against eight requirements,
+/-- **Live defects now outnumber everything else.**  Forty-six reds against nine requirements,
     proofs, measurements, inherited protocol behaviour and closures. This theorem had the opposite
     direction until the memory specs found three more: the closer the specs get to the code, the
     more of it turns out to be shipping something that is not true. The raft surface audit added

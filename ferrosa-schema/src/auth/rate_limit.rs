@@ -144,6 +144,20 @@ impl AuthRateLimiter {
         let mut attempts = self.attempts.lock().expect("rate limiter lock poisoned");
         attempts.remove(username);
     }
+
+    /// Forget every failure counted against `username`'s credential.
+    ///
+    /// Called when the role's password changes: the failures were attempts
+    /// against the credential that was just replaced, so they say nothing
+    /// about the new one. Without this, a client that presented the new
+    /// password before the change landed (the installer's memory server)
+    /// kept the role throttled after the change, and the correct password
+    /// was refused as "bad credentials" (DT-101, t_8c7f9688). Returns whether
+    /// an entry was removed, so the caller can log the reset.
+    pub fn clear_failures(&self, username: &str) -> bool {
+        let mut attempts = self.attempts.lock().expect("rate limiter lock poisoned");
+        attempts.remove(username).is_some()
+    }
 }
 
 #[cfg(test)]

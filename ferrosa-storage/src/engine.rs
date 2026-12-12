@@ -358,7 +358,39 @@ pub(crate) fn write_options_for_schema(
         compression,
         chunk_size,
         verify_output,
+        format: sstable_format_for_schema(schema)?,
         ..ferrosa_sstable::WriteOptions::default()
+    })
+}
+
+/// The data file format new SSTables of this table are written in: the
+/// table's `sstable_format` option when it has one, otherwise the node's
+/// default (`FERROSA_SSTABLE_FORMAT`, BTI unless set). A value that names no
+/// format is an error: the table must not silently fall back to another one.
+pub(crate) fn sstable_format_for_schema(
+    schema: &TableSchema,
+) -> ferrosa_common::Result<ferrosa_sstable::fnf::SstableFormat> {
+    resolve_sstable_format(
+        schema,
+        crate::runtime_tuning::storage_runtime_tuning().sstable_format,
+    )
+}
+
+fn resolve_sstable_format(
+    schema: &TableSchema,
+    node_default: ferrosa_sstable::fnf::SstableFormat,
+) -> ferrosa_common::Result<ferrosa_sstable::fnf::SstableFormat> {
+    let Some(name) = schema
+        .extensions
+        .get(ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION)
+    else {
+        return Ok(node_default);
+    };
+    ferrosa_sstable::fnf::SstableFormat::parse(name).ok_or_else(|| {
+        ferrosa_common::Error::InvalidData(format!(
+            "table {}.{} has sstable_format {name:?}; expected bti or fnf",
+            schema.keyspace, schema.table
+        ))
     })
 }
 
@@ -19015,6 +19047,46 @@ mod tests {
             std::ops::ControlFlow::Continue(())
         })?;
         Ok(results)
+    }
+
+    #[test]
+    fn write_options_take_the_data_file_format_from_the_table_then_the_node() {
+        use ferrosa_sstable::fnf::SstableFormat::{Bti, Fnf};
+        let key = ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION;
+        let plain = test_schema();
+        assert_eq!(
+            write_options_for_schema(&plain, true).unwrap().format,
+            Bti,
+            "a table with no option on a node with no setting is BTI"
+        );
+        assert_eq!(resolve_sstable_format(&plain, Bti).unwrap(), Bti);
+        assert_eq!(
+            resolve_sstable_format(&plain, Fnf).unwrap(),
+            Fnf,
+            "the node default applies to a table with no option"
+        );
+
+        let mut fnf = test_schema();
+        fnf.extensions.insert(key.to_string(), "fnf".to_string());
+        assert_eq!(write_options_for_schema(&fnf, true).unwrap().format, Fnf);
+        let mut bti = test_schema();
+        bti.extensions.insert(key.to_string(), " BTI ".to_string());
+        assert_eq!(
+            resolve_sstable_format(&bti, Fnf).unwrap(),
+            Bti,
+            "the table option overrides the node default"
+        );
+
+        let mut bad = test_schema();
+        bad.extensions
+            .insert(key.to_string(), "parquet".to_string());
+        let err = write_options_for_schema(&bad, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("parquet") && err.contains("test_ks.test_table"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -38438,6 +38510,185 @@ mod tests {
             crate::metrics::collection_blob_expansions_total("test_ks.tasks_like") >= 4,
             "every whole value rewritten on replay is counted"
         );
+    }
+
+    // --- fnf data files through the engine (ADR-022) ---------------------
+
+    fn schema_with_format(format: Option<&str>) -> TableSchema {
+        let mut schema = test_schema();
+        if let Some(format) = format {
+            schema.extensions.insert(
+                ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
+                format.to_string(),
+            );
+        }
+        schema
+    }
+
+    /// The format of every live `Data.db` of `tid`, oldest generation first.
+    fn data_file_formats(
+        dir: &std::path::Path,
+        tid: &TableId,
+    ) -> Vec<ferrosa_sstable::fnf::SstableFormat> {
+        let table_dir = dir.join("sstables").join(tid.to_string());
+        let mut generations = StorageEngine::list_generations_in_dir(&table_dir);
+        generations.sort_unstable();
+        generations
+            .iter()
+            .map(|gen| {
+                let path =
+                    StorageEngine::generation_component_path_for_test(&table_dir, *gen, "Data.db")
+                        .expect("Data.db path");
+                ferrosa_sstable::fnf::sniff_format(&std::fs::read(path).expect("read Data.db"))
+            })
+            .collect()
+    }
+
+    /// Writes keys `from..to` with value `{tag}-{i}` at `timestamp`.
+    fn write_keys(
+        engine: &StorageEngine,
+        tid: &TableId,
+        range: std::ops::Range<usize>,
+        tag: &str,
+        timestamp: i64,
+    ) {
+        for i in range {
+            engine
+                .write(
+                    tid,
+                    &make_key(&format!("key-{i:04}")),
+                    Arc::new(make_row(format!("{tag}-{i}").as_bytes(), timestamp)),
+                    timestamp,
+                )
+                .unwrap();
+        }
+    }
+
+    /// Asserts key `i` reads back as `{tag}-{i}`.
+    fn assert_key(engine: &StorageEngine, tid: &TableId, i: usize, tag: &str) {
+        let partition = engine
+            .read(tid, &make_key(&format!("key-{i:04}")))
+            .unwrap()
+            .unwrap_or_else(|| panic!("key-{i:04} is missing"));
+        assert_eq!(
+            partition.rows[0].cells[0].1.value.as_deref(),
+            Some(format!("{tag}-{i}").as_bytes()),
+            "key-{i:04}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_fnf_table_flushes_compacts_restarts_and_reads_back() {
+        use ferrosa_sstable::fnf::SstableFormat::Fnf;
+        let dir = tempfile::tempdir().unwrap();
+        let tid = table_id();
+        {
+            let engine =
+                StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
+            engine
+                .register_table(schema_with_format(Some("fnf")))
+                .unwrap();
+            write_keys(&engine, &tid, 0..300, "old", 1000);
+            engine.flush(&tid).unwrap();
+            write_keys(&engine, &tid, 200..500, "new", 2000);
+            engine.flush(&tid).unwrap();
+            assert_eq!(data_file_formats(dir.path(), &tid), vec![Fnf, Fnf]);
+            for i in (0..200).step_by(7) {
+                assert_key(&engine, &tid, i, "old");
+            }
+            for i in (200..500).step_by(7) {
+                assert_key(&engine, &tid, i, "new");
+            }
+
+            engine.force_compact_all();
+            engine
+                .drive_compactions_until_idle(&tid, COMPACTION_HANG_GUARD)
+                .await;
+            assert_eq!(
+                data_file_formats(dir.path(), &tid),
+                vec![Fnf],
+                "compaction writes one fnf file"
+            );
+            for i in 0..200 {
+                assert_key(&engine, &tid, i, "old");
+            }
+            for i in 200..500 {
+                assert_key(&engine, &tid, i, "new");
+            }
+        }
+
+        // A restart opens the fnf file from disk with no table registration.
+        let engine =
+            StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
+        assert_eq!(data_file_formats(dir.path(), &tid), vec![Fnf]);
+        for i in 0..200 {
+            assert_key(&engine, &tid, i, "old");
+        }
+        for i in 200..500 {
+            assert_key(&engine, &tid, i, "new");
+        }
+        assert!(engine.read(&tid, &make_key("key-9999")).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn changing_a_table_between_bti_and_fnf_keeps_every_row() {
+        use ferrosa_sstable::fnf::SstableFormat::{Bti, Fnf};
+        let dir = tempfile::tempdir().unwrap();
+        let tid = table_id();
+        let engine =
+            StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
+        engine.register_table(schema_with_format(None)).unwrap();
+        write_keys(&engine, &tid, 0..100, "bti", 1000);
+        engine.flush(&tid).unwrap();
+        assert_eq!(
+            data_file_formats(dir.path(), &tid),
+            vec![Bti],
+            "BTI is the default"
+        );
+
+        // ALTER TABLE ... WITH sstable_format = 'fnf': the next flush is fnf,
+        // and the table reads from both formats at once.
+        engine
+            .update_table_schema(&tid, schema_with_format(Some("fnf")))
+            .unwrap();
+        write_keys(&engine, &tid, 50..150, "fnf", 2000);
+        engine.flush(&tid).unwrap();
+        assert_eq!(data_file_formats(dir.path(), &tid), vec![Bti, Fnf]);
+        for i in 0..50 {
+            assert_key(&engine, &tid, i, "bti");
+        }
+        for i in 50..150 {
+            assert_key(&engine, &tid, i, "fnf");
+        }
+
+        // Compaction reads both formats and writes the table's current one.
+        engine.force_compact_all();
+        engine
+            .drive_compactions_until_idle(&tid, COMPACTION_HANG_GUARD)
+            .await;
+        assert_eq!(data_file_formats(dir.path(), &tid), vec![Fnf]);
+
+        // Back to BTI (the export path): the next compaction writes BTI.
+        engine
+            .update_table_schema(&tid, schema_with_format(Some("bti")))
+            .unwrap();
+        write_keys(&engine, &tid, 150..160, "bti", 3000);
+        engine.flush(&tid).unwrap();
+        assert_eq!(data_file_formats(dir.path(), &tid), vec![Fnf, Bti]);
+        engine.force_compact_all();
+        engine
+            .drive_compactions_until_idle(&tid, COMPACTION_HANG_GUARD)
+            .await;
+        assert_eq!(data_file_formats(dir.path(), &tid), vec![Bti]);
+        for i in 0..50 {
+            assert_key(&engine, &tid, i, "bti");
+        }
+        for i in 50..150 {
+            assert_key(&engine, &tid, i, "fnf");
+        }
+        for i in 150..160 {
+            assert_key(&engine, &tid, i, "bti");
+        }
     }
 
     #[test]

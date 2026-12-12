@@ -1,0 +1,383 @@
+//! Module: The `fnf` slot directory: where each run of frames starts, in the file and in the partition stream.
+//! Correctness: A slot's bytes are returned only after every frame in it passes its CRC32C and the slot's length matches the directory.
+//! Last revised: 2026-12-12
+//! Last changed: First version.
+//!
+//! The frames of a file, with their heads stripped, form one byte stream: the
+//! partitions back to back. The partition index and the row index hold
+//! positions in that stream. The directory maps a stream position to the file
+//! offset of a frame, so a reader can fetch one bounded run of frames (a
+//! *slot*) without reading what comes before it.
+//!
+//! An entry is written for the first frame and then for the next frame that
+//! starts at least `stride` stream bytes after the previous entry. A slot is
+//! therefore at most `stride` plus one frame body long, and the directory
+//! costs 16 bytes per slot.
+//!
+//! The directory is stored after the last frame and is covered by a CRC32C in
+//! the footer. A file whose footer or directory is missing or damaged can
+//! have its directory rebuilt by walking the frames ([`Directory::rebuild`]).
+
+use super::footer::{Footer, FOOTER_LEN};
+use super::frame::{decode_frame, FRAME_HEAD_LEN, FRAME_PREFIX_LEN, SYNC};
+use super::header::{Header, HEADER_LEN};
+use super::scan::FileState;
+use super::{le_u32, le_u64, FnfError};
+use crate::io::ReadAt;
+use ferrosa_common::Result;
+
+/// First eight bytes of an encoded directory.
+pub const DIRECTORY_MAGIC: [u8; 8] = *b"FRSSTD01";
+/// Bytes before the first entry of an encoded directory.
+const DIRECTORY_HEAD_LEN: usize = 40;
+/// Bytes per directory entry.
+const ENTRY_LEN: usize = 16;
+/// Largest frame body a writer may produce.
+pub const MAX_FRAME_BODY: u32 = 16 * 1024 * 1024;
+/// Largest frame length field a reader accepts.
+pub const MAX_FRAME_LEN: u32 = MAX_FRAME_BODY + FRAME_HEAD_LEN as u32;
+/// Largest stretch of file one slot may cover. A slot above this is refused.
+pub const MAX_SLOT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest encoded directory a reader loads (about 64 million slots).
+pub const MAX_DIRECTORY_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The start of one slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    /// Position in the partition stream of the slot's first byte.
+    pub logical: u64,
+    /// File offset of the slot's first frame.
+    pub file: u64,
+}
+
+/// Maps partition stream positions to frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Directory {
+    entries: Vec<Entry>,
+    logical_len: u64,
+    frames_end: u64,
+    max_frame_len: u32,
+    stride: u32,
+}
+
+/// What opening an `fnf` data file found.
+#[derive(Debug, Clone)]
+pub struct Opened {
+    /// The verified file header.
+    pub header: Header,
+    /// The verified footer, absent when the directory was rebuilt.
+    pub footer: Option<Footer>,
+    /// The slot directory, stored or rebuilt.
+    pub directory: Directory,
+    /// `Complete` with a stored directory, `Recoverable` with a rebuilt one.
+    pub state: FileState,
+}
+
+fn refuse(why: &'static str) -> FnfError {
+    FnfError::Directory { why }
+}
+
+impl Directory {
+    /// A directory for a file with no frames yet.
+    pub fn new(max_frame_len: u32, stride: u32) -> Self {
+        Self {
+            entries: Vec::new(),
+            logical_len: 0,
+            frames_end: HEADER_LEN as u64,
+            max_frame_len,
+            stride,
+        }
+    }
+
+    /// Length of the partition stream.
+    pub fn logical_len(&self) -> u64 {
+        self.logical_len
+    }
+
+    /// File offset one past the last frame.
+    pub fn frames_end(&self) -> u64 {
+        self.frames_end
+    }
+
+    /// Number of slots.
+    pub fn slots(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Largest frame length field the file's writer produced.
+    pub fn max_frame_len(&self) -> u32 {
+        self.max_frame_len
+    }
+
+    /// Records a frame the writer has appended: `body_len` stream bytes at
+    /// file offset `file`, ending at `file_end`.
+    pub fn note_frame(&mut self, file: u64, file_end: u64, body_len: u64) {
+        debug_assert_eq!(file, self.frames_end, "frames are appended back to back");
+        let starts_slot = self
+            .entries
+            .last()
+            .is_none_or(|e| self.logical_len - e.logical >= u64::from(self.stride));
+        if starts_slot {
+            self.entries.push(Entry {
+                logical: self.logical_len,
+                file,
+            });
+        }
+        self.logical_len += body_len;
+        self.frames_end = file_end;
+    }
+
+    /// Encodes the directory for storage after the last frame.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(DIRECTORY_HEAD_LEN + self.entries.len() * ENTRY_LEN);
+        out.extend_from_slice(&DIRECTORY_MAGIC);
+        out.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.logical_len.to_le_bytes());
+        out.extend_from_slice(&self.frames_end.to_le_bytes());
+        out.extend_from_slice(&self.max_frame_len.to_le_bytes());
+        out.extend_from_slice(&self.stride.to_le_bytes());
+        for e in &self.entries {
+            out.extend_from_slice(&e.logical.to_le_bytes());
+            out.extend_from_slice(&e.file.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decodes a directory and checks that it describes a possible file. The
+    /// caller has already checked the bytes against the footer's CRC32C.
+    pub fn decode(buf: &[u8]) -> std::result::Result<Self, FnfError> {
+        let Some(head) = buf.get(..DIRECTORY_HEAD_LEN) else {
+            return Err(FnfError::Truncated {
+                need: DIRECTORY_HEAD_LEN as u64,
+                have: buf.len() as u64,
+            });
+        };
+        if head[0..8] != DIRECTORY_MAGIC {
+            return Err(FnfError::BadMagic);
+        }
+        let count = le_u64(head, 8);
+        let body = &buf[DIRECTORY_HEAD_LEN..];
+        if count.checked_mul(ENTRY_LEN as u64) != Some(body.len() as u64) {
+            return Err(refuse("entry count does not match the directory length"));
+        }
+        let entries = body
+            .as_chunks::<ENTRY_LEN>()
+            .0
+            .iter()
+            .map(|e| Entry {
+                logical: le_u64(e, 0),
+                file: le_u64(e, 8),
+            })
+            .collect();
+        let directory = Self {
+            entries,
+            logical_len: le_u64(head, 16),
+            frames_end: le_u64(head, 24),
+            max_frame_len: le_u32(head, 32),
+            stride: le_u32(head, 36),
+        };
+        directory.check()?;
+        Ok(directory)
+    }
+
+    /// The rules every stored directory satisfies.
+    fn check(&self) -> std::result::Result<(), FnfError> {
+        if (self.max_frame_len as usize) <= FRAME_HEAD_LEN || self.max_frame_len > MAX_FRAME_LEN {
+            return Err(refuse("frame length bound is out of range"));
+        }
+        let Some(first) = self.entries.first() else {
+            if self.logical_len != 0 || self.frames_end != HEADER_LEN as u64 {
+                return Err(refuse("no slots, but the file is said to hold frames"));
+            }
+            return Ok(());
+        };
+        if first.logical != 0 || first.file != HEADER_LEN as u64 {
+            return Err(refuse("first slot does not start at the first frame"));
+        }
+        let ordered = self
+            .entries
+            .windows(2)
+            .all(|w| w[0].logical < w[1].logical && w[0].file < w[1].file);
+        let last = self.entries[self.entries.len() - 1];
+        if !ordered || last.logical >= self.logical_len || last.file >= self.frames_end {
+            return Err(refuse("slots are not in increasing order inside the file"));
+        }
+        Ok(())
+    }
+
+    /// The slot holding stream position `logical`, which must be below
+    /// [`Self::logical_len`].
+    pub fn slot_of(&self, logical: u64) -> usize {
+        debug_assert!(logical < self.logical_len);
+        self.entries
+            .partition_point(|e| e.logical <= logical)
+            .saturating_sub(1)
+    }
+
+    /// The stream range `[start, end)` slot `slot` covers.
+    pub fn slot_range(&self, slot: usize) -> (u64, u64) {
+        let start = self.entries[slot].logical;
+        let end = self
+            .entries
+            .get(slot + 1)
+            .map_or(self.logical_len, |e| e.logical);
+        (start, end)
+    }
+
+    /// Reads slot `slot` from `data` into `out`, verifying every frame.
+    /// `raw` is scratch for the slot's file bytes; both buffers are reused.
+    pub fn read_slot<R: ReadAt>(
+        &self,
+        data: &R,
+        slot: usize,
+        raw: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let Some(entry) = self.entries.get(slot) else {
+            return Err(refuse("slot is past the end of the directory").into());
+        };
+        let file_end = self
+            .entries
+            .get(slot + 1)
+            .map_or(self.frames_end, |e| e.file);
+        let (logical_start, logical_end) = self.slot_range(slot);
+        let file_len = file_end - entry.file;
+        if file_len > MAX_SLOT_FILE_BYTES {
+            return Err(refuse("slot covers more of the file than a reader accepts").into());
+        }
+        raw.resize(file_len as usize, 0);
+        data.read_exact_at(raw, entry.file)?;
+        out.clear();
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let frame = decode_frame(&raw[pos..], entry.file + pos as u64, self.max_frame_len)?;
+            out.extend_from_slice(frame.body);
+            pos += frame.total_len;
+        }
+        if out.len() as u64 != logical_end - logical_start {
+            return Err(refuse("slot does not hold the bytes the directory says it does").into());
+        }
+        Ok(())
+    }
+
+    /// Opens an `fnf` data file: verifies the header, then loads the stored
+    /// directory, or rebuilds it from the frames when the footer or the
+    /// directory does not verify.
+    pub fn open<R: ReadAt>(data: &R) -> Result<Opened> {
+        Self::open_sized(data, data.len()?)
+    }
+
+    /// [`Self::open`] for a caller that has already measured the file.
+    pub fn open_sized<R: ReadAt>(data: &R, len: u64) -> Result<Opened> {
+        if len < HEADER_LEN as u64 {
+            return Err(FnfError::Truncated {
+                need: HEADER_LEN as u64,
+                have: len,
+            }
+            .into());
+        }
+        let mut head = [0u8; HEADER_LEN];
+        data.read_exact_at(&mut head, 0)?;
+        let header = Header::decode(&head)?;
+        match Self::load_stored(data, len) {
+            Ok((footer, directory)) => Ok(Opened {
+                header,
+                footer: Some(footer),
+                directory,
+                state: FileState::Complete,
+            }),
+            Err(error) => {
+                let (directory, partitions) = Self::rebuild(data, len)?;
+                tracing::warn!(
+                    %error,
+                    partitions,
+                    verified_end = directory.frames_end,
+                    file_len = len,
+                    "fnf file has no usable footer or directory; rebuilt the directory from its frames"
+                );
+                Ok(Opened {
+                    header,
+                    footer: None,
+                    directory,
+                    state: FileState::Recoverable { partitions },
+                })
+            }
+        }
+    }
+
+    /// Loads the footer and the directory it points at.
+    fn load_stored<R: ReadAt>(data: &R, len: u64) -> Result<(Footer, Self)> {
+        let min = (HEADER_LEN + DIRECTORY_HEAD_LEN + FOOTER_LEN) as u64;
+        if len < min {
+            return Err(FnfError::Truncated {
+                need: min,
+                have: len,
+            }
+            .into());
+        }
+        let footer_off = len - FOOTER_LEN as u64;
+        let mut tail = [0u8; FOOTER_LEN];
+        data.read_exact_at(&mut tail, footer_off)?;
+        let footer = Footer::decode(&tail)?;
+        if footer.index_off.checked_add(footer.index_len) != Some(footer_off)
+            || footer.index_off < HEADER_LEN as u64
+        {
+            return Err(
+                refuse("footer does not point at a directory that ends where it starts").into(),
+            );
+        }
+        if footer.index_len > MAX_DIRECTORY_BYTES {
+            return Err(refuse("directory is larger than a reader loads").into());
+        }
+        let mut bytes = vec![0u8; footer.index_len as usize];
+        data.read_exact_at(&mut bytes, footer.index_off)?;
+        let computed = crc32c::crc32c(&bytes);
+        if computed != footer.index_crc32c {
+            return Err(FnfError::ChecksumMismatch {
+                what: "directory",
+                stored: footer.index_crc32c,
+                computed,
+            }
+            .into());
+        }
+        let directory = Self::decode(&bytes)?;
+        if directory.frames_end != footer.index_off {
+            return Err(refuse("directory and footer disagree on where the frames end").into());
+        }
+        Ok((footer, directory))
+    }
+
+    /// Rebuilds a directory by walking frames from the header up to `end`,
+    /// one frame in memory at a time. Stops at the first frame that does not
+    /// verify and keeps only whole partitions. Returns the directory and the
+    /// number of partitions it covers.
+    pub fn rebuild<R: ReadAt>(data: &R, end: u64) -> Result<(Self, u64)> {
+        let mut built = Self::new(MAX_FRAME_LEN, super::framer::DEFAULT_STRIDE);
+        let mut kept = built.clone();
+        let mut partitions = 0u64;
+        let mut frame = Vec::new();
+        let mut off = HEADER_LEN as u64;
+        // Each pass consumes at least a frame prefix, so this ends.
+        while end - off >= FRAME_PREFIX_LEN as u64 {
+            let mut prefix = [0u8; FRAME_PREFIX_LEN];
+            data.read_exact_at(&mut prefix, off)?;
+            let len = le_u32(&prefix, 4);
+            let total = FRAME_PREFIX_LEN as u64 + u64::from(len);
+            if le_u32(&prefix, 0) != SYNC || len > MAX_FRAME_LEN || total > end - off {
+                break;
+            }
+            frame.resize(total as usize, 0);
+            data.read_exact_at(&mut frame, off)?;
+            let Ok(decoded) = decode_frame(&frame, off, MAX_FRAME_LEN) else {
+                break;
+            };
+            built.note_frame(off, off + total, decoded.body.len() as u64);
+            off += total;
+            if decoded.head.last {
+                partitions += 1;
+                kept.clone_from(&built);
+            }
+        }
+        Ok((kept, partitions))
+    }
+}

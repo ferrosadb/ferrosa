@@ -81,6 +81,7 @@ pub fn write_options(spec: &CaseSpec) -> WriteOptions {
         bloom_fp_chance: 0.01,
         chunk_size: spec.chunk_size,
         verify_output: true,
+        format: Default::default(),
     }
 }
 
