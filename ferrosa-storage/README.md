@@ -115,7 +115,13 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   unpublished range and their waiters, and the next flush rewrites the
   bytes (FMEA ST-115). Three sync strategies
   (`Batch`, `Periodic`, `Group`); **default is `Periodic`** → a bounded
-  durability window (see FMEA). Open-time replay re-logs every mutation it
+  durability window (see FMEA; a process kill loses it too, because an
+  acknowledged entry is still in the in-process segment buffer until the
+  timer writes it, ST-1). Every new log generation, `CommitLog::new` as much
+  as `open_and_replay_*`, starts above every segment file and checkpoint
+  position on disk, so a checkpoint from an earlier lifetime can never
+  dominate a later write (restore-on-boot lost writes that way, FMEA ST-115).
+  Open-time replay re-logs every mutation it
   keeps only in memory into the new log generation (`ReplayRelog`) and fsyncs
   it before deleting the old segment, so a second crash before the table
   flushes loses nothing (FMEA ST-78). Replay reports through a

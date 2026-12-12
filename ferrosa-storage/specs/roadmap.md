@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-storage
 doc: roadmap
-last_updated: 2026-09-26
+last_updated: 2026-12-12
 ---
 
 # ferrosa-storage — Roadmap
@@ -121,7 +121,10 @@ open work lives in specs and the items below.
   sync strategy trades a bounded loss window for throughput. Make the per-table /
   per-deployment choice explicit (when to pick `Batch`/`Group`), and surface the
   active strategy + observed sync interval in metrics/health so the window is
-  never assumed away.
+  never assumed away. The window also covers a plain process kill (measured
+  4 to 30 ms on macOS); whether `Periodic` should get each acknowledged entry
+  into the page cache before the ack, as Cassandra's mmap'd segments do, is
+  the open decision t_19e2541a.
 - **Strict reader fan-in bound under full token overlap (FMEA ST-8).** Resident
   readers are pooled and digest walks stream, but the strict open-reader bound
   for fully-overlapping repair digests is still a separate acceptance gate rather
