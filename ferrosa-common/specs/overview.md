@@ -40,7 +40,7 @@ here so storage and schema share it without a cycle through `ferrosa-sstable`.
 | `geometry` (`src/geometry.rs`) | 436 | `Geometry` (Point + single-ring Polygon), WKB `marshal_wkb` / `parse_wkb` |
 | `cql_type` (`src/cql_type.rs`) | 334 | `CqlType` (full type tree + `type_id`), `CqlValue` (runtime value, IEEE-754-total `Ord`), bigint serde |
 | `murmur3` (`src/murmur3.rs`) | 283 | Cassandra-bit-compatible `hash3_x64_128` (preserves the tail sign-extension bug) |
-| `key` (`src/key.rs`) | 176 | `PartitionKey`, `DecoratedKey` (cached token, token-then-bytes order, `filter_hash`) |
+| `key` (`src/key.rs`) | ~330 | `PartitionKey` (shared immutable bytes on a `CellBytes` owner: a clone is a refcount bump, `new(Vec)` adopts the buffer; 8 bytes), `DecoratedKey` (cached token, token-then-bytes order, `filter_hash`; 16 bytes). Goldens pin Hash, Eq/Ord, Debug and the filter hash |
 | `error` (`src/error.rs`) | 168 | `Error` / `Result`; typed `CorruptSstable` repair signal; `is_backpressure` |
 | `cell` (`src/cell.rs`) | 151 | `CellValue` live/expiring/tombstone + sentinels |
 | `data_type` (`src/data_type.rs`) | 89 | `DataType` scalar descriptor (exhaustive) |

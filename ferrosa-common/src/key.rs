@@ -13,6 +13,7 @@
 
 use std::cmp::Ordering;
 
+use crate::cell_bytes::{CellBytes, CellBytesMut};
 use crate::Token;
 
 /// Raw partition key bytes.
@@ -20,20 +21,31 @@ use crate::Token;
 /// For simple partition keys, this is the CQL-serialized value of the
 /// partition column. For composite keys, it's the length-prefixed
 /// concatenation of component values (serialization handled by ferrosa-cql).
+///
+/// The bytes are immutable and shared: a clone bumps a reference count and
+/// never copies them (t_7a1e2cc3). A key is held in several places at once —
+/// the memtable's index and its partition, every read result, each replica a
+/// coordinator fans a write out to — and each of those used to be a heap
+/// allocation plus a copy. Building a key from a `Vec` adopts the vector's
+/// buffer; only [`From<&[u8]>`] copies, once. Equality, ordering, hashing and
+/// `Debug` depend only on the bytes, exactly as they did for `Vec<u8>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PartitionKey(Vec<u8>);
+pub struct PartitionKey(CellBytes);
 
 impl PartitionKey {
+    /// A key that adopts `data`'s buffer: no copy.
     pub fn new(data: Vec<u8>) -> Self {
-        Self(data)
+        Self(CellBytes::from(data))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        self.0.as_slice()
     }
 
+    /// The key's bytes as a vector: moves the buffer out when this is the
+    /// key's only holder, copies it when the key is shared.
     pub fn into_bytes(self) -> Vec<u8> {
-        self.0
+        self.0.into_vec()
     }
 
     pub fn len(&self) -> usize {
@@ -47,7 +59,7 @@ impl PartitionKey {
 
 impl Ord for PartitionKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0.cmp(&other.0)
+        self.0.as_slice().cmp(other.0.as_slice())
     }
 }
 
@@ -59,13 +71,17 @@ impl PartialOrd for PartitionKey {
 
 impl From<Vec<u8>> for PartitionKey {
     fn from(data: Vec<u8>) -> Self {
-        Self(data)
+        Self::new(data)
     }
 }
 
 impl From<&[u8]> for PartitionKey {
+    /// One copy of `data`; a short key is stored inline in its one allocation.
     fn from(data: &[u8]) -> Self {
-        Self(data.to_vec())
+        let mut bytes = CellBytesMut::default();
+        bytes.resize(data.len(), 0);
+        bytes.as_mut().copy_from_slice(data);
+        Self(bytes.freeze())
     }
 }
 
@@ -172,6 +188,41 @@ mod tests {
             key: PartitionKey::from(b"bbb".as_slice()),
         };
         assert!(dk1 < dk2); // tie-broken by key bytes
+    }
+
+    /// A key is held in several places at once (memtable index and partition,
+    /// read results, replica fan-out). Cloning it must share the bytes, not
+    /// allocate and copy them (t_7a1e2cc3).
+    #[test]
+    fn clone_shares_the_key_bytes() {
+        let long = DecoratedKey::new(PartitionKey::new(vec![7u8; 211]));
+        let short = DecoratedKey::new(PartitionKey::from(b"k".as_slice()));
+        for dk in [long, short] {
+            let copy = dk.clone();
+            assert_eq!(copy, dk);
+            assert_eq!(
+                copy.key.as_bytes().as_ptr(),
+                dk.key.as_bytes().as_ptr(),
+                "a DecoratedKey clone must share its key bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn new_adopts_the_vector_buffer() {
+        let data = vec![1u8; 100];
+        let address = data.as_ptr();
+        let pk = PartitionKey::new(data);
+        assert_eq!(pk.as_bytes().as_ptr(), address, "no copy on construction");
+        let back = pk.into_bytes();
+        assert_eq!(back.as_ptr(), address, "an unshared key moves out");
+    }
+
+    #[test]
+    fn key_handles_stay_small() {
+        // Token (8) + one shared pointer (8). Was 32 with a Vec.
+        assert_eq!(std::mem::size_of::<PartitionKey>(), 8);
+        assert_eq!(std::mem::size_of::<DecoratedKey>(), 16);
     }
 
     /// Goldens for the key's observable behavior, pinned before its storage
