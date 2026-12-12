@@ -987,6 +987,19 @@ impl WritePath {
         Ok(out)
     }
 
+    /// Whether this node serves range scans through the ADR-020 streaming
+    /// path. Always true off-cluster; in cluster mode it is the coordinator's
+    /// decision from [`crate::bulk_streaming::RANGE_READ_ENV`]. When false,
+    /// every `range_read_*stream*` entry point refuses rather than return a
+    /// partial scan, so a caller that must pick a scan path asks here instead
+    /// of parsing the variable itself.
+    pub fn streaming_range_reads(&self) -> bool {
+        match self {
+            Self::Cluster(coordinator) => coordinator.streaming_range_reads,
+            Self::Direct(_) | Self::Pair(_) | Self::DegradedPair(_) | Self::Unavailable => true,
+        }
+    }
+
     /// Stream every partition for full-scan consumers.
     ///
     /// This is the unbounded counterpart to `range_read_limited_rows`: callers
@@ -1032,9 +1045,7 @@ impl WritePath {
                         .coordinate_range_read_stream_all_with(table_id, row_limit, cl, strategy)
                         .await
                 } else {
-                    Err(crate::error::ClusterError::Internal(
-                        "uncapped range_read is unavailable because FERROSA_BULK_STREAMING_RANGE_READ=0 selected the legacy capped range RPC; refusing to return a partial scan".into(),
-                    ))
+                    Err(legacy_range_reads_refuse_streams())
                 }
             }
             Self::Unavailable => Err(crate::error::ClusterError::Internal(
@@ -1074,9 +1085,7 @@ impl WritePath {
             ),
             Self::Cluster(coordinator) => {
                 if !coordinator.streaming_range_reads {
-                    return Err(crate::error::ClusterError::Internal(
-                        "uncapped range_read is unavailable because FERROSA_BULK_STREAMING_RANGE_READ=0 selected the legacy capped range RPC; refusing to return a partial scan".into(),
-                    ));
+                    return Err(legacy_range_reads_refuse_streams());
                 }
                 coordinator
                     .coordinate_range_read_stream_from(table_id, resume, cl, strategy)
@@ -1117,9 +1126,7 @@ impl WritePath {
             }
             Self::Cluster(coordinator) => {
                 if !coordinator.streaming_range_reads {
-                    return Err(crate::error::ClusterError::Internal(
-                        "uncapped range_read is unavailable because FERROSA_BULK_STREAMING_RANGE_READ=0 selected the legacy capped range RPC; refusing to return a partial scan".into(),
-                    ));
+                    return Err(legacy_range_reads_refuse_streams());
                 }
                 coordinator
                     .coordinate_range_read_projected_stream_from(
@@ -1260,6 +1267,9 @@ impl WritePath {
                 ))
             }
             Self::Cluster(coordinator) => {
+                if !coordinator.streaming_range_reads {
+                    return Err(legacy_range_reads_refuse_streams());
+                }
                 let stream = coordinator
                     .coordinate_range_read_projected_stream_all_with(
                         table_id,
@@ -1827,6 +1837,17 @@ impl crate::accord::AllServingMarkerWriter for WritePathAllServingMarkerWriter {
             .await
             .map_err(|error| error.to_string())
     }
+}
+
+/// The refusal every streaming range-read entry point returns when
+/// `FERROSA_BULK_STREAMING_RANGE_READ=0` selected the legacy capped RPC: an
+/// uncapped scan cannot be served by it, and a partial scan is never returned.
+fn legacy_range_reads_refuse_streams() -> crate::error::ClusterError {
+    crate::error::ClusterError::Internal(format!(
+        "uncapped range_read is unavailable because {}=0 selected the legacy capped range RPC; \
+         refusing to return a partial scan",
+        crate::bulk_streaming::RANGE_READ_ENV
+    ))
 }
 
 #[cfg(test)]

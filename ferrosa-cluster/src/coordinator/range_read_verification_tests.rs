@@ -557,3 +557,38 @@ async fn a_projected_cluster_scan_merges_unread_cell_metadata_across_replicas() 
         server.shutdown(Duration::from_millis(10)).await;
     }
 }
+
+/// `FERROSA_BULK_STREAMING_RANGE_READ=0` refuses every streaming entry point,
+/// projected and unprojected, rather than serve a partial scan (t_73e930d3).
+#[tokio::test]
+async fn the_legacy_range_read_switch_refuses_every_stream_entry_point() {
+    let (wp, servers, _dirs) = visibility_cluster(false).await;
+    assert!(!wp.streaming_range_reads());
+    let table = TableId::new(KS, TBL);
+    let (cl, strategy) = (ConsistencyLevel::All, dc1_rf3());
+    let results = [
+        wp.range_read_stream_all_with(&table, 0, cl, &strategy)
+            .await
+            .err(),
+        wp.range_read_stream_all_from(&table, None, cl, &strategy)
+            .await
+            .err(),
+        wp.range_read_projected_stream_all_with(&table, vec![0], None, cl, &strategy)
+            .await
+            .err(),
+        wp.range_read_projected_stream_all_from(&table, vec![0], None, cl, &strategy)
+            .await
+            .err(),
+    ];
+    for (entry, err) in results.into_iter().enumerate() {
+        let err = err.unwrap_or_else(|| panic!("entry point {entry} served a stream"));
+        assert!(
+            err.to_string()
+                .contains("FERROSA_BULK_STREAMING_RANGE_READ=0"),
+            "entry point {entry}: {err}"
+        );
+    }
+    for server in servers {
+        server.shutdown(Duration::from_millis(10)).await;
+    }
+}

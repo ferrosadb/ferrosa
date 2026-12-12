@@ -1675,3 +1675,12 @@ by maximum score per doc key, sorts score descending with a doc-key tie-break,
 and applies the global LIMIT. Peers that do not advertise the capability fail
 cleanly instead of receiving an unknown message type. The legacy key-only
 `fulltext_search` API and streaming path remain available.
+
+## The bulk-streaming kill switches (t_73e930d3)
+
+`bulk_streaming` owns the `FERROSA_BULK_STREAMING_*` grammar
+(`bulk_streaming_enabled`, `RANGE_READ_ENV`, `FULLTEXT_ENV`,
+`range_reads_from_env`). `WritePath::streaming_range_reads()` says whether this
+node serves range scans through the streaming path; with
+`FERROSA_BULK_STREAMING_RANGE_READ=0` every `range_read_*stream*` entry point,
+projected and unprojected, refuses rather than return a partial scan.
