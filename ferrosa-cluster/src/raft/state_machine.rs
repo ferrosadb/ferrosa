@@ -1114,6 +1114,8 @@ impl FerrosStateMachine {
     /// - `Err(RecoveryError::JointConfigLost { .. })` — the snapshot is
     ///   older than the last log Membership entry AND that entry was a
     ///   joint config; recovery would silently drop it.
+    // Raft membership reconciliation on recovery, not per request.
+    #[allow(clippy::result_large_err)]
     pub fn try_recover_membership_from_topology_state(
         &mut self,
         log_membership: Option<&Membership<u64, BasicNode>>,
@@ -1810,6 +1812,8 @@ impl FerrosStateMachine {
     /// what was missing, and leaves the physical data untouched.
     ///
     /// Memory: one decoded entry plus one copy of the metadata state.
+    // snapshot install: once per snapshot, not per request.
+    #[allow(clippy::result_large_err)]
     fn order_against_local_incarnations(
         &self,
         meta: SnapshotMeta<u64, BasicNode>,
@@ -3664,6 +3668,8 @@ fn roles_form_cycle(roles: &BTreeMap<String, RoleMetadata>, parent: &str, child:
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#[allow(clippy::result_large_err)]
 mod tests {
     use super::*;
 
@@ -9856,6 +9862,8 @@ mod tests {
         );
     }
 
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #[allow(clippy::result_large_err)]
     mod snapshot_drop_properties {
         use super::*;
 

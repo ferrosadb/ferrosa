@@ -1542,6 +1542,8 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
             .await
     }
 
+    // openraft's StorageError is third-party; this is the metadata Raft log, not the data path.
+    #[allow(clippy::result_large_err)]
     async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
         let log = self.log.clone();
         let start = Self::index_key(log_id.index);
@@ -1569,6 +1571,8 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
         Ok(())
     }
 
+    // openraft's StorageError is third-party; this is the metadata Raft log, not the data path.
+    #[allow(clippy::result_large_err)]
     async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
         // A deferred optional purge retains repair material without terminating
         // the Raft worker. Quarantine must not advance its persisted authority.
@@ -1707,6 +1711,8 @@ fn hex_preview(bytes: &[u8], max: usize) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#[allow(clippy::result_large_err)]
 mod tests {
     use super::*;
 

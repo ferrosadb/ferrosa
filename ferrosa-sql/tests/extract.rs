@@ -5,6 +5,9 @@
 //! Expected values are PostgreSQL 16's: `EXTRACT` is `numeric`, `date_part` is
 //! `double precision`; an unknown field is 22023.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 
 use ferrosa_sql::types::{Column, ColumnType, RelSchema, Row, Value};

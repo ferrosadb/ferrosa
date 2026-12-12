@@ -660,7 +660,7 @@ impl From<ferrosa_common::Error> for CqlError {
 /// `RowBridgeError` maps straight back to it — callers see the identical error.
 impl From<ferrosa_row_bridge::RowBridgeError> for CqlError {
     fn from(err: ferrosa_row_bridge::RowBridgeError) -> Self {
-        Self::Invalid(err.0)
+        Self::Invalid(err.into_message())
     }
 }
 

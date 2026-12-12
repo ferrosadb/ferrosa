@@ -155,12 +155,14 @@ impl ParkedWriteSet {
             Self::Staged { spill, entries } => entries
                 .into_iter()
                 .map(|entry| {
-                    let data = spill.mutation(entry.index).map_err(|err| ApplyError {
-                        txn_id,
-                        reason: format!(
-                            "parked write-set read-back failed for staged entry {}: {err}",
-                            entry.index
-                        ),
+                    let data = spill.mutation(entry.index).map_err(|err| {
+                        ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+                            txn_id,
+                            reason: format!(
+                                "parked write-set read-back failed for staged entry {}: {err}",
+                                entry.index
+                            ),
+                        })
                     })?;
                     Ok(ApplyMutation {
                         data,
@@ -193,14 +195,17 @@ fn build_parked_set(
         blobs.push(m.data);
         meta.push((m.t, m.deps));
     }
-    let reservation =
-        ferrosa_storage::write_set_spill::reserve_write_set_stage().map_err(|e| ApplyError {
+    let reservation = ferrosa_storage::write_set_spill::reserve_write_set_stage().map_err(|e| {
+        ApplyError::from(crate::accord::apply::ApplyErrorInfo {
             txn_id,
             reason: format!("parked write-set staging setup failed: {e}"),
-        })?;
-    let spill = WriteSetSpill::stage(reservation, &mut blobs).map_err(|e| ApplyError {
-        txn_id,
-        reason: format!("parked write-set staging failed: {e}"),
+        })
+    })?;
+    let spill = WriteSetSpill::stage(reservation, &mut blobs).map_err(|e| {
+        ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+            txn_id,
+            reason: format!("parked write-set staging failed: {e}"),
+        })
     })?;
     let entries = meta
         .into_iter()
@@ -247,10 +252,39 @@ pub struct ParkedResidency {
 // ---------------------------------------------------------------------------
 
 /// Error applying a transaction to storage.
+///
+/// Boxed so the error is one pointer: every Accord apply returns
+/// `Result<_, ApplyError>`, and the transaction id plus reason made it 56
+/// bytes (forge task t_6e068600). Fields read through `Deref` to
+/// [`ApplyErrorInfo`]; build one with `ApplyError::from(ApplyErrorInfo { .. })`.
+#[derive(Clone)]
+pub struct ApplyError(Box<ApplyErrorInfo>);
+
+/// The payload of an [`ApplyError`].
 #[derive(Debug, Clone)]
-pub struct ApplyError {
+pub struct ApplyErrorInfo {
     pub txn_id: TxnId,
     pub reason: String,
+}
+
+impl From<ApplyErrorInfo> for ApplyError {
+    fn from(info: ApplyErrorInfo) -> Self {
+        Self(Box::new(info))
+    }
+}
+
+impl std::ops::Deref for ApplyError {
+    type Target = ApplyErrorInfo;
+
+    fn deref(&self) -> &ApplyErrorInfo {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
 }
 
 impl std::fmt::Display for ApplyError {
@@ -1282,16 +1316,24 @@ impl EngineStorageApplier {
                 // `mutation.t` (t_68f226b5) so concurrent appends serialize in the
                 // Accord order. Non-list cells are untouched. Fail loud on garbage.
                 let (storage_data, metadata) =
-                    ferrosa_storage::accord::decode_postgres_mvcc_mutation(mutation.data)
-                        .map_err(|reason| ApplyError { txn_id, reason })?;
+                    ferrosa_storage::accord::decode_postgres_mvcc_mutation(mutation.data).map_err(
+                        |reason| {
+                            ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+                                txn_id,
+                                reason,
+                            })
+                        },
+                    )?;
                 if let Some(metadata) = metadata.filter(|metadata| !metadata.is_empty()) {
                     postgres_mvcc_metadata.push(metadata.to_vec());
                 }
                 let decoded =
                     Mutation::deserialize_from_rebinding_list_paths(storage_data, mutation.t)
-                        .map_err(|e| ApplyError {
-                            txn_id,
-                            reason: format!("failed to decode apply mutation: {e}"),
+                        .map_err(|e| {
+                            ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+                                txn_id,
+                                reason: format!("failed to decode apply mutation: {e}"),
+                            })
                         })?;
 
                 // Idempotency gate: an already-applied (txn,key,t) is a no-op.
@@ -1324,28 +1366,35 @@ impl EngineStorageApplier {
         if !postgres_mvcc_metadata.is_empty() {
             let observers = self.postgres_mvcc_observers.read();
             if observers.is_empty() {
-                return Err(ApplyError {
+                return Err(ApplyError::from(crate::accord::apply::ApplyErrorInfo {
                     txn_id,
                     reason: "PostgreSQL MVCC metadata has no registered apply observer".into(),
-                });
+                }));
             }
             if !mut_timestamps_uniform {
-                return Err(ApplyError {
+                return Err(ApplyError::from(crate::accord::apply::ApplyErrorInfo {
                     txn_id,
                     reason: "PostgreSQL MVCC writeset contains multiple Accord timestamps".into(),
-                });
+                }));
             }
             for observer in observers.iter() {
                 postgres_lifecycle_leases.push(
                     observer
                         .acquire_postgres_apply(&postgres_mvcc_metadata)
-                        .map_err(|reason| ApplyError { txn_id, reason })?,
+                        .map_err(|reason| {
+                            ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+                                txn_id,
+                                reason,
+                            })
+                        })?,
                 );
             }
             for observer in observers.iter() {
                 observer
                     .prepare_postgres_apply(txn_id, apply_t, &postgres_mvcc_metadata)
-                    .map_err(|reason| ApplyError { txn_id, reason })?;
+                    .map_err(|reason| {
+                        ApplyError::from(crate::accord::apply::ApplyErrorInfo { txn_id, reason })
+                    })?;
             }
         }
 
@@ -1375,9 +1424,11 @@ impl EngineStorageApplier {
                 survivors: &survivors,
                 op_count,
             })
-            .map_err(|e| ApplyError {
-                txn_id,
-                reason: format!("storage apply_batch failed for writeset: {e}"),
+            .map_err(|e| {
+                ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+                    txn_id,
+                    reason: format!("storage apply_batch failed for writeset: {e}"),
+                })
             })?;
         if let Some(started) = apply_started {
             let metadata_kib: usize =
@@ -1395,7 +1446,9 @@ impl EngineStorageApplier {
             for observer in self.postgres_mvcc_observers.read().iter() {
                 observer
                     .on_postgres_apply(txn_id, apply_t, &postgres_mvcc_metadata)
-                    .map_err(|reason| ApplyError { txn_id, reason })?;
+                    .map_err(|reason| {
+                        ApplyError::from(crate::accord::apply::ApplyErrorInfo { txn_id, reason })
+                    })?;
             }
         }
 
@@ -1690,10 +1743,10 @@ impl DepWaitApplier {
                         %error,
                         "accord apply: dependency cycle among parked transactions — refusing the apply"
                     );
-                    return Err(ApplyError {
+                    return Err(ApplyError::from(crate::accord::apply::ApplyErrorInfo {
                         txn_id,
                         reason: error.to_string(),
-                    });
+                    }));
                 }
             }
         }
@@ -1987,9 +2040,9 @@ impl StorageApplier for CdcPublishingApplier {
     fn apply(&self, txn_id: TxnId, mutation: ApplyMutation) -> Result<(), ApplyError> {
         // Build the CDC event before `mutation` is consumed, and only if a
         // committed-stream subscriber is actually listening.
-        let event = self
-            .committed_event(&mutation)
-            .map_err(|reason| ApplyError { txn_id, reason })?;
+        let event = self.committed_event(&mutation).map_err(|reason| {
+            ApplyError::from(crate::accord::apply::ApplyErrorInfo { txn_id, reason })
+        })?;
         self.inner.apply(txn_id, mutation)?;
         if let Some(ev) = event {
             self.cdc.publish(ev);
@@ -2009,8 +2062,9 @@ impl StorageApplier for CdcPublishingApplier {
         let events: Vec<ferrosa_cdc::CdcEvent> = mutations
             .iter()
             .map(|mutation| {
-                self.committed_event(mutation)
-                    .map_err(|reason| ApplyError { txn_id, reason })
+                self.committed_event(mutation).map_err(|reason| {
+                    ApplyError::from(crate::accord::apply::ApplyErrorInfo { txn_id, reason })
+                })
             })
             .collect::<Result<Vec<_>, _>>()
             .map(|events| events.into_iter().flatten().collect())?;
@@ -2027,6 +2081,8 @@ impl StorageApplier for CdcPublishingApplier {
 // ===========================================================================
 
 #[cfg(test)]
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#[allow(clippy::result_large_err)]
 mod tests {
     use super::*;
     use ferrosa_common::accord::Timestamp;
@@ -3004,6 +3060,8 @@ mod tests {
 // gap at the storage seam.
 
 #[cfg(test)]
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#[allow(clippy::result_large_err)]
 mod engine_applier_tests {
     use super::*;
     use ferrosa_common::accord::{Timestamp, TxnId};

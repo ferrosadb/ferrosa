@@ -15,6 +15,9 @@
 //! 3. **DDL**: With no in-flight Accord transactions, DDL is applied via Raft.
 //! 4. **Resume**: Caller calls [`DdlDrainGuard::end_drain`] to re-allow writes.
 
+// Accord drain for DDL: once per schema change.
+#![allow(clippy::result_large_err)]
+
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 

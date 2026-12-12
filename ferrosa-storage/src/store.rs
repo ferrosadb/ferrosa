@@ -6431,6 +6431,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// Flush one sealed memtable to its own SSTable, with sidecars for
     /// `target_catalog`, and take it out of `flushing` in the view change
     /// that installs that SSTable.
+    // index sidecar merge during compaction and flush (background).
+    #[allow(clippy::result_large_err)]
     fn flush_sealed(
         &self,
         sealed: &Arc<SealedMemtable>,
@@ -11826,6 +11828,8 @@ impl<F: FlushTarget> TableStore<F> {
     ///
     /// Returns an error rather than a partial map: a compaction swapped in
     /// without an input's postings would leave that index short.
+    // index sidecar merge during compaction and flush (background).
+    #[allow(clippy::result_large_err)]
     pub(crate) fn merge_sidecars_for_compaction(
         &self,
         input_ids: &[(String, std::path::PathBuf)],
@@ -12475,6 +12479,8 @@ fn segmented_partition_needs_replay(
 }
 
 #[cfg(test)]
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#[allow(clippy::result_large_err)]
 mod tests {
     use super::*;
 

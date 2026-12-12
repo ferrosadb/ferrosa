@@ -10,6 +10,9 @@
 //! * **Aging** — a long scan keeps making progress under a stream of arriving,
 //!   higher-weight interactive scans; it is never starved in any window.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use ferrosa_sched::runqueue::{RunQueue, SchedEntity};
 use ferrosa_sched::scheduler::advance_vruntime;
 use ferrosa_sched::SchedClass;

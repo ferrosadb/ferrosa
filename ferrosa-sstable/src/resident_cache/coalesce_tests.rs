@@ -1,6 +1,9 @@
 //! Chunk-load coalescing: single-flight, merged adjacent misses, read-ahead,
 //! failure fan-out, takeover, waiter cap, and no lock across the device read
 //! (t_2aa63e9e).
+
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
 // Test scaffolding: `thread::sleep` simulates device latency and paces the
 // setup of races; one `mpsc` channel bounds a wait with a timeout. Neither is
 // a pump wait (the reason clippy.toml bans them).

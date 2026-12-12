@@ -21,6 +21,9 @@
 //!   recorded and the node stays `Joining`. The restart promote pass only
 //!   promotes recorded joiners, and reruns this for an unrecorded local one.
 
+// membership data movement: once per topology change.
+#![allow(clippy::result_large_err)]
+
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};

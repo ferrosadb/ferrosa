@@ -131,17 +131,14 @@ impl Mutation {
 }
 
 /// Errors that can occur during deserialization.
+///
+/// `Truncated` carries its payload boxed so `MutationError` stays at 24 bytes:
+/// every field read of a commit-log mutation returns `Result<_, MutationError>`
+/// (forge task t_6e068600).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MutationError {
     /// Buffer was truncated — not enough bytes to read a field.
-    Truncated {
-        /// What field was being read.
-        field: &'static str,
-        /// How many bytes were needed.
-        needed: usize,
-        /// How many bytes were available.
-        available: usize,
-    },
+    Truncated(Box<TruncatedRead>),
     /// A string field contained invalid UTF-8.
     InvalidUtf8 {
         /// Which field.
@@ -163,16 +160,24 @@ pub enum MutationError {
     },
 }
 
+/// Payload of [`MutationError::Truncated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruncatedRead {
+    /// What field was being read.
+    pub field: &'static str,
+    /// How many bytes were needed.
+    pub needed: usize,
+    /// How many bytes were available.
+    pub available: usize,
+}
+
 impl std::fmt::Display for MutationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MutationError::Truncated {
-                field,
-                needed,
-                available,
-            } => write!(
+            MutationError::Truncated(read) => write!(
                 f,
-                "truncated buffer reading {field}: needed {needed} bytes, got {available}"
+                "truncated buffer reading {}: needed {} bytes, got {}",
+                read.field, read.needed, read.available
             ),
             MutationError::InvalidUtf8 { field } => {
                 write!(f, "invalid UTF-8 in field {field}")
@@ -215,11 +220,11 @@ impl<'a> ReadCursor<'a> {
 
     fn read_bytes(&mut self, n: usize, field: &'static str) -> Result<&'a [u8]> {
         if self.remaining() < n {
-            return Err(MutationError::Truncated {
+            return Err(MutationError::Truncated(Box::new(TruncatedRead {
                 field,
                 needed: n,
                 available: self.remaining(),
-            });
+            })));
         }
         let slice = &self.buf[self.pos..self.pos + n];
         self.pos += n;
@@ -1722,6 +1727,8 @@ mod tests {
 }
 
 #[cfg(test)]
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#[allow(clippy::result_large_err)]
 mod prop_tests {
     use super::*;
     use ferrosa_common::test_generators::{arb_cell_value, arb_decorated_key};

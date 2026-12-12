@@ -1,3 +1,5 @@
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
 use super::cluster::{
     build_recovered_topology_refresh_plan, build_recovered_topology_token_repair_plan,
     drain_ddl_queue, keyspace_needs_cluster_replay, peer_topology, resolve_missing_voters,

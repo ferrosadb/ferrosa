@@ -726,11 +726,13 @@ async fn forward_remote_range_stream_inner(
             Message::RangeReadStreamChunk(bytes) => {
                 let chunk =
                     bincode::deserialize::<RangeReadStreamChunkPayload>(&bytes).map_err(|e| {
-                        StreamConsumeError::Decode {
-                            request_id,
-                            which: "RangeReadStreamChunk",
-                            message: e.to_string(),
-                        }
+                        StreamConsumeError::Decode(Box::new(
+                            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                                request_id,
+                                which: "RangeReadStreamChunk",
+                                message: e.to_string(),
+                            },
+                        ))
                     })?;
                 for partition in chunk.partitions.into_iter().map(partition_from_wire) {
                     if tx.send(Ok(partition)).await.is_err() {
@@ -743,20 +745,26 @@ async fn forward_remote_range_stream_inner(
             }
             Message::RangeReadStreamHeartbeat(bytes) => {
                 let _heartbeat = bincode::deserialize::<RangeReadStreamHeartbeatPayload>(&bytes)
-                    .map_err(|e| StreamConsumeError::Decode {
-                        request_id,
-                        which: "RangeReadStreamHeartbeat",
-                        message: e.to_string(),
+                    .map_err(|e| {
+                        StreamConsumeError::Decode(Box::new(
+                            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                                request_id,
+                                which: "RangeReadStreamHeartbeat",
+                                message: e.to_string(),
+                            },
+                        ))
                     })?;
             }
             Message::RangeReadStreamDone(bytes) => {
                 let done =
                     bincode::deserialize::<RangeReadStreamDonePayload>(&bytes).map_err(|e| {
-                        StreamConsumeError::Decode {
-                            request_id,
-                            which: "RangeReadStreamDone",
-                            message: e.to_string(),
-                        }
+                        StreamConsumeError::Decode(Box::new(
+                            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                                request_id,
+                                which: "RangeReadStreamDone",
+                                message: e.to_string(),
+                            },
+                        ))
                     })?;
                 if done.truncated {
                     tracing::warn!(
@@ -3905,11 +3913,13 @@ mod tests {
     #[test]
     fn decode_fault_stays_internal_non_retryable() {
         // A genuine protocol/decode bug must stay loud and non-retryable.
-        let e = next_remote_error(StreamConsumeError::Decode {
-            request_id: 1,
-            which: "RangeReadStreamChunk",
-            message: "boom".to_string(),
-        });
+        let e = next_remote_error(StreamConsumeError::Decode(Box::new(
+            crate::coordinator::stream_consumer::StreamDecodeFailure {
+                request_id: 1,
+                which: "RangeReadStreamChunk",
+                message: "boom".to_string(),
+            },
+        )));
         assert!(matches!(
             e.as_ref().map_err(ClusterError::kind),
             Err(crate::error::ClusterErrorKind::Internal(_))

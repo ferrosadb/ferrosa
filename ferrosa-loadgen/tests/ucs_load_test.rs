@@ -7,6 +7,9 @@
 //! Run with --nocapture to see the full stats report:
 //!   cargo test -p ferrosa-loadgen --test ucs_load_test -- --nocapture
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use std::path::Path;
 use std::time::Duration;
 

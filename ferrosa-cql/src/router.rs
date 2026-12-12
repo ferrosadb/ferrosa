@@ -17804,6 +17804,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// (component bytes, hex for replication). The compile runs on a blocking thread
 /// (it drives the QuickJS/wasmtime toolchain synchronously).
 #[cfg(feature = "asc-udf")]
+// compiles a UDF component for CREATE FUNCTION, once per DDL statement; AscError is ferrosa-udf's.
+#[allow(clippy::result_large_err)]
 async fn compile_assemblyscript_body(
     name: &str,
     body: &FunctionBodySource,

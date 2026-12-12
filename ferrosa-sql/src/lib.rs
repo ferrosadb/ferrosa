@@ -7,6 +7,8 @@
 //! first-JOIN milestone — built TDD against an in-memory provider. The
 //! storage-backed provider and the SQL parser/planner land on top.
 
+// ferrosa-sql serves the Postgres front end, off the CQL request path; ParseError/ExecError/SpillError (40-48 B) conversion is tracked on t_89e82938.
+#![allow(clippy::result_large_err)]
 #![forbid(unsafe_code)]
 
 pub mod ast;

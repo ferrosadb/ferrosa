@@ -26,11 +26,36 @@ impl Drop for PublicationLease<'_> {
     }
 }
 
+/// A refused recovery admission. Boxed so the error is one pointer: the
+/// admission check runs on Raft apply and publication, and the kind, epoch and
+/// reason made it 40 bytes (forge task t_6e068600). Fields read through
+/// `Deref` to [`RecoveryRefusalInfo`].
+#[derive(Clone)]
+pub struct RecoveryRefusal(Box<RecoveryRefusalInfo>);
+
+/// The payload of a [`RecoveryRefusal`].
 #[derive(Debug, Clone)]
-pub struct RecoveryRefusal {
+pub struct RecoveryRefusalInfo {
     pub kind: RecoveryRefusalKind,
     pub epoch: u64,
     pub reason: String,
+}
+impl From<RecoveryRefusalInfo> for RecoveryRefusal {
+    fn from(info: RecoveryRefusalInfo) -> Self {
+        Self(Box::new(info))
+    }
+}
+impl std::ops::Deref for RecoveryRefusal {
+    type Target = RecoveryRefusalInfo;
+
+    fn deref(&self) -> &RecoveryRefusalInfo {
+        &self.0
+    }
+}
+impl fmt::Debug for RecoveryRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
 }
 impl fmt::Display for RecoveryRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -101,18 +126,22 @@ impl RecoveryAdmission {
     pub fn release(&self, group: &str, epoch: u64) -> Result<u64, RecoveryRefusal> {
         let mut state = self.transition.write();
         if state.epoch != epoch {
-            return Err(RecoveryRefusal {
-                kind: RecoveryRefusalKind::EpochChanged,
-                epoch: state.epoch,
-                reason: format!("a fault was raised after {group}'s repair was prepared"),
-            });
+            return Err(RecoveryRefusal::from(
+                crate::raft::quarantine::RecoveryRefusalInfo {
+                    kind: RecoveryRefusalKind::EpochChanged,
+                    epoch: state.epoch,
+                    reason: format!("a fault was raised after {group}'s repair was prepared"),
+                },
+            ));
         }
         if state.faults.remove(group).is_none() {
-            return Err(RecoveryRefusal {
-                kind: RecoveryRefusalKind::InvalidDrain,
-                epoch: state.epoch,
-                reason: format!("{group} holds no recovery fault to release"),
-            });
+            return Err(RecoveryRefusal::from(
+                crate::raft::quarantine::RecoveryRefusalInfo {
+                    kind: RecoveryRefusalKind::InvalidDrain,
+                    epoch: state.epoch,
+                    reason: format!("{group} holds no recovery fault to release"),
+                },
+            ));
         }
         let reopened = Self::advance(&mut state);
         drop(state);
@@ -190,45 +219,55 @@ impl RecoveryAdmission {
                 guard: Some(guard),
                 released: &self.publication_released,
             })
-            .ok_or_else(|| RecoveryRefusal {
-                kind: RecoveryRefusalKind::Busy,
-                epoch: self.epoch(),
-                reason: "recovery publication is busy".into(),
+            .ok_or_else(|| {
+                RecoveryRefusal::from(crate::raft::quarantine::RecoveryRefusalInfo {
+                    kind: RecoveryRefusalKind::Busy,
+                    epoch: self.epoch(),
+                    reason: "recovery publication is busy".into(),
+                })
             })
     }
     fn check_drain(&self, expected_epoch: u64) -> Result<(), RecoveryRefusal> {
         let state = self.transition.read();
         if state.epoch != expected_epoch {
-            return Err(RecoveryRefusal {
-                kind: RecoveryRefusalKind::EpochChanged,
-                epoch: state.epoch,
-                reason: "stale recovery publication drain".into(),
-            });
+            return Err(RecoveryRefusal::from(
+                crate::raft::quarantine::RecoveryRefusalInfo {
+                    kind: RecoveryRefusalKind::EpochChanged,
+                    epoch: state.epoch,
+                    reason: "stale recovery publication drain".into(),
+                },
+            ));
         }
         if state.faults.is_empty() {
-            return Err(RecoveryRefusal {
-                kind: RecoveryRefusalKind::InvalidDrain,
-                epoch: state.epoch,
-                reason: "publication drain requires quarantine".into(),
-            });
+            return Err(RecoveryRefusal::from(
+                crate::raft::quarantine::RecoveryRefusalInfo {
+                    kind: RecoveryRefusalKind::InvalidDrain,
+                    epoch: state.epoch,
+                    reason: "publication drain requires quarantine".into(),
+                },
+            ));
         }
         Ok(())
     }
 
     fn check(state: &AdmissionState, epoch: Option<u64>) -> Result<(), RecoveryRefusal> {
         if let Some((group, reason)) = state.faults.iter().next() {
-            return Err(RecoveryRefusal {
-                kind: RecoveryRefusalKind::Quarantined,
-                epoch: state.epoch,
-                reason: format!("{group}: {reason}"),
-            });
+            return Err(RecoveryRefusal::from(
+                crate::raft::quarantine::RecoveryRefusalInfo {
+                    kind: RecoveryRefusalKind::Quarantined,
+                    epoch: state.epoch,
+                    reason: format!("{group}: {reason}"),
+                },
+            ));
         }
         if epoch.is_some_and(|expected| expected != state.epoch) {
-            return Err(RecoveryRefusal {
-                kind: RecoveryRefusalKind::EpochChanged,
-                epoch: state.epoch,
-                reason: "stale recovery admission epoch".into(),
-            });
+            return Err(RecoveryRefusal::from(
+                crate::raft::quarantine::RecoveryRefusalInfo {
+                    kind: RecoveryRefusalKind::EpochChanged,
+                    epoch: state.epoch,
+                    reason: "stale recovery admission epoch".into(),
+                },
+            ));
         }
         Ok(())
     }

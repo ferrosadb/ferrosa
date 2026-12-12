@@ -7,6 +7,9 @@
 //! implements, and `tests/support/legacy_writer.rs` for why this drives the
 //! writer's public API rather than a verbatim copy of its private internals.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 mod support;
 
 use proptest::prelude::*;

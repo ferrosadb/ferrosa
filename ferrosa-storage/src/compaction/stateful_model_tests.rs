@@ -4,6 +4,9 @@
 //! Last revised: 2026-09-26
 //! Last changed: Added bounded state-machine and production purge readiness tests.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
