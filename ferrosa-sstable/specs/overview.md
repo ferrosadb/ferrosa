@@ -543,6 +543,8 @@ Compaction cache peeks export separate relaxed-atomic hit/miss counters and
 logical resident bytes. They do not inflate foreground cache-hit totals. These
 are logical chunk observations, not physical device reads or compressed bytes.
 
+The sequential scan cursor keeps the previous verified chunk beside the current one (2026-12-12), so a one-chunk step back is a buffer swap. `ScanReadStats` reports what a `ReadAheadReader` fetched from its file by cause (whole windows, reads around the window, discarded prefetches); a one-pass scan fetches each stored byte about once.
+
 ## `fnf` framing layer (2026-12-11)
 
 `src/fnf/` holds version 1 of the data file of the format in ADR-022. The

@@ -379,6 +379,25 @@ pub fn sstable_read_passes_total(purpose: SstableReadPass) -> u64 {
     SSTABLE_READ_PASSES_TOTAL[purpose.idx()].load(Ordering::Relaxed)
 }
 
+/// Device bytes the direct compaction input scan fetched: whole windows,
+/// reads around the window, and prefetched windows it threw away.
+static COMPACTION_SCAN_FETCH_BYTES_TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const COMPACTION_SCAN_FETCH_CAUSES: [&str; 3] = ["window", "sparse", "discarded_prefetch"];
+
+/// Record what one compaction's direct scan readers fetched from the device.
+pub fn observe_compaction_scan_fetch(stats: ferrosa_sstable::scan::ScanReadStats) {
+    for (slot, bytes) in [
+        stats.window_bytes,
+        stats.sparse_bytes,
+        stats.discarded_prefetch_bytes,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        COMPACTION_SCAN_FETCH_BYTES_TOTAL[slot].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 static FLUSH_PHASE_MICROS_TOTAL: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static FLUSH_PHASE_COUNT_TOTAL: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static FLUSHES_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -1432,6 +1451,14 @@ pub fn render_prometheus() -> String {
             "ferrosa_storage_sstable_read_passes_total{{purpose=\"{}\"}} {}\n",
             purpose.label(),
             SSTABLE_READ_PASSES_TOTAL[purpose.idx()].load(Ordering::Relaxed)
+        ));
+    }
+    out.push_str("# HELP ferrosa_storage_compaction_scan_fetch_bytes_total Device bytes fetched by direct compaction input scans, by cause. window is whole read-ahead windows, sparse is reads around the window, discarded_prefetch is the part of window that was fetched and not used. window plus sparse above compaction_input_direct bytes is input read more than once.\n");
+    out.push_str("# TYPE ferrosa_storage_compaction_scan_fetch_bytes_total counter\n");
+    for (slot, cause) in COMPACTION_SCAN_FETCH_CAUSES.iter().enumerate() {
+        out.push_str(&format!(
+            "ferrosa_storage_compaction_scan_fetch_bytes_total{{cause=\"{cause}\"}} {}\n",
+            COMPACTION_SCAN_FETCH_BYTES_TOTAL[slot].load(Ordering::Relaxed)
         ));
     }
     for (name, kind, help, value) in [

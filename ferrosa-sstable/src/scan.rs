@@ -32,6 +32,7 @@ fn read_window<R: ReadAt + ?Sized>(
     window: usize,
     pos: u64,
     buf: &mut Vec<u8>,
+    fetched: &AtomicU64,
 ) -> Result<()> {
     let want = (len - pos).min(window as u64) as usize;
     buf.resize(want, 0);
@@ -50,7 +51,38 @@ fn read_window<R: ReadAt + ?Sized>(
         }
         filled += n;
     }
+    fetched.fetch_add(want as u64, Ordering::Relaxed);
     Ok(())
+}
+
+/// Bytes one [`ReadAheadReader`] fetched from the file it wraps, by cause.
+/// A one-pass scan of an `n`-byte file should fetch about `n` bytes in all;
+/// the excess is `discarded_prefetch_bytes + sparse_bytes` plus any window a
+/// backward seek read again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanReadStats {
+    /// Bytes fetched as whole windows, in the foreground or by the prefetch
+    /// thread, whether or not the scan went on to use them.
+    pub window_bytes: u64,
+    /// Bytes fetched around the window for a read it did not hold.
+    pub sparse_bytes: u64,
+    /// Bytes of prefetched windows thrown away because the next read was
+    /// somewhere else.
+    pub discarded_prefetch_bytes: u64,
+}
+
+impl ScanReadStats {
+    /// Every byte fetched from the wrapped file.
+    pub fn fetched_bytes(&self) -> u64 {
+        self.window_bytes + self.sparse_bytes
+    }
+}
+
+#[derive(Default)]
+struct Fetches {
+    window_bytes: AtomicU64,
+    sparse_bytes: AtomicU64,
+    discarded_prefetch_bytes: AtomicU64,
 }
 
 /// The bytes currently buffered: `data` holds file bytes `[start, start + data.len())`.
@@ -88,6 +120,7 @@ impl Worker {
         inner: Arc<R>,
         len: u64,
         window: usize,
+        fetches: Arc<Fetches>,
     ) -> Result<Self> {
         let (req_tx, req_rx) = channel::<(u64, Vec<u8>)>();
         let (resp_tx, resp_rx) = channel::<Fetched>();
@@ -95,7 +128,14 @@ impl Worker {
             .name("sstable-readahead".into())
             .spawn(move || {
                 while let Ok((pos, mut buffer)) = req_rx.recv() {
-                    let result = read_window(&*inner, len, window, pos, &mut buffer);
+                    let result = read_window(
+                        &*inner,
+                        len,
+                        window,
+                        pos,
+                        &mut buffer,
+                        &fetches.window_bytes,
+                    );
                     // Return the same allocation on success or failure. If the
                     // reader has gone away, SendError drops it deliberately.
                     if resp_tx.send((pos, buffer, result)).is_err() {
@@ -169,18 +209,19 @@ pub struct ReadAheadReader<R: ReadAt> {
     window: usize,
     state: Mutex<State>,
     prefetch_hits: AtomicU64,
+    fetches: Arc<Fetches>,
 }
 
 impl<R: ReadAt> ReadAheadReader<R> {
     /// Build a reader whose window is `window` bytes. `window` must be non-zero.
     pub fn new(inner: R, window: usize) -> Result<Self> {
-        Self::build(inner, window, |_, _, _| Ok(None))
+        Self::build(inner, window, |_, _, _, _| Ok(None))
     }
 
     fn build(
         inner: R,
         window: usize,
-        make_worker: impl FnOnce(&Arc<R>, u64, usize) -> Result<Option<Worker>>,
+        make_worker: impl FnOnce(&Arc<R>, u64, usize, &Arc<Fetches>) -> Result<Option<Worker>>,
     ) -> Result<Self> {
         if window == 0 {
             return Err(ferrosa_common::Error::InvalidData(
@@ -189,7 +230,8 @@ impl<R: ReadAt> ReadAheadReader<R> {
         }
         let len = inner.len()?;
         let inner = Arc::new(inner);
-        let worker = make_worker(&inner, len, window)?;
+        let fetches = Arc::new(Fetches::default());
+        let worker = make_worker(&inner, len, window, &fetches)?;
         let capacity = len.min(window as u64) as usize;
         let spare = worker.as_ref().map(|_| Vec::with_capacity(capacity));
         Ok(Self {
@@ -206,7 +248,20 @@ impl<R: ReadAt> ReadAheadReader<R> {
                 worker,
             }),
             prefetch_hits: AtomicU64::new(0),
+            fetches,
         })
+    }
+
+    /// What this reader has fetched from the wrapped file so far.
+    pub fn read_stats(&self) -> ScanReadStats {
+        ScanReadStats {
+            window_bytes: self.fetches.window_bytes.load(Ordering::Relaxed),
+            sparse_bytes: self.fetches.sparse_bytes.load(Ordering::Relaxed),
+            discarded_prefetch_bytes: self
+                .fetches
+                .discarded_prefetch_bytes
+                .load(Ordering::Relaxed),
+        }
     }
 
     /// Windows served from a prefetch instead of a foreground read.
@@ -232,9 +287,14 @@ impl<R: ReadAt> ReadAheadReader<R> {
                 state.spare = Some(std::mem::replace(&mut state.window.data, buffer));
             }
             other => {
-                if let Some((_, (_, buffer, _))) = other {
+                if let Some((_, (_, buffer, result))) = other {
                     // A random seek drains its irrelevant prefetch, including
                     // any error, but retains the payload allocation for reuse.
+                    if result.is_ok() {
+                        self.fetches
+                            .discarded_prefetch_bytes
+                            .fetch_add(buffer.len() as u64, Ordering::Relaxed);
+                    }
                     state.spare = Some(buffer);
                 }
                 read_window(
@@ -243,6 +303,7 @@ impl<R: ReadAt> ReadAheadReader<R> {
                     self.window,
                     pos,
                     &mut state.window.data,
+                    &self.fetches.window_bytes,
                 )?;
             }
         }
@@ -266,8 +327,8 @@ impl<R: ReadAt + Send + Sync + 'static> ReadAheadReader<R> {
     /// Like [`Self::new`], plus a background read of the *next* window while the
     /// caller consumes the current one. Holds at most two windows in memory.
     pub fn with_prefetch(inner: R, window: usize) -> Result<Self> {
-        Self::build(inner, window, |inner, len, window| {
-            Worker::spawn(Arc::clone(inner), len, window).map(Some)
+        Self::build(inner, window, |inner, len, window, fetches| {
+            Worker::spawn(Arc::clone(inner), len, window, Arc::clone(fetches)).map(Some)
         })
     }
 }
@@ -312,6 +373,9 @@ impl<R: ReadAt> ReadAt for ReadAheadReader<R> {
         // the sequential window and its outstanding prefetch for payload reads.
         drop(state);
         self.inner.read_exact_at(&mut buf[..target], offset)?;
+        self.fetches
+            .sparse_bytes
+            .fetch_add(target as u64, Ordering::Relaxed);
         Ok(target)
     }
 

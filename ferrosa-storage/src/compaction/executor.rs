@@ -1580,6 +1580,8 @@ impl CompactionExecutor {
             crate::metrics::observe_sstable_read_pass(input_pass, *bytes);
         }
         let input_data_bytes: u64 = input_data_sizes.iter().sum();
+        let input_fetch = scan_fetch_totals(&readers);
+        crate::metrics::observe_compaction_scan_fetch(input_fetch);
         let merged_partition_count = tally.partitions;
         let merged_row_count = tally.rows;
         let (min_token, max_token) = (tally.min_token, tally.max_token);
@@ -1735,6 +1737,7 @@ impl CompactionExecutor {
                 input_passes: input_data_sizes.len() as u64,
                 input_data_bytes,
                 input_direct: matches!(read_mode, InputReadMode::DirectScan { .. }),
+                input_fetch,
                 output_verify_passes: flush_target.verify_read_passes(),
                 output_verify_bytes: flush_target.verify_read_bytes(),
             },
@@ -1757,6 +1760,22 @@ pub(crate) struct ExecutedCompaction {
     pub read_passes: CompactionReadPasses,
 }
 
+/// Sum what every direct scan reader among `readers` fetched from its file.
+fn scan_fetch_totals(
+    readers: &[Arc<ferrosa_sstable::reader::SSTableReader<ferrosa_sstable::io::FileReadAt>>],
+) -> ferrosa_sstable::scan::ScanReadStats {
+    let mut total = ferrosa_sstable::scan::ScanReadStats::default();
+    for stats in readers
+        .iter()
+        .filter_map(|reader| reader.data_source_file().scan_read_stats())
+    {
+        total.window_bytes += stats.window_bytes;
+        total.sparse_bytes += stats.sparse_bytes;
+        total.discarded_prefetch_bytes += stats.discarded_prefetch_bytes;
+    }
+    total
+}
+
 /// The whole-file `Data.db` reads of one compaction task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompactionReadPasses {
@@ -1767,6 +1786,10 @@ pub(crate) struct CompactionReadPasses {
     /// Whether the inputs were read with direct I/O (from the device) or
     /// through the page cache.
     pub input_direct: bool,
+    /// What the direct scan readers fetched from the device for those inputs,
+    /// by cause. All zero when the inputs were read through the page cache.
+    /// `fetched_bytes()` above `input_data_bytes` is input read more than once.
+    pub input_fetch: ferrosa_sstable::scan::ScanReadStats,
     /// Verification reads of the staged output before it was promoted.
     pub output_verify_passes: u64,
     /// Stored bytes of the output those verification reads took.
@@ -3331,6 +3354,8 @@ mod tests {
                     input_passes: 2,
                     input_data_bytes,
                     input_direct: direct,
+                    // Pinned in `direct_scan_fetches_each_input_byte_about_once`.
+                    input_fetch: done.read_passes.input_fetch,
                     output_verify_passes: 1,
                     output_verify_bytes: output_data_bytes,
                 },
@@ -3345,6 +3370,83 @@ mod tests {
                     >= verify_bytes_before + output_data_bytes
             );
         }
+    }
+
+    /// A value that does not compress away, so the fixture's `Data.db` spans
+    /// many read-ahead windows and many compression chunks.
+    fn noisy_value(seed: u64, len: usize) -> String {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from(b'!' + (state % 90) as u8)
+            })
+            .collect()
+    }
+
+    /// The device bytes a direct compaction scan fetches are its input bytes,
+    /// once. Each input here spans dozens of 64 KiB windows.
+    #[cfg(unix)]
+    #[test]
+    fn direct_scan_fetches_each_input_byte_about_once() {
+        const WINDOW: usize = 64 * 1024;
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = test_schema_with_columns();
+        let mut inputs = Vec::new();
+        for (name, range, ts) in [("a", 0..12_000u64, 1000i64), ("b", 6_000..18_000u64, 2000)] {
+            let dir = tmp.path().join(format!("sstable_{name}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let partitions: Vec<_> = range
+                .map(|i| {
+                    make_test_partition(
+                        &format!("key_{i:06}"),
+                        &noisy_value(i + ts as u64, 150),
+                        ts,
+                    )
+                })
+                .collect();
+            inputs.push(write_sstable_to_dir(&dir, &partitions, &schema));
+        }
+        let output_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let task = CompactionTask {
+            inputs,
+            output_dir,
+            schema,
+            table_id: test_table_id(),
+            purge: None,
+        };
+        let cancel = ferrosa_common::CancelToken::new();
+        let done = CompactionExecutor::execute_task_with_policy(
+            &task,
+            None,
+            InputReadMode::DirectScan { window: WINDOW },
+            true,
+            &cancel,
+            |_| {},
+        )
+        .expect("compaction");
+        let passes = done.read_passes;
+        assert!(
+            passes.input_data_bytes > 20 * WINDOW as u64,
+            "fixture must span many windows, holds {} bytes",
+            passes.input_data_bytes
+        );
+        let fetched = passes.input_fetch.fetched_bytes();
+        // Positive control through the same counters: the scan did fetch the input.
+        assert!(
+            fetched >= passes.input_data_bytes,
+            "the merge read every input to its end: fetched {fetched} of {}",
+            passes.input_data_bytes
+        );
+        assert!(
+            fetched <= passes.input_data_bytes + passes.input_data_bytes / 20,
+            "direct scan fetched {fetched} bytes for {} input bytes ({:?})",
+            passes.input_data_bytes,
+            passes.input_fetch
+        );
     }
 
     #[cfg(unix)]

@@ -867,6 +867,8 @@ File-backed writers can use `finish_for_publication` to delegate their enabled p
 
 The receipt also reports `raw_bytes()`, the stored `Data.db` bytes the pass read from the backing file. A completed pass reads each stored byte once, so the value equals the file length; the storage engine reports it as read I/O per purpose (`ferrosa_storage_sstable_read_pass_bytes_total`).
 
+A sequential scan cursor (`PartitionIter` over a scan source) holds two verified chunks: the current one and the one before it. A consumer that reads a row's metadata ahead of its values, as the compaction merge does, steps back one chunk whenever the metadata ends in the next chunk; that step is a buffer swap, not a second read and decompression. `ReadAheadReader::read_stats` (`ScanReadStats`: `window_bytes`, `sparse_bytes`, `discarded_prefetch_bytes`) and `FileReadAt::scan_read_stats` report what a scan reader fetched from its file, and `SSTableReader::data_source_file` gives a caller access to that accounting.
+
 Compaction cache peeks export separate relaxed-atomic hit/miss counters and
 logical resident bytes. They do not inflate foreground cache-hit totals. These
 are logical chunk observations, not physical device reads or compressed bytes.
