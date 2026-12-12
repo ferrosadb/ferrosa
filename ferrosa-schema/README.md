@@ -102,7 +102,9 @@ SSTable rows for `system_schema.*` / `system_auth.*` are written by
   where they apply) and `system_schema.columns` reports `position = -1` for
   regular and static columns, as Cassandra does (t_cd650102). Without `flags`
   the python driver read every table as compact static and dropped its
-  clustering key.
+  clustering key. A tuple column reports `frozen<tuple<...>>` at any depth
+  (t_9bc4db01). A vector column still reports `blob` for scylla 0.15
+  clients; whether to report `vector<...>` is pending decision t_ed765f58.
 - **Audit** ([`audit/`](src/audit)) — `AuditSink` trait, `LogAuditSink`,
   `SystemTableAuditSink`, `CompositeSink` fan-out, `TestAuditSink`, and a typed
   `AuditEventKind` enum.
