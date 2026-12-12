@@ -115,9 +115,12 @@ open work lives in specs and the items below.
 
 - **TWCS / TTL-aware compaction levels.** STCS and UCS are implemented; a
   time-window strategy (or UCS with TTL-aware levels) for time-series tables.
-- **Local NVMe bit-rot detection.** S3 objects are SHA-256-verified on read and
-  flush self-readback exists, but there is no background scrub of local SSTables
-  between flush and first read (FMEA ST-3 residual).
+- **Local NVMe bit-rot detection.** Done 2026-12-12 for nodes without an
+  object store and for degraded ones: the background scrub (`scrub.rs`) checks
+  every local SSTable against its stored checksums. With a healthy object
+  store the upload verifies each SSTable once and the scrub is opt-in
+  (`scrub_with_object_store`); deciding whether it should default on there is
+  open.
 - **HVQ S3 spill-tier vector artifacts.** Page/range-readable `.qvec` resolver so
   vector artifacts need not fit on the compute node (per the storage topic spec's
   HVQ contract); current vector sidecars are whole-blob.

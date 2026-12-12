@@ -970,6 +970,19 @@ pub struct CorruptSstableId {
 /// could not be consulted while resolving it.
 type TableDeleteProbe = (DeletionTime, Option<CorruptSstableId>);
 
+/// Where a live SSTable is and which tokens it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SstableLocation {
+    /// Generation id (the file-name prefix).
+    pub gen: String,
+    /// Directory holding the component files.
+    pub dir: std::path::PathBuf,
+    /// Smallest partition token in the SSTable.
+    pub min_token: i64,
+    /// Largest partition token in the SSTable.
+    pub max_token: i64,
+}
+
 impl CorruptSstableId {
     fn from_descriptor(desc: &SstableDescriptor) -> Self {
         Self {
@@ -5057,6 +5070,47 @@ impl<F: FlushTarget> TableStore<F> {
     /// Used by the repair path to target the SSTable's range and by tests.
     pub fn is_sstable_quarantined(&self, gen: &str) -> bool {
         self.quarantined_sstables.contains(gen)
+    }
+
+    /// Every SSTable in the live view, with the directory that holds its
+    /// components and the token range it covers. What a background pass over
+    /// the table's files (the scrub) iterates.
+    pub fn live_sstables(&self) -> Vec<SstableLocation> {
+        self.view
+            .load()
+            .sstables
+            .iter()
+            .map(|desc| self.location_of(desc))
+            .collect()
+    }
+
+    fn location_of(&self, desc: &SstableDescriptor) -> SstableLocation {
+        SstableLocation {
+            gen: desc.gen.clone(),
+            // A descriptor may carry an empty dir (legacy rows): the flush
+            // target's base dir holds it, as for every other path resolution.
+            dir: if desc.dir.as_os_str().is_empty() {
+                self.flush_dir().to_path_buf()
+            } else {
+                desc.dir.clone()
+            },
+            min_token: desc.min_token,
+            max_token: desc.max_token,
+        }
+    }
+
+    /// Quarantine generation `gen` because a pass over its stored bytes (the
+    /// scrub, or the upload to the object store) found a checksum mismatch.
+    ///
+    /// Same effect as a read finding it unreadable (FMEA ST-56): reads whose
+    /// token range overlaps it fail with the typed corrupt-SSTable error
+    /// until the generation leaves the view. Returns its location, or `None`
+    /// when the generation is not in the live view.
+    pub fn quarantine_checksum_failure(&self, gen: &str) -> Option<SstableLocation> {
+        let view = self.view.load();
+        let desc = view.sstables.iter().find(|desc| desc.gen == gen)?;
+        self.quarantine_sstable(&CorruptSstableId::from_descriptor(desc));
+        Some(self.location_of(desc))
     }
 
     /// Snapshot of all currently-quarantined SSTable generations. The

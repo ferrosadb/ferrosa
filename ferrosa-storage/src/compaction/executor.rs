@@ -3330,11 +3330,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn compaction_reads_each_input_once_and_its_output_once() {
+    fn compaction_reads_each_input_once_and_its_output_only_when_read_back_is_on() {
+        for readback in [false, true] {
+            compaction_read_passes_case(readback);
+        }
+    }
+
+    /// One compaction per input read mode. With `readback` off (the default)
+    /// the output is not read at all; with it on, exactly once.
+    #[cfg(unix)]
+    fn compaction_read_passes_case(readback: bool) {
         use crate::metrics::SstableReadPass;
         use crate::metrics::{sstable_read_pass_bytes_total, sstable_read_passes_total};
 
         let tmp = tempfile::tempdir().unwrap();
+        let _readback = readback
+            .then(|| crate::flush::readback_test_support::force_readback(tmp.path().into()));
         let schema = test_schema_with_columns();
         let inputs = two_inputs_for_scan(tmp.path(), &schema);
         let input_data_bytes: u64 = inputs
@@ -3401,19 +3412,22 @@ mod tests {
                     input_resident_bytes: 0,
                     // Pinned in `direct_scan_fetches_each_input_byte_about_once`.
                     input_fetch: done.read_passes.input_fetch,
-                    output_verify_passes: 1,
-                    output_verify_bytes: output_data_bytes,
+                    output_verify_passes: u64::from(readback),
+                    output_verify_bytes: if readback { output_data_bytes } else { 0 },
                 },
-                "{name}: each input is read whole once, the output is read back once"
+                "{name} readback={readback}: each input is read whole once; the output is \
+                 read back once only when read-back is on"
             );
             assert!(
                 sstable_read_pass_bytes_total(purpose) >= input_bytes_before + input_data_bytes
             );
             assert!(sstable_read_passes_total(purpose) >= input_passes_before + 2);
-            assert!(
-                sstable_read_pass_bytes_total(SstableReadPass::CompactionVerify)
-                    >= verify_bytes_before + output_data_bytes
-            );
+            if readback {
+                assert!(
+                    sstable_read_pass_bytes_total(SstableReadPass::CompactionVerify)
+                        >= verify_bytes_before + output_data_bytes
+                );
+            }
         }
     }
 
@@ -4020,6 +4034,10 @@ mod tests {
     #[test]
     fn digest_verify_compaction_output_corruption_refused_even_with_verify_output_disabled() {
         let tmp = tempfile::tempdir().unwrap();
+        // The digest gate is part of the opt-in read-back (`[storage]
+        // publish_readback`); without it this corruption is found by the
+        // upload or the scrub instead (`engine_durability_tests.rs`).
+        let _readback = crate::flush::readback_test_support::force_readback(tmp.path().into());
         let schema = test_schema_with_columns();
 
         let dir_a = tmp.path().join("sstable_a");

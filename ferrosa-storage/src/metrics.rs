@@ -2308,8 +2308,54 @@ queues (sum over registered observers); depth / capacity is the saturation ratio
         "ferrosa_storage_sstable_rehydration_in_flight_max {}\n",
         SSTABLE_REHYDRATION_IN_FLIGHT_MAX.load(Ordering::Relaxed)
     ));
+    out.push_str("# HELP ferrosa_storage_upload_verified_sstables_total SSTables whose stored bytes matched their checksums while being read for upload.\n");
+    out.push_str("# TYPE ferrosa_storage_upload_verified_sstables_total counter\n");
+    out.push_str(&format!(
+        "ferrosa_storage_upload_verified_sstables_total {}\n",
+        UPLOAD_VERIFIED_SSTABLES_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP ferrosa_storage_upload_verified_bytes_total Stored Data.db bytes checked against their checksums while being read for upload.\n");
+    out.push_str("# TYPE ferrosa_storage_upload_verified_bytes_total counter\n");
+    out.push_str(&format!(
+        "ferrosa_storage_upload_verified_bytes_total {}\n",
+        UPLOAD_VERIFIED_BYTES_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP ferrosa_storage_upload_refused_corrupt_total Uploads refused because the SSTable's stored bytes failed a checksum.\n");
+    out.push_str("# TYPE ferrosa_storage_upload_refused_corrupt_total counter\n");
+    out.push_str(&format!(
+        "ferrosa_storage_upload_refused_corrupt_total {}\n",
+        UPLOAD_REFUSED_CORRUPT_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str(&crate::scrub::render_prometheus());
+    out.push_str(&crate::engine::render_durability_prometheus());
 
     out
+}
+
+static UPLOAD_VERIFIED_SSTABLES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_VERIFIED_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_REFUSED_CORRUPT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Record the outcome of checking one `Data.db` against its stored checksums
+/// while it was read for upload: `verified` with the bytes checked, or a
+/// refusal.
+pub fn observe_upload_verification(verified: bool, bytes: u64) {
+    if verified {
+        UPLOAD_VERIFIED_SSTABLES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        UPLOAD_VERIFIED_BYTES_TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        UPLOAD_REFUSED_CORRUPT_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// SSTables whose stored bytes matched their checksums at upload so far.
+pub fn upload_verified_sstables_total() -> u64 {
+    UPLOAD_VERIFIED_SSTABLES_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Uploads refused so far because stored bytes failed a checksum.
+pub fn upload_refused_corrupt_total() -> u64 {
+    UPLOAD_REFUSED_CORRUPT_TOTAL.load(Ordering::Relaxed)
 }
 
 /// Prometheus-compatible metrics for compaction S3 operations.

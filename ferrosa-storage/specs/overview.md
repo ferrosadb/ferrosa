@@ -231,11 +231,13 @@ Results, quarantine handling, fast-fail counters and pool recency are unchanged.
     existing backlog and maintenance behavior. See the flush and
     compaction runtime tuning table in `README.md`; settings reject values
     outside their documented practical ranges and fall back to defaults.
-12. **A generation is verified before it can be discovered.** `flush_files`
+12. **A generation is checked before it can be discovered.** `flush_files`
     (shared by flush and compaction promotion) never promotes staged `.tmp`
-    output to a live name until length checks, an fsync of the `.tmp`
-    components, and a throwaway-reader readback walk over those same `.tmp`
-    paths all pass. Any failure moves the `.tmp` set to `quarantine/` instead
+    output to a live name until length checks and an fsync of the `.tmp`
+    components pass, plus, only with `[storage] publish_readback = true`, a
+    digest re-read and a throwaway-reader walk over those same `.tmp` paths
+    (off by default since 2026-12-12; the verified upload and the scrub check
+    stored bytes instead). Any failure moves the `.tmp` set to `quarantine/` instead
     of leaving it under a name the next startup's `*-Data.db` generation scan
     would load (ST-27). Startup also sweeps stale `.tmp` sets and abandoned
     flush staging (`.sstable-staging/`, `.merge-spill/`) before that scan
@@ -307,8 +309,8 @@ File-backed sharded flushes stream each shard through the aligned pump into an o
 Shard workers collect moved component manifests directly into the fallible output vector; there is no intermediate vector of per-shard results.
 
 T-041 tests exercise actual engine flush/compaction stalls and scoped digest
-readback checkpoints. Publication, WAL discard and compaction input retirement
-wait for readback; a released flush completes with compaction still gated.
+readback checkpoints (the tests turn `publish_readback` on). Publication, WAL
+discard and compaction input retirement wait for readback there; a released flush completes with compaction still gated.
 Admission bounds the active memtable; the separately retained flushing memtable
 must be included in total memory accounting. These counters do not prove flat
 process RSS. The isolated pump benchmark reports its own heap/RSS/throughput;
@@ -745,14 +747,49 @@ overlap. More physical files can remain live under the ordinary policy;
 foreground reads prune their cached token bounds. The change introduces no
 row materialization or new synchronization on reads.
 
+## Publication without a read-back, verified upload, scrub (2026-12-12)
+
+An SSTable is published on the checksums its writer computed in memory (a
+CRC32 per stored chunk and a whole-file digest), the component-length check
+and an fsync of every component. Nothing is read back before promotion;
+`[storage] publish_readback = true` restores the read-back, which is also the
+pass the optional compaction output decode runs in. What is given up is the
+independent decode of the staged file before promotion.
+
+The stored bytes are compared with those checksums by the first later pass
+that reads the whole file:
+
+| Node | Verifying pass | Commit-log position released | Compaction inputs retired |
+|---|---|---|---|
+| No object store | background scrub | at the flush | at the swap |
+| Healthy object store | the upload's own read | when the manifest lists every generation the flush waits on | when the output's upload is confirmed |
+| Object store degraded | background scrub | at the flush; what was held is released on entering | at the swap; what was held is retired on entering |
+
+`upload_release::ReleaseLedger` (no I/O) records what each flush waits on and
+the object store's health; `engine/durability.rs` acts on it. Degraded means
+`object_store_down_after_failures` consecutive failed sync passes (default 3)
+or an SSTable waiting longer than `upload_retention_cap_secs` (default 1800).
+The mode is edge-logged at WARN and exported as
+`ferrosa_storage_object_store_degraded`; the node leaves it when uploads have
+caught up.
+
+A checksum mismatch, wherever found, quarantines the generation and asks the
+registered `self_heal::RepairTrigger` for `[min_token, max_token + 1)`. An
+upload mismatch also keeps the commit log (a restart replays it) and uploads
+nothing of the generation. `scrub.rs` reads through `DirectReadFile`, paced to
+`scrub_rate_bytes_per_sec`, one pass per `scrub_interval_secs`; with a healthy
+object store it is off unless `scrub_with_object_store` is set. The README
+section of the same name lists the metrics and the limits.
+
 ## Whole-file read passes are counted (2026-12-10)
 
-Every `Data.db` is read whole three times in its life: once to verify it
-before a flush promotes it, once as compaction input, and once more as the
-verification of the compaction output it is merged into. SSTable output is
-written with direct I/O, so none of those bytes are in the page cache when
-they are first read back, and compaction input is read with direct I/O by
-default. The storage metrics text reports each pass:
+Before 2026-12-12 every `Data.db` was read whole three times in its life: to
+verify it before a flush promoted it, as compaction input, and as the
+verification of the compaction output it was merged into. The two verification
+passes are gone by default (section above): `flush_verify` and
+`compaction_verify` stay at 0 unless `publish_readback` is on. Compaction
+input is read with direct I/O by default. The storage metrics text reports
+each pass:
 
 - `ferrosa_storage_sstable_read_pass_bytes_total{purpose}`: stored bytes read.
 - `ferrosa_storage_sstable_read_passes_total{purpose}`: passes completed.
@@ -855,7 +892,12 @@ before ordering/truncation. The key-only wrapper preserves the new order.
 
 ## Publication verification ownership
 
-File-output publication follows staged-length checks, component sync, a combined independent data-verification gate, component identity recheck, promotion and directory sync. Private verification receipts identify the reader that performed the checks; the publisher also validates deferred writer counts before assigning live names. Immutable parsed metadata is moved across the same-object rename rather than loaded by a second reader.
+Since 2026-12-12 the data-verification gate described here runs only with
+`[storage] publish_readback = true`. By default publication is staged-length
+checks, component sync, the partition-count check against the opened index,
+promotion and directory sync (see "Publication without a read-back").
+
+With read-back on, file-output publication follows staged-length checks, component sync, a combined independent data-verification gate, component identity recheck, promotion and directory sync. Private verification receipts identify the reader that performed the checks; the publisher also validates deferred writer counts before assigning live names. Immutable parsed metadata is moved across the same-object rename rather than loaded by a second reader.
 
 Optional compaction full decoding is integrated into this pre-promotion gate. It preserves clustered-row/partition tally checks and cancellation boundaries while retaining mandatory digest/framing validation when disabled. Corruption or incomplete validation cannot produce a usable publication receipt. Cancellation may still drain raw bytes to preserve digest-first error precedence. Component identity checks assume the staging generation namespace remains exclusively owned; they are not a security boundary against unrelated external filesystem writers.
 
