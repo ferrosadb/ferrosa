@@ -29,6 +29,8 @@ pub mod cdc;
 pub(crate) mod checkpoint;
 pub(crate) mod config;
 pub(crate) mod descriptor;
+#[cfg(test)]
+mod entry_size_tests;
 pub mod manifest;
 pub(crate) mod mutation;
 pub(crate) mod reader;
