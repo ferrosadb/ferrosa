@@ -1636,8 +1636,8 @@ mod tests {
             .coordinate_write(&table_id, &key, Arc::new(row), 1000)
             .await;
         assert!(result.is_err());
-        match result.unwrap_err() {
-            ClusterError::Unavailable {
+        match result.unwrap_err().into_kind() {
+            crate::error::ClusterErrorKind::Unavailable {
                 required, alive, ..
             } => {
                 assert_eq!(required, 2); // QUORUM of 3 = 2
@@ -2041,8 +2041,8 @@ mod tests {
                 .await;
 
             // The write should time out (only 1 ACK from local, need 2 for QUORUM).
-            match result {
-                Err(ClusterError::WriteTimeout {
+            match result.map_err(ClusterError::into_kind) {
+                Err(crate::error::ClusterErrorKind::WriteTimeout {
                     received, required, ..
                 }) => {
                     assert_eq!(required, 2, "QUORUM of RF=3 requires 2");
@@ -2280,7 +2280,10 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(ClusterError::WriteTimeout { .. })),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout { .. })
+            ),
             "expected WriteTimeout, got: {result:?}"
         );
 
@@ -2658,8 +2661,8 @@ mod tests {
             .await;
 
         // Local node ACKs (1), but LOCAL_QUORUM for dc1_rf=2 requires 2 => WriteTimeout
-        match result {
-            Err(ClusterError::WriteTimeout {
+        match result.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::WriteTimeout {
                 required, received, ..
             }) => {
                 assert_eq!(required, 2, "LOCAL_QUORUM of dc1 rf=2 requires 2");
@@ -2730,7 +2733,10 @@ mod tests {
         // dc1 ACK=1 (local), dc2 ACK=0 (remote unreachable)
         // EACH_QUORUM requires quorum in both => fail
         assert!(
-            matches!(result, Err(ClusterError::WriteTimeout { .. })),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout { .. })
+            ),
             "expected WriteTimeout, got: {result:?}"
         );
     }
@@ -3118,7 +3124,10 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(ClusterError::WriteTimeout { .. })),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout { .. })
+            ),
             "write should timeout when remote replica has no connection: {result:?}"
         );
 

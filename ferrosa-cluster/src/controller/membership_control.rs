@@ -328,16 +328,17 @@ impl Admission {
         tracing::info!(peer=%info.host_id,"requesting joiner-local verified data bootstrap");
         let dispatch = async {
             loop {
-                match request(
+                match (request(
                     &self.pm,
                     info.host_id,
                     MembershipOp::BootstrapData {
                         host_id: info.host_id,
                     },
                 )
-                .await
+                .await)
+                    .map_err(ClusterError::into_kind)
                 {
-                    Err(ClusterError::NotLeader { leader_id: None }) => {
+                    Err(crate::error::ClusterErrorKind::NotLeader { leader_id: None }) => {
                         tokio::time::sleep(Duration::from_millis(25)).await
                     }
                     result => return result,

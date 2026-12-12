@@ -1389,7 +1389,7 @@ mod tests {
         assert!(result.is_err(), "expected error for invalid JSON");
         let err = result.unwrap_err();
         assert!(
-            matches!(err, ClusterError::Internal(_)),
+            matches!(err.kind(), crate::error::ClusterErrorKind::Internal(_)),
             "expected ClusterError::Internal, got {err:?}"
         );
     }

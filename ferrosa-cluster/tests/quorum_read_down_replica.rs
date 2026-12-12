@@ -458,8 +458,8 @@ async fn local_quorum_read_fails_loud_when_only_one_replica_can_answer() {
     kill(&mut cluster.node2).await;
 
     let (result, elapsed) = ledger_read(&cluster.coordinator).await;
-    match result {
-        Err(ClusterError::ReadTimeout {
+    match result.map_err(ClusterError::into_kind) {
+        Err(ferrosa_cluster::error::ClusterErrorKind::ReadTimeout {
             consistency,
             received,
             required,

@@ -1725,8 +1725,9 @@ mod tests {
         // not some unrelated error type.
         let err = result.unwrap_err();
         let is_replication_or_net = matches!(
-            err,
-            ClusterError::ReplicationFailed(_) | ClusterError::Net(_)
+            err.kind(),
+            crate::error::ClusterErrorKind::ReplicationFailed(_)
+                | crate::error::ClusterErrorKind::Net(_)
         );
         assert!(
             is_replication_or_net,
@@ -1751,7 +1752,10 @@ mod tests {
         let result = decode_mutation(&[0xFF, 0xFF, 0xFF, 0xFF]);
         assert!(result.is_err(), "garbage bytes should fail to decode");
         assert!(
-            matches!(result.unwrap_err(), ClusterError::Internal(_)),
+            matches!(
+                result.unwrap_err().kind(),
+                crate::error::ClusterErrorKind::Internal(_)
+            ),
             "error should be ClusterError::Internal"
         );
     }

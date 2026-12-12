@@ -95,8 +95,8 @@ async fn dc_partition_does_not_cause_global_outage() {
     }
     // SERIAL (cross-DC LWT) still NotImplemented in Sprint 7.
     let r = route_for_cl(ConsistencyLevel::Serial, 2).into_result();
-    match r {
-        Err(ClusterError::NotImplemented { feature }) => {
+    match r.map_err(ClusterError::into_kind) {
+        Err(ferrosa_cluster::error::ClusterErrorKind::NotImplemented { feature }) => {
             assert!(
                 feature.contains("SERIAL"),
                 "SERIAL feature label expected in NotImplemented: {feature}"

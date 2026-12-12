@@ -339,8 +339,8 @@ fn bounded_partition_stream(
 /// ferrosa-memory's transient-error classifier recognised them (outage
 /// 2026-10-10, t_43f70b3a). Everything else keeps its message form.
 fn cluster_error_to_common(err: ClusterError) -> ferrosa_common::Error {
-    match err {
-        ClusterError::ReadTimeout {
+    match err.into_kind() {
+        crate::error::ClusterErrorKind::ReadTimeout {
             consistency,
             received,
             required,
@@ -351,7 +351,7 @@ fn cluster_error_to_common(err: ClusterError) -> ferrosa_common::Error {
             required,
             data_present,
         }),
-        ClusterError::WriteTimeout {
+        crate::error::ClusterErrorKind::WriteTimeout {
             consistency,
             received,
             required,
@@ -360,7 +360,7 @@ fn cluster_error_to_common(err: ClusterError) -> ferrosa_common::Error {
             received,
             required,
         }),
-        ClusterError::Unavailable {
+        crate::error::ClusterErrorKind::Unavailable {
             consistency,
             required,
             alive,
@@ -369,7 +369,7 @@ fn cluster_error_to_common(err: ClusterError) -> ferrosa_common::Error {
             required,
             alive,
         }),
-        ClusterError::Overloaded(msg) => {
+        crate::error::ClusterErrorKind::Overloaded(msg) => {
             ferrosa_common::Error::InvalidData(format!("overloaded: {msg}"))
         }
         other => ferrosa_common::Error::InvalidData(format!("cluster: {other}")),

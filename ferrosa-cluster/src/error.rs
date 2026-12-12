@@ -99,6 +99,38 @@ pub enum ClusterError {
     DataMovementUnverified(String),
 }
 
+/// The payload of a [`ClusterError`], for matching: `match err.kind() { .. }`.
+///
+/// Transitional: still the same type as `ClusterError` until it is boxed.
+pub type ClusterErrorKind = ClusterError;
+
+impl ClusterError {
+    /// The error's payload, for matching.
+    pub fn kind(&self) -> &ClusterErrorKind {
+        self
+    }
+
+    /// Take the payload by value.
+    pub fn into_kind(self) -> ClusterErrorKind {
+        self
+    }
+
+    /// [`ClusterErrorKind::PairWriteUnavailable`].
+    pub fn pair_write_unavailable() -> Self {
+        ClusterErrorKind::PairWriteUnavailable
+    }
+
+    /// [`ClusterErrorKind::NotPrimary`].
+    pub fn not_primary() -> Self {
+        ClusterErrorKind::NotPrimary
+    }
+
+    /// [`ClusterErrorKind::CatchUpRequired`].
+    pub fn catch_up_required() -> Self {
+        ClusterErrorKind::CatchUpRequired
+    }
+}
+
 impl fmt::Display for ClusterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -219,7 +251,7 @@ mod tests {
         };
         assert!(e.to_string().contains("QUORUM"));
 
-        let e = ClusterError::PairWriteUnavailable;
+        let e = ClusterError::pair_write_unavailable();
         assert!(e.to_string().contains("primary"));
 
         // A DDL that could not be agreed names the statement, the bound it
@@ -271,10 +303,13 @@ mod tests {
             ),
             (ClusterError::Overloaded(s("q")), s("overloaded: q")),
             (
-                ClusterError::PairWriteUnavailable,
+                ClusterError::pair_write_unavailable(),
                 s("pair mode: primary unavailable"),
             ),
-            (ClusterError::NotPrimary, s("this node is not the primary")),
+            (
+                ClusterError::not_primary(),
+                s("this node is not the primary"),
+            ),
             (
                 ClusterError::NotLeader { leader_id: Some(4) },
                 s("not Raft leader; forward to node 4"),
@@ -316,7 +351,7 @@ mod tests {
                 s("replication failed: p"),
             ),
             (
-                ClusterError::CatchUpRequired,
+                ClusterError::catch_up_required(),
                 s("peer requires full catch-up"),
             ),
             (ClusterError::RaftError(s("e")), s("raft error: e")),
@@ -371,6 +406,9 @@ mod tests {
     fn net_error_conversion() {
         let net_err = ferrosa_net::error::NetError::Timeout("test".into());
         let cluster_err: ClusterError = net_err.into();
-        assert!(matches!(cluster_err, ClusterError::Net(_)));
+        assert!(matches!(
+            cluster_err.kind(),
+            crate::error::ClusterErrorKind::Net(_)
+        ));
     }
 }

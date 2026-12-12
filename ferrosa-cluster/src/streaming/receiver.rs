@@ -1218,7 +1218,10 @@ mod tests {
         let result = StreamReceiver::receive_and_apply(&storage, start, chunks, end).await;
 
         assert!(
-            matches!(result, Err(ClusterError::Internal(_))),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::Internal(_))
+            ),
             "expected ClusterError::Internal for bad checksum"
         );
     }
@@ -1255,7 +1258,10 @@ mod tests {
         let result = StreamReceiver::receive_and_apply(&storage, start, chunks, end).await;
 
         assert!(
-            matches!(result, Err(ClusterError::Internal(_))),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::Internal(_))
+            ),
             "expected ClusterError::Internal for count mismatch"
         );
     }
@@ -1508,7 +1514,10 @@ mod tests {
 
         let result = session.apply_chunk(chunk);
         assert!(
-            matches!(result, Err(ClusterError::Internal(_))),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::Internal(_))
+            ),
             "mismatched session_id must be rejected"
         );
     }
@@ -1841,7 +1850,7 @@ mod tests {
 
         let result = SstableStreamReceiver::receive_and_write(start, chunks, end, dest_path);
         assert!(
-            matches!(result, Err(ClusterError::Internal(ref msg)) if msg.contains("checksum")),
+            matches!(result.as_ref().map_err(ClusterError::kind), Err(crate::error::ClusterErrorKind::Internal(ref msg)) if msg.contains("checksum")),
             "bad checksum must produce ClusterError::Internal with checksum message"
         );
     }
@@ -1893,7 +1902,7 @@ mod tests {
 
         let result = session.finish(end);
         assert!(
-            matches!(result, Err(ClusterError::Internal(ref msg)) if msg.contains("checksum")),
+            matches!(result.as_ref().map_err(ClusterError::kind), Err(crate::error::ClusterErrorKind::Internal(ref msg)) if msg.contains("checksum")),
             "bad checksum must produce ClusterError::Internal with checksum message"
         );
         assert!(
@@ -1955,7 +1964,7 @@ mod tests {
         });
 
         assert!(
-            matches!(result, Err(ClusterError::Internal(ref msg)) if msg.contains("existing component checksum mismatch")),
+            matches!(result.as_ref().map_err(ClusterError::kind), Err(crate::error::ClusterErrorKind::Internal(ref msg)) if msg.contains("existing component checksum mismatch")),
             "mismatched existing destinations should fail closed instead of being replaced"
         );
         assert_eq!(
@@ -2077,7 +2086,7 @@ mod tests {
 
         let result = SstableStreamReceiver::receive_and_write(start, chunks, end, dest_path);
         assert!(
-            matches!(result, Err(ClusterError::Internal(ref msg)) if msg.contains("byte count")),
+            matches!(result.as_ref().map_err(ClusterError::kind), Err(crate::error::ClusterErrorKind::Internal(ref msg)) if msg.contains("byte count")),
             "byte count mismatch must produce ClusterError::Internal"
         );
     }
@@ -2117,7 +2126,10 @@ mod tests {
 
         let result = session.apply_chunk(chunk);
         assert!(
-            matches!(result, Err(ClusterError::Internal(_))),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::Internal(_))
+            ),
             "session_id mismatch in chunk must be rejected"
         );
     }

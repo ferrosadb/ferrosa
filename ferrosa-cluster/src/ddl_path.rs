@@ -1129,9 +1129,9 @@ pub async fn route_ddl_to_leader(
         std::time::Duration::from_millis(500),
     );
     let attempt = || async {
-        match execute_via_raft(raft, op).await {
+        match (execute_via_raft(raft, op).await).map_err(ClusterError::into_kind) {
             Ok(index) => Ok(DdlRoute::Committed(index)),
-            Err(ClusterError::NotLeader {
+            Err(crate::error::ClusterErrorKind::NotLeader {
                 leader_id: Some(leader),
             }) => resolve(leader)
                 .map(DdlRoute::Forward)
@@ -1146,7 +1146,7 @@ pub async fn route_ddl_to_leader(
     crate::raft_forward::retry_while_leaderless(
         &format!("DDL forwarding failed for {}", ddl_op_target(op)),
         retry,
-        |e| matches!(e, ClusterError::NotLeader { .. }),
+        |e| matches!(e.kind(), crate::error::ClusterErrorKind::NotLeader { .. }),
         attempt,
     )
     .await
@@ -1342,7 +1342,7 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
             }
         };
 
-        match execute_via_raft(&self.raft, &op).await {
+        match (execute_via_raft(&self.raft, &op).await).map_err(ClusterError::into_kind) {
             Ok(committed_index) => {
                 // P0-21: after a successful JoinNode commit, promote the new
                 // node to openraft voter via change_membership so the leader
@@ -1457,7 +1457,7 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
                     &committed_index.to_be_bytes(),
                 )))
             }
-            Err(ClusterError::NotLeader {
+            Err(crate::error::ClusterErrorKind::NotLeader {
                 leader_id: Some(leader_node_id),
             }) => {
                 let leader_uuid = self
@@ -1616,7 +1616,10 @@ impl ferrosa_net::rpc::handler::RpcHandler for LazyClusterDdlForwardHandler {
 /// True for the refusal a node gives while no leader is known: it has just
 /// stepped down (or never led) and the election has not finished.
 pub(crate) fn is_election_window_rejection(error: &ClusterError) -> bool {
-    matches!(error, ClusterError::NotLeader { leader_id: None })
+    matches!(
+        error.kind(),
+        crate::error::ClusterErrorKind::NotLeader { leader_id: None }
+    )
 }
 
 /// Variant name of a DDL operation, for logs (no schema payload).
@@ -2191,7 +2194,7 @@ mod tests {
         let op = DdlOperation::CreateKeyspace(simple_keyspace("ks"));
         let err = ddl.execute(op).await.unwrap_err();
         assert!(
-            matches!(err, ClusterError::Internal(_)),
+            matches!(err.kind(), crate::error::ClusterErrorKind::Internal(_)),
             "Unavailable should return Internal error, got {err:?}"
         );
     }
@@ -2545,8 +2548,8 @@ mod tests {
             panic!("formation never published, yet a path was returned");
         };
         let elapsed = started.elapsed();
-        match &err {
-            ClusterError::DdlFormationInProgress {
+        match err.kind() {
+            crate::error::ClusterErrorKind::DdlFormationInProgress {
                 waited_ms,
                 bound_ms,
             } => {
@@ -2606,7 +2609,10 @@ mod tests {
             "malformed JSON must produce an error from DdlOperation::from_bytes"
         );
         assert!(
-            matches!(result.unwrap_err(), ClusterError::Internal(_)),
+            matches!(
+                result.unwrap_err().kind(),
+                crate::error::ClusterErrorKind::Internal(_)
+            ),
             "error must be ClusterError::Internal"
         );
     }

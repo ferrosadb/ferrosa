@@ -86,26 +86,26 @@ pub fn after_round(
 /// Whether a replay failure can succeed when re-sent once a leader is
 /// elected and its lane is up. Encoding failures and refusals cannot.
 pub fn is_retryable_forward_error(error: &ClusterError) -> bool {
-    match error {
-        ClusterError::Net(_)
-        | ClusterError::NotLeader { .. }
-        | ClusterError::Overloaded(_)
-        | ClusterError::RaftError(_)
-        | ClusterError::Internal(_)
-        | ClusterError::Unavailable { .. }
-        | ClusterError::WriteTimeout { .. }
-        | ClusterError::ReadTimeout { .. }
-        | ClusterError::ReplicationFailed(_)
-        | ClusterError::CatchUpRequired
-        | ClusterError::DdlProposalNotAgreed { .. }
-        | ClusterError::DdlFormationInProgress { .. } => true,
-        ClusterError::Storage(_)
-        | ClusterError::PairWriteUnavailable
-        | ClusterError::NotPrimary
-        | ClusterError::ModeTransitionRejected(_)
-        | ClusterError::NotApproved(_)
-        | ClusterError::NotImplemented { .. }
-        | ClusterError::DataMovementUnverified(_) => false,
+    match error.kind() {
+        crate::error::ClusterErrorKind::Net(_)
+        | crate::error::ClusterErrorKind::NotLeader { .. }
+        | crate::error::ClusterErrorKind::Overloaded(_)
+        | crate::error::ClusterErrorKind::RaftError(_)
+        | crate::error::ClusterErrorKind::Internal(_)
+        | crate::error::ClusterErrorKind::Unavailable { .. }
+        | crate::error::ClusterErrorKind::WriteTimeout { .. }
+        | crate::error::ClusterErrorKind::ReadTimeout { .. }
+        | crate::error::ClusterErrorKind::ReplicationFailed(_)
+        | crate::error::ClusterErrorKind::CatchUpRequired
+        | crate::error::ClusterErrorKind::DdlProposalNotAgreed { .. }
+        | crate::error::ClusterErrorKind::DdlFormationInProgress { .. } => true,
+        crate::error::ClusterErrorKind::Storage(_)
+        | crate::error::ClusterErrorKind::PairWriteUnavailable
+        | crate::error::ClusterErrorKind::NotPrimary
+        | crate::error::ClusterErrorKind::ModeTransitionRejected(_)
+        | crate::error::ClusterErrorKind::NotApproved(_)
+        | crate::error::ClusterErrorKind::NotImplemented { .. }
+        | crate::error::ClusterErrorKind::DataMovementUnverified(_) => false,
     }
 }
 

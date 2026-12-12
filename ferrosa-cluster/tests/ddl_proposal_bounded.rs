@@ -124,8 +124,8 @@ async fn ddl_proposal_on_a_leader_that_cannot_commit_fails_bounded_and_names_the
     // The bound that expired is the existing agreement bound, and the class is a
     // retryable one: the DDL is unconfirmed, so the client must retry (possibly
     // on another node) rather than treat the statement as done.
-    match &err {
-        ferrosa_cluster::ClusterError::DdlProposalNotAgreed {
+    match err.kind() {
+        ferrosa_cluster::error::ClusterErrorKind::DdlProposalNotAgreed {
             operation,
             required,
             alive,

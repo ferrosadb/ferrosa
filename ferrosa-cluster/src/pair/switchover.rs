@@ -213,7 +213,7 @@ pub async fn initiate_switchover(
     root: &std::path::Path,
 ) -> Result<()> {
     if **role.load() != PairRole::Primary {
-        return Err(ClusterError::NotPrimary);
+        return Err(ClusterError::not_primary());
     }
     if peer_manager
         .peer_capabilities(peer_host_id)

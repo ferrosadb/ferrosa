@@ -478,8 +478,8 @@ mod tests {
     fn into_result_short_circuits_only_not_implemented() {
         // SERIAL multi-DC remains NotImplemented in Sprint 7.
         let r = route_for_cl(ConsistencyLevel::Serial, 2).into_result();
-        match r {
-            Err(ClusterError::NotImplemented { feature }) => {
+        match r.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::NotImplemented { feature }) => {
                 assert!(feature.contains("SERIAL"));
             }
             other => panic!("expected Err(NotImplemented), got {other:?}"),

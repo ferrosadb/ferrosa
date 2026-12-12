@@ -674,7 +674,10 @@ mod tests {
 
         let result = StreamReceiver::validate_end(&mutations, &end_payload);
         assert!(
-            matches!(result, Err(ClusterError::Internal(_))),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::Internal(_))
+            ),
             "bad checksum must produce ClusterError::Internal"
         );
     }

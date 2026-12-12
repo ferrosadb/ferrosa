@@ -1966,7 +1966,7 @@ impl ClusterCoordinator {
 
         for &target in &candidates {
             if Some(target) == local_replica {
-                match read_local_partition(
+                match (read_local_partition(
                     &self.storage,
                     table_id.clone(),
                     key.clone(),
@@ -1976,7 +1976,8 @@ impl ClusterCoordinator {
                 )
                 .await
                 .map(|opt| opt.map(|p| p.rows))
-                .map_err(ClusterError::Storage)
+                .map_err(ClusterError::Storage))
+                .map_err(ClusterError::into_kind)
                 {
                     Ok(Some(rows)) if !rows.is_empty() => return Ok(Some(rows)),
                     Ok(_) => {
@@ -2004,7 +2005,9 @@ impl ClusterCoordinator {
                         // answer is not an error.
                         return Ok(None);
                     }
-                    Err(ClusterError::Storage(ref e)) if e.corrupt_sstable_range().is_some() => {
+                    Err(crate::error::ClusterErrorKind::Storage(ref e))
+                        if e.corrupt_sstable_range().is_some() =>
+                    {
                         // Genuine local SSTable corruption (storage already
                         // quarantined it). Treat it as a failed replica: record
                         // the range so a successful failover triggers repair,
@@ -4405,8 +4408,9 @@ mod tests {
             .expect_err("a remote FTI failure must not return a partial union");
         assert!(
             matches!(
-                error,
-                ClusterError::Internal(_) | ClusterError::ReadTimeout { .. }
+                error.kind(),
+                crate::error::ClusterErrorKind::Internal(_)
+                    | crate::error::ClusterErrorKind::ReadTimeout { .. }
             ),
             "expected a loud replica error, got {error:?}"
         );
@@ -4597,8 +4601,8 @@ mod tests {
 
         let result = coordinator.coordinate_read(&table_id, &key).await;
         assert!(result.is_err(), "should fail with Unavailable");
-        match result.unwrap_err() {
-            ClusterError::Unavailable {
+        match result.unwrap_err().into_kind() {
+            crate::error::ClusterErrorKind::Unavailable {
                 required, alive, ..
             } => {
                 assert_eq!(required, 2, "QUORUM of RF=3 requires 2");
@@ -4876,8 +4880,8 @@ mod tests {
         // Quorum requires 2 responses; only local (1) will succeed.
         // The remote digest read will fail (no real connection).
         let result = coordinator.coordinate_read(&table_id, &key).await;
-        match result {
-            Err(ClusterError::ReadTimeout { required, .. }) => {
+        match result.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::ReadTimeout { required, .. }) => {
                 assert_eq!(required, 2, "QUORUM of RF=3 requires 2");
             }
             other => panic!("expected ReadTimeout, got: {other:?}"),
@@ -5538,8 +5542,8 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            each_quorum,
-            Err(ClusterError::NotImplemented { .. })
+            each_quorum.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::NotImplemented { .. })
         ));
 
         slow_server
@@ -7061,7 +7065,7 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(ClusterError::ReadTimeout { received: 0, .. })),
+            matches!(result.as_ref().map_err(ClusterError::kind), Err(crate::error::ClusterErrorKind::ReadTimeout { received: 0, .. })),
             "an unsupported suffix operation must fail loudly, not masquerade as an empty key: {result:?}"
         );
     }
@@ -7142,8 +7146,8 @@ mod tests {
 
         assert!(
             matches!(
-                result,
-                Err(ClusterError::ReadTimeout {
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::ReadTimeout {
                     ref consistency,
                     received: 0,
                     ..
@@ -7192,8 +7196,8 @@ mod tests {
             .coordinate_read_nts(&table_id, &key, ConsistencyLevel::LocalQuorum, &strategy)
             .await;
 
-        match result {
-            Err(ClusterError::Unavailable {
+        match result.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::Unavailable {
                 required, alive, ..
             }) => {
                 assert_eq!(required, 2, "LOCAL_QUORUM of rf=3 requires 2");

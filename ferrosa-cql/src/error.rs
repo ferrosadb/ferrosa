@@ -570,8 +570,8 @@ impl From<std::io::Error> for CqlError {
 impl From<ferrosa_cluster::ClusterError> for CqlError {
     fn from(err: ferrosa_cluster::ClusterError) -> Self {
         use ferrosa_cluster::ClusterError;
-        match err {
-            ClusterError::Unavailable {
+        match err.into_kind() {
+            ferrosa_cluster::error::ClusterErrorKind::Unavailable {
                 consistency,
                 required,
                 alive,
@@ -580,7 +580,7 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 required,
                 alive,
             },
-            ClusterError::WriteTimeout {
+            ferrosa_cluster::error::ClusterErrorKind::WriteTimeout {
                 consistency,
                 received,
                 required,
@@ -590,14 +590,14 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 required,
                 "SIMPLE",
             ),
-            ClusterError::DdlProposalNotAgreed {
+            ferrosa_cluster::error::ClusterErrorKind::DdlProposalNotAgreed {
                 operation,
                 required,
                 alive,
                 timeout_ms,
                 elapsed_ms,
             } => Self::ddl_proposal_not_agreed(operation, required, alive, timeout_ms, elapsed_ms),
-            ClusterError::ReadTimeout {
+            ferrosa_cluster::error::ClusterErrorKind::ReadTimeout {
                 consistency,
                 received,
                 required,
@@ -608,7 +608,7 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 required,
                 data_present,
             },
-            ClusterError::Overloaded(msg) => Self::Overloaded(msg),
+            ferrosa_cluster::error::ClusterErrorKind::Overloaded(msg) => Self::Overloaded(msg),
             // Typed storage refusals map exactly as `From<ferrosa_common::Error>`
             // maps them (Overloaded keeps its `table=.. reason=..` text).
             ClusterError::Storage(e)
@@ -622,7 +622,7 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
             {
                 Self::from(e)
             }
-            ClusterError::Storage(e) if e.is_backpressure() => {
+            ferrosa_cluster::error::ClusterErrorKind::Storage(e) if e.is_backpressure() => {
                 tracing::warn!(error = %e, "legacy string-matched cluster storage backpressure error");
                 Self::Overloaded(format!("storage backpressure: {e}"))
             }

@@ -3098,7 +3098,10 @@ mod tests {
             .expect("the forwarder must deliver its failure")
             .expect_err("a heartbeat-only stream must fail");
         assert!(
-            matches!(err, ClusterError::ReadTimeout { .. }),
+            matches!(
+                err.kind(),
+                crate::error::ClusterErrorKind::ReadTimeout { .. }
+            ),
             "a no-data stall is a retryable read timeout, got {err:?}"
         );
         assert!(matches!(forwarder.await.unwrap(), ForwardOutcome::Failed));
@@ -3872,8 +3875,8 @@ mod tests {
             delivered_done: 0,
             expected_done: 1,
         });
-        match e {
-            Err(ClusterError::ReadTimeout {
+        match e.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::ReadTimeout {
                 received,
                 required,
                 data_present,
@@ -3893,7 +3896,10 @@ mod tests {
             request_id: 7,
             idle_timeout: std::time::Duration::from_secs(30),
         });
-        assert!(matches!(e, Err(ClusterError::ReadTimeout { .. })));
+        assert!(matches!(
+            e.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::ReadTimeout { .. })
+        ));
     }
 
     #[test]
@@ -3904,7 +3910,10 @@ mod tests {
             which: "RangeReadStreamChunk",
             message: "boom".to_string(),
         });
-        assert!(matches!(e, Err(ClusterError::Internal(_))));
+        assert!(matches!(
+            e.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::Internal(_))
+        ));
     }
 
     #[tokio::test]
@@ -3984,7 +3993,10 @@ mod tests {
         }
         let failure = failure.expect("replica failure must be delivered");
         assert!(
-            matches!(failure, Err(ClusterError::ReadTimeout { .. })),
+            matches!(
+                failure.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::ReadTimeout { .. })
+            ),
             "a failed replica must not become silent exhaustion: {failure:?}"
         );
         drop(rx);
@@ -4022,7 +4034,10 @@ mod tests {
             .await
             .expect("an unclean close must yield a terminal item, not None");
         assert!(
-            matches!(terminal, Err(ClusterError::Internal(_))),
+            matches!(
+                terminal.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::Internal(_))
+            ),
             "an unclean forwarder close must be a LOUD error, not silent exhaustion"
         );
         assert!(

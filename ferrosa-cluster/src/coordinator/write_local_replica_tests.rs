@@ -238,8 +238,8 @@ async fn failed_local_write_is_a_failed_replica_on_both_paths() {
             .await;
         assert!(
             matches!(
-                result,
-                Err(ClusterError::WriteTimeout {
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout {
                     received: 0,
                     required: 1,
                     ..
@@ -287,8 +287,8 @@ async fn quorum_is_not_acknowledged_by_the_local_write_alone_on_both_paths() {
 
         assert!(
             matches!(
-                result,
-                Err(ClusterError::WriteTimeout {
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout {
                     received: 1,
                     required: 2,
                     ..

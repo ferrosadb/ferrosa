@@ -586,8 +586,8 @@ mod tests {
         decode_ack(&ok_bytes).unwrap();
 
         let err_bytes = encoded_ack(&ForwardAckBody::Err("boom".into()));
-        match decode_ack(&err_bytes) {
-            Err(ClusterError::RaftError(msg)) => assert_eq!(msg, "boom"),
+        match (decode_ack(&err_bytes)).map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::RaftError(msg)) => assert_eq!(msg, "boom"),
             other => panic!("expected RaftError(\"boom\"), got {other:?}"),
         }
     }
@@ -667,8 +667,8 @@ mod tests {
         )
         .await;
 
-        match result {
-            Err(ClusterError::Internal(m)) => assert!(m.contains("99")),
+        match result.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::Internal(m)) => assert!(m.contains("99")),
             other => panic!("expected Internal error, got {other:?}"),
         }
     }
@@ -685,7 +685,10 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(result, Err(ClusterError::Internal(_))));
+        assert!(matches!(
+            result.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::Internal(_))
+        ));
     }
 
     fn join_and_assign(host_id: Uuid) -> (RaftCommand, RaftCommand) {
@@ -799,7 +802,9 @@ mod tests {
             Err(ProposeError::Other("storage failed".into()))
         })
         .await;
-        assert!(matches!(result, Err(ClusterError::RaftError(m)) if m == "storage failed"));
+        assert!(
+            matches!(result.as_ref().map_err(ClusterError::kind), Err(crate::error::ClusterErrorKind::RaftError(m)) if m == "storage failed")
+        );
     }
 
     #[tokio::test]
@@ -935,8 +940,10 @@ mod tests {
         let err = forward_raft_command_to_leader(&peer_manager, leader_uuid, sample_command())
             .await
             .expect_err("leader rejection must propagate");
-        match err {
-            ClusterError::RaftError(m) => assert!(m.contains("simulated leader rejection")),
+        match err.into_kind() {
+            crate::error::ClusterErrorKind::RaftError(m) => {
+                assert!(m.contains("simulated leader rejection"))
+            }
             other => panic!("expected RaftError, got {other:?}"),
         }
 
