@@ -240,7 +240,7 @@ numeric compare.
 
 **Operators** (`exec`): `seq_scan`, `filter`, `project`, `hash_join` (inner
 equi-join; NULL keys never match), `sort` (stable, multi-key, Postgres NULL
-placement: ASC⇒NULLS LAST, DESC⇒NULLS FIRST), `hash_aggregate` (first-seen group
+placement: ASC⇒NULLS LAST, DESC⇒NULLS FIRST; the comparison is `Value::sort_cmp`, a total order with NaN above every number, as PostgreSQL sorts), `hash_aggregate` (first-seen group
 order; ungrouped-empty yields one row), `dedup` (DISTINCT, first-occurrence
 order), `limit_offset`.
 

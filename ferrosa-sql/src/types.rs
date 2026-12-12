@@ -305,7 +305,7 @@ fn normalize_numeric(mut unscaled: BigInt, mut scale: i32) -> (BigInt, i32) {
 /// Compare two decimals by value by aligning their scales. The decimal with the
 /// SMALLER scale is multiplied up to the larger scale (`unscaled * 10^delta`),
 /// then the two unscaled integers are compared directly. All integer math.
-fn cmp_numeric(ua: &BigInt, sa: i32, ub: &BigInt, sb: i32) -> Ordering {
+pub(crate) fn cmp_numeric(ua: &BigInt, sa: i32, ub: &BigInt, sb: i32) -> Ordering {
     if sa == sb {
         return ua.cmp(ub);
     }

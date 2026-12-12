@@ -21,6 +21,7 @@ mod parser_dml;
 mod parser_scalar;
 pub mod plan;
 pub mod provider;
+mod sort_order;
 pub mod spill;
 pub mod types;
 

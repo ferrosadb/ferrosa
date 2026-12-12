@@ -53,37 +53,19 @@ pub struct SortKey {
     pub dir: SortDir,
 }
 
-/// Compare two values for `ORDER BY`, honoring Postgres NULL placement:
-/// ASC ⇒ NULLS LAST, DESC ⇒ NULLS FIRST. Non-null comparison uses
-/// [`Value::sql_cmp`]; a `None` result (type mismatch / UNKNOWN) is treated as
-/// `Equal` so the sort stays total and stable.
+/// Compare two values for `ORDER BY`: [`Value::sort_cmp`], a total order with
+/// NULL greatest, reversed for DESC. That gives PostgreSQL's NULL placement
+/// (ASC ⇒ NULLS LAST, DESC ⇒ NULLS FIRST) and NaN above every number. An
+/// UNKNOWN `sql_cmp` used to be folded to `Equal`, which is not an order: the
+/// result then depended on arrival order.
 ///
 /// `pub(crate)` so [`crate::spill::SqlOrder`] orders spilled rows with the exact
 /// comparator the in-memory sort used — that identity is what makes spilling an
 /// invisible change.
 pub(crate) fn order_cmp(a: &Value, b: &Value, dir: SortDir) -> Ordering {
-    match (a.is_null(), b.is_null()) {
-        (true, true) => Ordering::Equal,
-        // ASC ⇒ NULLs sort after non-nulls; DESC ⇒ NULLs sort before.
-        (true, false) => match dir {
-            SortDir::Asc => Ordering::Greater,
-            SortDir::Desc => Ordering::Less,
-        },
-        (false, true) => match dir {
-            SortDir::Asc => Ordering::Less,
-            SortDir::Desc => Ordering::Greater,
-        },
-        (false, false) => {
-            let base = a.sql_cmp(b).unwrap_or(Ordering::Equal);
-            match dir {
-                SortDir::Asc => base,
-                SortDir::Desc => match base {
-                    Ordering::Less => Ordering::Greater,
-                    Ordering::Equal => Ordering::Equal,
-                    Ordering::Greater => Ordering::Less,
-                },
-            }
-        }
+    match dir {
+        SortDir::Asc => a.sort_cmp(b),
+        SortDir::Desc => a.sort_cmp(b).reverse(),
     }
 }
 
@@ -360,7 +342,10 @@ impl Accumulator {
                     let take = match &self.extreme {
                         None => true,
                         Some(cur) => {
-                            let ord = v.sql_cmp(cur).unwrap_or(Ordering::Equal);
+                            // PostgreSQL's min/max use the btree order, so
+                            // NaN is the greatest float and an array with a
+                            // NULL element is greater than one without.
+                            let ord = v.sort_cmp(cur);
                             match spec.func {
                                 AggFunc::Min => ord == Ordering::Less,
                                 AggFunc::Max => ord == Ordering::Greater,

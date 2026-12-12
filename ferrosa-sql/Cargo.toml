@@ -31,6 +31,8 @@ ferrosa-jsonb = { path = "../ferrosa-jsonb" }
 
 [dev-dependencies]
 tempfile = "3"
+# `order_total` checks that ORDER BY is a total order over generated values.
+proptest = "1"
 # `spill_operators` raises the process soft `RLIMIT_NOFILE` to its hard limit,
 # so the plain-`cargo test` (single-process, one-thread-per-test) gate is not
 # defeated by a low descriptor default (macOS shells default to 256) while a
