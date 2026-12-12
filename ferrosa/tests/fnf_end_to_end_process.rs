@@ -11,9 +11,9 @@
 //! the `fnf` magic, a BTI one does not. A test that compared answers without
 //! this would pass with both tables stored as BTI.
 //!
-//! * [`an_fnf_table_answers_as_its_bti_twin_across_flush_and_restart`]: the
+//! * `an_fnf_table_answers_as_its_bti_twin_across_flush_and_restart`: the
 //!   table option, with a local `file://` object store so the upload path runs.
-//! * [`a_node_whose_default_is_fnf_stores_every_table_as_fnf_and_restarts`]:
+//! * `a_node_whose_default_is_fnf_stores_every_table_as_fnf_and_restarts`:
 //!   the node default. Every table that names no format is written as `fnf`,
 //!   the node comes back up from those files, and so does a node whose
 //!   default is BTI.
