@@ -432,6 +432,7 @@ fn function(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
             Ok(best)
         }
         Func::Now => Ok(Value::Timestamp(env.rt.now_micros)),
+        Func::PgSleep => pg_sleep(eval(&args[0], env)?),
         Func::Extract => super::extract::extract(&eval(&args[0], env)?, &eval(&args[1], env)?),
         Func::DatePart => super::extract::date_part(&eval(&args[0], env)?, &eval(&args[1], env)?),
         Func::Timezone => {
@@ -1149,6 +1150,30 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
 
 fn out_of_range(ty: &str) -> ExecError {
     ExecError::eval("22003", format!("{ty} out of range"))
+}
+
+/// `pg_sleep(seconds)`. Strict: NULL in, NULL out. A negative or NaN duration
+/// returns at once, as in PostgreSQL. The executor runs on a blocking thread,
+/// so the sleep holds that thread and nothing else. A duration no clock can
+/// represent (infinity) is refused rather than holding the thread forever:
+/// there is no query cancel to end it (t_b254fd86).
+fn pg_sleep(v: Value) -> R<Value> {
+    let secs = match v {
+        Value::Null => return Ok(Value::Null),
+        // An untyped literal (`pg_sleep('1.5')`) is read as double precision.
+        other => as_f64(&cast(other, ColumnType::Float)?)?,
+    };
+    if secs.is_nan() || secs <= 0.0 {
+        return Ok(Value::Text("".into()));
+    }
+    let duration = std::time::Duration::try_from_secs_f64(secs).map_err(|_| {
+        ExecError::eval(
+            "22008",
+            format!("pg_sleep({secs}) cannot be timed, and no query cancel could end it"),
+        )
+    })?;
+    std::thread::sleep(duration);
+    Ok(Value::Text("".into()))
 }
 
 /// `22007` (invalid_datetime_format), as PostgreSQL reports bad date/time text.

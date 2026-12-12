@@ -1525,6 +1525,45 @@ async fn an_iso_8601_timestamp_parameter_is_accepted() {
     assert_eq!(shown, cases.map(|(_, s)| s));
 }
 
+/// t_f0ec1444 — `pg_sleep(seconds)` sleeps, then returns `void` (OID 2278): a
+/// non-NULL value whose text and binary forms are both empty. It is strict, so
+/// `pg_sleep(NULL)` is NULL; a negative or NaN duration returns at once
+/// (checked on PostgreSQL 16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pg_sleep_sleeps_and_returns_void() {
+    let fx = start().await;
+    let began = std::time::Instant::now();
+    let row = fx
+        .client
+        .query_one("SELECT pg_sleep(0.2)", &[])
+        .await
+        .expect("pg_sleep runs");
+    assert!(
+        began.elapsed() >= Duration::from_millis(200),
+        "pg_sleep(0.2) returned after {:?}",
+        began.elapsed()
+    );
+    assert_eq!(row.columns()[0].name(), "pg_sleep");
+    assert_eq!(row.columns()[0].type_().oid(), 2278, "void");
+    let value = row.get::<_, Option<RawBytes>>(0).expect("void is not NULL");
+    assert!(value.0.is_empty(), "void has no bytes: {:?}", value.0);
+
+    let shown: Vec<Option<String>> = fx
+        .client
+        .simple_query("SELECT pg_sleep(-1), pg_sleep('NaN'), pg_sleep(NULL)")
+        .await
+        .expect("pg_sleep runs in text")
+        .into_iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => {
+                Some((0..3).map(|i| r.get(i).map(str::to_string)).collect())
+            }
+            _ => None,
+        })
+        .expect("one row");
+    assert_eq!(shown, [Some(String::new()), Some(String::new()), None]);
+}
+
 /// The text of each column of the first row a simple query returns.
 async fn first_row_text(fx: &Fixture, sql: &str) -> Vec<Option<String>> {
     fx.client
