@@ -680,7 +680,7 @@ fn decode_param_text(type_oid: i32, raw: &[u8]) -> Result<SqlValue, ParamError> 
             .map_err(|_| bad("not a uuid")),
         // bytea: a `\x<hex>` string decodes to raw bytes.
         17 => decode_bytea_hex_text(s).ok_or_else(|| bad("not a hex-format bytea")),
-        1114 => parse_timestamp_text(s).ok_or_else(|| bad("not a timestamp")),
+        1114 => parse_timestamp_param_text(s).ok_or_else(|| bad("not a timestamp")),
         1184 => parse_timestamptz_text(s).ok_or_else(|| bad("not a timestamptz")),
         1186 => ferrosa_sql::parse_interval(s)
             .map(SqlValue::Interval)
@@ -698,6 +698,19 @@ fn decode_param_text(type_oid: i32, raw: &[u8]) -> Result<SqlValue, ParamError> 
             "42704",
             format!("parameter type OID {other} is not supported"),
         )),
+    }
+}
+
+/// A `timestamp` PARAMETER in text format (OID 1114): [`parse_timestamp_text`]'s
+/// forms, or either followed by a zone (`Z`, `±hh[:mm]`), which PostgreSQL
+/// drops for `timestamp`, keeping the wall clock (t_3af9adf9). A driver sends
+/// ISO 8601 this way. Text written into a `timestamp` column by a literal or a
+/// COPY cell keeps refusing an offset (PG-TSTZ-02, a documented choice).
+fn parse_timestamp_param_text(s: &str) -> Option<SqlValue> {
+    let s = s.trim();
+    match parse::sql_timestamp_wall_clock(s) {
+        Some(naive) => Some(SqlValue::Timestamp(naive.timestamp_micros())),
+        None => parse_timestamp_text(s),
     }
 }
 

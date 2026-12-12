@@ -1384,6 +1384,32 @@ impl<'a> tokio_postgres::types::FromSql<'a> for RawBytes {
     }
 }
 
+/// A parameter sent in TEXT format under whatever type the statement declares,
+/// as a driver that sends every parameter as text does.
+#[derive(Debug)]
+struct TextParam(&'static str);
+
+impl tokio_postgres::types::ToSql for TextParam {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &Type) -> tokio_postgres::types::Format {
+        tokio_postgres::types::Format::Text
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1453,4 +1479,48 @@ async fn numeric_result(fx: &Fixture, sql: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     assert_eq!(row.columns()[0].type_(), &Type::NUMERIC, "{sql}");
     row.get::<_, RawBytes>(0).0
+}
+
+/// t_3af9adf9 — a `timestamp` parameter in text format may be ISO 8601: a `T`
+/// separator and a zone. PostgreSQL reads the wall clock and ignores the zone
+/// for `timestamp` (checked on PostgreSQL 16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_iso_8601_timestamp_parameter_is_accepted() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE stamps (id bigint, at timestamp)")
+        .await
+        .expect("a PK-less CREATE TABLE executes");
+    let insert = fx
+        .client
+        .prepare_typed(
+            "INSERT INTO stamps (id, at) VALUES ($1, $2)",
+            &[Type::INT8, Type::TIMESTAMP],
+        )
+        .await
+        .expect("the INSERT prepares");
+    let cases = [
+        ("2024-02-29T01:02:03.500Z", "2024-02-29 01:02:03.5"),
+        ("2026-12-11 10:00:00+00", "2026-12-11 10:00:00"),
+        ("2026-12-11T10:00:00+05:30", "2026-12-11 10:00:00"),
+        ("2026-12-11T10:00:00", "2026-12-11 10:00:00"),
+    ];
+    for (id, (text, _)) in cases.iter().enumerate() {
+        fx.client
+            .execute(&insert, &[&(id as i64), &TextParam(text)])
+            .await
+            .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    }
+    let shown: Vec<String> = fx
+        .client
+        .simple_query("SELECT at FROM stamps ORDER BY id")
+        .await
+        .expect("the rows read back")
+        .into_iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, cases.map(|(_, s)| s));
 }

@@ -210,7 +210,7 @@ back:
 | Schema | `TableSchema`, `ColumnDefinition`, `PinConfig`, `fixed_width_for_marshal_type`, `validate_cell_bytes`, `validate_clustering_shape` |
 | Geometry | `Geometry`, `marshal_wkb`, `parse_wkb` |
 | TimeUUID keys | `timeuuid::v1_timeuuid`, `timeuuid::SYNTHETIC_KEY_COLUMN`, `timeuuid::is_reserved_column_name`, `timeuuid::UUID_EPOCH_OFFSET` |
-| Dates and times | `temporal::{Date, Time, DateTime, now, MIN_YEAR, MAX_YEAR}`, `temporal::parse::{date, time, naive_datetime, datetime_with_offset, rfc3339, first_naive_datetime, formats, SQL_TIMESTAMP}` |
+| Dates and times | `temporal::{Date, Time, DateTime, now, MIN_YEAR, MAX_YEAR}`, `temporal::parse::{date, time, naive_datetime, datetime_with_offset, rfc3339, first_naive_datetime, sql_timestamp_wall_clock, formats, SQL_TIMESTAMP}` (`sql_timestamp_wall_clock`: SQL `timestamp` input, a zone accepted and dropped as PostgreSQL does) |
 | Spawning | `TaskPool` |
 | Cancellation | `CancelToken`, `CancelReason`, `Cancelled` |
 

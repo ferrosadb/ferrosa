@@ -189,6 +189,22 @@ pub mod formats {
         Fraction,
         Offset,
     ];
+    /// `%Y-%m-%dT%H:%M:%S%.f%#z`, which also reads a `Z` zone.
+    pub const YMD_T_HMS_FRAC_OFFSET_PERMISSIVE: &[Item] = &[
+        Year,
+        Literal("-"),
+        Month,
+        Literal("-"),
+        Day,
+        Literal("T"),
+        Hour,
+        Literal(":"),
+        Minute,
+        Literal(":"),
+        Second,
+        Fraction,
+        OffsetPermissive,
+    ];
     /// `%Y-%m-%d %H:%M:%S%.f%#z`.
     pub const YMD_HMS_FRAC_OFFSET_PERMISSIVE: &[Item] = &[
         Year,
@@ -511,6 +527,22 @@ pub fn first_naive_datetime(s: &str, candidates: &[&[Item]]) -> Option<DateTime>
     candidates.iter().find_map(|f| naive_datetime(s, f).ok())
 }
 
+/// SQL `timestamp` (without time zone) input: the [`SQL_TIMESTAMP`] forms,
+/// or either of them followed by a zone (`Z`, `±hh`, `±hh:mm`). PostgreSQL
+/// ignores the zone of `timestamp` input and keeps the wall clock as written,
+/// so `2026-12-11T10:00:00+05:30` is `2026-12-11 10:00:00`. A zone that does
+/// not parse is an error, not ignored.
+pub fn sql_timestamp_wall_clock(s: &str) -> Option<DateTime> {
+    first_naive_datetime(s, SQL_TIMESTAMP).or_else(|| {
+        [
+            formats::YMD_HMS_FRAC_OFFSET_PERMISSIVE,
+            formats::YMD_T_HMS_FRAC_OFFSET_PERMISSIVE,
+        ]
+        .iter()
+        .find_map(|f| fields(s, f).and_then(|parsed| parsed.datetime()).ok())
+    })
+}
+
 /// chrono's `DateTime::<FixedOffset>::parse_from_str`, returned as the UTC
 /// instant it names.
 pub fn datetime_with_offset(s: &str, format: &[Item]) -> Result<DateTime> {
@@ -560,5 +592,44 @@ fn rfc3339_time<'a>(f: &mut Fields, s: &'a str) -> Result<&'a str> {
             Ok(rest)
         }
         None => Ok(s),
+    }
+}
+
+#[cfg(test)]
+mod sql_wall_clock_tests {
+    use super::*;
+
+    fn shown(s: &str) -> Option<i64> {
+        sql_timestamp_wall_clock(s).map(|d| d.timestamp_micros())
+    }
+
+    /// PostgreSQL 16: `timestamp` input keeps the wall clock and drops the zone.
+    #[test]
+    fn a_zone_on_timestamp_input_is_dropped_and_the_wall_clock_kept() {
+        let ten = shown("2026-12-11 10:00:00").expect("plain form");
+        for s in [
+            "2026-12-11T10:00:00",
+            "2026-12-11T10:00:00Z",
+            "2026-12-11 10:00:00+00",
+            "2026-12-11T10:00:00+05:30",
+            "2026-12-11T10:00:00-08",
+        ] {
+            assert_eq!(shown(s), Some(ten), "{s}");
+        }
+        assert_eq!(
+            shown("2024-02-29T01:02:03.500Z"),
+            shown("2024-02-29 01:02:03.5"),
+        );
+    }
+
+    #[test]
+    fn a_malformed_zone_is_refused() {
+        for s in [
+            "2026-12-11T10:00:00+5x",
+            "2026-12-11T10:00:00 UTCX",
+            "2026-12-11T10:00",
+        ] {
+            assert_eq!(shown(s), None, "{s}");
+        }
     }
 }
