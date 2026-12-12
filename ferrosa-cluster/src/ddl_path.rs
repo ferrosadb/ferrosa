@@ -109,7 +109,7 @@ const FORMING_DDL_POLL: std::time::Duration = std::time::Duration::from_millis(2
 /// on the forming path: it can neither commit there nor be told truthfully what
 /// happened to it.
 ///
-/// Fails with [`ClusterError::DdlFormationInProgress`] when formation is still
+/// Fails with [`crate::error::ClusterErrorKind::DdlFormationInProgress`] when formation is still
 /// running at `bound`: the DDL was not applied anywhere and the client must
 /// retry. Both edges are logged — a wait that ended in a published path at
 /// INFO, a refusal at WARN — so a slow formation shows up next to the DDL it
@@ -131,10 +131,12 @@ pub async fn load_settled(
                 "DDL refused: this node is still forming its Raft group (no leader \
                  elected) after the DDL formation wait; the DDL was not applied"
             );
-            return Err(ClusterError::DdlFormationInProgress {
-                waited_ms,
-                bound_ms,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::DdlFormationInProgress {
+                    waited_ms,
+                    bound_ms,
+                },
+            ));
         }
         tokio::time::sleep(FORMING_DDL_POLL).await;
         path = swap.load_full();
@@ -1077,7 +1079,7 @@ pub async fn wait_for_local_apply(
 /// On success the state machine has applied the command on all live nodes
 /// (subject to `DDL_AGREEMENT_TIMEOUT`).
 ///
-/// On `ForwardToLeader` the caller receives [`ClusterError::NotLeader`] with
+/// On `ForwardToLeader` the caller receives [`crate::error::ClusterErrorKind::NotLeader`] with
 /// the leader hint. The [`DdlPath::Cluster`] arm in `execute()` catches this
 /// and transparently forwards the request to the leader instead of propagating
 /// the error to the CQL client.
@@ -1116,7 +1118,7 @@ pub fn ddl_leader_wait(raft: &FerrosRaft) -> std::time::Duration {
 /// in `resolve` yet. Those used to fail the DDL at once with "DDL forwarding
 /// failed: no Raft leader elected yet" (t_79b85264). A proposal that reached a
 /// leader is never retried here: its failure (for example
-/// [`ClusterError::DdlProposalNotAgreed`]) is returned as is. When no leader
+/// [`crate::error::ClusterErrorKind::DdlProposalNotAgreed`]) is returned as is. When no leader
 /// appears within the bound the DDL fails with an error naming DDL forwarding.
 pub async fn route_ddl_to_leader(
     raft: &FerrosRaft,
@@ -1137,10 +1139,12 @@ pub async fn route_ddl_to_leader(
                 .map(DdlRoute::Forward)
                 // The leader's host id is not known here yet: nothing was
                 // proposed, so this is retried like a missing leader.
-                .ok_or(ClusterError::NotLeader {
-                    leader_id: Some(leader),
-                }),
-            Err(other) => Err(other),
+                .ok_or(ClusterError::from(
+                    crate::error::ClusterErrorKind::NotLeader {
+                        leader_id: Some(leader),
+                    },
+                )),
+            Err(other) => Err(other.into()),
         }
     };
     crate::raft_forward::retry_while_leaderless(
@@ -1200,13 +1204,15 @@ pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u6
                 "DDL proposal was not agreed within {timeout_ms}ms: the leader could not \
                  commit it. The DDL is unconfirmed; failing retryably"
             );
-            Err(ClusterError::DdlProposalNotAgreed {
-                operation,
-                required,
-                alive,
-                timeout_ms,
-                elapsed_ms,
-            })
+            Err(ClusterError::from(
+                crate::error::ClusterErrorKind::DdlProposalNotAgreed {
+                    operation,
+                    required,
+                    alive,
+                    timeout_ms,
+                    elapsed_ms,
+                },
+            ))
         }
         Ok(Ok(resp)) => {
             // The applying node folds a refused DROP (its storage could not
@@ -1233,9 +1239,11 @@ pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u6
         Ok(Err(raft_err)) => {
             // Extract a ForwardToLeader hint if present.
             if let Some(fwd) = raft_err.forward_to_leader() {
-                return Err(ClusterError::NotLeader {
-                    leader_id: fwd.leader_id,
-                });
+                return Err(ClusterError::from(
+                    crate::error::ClusterErrorKind::NotLeader {
+                        leader_id: fwd.leader_id,
+                    },
+                ));
             }
             // Any other error is a general Raft fault.
             Err(ClusterError::RaftError(raft_err.to_string()))
@@ -1615,9 +1623,9 @@ impl ferrosa_net::rpc::handler::RpcHandler for LazyClusterDdlForwardHandler {
 
 /// True for the refusal a node gives while no leader is known: it has just
 /// stepped down (or never led) and the election has not finished.
-pub(crate) fn is_election_window_rejection(error: &ClusterError) -> bool {
+pub(crate) fn is_election_window_rejection(error: &crate::error::ClusterErrorKind) -> bool {
     matches!(
-        error.kind(),
+        error,
         crate::error::ClusterErrorKind::NotLeader { leader_id: None }
     )
 }
@@ -1698,15 +1706,15 @@ mod tests {
     /// any other Raft failure (ERROR).
     #[test]
     fn only_a_leaderless_refusal_is_an_election_window_rejection() {
-        assert!(is_election_window_rejection(&ClusterError::NotLeader {
-            leader_id: None
-        }));
-        assert!(!is_election_window_rejection(&ClusterError::NotLeader {
-            leader_id: Some(3)
-        }));
-        assert!(!is_election_window_rejection(&ClusterError::RaftError(
-            "fatal".into()
-        )));
+        assert!(is_election_window_rejection(
+            &crate::error::ClusterErrorKind::NotLeader { leader_id: None }
+        ));
+        assert!(!is_election_window_rejection(
+            &crate::error::ClusterErrorKind::NotLeader { leader_id: Some(3) }
+        ));
+        assert!(!is_election_window_rejection(
+            ClusterError::RaftError("fatal".into()).kind()
+        ));
     }
     use ferrosa_schema::metadata::table::{TableMetadata, TableParams};
     use ferrosa_schema::Schema;
@@ -2278,20 +2286,20 @@ mod tests {
         assert!(!ddl_op_target(&DdlOperation::DropKeyspace("bye".into())).is_empty());
     }
 
-    // -- ClusterError::NotLeader display ----------------------------------
+    // -- crate::error::ClusterErrorKind::NotLeader display ----------------------------------
 
     #[test]
     fn not_leader_error_display_with_id() {
-        let err = ClusterError::NotLeader {
+        let err = ClusterError::from(crate::error::ClusterErrorKind::NotLeader {
             leader_id: Some(42),
-        };
+        });
         let msg = err.to_string();
         assert!(msg.contains("42"), "should include leader_id in message");
     }
 
     #[test]
     fn not_leader_error_display_without_id() {
-        let err = ClusterError::NotLeader { leader_id: None };
+        let err = ClusterError::from(crate::error::ClusterErrorKind::NotLeader { leader_id: None });
         let msg = err.to_string();
         assert!(
             msg.contains("unknown"),

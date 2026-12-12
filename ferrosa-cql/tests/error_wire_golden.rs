@@ -392,32 +392,32 @@ fn golden_storage_and_cluster_error_mapping() {
             "queue full",
         ),
         (
-            ClusterError::Unavailable {
+            ClusterError::from(ferrosa_cluster::error::ClusterErrorKind::Unavailable {
                 consistency: "QUORUM".into(),
                 required: 2,
                 alive: 1,
-            }
+            })
             .into(),
             0x1000,
             "unavailable: CL=QUORUM, required=2, alive=1",
         ),
         (
-            ClusterError::WriteTimeout {
+            ClusterError::from(ferrosa_cluster::error::ClusterErrorKind::WriteTimeout {
                 consistency: "ONE".into(),
                 received: 0,
                 required: 1,
-            }
+            })
             .into(),
             0x1100,
             "write timeout: CL=ONE, received=0, required=1",
         ),
         (
-            ClusterError::ReadTimeout {
+            ClusterError::from(ferrosa_cluster::error::ClusterErrorKind::ReadTimeout {
                 consistency: "TWO".into(),
                 received: 1,
                 required: 2,
                 data_present: true,
-            }
+            })
             .into(),
             0x1200,
             "read timeout: CL=TWO, received=1, required=2, data_present=true",
@@ -447,7 +447,10 @@ fn golden_storage_and_cluster_error_mapping() {
             "server error: cluster error: internal: oops",
         ),
         (
-            ClusterError::NotLeader { leader_id: Some(3) }.into(),
+            ClusterError::from(ferrosa_cluster::error::ClusterErrorKind::NotLeader {
+                leader_id: Some(3),
+            })
+            .into(),
             0x0000,
             "server error: cluster error: not Raft leader; forward to node 3",
         ),

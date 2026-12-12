@@ -458,7 +458,7 @@ build; the codec's own cost is its delta against `none`.
   client's own 30 s deadline fired — the unexplained `Request execution
   exceeded a client timeout of 30000ms` on the Jepsen teardown DROP (t_e8abe81a,
   CL-74). On expiry it returns
-  `ClusterError::DdlProposalNotAgreed { operation, required, alive, timeout_ms,
+  `ClusterErrorKind::DdlProposalNotAgreed { operation, required, alive, timeout_ms,
   elapsed_ms }`, which names the statement (`ddl_op_target`), the quorum it
   needed and the wait; `ferrosa-cql` maps it to the CQL unavailable class so
   drivers retry it on another node. The bound is the existing one — the driver's
@@ -577,6 +577,15 @@ build; the codec's own cost is its delta against `none`.
   command.
 
 ### Coordination (`coordinator/`, `consistency.rs`, `write_path.rs`)
+- `ClusterError` (`error.rs`) — one pointer (8 bytes), a boxed
+  `ClusterErrorKind`, so `Result<()>` is 8 bytes and a coordinator `Result`
+  with a register-sized `Ok` is at most 16 and returns in registers
+  (`error::tests::cluster_error_is_small`). Match with `err.kind()`
+  (`ClusterErrorKind::X`); build with the variant-named constructors
+  (`ClusterError::Internal(msg)`, `.map_err(ClusterError::Net)`),
+  `ClusterError::not_primary()` / `pair_write_unavailable()` /
+  `catch_up_required()`, or `ClusterErrorKind::X { .. }.into()`. Display and
+  `{:?}` are unchanged (`error::tests::display_golden`).
 - `ConsistencyLevel` — full CQL CL set incl. `Serial`/`LocalSerial`; `block_for` /
   `block_for_dc` quorum math, wire + string codecs.
 - `write_path.rs` — the front-end-facing replica-placement boundary (ADR-021):

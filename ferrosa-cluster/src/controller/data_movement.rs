@@ -1456,7 +1456,9 @@ mod tests {
                 [
                     ClusterError::Internal("raft forward: no leader currently elected".into()),
                     ClusterError::RaftError("has to forward request to: None, None".into()),
-                    ClusterError::NotLeader { leader_id: None },
+                    ClusterError::from(crate::error::ClusterErrorKind::NotLeader {
+                        leader_id: None,
+                    }),
                 ]
                 .into(),
             ),
@@ -1489,7 +1491,9 @@ mod tests {
     #[tokio::test]
     async fn joiner_bootstrap_without_any_leader_fails_at_its_deadline() {
         let proposer = ScriptedProposer {
-            forever: Some(|| ClusterError::NotLeader { leader_id: None }),
+            forever: Some(|| {
+                ClusterError::from(crate::error::ClusterErrorKind::NotLeader { leader_id: None })
+            }),
             ..Default::default()
         };
         let started = std::time::Instant::now();

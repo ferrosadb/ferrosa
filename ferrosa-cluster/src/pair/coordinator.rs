@@ -105,19 +105,23 @@ impl PairCoordinator {
             ConsistencyLevel::Two => 2,
             ConsistencyLevel::Three => 3,
             ConsistencyLevel::EachQuorum => {
-                return Err(ClusterError::NotImplemented {
-                    feature: "EACH_QUORUM in pair mode".into(),
-                })
+                return Err(ClusterError::from(
+                    crate::error::ClusterErrorKind::NotImplemented {
+                        feature: "EACH_QUORUM in pair mode".into(),
+                    },
+                ))
             }
             _ => cl.block_for(rf),
         };
         let available = 1 + usize::from(self.peer_manager.has_peer(self.peer_host_id));
         if rf == 0 || required == 0 || required > available {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required,
-                alive: available,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required,
+                    alive: available,
+                },
+            ));
         }
         // The local apply (memtable + commit-log fsync) and the replica round
         // trip (which fsyncs on the secondary) run concurrently: latency is the
@@ -295,19 +299,23 @@ impl PairCoordinator {
             ConsistencyLevel::Two => 2,
             ConsistencyLevel::Three => 3,
             ConsistencyLevel::EachQuorum => {
-                return Err(ClusterError::NotImplemented {
-                    feature: "EACH_QUORUM in pair mode".into(),
-                })
+                return Err(ClusterError::from(
+                    crate::error::ClusterErrorKind::NotImplemented {
+                        feature: "EACH_QUORUM in pair mode".into(),
+                    },
+                ))
             }
             _ => cl.block_for(rf),
         };
         let available = 1 + usize::from(self.peer_manager.has_peer(self.peer_host_id));
         if rf == 0 || required == 0 || required > available {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required,
-                alive: available,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required,
+                    alive: available,
+                },
+            ));
         }
         // Encode while the batch is still borrowed: the local apply takes it.
         let body = if available > 1 {

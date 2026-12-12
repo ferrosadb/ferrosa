@@ -13,7 +13,7 @@
 //!
 //! The receiver recomputes the CRC32 as chunks arrive and compares against the
 //! value in `StreamEnd`. A mismatch returns
-//! `ClusterError::Internal` and mutations are **not** applied.
+//! `crate::error::ClusterErrorKind::Internal` and mutations are **not** applied.
 //!
 //! # Apply strategy
 //!
@@ -420,7 +420,7 @@ impl StreamReceiver {
 
     /// Validate a `StreamEnd` against the accumulated mutations.
     ///
-    /// Returns `ClusterError::Internal` if the checksum or count does not match.
+    /// Returns `crate::error::ClusterErrorKind::Internal` if the checksum or count does not match.
     ///
     /// This is `pub(crate)` so that `mod.rs` tests can call it directly.
     #[cfg(test)]

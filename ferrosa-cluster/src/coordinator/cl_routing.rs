@@ -3,7 +3,7 @@
 //! The coordinator consults [`route_for_cl`] before fanning out a
 //! mutation to decide whether the operation can be served from the
 //! local DC's Raft group, must fan out across DCs, or has to fail
-//! with [`crate::error::ClusterError::NotImplemented`] until Sprint 7
+//! with [`crate::error::ClusterErrorKind::NotImplemented`] until Sprint 7
 //! wires Accord cross-DC consensus.
 //!
 //! This module is purposefully a small *pure* helper: full coordinator
@@ -273,9 +273,11 @@ pub fn route_for_cl(cl: ConsistencyLevel, dc_count: usize) -> CLRoute {
                 // Sprint 7 does not deliver cross-DC LWT (SERIAL +
                 // CAS). Sprint 8 layers Accord LWT on top of the W7.7
                 // adapter; until then, surface the original error.
-                CLRoute::NotImplementedCrossDc(ClusterError::NotImplemented {
-                    feature: "SERIAL cross-DC LWT (Sprint 8 / Accord LWT)".to_string(),
-                })
+                CLRoute::NotImplementedCrossDc(ClusterError::from(
+                    crate::error::ClusterErrorKind::NotImplemented {
+                        feature: "SERIAL cross-DC LWT (Sprint 8 / Accord LWT)".to_string(),
+                    },
+                ))
             } else {
                 CLRoute::LocalDcOnly
             }

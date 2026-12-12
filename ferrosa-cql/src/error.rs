@@ -569,7 +569,6 @@ impl From<std::io::Error> for CqlError {
 
 impl From<ferrosa_cluster::ClusterError> for CqlError {
     fn from(err: ferrosa_cluster::ClusterError) -> Self {
-        use ferrosa_cluster::ClusterError;
         match err.into_kind() {
             ferrosa_cluster::error::ClusterErrorKind::Unavailable {
                 consistency,
@@ -611,7 +610,7 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
             ferrosa_cluster::error::ClusterErrorKind::Overloaded(msg) => Self::Overloaded(msg),
             // Typed storage refusals map exactly as `From<ferrosa_common::Error>`
             // maps them (Overloaded keeps its `table=.. reason=..` text).
-            ClusterError::Storage(e)
+            ferrosa_cluster::error::ClusterErrorKind::Storage(e)
                 if matches!(
                     e.kind(),
                     ferrosa_common::ErrorKind::Overloaded { .. }
@@ -839,13 +838,15 @@ mod tests {
 
     #[test]
     fn ddl_proposal_not_agreed_names_the_operation_and_survives_the_mapping() {
-        let cluster_err = ferrosa_cluster::ClusterError::DdlProposalNotAgreed {
-            operation: "DropTable ks.tbl".into(),
-            required: 2,
-            alive: 1,
-            timeout_ms: 5000,
-            elapsed_ms: 5003,
-        };
+        let cluster_err = ferrosa_cluster::ClusterError::from(
+            ferrosa_cluster::error::ClusterErrorKind::DdlProposalNotAgreed {
+                operation: "DropTable ks.tbl".into(),
+                required: 2,
+                alive: 1,
+                timeout_ms: 5000,
+                elapsed_ms: 5003,
+            },
+        );
 
         let cql_err: CqlError = cluster_err.into();
         assert_eq!(cql_err.error_code(), 0x1000);

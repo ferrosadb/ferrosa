@@ -577,7 +577,7 @@ fn next_remote_error(err: StreamConsumeError) -> crate::error::Result<Partition>
                 expected_done,
                 "streaming range read: remote stream closed before Done — returning retryable ReadTimeout"
             );
-            ClusterError::ReadTimeout {
+            ClusterError::from(crate::error::ClusterErrorKind::ReadTimeout {
                 // Per-replica fragment granularity; representative — the exact
                 // fan-out CL is not threaded to this depth.
                 consistency: "ONE".to_string(),
@@ -585,7 +585,7 @@ fn next_remote_error(err: StreamConsumeError) -> crate::error::Result<Partition>
                 required: expected_done,
                 // The scan was incomplete, so no usable data — signal retry.
                 data_present: false,
-            }
+            })
         }
         StreamConsumeError::IdleTimeout {
             request_id,
@@ -596,12 +596,12 @@ fn next_remote_error(err: StreamConsumeError) -> crate::error::Result<Partition>
                 ?idle_timeout,
                 "streaming range read: idle timeout — returning retryable ReadTimeout"
             );
-            ClusterError::ReadTimeout {
+            ClusterError::from(crate::error::ClusterErrorKind::ReadTimeout {
                 consistency: "ONE".to_string(),
                 received: 0,
                 required: 1,
                 data_present: false,
-            }
+            })
         }
         StreamConsumeError::NoData {
             request_id,
@@ -613,12 +613,12 @@ fn next_remote_error(err: StreamConsumeError) -> crate::error::Result<Partition>
                 "streaming range read: replica sent heartbeats but no data within the no-data \
                  deadline — returning retryable ReadTimeout"
             );
-            ClusterError::ReadTimeout {
+            ClusterError::from(crate::error::ClusterErrorKind::ReadTimeout {
                 consistency: "ONE".to_string(),
                 received: 0,
                 required: 1,
                 data_present: false,
-            }
+            })
         }
         // Decode / unexpected-frame faults are genuine protocol bugs — keep them
         // loud (non-retryable) so they surface for diagnosis.
@@ -3960,12 +3960,14 @@ mod tests {
         };
         let failing: BoxedFragmentStream = Box::pin(futures::stream::iter(vec![
             Ok(replica_prefix),
-            Err(ClusterError::ReadTimeout {
-                consistency: "QUORUM".into(),
-                received: 0,
-                required: 1,
-                data_present: true,
-            }),
+            Err(ClusterError::from(
+                crate::error::ClusterErrorKind::ReadTimeout {
+                    consistency: "QUORUM".into(),
+                    received: 0,
+                    required: 1,
+                    data_present: true,
+                },
+            )),
         ]));
         let cursors = vec![
             FragmentCursor::new(Box::pin(stream_of(vec![prefix])) as BoxedFragmentStream),
