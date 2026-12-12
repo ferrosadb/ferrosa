@@ -1589,7 +1589,10 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
                     ))));
                     return Err(Box::new(StorageIOError::write_vote(to_any_error(e))));
                 }
-                flusher.submit(db, Box::new(move |result| callback.vote_io_completed(result)));
+                flusher.submit(
+                    db,
+                    Box::new(move |result| callback.vote_io_completed(result)),
+                );
                 Ok(())
             })
             .await
