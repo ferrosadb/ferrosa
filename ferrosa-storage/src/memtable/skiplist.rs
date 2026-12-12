@@ -78,6 +78,23 @@ pub struct SkipListMemtable {
     searches: AtomicUsize,
 }
 
+/// Heap bytes a partition costs before it holds a row: the empty partition
+/// behind its `Arc` (with its copy of the key bytes) and the skip-list node,
+/// which stores the map's copy of the key, the locked pointer, the node's
+/// reference count and height, and its tower. Tower height is geometric with
+/// ratio one half, so a node carries two links on average.
+fn new_partition_bytes(key: &DecoratedKey) -> usize {
+    const MEAN_TOWER_LINKS: usize = 2;
+    let key_bytes = key.key.as_bytes().len();
+    let empty_partition =
+        super::sharded::ARC_HEADER_BYTES + std::mem::size_of::<Partition>() + key_bytes;
+    let node = std::mem::size_of::<DecoratedKey>()
+        + key_bytes
+        + std::mem::size_of::<RwLock<Arc<Partition>>>()
+        + (1 + MEAN_TOWER_LINKS) * std::mem::size_of::<usize>();
+    empty_partition + node
+}
+
 impl SkipListMemtable {
     pub fn new() -> Self {
         Self {
@@ -142,11 +159,13 @@ impl Memtable for SkipListMemtable {
             self.table_tombstone_written.store(true, Ordering::Release);
         }
         self.note_search();
+        let mut created = false;
         let entry = match self.map.get(key) {
             Some(existing) => existing,
             None => {
                 self.note_search();
                 self.map.get_or_insert_with(key.clone(), || {
+                    created = true;
                     RwLock::new(Arc::new(Partition {
                         key: key.clone(),
                         deletion: DeletionTime::LIVE,
@@ -179,6 +198,12 @@ impl Memtable for SkipListMemtable {
         self.write_epoch.fetch_add(1, Ordering::Release);
 
         super::sharded::apply_size_delta(&self.size, delta);
+        if created {
+            // The merge reported only the row. A partition this call created
+            // also costs its own allocation and the map node that holds it.
+            self.size
+                .fetch_add(new_partition_bytes(key), Ordering::Relaxed);
+        }
         if was_empty {
             self.count.fetch_add(1, Ordering::Relaxed);
         }

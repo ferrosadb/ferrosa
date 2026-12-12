@@ -764,6 +764,28 @@ never overstate. `FileFlushTarget::verify_read_passes`/`verify_read_bytes` and
 `ExecutedCompaction::read_passes` give the same figures for one target or one
 task, for callers and tests that share the process with other work.
 
+`ferrosa_storage_compaction_scan_fetch_bytes_total{cause}` (`window`,
+`sparse`, `discarded_prefetch`) reports what a direct compaction scan fetched
+from the device; `window` plus `sparse` above the direct input bytes is input
+fetched more than once. The scan cursor keeps the previous verified chunk
+beside the current one, so the merge's step back from a row's metadata to its
+value (2026-12-12) costs neither a second fetch nor a second decompression.
+
+## Memtable size is resident bytes (2026-12-12)
+
+`Memtable::size_bytes`, which the flush threshold and the backpressure limit
+are compared with, charges what the memtable holds: per row the `Arc<Row>`
+allocation, clustering bytes, cell buffer and value backing at reserved
+capacity; per partition its allocation, both copies of the key bytes, the
+`rows` buffer and the map entry. It previously omitted every per-partition
+cost and the `Arc` headers: a key-value row (12-byte key, 150-byte value) was
+accounted at 350 bytes while holding 662. The estimate is within 0.5% of a
+counting allocator on both backends and is held to 3% by
+`tests/memtable_accounting_tracks_resident_bytes.rs`. The threshold default
+is unchanged, so a table now flushes when it holds the configured bytes, which
+for small rows is about half as many rows as before. Allocator size-class
+rounding is not included.
+
 ## Immutable table-deletion probes
 
 Descriptors share only successful immutable-generation deletion results, including

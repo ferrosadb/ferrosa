@@ -2127,6 +2127,48 @@ task, for callers and tests that share the process with other work.
 `benches/write_amplification.rs` prints them per payload byte beside
 `/proc/self/io`.
 
+### What the direct input scan fetches (2026-12-12)
+
+`ferrosa_storage_compaction_scan_fetch_bytes_total{cause}` reports the device
+bytes a direct compaction scan fetched: `window` (whole read-ahead windows),
+`sparse` (reads around the window) and `discarded_prefetch` (windows fetched
+and not used, a subset of `window`). `window` plus `sparse` above the
+`compaction_input_direct` bytes is input fetched more than once.
+`ExecutedCompaction::read_passes.input_fetch` carries the same per task.
+
+The merge reads a row's metadata before its values. When the metadata ends in
+the next compression chunk the value is back in the previous one, and the
+cursor used to reload that chunk: a second decompression every time, and a
+second device read whenever the window had moved on. The scan cursor now keeps
+the previous verified chunk beside the current one (one more chunk of memory
+per input), so the step back is a buffer swap.
+
+## Memtable size is resident bytes (2026-12-12)
+
+`Memtable::size_bytes` is compared with the flush threshold
+(`FERROSA_FLUSH_THRESHOLD_BYTES`), the write backpressure limit and the
+retained-memory metrics. It now charges what the memtable holds:
+
+- per row: the `Arc<Row>` allocation, the clustering bytes, the cell buffer
+  and each value's backing allocation, at reserved capacity;
+- per partition: its own allocation, both copies of the key bytes (the map's
+  and the partition's), the `rows` buffer at reserved capacity, and the map
+  entry (a skip-list node with its mean tower, or a B-tree slot at two-thirds
+  fill).
+
+Before this it charged the row struct, one cell slot and the value, and
+nothing for a new partition, so a key-value table (12-byte key, 150-byte
+value) was accounted at 350 bytes per row while holding 662. Measured against
+a counting allocator the estimate is now within 0.5% for one-row partitions,
+overwrites and wide partitions, on both backends;
+`tests/memtable_accounting_tracks_resident_bytes.rs` holds it to 3%.
+
+**This changes when a table flushes.** The threshold value is unchanged, but
+64 MiB now means 64 MiB of memory, not about 120. A key-value table flushes
+after roughly half as many rows as before. Operators who sized the threshold
+by observed flush volume should raise it; the default was not retuned.
+Allocator size-class rounding is not included.
+
 ## Seeded automatic maintenance
 
 The server attaches a scheduling policy using its validated persisted host ID,
