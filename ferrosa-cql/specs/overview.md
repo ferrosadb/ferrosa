@@ -298,6 +298,10 @@ See [data-flow.md](data-flow.md) for the sequence diagrams.
   `USING TIMESTAMP`/`TTL` is absent, and an unset WHERE/IF value or map key is
   refused naming the column. EXECUTE skips its fast paths when any value is
   unset (FMEA CQL-33, t_55203bf0).
+- **Built-in aggregate result types.** `avg`/`sum`/`min`/`max` are typed in
+  ROWS and PREPARED metadata by `router::builtin_aggregate_result_type`, and
+  the value is encoded from that same table, so a driver can always decode by
+  the metadata (FMEA CQL-34, t_c8e4a581).
 - Remaining v5-only features not yet complete are tracked in
   [roadmap.md](roadmap.md).
 

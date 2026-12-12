@@ -15793,42 +15793,8 @@ fn build_column_info(
                                     ))
                                 })?;
                                 let arg_type = resolve_col_type(&col.column_type, ks, schema)?;
-                                if fn_lower == "avg" {
-                                    // avg always returns Double (matches Cassandra for
-                                    // non-decimal types; close enough for now).
-                                    match arg_type {
-                                        CqlType::Float => CqlType::Float,
-                                        CqlType::Ascii
-                                        | CqlType::Bigint
-                                        | CqlType::Blob
-                                        | CqlType::Boolean
-                                        | CqlType::Counter
-                                        | CqlType::Decimal
-                                        | CqlType::Double
-                                        | CqlType::Int
-                                        | CqlType::Timestamp
-                                        | CqlType::Uuid
-                                        | CqlType::Varchar
-                                        | CqlType::Varint
-                                        | CqlType::Timeuuid
-                                        | CqlType::Inet
-                                        | CqlType::Date
-                                        | CqlType::Time
-                                        | CqlType::Smallint
-                                        | CqlType::Tinyint
-                                        | CqlType::Duration
-                                        | CqlType::List(_)
-                                        | CqlType::Map(_, _)
-                                        | CqlType::Set(_)
-                                        | CqlType::Tuple(_)
-                                        | CqlType::Jsonb
-                                        | CqlType::Udt { .. }
-                                        | CqlType::Vector(_, _) => CqlType::Double,
-                                    }
-                                } else {
-                                    // min, max, sum return the same type as the column.
-                                    arg_type
-                                }
+                                // The type the value is encoded as (t_c8e4a581).
+                                builtin_aggregate_result_type(&arg_type)
                             } else {
                                 CqlType::Double
                             }
@@ -15897,11 +15863,7 @@ pub(crate) fn resolve_aggregate_argument_type(
         ))
     })?;
     let arg_type = resolve_col_type(&col.column_type, ks, schema)?;
-    Ok(match (call.kind, arg_type) {
-        (AggregateKind::Avg, CqlType::Float) => CqlType::Float,
-        (AggregateKind::Avg, _) => CqlType::Double,
-        (_, arg_type) => arg_type,
-    })
+    Ok(builtin_aggregate_result_type(&arg_type))
 }
 
 /// Extract partition key values from WHERE clauses, in PK column order.
@@ -17373,44 +17335,94 @@ fn cql_value_to_f64(val: &CqlValue) -> Option<f64> {
     }
 }
 
-/// Build the result [`CqlValue`] for a built-in aggregate (`avg`, `sum`,
-/// `min`, `max`) given the source column type.
+/// The result type of a built-in `avg`/`sum`/`min`/`max`, by argument type.
 ///
-/// `avg` and `sum` on integer types still return `Double` for consistency
-/// with Cassandra semantics (CQL `avg(int)` returns `int`, but returning
-/// `Double` avoids truncation and matches driver expectations for
-/// analytics queries).  If more precise Cassandra-compat semantics are
-/// needed later, this can be refined per-type.
-fn f64_to_cql_aggregate(val: f64, col_type: &CqlType) -> CqlValue {
-    match col_type {
-        CqlType::Tinyint => CqlValue::Tinyint(val as i8),
-        CqlType::Smallint => CqlValue::Smallint(val as i16),
-        CqlType::Int => CqlValue::Int(val as i32),
-        CqlType::Bigint | CqlType::Counter => CqlValue::Bigint(val as i64),
-        CqlType::Float => CqlValue::Float((val as f32).to_bits()),
-        // Default to Double for any other numeric or unknown type.
-        CqlType::Ascii
-        | CqlType::Blob
-        | CqlType::Boolean
-        | CqlType::Decimal
-        | CqlType::Double
-        | CqlType::Timestamp
-        | CqlType::Uuid
-        | CqlType::Varchar
-        | CqlType::Varint
-        | CqlType::Timeuuid
-        | CqlType::Inet
-        | CqlType::Date
-        | CqlType::Time
-        | CqlType::Duration
-        | CqlType::List(_)
-        | CqlType::Map(_, _)
-        | CqlType::Set(_)
-        | CqlType::Tuple(_)
-        | CqlType::Jsonb
-        | CqlType::Udt { .. }
-        | CqlType::Vector(_, _) => CqlValue::Double(val.to_bits()),
+/// The one table both the ROWS/PREPARED metadata
+/// ([`builtin_aggregate_result_type`]) and the value bytes
+/// ([`f64_to_cql_aggregate`]) are derived from, so the declared type and the
+/// encoded value cannot disagree again (t_c8e4a581: `avg(int)` was declared
+/// `double` and sent as 4 int bytes, and no strict driver could decode the
+/// row). Integer types keep their type, as in Cassandra 5.0, where `avg(int)`
+/// is an `int` and truncates; `float` stays `float`. Every other argument type
+/// is folded and sent as `double`: for `decimal`/`varint` that diverges from
+/// Cassandra, which keeps the exact type (the f64 fold is t_aef7608f).
+#[derive(Clone, Copy)]
+enum BuiltinAggregateResult {
+    Tinyint,
+    Smallint,
+    Int,
+    Bigint,
+    Float,
+    Double,
+}
+
+impl BuiltinAggregateResult {
+    fn for_argument(arg_type: &CqlType) -> Self {
+        match arg_type {
+            CqlType::Tinyint => Self::Tinyint,
+            CqlType::Smallint => Self::Smallint,
+            CqlType::Int => Self::Int,
+            CqlType::Bigint | CqlType::Counter => Self::Bigint,
+            CqlType::Float => Self::Float,
+            CqlType::Ascii
+            | CqlType::Blob
+            | CqlType::Boolean
+            | CqlType::Decimal
+            | CqlType::Double
+            | CqlType::Timestamp
+            | CqlType::Uuid
+            | CqlType::Varchar
+            | CqlType::Varint
+            | CqlType::Timeuuid
+            | CqlType::Inet
+            | CqlType::Date
+            | CqlType::Time
+            | CqlType::Duration
+            | CqlType::List(_)
+            | CqlType::Map(_, _)
+            | CqlType::Set(_)
+            | CqlType::Tuple(_)
+            | CqlType::Jsonb
+            | CqlType::Udt { .. }
+            | CqlType::Vector(_, _) => Self::Double,
+        }
     }
+
+    fn cql_type(self) -> CqlType {
+        match self {
+            Self::Tinyint => CqlType::Tinyint,
+            Self::Smallint => CqlType::Smallint,
+            Self::Int => CqlType::Int,
+            Self::Bigint => CqlType::Bigint,
+            Self::Float => CqlType::Float,
+            Self::Double => CqlType::Double,
+        }
+    }
+
+    /// Integer results truncate toward zero, as Cassandra's integer `avg` does.
+    fn encode(self, val: f64) -> CqlValue {
+        match self {
+            Self::Tinyint => CqlValue::Tinyint(val as i8),
+            Self::Smallint => CqlValue::Smallint(val as i16),
+            Self::Int => CqlValue::Int(val as i32),
+            Self::Bigint => CqlValue::Bigint(val as i64),
+            Self::Float => CqlValue::Float((val as f32).to_bits()),
+            Self::Double => CqlValue::Double(val.to_bits()),
+        }
+    }
+}
+
+/// The declared result type of a built-in `avg`/`sum`/`min`/`max` over a
+/// column of `arg_type`: exactly the type [`f64_to_cql_aggregate`] encodes.
+pub(crate) fn builtin_aggregate_result_type(arg_type: &CqlType) -> CqlType {
+    BuiltinAggregateResult::for_argument(arg_type).cql_type()
+}
+
+/// Build the result [`CqlValue`] for a built-in aggregate (`avg`, `sum`,
+/// `min`, `max`) given the source column type; typed by
+/// [`builtin_aggregate_result_type`].
+fn f64_to_cql_aggregate(val: f64, col_type: &CqlType) -> CqlValue {
+    BuiltinAggregateResult::for_argument(col_type).encode(val)
 }
 
 /// Compute a built-in aggregate (`avg`, `min`, `max`, `sum`) over a column.

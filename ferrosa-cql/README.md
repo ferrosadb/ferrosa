@@ -102,7 +102,11 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   scalar aggregates (`SUM`/`MIN`/`MAX`/`AVG`) fold through an O(1) streaming
   accumulator (`stream_builtin_aggregates`) over the uncapped
   `range_read_stream_all_with` (exact over the whole table, no `all_rows`
-  materialization); a user `LIMIT N` above the storage OOM guard streams
+  materialization). Their result is typed by one table,
+  `builtin_aggregate_result_type`, the same one that encodes the value:
+  integer columns keep their type (`avg(int)` is an `int`, truncated, as in
+  Cassandra), `float` stays `float`, `counter` is `bigint`, and every other
+  type is `double` (CQL-34). A user `LIMIT N` above the storage OOM guard streams
   (take-`N`) instead of a `Vec` materialization.
   **Result cursors** (`result_cursor.rs`). A full-table SELECT whose result
   cannot be produced in scan order — `ORDER BY` (with or without `LIMIT`),

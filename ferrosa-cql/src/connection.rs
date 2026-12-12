@@ -3240,7 +3240,9 @@ fn build_result_columns(
                     )
                     .unwrap_or(CqlType::Varchar),
                     (_, None) => match call.argument.column_name() {
-                        Some(name) => resolve(name).unwrap_or(CqlType::Varchar),
+                        Some(name) => resolve(name)
+                            .map(|t| crate::router::builtin_aggregate_result_type(&t))
+                            .unwrap_or(CqlType::Varchar),
                         None => CqlType::Double,
                     },
                 };
@@ -3272,12 +3274,13 @@ fn build_result_columns(
                     "ttl" => CqlType::Int,
                     "now" | "totimestamp" | "todate" | "currenttimestamp" => CqlType::Timestamp,
                     "uuid" | "timeuuid" => CqlType::Uuid,
-                    "avg" => CqlType::Double,
-                    "min" | "max" | "sum" => args
+                    // The type the executed value is encoded as (t_c8e4a581).
+                    "avg" | "min" | "max" | "sum" => args
                         .first()
                         .and_then(|a| crate::router::extract_column_name(a).ok())
                         .and_then(|c| resolve(&c))
-                        .unwrap_or(CqlType::Varchar),
+                        .map(|t| crate::router::builtin_aggregate_result_type(&t))
+                        .unwrap_or(CqlType::Double),
                     _ => CqlType::Varchar,
                 };
                 result.push((display, cql_type));
