@@ -781,10 +781,17 @@ capacity; per partition its allocation, both copies of the key bytes, the
 cost and the `Arc` headers: a key-value row (12-byte key, 150-byte value) was
 accounted at 350 bytes while holding 662. The estimate is within 0.5% of a
 counting allocator on both backends and is held to 3% by
-`tests/memtable_accounting_tracks_resident_bytes.rs`. The threshold default
-is unchanged, so a table now flushes when it holds the configured bytes, which
-for small rows is about half as many rows as before. Allocator size-class
-rounding is not included.
+`tests/memtable_accounting_tracks_resident_bytes.rs`. A table flushes when it
+holds the configured bytes, which for small rows is about half as many rows per
+configured byte as before. Allocator size-class rounding is not included.
+
+The defaults follow from that: flush at 128 MiB
+(`DEFAULT_FLUSH_THRESHOLD_BYTES`), refuse writes at
+`max(4 × flush threshold, 64 MiB)`, 512 MiB at the default. The previous 64 MiB
+and 256 MiB, counted the old way, held about 121 MiB and 484 MiB. Both are
+`[storage]` keys in `ferrosa.toml` (`flush_threshold_bytes`,
+`memtable_backpressure_bytes`); `resolve_memtable_limits` rejects a malformed
+value by name at startup.
 
 ## Immutable table-deletion probes
 

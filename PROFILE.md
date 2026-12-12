@@ -248,8 +248,8 @@ default, and a TOML value that is not a whole number aborts startup.
 
 | Setting | What it changes | Default |
 |---|---|---|
-| `FERROSA_FLUSH_THRESHOLD_BYTES` | Memtable size that triggers a flush | `67108864` (64 MiB) |
-| `FERROSA_MEMTABLE_BACKPRESSURE_BYTES` | Active memtable limit before writes are backpressured/rejected; defaults to `max(4 × flush threshold, 64 MiB)` | `268435456` (256 MiB with the default flush threshold) |
+| `FERROSA_FLUSH_THRESHOLD_BYTES` | Resident memtable size that triggers a flush | `134217728` (128 MiB) |
+| `FERROSA_MEMTABLE_BACKPRESSURE_BYTES` (TOML `[storage] memtable_backpressure_bytes`) | Active memtable limit before writes are backpressured/rejected; defaults to `max(4 × flush threshold, 64 MiB)`. A malformed value is a startup error | `536870912` (512 MiB with the default flush threshold) |
 | `FERROSA_MEMTABLE_NUM_SHARDS` | Number of memtable shards | `64` |
 | `FERROSA_FLUSH_MAX_AGE_SECS` | Maximum age before a memtable is flushed | `30` |
 | `FERROSA_MAX_DEFERRED_REPLAY_MUTATIONS` | Startup commit-log replay: most mutations held in memory for tables that are absent while a schema exists. Overflow is written to `<data_dir>/commitlog-unreplayed/` and logged at ERROR with table ids and counts. Must be a positive integer; an invalid value fails startup. | `10000` |

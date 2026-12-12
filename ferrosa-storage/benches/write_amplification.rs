@@ -18,7 +18,8 @@
 //! be fetched from or sent to the block device. `read_bytes` is the number
 //! the per-purpose read counters have to explain.
 //!
-//! Environment: `WA_FLUSH_THRESHOLD_MB` (default 64), `WA_WRITES` (default
+//! Environment: `WA_FLUSH_THRESHOLD_MB` (default: the engine's
+//! flush threshold default, 128), `WA_WRITES` (default
 //! 3,000,000), `WA_KEYS` (default 1,000,000), `WA_VERIFY` (default 1).
 //!
 //! Not measured: replication and the filesystem journal. Device-level bytes
@@ -246,7 +247,10 @@ const READ_BYTES: &str = "ferrosa_storage_sstable_read_pass_bytes_total";
 const READ_PASSES: &str = "ferrosa_storage_sstable_read_passes_total";
 
 fn main() {
-    let threshold_mb = env_u64("WA_FLUSH_THRESHOLD_MB", 64);
+    let threshold_mb = env_u64(
+        "WA_FLUSH_THRESHOLD_MB",
+        ferrosa_storage::engine::DEFAULT_FLUSH_THRESHOLD_BYTES / (1024 * 1024),
+    );
     let writes = env_u64("WA_WRITES", 3_000_000);
     let keys = env_u64("WA_KEYS", 1_000_000);
     let verify = env_u64("WA_VERIFY", 1) != 0;

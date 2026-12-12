@@ -2163,11 +2163,26 @@ a counting allocator the estimate is now within 0.5% for one-row partitions,
 overwrites and wide partitions, on both backends;
 `tests/memtable_accounting_tracks_resident_bytes.rs` holds it to 3%.
 
-**This changes when a table flushes.** The threshold value is unchanged, but
-64 MiB now means 64 MiB of memory, not about 120. A key-value table flushes
-after roughly half as many rows as before. Operators who sized the threshold
-by observed flush volume should raise it; the default was not retuned.
+**This changes when a table flushes.** A threshold now means that many bytes
+of memory: 64 MiB counted the old way held about 121 MiB. A key-value table
+flushes after roughly half as many rows per configured byte as before.
+Operators who set the threshold by observed flush volume should raise it.
 Allocator size-class rounding is not included.
+
+### Default limits (2026-12-12)
+
+| Setting | Env / TOML `[storage]` | Default |
+|---|---|---|
+| Flush threshold | `FERROSA_FLUSH_THRESHOLD_BYTES` / `flush_threshold_bytes` | 128 MiB (`DEFAULT_FLUSH_THRESHOLD_BYTES`) |
+| Write-refusal limit | `FERROSA_MEMTABLE_BACKPRESSURE_BYTES` / `memtable_backpressure_bytes` | `max(4 × flush threshold, 64 MiB)`: 512 MiB at the default |
+
+The flush default was 64 MiB and the refusal limit 256 MiB. Counted the old
+way those held about 121 MiB and 484 MiB, so the new defaults keep a node's
+memtable memory where it was (flush 6% higher, refusal 6% higher) while the
+numbers now state bytes held. Both are read by `resolve_memtable_limits`. A
+value that is set but not a whole number of bytes is a startup error naming the
+variable; before this change a malformed refusal limit fell back to the default
+without a log line.
 
 ## Seeded automatic maintenance
 
