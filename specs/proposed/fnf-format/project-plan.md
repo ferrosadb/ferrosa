@@ -95,7 +95,7 @@ Independent of encryption (D13); needs the writer and the manifest changes.
 
 | Task | Closes | Depends on | Verification |
 |---|---|---|---|
-| Master key from an environment variable or secret file through `SecretsProvider`; key check value; in-process DEK wrap; immutable versioned wrap records. | D7, D14; FM-5, FM-7 | Sprint 3 | A missing or wrong key is named per table; restore after rotation works. |
+| `KeyProvider` with two sources: in-process wrap under a key from an environment variable or secret file (`env`), then a key-management service (`kms`); key check value; immutable versioned wrap records. | D7, D14; FM-5, FM-32, FM-7 | Sprint 3 | A missing or wrong key is named per table; restore after rotation works; a table can move between sources by re-wrap. |
 | Per-unit AES-256-GCM bound to owner and ordinal; per-span subkeys; key commitment. | D8, D9; T-2, T-11 | key hierarchy | A redirected directory entry fails to open. |
 | Algorithm allow-list at configuration and at open. | D8 | — | A file naming a refused algorithm is not opened. |
 | Wrapped key durable before the first unit. | FM-4 | key hierarchy | Kill test: the recovered prefix decrypts. |

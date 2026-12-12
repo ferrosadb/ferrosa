@@ -4,7 +4,7 @@ status: proposed
 component: ferrosa-sstable, ferrosa-storage, ferrosa-index
 last_revised: 2026-12-11
 executive_summary: >
-  Failure-mode analysis of the fnf design in ADR-022. 29 failure modes; 10 with
+  Failure-mode analysis of the fnf design in ADR-022. 30 failure modes; 10 with
   RPN of 200 or more; 3 of severity 10. The severity-10 items are an
   index-only read that returns deleted or overwritten data (FM-27), a file key
   that is not durable before the data it encrypts (FM-4), and a customer key
@@ -44,8 +44,9 @@ for RPN of 200 or more and for every severity-10 item.
 | FM-21 | Encryption | **Nonce reuse after a machine clone.** A microVM snapshot or clone duplicates the random generator's state and an open writer's key. | Two machines encrypt different data under one key with the same nonces: confidentiality and authenticity of those units are lost. | 9 | 2 | 9 | 162 | Reseed on resume (VM generation id); refuse to snapshot or fork a machine with an open writer; include a writer-instance id in the nonce. |
 | FM-23 | Graph | Incoming adjacency derived from an index that is built per file and can lag. | A hop misses edges or falls back to a scan. | 8 | 4 | 5 | 160 | Keep the synchronous OUT and IN rows (decision O9). Only arises if adopted. |
 | FM-16 | Bloom | **Filter sized without the key count.** A streamed output does not know its cardinality at the start. | False-positive rate drifts; wasted data requests on misses. | 4 | 6 | 6 | 144 | Segment by key range and size each segment as it closes; record the achieved rate in the file; metric. |
-| FM-5 | Key supply | **Key not supplied, or the wrong key supplied.** A node starts without a table's secret, or with a different key under the same id. | The table is unavailable on that node; with the wrong key, every unit fails authentication. | 7 | 4 | 3 | 84 | Decided (D14): keys come from an environment variable or secret file. A key check value in the wrap record names the mismatch; a missing key reports the table unavailable by name; a malformed key refuses the start. |
-| FM-6 | Operator | **Customer key lost.** The secret is deleted from the secrets manager, or rotated without keeping the old value. | Every copy of the data, including backups, is unreadable; permanent, since no service holds a recoverable copy. | 10 | 3 | 7 | 210 | Refuse to withdraw a key id that a live file, snapshot or fork still names; list key ids in use; document that the secrets manager's own versioning and backup are the only recovery. |
+| FM-5 | Key supply (`env`) | **Key not supplied, or the wrong key supplied.** A node starts without a table's secret, or with a different key under the same id. | The table is unavailable on that node; with the wrong key, every unit fails authentication. | 7 | 4 | 3 | 84 | A key check value in the wrap record names the mismatch; a missing key reports the table unavailable by name; a malformed key refuses the start. |
+| FM-32 | Key service (`kms`) | **Unwrap storm.** One unwrap per file opened, at startup, across many small files. | Throttling and timeouts; tables unavailable until calls succeed. | 7 | 5 | 4 | 140 | A table key between the master key and file keys (decision O6); lazy unwrap; backoff with a named state. |
+| FM-6 | Operator | **Customer key lost.** With `env`, the secret is deleted or rotated without keeping the old value. With `kms`, the key is deleted or disabled. | Every copy of the data, including backups, is unreadable. Permanent with `env`, since no service holds a recoverable copy; with `kms`, permanent once the service's waiting period ends. | 10 | 3 | 7 | 210 | Refuse to withdraw a key id that a live file, snapshot or fork still names; list key ids in use; alert on a service key pending deletion; document that for `env` the secrets manager's own versioning is the only recovery. |
 | FM-13 | Schema | **Fingerprint mismatch after a schema change.** If the header's fingerprint is compared with the current schema, adding a column makes old files refuse to open. | A table becomes unreadable after `ALTER TABLE`. | 9 | 5 | 3 | 135 | The fingerprint identifies the schema version the file was written under; a file is refused only when that version is unknown. Test add, drop and re-add. |
 | FM-22 | Identity | **Generation numbers collide across nodes.** | A cache page, key binding or index keyed by generation number is applied to a different file. | 9 | 3 | 5 | 135 | A random 128-bit file id in the header, used for cache keys, key binding and index binding. |
 | FM-18 | Read | Concentrated load on one large object draws `503 Slow Down`. | Latency spikes; retries. | 5 | 5 | 5 | 125 | Backoff, metrics, and target object size as a tunable. |
@@ -58,7 +59,7 @@ for RPN of 200 or more and for every severity-10 item.
 | FM-31 | Integrity | **Hashing cost.** SHA-384 over every stored byte at write time. | Flush and compaction throughput fall; the 90% compaction gate is at risk. | 5 | 6 | 3 | 90 | Measure with integrity on; hash in the upload stream alongside the CRC; hardware SHA where available. |
 | FM-29 | Links | A link names a table that was dropped and recreated. | Dangling or misdirected reference. | 4 | 3 | 5 | 60 | Links carry the table id, not the name; resolution of an unknown id is absent, not an error. |
 
-Counts: 29 failure modes; 10 critical (RPN 200 or more); 14 high (100 to 199);
+Counts: 30 failure modes; 10 critical (RPN 200 or more); 15 high (100 to 199);
 5 medium. FM-1 and FM-20 were decided on 2026-12-11 and stay listed until built. Severity 10: FM-27, FM-4, FM-6. Identifiers are not contiguous.
 
 ## Tests
@@ -84,6 +85,7 @@ For each failure mode: detection, exploitation (try to cause it), recovery.
 | FM-23 | Edge counts by direction agree. | Read incoming edges during an index build. | Not applicable if rows are kept. |
 | FM-16 | Achieved false-positive rate is recorded per file. | Write far more keys than the hint. | Rate stays within the configured bound. |
 | FM-5 | A missing or mismatched key is reported per table and key id. | Start a node with no key, then with a different key under the same id. | No table is reported empty; supplying the right key and restarting restores reads. |
+| FM-32 | Unwrap calls per start are recorded. | Start with many files and a throttled key service. | Tables come online as keys arrive; none is reported empty. |
 | FM-6 | Key ids still in use are listed. | Remove a key that a snapshot still names, then restore the snapshot. | The restore fails with the key id named; supplying the key again restores it. |
 | FM-13 | The header's schema version resolves. | Add, drop and re-add a column with a different type, then read old files. | Old files open; cells of the dropped column are not misread. |
 | FM-22 | File ids are unique across nodes in a test cluster. | Two nodes flush the same generation number. | Cache, keys and indexes never cross. |

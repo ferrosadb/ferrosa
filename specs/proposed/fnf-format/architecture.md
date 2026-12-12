@@ -75,7 +75,7 @@ flowchart TD
         OBJ[Component objects]
         MAN[Manifest]
     end
-    KMS[Secret: env var or file]
+    KMS[Key source: key service, or env var / secret file]
     RAFT[Raft metadata]
 
     MT --> W
@@ -87,7 +87,7 @@ flowchart TD
     MAN -.->|version anchor| RAFT
     R -->|tail read, ranged GET| OBJ
     R --> PC
-    KMS -->|master key, at start| KC
+    KMS -->|kms: wrap, unwrap; env: master key at start| KC
     KC --> W
     KC --> R
 ```
