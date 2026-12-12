@@ -27,6 +27,12 @@ resolution beyond the serialization header, or cluster routing.
   source, validates/decompresses into reusable cursor-owned buffers, and does not
   admit scan data into the shared cache. Deferred value spans use this cursor too.
   Requested decoder/writer spans still copy through the existing `ReadAt` API.
+  The cursor holds the current chunk and the one before it, so the merge's
+  one-chunk step back is a swap, not a second fetch. A miss that follows the
+  last cold chunk is read through the read-ahead window; a miss after a gap of
+  resident chunks reads only that chunk. `compaction_scan_iter_counted` adds
+  what the cursor read to a `CompactionInputCounters`: stored bytes taken from
+  memory, stored bytes loaded cold, and the cold source's fetches by cause.
 
 - **Payload ownership boundary** — cell decoding uses caller-owned
   `CellBytesMut` scratch and publishes immutable `CellBytes`. Deferred-value

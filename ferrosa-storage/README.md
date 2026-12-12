@@ -2143,6 +2143,18 @@ second device read whenever the window had moved on. The scan cursor now keeps
 the previous verified chunk beside the current one (one more chunk of memory
 per input), so the step back is a buffer swap.
 
+An input whose reader is already open (the usual case for a freshly flushed
+SSTable) is merged through that reader's resident-first cursor instead. Its
+bytes are counted where they came from: chunks taken from memory under
+`purpose="compaction_input_resident"` (no disk read; not part of device read
+amplification), chunks loaded from the cursor's direct source under
+`compaction_input_direct`, and that source's fetches under the same
+`cause` labels. `read_passes.input_resident_bytes` carries the resident part
+per task. The cursor also keeps the previous chunk, and reads consecutive cold
+chunks through the read-ahead window; before 2026-12-12 it read each cold
+chunk alone and fetched it again on every step back, and every input byte was
+reported as a direct read wherever it came from.
+
 ## Memtable size is resident bytes (2026-12-12)
 
 `Memtable::size_bytes` is compared with the flush threshold

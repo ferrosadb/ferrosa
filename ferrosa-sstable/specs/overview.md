@@ -528,6 +528,15 @@ validation of this candidate.
   admit scan data into the shared cache. Deferred value spans use this cursor too.
   Requested decoder/writer spans still copy through the existing `ReadAt` API.
 
+The cursor holds two chunks, current and previous (2026-12-12): the compaction
+merge reads row metadata ahead of values and steps back one chunk at each
+boundary, which used to fetch that chunk from the direct source again. Cold
+chunks that follow one another are read through the read-ahead window; the
+first cold chunk after a run of resident ones is read alone, so the window
+does not prefetch bytes already in memory. `CompactionInputCounters` reports
+stored bytes taken from memory, stored bytes loaded cold, and what the cold
+source fetched.
+
 
 ## Immutable generation extent and verification contracts
 

@@ -327,10 +327,15 @@ pub enum SstableReadPass {
     FlushVerify,
     /// The pre-promotion verification of a compaction output.
     CompactionVerify,
-    /// A compaction input scanned with direct I/O: always read from the device.
+    /// Compaction input read with direct I/O: always read from the device.
+    /// For an input whose reader was already open this is the part of it that
+    /// was not in memory.
     CompactionInputDirect,
     /// A compaction input scanned through the page cache.
     CompactionInputCached,
+    /// Compaction input taken from verified chunks already in memory: no
+    /// disk read at all.
+    CompactionInputResident,
 }
 
 impl SstableReadPass {
@@ -340,6 +345,7 @@ impl SstableReadPass {
             Self::CompactionVerify => "compaction_verify",
             Self::CompactionInputDirect => "compaction_input_direct",
             Self::CompactionInputCached => "compaction_input_cached",
+            Self::CompactionInputResident => "compaction_input_resident",
         }
     }
 
@@ -349,19 +355,21 @@ impl SstableReadPass {
             Self::CompactionVerify => 1,
             Self::CompactionInputDirect => 2,
             Self::CompactionInputCached => 3,
+            Self::CompactionInputResident => 4,
         }
     }
 }
 
-const SSTABLE_READ_PASSES: [SstableReadPass; 4] = [
+const SSTABLE_READ_PASSES: [SstableReadPass; 5] = [
     SstableReadPass::FlushVerify,
     SstableReadPass::CompactionVerify,
     SstableReadPass::CompactionInputDirect,
     SstableReadPass::CompactionInputCached,
+    SstableReadPass::CompactionInputResident,
 ];
 
-static SSTABLE_READ_PASS_BYTES_TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static SSTABLE_READ_PASSES_TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SSTABLE_READ_PASS_BYTES_TOTAL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static SSTABLE_READ_PASSES_TOTAL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Record one completed full read of a `Data.db` of `bytes` stored bytes.
 pub fn observe_sstable_read_pass(purpose: SstableReadPass, bytes: u64) {
@@ -1435,7 +1443,7 @@ pub fn render_prometheus() -> String {
             SSTABLE_PUBLICATION_REFUSED_TOTAL[reason.idx()].load(Ordering::Relaxed)
         ));
     }
-    out.push_str("# HELP ferrosa_storage_sstable_read_pass_bytes_total Stored Data.db bytes read by whole-file passes of flush and compaction, by purpose. compaction_input_direct always reaches the device; the others go through the page cache.\n");
+    out.push_str("# HELP ferrosa_storage_sstable_read_pass_bytes_total Stored Data.db bytes read by whole-file passes of flush and compaction, by purpose. compaction_input_direct always reaches the device; compaction_input_resident is input taken from chunks already in memory and reads no disk; the others go through the page cache.\n");
     out.push_str("# TYPE ferrosa_storage_sstable_read_pass_bytes_total counter\n");
     for purpose in SSTABLE_READ_PASSES {
         out.push_str(&format!(

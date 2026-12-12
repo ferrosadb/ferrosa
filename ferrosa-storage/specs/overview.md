@@ -879,3 +879,11 @@ join handle detaches the work; a worker panic produces failure rather than ack.
   those readers are never installed into the foreground pool. Output verification,
   publication, purge and durability rules remain unchanged. Explicit buffered
   compaction mode retains its existing scan behavior.
+
+Input bytes are counted by source (2026-12-12): `compaction_input_resident`
+for chunks taken from memory, `compaction_input_direct` for chunks read from
+the device (private scan readers and the cold sources of already-open
+readers), `compaction_input_cached` for the buffered mode. The cold source's
+fetches are added to `ferrosa_storage_compaction_scan_fetch_bytes_total`, and
+a cold already-open input is fetched about once per byte through the
+read-ahead window (FMEA ST-119).

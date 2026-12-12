@@ -1352,8 +1352,10 @@ impl CompactionExecutor {
         // This task's own count of inputs opened through the reader pool: a local,
         // so nothing running beside it can change it.
         let mut pool_input_opens = 0usize;
-        // Stored size of each input `Data.db`; the merge reads every one whole.
-        let mut input_data_sizes: Vec<u64> = Vec::with_capacity(task.inputs.len());
+        // Stored size of each input `Data.db`, and whether it is merged through
+        // an already-open reader; the merge reads every one whole.
+        let mut input_data_sizes: Vec<(u64, bool)> = Vec::with_capacity(task.inputs.len());
+        let input_counters = Arc::new(ferrosa_sstable::scan::CompactionInputCounters::default());
         let pool_table_key = task.table_id.to_string();
         for input in &task.inputs {
             cancel_point!(&pool_table_key, CancelPoint::InputOpen);
@@ -1368,7 +1370,6 @@ impl CompactionExecutor {
             let data_file_size = ensure_compaction_component(&data_path, true, true)?
                 .expect("required component returns size");
             input_size_bytes = input_size_bytes.saturating_add(data_file_size);
-            input_data_sizes.push(data_file_size);
             tracing::info!(
                 %gen,
                 data_file_size,
@@ -1388,11 +1389,16 @@ impl CompactionExecutor {
             } else {
                 None
             };
+            // The handle opened here only serves the strict component open
+            // below. An input with a live reader is merged through that
+            // reader's resident-first cursor, which takes chunks from memory
+            // and reads the rest from its own direct source.
             let data_mode = if resident_reader.is_some() {
                 InputReadMode::Cached
             } else {
                 read_mode
             };
+            input_data_sizes.push((data_file_size, resident_reader.is_some()));
             let data = open_input_data(&data_path, data_mode)
                 .map_err(|e| format!("aborting compaction: SSTable {gen}: {e}"))?;
             let partitions_path = dir.join(format!("{gen}-Partitions.db"));
@@ -1553,6 +1559,7 @@ impl CompactionExecutor {
                     InputReadMode::Cached => None,
                     InputReadMode::DirectScan { window } => Some(window),
                 },
+                input_counters: &input_counters,
             },
             &output_header,
             &mut writer,
@@ -1570,17 +1577,16 @@ impl CompactionExecutor {
         }
         // The merge consumed every input to its end. Counted here, not at open,
         // so a cancelled or failed merge does not report bytes it never read.
-        let input_pass = match read_mode {
-            InputReadMode::Cached => crate::metrics::SstableReadPass::CompactionInputCached,
-            InputReadMode::DirectScan { .. } => {
-                crate::metrics::SstableReadPass::CompactionInputDirect
-            }
-        };
-        for bytes in &input_data_sizes {
-            crate::metrics::observe_sstable_read_pass(input_pass, *bytes);
-        }
-        let input_data_bytes: u64 = input_data_sizes.iter().sum();
-        let input_fetch = scan_fetch_totals(&readers);
+        // Every merge cursor is dropped by now, so the counters also hold what
+        // the cold sources fetched.
+        let pooled = input_counters.snapshot();
+        let direct = matches!(read_mode, InputReadMode::DirectScan { .. });
+        observe_input_read_passes(direct, &input_data_sizes, pooled);
+        let input_data_bytes: u64 = input_data_sizes.iter().map(|(bytes, _)| bytes).sum();
+        let mut input_fetch = scan_fetch_totals(&readers);
+        input_fetch.window_bytes += pooled.cold_fetch.window_bytes;
+        input_fetch.sparse_bytes += pooled.cold_fetch.sparse_bytes;
+        input_fetch.discarded_prefetch_bytes += pooled.cold_fetch.discarded_prefetch_bytes;
         crate::metrics::observe_compaction_scan_fetch(input_fetch);
         let merged_partition_count = tally.partitions;
         let merged_row_count = tally.rows;
@@ -1736,7 +1742,8 @@ impl CompactionExecutor {
             read_passes: CompactionReadPasses {
                 input_passes: input_data_sizes.len() as u64,
                 input_data_bytes,
-                input_direct: matches!(read_mode, InputReadMode::DirectScan { .. }),
+                input_direct: direct,
+                input_resident_bytes: pooled.resident_stored_bytes,
                 input_fetch,
                 output_verify_passes: flush_target.verify_read_passes(),
                 output_verify_bytes: flush_target.verify_read_bytes(),
@@ -1758,6 +1765,37 @@ pub(crate) struct ExecutedCompaction {
     /// as `pool_input_opens`: the process-wide
     /// `sstable_read_pass_bytes_total` counts every task in the process.
     pub read_passes: CompactionReadPasses,
+}
+
+/// Count the merge's input reads under the purpose that says where the bytes
+/// came from. `inputs` holds each input's stored size and whether it was
+/// merged through an already-open reader; `pooled` is what those readers'
+/// resident-first cursors took from memory and from their direct sources.
+fn observe_input_read_passes(
+    direct: bool,
+    inputs: &[(u64, bool)],
+    pooled: ferrosa_sstable::scan::CompactionInputStats,
+) {
+    use crate::metrics::{observe_sstable_read_pass, SstableReadPass};
+    for &(bytes, through_open_reader) in inputs {
+        if !direct {
+            observe_sstable_read_pass(SstableReadPass::CompactionInputCached, bytes);
+        } else if !through_open_reader {
+            observe_sstable_read_pass(SstableReadPass::CompactionInputDirect, bytes);
+        }
+    }
+    if pooled.resident_stored_bytes > 0 {
+        observe_sstable_read_pass(
+            SstableReadPass::CompactionInputResident,
+            pooled.resident_stored_bytes,
+        );
+    }
+    if pooled.cold_stored_bytes > 0 {
+        observe_sstable_read_pass(
+            SstableReadPass::CompactionInputDirect,
+            pooled.cold_stored_bytes,
+        );
+    }
 }
 
 /// Sum what every direct scan reader among `readers` fetched from its file.
@@ -1786,9 +1824,14 @@ pub(crate) struct CompactionReadPasses {
     /// Whether the inputs were read with direct I/O (from the device) or
     /// through the page cache.
     pub input_direct: bool,
-    /// What the direct scan readers fetched from the device for those inputs,
-    /// by cause. All zero when the inputs were read through the page cache.
-    /// `fetched_bytes()` above `input_data_bytes` is input read more than once.
+    /// Stored bytes of input the merge took from verified chunks already in
+    /// memory, through an already-open reader: not read from disk.
+    pub input_resident_bytes: u64,
+    /// What direct I/O fetched from the device for those inputs, by cause:
+    /// private scan readers and the cold sources of already-open readers.
+    /// All zero when the inputs were read through the page cache.
+    /// `fetched_bytes()` above `input_data_bytes - input_resident_bytes` is
+    /// input read more than once.
     pub input_fetch: ferrosa_sstable::scan::ScanReadStats,
     /// Verification reads of the staged output before it was promoted.
     pub output_verify_passes: u64,
@@ -3354,6 +3397,8 @@ mod tests {
                     input_passes: 2,
                     input_data_bytes,
                     input_direct: direct,
+                    // No reader pool here: nothing can come from memory.
+                    input_resident_bytes: 0,
                     // Pinned in `direct_scan_fetches_each_input_byte_about_once`.
                     input_fetch: done.read_passes.input_fetch,
                     output_verify_passes: 1,
@@ -3394,21 +3439,7 @@ mod tests {
         const WINDOW: usize = 64 * 1024;
         let tmp = tempfile::tempdir().unwrap();
         let schema = test_schema_with_columns();
-        let mut inputs = Vec::new();
-        for (name, range, ts) in [("a", 0..12_000u64, 1000i64), ("b", 6_000..18_000u64, 2000)] {
-            let dir = tmp.path().join(format!("sstable_{name}"));
-            std::fs::create_dir_all(&dir).unwrap();
-            let partitions: Vec<_> = range
-                .map(|i| {
-                    make_test_partition(
-                        &format!("key_{i:06}"),
-                        &noisy_value(i + ts as u64, 150),
-                        ts,
-                    )
-                })
-                .collect();
-            inputs.push(write_sstable_to_dir(&dir, &partitions, &schema));
-        }
+        let inputs = two_noisy_inputs(tmp.path(), &schema);
         let output_dir = tmp.path().join("out");
         std::fs::create_dir_all(&output_dir).unwrap();
         let task = CompactionTask {
@@ -3446,6 +3477,170 @@ mod tests {
             "direct scan fetched {fetched} bytes for {} input bytes ({:?})",
             passes.input_data_bytes,
             passes.input_fetch
+        );
+    }
+
+    /// Two overlapping inputs of incompressible values, each spanning dozens
+    /// of 64 KiB windows.
+    fn two_noisy_inputs(
+        root: &std::path::Path,
+        schema: &ferrosa_common::schema::TableSchema,
+    ) -> Vec<SSTableMetadata> {
+        [("a", 0..12_000u64, 1000i64), ("b", 6_000..18_000u64, 2000)]
+            .into_iter()
+            .map(|(name, range, ts)| {
+                let dir = root.join(format!("sstable_{name}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                let partitions: Vec<_> = range
+                    .map(|i| {
+                        make_test_partition(
+                            &format!("key_{i:06}"),
+                            &noisy_value(i + ts as u64, 150),
+                            ts,
+                        )
+                    })
+                    .collect();
+                write_sstable_to_dir(&dir, &partitions, schema)
+            })
+            .collect()
+    }
+
+    /// A pool holding a freshly opened reader for every input of `task`:
+    /// open, as the live read path would have them, with nothing in memory.
+    fn pool_of_cold_readers(task: &CompactionTask) -> CompactionReaderPool {
+        let pool: CompactionReaderPool = Arc::new(crate::reader_pool::ReaderPool::new(256));
+        for input in &task.inputs {
+            let dir = crate::flush::generation_files_dir(&input.path, &input.id);
+            let reader = crate::flush::open_file_sstable(&dir, &input.id).expect("open input");
+            pool.insert_arc(
+                (
+                    task.table_id.to_string(),
+                    crate::store::SstableDescriptor::gen_num_for(&input.id),
+                ),
+                Arc::new(reader),
+            );
+        }
+        pool
+    }
+
+    /// An input whose reader is already open is merged through that reader.
+    /// What is not in memory must come from the device through the direct
+    /// scan, about once per byte, and the counters must say so.
+    #[cfg(unix)]
+    #[test]
+    fn an_already_open_input_with_nothing_in_memory_is_read_through_the_direct_scan() {
+        use crate::metrics::{sstable_read_pass_bytes_total, SstableReadPass};
+        const WINDOW: usize = 64 * 1024;
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = test_schema_with_columns();
+        let inputs = two_noisy_inputs(tmp.path(), &schema);
+        let output_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let task = CompactionTask {
+            inputs,
+            output_dir,
+            schema,
+            table_id: test_table_id(),
+            purge: None,
+        };
+        let pool = pool_of_cold_readers(&task);
+        let direct_before = sstable_read_pass_bytes_total(SstableReadPass::CompactionInputDirect);
+        let cancel = ferrosa_common::CancelToken::new();
+        let done = CompactionExecutor::execute_task_with_policy(
+            &task,
+            Some(&pool),
+            InputReadMode::DirectScan { window: WINDOW },
+            true,
+            &cancel,
+            |_| {},
+        )
+        .expect("compaction");
+        assert_eq!(
+            done.pool_input_opens,
+            task.inputs.len(),
+            "the fixture must exercise the already-open reader path"
+        );
+        let passes = done.read_passes;
+        let input = passes.input_data_bytes;
+        assert!(input > 20 * WINDOW as u64, "fixture holds {input} bytes");
+        assert_eq!(passes.input_resident_bytes, 0, "nothing was in memory");
+        let fetched = passes.input_fetch.fetched_bytes();
+        assert!(
+            fetched >= input,
+            "every input byte must come from the direct scan: fetched {fetched} of {input} ({:?})",
+            passes.input_fetch
+        );
+        assert!(
+            fetched <= input + input / 20,
+            "direct scan fetched {fetched} bytes for {input} input bytes ({:?})",
+            passes.input_fetch
+        );
+        assert!(
+            passes.input_fetch.sparse_bytes <= input / 20,
+            "a cold input is one sequential run, read through the window: {:?}",
+            passes.input_fetch
+        );
+        assert!(
+            sstable_read_pass_bytes_total(SstableReadPass::CompactionInputDirect)
+                >= direct_before + input,
+            "the direct purpose must count the bytes read from the device"
+        );
+    }
+
+    /// Chunks already in memory are not read from disk, and are counted as
+    /// such rather than as direct reads.
+    #[cfg(unix)]
+    #[test]
+    fn input_chunks_already_in_memory_are_counted_as_resident_not_direct() {
+        use crate::metrics::{sstable_read_pass_bytes_total, SstableReadPass};
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = test_schema_with_columns();
+        let inputs = two_noisy_inputs(tmp.path(), &schema);
+        let output_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let task = CompactionTask {
+            inputs,
+            output_dir,
+            schema,
+            table_id: test_table_id(),
+            purge: None,
+        };
+        let pool = pool_of_cold_readers(&task);
+        // A foreground read leaves verified chunks in each reader's cache.
+        for input in &task.inputs {
+            let key = (
+                task.table_id.to_string(),
+                crate::store::SstableDescriptor::gen_num_for(&input.id),
+            );
+            let reader = pool.get(&key).expect("pooled reader");
+            let mut iter = reader.partitions_iter().unwrap();
+            assert!(iter.next_partition().unwrap().is_some());
+        }
+        let resident_before =
+            sstable_read_pass_bytes_total(SstableReadPass::CompactionInputResident);
+        let cancel = ferrosa_common::CancelToken::new();
+        let done = CompactionExecutor::execute_task_with_policy(
+            &task,
+            Some(&pool),
+            InputReadMode::DirectScan { window: 64 * 1024 },
+            true,
+            &cancel,
+            |_| {},
+        )
+        .expect("compaction");
+        let passes = done.read_passes;
+        let resident = passes.input_resident_bytes;
+        assert!(resident > 0, "the warmed chunks must be taken from memory");
+        let fetched = passes.input_fetch.fetched_bytes();
+        let cold = passes.input_data_bytes - resident.min(passes.input_data_bytes);
+        assert!(
+            fetched >= cold && fetched <= cold + passes.input_data_bytes / 20,
+            "fetched {fetched} for {cold} bytes not in memory ({} resident)",
+            resident
+        );
+        assert!(
+            sstable_read_pass_bytes_total(SstableReadPass::CompactionInputResident)
+                >= resident_before + resident
         );
     }
 
