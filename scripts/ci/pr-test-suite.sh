@@ -6,7 +6,14 @@
 #   run-main <N>             run shard N of 3 of that selection
 #   list-harness <out.json>  shard 1: the real-process harnesses
 #   run-harness              shard 1: run them, alone on the machine
-#   cover-main <N> <out>     `Coverage (shard N/3)`: shard N under llvm-cov, lcov to <out>
+#   report <N> <out>         shard N's line coverage, lcov to <out>
+#
+# Every command builds and runs INSTRUMENTED (cargo llvm-cov show-env), so the
+# tests run once and the same run measures coverage: no second, instrumented
+# copy of the shards compiles the selection again and reruns every test. The
+# `Coverage` job merges the three lcov files and applies the floor
+# (scripts/ci/coverage-gate.py). The harnesses run instrumented too, so the
+# node processes they start add their coverage.
 #
 # Each shard compiles the selection itself (the dependency cache makes that
 # mostly a link) and runs its third. Building once and shipping a nextest
@@ -172,13 +179,17 @@ SKIPS=(
 HARNESS_FILTER='package(ferrosa) and (binary(commit_guarantee_replica_process) or binary(data_center_process) or binary(data_dir_lock_process) or binary(drop_table_replica_process) or binary(formation_late_node_first_ddl_process) or binary(jsonb_first_class_cluster_process) or binary(pg_advisory_cluster_process) or binary(pg_public_keyspace_rf_process) or binary(pg_select_cluster_read_process) or binary(pg_txn_value_process) or binary(raft_repair_process) or binary(role_replay_failure_process) or binary(sentry_dsn_startup_process))'
 
 usage() {
-  sed -n '2,10p' "$0" >&2
+  sed -n '2,17p' "$0" >&2
   exit 2
 }
 
 [ $# -ge 1 ] || usage
 command=$1
 shift
+# One instrumented build for every command below: show-env exports the
+# instrumentation RUSTFLAGS and LLVM_PROFILE_FILE, and leaves the target dir
+# where the nextest JUnit paths expect it.
+eval "$(cargo llvm-cov show-env --export-prefix)"
 case "$command" in
   list-main)
     [ $# -eq 1 ] || usage
@@ -196,14 +207,11 @@ case "$command" in
     [ $# -eq 0 ] || usage
     cargo nextest run "${SELECTION[@]}" --profile ci-harness -E "$HARNESS_FILTER"
     ;;
-  cover-main)
-    # The same shard of the same selection as run-main, instrumented. The
-    # `Coverage` job merges the three lcov files and applies the floor
-    # (scripts/ci/coverage-gate.py). The harnesses are not covered: they
-    # measure separate node processes, not the test binary.
+  report)
+    # The profiles every run above wrote, merged into one lcov for this shard.
     [ $# -eq 2 ] && [ "$1" -ge 1 ] && [ "$1" -le "$SHARDS" ] || usage
-    cargo llvm-cov nextest "${SELECTION[@]}" --profile ci --partition "hash:$1/$SHARDS" \
-      -E "$MAIN_FILTER" --lcov --output-path "$2" -- "${SKIPS[@]}"
+    mkdir -p "$(dirname "$2")"
+    cargo llvm-cov report --lcov --output-path "$2"
     ;;
   *)
     usage
