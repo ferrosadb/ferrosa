@@ -27,6 +27,23 @@ resolution beyond the serialization header, or cluster routing.
   source, validates/decompresses into reusable cursor-owned buffers, and does not
   admit scan data into the shared cache. Deferred value spans use this cursor too.
   Requested decoder/writer spans still copy through the existing `ReadAt` API.
+  The cursor holds the current chunk and the one before it, so the merge's
+  one-chunk step back is a swap, not a second fetch. A miss that follows the
+  last cold chunk is read through the read-ahead window; a miss after a gap of
+  resident chunks reads only that chunk. `compaction_scan_iter_counted` adds
+  what the cursor read to a `CompactionInputCounters`: stored bytes taken from
+  memory, stored bytes loaded cold, and the cold source's fetches by cause.
+
+- **Stored-checksum verifier** (`stored_checksums`) — `StoredChecksumVerifier`
+  checks a `Data.db`'s chunk CRC32s and `Digest.crc32` as its bytes stream
+  past, for a caller that is already reading the file front to back (an
+  upload, a background scrub). It does no I/O and no decompression: a
+  compressed chunk's trailer covers the compressed payload, `CRC.db` covers an
+  uncompressed file. `for_generation` builds one from the SSTable's own
+  components; a component that exists but cannot be parsed is an error, and a
+  file with no checksums at all yields a report whose `verified_anything()` is
+  false. It checks stored bytes against the checksums the writer computed in
+  memory; it does not check row framing or partition counts.
 
 - **Payload ownership boundary** — cell decoding uses caller-owned
   `CellBytesMut` scratch and publishes immutable `CellBytes`. Deferred-value

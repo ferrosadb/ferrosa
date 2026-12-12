@@ -69,9 +69,13 @@ mod tests {
     /// `table` must be unique per call: hooks are scoped by table id
     /// (`cancel_harness`'s module docs), and cargo runs tests concurrently —
     /// two calls sharing a table name would record each other's points.
+    ///
+    /// `readback` turns on the opt-in output read-back
+    /// (`[storage] publish_readback`), the pass `VerifyPartition` is in.
     async fn run_full_compaction_recording_points(
         table: &str,
         compressed: bool,
+        readback: bool,
     ) -> (
         Vec<CancelPoint>,
         WriteOracle,
@@ -80,6 +84,8 @@ mod tests {
         tempfile::TempDir,
     ) {
         let dir = tempfile::tempdir().unwrap();
+        let _readback = readback
+            .then(|| crate::flush::readback_test_support::force_readback(dir.path().to_path_buf()));
         let engine = StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None)
             .expect("engine open");
         let tid = TableId::new("ks", table);
@@ -135,15 +141,34 @@ mod tests {
     #[tokio::test]
     async fn cancel_harness_fires_at_every_point_in_normal_compaction_compressed() {
         let (points, ..) =
-            run_full_compaction_recording_points("cancel_harness_compressed", true).await;
+            run_full_compaction_recording_points("cancel_harness_compressed", true, true).await;
         assert_points_cover_every_no_s3_step(&points);
     }
 
     #[tokio::test]
     async fn cancel_harness_fires_at_every_point_in_normal_compaction_uncompressed() {
         let (points, ..) =
-            run_full_compaction_recording_points("cancel_harness_uncompressed", false).await;
+            run_full_compaction_recording_points("cancel_harness_uncompressed", false, true).await;
         assert_points_cover_every_no_s3_step(&points);
+    }
+
+    /// The default publication reads nothing back, so a compaction never
+    /// reaches `VerifyPartition`. It still reaches the points on both sides
+    /// of it (the two tests above are the positive control for the point).
+    #[tokio::test]
+    async fn default_publication_never_reaches_the_output_read_back() {
+        let (points, ..) =
+            run_full_compaction_recording_points("cancel_harness_no_readback", true, false).await;
+        assert!(
+            !points.contains(&CancelPoint::VerifyPartition),
+            "no read-back by default, got {points:?}"
+        );
+        for expected in [CancelPoint::BeforeFlushFiles, CancelPoint::BeforePromote] {
+            assert!(
+                points.contains(&expected),
+                "expected {expected} in {points:?}"
+            );
+        }
     }
 
     /// Every point on the executor + finalize path that a no-S3 compaction

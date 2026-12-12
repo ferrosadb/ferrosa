@@ -133,6 +133,10 @@ mod tests {
             }),
         );
 
+        // `VerifyPartition` is inside the output read-back, which is opt-in
+        // (`[storage] publish_readback`): turn it on for that point's child.
+        let _readback = (point == CancelPoint::VerifyPartition)
+            .then(|| crate::flush::readback_test_support::force_readback(dir.to_path_buf()));
         let engine = StorageEngine::new(StorageEngineConfig::test_config(dir), None)
             .expect("engine reopen in crash-twin child");
         engine

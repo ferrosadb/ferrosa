@@ -112,6 +112,10 @@ mod tests {
         point: CancelPoint,
     ) {
         let dir = tempfile::tempdir().unwrap();
+        // `VerifyPartition` is inside the output read-back, which is opt-in
+        // (`[storage] publish_readback`): turn it on for that point.
+        let _readback = (point == CancelPoint::VerifyPartition)
+            .then(|| crate::flush::readback_test_support::force_readback(dir.path().to_path_buf()));
         let engine = StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None)
             .expect("engine open");
         let tid = TableId::new("ks", table);

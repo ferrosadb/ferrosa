@@ -47,6 +47,7 @@ pub use resident_cache::ResidentCacheProbe;
 pub mod row_index;
 pub mod scan;
 pub mod statistics;
+pub mod stored_checksums;
 pub mod toc;
 pub mod trie;
 pub mod types;
