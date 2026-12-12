@@ -43,6 +43,7 @@ that is wrong — see `Cargo.toml` and `src/task_pool.rs`.)
 | `rpc/server` | `RpcServer`: accept loop, acceptor handshake, dispatch (panic-catching `run_handler`; every request answered or failed via `ReplyRoute`), graceful drain, TLS acceptor |
 | `rpc/client` | `RpcClient`: outbound connection, frame reader/writer loops, error-reply decoding, fails pending requests on close, bandwidth metrics |
 | `rpc/write_batch` | `write_ready_frames`: the one writer both ends use. Encodes every frame already queued (at most `MAX_COALESCED_FRAMES` = 64, flushing early at `MAX_COALESCED_BYTES` = 64 KiB) and flushes once; never waits for a frame that is not queued |
+| `bench_support` | Feature `bench-support` only: `CountedLane`, a data lane (real actor and RPC client) over an in-memory socket that counts writes, for `benches/lane_write_packing.rs` |
 | `rpc/error_reply` | `RpcErrorReply` / `RemoteFailureKind`: the error-reply frame body (`FLAG_RPC_ERROR`), gated on `CAP_RPC_ERROR_REPLY` |
 | `rpc/handler` | `HandlerRegistry` (`MsgType`→handler, dynamic), `RpcHandler` trait, `PingHandler` |
 | `tls` | rustls (ring) `TlsAcceptor`/`TlsConnector` from PEM paths; `require_tls` enforcement |
@@ -117,6 +118,12 @@ and rejects frames whose version does not match. `length` is bounded by
    writer after one batch, so the bounded channel behind it fills and applies
    backpressure. A failed request write closes the client connection, which
    fails the requests pending on it at once instead of at their lane timeouts.
+   It holds through the lane actor: the actor hands queued requests to the
+   writer before the writer runs (lane-actor tests
+   `data_lane_requests_queued_together_share_a_socket_write` and
+   `a_lone_data_lane_request_is_written_at_once`; bench
+   `benches/lane_write_packing.rs`, 0.245 writes/frame at 8 senders, 0.164 at
+   64).
 9. **A frame that arrives alone costs one socket read; frames that arrive
    together share reads.** `InternodeCodec::decode` refills the read buffer's
    room to `READ_CHUNK` (64 KiB) when it needs more bytes and less than

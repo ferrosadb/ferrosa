@@ -1,7 +1,7 @@
 //! Module: Coalesce the frames that are ready on a connection into one socket write.
 //! Correctness: A frame never waits for one that is not already queued; order, bytes and errors are those of per-frame sends.
-//! Last revised: 2026-12-10
-//! Last changed: Add the shared feed-then-flush writer used by the RPC client and server.
+//! Last revised: 2026-12-11
+//! Last changed: The counting test stream also serves the `bench-support` feature, and can count without recording.
 
 use futures::stream::{SplitSink, SplitStream};
 use futures::{Sink, SinkExt, StreamExt};
@@ -102,7 +102,7 @@ where
     Ok(frames)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bench-support"))]
 pub(crate) mod test_io {
     //! A byte stream that counts and records what is written to it.
 
@@ -119,6 +119,9 @@ pub(crate) mod test_io {
     #[derive(Default)]
     struct Shared {
         writes: AtomicUsize,
+        bytes: AtomicUsize,
+        /// Off for benchmarks, which write far more than a test should hold.
+        record: bool,
         written: Mutex<Vec<u8>>,
         mode: AtomicU8,
     }
@@ -133,16 +136,28 @@ pub(crate) mod test_io {
             self.0.writes.load(Ordering::SeqCst)
         }
 
+        #[cfg_attr(not(test), allow(dead_code))] // test-only; benches count
         pub(crate) fn bytes(&self) -> Vec<u8> {
+            assert!(
+                self.0.record,
+                "this stream counts bytes but does not record them"
+            );
             self.0.written.lock().unwrap().clone()
         }
 
+        /// Bytes accepted by `poll_write` so far.
+        pub(crate) fn bytes_len(&self) -> usize {
+            self.0.bytes.load(Ordering::SeqCst)
+        }
+
         /// Every later write fails with `BrokenPipe`.
+        #[cfg_attr(not(test), allow(dead_code))] // test-only; benches count
         pub(crate) fn fail_writes(&self) {
             self.0.mode.store(WRITES_FAIL, Ordering::SeqCst);
         }
 
         /// Every later write stays pending: a peer that stopped reading.
+        #[cfg_attr(not(test), allow(dead_code))] // test-only; benches count
         pub(crate) fn stall_writes(&self) {
             self.0.mode.store(WRITES_STALL, Ordering::SeqCst);
         }
@@ -154,8 +169,23 @@ pub(crate) mod test_io {
     }
 
     impl<S> CountingStream<S> {
+        /// Count writes and bytes, and record the bytes.
+        #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) fn new(inner: S) -> (Self, WriteProbe) {
-            let shared = Arc::new(Shared::default());
+            Self::with_recording(inner, true)
+        }
+
+        /// Count writes and bytes without keeping the bytes.
+        #[cfg_attr(test, allow(dead_code))]
+        pub(crate) fn counting_only(inner: S) -> (Self, WriteProbe) {
+            Self::with_recording(inner, false)
+        }
+
+        fn with_recording(inner: S, record: bool) -> (Self, WriteProbe) {
+            let shared = Arc::new(Shared {
+                record,
+                ..Shared::default()
+            });
             (
                 Self {
                     inner,
@@ -195,11 +225,14 @@ pub(crate) mod test_io {
             let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
             if let Poll::Ready(Ok(n)) = &poll {
                 self.shared.writes.fetch_add(1, Ordering::SeqCst);
-                self.shared
-                    .written
-                    .lock()
-                    .unwrap()
-                    .extend_from_slice(&buf[..*n]);
+                self.shared.bytes.fetch_add(*n, Ordering::SeqCst);
+                if self.shared.record {
+                    self.shared
+                        .written
+                        .lock()
+                        .unwrap()
+                        .extend_from_slice(&buf[..*n]);
+                }
             }
             poll
         }

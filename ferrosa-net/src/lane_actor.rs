@@ -1697,6 +1697,146 @@ mod tests {
         );
     }
 
+    /// A data lane over an in-memory socket that records every byte the
+    /// client writes, to a peer that acks each request and keeps the frames it
+    /// read, in order.
+    async fn counted_data_lane() -> (
+        LaneHandle,
+        crate::rpc::write_batch::test_io::WriteProbe,
+        Arc<parking_lot::Mutex<Vec<crate::codec::Frame>>>,
+    ) {
+        use futures::{SinkExt, StreamExt};
+        let (client_io, peer_io) = tokio::io::duplex(4 << 20);
+        let (client_io, probe) = crate::rpc::write_batch::test_io::CountingStream::new(client_io);
+        let received = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let peer_received = Arc::clone(&received);
+        tokio::spawn(async move {
+            let config = NetConfig::default();
+            let mut framed = tokio_util::codec::Framed::new(
+                peer_io,
+                crate::codec::InternodeCodec::new(config.max_frame_body_size),
+            );
+            crate::handshake::accept_handshake(&mut framed, &config, Uuid::new_v4())
+                .await
+                .expect("handshake");
+            while let Some(Ok(frame)) = framed.next().await {
+                let ack = crate::codec::Frame {
+                    header: crate::codec::FrameHeader::new(
+                        crate::codec::MsgType::MutationAck,
+                        Lane::Data,
+                        frame.header.stream_id,
+                        0,
+                    ),
+                    body: bytes::Bytes::new(),
+                };
+                peer_received.lock().push(frame);
+                framed.send(ack).await.expect("ack");
+            }
+        });
+        let config = Arc::new(NetConfig::default());
+        let peer_addr: std::net::SocketAddr = "127.0.0.1:7998".parse().unwrap();
+        let client = RpcClient::connect_over_stream(
+            Arc::clone(&config),
+            Uuid::new_v4(),
+            peer_addr,
+            client_io,
+        )
+        .await
+        .expect("handshake over the in-memory socket");
+        let pool = TaskPool::current("test-data-lane");
+        let handle = spawn_lane_actor(Lane::Data, LaneState::Connected(Box::new(client)), |h| {
+            ActorReconnectContext {
+                lane: Lane::Data,
+                config,
+                local_host_id: Uuid::new_v4(),
+                peer_host: peer_addr.to_string(),
+                tls_connector: None,
+                cancelled: h.cancel_token(),
+                handle: h,
+                task_pool: pool,
+            }
+        });
+        (handle, probe, received)
+    }
+
+    /// A replica-write-sized body (206 bytes; 250 with the v1 header) that
+    /// identifies `n`.
+    fn mutation_body(n: u8) -> bytes::Bytes {
+        bytes::Bytes::from((0..206u8).map(|i| i ^ n).collect::<Vec<u8>>())
+    }
+
+    /// Requests queued on a data lane when its actor runs share socket
+    /// writes, and reach the peer whole and in queue order: the actor hands
+    /// them to the connection's writer before that writer runs, and the
+    /// writer encodes every queued frame before one flush (`write_batch`).
+    #[tokio::test]
+    async fn data_lane_requests_queued_together_share_a_socket_write() {
+        use futures::StreamExt;
+        const K: u8 = 16;
+        let (handle, probe, received) = counted_data_lane().await;
+        let writes_before = probe.writes();
+        let bytes_before = probe.bytes().len();
+
+        // Single-threaded: the actor cannot run until this task waits, so all
+        // K requests are queued in its mailbox when it wakes.
+        let sends: futures::stream::FuturesUnordered<_> = (0..K)
+            .map(|n| handle.send(Message::MutationForward(mutation_body(n)), None))
+            .collect();
+        let acks: Vec<_> = tokio::time::timeout(Duration::from_secs(10), sends.collect::<Vec<_>>())
+            .await
+            .expect("every request is acked");
+        for ack in acks {
+            assert!(matches!(ack, Ok(Message::MutationAck(_))), "got {ack:?}");
+        }
+
+        let frames = received.lock().clone();
+        let bodies: Vec<bytes::Bytes> = frames.iter().map(|f| f.body.clone()).collect();
+        let expected: Vec<bytes::Bytes> = (0..K).map(mutation_body).collect();
+        assert_eq!(bodies, expected, "every body intact, in queue order");
+        assert!(
+            frames.iter().all(
+                |f| f.header.msg_type == crate::codec::MsgType::MutationForward
+                    && f.header.lane == Lane::Data
+            ),
+            "every frame is a data-lane MutationForward"
+        );
+        let written = probe.bytes().len() - bytes_before;
+        assert_eq!(
+            written,
+            usize::from(K) * 250,
+            "44-byte header + 206-byte body each"
+        );
+        let writes = probe.writes() - writes_before;
+        assert!(
+            writes < usize::from(K),
+            "{K} queued requests took {writes} socket writes"
+        );
+    }
+
+    /// Negative control: a lone request is written at once, with no timer
+    /// and no wait for a second one. On a paused clock any timer the writer
+    /// waited on would show as elapsed time.
+    #[tokio::test(start_paused = true)]
+    async fn a_lone_data_lane_request_is_written_at_once() {
+        let (handle, probe, received) = counted_data_lane().await;
+        let writes_before = probe.writes();
+        let started = tokio::time::Instant::now();
+        let ack = handle
+            .send(Message::MutationForward(mutation_body(7)), None)
+            .await;
+        assert!(matches!(ack, Ok(Message::MutationAck(_))), "got {ack:?}");
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the request waited on a timer before it was written"
+        );
+        assert_eq!(probe.writes() - writes_before, 1);
+        assert_eq!(
+            received.lock().last().map(|f| f.body.clone()),
+            Some(mutation_body(7))
+        );
+    }
+
     /// Open a Raft lane, already `Connected`, to `peer`.
     async fn connected_raft_lane(peer: &SilentPeer) -> LaneHandle {
         let config = Arc::new(NetConfig::default());

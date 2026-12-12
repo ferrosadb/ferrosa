@@ -212,6 +212,27 @@ empty; no timer), and a batch is bounded at 64 frames and 64 KiB. Bytes and
 order on the wire are unchanged. A failed request write now closes the client
 connection and logs at WARN, so requests pending on it fail at once.
 
+Measured through the lane actor (2026-12-11) with
+`benches/lane_write_packing.rs`: the real data-lane actor and RPC client over
+an in-memory socket that counts writes, 250-byte `MutationForward` frames,
+N closed-loop senders on a 4-worker runtime. Socket writes per frame:
+
+| Senders | Packed (default) | `FERROSA_NET_WRITE_BATCH_MAX_FRAMES=1` |
+|---|---|---|
+| 1 | 1.000 | 1.000 |
+| 8 | 0.245 (~4 frames/write) | 1.000 |
+| 64 | 0.164 (~6 frames/write) | 1.000 |
+
+Bytes per frame are 250 either way: packing changes write boundaries, not the
+wire. Run it with
+`cargo bench -p ferrosa-net --features bench-support --bench lane_write_packing`.
+The `bench-support` feature exposes `bench_support::CountedLane` to the bench
+and is never on in a production build. Lane-actor tests pin the behaviour:
+`data_lane_requests_queued_together_share_a_socket_write` (16 queued requests,
+fewer than 16 writes, bodies intact and in order) and
+`a_lone_data_lane_request_is_written_at_once` (one write, zero elapsed time on
+a paused clock).
+
 ### Lane requests polled by the actor (2026-12-10)
 
 `lane_actor.rs`. The actor used to spawn a task per dispatched request, and

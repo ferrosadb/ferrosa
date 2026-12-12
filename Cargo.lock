@@ -2650,6 +2650,7 @@ dependencies = [
  "bytes",
  "capnp",
  "capnpc",
+ "criterion",
  "dashmap",
  "ferrosa-common",
  "futures",
