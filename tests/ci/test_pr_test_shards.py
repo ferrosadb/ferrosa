@@ -231,6 +231,27 @@ class ThePlanBuildsEveryTestBinaryInExactlyOneShard(unittest.TestCase):
         self.assertEqual(self.planner.check(plan, self.METADATA), [])
         self.assertEqual(plan["tests"]["s1"], plan["tests"]["s2"])
 
+    def test_measured_compile_seconds_replace_the_estimate(self):
+        # The description format is the one cargo 1.98 writes into
+        # target/cargo-timings/cargo-timing.html (seen in a local run).
+        report = ('<script>const UNIT_DATA = [{"name": "lib-a", "target": " t1 \\"test\\" (test)", '
+                  '"duration": 42.5}];</script>')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cargo-timing.html"
+            path.write_text(report)
+            compile_s = self.planner.compile_seconds([path])
+        tests, _, units = self.planner.inventory(self.METADATA, ["skipped"])
+        weight = self.planner.weights(tests, units, {"lib-a::t1": 8.0}, compile_s, 4)
+        self.assertEqual(weight["t1"], 8.0 / 4 + 42.5)
+        self.assertEqual(weight["s1"], self.planner.DEFAULT_COMPILE_S["test"])
+
+    def test_a_timing_report_without_unit_data_fails_loud(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cargo-timing.html"
+            path.write_text("<html></html>")
+            with self.assertRaises(SystemExit):
+                self.planner.compile_seconds([path])
+
     def test_the_checked_in_plan_covers_this_workspace(self):
         metadata = json.loads(subprocess.run(
             ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],

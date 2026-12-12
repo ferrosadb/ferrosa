@@ -179,15 +179,26 @@ def compile_seconds(paths: list[Path]) -> dict[tuple[str, str], float]:
     return found
 
 
+def is_unit_test(desc: str) -> bool:
+    """A lib or bin unit-test unit in cargo's timing report: `(test)` for a
+    lib, `NAME "bin" (test)` for a bin (cargo 1.98; checked on a real report)."""
+    return desc == "(test)" or (desc.endswith('"bin" (test)'))
+
+
+def integration_test(name: str) -> str:
+    """The timing report's description of an integration-test target."""
+    return f'{name} "test" (test)'
+
+
 def weights(tests, unit_binaries, run_s, compile_s, threads) -> dict[str, float]:
     """Estimated shard seconds per assignment unit: compile + run / threads."""
     unit_run = sum(t for b, t in run_s.items() if "::" not in b or "::bin/" in b)
-    unit_compile = [t for (pkg, desc), t in compile_s.items() if desc in ("lib (test)",) or desc.startswith("bin ")]
+    unit_compile = [t for (_, desc), t in compile_s.items() if is_unit_test(desc)]
     out = {UNIT: unit_run / threads + (sum(unit_compile) if unit_compile
                                        else DEFAULT_COMPILE_S["unit"] * unit_binaries)}
     for name, packages in tests.items():
         run = sum(run_s.get(f"{p}::{name}", 0.0) for p in packages)
-        built = [compile_s[(p, f'test "{name}"')] for p in packages if (p, f'test "{name}"') in compile_s]
+        built = [compile_s[(p, integration_test(name))] for p in packages if (p, integration_test(name)) in compile_s]
         out[name] = run / threads + (sum(built) if built else DEFAULT_COMPILE_S["test"] * len(packages))
     return out
 
