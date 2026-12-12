@@ -843,6 +843,7 @@ async fn explain_returns_query_plan() {
 async fn query_vertex_scan() {
     let (schema, storage, _dir) = setup();
     create_social_graph_schema(&schema);
+    register_social_tables_with_storage(&storage);
     let app = build_app(schema, storage);
 
     let req = json_request(
@@ -923,6 +924,7 @@ async fn schema_empty_keyspace() {
 async fn graph_full_workflow() {
     let (schema, storage, _dir) = setup();
     create_social_graph_schema(&schema);
+    register_social_tables_with_storage(&storage);
 
     // Phase 1: Health check (no auth)
     let app = build_app(Arc::clone(&schema), Arc::clone(&storage));
@@ -5804,6 +5806,7 @@ fn temporal_vertex_fixture() -> (Arc<Schema>, Arc<StorageEngine>, TempDir) {
     }
     let (schema, storage, directory) = setup();
     create_agent_memory_real_graph_schema(&schema);
+    register_agent_memory_real_tables_with_storage(&storage);
     for metadata in [
         table(
             "temporal_events",

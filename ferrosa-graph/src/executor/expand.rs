@@ -9232,12 +9232,13 @@ mod tests {
         // When virtual tables registry exists but table is NOT registered,
         // execution should fall through to the normal storage path.
         let registry = VirtualTableRegistry::new();
-        // Don't register any tables.
+        // Don't register any virtual tables.
 
         let plan = virtual_anchor_plan("social", "person_v", &[("n", "name")]);
 
         let tmp = tempfile::tempdir().unwrap();
         let storage = test_storage_engine(tmp.path());
+        register_social_person_v(&storage);
 
         let config = GraphEngineConfig::default();
         // This should succeed (empty result from storage, not error).
@@ -9255,6 +9256,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let storage = test_storage_engine(tmp.path());
+        register_social_person_v(&storage);
 
         let config = GraphEngineConfig::default();
         let wp = WritePath::direct(storage);
@@ -9262,6 +9264,140 @@ mod tests {
             .await
             .unwrap();
         assert!(result.rows.is_empty());
+    }
+    /// Register social.person_v the way the catalog names it: the storage
+    /// schema TableMetadata::to_storage_schema() emits for the fixture's
+    /// person_v (id uuid partition key; regular age int and name text,
+    /// which that function sorts by Cassandra's column-name comparator). The
+    /// id/gc-grace extension keys are omitted: they do not affect a read.
+    fn register_social_person_v(storage: &ferrosa_storage::StorageEngine) {
+        use ferrosa_common::schema::ColumnDefinition;
+        storage
+            .register_table(TableSchema {
+                keyspace: "social".to_string(),
+                table: "person_v".to_string(),
+                key_type: "org.apache.cassandra.db.marshal.UUIDType".to_string(),
+                clustering_columns: vec![],
+                static_columns: vec![],
+                regular_columns: vec![
+                    ColumnDefinition {
+                        name: "age".to_string(),
+                        type_name: "org.apache.cassandra.db.marshal.Int32Type".to_string(),
+                    },
+                    ColumnDefinition {
+                        name: "name".to_string(),
+                        type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+                    },
+                ],
+                extensions: HashMap::new(),
+            })
+            .unwrap();
+    }
+
+    /// An anchor scan must propagate a missing-table error without
+    /// implicitly registering the table. Once the empty table is registered,
+    /// the same query must succeed with zero rows.
+
+    #[tokio::test]
+    async fn anchor_scan_of_social_person_v_fails_unregistered_and_succeeds_once_registered() {
+        use ferrosa_common::Error;
+        use ferrosa_storage::TableId;
+        use futures::StreamExt as _;
+
+        // The plan's table is not guessed here: Person (vertex) maps to
+        // person_v through the same function production uses to name a
+        // label's backing table.
+        let derived = crate::planner::implicit::table_name_for_label(
+            "Person",
+            crate::planner::implicit::LabelKind::Vertex,
+        )
+        .expect("a valid label maps to a table name");
+        assert_eq!(derived, "person_v", "label -> table derivation");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = test_storage_engine(tmp.path());
+        let config = GraphEngineConfig::default();
+        let table_id = TableId::new("social", derived.as_str());
+
+        // (1) BEFORE: the catalog names this table; storage has never heard of
+        //     it. Nothing in this fixture registers it.
+        assert!(
+            storage.table_schema(&table_id).is_none(),
+            "precondition: nothing registered social.person_v"
+        );
+
+        // (2) The typed cause at the STORAGE boundary: table-absent is one
+        //     Err item, never an empty stream.
+        let mut engine_stream = storage.range_iter(&table_id, None, None);
+        let first = engine_stream
+            .next()
+            .await
+            .expect("the missing-table scan yields exactly one item");
+        match first {
+            Err(Error::NoSuchTable { table }) => {
+                assert_eq!(table, "social.person_v", "the error names the plan's table");
+            }
+            other => panic!("expected Error::NoSuchTable, got {other:?}"),
+        }
+        assert!(
+            engine_stream.next().await.is_none(),
+            "the missing-table stream ends after its single error item"
+        );
+
+        // (3) The same cause through the executor the failing test drives, and
+        //     the exact payload GitHub CI reported. The graph bridge flattens
+        //     the typed cause into InvalidData (ferrosa-graph/src/error.rs:69),
+        //     which is why CI reads like a storage-data bug.
+        let wp = WritePath::direct(Arc::clone(&storage));
+        let err = execute(
+            virtual_anchor_plan("social", "person_v", &[("n", "name")]),
+            &wp,
+            "social",
+            &config,
+            None,
+            None,
+        )
+        .await
+        .expect_err("an unregistered anchor table must fail the scan");
+        match &err {
+            crate::error::GraphError::Storage(Error::InvalidData(msg)) => assert!(
+                msg.contains("storage: table not registered: social.person_v"),
+                "unexpected message: {msg}"
+            ),
+            other => panic!("expected GraphError::Storage(InvalidData(..)), got {other:?}"),
+        }
+
+        // (4) A read must not repair the miss behind our back.
+        assert!(
+            storage.table_schema(&table_id).is_none(),
+            "a scan must never register a table as a side effect"
+        );
+
+        // (5) AFTER: register that one table. Engine, plan, config and write
+        //     path are all the same objects as above.
+        register_social_person_v(&storage);
+        assert!(
+            storage.table_schema(&table_id).is_some(),
+            "registration must be visible to the engine"
+        );
+
+        // (6) The IDENTICAL call now succeeds with zero rows, so registration
+        //     is the only changed variable — it is the cause of (2) and (3).
+        let result = execute(
+            virtual_anchor_plan("social", "person_v", &[("n", "name")]),
+            &wp,
+            "social",
+            &config,
+            None,
+            None,
+        )
+        .await
+        .expect("a registered empty table scans as zero rows, not an error");
+        assert!(
+            result.rows.is_empty(),
+            "an empty registered table must yield no rows, got {}",
+            result.rows.len()
+        );
     }
 
     #[tokio::test]
@@ -10112,6 +10248,9 @@ mod tests {
     fn streaming_test_write_path() -> (tempfile::TempDir, WritePath) {
         let tmp = tempfile::tempdir().unwrap();
         let storage = test_storage_engine(tmp.path());
+        // Empty storage means a registered table with zero rows.
+        // Missing-table behavior is covered by the diagnostic test.
+        register_social_person_v(&storage);
         (tmp, WritePath::direct(storage))
     }
 
