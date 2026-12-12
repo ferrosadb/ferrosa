@@ -1,0 +1,128 @@
+//! Module: A data lane over an in-memory socket whose writes are counted, for benchmarks.
+//! Correctness: Drives the real lane actor and RPC client; only the socket is replaced. Compiled only with the `bench-support` feature.
+//! Last revised: 2026-12-11
+//! Last changed: Add the counted data lane used by `benches/lane_write_packing.rs`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::{SinkExt, StreamExt};
+use tokio_util::codec::Framed;
+use uuid::Uuid;
+
+use crate::codec::{Frame, FrameHeader, InternodeCodec, Lane, MsgType};
+use crate::config::NetConfig;
+use crate::error::{NetError, Result};
+use crate::handshake::accept_handshake;
+use crate::lane_actor::{spawn_lane_actor, ActorReconnectContext, LaneHandle};
+use crate::message::Message;
+use crate::reconnect::LaneState;
+use crate::rpc::client::RpcClient;
+use crate::rpc::write_batch::test_io::{CountingStream, WriteProbe};
+use crate::task_pool::TaskPool;
+
+/// In-memory socket size: large enough that the writer never waits on it.
+const DUPLEX: usize = 4 << 20;
+
+/// A connected data lane whose socket counts its writes.
+pub struct CountedLane {
+    handle: LaneHandle,
+    probe: WriteProbe,
+}
+
+impl CountedLane {
+    /// Open a data lane to an in-memory peer that acknowledges every
+    /// request with an empty `MutationAck`. Call inside a tokio runtime.
+    pub async fn connect() -> Result<Self> {
+        let (client_io, peer_io) = tokio::io::duplex(DUPLEX);
+        let (client_io, probe) = CountingStream::counting_only(client_io);
+        tokio::spawn(ack_every_request(peer_io));
+        let config = Arc::new(NetConfig::default());
+        let peer_addr: std::net::SocketAddr = "127.0.0.1:7999"
+            .parse()
+            .map_err(|e| NetError::Protocol(format!("bench peer address: {e}")))?;
+        let client = RpcClient::connect_over_stream(
+            Arc::clone(&config),
+            Uuid::new_v4(),
+            peer_addr,
+            client_io,
+        )
+        .await?;
+        let pool = TaskPool::current("bench-lane");
+        let handle = spawn_lane_actor(Lane::Data, LaneState::Connected(Box::new(client)), |h| {
+            ActorReconnectContext {
+                lane: Lane::Data,
+                config,
+                local_host_id: Uuid::new_v4(),
+                peer_host: peer_addr.to_string(),
+                tls_connector: None,
+                cancelled: h.cancel_token(),
+                handle: h,
+                task_pool: pool,
+            }
+        });
+        Ok(Self { handle, probe })
+    }
+
+    /// Send one `MutationForward` carrying `body` and wait for its ack.
+    pub async fn send_mutation(&self, body: Bytes) -> Result<()> {
+        match self
+            .handle
+            .send(
+                Message::MutationForward(body),
+                Some(Duration::from_secs(30)),
+            )
+            .await?
+        {
+            Message::MutationAck(_) => Ok(()),
+            other => Err(NetError::Protocol(format!(
+                "bench peer answered {:?}, not MutationAck",
+                other.msg_type()
+            ))),
+        }
+    }
+
+    /// Socket writes the client has made so far (handshake included).
+    pub fn writes(&self) -> usize {
+        self.probe.writes()
+    }
+
+    /// Bytes the client has written so far (handshake included).
+    pub fn bytes_written(&self) -> usize {
+        self.probe.bytes_len()
+    }
+}
+
+/// The peer: complete the handshake, then answer each request with an
+/// empty ack on the same stream.
+async fn ack_every_request(io: tokio::io::DuplexStream) {
+    let config = NetConfig::default();
+    let mut framed = Framed::new(io, InternodeCodec::new(config.max_frame_body_size));
+    if let Err(error) = accept_handshake(&mut framed, &config, Uuid::new_v4()).await {
+        tracing::error!(%error, "bench peer: handshake failed");
+        return;
+    }
+    while let Some(read) = framed.next().await {
+        let request = match read {
+            Ok(frame) => frame,
+            Err(error) => {
+                tracing::error!(%error, "bench peer: read failed");
+                return;
+            }
+        };
+        let ack = Frame {
+            header: FrameHeader::new(
+                MsgType::MutationAck,
+                Lane::Data,
+                request.header.stream_id,
+                0,
+            ),
+            body: Bytes::new(),
+        };
+        if let Err(error) = framed.send(ack).await {
+            tracing::error!(%error, "bench peer: write failed");
+            return;
+        }
+    }
+}

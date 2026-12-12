@@ -288,7 +288,7 @@ impl RpcClient {
 
     /// Connect over an already-open byte stream (an in-memory duplex in
     /// tests), so a test can run on tokio's paused clock without real sockets.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-support"))]
     pub(crate) async fn connect_over_stream<S>(
         config: Arc<NetConfig>,
         local_host_id: uuid::Uuid,
