@@ -446,6 +446,11 @@ latest change have not yet been measured.
     does not honor it decodes the two bytes as an unknown escape (`22P04`) and the whole load fails
     at the client's `PQendcopy`. `copy_decode` recognises a lone `\.` line as end-of-data: it is
     never a row, and anything the client flushes after it is ignored.
+  - **Simple or extended protocol.** A `COPY` sent as a simple `Query` ends with
+    `ReadyForQuery`. A prepared one (`Parse`/`Bind`/`Execute`, what a driver's `copy_in` sends)
+    ends at `CommandComplete`; the client's `Sync` brings `ReadyForQuery`, and after an error
+    the session skips to that `Sync`. A `Sync` or `Flush` that arrives during copy-in is
+    ignored, as PostgreSQL ignores it (t_9fa8d05e).
   - **Acknowledged exactly once.** `CopyInResponse` is the single cue for the client to start
     streaming, so it is sent **once and only once**: the frame is written before the payload is
     read, and the reply buffer is emptied before the tail (`COPY n` / the error, plus

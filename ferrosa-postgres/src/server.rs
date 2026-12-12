@@ -393,6 +393,26 @@ where
                         }
                     }
                 }
+                // The extended-protocol form: `Execute` of a portal bound to a prepared
+                // `COPY ... FROM STDIN` (what a driver's `copy_in` sends).
+                if let FrontendMessage::Execute { portal, .. } = &msg {
+                    if !session.is_error_pending() {
+                        if let Some(copy) = session.portal_copy(portal) {
+                            flush_output(stream, &mut output).await?;
+                            session.start_statement();
+                            crate::copy_stdin::drive_extended(
+                                stream,
+                                frames,
+                                read_buf,
+                                ctx,
+                                &mut session,
+                                &copy,
+                            )
+                            .await?;
+                            continue;
+                        }
+                    }
+                }
                 let flush = matches!(&msg, FrontendMessage::Query(_) | FrontendMessage::Sync)
                     || matches!(&msg, FrontendMessage::Unknown { tag: b'H', body } if body.is_empty());
                 // An `Execute` whose `Sync` is already buffered is a one-statement
@@ -6051,6 +6071,11 @@ pub(crate) mod txn_atomicity_tests {
     /// whether a `COPY` statement is handed to `drive` at all, so only a test that runs through
     /// here can prove the handshake actually happens.
     async fn run_wire(ctx: &QueryContext, wire: &[u8]) -> String {
+        String::from_utf8_lossy(&run_wire_bytes(ctx, wire).await).into_owned()
+    }
+
+    /// [`run_wire`], returning the reply's raw bytes (binary result columns intact).
+    async fn run_wire_bytes(ctx: &QueryContext, wire: &[u8]) -> Vec<u8> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut client, mut server) = tokio::io::duplex(1 << 20);
         // The pipe must hold the whole request plus the server's reply without a reader running.
@@ -6075,7 +6100,7 @@ pub(crate) mod txn_atomicity_tests {
                 Ok(Ok(n)) => reply.extend_from_slice(&buf[..n]),
             }
         }
-        String::from_utf8_lossy(&reply).into_owned()
+        reply
     }
 
     /// Count the `CopyInResponse` frames in a server reply — the 8-byte ack `G`, length `7`,
@@ -6724,5 +6749,119 @@ pub(crate) mod txn_atomicity_tests {
             if columns == &vec![Some(b"negative zero".to_vec())])),
             "SQL signed-zero equality lost a key: {result:?}"
         );
+    }
+
+    // ── Extended-protocol divergences found by a PostgreSQL client harness ──
+
+    fn cstr(s: &str) -> Vec<u8> {
+        let mut out = s.as_bytes().to_vec();
+        out.push(0);
+        out
+    }
+
+    /// `Parse` of an unnamed statement with the given parameter type OIDs.
+    fn pg_parse(sql: &str, param_oids: &[i32]) -> Vec<u8> {
+        let mut body = cstr("");
+        body.extend(cstr(sql));
+        body.extend((param_oids.len() as i16).to_be_bytes());
+        for oid in param_oids {
+            body.extend(oid.to_be_bytes());
+        }
+        pg_frame(b'P', &body)
+    }
+
+    /// `Bind` of the unnamed portal: TEXT parameters, one result format for every column.
+    fn pg_bind(params: &[&str], result_format: i16) -> Vec<u8> {
+        let mut body = cstr("");
+        body.extend(cstr(""));
+        body.extend(0i16.to_be_bytes());
+        body.extend((params.len() as i16).to_be_bytes());
+        for p in params {
+            body.extend((p.len() as i32).to_be_bytes());
+            body.extend(p.as_bytes());
+        }
+        body.extend(1i16.to_be_bytes());
+        body.extend(result_format.to_be_bytes());
+        pg_frame(b'B', &body)
+    }
+
+    fn pg_execute() -> Vec<u8> {
+        let mut body = cstr("");
+        body.extend(0i32.to_be_bytes());
+        pg_frame(b'E', &body)
+    }
+
+    fn pg_describe_statement() -> Vec<u8> {
+        let mut body = vec![b'S'];
+        body.extend(cstr(""));
+        pg_frame(b'D', &body)
+    }
+
+    fn pg_sync() -> Vec<u8> {
+        pg_frame(b'S', &[])
+    }
+
+    /// The backend frames of a reply, as (tag, body).
+    fn backend_frames(reply: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut frames = Vec::new();
+        let mut at = 0;
+        while at + 5 <= reply.len() {
+            let len = i32::from_be_bytes(reply[at + 1..at + 5].try_into().unwrap()) as usize;
+            frames.push((reply[at], reply[at + 5..at + 1 + len].to_vec()));
+            at += 1 + len;
+        }
+        assert_eq!(at, reply.len(), "the reply ends on a frame boundary");
+        frames
+    }
+
+    /// t_9fa8d05e: a client library's `copy_in` prepares `COPY ... FROM STDIN` with
+    /// Parse/Describe/Sync, then sends Bind/Execute/Sync and, once acknowledged, the payload
+    /// with CopyDone and a second Sync. PostgreSQL accepts it, ignores the Sync that arrives
+    /// during copy-in, and answers the trailing one with ReadyForQuery.
+    #[tokio::test]
+    async fn copy_from_stdin_runs_over_the_extended_protocol() {
+        let (_dir, ctx) = make_ctx().await;
+        let mut wire = Vec::new();
+        wire.extend(pg_parse("COPY kv (k, v) FROM STDIN", &[]));
+        wire.extend(pg_describe_statement());
+        wire.extend(pg_sync());
+        wire.extend(pg_bind(&[], 0));
+        wire.extend(pg_execute());
+        wire.extend(pg_sync());
+        wire.extend(pg_copy_data(b"ext\tone\n"));
+        wire.extend(pg_frame(b'c', &[]));
+        wire.extend(pg_sync());
+        wire.extend(pg_frame(b'X', &[]));
+
+        let raw = run_wire_bytes(&ctx, &wire).await;
+        let reply = String::from_utf8_lossy(&raw);
+        let tags: Vec<u8> = backend_frames(&raw).iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(
+            String::from_utf8_lossy(&tags),
+            "1tnZ2GCZ",
+            "ParseComplete, ParameterDescription, NoData, ReadyForQuery, BindComplete, \
+             CopyInResponse, CommandComplete, ReadyForQuery: {reply:?}"
+        );
+        assert!(reply.contains("COPY 1"), "{reply:?}");
+        assert_eq!(row_count(&ctx, "ext").await, 1, "the row must have landed");
+    }
+
+    /// A COPY refused at plan time over the extended protocol reports the error once and
+    /// then skips to Sync, as any failed extended-protocol statement does.
+    #[tokio::test]
+    async fn an_extended_copy_into_a_missing_table_fails_once_and_resyncs() {
+        let (_dir, ctx) = make_ctx().await;
+        let mut wire = Vec::new();
+        wire.extend(pg_parse("COPY nowhere FROM STDIN", &[]));
+        wire.extend(pg_bind(&[], 0));
+        wire.extend(pg_execute());
+        wire.extend(pg_sync());
+        wire.extend(pg_frame(b'X', &[]));
+
+        let raw = run_wire_bytes(&ctx, &wire).await;
+        let reply = String::from_utf8_lossy(&raw);
+        let tags: Vec<u8> = backend_frames(&raw).iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(String::from_utf8_lossy(&tags), "12EZ", "{reply:?}");
+        assert!(reply.contains("42P01"), "{reply:?}");
     }
 }

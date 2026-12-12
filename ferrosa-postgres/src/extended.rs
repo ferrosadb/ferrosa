@@ -228,6 +228,18 @@ impl Session {
     }
 
     /// Look up a prepared statement by name.
+    /// The `COPY ... FROM STDIN` a portal executes, if it is one.
+    pub(crate) fn portal_copy(&self, portal: &str) -> Option<ferrosa_sql::CopyFromStdinStmt> {
+        let stmt = self.statement(&self.portal(portal)?.stmt_name)?;
+        match &stmt.parsed {
+            PreparedKind::Utility(boxed) => match boxed.as_ref() {
+                Statement::CopyFromStdin(copy) => Some(copy.as_ref().clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn statement(&self, name: &str) -> Option<&PreparedStatement> {
         self.statements.get(name)
     }
@@ -688,6 +700,11 @@ impl Session {
             Ok(Statement::Dml(d)) => PreparedKind::Dml(d),
             Ok(Statement::AdvisoryLock(call)) => PreparedKind::Advisory(call),
             Ok(stmt) if crate::query::is_utility(&stmt) => PreparedKind::Utility(Box::new(stmt)),
+            // `COPY ... FROM STDIN` prepares like a utility (no parameters, no
+            // result rows: `Describe` answers `NoData`). Its `Execute` is driven by
+            // the connection loop, which owns the stream the payload arrives on
+            // (`copy_stdin::drive`, t_9fa8d05e).
+            Ok(stmt @ Statement::CopyFromStdin(_)) => PreparedKind::Utility(Box::new(stmt)),
             Ok(_) => {
                 // BEGIN/COMMIT/ROLLBACK/SET reach the backend via simple Query.
                 self.mark_error();
