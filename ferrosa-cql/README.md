@@ -489,6 +489,23 @@ the client gets a `ServerError` naming formation, saying the DDL was not applied
 and should be retried. "peer lost" is now only the answer for `Unavailable`, a
 pair whose peer is gone. Test: `router::tests::forming_ddl_tests`.
 
+### Per-request task size and allocation bench (t_7cba4b23)
+
+`spawned_request_task_stays_small` (`request_task_size_tests.rs`) bounds the
+future spawned per request at 6144 B (13984 B before, 5320 B now). Schema,
+role and function statements route through `route_schema_statement`, boxed;
+serial reads, LWTs, `route_transactional`, QUERY, BATCH and EXECUTE's
+general-router fallback are boxed too, so the prepared fast paths size the
+task. `router/tests/future_size_tests.rs` reports the router arm sizes.
+`benches/request_path_alloc.rs` drives prepared INSERT and SELECT through a
+real connection over an in-memory pipe (`test_util::serve_connection`) and
+prints allocations, bytes and peak live bytes per op from a counting
+allocator, plus criterion times:
+
+```bash
+cargo bench -p ferrosa-cql --bench request_path_alloc
+```
+
 ## Specs
 
 - [Architecture overview](specs/overview.md) — module map, invariants, position

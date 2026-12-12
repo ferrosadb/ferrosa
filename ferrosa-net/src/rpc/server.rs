@@ -734,6 +734,36 @@ mod tests {
     use tokio::net::TcpStream;
     use tokio_util::codec::Framed;
 
+    /// t_7cba4b23: the task spawned per inbound internode request is
+    /// `run_handler`'s future; report its size next to the CQL-side probes.
+    #[tokio::test]
+    async fn report_inbound_rpc_task_size() {
+        let (resp_tx, _resp_rx) = tokio::sync::mpsc::channel(1);
+        let route = ReplyRoute {
+            peer_id: (uuid::Uuid::nil(), "127.0.0.1:7000".parse().unwrap()),
+            msg_type: MsgType::Ping,
+            lane: Lane::Data,
+            stream_id: 1,
+            fire_and_forget: false,
+            error_replies: true,
+            max_frame_body_size: 1024,
+            resp_tx,
+        };
+        let task = run_handler(
+            Arc::new(HandlerRegistry::new()),
+            route,
+            Message::Ping {
+                nonce: 1,
+                sent_at: 0,
+            },
+        );
+        eprintln!(
+            "future size: {:<36} {:>7} bytes",
+            "run_handler (spawned)",
+            std::mem::size_of_val(&task)
+        );
+    }
+
     struct EchoPingHandler;
 
     #[async_trait::async_trait]

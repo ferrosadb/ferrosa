@@ -349,7 +349,12 @@ impl PeerManager {
             Err(NetError::LaneShutdown) => {
                 let (_, current) = self.pool_for_peer(host_id).await?;
                 let current = if Arc::ptr_eq(&pool, &current) {
-                    self.replace_dead_pool(host_id, &pool).await?
+                    // Boxed: the replacement dial is the cold path and its
+                    // future is several KiB. Inline, it sized every send's
+                    // future at 5032 B instead of 1760 B, and every replica
+                    // read and write awaits a send (t_7cba4b23;
+                    // `send_future_stays_small`).
+                    Box::pin(self.replace_dead_pool(host_id, &pool)).await?
                 } else {
                     tracing::debug!(
                         peer = %host_id,
@@ -696,12 +701,20 @@ impl PeerManager {
             }
         }
 
-        let pool = self
-            .dial_verified(host_id, addr, resolved)
-            .await
-            .map_err(NetError::from)?;
-        self.add_peer((host_id, resolved), pool).await;
-        Ok(())
+        // Boxed: dialing is the cold path, and its handshake future is several
+        // KiB. Inline, it would be a field of every caller's future, and every
+        // replica read and write awaits `ensure_peer` on its reconnect path, so
+        // each request would copy and fault in that space without dialing
+        // (t_7cba4b23; `ensure_peer_future_stays_small`).
+        Box::pin(async move {
+            let pool = self
+                .dial_verified(host_id, addr, resolved)
+                .await
+                .map_err(NetError::from)?;
+            self.add_peer((host_id, resolved), pool).await;
+            Ok(())
+        })
+        .await
     }
 
     /// Dial `addr` and check that the node that answered is `host_id`.
@@ -1283,6 +1296,48 @@ mod tests {
                 _ => None,
             }
         }
+    }
+
+    /// Upper bound, in bytes, on `PeerManager::send`'s future: 5032 B with
+    /// the pool-replacement dial inline, 1760 B with it boxed (about nine
+    /// 192-byte `Message`s held across the nested send futures).
+    const SEND_FUTURE_MAX_BYTES: usize = 2048;
+    /// Upper bound on `PeerManager::ensure_peer`'s future: 3384 B with the
+    /// dial inline, 216 B with it boxed.
+    const ENSURE_PEER_FUTURE_MAX_BYTES: usize = 512;
+
+    /// t_7cba4b23: `send` and `ensure_peer` sit inside every coordinator
+    /// replica read and write (the reconnect helpers await both), and so
+    /// inside the task spawned per CQL request. Their dials are boxed;
+    /// inline, the handshake state sized every caller's future and was
+    /// copied and faulted in per request whether or not a dial happened. The
+    /// bounds leave room for ordinary growth and fail if a dial is inlined
+    /// again. Debug and release sizes agree within 16 B for these futures.
+    #[tokio::test]
+    async fn send_future_stays_small() {
+        let pm = PeerManager::new(
+            Arc::new(NetConfig::default()),
+            uuid::Uuid::new_v4(),
+            Arc::new(TestListener::new()),
+        );
+        let peer = uuid::Uuid::new_v4();
+        let send = pm.send(peer, Message::MutationAck(bytes::Bytes::new()), Lane::Data);
+        let ensure = pm.ensure_peer(peer, "127.0.0.1:7000");
+        let (send, ensure) = (std::mem::size_of_val(&send), std::mem::size_of_val(&ensure));
+        eprintln!(
+            "future size: PeerManager::send {send} bytes, ensure_peer {ensure} bytes, Message {}",
+            std::mem::size_of::<Message>()
+        );
+        assert!(
+            send <= SEND_FUTURE_MAX_BYTES,
+            "PeerManager::send future is {send} bytes (max {SEND_FUTURE_MAX_BYTES}): \
+             a cold path (dial, pool replacement) is inlined; box it"
+        );
+        assert!(
+            ensure <= ENSURE_PEER_FUTURE_MAX_BYTES,
+            "PeerManager::ensure_peer future is {ensure} bytes \
+             (max {ENSURE_PEER_FUTURE_MAX_BYTES}): the dial is inlined; box it"
+        );
     }
 
     #[tokio::test]

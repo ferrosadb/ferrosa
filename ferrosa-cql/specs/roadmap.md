@@ -18,6 +18,17 @@ real backlog is structural and security-shaped.
   by `*_is_small` tests and the workspace `large-error-threshold`. Open: the
   16-byte boxed-newtype step for `CqlError`, `SchemaError`, `ClusterError`,
   `ferrosa_common::Error` and `NetError` (forge task t_6e068600).
+- **Per-request task size (2026-12-11, t_7cba4b23).** The task spawned per
+  request is the size of its largest state whatever the request does, and a
+  spawn copies and touches all of it. It was 13984 B, set by the general
+  router with schema, role, function, Accord, LWT and transaction paths
+  inlined, and by cluster cold paths below it. The schema statements now
+  route through `route_schema_statement`, boxed; serial reads, LWTs,
+  `route_transactional`, QUERY, BATCH and EXECUTE's general-router fallback
+  are boxed, so the prepared fast paths size the task: 5320 B
+  (`spawned_request_task_stays_small`). `benches/request_path_alloc.rs`
+  prices a prepared write and read per op (allocations, bytes, time).
+  **Next:** see the roadmap entries under Now for the remaining allocations.
 - **Pipelined responses share a socket write (2026-12-11).** Coalescing took
   only responses already queued, and on the shared `cql` runtime the loop ran
   before the handlers queued behind it, so a pipelined burst still went out

@@ -5077,10 +5077,18 @@ pub async fn route(
                     // A read-only SELECT takes the linearizable-read path (read at a
                     // timestamp after dep-wait); LWT writes take the write path.
                     if let Statement::Select(sel) = &stmt {
-                        return route_accord_read(state, ctx, sel).await;
+                        // Boxed, as the schema statements are: serial reads
+                        // and LWTs are rare and their futures are several KiB.
+                        return Box::pin(route_accord_read(state, ctx, sel)).await;
                     }
-                    return route_lwt_via_accord(state, ctx, &stmt, peers.clone(), clock.clone())
-                        .await;
+                    return Box::pin(route_lwt_via_accord(
+                        state,
+                        ctx,
+                        &stmt,
+                        peers.clone(),
+                        clock.clone(),
+                    ))
+                    .await;
                 }
                 _ => {
                     return Err(CqlError::ServerError(
@@ -5104,6 +5112,113 @@ pub async fn route(
         Statement::Update(u) => route_update(state, ctx, u).await.map(RouteResult::Result),
         Statement::Delete(d) => route_delete(state, ctx, d).await.map(RouteResult::Result),
         Statement::Batch(b) => route_batch(state, ctx, b).await.map(RouteResult::Result),
+        Statement::Use(u) => {
+            validate_keyspace_exists(&state.schema, &u.keyspace)?;
+            let body = result::encode_set_keyspace(&u.keyspace);
+            Ok(RouteResult::SetKeyspace(u.keyspace, body))
+        }
+        Statement::Subscribe(spec) => {
+            let crate::ast::SubscribeSpec {
+                inner,
+                interval,
+                delta,
+                streams,
+            } = spec;
+            // Validate: inner must be a Select
+            match inner.as_ref() {
+                Statement::Select(s) => {
+                    let ks = s
+                        .keyspace
+                        .as_deref()
+                        .or(ctx.current_keyspace.as_deref())
+                        .ok_or_else(|| CqlError::Invalid("no keyspace specified".into()))?;
+                    state.schema.check_permission_borrowed(
+                        ctx.auth,
+                        Permission::Select,
+                        BorrowedResource::Table(ks, &s.table),
+                    )?;
+                }
+                _ => {
+                    return Err(CqlError::Invalid(
+                        "SUBSCRIBE requires a SELECT statement".into(),
+                    ))
+                }
+            }
+            // Snapshot mode re-executes the SELECT on an interval; CDC mode
+            // (ON LOCAL|COMMITTED) streams change events from the engine's CDC
+            // bus. The connection layer spawns the right delivery task per
+            // `streams`.
+            Ok(RouteResult::Subscribe {
+                inner,
+                interval,
+                delta,
+                streams,
+            })
+        }
+        Statement::Unsubscribe { stream_id } => Ok(RouteResult::Unsubscribe { stream_id }),
+        // Schema, role, permission and function statements: boxed so their
+        // futures (several KiB each) do not size the future of every
+        // request that routes here (t_7cba4b23; `spawned_request_task_stays_small`).
+        cold @ (Statement::CreateKeyspace(_)
+        | Statement::CreateTable(_)
+        | Statement::AlterTable(_)
+        | Statement::DropTable(_)
+        | Statement::AlterKeyspace(_)
+        | Statement::DropKeyspace(_)
+        | Statement::CreateRole(_)
+        | Statement::AlterRole(_)
+        | Statement::DropRole(_)
+        | Statement::ListRoles { .. }
+        | Statement::ListPermissions { .. }
+        | Statement::Grant(_)
+        | Statement::Revoke(_)
+        | Statement::GrantRole { .. }
+        | Statement::RevokeRole { .. }
+        | Statement::Truncate(_)
+        | Statement::Compact(_)
+        | Statement::CreateIndex(_)
+        | Statement::DropIndex(_)
+        | Statement::CreateType { .. }
+        | Statement::AlterType { .. }
+        | Statement::DropType { .. }
+        | Statement::CreateFunction { .. }
+        | Statement::DropFunction { .. }
+        | Statement::CreateAggregate { .. }
+        | Statement::DropAggregate { .. }) => {
+            Box::pin(route_schema_statement(state, ctx, cold)).await
+        }
+        Statement::Explain(s) => route_explain(state, ctx, *s).map(RouteResult::Result),
+        // Accord transaction control statements are handled by route_transactional
+        // (the connection layer) before reaching here. If one arrives, return void.
+        Statement::BeginTransaction { .. }
+        | Statement::TransactionBlock { .. }
+        | Statement::Commit { .. }
+        | Statement::Rollback { .. } => Ok(RouteResult::Result(crate::result::encode_void())),
+        // A transaction-scoped statement must be handled by route_transactional; if
+        // it reaches the normal router it is an internal routing bug — fail loud.
+        Statement::InTransaction { .. } => Err(CqlError::Invalid(
+            "transaction-scoped statement reached the normal router (internal error)".to_string(),
+        )),
+    };
+
+    // Track CQL metrics: increment per-opcode counter, and error counter on failure.
+    state.cql_metrics.inc_request(opcode);
+    if result.is_err() {
+        state.cql_metrics.inc_error();
+    }
+
+    result
+}
+
+/// [`route`] for schema, role, permission and function statements. A separate
+/// function so `route` can box it: these are rare, and their futures are
+/// several KiB that would otherwise be copied with every request's task.
+async fn route_schema_statement(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    stmt: Statement,
+) -> Result<RouteResult, CqlError> {
+    match stmt {
         Statement::CreateKeyspace(ck) => route_create_keyspace(state, ctx, ck)
             .await
             .map(RouteResult::Result),
@@ -5154,11 +5269,6 @@ pub async fn route(
         Statement::RevokeRole { role, member } => route_grant_role(state, ctx, role, member, false)
             .await
             .map(RouteResult::Result),
-        Statement::Use(u) => {
-            validate_keyspace_exists(&state.schema, &u.keyspace)?;
-            let body = result::encode_set_keyspace(&u.keyspace);
-            Ok(RouteResult::SetKeyspace(u.keyspace, body))
-        }
         Statement::Truncate(t) => route_truncate(state, ctx, t).await.map(RouteResult::Result),
         Statement::Compact(c) => route_compact(state, ctx, c).await.map(RouteResult::Result),
         Statement::CreateIndex(ci) => route_create_index(state, ctx, ci)
@@ -5167,45 +5277,6 @@ pub async fn route(
         Statement::DropIndex(di) => route_drop_index(state, ctx, di)
             .await
             .map(RouteResult::Result),
-        Statement::Subscribe(spec) => {
-            let crate::ast::SubscribeSpec {
-                inner,
-                interval,
-                delta,
-                streams,
-            } = spec;
-            // Validate: inner must be a Select
-            match inner.as_ref() {
-                Statement::Select(s) => {
-                    let ks = s
-                        .keyspace
-                        .as_deref()
-                        .or(ctx.current_keyspace.as_deref())
-                        .ok_or_else(|| CqlError::Invalid("no keyspace specified".into()))?;
-                    state.schema.check_permission_borrowed(
-                        ctx.auth,
-                        Permission::Select,
-                        BorrowedResource::Table(ks, &s.table),
-                    )?;
-                }
-                _ => {
-                    return Err(CqlError::Invalid(
-                        "SUBSCRIBE requires a SELECT statement".into(),
-                    ))
-                }
-            }
-            // Snapshot mode re-executes the SELECT on an interval; CDC mode
-            // (ON LOCAL|COMMITTED) streams change events from the engine's CDC
-            // bus. The connection layer spawns the right delivery task per
-            // `streams`.
-            Ok(RouteResult::Subscribe {
-                inner,
-                interval,
-                delta,
-                streams,
-            })
-        }
-        Statement::Unsubscribe { stream_id } => Ok(RouteResult::Unsubscribe { stream_id }),
         Statement::CreateType {
             keyspace,
             name,
@@ -5294,27 +5365,12 @@ pub async fn route(
         } => route_drop_aggregate(state, ctx, keyspace, name, arg_types, if_exists)
             .await
             .map(RouteResult::Result),
-        Statement::Explain(s) => route_explain(state, ctx, *s).map(RouteResult::Result),
-        // Accord transaction control statements are handled by route_transactional
-        // (the connection layer) before reaching here. If one arrives, return void.
-        Statement::BeginTransaction { .. }
-        | Statement::TransactionBlock { .. }
-        | Statement::Commit { .. }
-        | Statement::Rollback { .. } => Ok(RouteResult::Result(crate::result::encode_void())),
-        // A transaction-scoped statement must be handled by route_transactional; if
-        // it reaches the normal router it is an internal routing bug — fail loud.
-        Statement::InTransaction { .. } => Err(CqlError::Invalid(
-            "transaction-scoped statement reached the normal router (internal error)".to_string(),
+        // `route` sends only the statements matched above; anything else is
+        // a routing bug, reported to the client instead of executed.
+        _ => Err(CqlError::ServerError(
+            "internal: a non-schema statement reached route_schema_statement".into(),
         )),
-    };
-
-    // Track CQL metrics: increment per-opcode counter, and error counter on failure.
-    state.cql_metrics.inc_request(opcode);
-    if result.is_err() {
-        state.cql_metrics.inc_error();
     }
-
-    result
 }
 
 fn statement_query_label(stmt: &Statement, opcode: CqlOpcode) -> String {
@@ -19114,6 +19170,7 @@ fn term_has_udf_call(term: &Term) -> bool {
 mod tests {
     mod conditional_schema_tests;
     mod forming_ddl_tests;
+    mod future_size_tests;
     use super::*;
     use crate::virtual_tables::active_queries::ActiveQueriesTable;
     use crate::virtual_tables::connections::ConnectionsTable;

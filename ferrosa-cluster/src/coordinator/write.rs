@@ -1375,6 +1375,43 @@ mod tests {
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
     use ferrosa_storage::{CommitLogConfig, CompactionConfig, StorageEngine, StorageEngineConfig};
 
+    /// t_7cba4b23: one remote replica write is boxed per replica per write
+    /// (two allocations per RF=3 write), so its size is allocated and copied
+    /// twice per write. 5728 B with the peer dials inline, 2456 B with them
+    /// boxed (most of it two 192-byte `Message`s held through
+    /// `PeerManager::send`, itself 1760 B). The bound leaves 25% headroom and
+    /// fails if a dial is inlined again.
+    #[tokio::test]
+    async fn remote_replica_write_future_stays_small() {
+        const MAX_BYTES: usize = 3072;
+        struct Quiet;
+        impl PeerEventListener for Quiet {
+            fn on_peer_connected(&self, _peer: PeerId) {}
+            fn on_peer_disconnected(&self, _peer: PeerId) {}
+            fn on_peer_suspected(&self, _peer: PeerId) {}
+            fn on_peer_recovered(&self, _peer_id: Uuid) {}
+            fn on_peer_failed(&self, _peer_id: Uuid) {}
+        }
+        let peers = Arc::new(PeerManager::new(
+            Arc::new(NetConfig::default()),
+            Uuid::new_v4(),
+            Arc::new(Quiet),
+        ));
+        let send = ClusterCoordinator::send_remote_write_with_reconnect(
+            peers,
+            Uuid::nil(),
+            "127.0.0.1:7000",
+            Message::MutationForward(Bytes::new()),
+        );
+        let size = std::mem::size_of_val(&send);
+        eprintln!("future size: send_remote_write_with_reconnect {size} bytes");
+        assert!(
+            size <= MAX_BYTES,
+            "a remote replica write future is {size} bytes (max {MAX_BYTES}); \
+             a cold path (peer dial) is inlined"
+        );
+    }
+
     #[test]
     fn stale_lane_errors_trigger_peer_refresh_for_writes() {
         assert!(should_refresh_peer_pool("unknown peer"));
