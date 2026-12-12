@@ -115,6 +115,7 @@
     "fairness_proptest": 3,
     "fly_stream_scan_live": 1,
     "fmea_table": 2,
+    "fnf_end_to_end_process": 3,
     "fnf_framing": 2,
     "fnf_table": 2,
     "formation_late_node_first_ddl_process": 3,
