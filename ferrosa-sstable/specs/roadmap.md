@@ -200,7 +200,8 @@ Done since: frame bodies compressed with the table's codec; decoded slots
 in the resident chunk cache and on the inline read path; the cluster feature
 gate for the table option; end-to-end tests on real node processes.
 
-1. Run the paths not yet exercised with `fnf`: a real S3-compatible store,
+1. Run the paths not yet exercised with `fnf`: a multi-node cluster
+   (blocked on t_5615f746), a real S3-compatible store,
    repair and streaming, snapshots and PITR, the remote index builder
    (t_339e6c0f). Gate the node default (t_ac228e4d).
 2. A salvage tool, and a windowed scan over `ReadAt` with a resync budget

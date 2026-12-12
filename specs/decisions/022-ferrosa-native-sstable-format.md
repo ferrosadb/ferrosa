@@ -40,7 +40,7 @@ Cassandra ships an `sstablescrub --reinsert-overflowed-ttl` flag for (CASSANDRA-
 Version 1 of the data file is built and can be selected. It is a **preview**: it implements
 the framing of this record and not yet the rest. It is swappable with BTI in the engine:
 `ferrosa/tests/fnf_end_to_end_process.rs` runs real node processes (one node with the table
-option and a local object store, one node whose default is `fnf`, and a three-node cluster)
+option and a local object store, and one node whose default is `fnf`; no multi-node test yet)
 and requires an `fnf` table to answer every query as an identical BTI table does, across
 flush, deletes, restart and a switch back to BTI.
 
