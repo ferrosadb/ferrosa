@@ -4,12 +4,20 @@ use std::fmt;
 
 use crate::auth::permission::{Permission, Resource};
 
-/// Errors that can occur in schema operations.
+/// An error from a schema operation.
+///
+/// The payload is boxed, so `SchemaError` is one pointer and a
+/// `Result<(), SchemaError>` (as returned by
+/// `Schema::check_permission_borrowed` on every request) comes back in a
+/// register. Match on [`SchemaError::kind`] or [`SchemaError::into_kind`].
+pub struct SchemaError(Box<SchemaErrorKind>);
+
+/// What went wrong in a schema operation: the payload of a [`SchemaError`].
 ///
 /// `#[non_exhaustive]` allows adding variants without semver breakage.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum SchemaError {
+pub enum SchemaErrorKind {
     /// Keyspace already exists.
     KeyspaceExists(String),
     /// Keyspace not found.
@@ -66,9 +74,10 @@ pub enum SchemaError {
     JsonbNesting(Box<JsonbNestingInfo>),
 }
 
-// Payloads larger than two `String`s are boxed so `SchemaError` (and every
-// `Result` carrying it, including `GraphError`) stays 56 bytes instead of 104.
-// The `schema_error_is_small` test guards the size.
+// `SchemaError` boxes the whole kind, so it is 8 bytes. Payloads larger than
+// two `String`s are boxed again inside the kind, which keeps the heap
+// allocation behind each error at 56 bytes instead of 104. The
+// `schema_error_is_small` test guards both sizes.
 
 /// A field of a user-defined type: payload of [`SchemaError::FieldExists`]
 /// and [`SchemaError::FieldNotFound`].
@@ -108,34 +117,154 @@ pub struct JsonbNestingInfo {
     pub rule: ferrosa_common::cql_type::names::JsonbNestingError,
 }
 
-/// The payload of a [`SchemaError`], for matching: `match err.kind() { .. }`.
-///
-/// Transitional: still the same type as `SchemaError` until it is boxed.
-pub type SchemaErrorKind = SchemaError;
-
 impl SchemaError {
     /// The error's payload, for matching.
     pub fn kind(&self) -> &SchemaErrorKind {
-        self
+        &self.0
     }
 
     /// Take the payload by value.
     pub fn into_kind(self) -> SchemaErrorKind {
-        self
+        *self.0
     }
 
     /// [`SchemaErrorKind::AuthenticationFailed`].
     pub fn authentication_failed() -> Self {
-        SchemaErrorKind::AuthenticationFailed
+        SchemaErrorKind::AuthenticationFailed.into()
     }
 
     /// [`SchemaErrorKind::AuthenticationThrottled`].
     pub fn authentication_throttled() -> Self {
-        SchemaErrorKind::AuthenticationThrottled
+        SchemaErrorKind::AuthenticationThrottled.into()
+    }
+}
+
+/// Constructors named after the variant they build, so the call sites that
+/// built a tuple variant (`SchemaError::TableNotFound(ks, t)`, or
+/// `.map_err(SchemaError::InvalidSchema)`) read the same after the payload
+/// was boxed. CamelCase on purpose: each one stands in for an enum variant.
+#[allow(non_snake_case)]
+impl SchemaError {
+    /// [`SchemaErrorKind::KeyspaceExists`].
+    pub fn KeyspaceExists(keyspace: String) -> Self {
+        SchemaErrorKind::KeyspaceExists(keyspace).into()
+    }
+
+    /// [`SchemaErrorKind::KeyspaceNotFound`].
+    pub fn KeyspaceNotFound(keyspace: String) -> Self {
+        SchemaErrorKind::KeyspaceNotFound(keyspace).into()
+    }
+
+    /// [`SchemaErrorKind::TableExists`].
+    pub fn TableExists(keyspace: String, table: String) -> Self {
+        SchemaErrorKind::TableExists(keyspace, table).into()
+    }
+
+    /// [`SchemaErrorKind::TableNotFound`].
+    pub fn TableNotFound(keyspace: String, table: String) -> Self {
+        SchemaErrorKind::TableNotFound(keyspace, table).into()
+    }
+
+    /// [`SchemaErrorKind::RoleExists`].
+    pub fn RoleExists(role: String) -> Self {
+        SchemaErrorKind::RoleExists(role).into()
+    }
+
+    /// [`SchemaErrorKind::RoleNotFound`].
+    pub fn RoleNotFound(role: String) -> Self {
+        SchemaErrorKind::RoleNotFound(role).into()
+    }
+
+    /// [`SchemaErrorKind::SystemKeyspaceProtected`].
+    pub fn SystemKeyspaceProtected(keyspace: String) -> Self {
+        SchemaErrorKind::SystemKeyspaceProtected(keyspace).into()
+    }
+
+    /// [`SchemaErrorKind::RoleCycleDetected`].
+    pub fn RoleCycleDetected(role: String) -> Self {
+        SchemaErrorKind::RoleCycleDetected(role).into()
+    }
+
+    /// [`SchemaErrorKind::SystemTableProtected`].
+    pub fn SystemTableProtected(keyspace: String, table: String) -> Self {
+        SchemaErrorKind::SystemTableProtected(keyspace, table).into()
+    }
+
+    /// [`SchemaErrorKind::TypeExists`].
+    pub fn TypeExists(keyspace: String, type_name: String) -> Self {
+        SchemaErrorKind::TypeExists(keyspace, type_name).into()
+    }
+
+    /// [`SchemaErrorKind::TypeNotFound`].
+    pub fn TypeNotFound(keyspace: String, type_name: String) -> Self {
+        SchemaErrorKind::TypeNotFound(keyspace, type_name).into()
+    }
+
+    /// [`SchemaErrorKind::FieldExists`].
+    pub fn FieldExists(field: Box<UdtField>) -> Self {
+        SchemaErrorKind::FieldExists(field).into()
+    }
+
+    /// [`SchemaErrorKind::FieldNotFound`].
+    pub fn FieldNotFound(field: Box<UdtField>) -> Self {
+        SchemaErrorKind::FieldNotFound(field).into()
+    }
+
+    /// [`SchemaErrorKind::FunctionExists`].
+    pub fn FunctionExists(keyspace: String, function: String) -> Self {
+        SchemaErrorKind::FunctionExists(keyspace, function).into()
+    }
+
+    /// [`SchemaErrorKind::FunctionNotFound`].
+    pub fn FunctionNotFound(keyspace: String, function: String) -> Self {
+        SchemaErrorKind::FunctionNotFound(keyspace, function).into()
+    }
+
+    /// [`SchemaErrorKind::AggregateExists`].
+    pub fn AggregateExists(keyspace: String, aggregate: String) -> Self {
+        SchemaErrorKind::AggregateExists(keyspace, aggregate).into()
+    }
+
+    /// [`SchemaErrorKind::AggregateNotFound`].
+    pub fn AggregateNotFound(keyspace: String, aggregate: String) -> Self {
+        SchemaErrorKind::AggregateNotFound(keyspace, aggregate).into()
+    }
+
+    /// [`SchemaErrorKind::InvalidSchema`].
+    pub fn InvalidSchema(message: String) -> Self {
+        SchemaErrorKind::InvalidSchema(message).into()
+    }
+
+    /// [`SchemaErrorKind::JsonbInKey`].
+    pub fn JsonbInKey(info: Box<JsonbInKeyInfo>) -> Self {
+        SchemaErrorKind::JsonbInKey(info).into()
+    }
+
+    /// [`SchemaErrorKind::JsonbNesting`].
+    pub fn JsonbNesting(info: Box<JsonbNestingInfo>) -> Self {
+        SchemaErrorKind::JsonbNesting(info).into()
+    }
+}
+
+impl From<SchemaErrorKind> for SchemaError {
+    fn from(kind: SchemaErrorKind) -> Self {
+        Self(Box::new(kind))
+    }
+}
+
+impl fmt::Debug for SchemaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.kind(), f)
     }
 }
 
 impl fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.kind(), f)
+    }
+}
+
+impl fmt::Display for SchemaErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::KeyspaceExists(name) => write!(f, "keyspace already exists: {name}"),
@@ -276,16 +405,16 @@ mod tests {
             SchemaError::RoleNotFound("r".into()),
             SchemaError::authentication_failed(),
             SchemaError::authentication_throttled(),
-            SchemaError::PermissionDenied {
+            SchemaError::from(crate::error::SchemaErrorKind::PermissionDenied {
                 role: "r".into(),
                 permission: Permission::Select,
                 resource: Box::new(Resource::Table("ks".into(), "t".into())),
-            },
+            }),
             SchemaError::SystemKeyspaceProtected("system".into()),
             SchemaError::RoleCycleDetected("r".into()),
-            SchemaError::PasswordTooWeak {
+            SchemaError::from(crate::error::SchemaErrorKind::PasswordTooWeak {
                 violations: vec!["too short".into()],
-            },
+            }),
             SchemaError::SystemTableProtected("ks".into(), "t".into()),
             SchemaError::TypeExists("ks".into(), "t".into()),
             SchemaError::TypeNotFound("ks".into(), "t".into()),
@@ -336,11 +465,11 @@ mod tests {
                 s("too many failed attempts, try again later"),
             ),
             (
-                SchemaError::PermissionDenied {
+                SchemaError::from(crate::error::SchemaErrorKind::PermissionDenied {
                     role: s("bob"),
                     permission: Permission::Modify,
                     resource: Box::new(Resource::Table(s("ks"), s("t"))),
-                },
+                }),
                 format!(
                     "permission denied: bob lacks {} on {}",
                     Permission::Modify,
@@ -356,9 +485,9 @@ mod tests {
                 s("role cycle detected involving: r"),
             ),
             (
-                SchemaError::PasswordTooWeak {
+                SchemaError::from(crate::error::SchemaErrorKind::PasswordTooWeak {
                     violations: vec![s("a"), s("b")],
-                },
+                }),
                 s("password too weak: a, b"),
             ),
             (
@@ -428,21 +557,22 @@ mod tests {
         }
     }
 
-    /// Hot-path size guard: schema lookups on every CQL request return
-    /// `Result<_, SchemaError>`. 56 bytes is two `String`s plus the tag; a
-    /// variant with a larger payload must box it. The target is 16 (a boxed
-    /// newtype), see forge task t_6e068600.
+    /// Hot-path size guard: the permission check on every CQL request
+    /// returns `Result<(), SchemaError>`. The error is one pointer, so small
+    /// results come back in registers (forge task t_6e068600). The kind stays
+    /// at two `String`s plus the tag: a variant with a larger payload boxes it.
     #[test]
     fn schema_error_is_small() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<SchemaError>(), 8);
+        assert_eq!(size_of::<Result<()>>(), 8);
+        assert!(size_of::<Result<u64>>() <= 16);
+        assert!(size_of::<Result<std::sync::Arc<()>>>() <= 16);
+        assert!(size_of::<Result<bool>>() <= 16);
         assert!(
-            std::mem::size_of::<SchemaError>() <= 56,
-            "SchemaError is {} bytes",
-            std::mem::size_of::<SchemaError>()
-        );
-        assert!(
-            std::mem::size_of::<Result<()>>() <= 56,
-            "Result<()> is {} bytes",
-            std::mem::size_of::<Result<()>>()
+            size_of::<SchemaErrorKind>() <= 56,
+            "SchemaErrorKind is {} bytes",
+            size_of::<SchemaErrorKind>()
         );
     }
 }

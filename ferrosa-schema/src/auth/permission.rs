@@ -127,11 +127,13 @@ pub fn check_permission(
     if has_permission_recursive(snap, &auth.role, perm, resource, &mut visited) {
         Ok(())
     } else {
-        Err(SchemaError::PermissionDenied {
-            role: auth.role.clone(),
-            permission: perm,
-            resource: Box::new(resource.clone()),
-        })
+        Err(SchemaError::from(
+            crate::error::SchemaErrorKind::PermissionDenied {
+                role: auth.role.clone(),
+                permission: perm,
+                resource: Box::new(resource.clone()),
+            },
+        ))
     }
 }
 

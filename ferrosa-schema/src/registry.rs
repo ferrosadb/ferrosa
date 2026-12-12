@@ -968,7 +968,7 @@ impl Schema {
     /// Consults the SAME per-username [`AuthRateLimiter`] that
     /// [`Schema::authenticate`] (CQL, Bolt, HTTP, Flight) uses, so a user locked
     /// out on one protocol is locked out on all of them. Call before doing any
-    /// verifier work; returns [`SchemaError::AuthenticationThrottled`] while the
+    /// verifier work; returns [`crate::error::SchemaErrorKind::AuthenticationThrottled`] while the
     /// user is in backoff or lockout.
     pub fn check_login_rate_limit(&self, username: &str) -> crate::Result<()> {
         self.rate_limiter.check_rate_limit(username)

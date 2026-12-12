@@ -144,14 +144,15 @@ pub enum ApplyError {
 /// exactly `.same`. It is deliberately narrow — only the two errors that mean "already applied" are
 /// absorbed. Every other schema error still fences.
 fn schema_already_reflects(result: &ferrosa_schema::Result<()>) -> bool {
+    use ferrosa_schema::SchemaErrorKind as K;
     matches!(
         result.as_ref().map_err(ferrosa_schema::SchemaError::kind),
-        Err(ferrosa_schema::error::SchemaErrorKind::TypeExists(..))
-            | Err(ferrosa_schema::error::SchemaErrorKind::TypeNotFound(..))
-            | Err(ferrosa_schema::error::SchemaErrorKind::FunctionExists(..))
-            | Err(ferrosa_schema::error::SchemaErrorKind::FunctionNotFound(..))
-            | Err(ferrosa_schema::error::SchemaErrorKind::AggregateExists(..))
-            | Err(ferrosa_schema::SchemaError::AggregateNotFound(..))
+        Err(K::TypeExists(..)
+            | K::TypeNotFound(..)
+            | K::FunctionExists(..)
+            | K::FunctionNotFound(..)
+            | K::AggregateExists(..)
+            | K::AggregateNotFound(..))
     )
 }
 

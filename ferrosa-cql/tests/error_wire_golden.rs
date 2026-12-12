@@ -291,11 +291,11 @@ fn golden_schema_error_mapping() {
             "bad credentials",
         ),
         (
-            SchemaError::PermissionDenied {
+            SchemaError::from(ferrosa_schema::error::SchemaErrorKind::PermissionDenied {
                 role: "bob".into(),
                 permission: Permission::Select,
                 resource: Box::new(Resource::AllKeyspaces),
-            },
+            }),
             0x2100,
             "unauthorized: bob lacks SELECT on ALL KEYSPACES",
         ),
@@ -305,9 +305,9 @@ fn golden_schema_error_mapping() {
             "cannot modify system keyspace: system",
         ),
         (
-            SchemaError::PasswordTooWeak {
+            SchemaError::from(ferrosa_schema::error::SchemaErrorKind::PasswordTooWeak {
                 violations: vec!["too short".into(), "no digit".into()],
-            },
+            }),
             0x2200,
             "password too weak: too short, no digit",
         ),

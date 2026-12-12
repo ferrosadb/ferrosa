@@ -880,11 +880,13 @@ mod tests {
 
     #[test]
     fn from_schema_error_permission_denied() {
-        let schema_err = ferrosa_schema::SchemaError::PermissionDenied {
-            role: "user".into(),
-            permission: ferrosa_schema::Permission::Select,
-            resource: Box::new(ferrosa_schema::Resource::AllKeyspaces),
-        };
+        let schema_err = ferrosa_schema::SchemaError::from(
+            ferrosa_schema::error::SchemaErrorKind::PermissionDenied {
+                role: "user".into(),
+                permission: ferrosa_schema::Permission::Select,
+                resource: Box::new(ferrosa_schema::Resource::AllKeyspaces),
+            },
+        );
         let cql_err: CqlError = schema_err.into();
         assert_eq!(cql_err.error_code(), 0x2100);
     }
