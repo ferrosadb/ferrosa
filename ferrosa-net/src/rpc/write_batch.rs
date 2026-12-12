@@ -146,6 +146,7 @@ pub(crate) mod test_io {
         }
 
         /// Bytes accepted by `poll_write` so far.
+        #[cfg_attr(not(feature = "bench-support"), allow(dead_code))] // bench_support only
         pub(crate) fn bytes_len(&self) -> usize {
             self.0.bytes.load(Ordering::SeqCst)
         }
