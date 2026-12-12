@@ -121,9 +121,34 @@ fn measured_sizes() -> Vec<(&'static str, usize)> {
     sizes
 }
 
+/// Upper bound, in bytes, on the future tokio allocates per CQL request.
+const SPAWNED_REQUEST_TASK_MAX_BYTES: usize = 6144;
+
+/// t_7cba4b23: the task spawned per request is the size of its largest
+/// possible state, whatever the request does, and a spawn copies it (through
+/// the spawn call chain) and touches every page of it. It was 13984 B
+/// (debug; 13952 B release), the size of the general router, which cold paths
+/// inlined into it set: peer dials, the pair write, read repair, schema,
+/// Accord and transaction statements. With those boxed, and QUERY, BATCH and
+/// EXECUTE's general-router fallback boxed so the prepared fast paths size
+/// the task, it is 5320 B, set by the prepared SELECT fast path (4536 B, of
+/// which the coordinator read is 3976 B). The bound leaves about 15% headroom
+/// and fails if a several-KiB path is inlined again; getting under one page
+/// needs the coordinator read future smaller (follow-up on the board).
 #[tokio::test]
-async fn report_per_request_future_sizes() {
-    for (name, size) in measured_sizes() {
-        eprintln!("future size: {name:<32} {size:>7} bytes");
+async fn spawned_request_task_stays_small() {
+    let sizes = measured_sizes();
+    for (name, size) in &sizes {
+        eprintln!("future size: {name:<34} {size:>7} bytes");
     }
+    let task = sizes
+        .iter()
+        .find(|(name, _)| name.starts_with("concurrent_request"))
+        .map(|(_, size)| *size)
+        .expect("the spawned task was measured");
+    assert!(
+        task <= SPAWNED_REQUEST_TASK_MAX_BYTES,
+        "the task spawned per CQL request is {task} bytes \
+         (max {SPAWNED_REQUEST_TASK_MAX_BYTES}); box the cold path that sized it: {sizes:?}"
+    );
 }

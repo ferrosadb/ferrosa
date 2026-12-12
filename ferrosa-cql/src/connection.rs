@@ -1355,8 +1355,12 @@ pub(crate) async fn concurrent_request(req: ConcurrentRequest) {
     let request_timer = RequestKind::from_opcode(opcode).map(request_metrics::start);
     let result = (async {
         match opcode {
+            // QUERY and BATCH parse and route through the general router,
+            // whose future is several KiB; boxed, they do not size the task
+            // spawned for every EXECUTE (t_7cba4b23;
+            // `spawned_request_task_stays_small`).
             Opcode::Query => {
-                handle_query(
+                Box::pin(handle_query(
                     &mut auth_for_handler,
                     &mut ks_for_handler,
                     &state,
@@ -1364,7 +1368,7 @@ pub(crate) async fn concurrent_request(req: ConcurrentRequest) {
                     peer,
                     proto_version,
                     &conn_txn,
-                )
+                ))
                 .await
             }
             Opcode::Prepare => {
@@ -1389,14 +1393,14 @@ pub(crate) async fn concurrent_request(req: ConcurrentRequest) {
                 .await
             }
             Opcode::Batch => {
-                handle_batch(
+                Box::pin(handle_batch(
                     &mut auth_for_handler,
                     &mut ks_for_handler,
                     &state,
                     &body,
                     peer,
                     proto_version,
-                )
+                ))
                 .await
             }
             _ => unreachable!("concurrent dispatch only entered for ready request opcodes"),
@@ -2056,13 +2060,16 @@ async fn handle_query(
     // statements still take it.
     let txn_result = if conn_txn.active() || is_txn_control_stmt(&stmt) {
         let mut shim = conn_txn.lock().await;
-        let result = crate::router::route_transactional(
+        // Boxed: only BEGIN/COMMIT and statements inside a transaction get
+        // here, and the transactional router's future would otherwise size
+        // every QUERY task (t_7cba4b23; `spawned_request_task_stays_small`).
+        let result = Box::pin(crate::router::route_transactional(
             state,
             &ctx,
             &stmt,
             &mut shim,
             std::time::Instant::now(),
-        )
+        ))
         .await;
         // `route_transactional` may have opened/closed the shim; publish the
         // post-call state before the guard drops.
@@ -2389,7 +2396,10 @@ async fn handle_execute(
         Err(error) => return HandleResult::Reply(Opcode::Error, error.encode_body()),
     };
 
-    match crate::router::route(state, &ctx, stmt).await {
+    // Boxed: the prepared fast paths above serve the hot EXECUTEs, and the
+    // general router's future (8.5 KiB) inline would size the task spawned
+    // for every EXECUTE (t_7cba4b23; `spawned_request_task_stays_small`).
+    match Box::pin(crate::router::route(state, &ctx, stmt)).await {
         Ok(RouteResult::Result(body)) => HandleResult::Reply(Opcode::Result, body),
         Ok(RouteResult::SetKeyspace(ks, body)) => {
             *current_keyspace = Some(ks);
