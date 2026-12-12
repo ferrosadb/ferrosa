@@ -304,6 +304,10 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   **Every column type must resolve (CQL-36).** CREATE TABLE and ALTER TABLE
   ADD refuse a type that names neither a built-in type nor a user type in the
   keyspace, nested types included, with Cassandra's `Unknown type ks.name`.
+  **A not-applied conditional write shows Cassandra's columns (CQL-37).**
+  `[applied]=false` alone when the row is missing, the whole row for
+  `IF [NOT] EXISTS`, and only the conditioned columns for `IF <col> ...`, on
+  the standalone and the Accord path alike.
   **Every conditional write is evaluated, never dropped (t_cd5142b5).**
   Standalone `UPDATE`/`DELETE ... IF <cond>`, `IF EXISTS` and `INSERT ... IF NOT
   EXISTS` read the current row and evaluate the clause with the same

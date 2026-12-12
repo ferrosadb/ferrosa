@@ -4356,15 +4356,16 @@ fn lwt_keyspace_table(
 
 /// Columns (name + type) to include in a `[applied]=false` LWT result set.
 ///
-/// For a generic `IF`, these are the IF-condition columns. For `INSERT IF NOT
-/// EXISTS` (and any path whose statement carries no explicit conditions), all
-/// table columns are returned (the Cassandra contract returns the full
-/// conflicting row). Returns an empty list when `lwt.applied` (no row needed).
+/// Chosen by [`not_applied_columns`]: the IF-condition columns for a generic
+/// `IF`, the whole row for `IF [NOT] EXISTS`, and none when there is no
+/// current row. Returns an empty list when `lwt.applied` (no row needed).
 fn lwt_condition_columns(
     state: &SharedState,
     ks: &str,
     table: &str,
     lwt: &crate::accord_router::LwtResult,
+    conditions: &[IfCondition],
+    row_exists: bool,
 ) -> Result<Vec<(String, CqlType)>, CqlError> {
     if lwt.applied {
         return Ok(Vec::new());
@@ -4376,8 +4377,11 @@ fn lwt_condition_columns(
         .ok_or_else(|| CqlError::Invalid(format!("table {ks}.{table} not found")))?;
 
     let mut cols = Vec::new();
-    for name in table_meta.columns.keys() {
-        let col_meta = &table_meta.columns[name];
+    for i in not_applied_columns(table_meta, conditions, row_exists)? {
+        let (name, col_meta) = table_meta
+            .columns
+            .get_index(i)
+            .expect("not_applied_columns returns indices into the table's columns");
         let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
         cols.push((name.clone(), cql_type));
     }
@@ -4657,11 +4661,38 @@ async fn route_lwt_via_accord(
         driver = driver.with_condition_gate(gate);
         // Stash the error cell so the post-run match can surface a decode failure
         // rather than reporting a bogus [applied]=false.
-        return finish_lwt_via_accord(state, &ks, &table, &clustering, driver, Some(gate_err))
-            .await;
+        return finish_lwt_via_accord(
+            state,
+            &ks,
+            &table,
+            &clustering,
+            statement_if_conditions(stmt),
+            driver,
+            Some(gate_err),
+        )
+        .await;
     }
 
-    finish_lwt_via_accord(state, &ks, &table, &clustering, driver, None).await
+    finish_lwt_via_accord(
+        state,
+        &ks,
+        &table,
+        &clustering,
+        statement_if_conditions(stmt),
+        driver,
+        None,
+    )
+    .await
+}
+
+/// The column conditions of a conditional UPDATE or DELETE; empty for every
+/// other statement (an INSERT's only condition is `IF NOT EXISTS`).
+fn statement_if_conditions(stmt: &Statement) -> &[IfCondition] {
+    match stmt {
+        Statement::Update(s) => &s.if_conditions,
+        Statement::Delete(s) => &s.if_conditions,
+        _ => &[],
+    }
 }
 
 /// Select the Accord participant replicas for a single-key LWT.
@@ -4712,6 +4743,7 @@ async fn finish_lwt_via_accord(
     ks: &str,
     table: &str,
     clustering: &[u8],
+    conditions: &[IfCondition],
     mut driver: ferrosa_cluster::accord::AccordCoordinatorDriver,
     gate_err: Option<Arc<std::sync::Mutex<Option<CqlError>>>>,
 ) -> Result<RouteResult, CqlError> {
@@ -4736,7 +4768,7 @@ async fn finish_lwt_via_accord(
                 applied: true,
                 current_values: HashMap::new(),
             };
-            let cond_cols = lwt_condition_columns(state, ks, table, &lwt)?;
+            let cond_cols = lwt_condition_columns(state, ks, table, &lwt, &[], false)?;
             let result = crate::accord_router::encode_lwt_result(&lwt, ks, table, &cond_cols);
             Ok(RouteResult::Result(result))
         }
@@ -4751,11 +4783,12 @@ async fn finish_lwt_via_accord(
             };
             let agreed =
                 decode_agreed_row_to_map(&state.schema, ks, table, clustering, agreed_bytes)?;
+            let row_exists = agreed.is_some();
             let lwt = crate::accord_router::LwtResult {
                 applied: false,
                 current_values: agreed.unwrap_or_default(),
             };
-            let cond_cols = lwt_condition_columns(state, ks, table, &lwt)?;
+            let cond_cols = lwt_condition_columns(state, ks, table, &lwt, conditions, row_exists)?;
             let result = crate::accord_router::encode_lwt_result(&lwt, ks, table, &cond_cols);
             Ok(RouteResult::Result(result))
         }
@@ -10904,6 +10937,7 @@ async fn route_insert(
                 table_meta,
                 &state.schema,
                 Some(existing.as_slice()),
+                &[],
             );
         }
     }
@@ -10924,7 +10958,7 @@ async fn route_insert(
     state.table_access_tracker.record_write(ks, &s.table);
     if s.if_not_exists {
         // Insert was applied — return [applied] = true
-        encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None)
+        encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None, &[])
     } else {
         Ok(result::encode_void())
     }
@@ -11069,6 +11103,39 @@ fn authorize_conditional_statement(
     check_write_permission(state, ctx, ks, table, true)
 }
 
+/// The table columns a not-applied conditional result shows, as indices into
+/// `table_meta.columns` (FMEA CQL-37, t_05ab006c). Cassandra's rules:
+/// - no current row: none, so the result is `[applied]=false` alone;
+/// - `IF EXISTS` / `IF NOT EXISTS` (no column conditions): the whole row;
+/// - `IF <col> ...`: the conditioned columns, once each, in IF-clause order.
+///
+/// A condition on a column the table lacks is refused, never skipped.
+fn not_applied_columns(
+    table_meta: &TableMetadata,
+    conditions: &[IfCondition],
+    row_exists: bool,
+) -> Result<Vec<usize>, CqlError> {
+    if !row_exists {
+        return Ok(Vec::new());
+    }
+    if conditions.is_empty() {
+        return Ok((0..table_meta.columns.len()).collect());
+    }
+    let mut shown: Vec<usize> = Vec::with_capacity(conditions.len());
+    for c in conditions {
+        let i = table_meta.columns.get_index_of(&c.column).ok_or_else(|| {
+            CqlError::Invalid(format!(
+                "Undefined column name {} in IF condition",
+                c.column
+            ))
+        })?;
+        if !shown.contains(&i) {
+            shown.push(i);
+        }
+    }
+    Ok(shown)
+}
+
 /// Encode a lightweight-transaction `[applied]` result.
 ///
 /// Cassandra semantics:
@@ -11076,8 +11143,8 @@ fn authorize_conditional_statement(
 ///   column. No table columns are appended — strictly-typed drivers
 ///   deserialize an applied conditional as `(bool,)`.
 /// - **Not applied** (`applied=false`): `[applied]=false` plus the current
-///   values of the conflicting row (`existing_row`), so the caller can see why
-///   the condition failed.
+///   values of the columns [`not_applied_columns`] picks from the conflicting
+///   row (`existing_row`), so the caller can see why the condition failed.
 fn encode_lwt_applied(
     applied: bool,
     keyspace: &str,
@@ -11085,6 +11152,7 @@ fn encode_lwt_applied(
     table_meta: &TableMetadata,
     schema: &Schema,
     existing_row: Option<&[Option<CqlValue>]>,
+    conditions: &[IfCondition],
 ) -> Result<BytesMut, CqlError> {
     if applied {
         return Ok(result::encode_rows(
@@ -11100,7 +11168,11 @@ fn encode_lwt_applied(
     let mut col_types = vec![CqlType::Boolean];
     let mut row: Vec<Option<CqlValue>> = vec![Some(CqlValue::Boolean(false))];
 
-    for (i, (name, cm)) in table_meta.columns.iter().enumerate() {
+    for i in not_applied_columns(table_meta, conditions, existing_row.is_some())? {
+        let (name, cm) = table_meta
+            .columns
+            .get_index(i)
+            .expect("not_applied_columns returns indices into the table's columns");
         col_names.push(name.clone());
         // An unresolvable column type is an error, never silently a blob.
         let cql_type = resolve_col_type(&cm.column_type, keyspace, schema)?;
@@ -11213,6 +11285,7 @@ async fn eval_local_condition(
         target.table_meta,
         &state.schema,
         existing.as_deref(),
+        conditions,
     )?))
 }
 
@@ -11779,7 +11852,7 @@ async fn route_update(
         .await?;
     state.table_access_tracker.record_write(ks, &s.table);
     if conditional {
-        return encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None);
+        return encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None, &[]);
     }
     Ok(result::encode_void())
 }
@@ -12014,7 +12087,7 @@ async fn route_delete(
         .await?;
     state.table_access_tracker.record_write(ks, &s.table);
     if conditional {
-        return encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None);
+        return encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None, &[]);
     }
     Ok(result::encode_void())
 }
@@ -35190,6 +35263,7 @@ mod tests {
                 Some(CqlValue::Int(1)),
                 Some(CqlValue::Text(LWT_SECRET.into())),
             ]),
+            &[],
         )
         .unwrap();
         assert_eq!(failed, expected_false);
