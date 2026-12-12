@@ -15906,8 +15906,10 @@ fn build_column_info(
                 alias,
                 args,
             } => {
-                let builtin_display_name = alias.clone().unwrap_or_else(|| name.to_lowercase());
                 let fn_lower = name.to_lowercase();
+                let builtin_display_name = alias
+                    .clone()
+                    .unwrap_or_else(|| builtin_call_column_name(&fn_lower, args));
                 let (display_name, cql_type) = match fn_lower.as_str() {
                     // COUNT(*) column name must be "count" (not "system.count")
                     // to match Cassandra driver expectations. The alias takes
@@ -17430,6 +17432,22 @@ fn apply_system_select(
         table,
         &projected,
     ))
+}
+
+/// The result-column name of a built-in function call with no alias.
+///
+/// Cassandra names `writetime(c)`, `ttl(c)` by their call text, so a driver
+/// reading the row by name finds `writetime(c)` (t_fd1c60ec). `count` stays
+/// `count`; the other built-ins keep the bare lowercase name they had.
+pub(crate) fn builtin_call_column_name(fn_lower: &str, args: &[Term]) -> String {
+    debug_assert_eq!(fn_lower, fn_lower.to_lowercase(), "caller lowercases");
+    match (fn_lower, args) {
+        ("writetime" | "ttl", [arg]) => match extract_column_name(arg) {
+            Ok(col) => format!("{fn_lower}({col})"),
+            Err(_) => fn_lower.to_string(),
+        },
+        _ => fn_lower.to_string(),
+    }
 }
 
 /// Extract a column name from a `Term` that should reference a column.

@@ -314,6 +314,9 @@ See [data-flow.md](data-flow.md) for the sequence diagrams.
   failed conditional write shows, for the standalone and the Accord path:
   none for a missing row, the whole row for `IF [NOT] EXISTS`, the
   conditioned columns for `IF <col>` (FMEA CQL-37, t_05ab006c).
+- **Built-in call column names.** An unaliased `writetime(c)` / `ttl(c)` is
+  named by its call text through `router::builtin_call_column_name`, in the
+  execute path and the PREPARE metadata alike (FMEA CQL-39, t_fd1c60ec).
 - **system_schema.types.** Field types are rendered by
   `bridge::udt_field_type_name` (every collection, tuple and user type
   frozen), and the route filters and projects like system_schema.columns

@@ -308,6 +308,9 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   `[applied]=false` alone when the row is missing, the whole row for
   `IF [NOT] EXISTS`, and only the conditioned columns for `IF <col> ...`, on
   the standalone and the Accord path alike.
+  **writetime/ttl columns are named by their call (CQL-39).** `writetime(a)`
+  and `ttl(t)` name their result columns `writetime(a)` / `ttl(t)` in QUERY,
+  EXECUTE and PREPARE metadata; an alias still wins.
   **system_schema.types matches Cassandra (CQL-38).** Field types are written
   frozen (`frozen<set<text>>`, `frozen<address>`), and the route honours its
   WHERE clause and SELECT list.

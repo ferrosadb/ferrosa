@@ -3262,13 +3262,9 @@ fn build_result_columns(
                 // (e.g. COUNT(*) as varchar) fails with "can not unmarshal
                 // varchar into *int". Mirror build_column_info()'s typing.
                 let fn_lower = name.to_lowercase();
-                let display = alias.clone().unwrap_or_else(|| {
-                    if fn_lower == "count" {
-                        "count".to_string()
-                    } else {
-                        fn_lower.clone()
-                    }
-                });
+                let display = alias
+                    .clone()
+                    .unwrap_or_else(|| crate::router::builtin_call_column_name(&fn_lower, args));
                 let cql_type = match fn_lower.as_str() {
                     "count" | "writetime" | "token" => CqlType::Bigint,
                     "ttl" => CqlType::Int,
