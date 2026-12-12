@@ -1375,6 +1375,36 @@ mod tests {
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
     use ferrosa_storage::{CommitLogConfig, CompactionConfig, StorageEngine, StorageEngineConfig};
 
+    /// t_7cba4b23: one remote replica write is boxed per replica per write;
+    /// report the size of what is boxed.
+    #[tokio::test]
+    async fn report_remote_replica_write_future_size() {
+        struct Quiet;
+        impl PeerEventListener for Quiet {
+            fn on_peer_connected(&self, _peer: PeerId) {}
+            fn on_peer_disconnected(&self, _peer: PeerId) {}
+            fn on_peer_suspected(&self, _peer: PeerId) {}
+            fn on_peer_recovered(&self, _peer_id: Uuid) {}
+            fn on_peer_failed(&self, _peer_id: Uuid) {}
+        }
+        let peers = Arc::new(PeerManager::new(
+            Arc::new(NetConfig::default()),
+            Uuid::new_v4(),
+            Arc::new(Quiet),
+        ));
+        let send = ClusterCoordinator::send_remote_write_with_reconnect(
+            peers,
+            Uuid::nil(),
+            "127.0.0.1:7000",
+            Message::MutationForward(Bytes::new()),
+        );
+        eprintln!(
+            "future size: {:<36} {:>7} bytes",
+            "send_remote_write_with_reconnect",
+            std::mem::size_of_val(&send)
+        );
+    }
+
     #[test]
     fn stale_lane_errors_trigger_peer_refresh_for_writes() {
         assert!(should_refresh_peer_pool("unknown peer"));

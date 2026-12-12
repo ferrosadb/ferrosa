@@ -25,6 +25,29 @@ use crate::virtual_tables::active_queries::QueryTracker;
 use crate::virtual_tables::connections::ConnectionTracker;
 use crate::virtual_tables::{FullScanTracker, IndexUsageTracker};
 
+/// Serve one CQL connection on `stream`, auth disabled, until the client
+/// closes it. Requests run on `task_pool`, as the server runs them. For
+/// benches that drive the whole request path in memory.
+pub async fn serve_connection<S>(
+    stream: S,
+    state: Arc<SharedState>,
+    task_pool: ferrosa_net::task_pool::TaskPool,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    crate::connection::handle_connection(
+        stream,
+        "127.0.0.1:19042".parse().expect("literal socket address"),
+        crate::frame::DEFAULT_MAX_FRAME_SIZE,
+        128,
+        true,
+        state,
+        None,
+        task_pool,
+    )
+    .await;
+}
+
 /// Build a standalone (single-node, `Direct` write/DDL path) `SharedState`
 /// rooted at `data_dir`. Auth is disabled; DML/DDL execute against a real local
 /// `StorageEngine`. The caller owns `data_dir` (e.g. a `tempfile::TempDir`).

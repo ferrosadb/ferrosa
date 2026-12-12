@@ -18998,6 +18998,7 @@ fn term_has_udf_call(term: &Term) -> bool {
 mod tests {
     mod conditional_schema_tests;
     mod forming_ddl_tests;
+    mod future_size_tests;
     use super::*;
     use crate::virtual_tables::active_queries::ActiveQueriesTable;
     use crate::virtual_tables::connections::ConnectionsTable;

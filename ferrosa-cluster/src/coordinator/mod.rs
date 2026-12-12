@@ -1322,4 +1322,87 @@ mod tests {
             *recorded
         );
     }
+
+    /// Sizes in bytes of the futures a CQL request awaits on the cluster path
+    /// (t_7cba4b23). Each is a field of the spawned per-request task's state
+    /// machine, so its size is copied and faulted in at every spawn.
+    fn cluster_request_future_sizes() -> Vec<(&'static str, usize)> {
+        use std::mem::size_of_val;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(dir.path());
+        let coordinator = Arc::new(ClusterCoordinator::new(
+            Arc::new(ArcSwap::from_pointee(TokenRing::new())),
+            Arc::new(PeerManager::new(
+                Arc::new(ferrosa_net::config::NetConfig::default()),
+                Uuid::new_v4(),
+                Arc::new(NoopListener),
+            )),
+            1,
+            storage.clone(),
+            1,
+            ConsistencyLevel::One,
+        ));
+        let path = crate::write_path::WritePath::Cluster(coordinator.clone());
+        let table_id = TableId::new("test_ks", "test_tbl");
+        let key = test_key();
+        let row = Arc::new(test_row());
+        let strategy = crate::ring::strategy::ReplicationStrategy::Simple {
+            replication_factor: 3,
+        };
+        let cl = ConsistencyLevel::One;
+        let mut sizes = vec![
+            (
+                "WritePath::write",
+                size_of_val(&path.write(&table_id, &key, row.clone(), 1, cl, &strategy)),
+            ),
+            (
+                "coordinate_write_with",
+                size_of_val(&coordinator.coordinate_write_with(
+                    &table_id,
+                    &key,
+                    row.clone(),
+                    1,
+                    cl,
+                    3,
+                )),
+            ),
+            (
+                "coordinate_write_nts",
+                size_of_val(&coordinator.coordinate_write_nts(
+                    &table_id,
+                    &key,
+                    row.clone(),
+                    1,
+                    cl,
+                    &strategy,
+                )),
+            ),
+            (
+                "WritePath::pk_read_limited_rows",
+                size_of_val(&path.pk_read_limited_rows(&table_id, &key, cl, &strategy, 0)),
+            ),
+            (
+                "coordinate_read_with_limited_rows",
+                size_of_val(
+                    &coordinator.coordinate_read_with_limited_rows(&table_id, &key, cl, 3, 0),
+                ),
+            ),
+            (
+                "coordinate_read_nts_limited_rows",
+                size_of_val(
+                    &coordinator
+                        .coordinate_read_nts_limited_rows(&table_id, &key, cl, &strategy, 0),
+                ),
+            ),
+        ];
+        sizes.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        sizes
+    }
+
+    #[tokio::test]
+    async fn report_cluster_request_future_sizes() {
+        for (name, size) in cluster_request_future_sizes() {
+            eprintln!("future size: {name:<36} {size:>7} bytes");
+        }
+    }
 }

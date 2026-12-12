@@ -70,6 +70,8 @@ ferrosa-cql = { path = ".", features = ["test-util"] }
 # Builds `CqlValue::Jsonb` cells for the T-150 refusal / D6a wire tests.
 ferrosa-jsonb = { path = "../ferrosa-jsonb" }
 criterion = "0.5"
+# Counts heap allocations per request in benches/request_path_alloc.rs.
+allocation-counter = "0.8.1"
 proptest = "1"
 rcgen = "0.14"
 # Parses our ERROR frames the way the scylla driver does, so the tests pin the
@@ -91,4 +93,8 @@ harness = false
 
 [[bench]]
 name = "read_buffering_bench"
+harness = false
+
+[[bench]]
+name = "request_path_alloc"
 harness = false

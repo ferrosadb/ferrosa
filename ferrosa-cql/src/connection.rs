@@ -54,6 +54,10 @@ use ferrosa_schema::AuthContext;
 
 use futures::SinkExt;
 
+#[cfg(test)]
+#[path = "request_task_size_tests.rs"]
+mod request_task_size_tests;
+
 /// Idle timeout: drop connection if no complete frame arrives within this duration (M11).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -767,105 +771,21 @@ pub(crate) async fn handle_connection<S>(
                 // multiplexed one (matching CQL native protocol semantics).
                 if was_ready && dispatches_concurrently(maybe_frame.header.opcode) {
                     let permit = acquired_permit.expect("permit acquired above for request opcode");
-                    // Snapshot the negotiated response version for the spawned task.
-                    let response_version_for_spawn = response_version;
-                    let opcode = maybe_frame.header.opcode;
-                    let proto_version = client_protocol_version;
-                    let body = maybe_frame.body.clone();
-                    let state_clone = state.clone();
-                    let resp_tx = resp_tx.clone();
-                    let ks_at_spawn = current_keyspace.clone();
-                    let mut auth_for_handler = auth_context.clone();
-                    let mut ks_for_handler = ks_at_spawn.clone();
-                    let peer_addr = peer;
-                    let request_task_pool = task_pool.clone();
-                    let conn_txn_for_handler = conn_txn.clone();
-                    request_task_pool.spawn(async move {
-                        let request_span = cql_request_span(opcode, peer_addr);
-                        // Dropped before `finish` (the task is aborted, the client
-                        // goes away) it records the request as cancelled.
-                        let request_timer =
-                            RequestKind::from_opcode(opcode).map(request_metrics::start);
-                        let result = (async {
-                            match opcode {
-                                Opcode::Query => {
-                                    handle_query(
-                                        &mut auth_for_handler,
-                                        &mut ks_for_handler,
-                                        &state_clone,
-                                        &body,
-                                        peer_addr,
-                                        proto_version,
-                                        &conn_txn_for_handler,
-                                    )
-                                    .await
-                                }
-                                Opcode::Prepare => {
-                                    handle_prepare(
-                                        &mut auth_for_handler,
-                                        &mut ks_for_handler,
-                                        &state_clone,
-                                        &body,
-                                        proto_version,
-                                    )
-                                    .await
-                                }
-                                Opcode::Execute => {
-                                    handle_execute(
-                                        &mut auth_for_handler,
-                                        &mut ks_for_handler,
-                                        &state_clone,
-                                        &body,
-                                        peer_addr,
-                                        proto_version,
-                                    )
-                                    .await
-                                }
-                                Opcode::Batch => {
-                                    handle_batch(
-                                        &mut auth_for_handler,
-                                        &mut ks_for_handler,
-                                        &state_clone,
-                                        &body,
-                                        peer_addr,
-                                        proto_version,
-                                    )
-                                    .await
-                                }
-                                _ => unreachable!(
-                                    "concurrent dispatch only entered for ready request opcodes"
-                                ),
-                            }
-                        })
-                        .instrument(request_span)
-                        .await;
-                        if let Some(timer) = request_timer {
-                            timer.finish(request_outcome(&result));
-                        }
-                        let delivered = resp_tx
-                            .send(SpawnedResponse {
-                                result,
-                                stream_id,
-                                response_version: response_version_for_spawn,
-                                keyspace_after: if ks_for_handler != ks_at_spawn {
-                                    Some(ks_for_handler)
-                                } else {
-                                    None
-                                },
-                                bump_request_counter: true,
-                                _permit: permit,
-                            })
-                            .await;
-                        if delivered.is_err() {
-                            // The connection loop has ended (client gone or
-                            // a write failed); the request ran, its response
-                            // has nowhere to go.
-                            debug!(
-                                "response for stream {stream_id} dropped: \
-                                 connection from {peer_addr} already closed"
-                            );
-                        }
-                    });
+                    task_pool.spawn(concurrent_request(ConcurrentRequest {
+                        opcode: maybe_frame.header.opcode,
+                        stream_id,
+                        proto_version: client_protocol_version,
+                        // Snapshot the negotiated response version for the task.
+                        response_version,
+                        body: maybe_frame.body.clone(),
+                        state: state.clone(),
+                        resp_tx: resp_tx.clone(),
+                        keyspace: current_keyspace.clone(),
+                        auth_context: auth_context.clone(),
+                        peer,
+                        conn_txn: conn_txn.clone(),
+                        permit,
+                    }));
                     continue;
                 }
 
@@ -1392,6 +1312,123 @@ pub(crate) struct SpawnedResponse {
     /// Held until the handler responds so the in-flight permit is only
     /// released after the response is buffered on the channel.
     _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Everything one concurrently dispatched request (QUERY, PREPARE, EXECUTE,
+/// BATCH on a Ready connection) takes from the connection loop.
+pub(crate) struct ConcurrentRequest {
+    opcode: Opcode,
+    stream_id: i16,
+    proto_version: u8,
+    response_version: u8,
+    body: Bytes,
+    state: Arc<SharedState>,
+    resp_tx: tokio::sync::mpsc::Sender<SpawnedResponse>,
+    keyspace: Option<String>,
+    auth_context: Option<AuthContext>,
+    peer: SocketAddr,
+    conn_txn: Arc<ConnTxnShim>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// The task spawned for one concurrently dispatched request: run its handler,
+/// record its metrics, and hand the response back to the connection loop.
+pub(crate) async fn concurrent_request(req: ConcurrentRequest) {
+    let ConcurrentRequest {
+        opcode,
+        stream_id,
+        proto_version,
+        response_version,
+        body,
+        state,
+        resp_tx,
+        keyspace: ks_at_spawn,
+        auth_context: mut auth_for_handler,
+        peer,
+        conn_txn,
+        permit,
+    } = req;
+    let mut ks_for_handler = ks_at_spawn.clone();
+    let request_span = cql_request_span(opcode, peer);
+    // Dropped before `finish` (the task is aborted, the client goes away)
+    // it records the request as cancelled.
+    let request_timer = RequestKind::from_opcode(opcode).map(request_metrics::start);
+    let result = (async {
+        match opcode {
+            Opcode::Query => {
+                handle_query(
+                    &mut auth_for_handler,
+                    &mut ks_for_handler,
+                    &state,
+                    &body,
+                    peer,
+                    proto_version,
+                    &conn_txn,
+                )
+                .await
+            }
+            Opcode::Prepare => {
+                handle_prepare(
+                    &mut auth_for_handler,
+                    &mut ks_for_handler,
+                    &state,
+                    &body,
+                    proto_version,
+                )
+                .await
+            }
+            Opcode::Execute => {
+                handle_execute(
+                    &mut auth_for_handler,
+                    &mut ks_for_handler,
+                    &state,
+                    &body,
+                    peer,
+                    proto_version,
+                )
+                .await
+            }
+            Opcode::Batch => {
+                handle_batch(
+                    &mut auth_for_handler,
+                    &mut ks_for_handler,
+                    &state,
+                    &body,
+                    peer,
+                    proto_version,
+                )
+                .await
+            }
+            _ => unreachable!("concurrent dispatch only entered for ready request opcodes"),
+        }
+    })
+    .instrument(request_span)
+    .await;
+    if let Some(timer) = request_timer {
+        timer.finish(request_outcome(&result));
+    }
+    let delivered = resp_tx
+        .send(SpawnedResponse {
+            result,
+            stream_id,
+            response_version,
+            keyspace_after: if ks_for_handler != ks_at_spawn {
+                Some(ks_for_handler)
+            } else {
+                None
+            },
+            bump_request_counter: true,
+            _permit: permit,
+        })
+        .await;
+    if delivered.is_err() {
+        // The connection loop has ended (client gone or a write failed);
+        // the request ran, its response has nowhere to go.
+        debug!(
+            "response for stream {stream_id} dropped: \
+                 connection from {peer} already closed"
+        );
+    }
 }
 
 /// Outcome of processing a single frame.
