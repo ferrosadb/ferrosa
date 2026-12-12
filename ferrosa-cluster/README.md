@@ -500,7 +500,12 @@ build; the codec's own cost is its delta against `none`.
   the Raft core loop; the openraft fork holds replies until what they claim is
   on disk (CL-95). A vote fsync longer than `raft_election_timeout_min_ms`
   fails every election, so keep that timeout well above the disk's worst
-  fsync. An open retries a transient directory lock under
+  fsync. A node is now visibly a candidate, naming no leader, for the whole
+  vote fsync of each election it runs; the core used to hide that by blocking
+  on the save. So code that calls `trigger().elect()` and then waits must wait
+  for the leader of a term above the one it started from, not for
+  `current_leader` alone: that wait can return the leader the triggered
+  election is about to depose (the readiness test did, 25 of 25 runs). An open retries a transient directory lock under
   `LockRetryPolicy::DEFAULT` (main's 10 attempts, 50 ms apart, about 490 ms) —
   deliberately short, because a longer wait misses the Raft leader window
   (CL-Tsledrevert). That budget is exhausted by an IN-PROCESS double-open —
