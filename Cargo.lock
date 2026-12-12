@@ -2894,6 +2894,7 @@ dependencies = [
  "async-trait",
  "bytemuck",
  "bytes",
+ "ciborium",
  "crc32c",
  "crc32fast",
  "criterion",

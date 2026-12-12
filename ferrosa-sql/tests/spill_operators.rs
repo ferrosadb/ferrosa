@@ -558,3 +558,76 @@ fn a_whole_query_spills_and_still_returns_every_row() {
         ctx.stats().max_resident_rows()
     );
 }
+
+/// One float column whose spilled values include NaN, both infinities and both
+/// zeros (t_ea719739). Runs were JSON, which writes a non-finite float as
+/// `null` and then cannot read it back as a float.
+fn special_floats_catalog(copies: usize) -> ferrosa_sql::MapCatalog {
+    use ferrosa_sql::{Column, ColumnType, InMemoryTable, MapCatalog, RelSchema};
+    let specials = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0, 1.5];
+    let rows = (0..copies)
+        .flat_map(|_| specials.iter().map(|x| row(vec![Value::float(*x)])))
+        .chain(std::iter::once(row(vec![Value::Null])))
+        .collect();
+    let table = InMemoryTable::new(
+        RelSchema::new(vec![Column::new("x", ColumnType::Float)]),
+        rows,
+    );
+    MapCatalog::new().with_table("public", "t", Arc::new(table))
+}
+
+fn spilled_query(catalog: &ferrosa_sql::MapCatalog, sql: &str) -> Vec<Value> {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = spilling_ctx(dir.path());
+    let stmt = ferrosa_sql::parse(sql).expect("parses");
+    let result = ferrosa_sql::execute_with(&stmt, catalog, "public", &[], &ctx).expect("executes");
+    assert!(ctx.stats().spilled(), "{sql} must take the spill path");
+    result.rows.iter().map(|r| r.get(0).clone()).collect()
+}
+
+/// The float a value holds, by bit pattern (so NaN == NaN and -0.0 != 0.0).
+fn float_bits(v: &Value) -> Option<u64> {
+    match v {
+        Value::Float(x) => Some(x.0.to_bits()),
+        Value::Null => None,
+        other => panic!("expected a float, got {other:?}"),
+    }
+}
+
+/// PostgreSQL orders -Infinity, the zeros, 1.5, Infinity, NaN, then NULL.
+#[test]
+fn a_spilled_order_by_reads_back_nan_infinities_and_negative_zero() {
+    const COPIES: usize = 200;
+    let got = spilled_query(
+        &special_floats_catalog(COPIES),
+        "SELECT x FROM t ORDER BY x",
+    );
+    let bits: Vec<Option<u64>> = got.iter().map(float_bits).collect();
+    let mut expected = vec![Some(f64::NEG_INFINITY.to_bits()); COPIES];
+    // -0.0 and 0.0 tie, and the sort is stable, so each zero keeps its own sign.
+    expected.extend((0..COPIES).flat_map(|_| [Some((-0.0f64).to_bits()), Some(0f64.to_bits())]));
+    expected.extend(vec![Some(1.5f64.to_bits()); COPIES]);
+    expected.extend(vec![Some(f64::INFINITY.to_bits()); COPIES]);
+    expected.extend(vec![Some(f64::NAN.to_bits()); COPIES]);
+    expected.push(None);
+    assert_eq!(bits, expected);
+}
+
+/// PostgreSQL's DISTINCT keeps one NaN and one zero (-0 = 0).
+#[test]
+fn a_spilled_distinct_reads_back_nan_and_infinities() {
+    let got = spilled_query(
+        &special_floats_catalog(200),
+        "SELECT DISTINCT x FROM t ORDER BY x",
+    );
+    let shown: Vec<String> = got
+        .iter()
+        .map(|v| match v {
+            Value::Float(x) if x.0 == 0.0 => "0".to_string(),
+            Value::Float(x) => x.0.to_string(),
+            Value::Null => "NULL".to_string(),
+            other => panic!("expected a float, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(shown, ["-inf", "0", "1.5", "inf", "NaN", "NULL"]);
+}

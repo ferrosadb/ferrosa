@@ -165,7 +165,7 @@ fn cql_value_heap_bytes(v: &CqlValue) -> usize {
     }
 }
 
-/// A row this sorter can spill: serializable (runs are length-prefixed JSON) and
+/// A row this sorter can spill: serializable (runs are length-prefixed CBOR) and
 /// able to report the memory it retains while buffered.
 ///
 /// Implemented for the CQL result [`Row`]; other engines (e.g. the graph
@@ -220,7 +220,7 @@ fn io_error(msg: String) -> Error {
 /// meets a valid record it must refuse.
 pub const MAX_SPILL_RECORD_BYTES: usize = 1 << 30;
 
-/// Serialize one row to `w` as a length-prefixed record: `[u32 LE len][body]`.
+/// Serialize one row to `w` as a length-prefixed record: `[u32 LE len][CBOR]`.
 fn write_row<W: Write, T: SpillRow>(w: &mut W, row: &T) -> Result<()> {
     write_spill_record(w, row).map_err(|e| Error::InvalidFormat(format!("external sort: {e}")))
 }
@@ -300,14 +300,22 @@ pub fn read_spill_record<R: Read, T: serde::de::DeserializeOwned>(
     decode_spill_body(&buf).map(Some)
 }
 
+/// A record body is CBOR. It was JSON, which writes NaN and both infinities as
+/// `null` and then cannot read them back as floats, so a sort or DISTINCT that
+/// spilled a NaN failed (t_ea719739). CBOR is self-describing like JSON, so
+/// row types that deserialize through `deserialize_any` (the graph executor's
+/// `serde_json::Value` rows) still decode, and it keeps every float exactly,
+/// -0.0 included.
 fn encode_spill_body<T: serde::Serialize>(row: &T) -> std::result::Result<Vec<u8>, String> {
-    serde_json::to_vec(row).map_err(|e| format!("encode row: {e}"))
+    let mut bytes = Vec::new();
+    ciborium::into_writer(row, &mut bytes).map_err(|e| format!("encode row: {e}"))?;
+    Ok(bytes)
 }
 
 fn decode_spill_body<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
 ) -> std::result::Result<T, String> {
-    serde_json::from_slice(bytes).map_err(|e| format!("decode run row: {e}"))
+    ciborium::from_reader(bytes).map_err(|e| format!("decode run row: {e}"))
 }
 
 /// A bounded-memory external sorter for CQL rows.

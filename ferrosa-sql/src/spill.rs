@@ -1225,9 +1225,8 @@ mod tests {
     fn a_truncated_group_run_is_an_error_not_a_short_read() {
         let mut encoded = Vec::new();
         let item = SeqRow::new(0, row(vec![Value::Text("hello".into())]));
-        let bytes = serde_json::to_vec(&item).unwrap();
-        encoded.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        encoded.extend_from_slice(&bytes[..bytes.len() - 2]); // truncate
+        ferrosa_storage::external_sort::write_spill_record(&mut encoded, &item).unwrap();
+        encoded.truncate(encoded.len() - 2);
 
         let err = read_record(&mut encoded.as_slice(), "hash_join").unwrap_err();
         assert!(format!("{err}").contains("truncated"), "{err}");
