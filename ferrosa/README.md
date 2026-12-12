@@ -157,6 +157,11 @@ cluster view, the `SharedState` before the CQL/Flight servers). See
   `cql_blocking_keep_alive_secs`) or the matching `FERROSA_*` variables (see
   `PROFILE.md`). A zero, negative or non-numeric value aborts startup naming
   the key; it no longer falls back to the default.
+- **Coordinator write permits** are set in `[cluster]`: `write_concurrency_limit`
+  (128 client writes admitted per coordinator) and `post_quorum_drain_limit`
+  (4096 answered writes whose remaining replicas are still being driven), or
+  `FERROSA_WRITE_CONCURRENCY_LIMIT` / `FERROSA_POST_QUORUM_DRAIN_LIMIT`. A zero or
+  non-numeric value aborts startup naming the key.
 
 ## Feature flags
 

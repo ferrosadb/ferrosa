@@ -3585,13 +3585,19 @@ mod tests {
         });
         faults.push(SyncFault::default());
 
+        // The write's own bytes end at its position plus its entry size. The
+        // sync target can lie up to SYNC_MARKER_SIZE further, in the next
+        // section's reserved head slot when another flush closed a section
+        // after this append; that slot holds no entry, so it is not part of
+        // what the acknowledgement promises (see `Segment::is_durable_through`).
         let write = |cl: Arc<CommitLog>, faults: Arc<SyncFaults>| {
             move || {
-                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
-                let target = cl.sync_target();
-                let offset = target.offset;
-                cl.force_sync_through(target).unwrap();
-                (offset, faults.synced_prefix(segment_id))
+                let mutation = simple_mutation();
+                let position = cl.append_for_explicit_sync(&mutation).unwrap();
+                assert_eq!(position.segment_id, segment_id, "no rotation in this test");
+                let entry_end = position.offset + Segment::entry_total_size(&mutation) as u64;
+                cl.force_sync_through(cl.sync_target()).unwrap();
+                (entry_end, faults.synced_prefix(segment_id))
             }
         };
         let slow = spawn_and_settle(write(Arc::clone(&cl), Arc::clone(&faults)));
@@ -3606,7 +3612,7 @@ mod tests {
         {
             assert!(
                 synced >= offset,
-                "a write at offset {offset} was acknowledged with only {synced} bytes synced"
+                "a write ending at {offset} was acknowledged with only {synced} bytes synced"
             );
         }
         cl.shutdown().unwrap();

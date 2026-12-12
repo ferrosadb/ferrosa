@@ -680,6 +680,19 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "cql_blocking_keep_alive_secs",
         TunableKind::Positive,
     ),
+    // Coordinator write admission and post-quorum drain permits (t_7f337dc6).
+    (
+        ferrosa_cluster::coordinator::WRITE_CONCURRENCY_LIMIT_ENV,
+        "cluster",
+        "write_concurrency_limit",
+        TunableKind::Positive,
+    ),
+    (
+        ferrosa_cluster::coordinator::POST_QUORUM_DRAIN_LIMIT_ENV,
+        "cluster",
+        "post_quorum_drain_limit",
+        TunableKind::Positive,
+    ),
 ];
 
 /// How a bridged TOML value is read.
@@ -767,6 +780,7 @@ fn validate_performance_tunables() -> Result<(), String> {
     ferrosa_sstable::resident_cache::validate_warm_env()?;
     ferrosa_storage::validate_tunable_env()?;
     ferrosa_net::tunables::validate_env()?;
+    ferrosa_cluster::coordinator::validate_tunable_env()?;
     #[cfg(not(target_env = "msvc"))]
     jemalloc_tuning::validate_env()?;
     ferrosa_cql::tunables::validate_env()
@@ -5926,6 +5940,20 @@ mod tests {
             "-1",
             "FERROSA_JEMALLOC_MUZZY_DECAY_MS",
             "-1",
+        ),
+        (
+            "cluster",
+            "write_concurrency_limit",
+            "256",
+            "FERROSA_WRITE_CONCURRENCY_LIMIT",
+            "256",
+        ),
+        (
+            "cluster",
+            "post_quorum_drain_limit",
+            "8192",
+            "FERROSA_POST_QUORUM_DRAIN_LIMIT",
+            "8192",
         ),
     ];
 

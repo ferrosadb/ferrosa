@@ -358,7 +358,10 @@ impl History {
             )
             .await
             .expect("real local+remote WAL-backed quorum ACK");
+        // The fan-out past quorum runs under a drain permit, or under the
+        // client permit when the drain budget is full: wait for both.
         tokio::time::timeout(Duration::from_secs(3), async {
+            self.writer.wait_for_post_quorum_drains().await;
             while self.writer.write_semaphore.available_permits() != permits {
                 tokio::task::yield_now().await;
             }

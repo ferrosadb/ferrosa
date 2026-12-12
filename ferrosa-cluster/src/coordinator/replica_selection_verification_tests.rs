@@ -372,6 +372,13 @@ async fn exercise(topology: Topology, operation: Operation) -> crate::error::Res
     .await
     .expect("post-quorum writes must finish before cleanup")
     .unwrap();
+    // Drains past quorum hold a drain permit unless the drain budget was full.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        coordinator.wait_for_post_quorum_drains(),
+    )
+    .await
+    .expect("post-quorum drains must finish before cleanup");
     for remote in servers {
         remote.shutdown(Duration::from_millis(10)).await;
     }

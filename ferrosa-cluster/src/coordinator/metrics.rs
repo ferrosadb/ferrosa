@@ -22,6 +22,9 @@ static INBOUND_MUTATION_ROWS: AtomicU64 = AtomicU64::new(0);
 static INBOUND_MUTATION_FAILURES: AtomicU64 = AtomicU64::new(0);
 static WRITE_ADMISSION_IN_FLIGHT: AtomicI64 = AtomicI64::new(0);
 static WRITE_ADMISSION_IN_FLIGHT_MAX: AtomicI64 = AtomicI64::new(0);
+static POST_QUORUM_DRAINS_IN_FLIGHT: AtomicI64 = AtomicI64::new(0);
+static POST_QUORUM_DRAINS_IN_FLIGHT_MAX: AtomicI64 = AtomicI64::new(0);
+static POST_QUORUM_DRAIN_BUDGET_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
 static ANTI_ENTROPY_REPAIRS_REQUESTED: AtomicU64 = AtomicU64::new(0);
 
 fn update_max_i64(target: &AtomicI64, value: i64) {
@@ -128,6 +131,22 @@ pub fn inc_write_admission_in_flight() {
 
 pub fn dec_write_admission_in_flight() {
     WRITE_ADMISSION_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+}
+
+pub fn inc_post_quorum_drains_in_flight() {
+    let current = POST_QUORUM_DRAINS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
+    update_max_i64(&POST_QUORUM_DRAINS_IN_FLIGHT_MAX, current);
+}
+
+pub fn dec_post_quorum_drains_in_flight() {
+    POST_QUORUM_DRAINS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// A post-quorum drain found its own budget full and kept the client's
+/// admission permit instead, so admission backpressure covers it. Returns the
+/// new process-wide total.
+pub fn inc_post_quorum_drain_budget_exhausted() -> u64 {
+    POST_QUORUM_DRAIN_BUDGET_EXHAUSTED.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Record that the read coordinator requested one async anti-entropy repair
@@ -281,12 +300,21 @@ fn render_replica_write_counters() -> String {
          # HELP ferrosa_coordinator_inbound_mutation_failures_total MutationForward writes that failed on this node.\n\
          # TYPE ferrosa_coordinator_inbound_mutation_failures_total counter\n\
          ferrosa_coordinator_inbound_mutation_failures_total {}\n\
-         # HELP ferrosa_coordinator_write_admission_in_flight Client-visible writes holding coordinator admission permits, including post-quorum replica drain.\n\
+         # HELP ferrosa_coordinator_write_admission_in_flight Client-visible writes holding coordinator admission permits; a post-quorum drain holds one only when the drain budget is full.\n\
          # TYPE ferrosa_coordinator_write_admission_in_flight gauge\n\
          ferrosa_coordinator_write_admission_in_flight {}\n\
          # HELP ferrosa_coordinator_write_admission_in_flight_max Maximum writes holding coordinator admission permits since process start.\n\
          # TYPE ferrosa_coordinator_write_admission_in_flight_max gauge\n\
          ferrosa_coordinator_write_admission_in_flight_max {}\n\
+         # HELP ferrosa_coordinator_post_quorum_drains_in_flight Writes whose client was answered and whose remaining replicas are still being driven, holding a drain permit.\n\
+         # TYPE ferrosa_coordinator_post_quorum_drains_in_flight gauge\n\
+         ferrosa_coordinator_post_quorum_drains_in_flight {}\n\
+         # HELP ferrosa_coordinator_post_quorum_drains_in_flight_max Maximum post-quorum drains holding a drain permit since process start.\n\
+         # TYPE ferrosa_coordinator_post_quorum_drains_in_flight_max gauge\n\
+         ferrosa_coordinator_post_quorum_drains_in_flight_max {}\n\
+         # HELP ferrosa_coordinator_post_quorum_drain_budget_exhausted_total Post-quorum drains that found the drain budget full and kept the client admission permit.\n\
+         # TYPE ferrosa_coordinator_post_quorum_drain_budget_exhausted_total counter\n\
+         ferrosa_coordinator_post_quorum_drain_budget_exhausted_total {}\n\
          # HELP ferrosa_coordinator_anti_entropy_repairs_requested_total Async anti-entropy repairs requested after serving a read around a corrupt local SSTable.\n\
          # TYPE ferrosa_coordinator_anti_entropy_repairs_requested_total counter\n\
          ferrosa_coordinator_anti_entropy_repairs_requested_total {}\n",
@@ -305,6 +333,9 @@ fn render_replica_write_counters() -> String {
         INBOUND_MUTATION_FAILURES.load(Ordering::Relaxed),
         WRITE_ADMISSION_IN_FLIGHT.load(Ordering::Relaxed),
         WRITE_ADMISSION_IN_FLIGHT_MAX.load(Ordering::Relaxed),
+        POST_QUORUM_DRAINS_IN_FLIGHT.load(Ordering::Relaxed),
+        POST_QUORUM_DRAINS_IN_FLIGHT_MAX.load(Ordering::Relaxed),
+        POST_QUORUM_DRAIN_BUDGET_EXHAUSTED.load(Ordering::Relaxed),
         ANTI_ENTROPY_REPAIRS_REQUESTED.load(Ordering::Relaxed),
     )
 }
