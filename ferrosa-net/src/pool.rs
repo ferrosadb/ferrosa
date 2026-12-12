@@ -38,8 +38,8 @@ pub enum LaneOutcome {
 ///
 /// If a lane's TCP connection drops, the actor's alive watcher triggers a
 /// background reconnect task.  While reconnecting, `send`/`fire` return
-/// [`crate::error::NetError::Reconnecting`].  After all attempts are exhausted the lane
-/// goes `Dormant`; only a retired pool answers [`crate::error::NetError::LaneShutdown`].
+/// [`crate::error::NetErrorKind::Reconnecting`].  After all attempts are exhausted the lane
+/// goes `Dormant`; only a retired pool answers [`crate::error::NetErrorKind::LaneShutdown`].
 pub struct PriorityPool {
     peer_host_id: Uuid,
     /// Resolved socket address from the initial connection.
