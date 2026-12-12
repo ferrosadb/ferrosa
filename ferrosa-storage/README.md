@@ -1679,6 +1679,25 @@ partition deletion they do not supersede. The result equals the full merge;
 
 Invariants and the proof: [specs/point-read-early-exit.md](specs/point-read-early-exit.md).
 
+## Bench: a request crossing runtimes
+
+`benches/runtime_hop.rs` prices a request leaving the runtime it arrived on, the
+hop a client write makes from `cql-rt` to the `data-rt` lane actors. Per request
+it runs a small fixed unit of work (FNV-1a over 256 bytes) inline, or spawns it
+on a second multi-thread runtime and awaits a oneshot reply; the third case
+sizes both runtimes to `6 × cores` workers in all (the lab's 26 workers on 4
+vCPU), and `inline_oversubscribed` is its control. `path_handoff` prices the
+worker-to-blocking-pool hop and is not repeated here.
+
+```bash
+cargo bench -p ferrosa-storage --bench runtime_hop                       # criterion
+RUNTIME_HOP_CPU=1 RUNTIME_HOP_CORES=4 cargo bench -p ferrosa-storage --bench runtime_hop  # CPU/op
+```
+
+`RUNTIME_HOP_CORES` sizes the runtimes only; it does not restrict the CPUs the
+process may use, so on a large machine the oversubscribed case measures extra
+workers, not a CPU shortage.
+
 ## Specs
 
 - [Architecture overview](specs/overview.md) — module map, invariants, position

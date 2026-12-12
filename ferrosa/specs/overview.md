@@ -33,7 +33,7 @@ off the bulk-write path.
 | Module | Responsibility |
 |--------|----------------|
 | `main.rs` (~2.8k LoC) | The full startup sequence + the maintenance loop + graceful shutdown; pure config/host_id helpers are unit-tested here |
-| `runtime.rs` | `RuntimeManager` — dedicated `raft` / `data` / `cql` / `background` tokio runtimes |
+| `runtime.rs` | `RuntimeManager` — dedicated `raft` / `data` / `cql` / `background` tokio runtimes, sized by `RuntimeConfig` (`[runtime]` TOML or `FERROSA_*` env; malformed values refused at startup) |
 | `repair_wiring.rs` | `BinaryRepairContext`, `build_repair_executor` — binds self-heal + anti-entropy repair to the live ring/peer manager |
 | `cql_broadcast.rs` | `parse_cql_broadcast` — externally-advertised CQL address for `system.local` |
 | `web/` | Axum console: `api`, `auth`, `debug`, `observability`, `readiness`, `snapshots`, `static_files`, `ws` |

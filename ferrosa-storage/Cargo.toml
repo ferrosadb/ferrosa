@@ -158,6 +158,10 @@ name = "path_handoff"
 harness = false
 
 [[bench]]
+name = "runtime_hop"
+harness = false
+
+[[bench]]
 name = "write_amplification"
 harness = false
 # Uses `drive_compactions_until_idle`, which is test-support only.
