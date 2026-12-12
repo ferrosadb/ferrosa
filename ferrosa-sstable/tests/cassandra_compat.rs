@@ -819,7 +819,11 @@ fn ferrosa_projected_read_over_complex_column() {
         .unwrap()
         .expect("partition");
     let cells = &p.rows[0].cells;
-    assert_eq!(cells.len(), 2, "the projected scalar and the elided list element");
+    assert_eq!(
+        cells.len(),
+        2,
+        "the projected scalar and the elided list element"
+    );
     assert_eq!(cells[0].0, 0);
     assert_eq!(cells[0].1.path.as_deref(), Some(&lp[..]));
     assert_eq!(cells[0].1.value.as_deref(), Some(elided));
