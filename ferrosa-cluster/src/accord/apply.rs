@@ -874,21 +874,80 @@ fn accord_cell_timestamp(t: Timestamp) -> i64 {
     i64::try_from(t.time / 1_000).unwrap_or(i64::MAX)
 }
 
-/// Re-stamp every conflict-resolution timestamp carried by `row` to `cell_ts`.
+/// Every last-write-wins timestamp `row` carries: live and tombstone cell
+/// stamps, primary-key liveness, and the row deletion marker.
+fn row_timestamps(row: &ferrosa_sstable::types::Row) -> impl Iterator<Item = i64> + '_ {
+    let liveness = row
+        .primary_key_liveness
+        .has_timestamp()
+        .then_some(row.primary_key_liveness.timestamp);
+    let deletion = (!row.deletion.is_live()).then_some(row.deletion.marked_for_delete_at);
+    row.cells
+        .iter()
+        .map(|(_, cell)| cell.timestamp)
+        .chain(liveness)
+        .chain(deletion)
+}
+
+/// The order a write's own timestamps put its parts in, kept when the write is
+/// moved to the agreed timestamp (t_caa4846c).
+///
+/// One statement writes more than one timestamp: a whole-value collection
+/// write is a collection tombstone one microsecond BELOW its elements, so the
+/// elements outlive the old value and not the other way round. Re-stamping
+/// every part to the one agreed `cell_ts` tied the tombstone with the elements
+/// it was written to sit under; a tie goes to the tombstone, so the COMMIT
+/// answered success and the collection read back empty.
+///
+/// `distinct` holds the write's distinct timestamps, ascending. The highest
+/// maps to `cell_ts` and each one below it to one microsecond less, so the
+/// parts keep their order and their ties while the write as a whole moves to
+/// the agreed stamp. A write with one timestamp, the common case, maps wholly
+/// to `cell_ts`, as before. The spread below `cell_ts` is the count of
+/// distinct timestamps less one, a few microseconds for any real statement.
+struct WriteOrder<'a> {
+    distinct: &'a [i64],
+    cell_ts: i64,
+}
+
+impl WriteOrder<'_> {
+    /// Collect `rows`' distinct timestamps into `scratch`, ascending.
+    fn collect(rows: &[Arc<ferrosa_sstable::types::Row>], scratch: &mut Vec<i64>) {
+        scratch.clear();
+        scratch.extend(rows.iter().flat_map(|row| row_timestamps(row)));
+        scratch.sort_unstable();
+        scratch.dedup();
+    }
+
+    /// The agreed-time stamp for `original`, one of the collected timestamps.
+    fn stamp(&self, original: i64) -> i64 {
+        let rank = self.distinct.partition_point(|&ts| ts < original);
+        debug_assert!(
+            self.distinct.get(rank) == Some(&original),
+            "every restamped timestamp was collected from the same rows"
+        );
+        let below = self.distinct.len().saturating_sub(1).saturating_sub(rank);
+        self.cell_ts
+            .saturating_sub(i64::try_from(below).unwrap_or(i64::MAX))
+    }
+}
+
+/// Move every conflict-resolution timestamp carried by `row` to the agreed
+/// time, keeping their order (see [`WriteOrder`]).
 ///
 /// Touches only the last-write-wins timestamps (live + tombstone cell stamps,
 /// primary-key liveness, row deletion marker) — never `ttl` or
 /// `local_deletion_time`, which encode TTL/expiry semantics that are
 /// independent of write ordering and must survive unchanged.
-fn restamp_row(row: &mut ferrosa_sstable::types::Row, cell_ts: i64) {
+fn restamp_row(row: &mut ferrosa_sstable::types::Row, order: &WriteOrder<'_>) {
     for (_, cell) in &mut row.cells {
-        cell.timestamp = cell_ts;
+        cell.timestamp = order.stamp(cell.timestamp);
     }
     if row.primary_key_liveness.has_timestamp() {
-        row.primary_key_liveness.timestamp = cell_ts;
+        row.primary_key_liveness.timestamp = order.stamp(row.primary_key_liveness.timestamp);
     }
     if !row.deletion.is_live() {
-        row.deletion.marked_for_delete_at = cell_ts;
+        row.deletion.marked_for_delete_at = order.stamp(row.deletion.marked_for_delete_at);
     }
 }
 
@@ -1154,6 +1213,9 @@ impl ferrosa_storage::write_set_stage::WriteSetSource for AccordWriteSet<'_, '_>
         &self,
         visit: &mut dyn FnMut(&Mutation) -> ferrosa_common::Result<()>,
     ) -> ferrosa_common::Result<()> {
+        // One partition's distinct timestamps, reused across partitions: bounded
+        // by the largest partition's timestamp count, never the write-set's.
+        let mut distinct: Vec<i64> = Vec::new();
         for &index in self.survivors {
             let view = &self.mutations[index];
             // Decode + rebind exactly as the materializing path did, but for ONE
@@ -1177,12 +1239,18 @@ impl ferrosa_storage::write_set_stage::WriteSetSource for AccordWriteSet<'_, '_>
             let keyspace = decoded.keyspace;
             let table = decoded.table;
             let key = decoded.key;
+            let rows = std::mem::take(&mut decoded.rows);
+            WriteOrder::collect(&rows, &mut distinct);
+            let order = WriteOrder {
+                distinct: &distinct,
+                cell_ts,
+            };
             // ONE op per row, the shape `BatchOp::Write` lowered to, so the
             // commit-log framing (one entry per row) stays byte-identical to the
             // path this replaces.
-            for mut row in std::mem::take(&mut decoded.rows) {
+            for mut row in rows {
                 // Freshly decoded, so this is the only handle: no copy.
-                restamp_row(Arc::make_mut(&mut row), cell_ts);
+                restamp_row(Arc::make_mut(&mut row), &order);
                 let op = Mutation::new(
                     keyspace.clone(),
                     table.clone(),
@@ -3345,6 +3413,93 @@ mod engine_applier_tests {
             Some(200),
             "persisted cell timestamp must be the Accord-agreed t, not wall clock"
         );
+    }
+
+    /// Restamp `rows` the way the apply path does, returning them.
+    fn restamped(rows: Vec<Row>, cell_ts: i64) -> Vec<Row> {
+        let rows: Vec<Arc<Row>> = rows.into_iter().map(Arc::new).collect();
+        let mut distinct = Vec::new();
+        WriteOrder::collect(&rows, &mut distinct);
+        let order = WriteOrder {
+            distinct: &distinct,
+            cell_ts,
+        };
+        rows.into_iter()
+            .map(|mut row| {
+                restamp_row(Arc::make_mut(&mut row), &order);
+                Arc::unwrap_or_clone(row)
+            })
+            .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // t_caa4846c: a write's own timestamps keep their order at the agreed time.
+    //
+    // A whole-value collection write is a collection tombstone one microsecond
+    // below its elements. Flattening both to the agreed stamp tied them, and a
+    // tie goes to the tombstone, so the committed collection read back empty.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn restamp_keeps_a_collection_tombstone_below_its_elements() {
+        let row = Row {
+            clustering: vec![],
+            cells: vec![
+                (2, CellValue::tombstone(99, 1_700_000_000)),
+                (2, CellValue::live(b"elem".to_vec(), 100)),
+                (3, CellValue::live(b"scalar".to_vec(), 100)),
+            ],
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: LivenessInfo::with_timestamp(100),
+        };
+        let row = &restamped(vec![row], 777)[0];
+        let stamps: Vec<i64> = row.cells.iter().map(|(_, c)| c.timestamp).collect();
+        assert_eq!(
+            stamps,
+            vec![776, 777, 777],
+            "the tombstone stays one below its elements; the elements take the agreed stamp"
+        );
+        assert_eq!(row.primary_key_liveness.timestamp, 777);
+        assert_eq!(
+            row.cells[0].1.local_deletion_time, 1_700_000_000,
+            "expiry is not a write-order stamp and is left alone"
+        );
+    }
+
+    /// Two statements' rows on one partition, joined into one mutation, keep
+    /// the statements' order: a row DELETE then an INSERT leaves the INSERT
+    /// above the deletion, and a single-stamp write maps wholly to `cell_ts`.
+    #[test]
+    fn restamp_keeps_statement_order_across_the_rows_of_one_mutation() {
+        let delete = Row {
+            clustering: vec![0, 1],
+            cells: vec![],
+            deletion: DeletionTime::new(1_000, 1_700_000_000),
+            primary_key_liveness: LivenessInfo::NONE,
+        };
+        let insert = Row {
+            clustering: vec![0, 1],
+            cells: vec![(1, CellValue::live(b"v".to_vec(), 1_002))],
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: LivenessInfo::with_timestamp(1_002),
+        };
+        let rows = restamped(vec![delete, insert], 500);
+        assert_eq!(rows[0].deletion.marked_for_delete_at, 499);
+        assert_eq!(rows[1].primary_key_liveness.timestamp, 500);
+        assert_eq!(rows[1].cells[0].1.timestamp, 500);
+        assert!(
+            rows[1].is_visible_at(0),
+            "the INSERT staged after the DELETE outlives it"
+        );
+
+        let single = Row {
+            clustering: vec![],
+            cells: vec![(0, CellValue::live(b"x".to_vec(), 42))],
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: LivenessInfo::with_timestamp(42),
+        };
+        let single = &restamped(vec![single], 9_000)[0];
+        assert_eq!(single.cells[0].1.timestamp, 9_000);
+        assert_eq!(single.primary_key_liveness.timestamp, 9_000);
     }
 
     // -----------------------------------------------------------------------

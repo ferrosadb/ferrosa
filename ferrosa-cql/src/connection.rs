@@ -818,6 +818,7 @@ pub(crate) async fn handle_connection<S>(
                                         &body,
                                         peer_addr,
                                         proto_version,
+                                        &conn_txn_for_handler,
                                     )
                                     .await
                                 }
@@ -1499,6 +1500,7 @@ async fn handle_frame(
                     &frame.body,
                     peer,
                     frame.header.version,
+                    conn_txn,
                 )
                 .await
             }
@@ -2243,6 +2245,7 @@ async fn handle_execute(
     body: &Bytes,
     peer: SocketAddr,
     protocol_version: u8,
+    conn_txn: &ConnTxnShim,
 ) -> HandleResult {
     // Parse the prepared ID: [short id_len][bytes id]
     if body.len() < 2 {
@@ -2314,7 +2317,11 @@ async fn handle_execute(
         paging,
     );
 
-    if let Some(bound_terms) = bound_terms.as_ref() {
+    // The borrowed fast paths route straight to storage, so they are offered
+    // only when no compat-shim transaction is open on this connection: a bare
+    // prepared INSERT inside `BEGIN ... COMMIT` must stage, not apply. QUERY's
+    // param-cache fast path has the same guard.
+    if let (Some(bound_terms), false) = (bound_terms.as_ref(), conn_txn.active()) {
         let fast_result = match &plan.statement {
             Statement::Select(select) => {
                 crate::router::route_prepared_select_fast_cached(
@@ -2351,6 +2358,35 @@ async fn handle_execute(
         Ok(stmt) => stmt,
         Err(error) => return HandleResult::Reply(Opcode::Error, error.encode_body()),
     };
+
+    // A prepared plan is routed exactly as the same text sent by QUERY:
+    // transaction control and `... IN TRANSACTION <id>` go to
+    // `route_transactional` first. EXECUTE used to call `route` directly, so a
+    // scoped statement was refused there as an internal error and a prepared
+    // COMMIT/BEGIN answered a bare void without committing or opening anything
+    // (t_3560e6bf).
+    let txn_result = if conn_txn.active() || is_txn_control_stmt(&stmt) {
+        let mut shim = conn_txn.lock().await;
+        let result = crate::router::route_transactional(
+            state,
+            &ctx,
+            &stmt,
+            &mut shim,
+            std::time::Instant::now(),
+        )
+        .await;
+        conn_txn.refresh(&shim);
+        result
+    } else {
+        None
+    };
+    if let Some(result) = txn_result {
+        return match result {
+            Ok(RouteResult::Result(body)) => HandleResult::Reply(Opcode::Result, body),
+            Ok(_) => HandleResult::Reply(Opcode::Result, crate::result::encode_void()),
+            Err(e) => HandleResult::Reply(Opcode::Error, e.encode_body()),
+        };
+    }
 
     match crate::router::route(state, &ctx, stmt).await {
         Ok(RouteResult::Result(body)) => HandleResult::Reply(Opcode::Result, body),
@@ -2621,6 +2657,22 @@ type ColumnSpec = Vec<(String, CqlType)>;
 /// Returns `(bound_columns, result_columns)` as ordered lists of
 /// `(column_name, CqlType)`. Falls back to empty vectors if schema
 /// lookup fails (the statement might target a table that doesn't exist yet).
+/// The statement a `... IN TRANSACTION <id>` wrapper scopes, or `stmt` itself.
+///
+/// Bind metadata, marker counts, value substitution and table resolution all
+/// describe the SELECT/DML the client wrote; the wrapper only says which
+/// transaction it joins. Every bind helper reads through this so the wrapper
+/// cannot hide the inner statement's markers (t_3560e6bf: PREPARE of
+/// `... WHERE k = ? IN TRANSACTION <id>` reported 0 markers, and its values
+/// were never bound). The parser wraps only SELECT/INSERT/UPDATE/DELETE and
+/// never nests the wrapper, so one level is the whole depth.
+fn transaction_scoped_inner(stmt: &Statement) -> &Statement {
+    match stmt {
+        Statement::InTransaction { inner, .. } => inner,
+        other => other,
+    }
+}
+
 pub(crate) fn analyze_prepared_columns(
     stmt: &Statement,
     table_ks: &str,
@@ -2648,7 +2700,7 @@ pub(crate) fn analyze_prepared_columns(
 
     let mut bound_columns = Vec::new();
 
-    match stmt {
+    match transaction_scoped_inner(stmt) {
         Statement::Select(s) => {
             // Bind markers in SELECT clauses, preserving statement bind order:
             // WHERE predicates first, then ANN vector term, then LIMIT.
@@ -2977,7 +3029,7 @@ fn system_schema_column_specs(table_ks: &str, table_name: &str) -> Vec<(String, 
 /// the driver retries on a different node where the schema is current.
 fn count_bind_markers(stmt: &Statement) -> usize {
     let is_bind = |t: &Term| matches!(t, Term::BindMarker(_));
-    match stmt {
+    match transaction_scoped_inner(stmt) {
         Statement::Select(s) => {
             let where_count = s
                 .where_clauses
@@ -3290,7 +3342,11 @@ pub(crate) fn substitute_bound_terms(
     let mut statement =
         substitute_in_statement(&plan.statement, bound_terms, &mut substitution_idx);
 
-    if let Statement::Select(select) = &mut statement {
+    let target = match &mut statement {
+        Statement::InTransaction { inner, .. } => inner.as_mut(),
+        other => other,
+    };
+    if let Statement::Select(select) = target {
         // SELECT marker order is WHERE, ANN OF, LIMIT. This must remain aligned
         // with count_bind_markers() and analyze_prepared_columns(). The generic
         // path previously stopped after WHERE, so a range predicate declined
@@ -3669,6 +3725,12 @@ pub(crate) fn substitute_in_statement(
             }
             Statement::Delete(d)
         }
+        // The wrapper carries no markers of its own (the id is a literal), so
+        // the values bind into the scoped statement in its own marker order.
+        Statement::InTransaction { txn_id, inner } => Statement::InTransaction {
+            txn_id: txn_id.clone(),
+            inner: Box::new(substitute_in_statement(inner, terms, idx)),
+        },
         // For other statement types, return as-is.
         other => other.clone(),
     }
@@ -3719,7 +3781,7 @@ fn extract_keyspace_table(
     use crate::ast::Statement;
     let default_ks = current_keyspace.clone().unwrap_or_default();
 
-    match stmt {
+    match transaction_scoped_inner(stmt) {
         Statement::Select(s) => (
             s.keyspace.clone().unwrap_or_else(|| default_ks.clone()),
             s.table.clone(),
@@ -4194,6 +4256,7 @@ mod tests {
             &body.freeze(),
             "127.0.0.1:9042".parse().unwrap(),
             5,
+            &ConnTxnShim::from_env(),
         )
         .await;
 

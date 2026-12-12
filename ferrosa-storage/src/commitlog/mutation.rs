@@ -161,6 +161,14 @@ pub enum MutationError {
         /// The number of rows offered.
         rows: usize,
     },
+    /// Two serialized mutations offered to
+    /// [`Mutation::concat_serialized_partition`] name different partitions.
+    PartitionMismatch {
+        /// Which header field differed.
+        field: &'static str,
+    },
+    /// [`Mutation::concat_serialized_partition`] was given no mutations.
+    NothingToJoin,
 }
 
 impl std::fmt::Display for MutationError {
@@ -187,6 +195,11 @@ impl std::fmt::Display for MutationError {
                 "{rows} rows do not fit one mutation (row_count is a u16, max {})",
                 u16::MAX
             ),
+            MutationError::PartitionMismatch { field } => write!(
+                f,
+                "cannot join two mutations of different partitions: their {field} differs"
+            ),
+            MutationError::NothingToJoin => write!(f, "no mutations to join"),
         }
     }
 }
@@ -385,6 +398,47 @@ fn row_size(row: &Row) -> usize {
     size
 }
 
+/// The header of a serialized mutation, read without decoding its rows.
+struct SerializedHeader<'a> {
+    keyspace: &'a [u8],
+    table: &'a [u8],
+    key: &'a [u8],
+    token: i64,
+    /// Offset of the `timestamp:i64` field; `row_count:u16` follows it.
+    timestamp_at: usize,
+    timestamp: i64,
+    row_count: u16,
+    /// Offset of the first row.
+    rows_at: usize,
+}
+
+impl<'a> SerializedHeader<'a> {
+    fn read(buf: &'a [u8]) -> Result<Self> {
+        let mut r = ReadCursor::new(buf);
+        r.read_bytes(16, "mutation_id")?;
+        let len = r.read_u16("keyspace")? as usize;
+        let keyspace = r.read_bytes(len, "keyspace")?;
+        let len = r.read_u16("table")? as usize;
+        let table = r.read_bytes(len, "table")?;
+        let len = r.read_u16("key")? as usize;
+        let key = r.read_bytes(len, "key")?;
+        let token = r.read_i64("token")?;
+        let timestamp_at = r.pos;
+        let timestamp = r.read_i64("timestamp")?;
+        let row_count = r.read_u16("row_count")?;
+        Ok(Self {
+            keyspace,
+            table,
+            key,
+            token,
+            timestamp_at,
+            timestamp,
+            row_count,
+            rows_at: r.pos,
+        })
+    }
+}
+
 impl Mutation {
     /// Computes the exact serialized byte count for this mutation.
     ///
@@ -410,6 +464,61 @@ impl Mutation {
             size += row_size(row);
         }
         size
+    }
+
+    /// Join serialized mutations of ONE partition into one: the first part's
+    /// header, then every part's rows in order, with the latest of their
+    /// timestamps. The rows are copied as bytes and never decoded, so nothing a
+    /// decode strips (the transient list-path rebind flag) is lost.
+    ///
+    /// A CQL transaction stages one mutation per statement. Statements on one
+    /// partition must reach the applier as ONE mutation, so the applier sees
+    /// every timestamp they wrote together and keeps their order when it moves
+    /// them to the agreed time (t_caa4846c).
+    ///
+    /// # Errors
+    ///
+    /// No parts, a truncated header, parts of different partitions (refused
+    /// by the differing field, `table` first), or more rows than
+    /// `row_count:u16` holds.
+    pub fn concat_serialized_partition(parts: &[&[u8]]) -> Result<Vec<u8>> {
+        let Some((head, rest)) = parts.split_first() else {
+            return Err(MutationError::NothingToJoin);
+        };
+        let first = SerializedHeader::read(head)?;
+        let mut rows = usize::from(first.row_count);
+        let mut timestamp = first.timestamp;
+        let mut size = head.len();
+        let mut tails = Vec::with_capacity(rest.len());
+        for part in rest {
+            let next = SerializedHeader::read(part)?;
+            let field = if first.keyspace != next.keyspace {
+                Some("keyspace")
+            } else if first.table != next.table {
+                Some("table")
+            } else if first.key != next.key || first.token != next.token {
+                Some("partition key")
+            } else {
+                None
+            };
+            if let Some(field) = field {
+                return Err(MutationError::PartitionMismatch { field });
+            }
+            rows += usize::from(next.row_count);
+            timestamp = timestamp.max(next.timestamp);
+            size += part.len() - next.rows_at;
+            tails.push(&part[next.rows_at..]);
+        }
+        let row_count = u16::try_from(rows).map_err(|_| MutationError::TooManyRows { rows })?;
+        let mut out = Vec::with_capacity(size);
+        out.extend_from_slice(&head[..first.timestamp_at]);
+        out.extend_from_slice(&timestamp.to_be_bytes());
+        out.extend_from_slice(&row_count.to_be_bytes());
+        out.extend_from_slice(&head[first.rows_at..]);
+        for tail in tails {
+            out.extend_from_slice(tail);
+        }
+        Ok(out)
     }
 
     /// Computes the serialized size for a single-row mutation without first
@@ -1718,6 +1827,124 @@ mod tests {
             "the id must occupy bytes 0..16 and nowhere else"
         );
         assert_ne!(fresh[..16], buf[..16]);
+    }
+
+    fn one_row_mutation(
+        table: &str,
+        key: &[u8],
+        ck: u8,
+        cells: Vec<(u16, CellValue)>,
+        ts: i64,
+    ) -> Vec<u8> {
+        let m = Mutation::new(
+            "ks".to_string(),
+            table.to_string(),
+            DecoratedKey::new(PartitionKey::new(key.to_vec())),
+            vec![Arc::new(Row {
+                clustering: vec![0, 0, 0, ck],
+                cells,
+                deletion: DeletionTime::LIVE,
+                primary_key_liveness: LivenessInfo::with_timestamp(ts),
+            })],
+            ts,
+        );
+        encode(&m)
+    }
+
+    /// Two statements' mutations of one partition join into one: every row of
+    /// both, in order, with the later timestamp; nothing else changes.
+    #[test]
+    fn concat_serialized_partition_keeps_both_rows_in_order() {
+        let first = one_row_mutation(
+            "t",
+            b"k",
+            1,
+            vec![(0, CellValue::live(b"a".to_vec(), 10))],
+            10,
+        );
+        let next = one_row_mutation(
+            "t",
+            b"k",
+            2,
+            vec![(0, CellValue::live(b"b".to_vec(), 12))],
+            12,
+        );
+
+        let joined =
+            Mutation::concat_serialized_partition(&[&first, &next]).expect("one partition");
+        let m = Mutation::deserialize_from(&joined).expect("the join decodes");
+
+        assert_eq!(
+            m.mutation_id,
+            first[..16],
+            "the first mutation's id is kept"
+        );
+        assert_eq!((m.keyspace.as_str(), m.table.as_str()), ("ks", "t"));
+        assert_eq!(m.key.key.as_bytes(), b"k");
+        assert_eq!(m.timestamp, 12, "the later of the two timestamps");
+        assert_eq!(m.rows.len(), 2);
+        assert_eq!(m.rows[0].clustering, vec![0, 0, 0, 1]);
+        assert_eq!(m.rows[0].cells[0].1.value.as_deref(), Some(b"a".as_slice()));
+        assert_eq!(m.rows[1].clustering, vec![0, 0, 0, 2]);
+        assert_eq!(m.rows[1].cells[0].1.value.as_deref(), Some(b"b".as_slice()));
+        assert_eq!(m.rows[1].cells[0].1.timestamp, 12);
+    }
+
+    /// The rows are copied as bytes, so a list-append cell's transient rebind
+    /// flag survives the join: the apply-path decode still rebinds its path.
+    #[test]
+    fn concat_serialized_partition_keeps_the_list_rebind_flag() {
+        let mut cell = CellValue::live(b"x".to_vec(), 20);
+        cell.path = Some(vec![0x11; 16]);
+        let flagged = 3 | CELL_REBIND_LIST_PATH_FLAG;
+        let first = one_row_mutation(
+            "t",
+            b"k",
+            1,
+            vec![(0, CellValue::live(b"a".to_vec(), 10))],
+            10,
+        );
+        let next = one_row_mutation("t", b"k", 1, vec![(flagged, cell)], 20);
+
+        let joined =
+            Mutation::concat_serialized_partition(&[&first, &next]).expect("one partition");
+        let t = AccordTimestamp::synthetic(5_000_000);
+        let rebound = Mutation::deserialize_from_rebinding_list_paths(&joined, t).expect("decodes");
+        let plain = Mutation::deserialize_from(&joined).expect("decodes");
+
+        assert_eq!(
+            rebound.rows[1].cells[0].0, 3,
+            "the flag is stripped at decode"
+        );
+        assert_ne!(
+            rebound.rows[1].cells[0].1.path, plain.rows[1].cells[0].1.path,
+            "the flagged cell's path was rebound to the agreed time"
+        );
+        assert_eq!(plain.rows[1].cells[0].1.path, Some(vec![0x11; 16]));
+    }
+
+    /// Two different partitions are never joined: each differing header field
+    /// is refused by name, and so are no parts at all.
+    #[test]
+    fn concat_serialized_partition_refuses_two_partitions() {
+        let base = one_row_mutation("t", b"k", 1, vec![], 10);
+        for (other, field) in [
+            (one_row_mutation("u", b"k", 1, vec![], 10), "table"),
+            (one_row_mutation("t", b"j", 1, vec![], 10), "partition key"),
+        ] {
+            assert_eq!(
+                Mutation::concat_serialized_partition(&[&base, &other]),
+                Err(MutationError::PartitionMismatch { field })
+            );
+        }
+        assert!(matches!(
+            Mutation::concat_serialized_partition(&[&base, &base[..10]]),
+            Err(MutationError::Truncated { .. })
+        ));
+        assert_eq!(
+            Mutation::concat_serialized_partition(&[]),
+            Err(MutationError::NothingToJoin)
+        );
     }
 }
 
