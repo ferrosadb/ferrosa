@@ -10563,6 +10563,7 @@ pub async fn route_prepared_insert_fast_taking(
             .tables
             .get(&(ks.to_string(), s.table.clone()))
             .ok_or_else(|| CqlError::Invalid(format!("table {}.{} not found", ks, s.table)))?;
+        refuse_insert_into_counter_table(table_meta)?;
 
         let mut pk_vals: Vec<(i32, CqlValue)> = Vec::new();
         let mut ck_vals: Vec<(i32, CqlValue)> = Vec::new();
@@ -10803,6 +10804,7 @@ async fn route_insert(
         .tables
         .get(&(ks.to_string(), s.table.clone()))
         .ok_or_else(|| CqlError::Invalid(format!("table {}.{} not found", ks, s.table)))?;
+    refuse_insert_into_counter_table(table_meta)?;
 
     // Convert terms to CqlValues using target column types
     let mut pk_vals: Vec<(i32, CqlValue)> = Vec::new();
@@ -12231,6 +12233,7 @@ fn materialize_insert(
         .tables
         .get(&(ks.to_string(), s.table.clone()))
         .ok_or_else(|| CqlError::Invalid(format!("table {}.{} not found", ks, s.table)))?;
+    refuse_insert_into_counter_table(table_meta)?;
 
     let timestamp = using_timestamp_as_i64(&s.using_timestamp)?.unwrap_or(batch_timestamp);
 
@@ -13071,6 +13074,55 @@ pub async fn fnf_unreadable_nodes(state: &SharedState) -> Option<String> {
     fnf_unreadable_by(&seen)
 }
 
+/// The refusal Cassandra gives an INSERT on a counter table (t_09812803).
+const COUNTER_INSERT_REFUSED: &str =
+    "INSERT statements are not allowed on counter tables, use UPDATE instead";
+
+fn column_is_counter(column: &ColumnMetadata) -> bool {
+    matches!(
+        bridge::parse_cql_type(&column.column_type),
+        Ok(CqlType::Counter)
+    )
+}
+
+/// Refuse an INSERT into a counter table, as Cassandra does (t_09812803).
+///
+/// A counter changes only by `UPDATE ... SET c = c + n`; an INSERT has no
+/// delta semantics, and ferrosa used to store it as one more counted row.
+/// Every INSERT path checks this: `route_insert`, the prepared fast path
+/// `route_prepared_insert_fast`, and `materialize_insert` for BATCH.
+fn refuse_insert_into_counter_table(table: &TableMetadata) -> Result<(), CqlError> {
+    if table.columns.values().any(column_is_counter) {
+        return Err(CqlError::Invalid(COUNTER_INSERT_REFUSED.to_string()));
+    }
+    Ok(())
+}
+
+/// Cassandra's counter-table shape rules for CREATE TABLE (t_09812803): a
+/// key column cannot be a counter, and when one non-key column is a counter
+/// every non-key column must be.
+fn validate_counter_columns(columns: &IndexMap<String, ColumnMetadata>) -> Result<(), CqlError> {
+    if let Some(key) = columns.values().find(|c| {
+        matches!(c.kind, ColumnKind::PartitionKey | ColumnKind::Clustering) && column_is_counter(c)
+    }) {
+        return Err(CqlError::Invalid(format!(
+            "counter type is not supported for PRIMARY KEY column '{}'",
+            key.name
+        )));
+    }
+    let non_key: Vec<&ColumnMetadata> = columns
+        .values()
+        .filter(|c| matches!(c.kind, ColumnKind::Regular | ColumnKind::Static))
+        .collect();
+    let counters = non_key.iter().filter(|c| column_is_counter(c)).count();
+    if counters > 0 && counters < non_key.len() {
+        return Err(CqlError::Invalid(
+            "Cannot mix counter and non counter columns in the same table".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn route_create_table(
     state: &SharedState,
     ctx: &RequestContext<'_>,
@@ -13144,6 +13196,7 @@ async fn route_create_table(
             },
         );
     }
+    validate_counter_columns(&columns)?;
 
     let table_meta = TableMetadata {
         keyspace: ks.to_string(),

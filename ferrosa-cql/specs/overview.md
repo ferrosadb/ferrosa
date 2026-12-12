@@ -302,6 +302,11 @@ See [data-flow.md](data-flow.md) for the sequence diagrams.
   ROWS and PREPARED metadata by `router::builtin_aggregate_result_type`, and
   the value is encoded from that same table, so a driver can always decode by
   the metadata (FMEA CQL-34, t_c8e4a581).
+- **Counter tables.** A table with a counter column is a counter table: its
+  non-key columns must all be counters, no key column may be one
+  (`validate_counter_columns`, CREATE TABLE), and every INSERT path refuses it
+  (`refuse_insert_into_counter_table`); counters change only by UPDATE
+  (FMEA CQL-35, t_09812803).
 - Remaining v5-only features not yet complete are tracked in
   [roadmap.md](roadmap.md).
 
