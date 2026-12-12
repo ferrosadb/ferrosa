@@ -12048,23 +12048,16 @@ async fn route_delete(
         &state.schema,
     )?;
 
-    // Build delete column indices (empty = row-level delete).
-    // MapElement targets are treated as whole-column deletes for now —
-    // the storage layer tombstones the column, which is safe (if broader
-    // than strictly necessary).
-    let delete_columns: Vec<u16> = s
-        .columns
-        .iter()
-        .map(|target| {
-            let col_name = target.column_name();
-            table_meta.storage_column_index(col_name).ok_or_else(|| {
-                CqlError::Invalid(format!("column '{}' not found in storage schema", col_name))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
+    // No targets is a row tombstone; a `m[k]` target tombstones one element.
+    let row = build_delete_mutation(
+        table_meta,
+        ks,
+        &state.schema,
+        &s.columns,
+        &ck_values,
+        timestamp,
+    )?;
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
-    let row = bridge::build_delete_row(&delete_columns, &ck_values, timestamp);
     let table_id = TableId::new(ks, &s.table);
     let strategy = keyspace_strategy(&state.schema, ks);
 
@@ -12738,22 +12731,142 @@ fn materialize_delete(
         &state.schema,
     )?;
 
-    let delete_columns: Vec<u16> = s
-        .columns
-        .iter()
-        .map(|target| {
-            let col_name = target.column_name();
-            table_meta.storage_column_index(col_name).ok_or_else(|| {
-                CqlError::Invalid(format!("column '{}' not found in storage schema", col_name))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
+    let row = build_delete_mutation(
+        table_meta,
+        ks,
+        &state.schema,
+        &s.columns,
+        &ck_values,
+        timestamp,
+    )?;
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
-    let row = bridge::build_delete_row(&delete_columns, &ck_values, timestamp);
     let table_id = TableId::new(ks, &s.table);
 
     Ok((table_id, decorated_key, row, timestamp))
+}
+
+/// The storage row a DELETE writes (forge t_9f4fed77).
+///
+/// No targets is a row (or partition) tombstone. A whole-column target
+/// tombstones that column. A `m[k]` target on a non-frozen map writes one
+/// element tombstone at the key's cell path: the same cell `m = m - {k}`
+/// writes, so the other entries survive, across a flush too. It used to be
+/// mapped to a whole-column tombstone, which deleted every entry of the map.
+///
+/// The row carries no primary-key liveness either way, like a whole-column
+/// delete. (A row holding only cell tombstones is still returned by a SELECT;
+/// that read-path bug is t_f4c04ec6.)
+fn build_delete_mutation(
+    table_meta: &TableMetadata,
+    ks: &str,
+    schema: &Schema,
+    targets: &[DeleteTarget],
+    ck_values: &[CqlValue],
+    timestamp: i64,
+) -> Result<ferrosa_sstable::types::Row, CqlError> {
+    let mut whole_columns: Vec<u16> = Vec::with_capacity(targets.len());
+    let mut element_cells: Vec<(u16, ferrosa_common::CellValue)> = Vec::new();
+    for target in targets {
+        let col_name = target.column_name();
+        let col_idx = table_meta.storage_column_index(col_name).ok_or_else(|| {
+            CqlError::Invalid(format!("column '{}' not found in storage schema", col_name))
+        })?;
+        match target {
+            DeleteTarget::Column(_) => whole_columns.push(col_idx),
+            DeleteTarget::MapElement { column, key } => {
+                let cells = map_element_tombstones(table_meta, ks, schema, column, key, timestamp)?;
+                element_cells.extend(cells.into_iter().map(|c| (col_idx, c)));
+            }
+        }
+    }
+    if element_cells.is_empty() {
+        return Ok(bridge::build_delete_row(
+            &whole_columns,
+            ck_values,
+            timestamp,
+        ));
+    }
+    // An element-only delete must not become the row tombstone that
+    // `build_delete_row(&[])` means, so start from an empty live row.
+    let mut row = if whole_columns.is_empty() {
+        bridge::build_row(&[], ck_values, timestamp, None)
+    } else {
+        bridge::build_delete_row(&whole_columns, ck_values, timestamp)
+    };
+    row.deletion = ferrosa_sstable::types::DeletionTime::LIVE;
+    row.primary_key_liveness = ferrosa_sstable::types::LivenessInfo::NONE;
+    row.cells.extend(element_cells);
+    row.cells.sort_by_key(|(idx, _)| *idx);
+    debug_assert!(
+        row.cells.iter().all(|(_, c)| c.is_tombstone()),
+        "a DELETE row carries only tombstones"
+    );
+    Ok(row)
+}
+
+/// The element tombstone for `DELETE column[key]`, or a refusal naming why the
+/// column has no deletable element.
+fn map_element_tombstones(
+    table_meta: &TableMetadata,
+    ks: &str,
+    schema: &Schema,
+    column: &str,
+    key: &Term,
+    timestamp: i64,
+) -> Result<Vec<ferrosa_common::CellValue>, CqlError> {
+    let col_meta = table_meta
+        .columns
+        .get(column)
+        .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", column)))?;
+    let cql_type = resolve_col_type(&col_meta.column_type, ks, schema)?;
+    let frozen = !storage_column_is_multicell(table_meta, column);
+    match cql_type {
+        CqlType::Map(key_type, _) if !frozen => {
+            let key_value = bridge::term_to_cql_value(key, &key_type)?;
+            crate::collection_cells::build_collection_cells(
+                crate::collection_cells::CollectionOp::Sub,
+                &CqlValue::Set(vec![key_value]),
+                timestamp,
+            )
+            .map_err(|e| CqlError::ServerError(format!("map element delete: {}", e.reason)))
+        }
+        CqlType::Map(_, _) => Err(CqlError::Invalid(format!(
+            "cannot delete an element of frozen map column '{column}': a frozen value is \
+             replaced whole, so delete or overwrite the column instead"
+        ))),
+        CqlType::List(_) => Err(CqlError::Invalid(format!(
+            "deleting a list element by index (DELETE {column}[i]) is not supported yet; \
+             remove by value with UPDATE ... SET {column} = {column} - [v]"
+        ))),
+        CqlType::Ascii
+        | CqlType::Bigint
+        | CqlType::Blob
+        | CqlType::Boolean
+        | CqlType::Counter
+        | CqlType::Decimal
+        | CqlType::Double
+        | CqlType::Float
+        | CqlType::Int
+        | CqlType::Timestamp
+        | CqlType::Uuid
+        | CqlType::Varchar
+        | CqlType::Varint
+        | CqlType::Timeuuid
+        | CqlType::Inet
+        | CqlType::Date
+        | CqlType::Time
+        | CqlType::Smallint
+        | CqlType::Tinyint
+        | CqlType::Duration
+        | CqlType::Set(_)
+        | CqlType::Tuple(_)
+        | CqlType::Jsonb
+        | CqlType::Udt { .. }
+        | CqlType::Vector(_, _) => Err(CqlError::Invalid(format!(
+            "column '{column}' is not a map or list: an element delete ({column}[...]) \
+             applies only to a map"
+        ))),
+    }
 }
 
 // ── DDL: path selection ──────────────────────────────────────────────────

@@ -225,6 +225,12 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   Map element assignments (`map[key] = value`) are emitted as complex cells
   whose path is the encoded key and whose value is the encoded map value. They
   therefore compose safely with whole-map inserts and later key removals.
+  `DELETE m[key]` writes the matching element tombstone at that path (the same
+  cell `m = m - {key}` writes), so the other entries survive, before and after
+  a flush (`router::build_delete_mutation`, t_9f4fed77). A prepared `DELETE
+  m[?]` binds the key first, as `key(m)`. An element delete on a frozen map
+  and a list delete by index (`DELETE l[i]`, t_fa0c1930) are refused by name
+  and change nothing.
   **Timestamp bounds validation (Bug C, t_a0f922a3)**: `validate_timestamp_ms`
   rejects any `timestamp` cell outside `[TIMESTAMP_MIN_MS, TIMESTAMP_MAX_MS]`
   (the `ferrosa_common::temporal` calendar range, years -262143..=262142, which

@@ -29,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, Instrument, Level, Span};
 
 use crate::ast::{
-    AggregateKind, Assignment, IfCondition, InsertStatement, Limit, SelectColumn, SelectStatement,
-    Statement, Term, UpdateStatement, WhereClause,
+    AggregateKind, Assignment, DeleteTarget, IfCondition, InsertStatement, Limit, SelectColumn,
+    SelectStatement, Statement, Term, UpdateStatement, WhereClause,
 };
 use crate::auth::{
     encode_auth_success, encode_authenticate_response, parse_sasl_plain, MAX_AUTH_ATTEMPTS,
@@ -2879,7 +2879,19 @@ pub(crate) fn analyze_prepared_columns(
             }
         }
         Statement::Delete(d) => {
-            // DELETE syntactic order: USING TIMESTAMP, then WHERE, then IF.
+            // DELETE syntactic order: selection (`m[?]`), USING TIMESTAMP,
+            // then WHERE, then IF.
+            for target in &d.columns {
+                if let DeleteTarget::MapElement {
+                    column,
+                    key: Term::BindMarker(_),
+                } = target
+                {
+                    if let Some(cql_type) = resolve(column) {
+                        bound_columns.push(delete_element_bind_spec(column, cql_type));
+                    }
+                }
+            }
             if matches!(d.using_timestamp, Some(Term::BindMarker(_))) {
                 bound_columns.push(("[timestamp]".into(), CqlType::Bigint));
             }
@@ -3105,6 +3117,18 @@ fn system_schema_column_specs(table_ks: &str, table_name: &str) -> Vec<(String, 
 ///
 /// When the counts diverge, `handle_prepare` returns an `Invalid` error so
 /// the driver retries on a different node where the schema is current.
+/// The bound-column spec of a `DELETE column[?]` selection marker: the map's
+/// key type, or an `int` index for a list. Any other column type is refused at
+/// execution (`router::map_element_tombstones`); its spec is the column itself
+/// so the marker count and the specs stay equal (t_9f4fed77).
+fn delete_element_bind_spec(column: &str, cql_type: CqlType) -> (String, CqlType) {
+    match cql_type {
+        CqlType::Map(key, _) => (format!("key({column})"), *key),
+        CqlType::List(_) => (format!("idx({column})"), CqlType::Int),
+        other => (column.to_string(), other),
+    }
+}
+
 fn count_bind_markers(stmt: &Statement) -> usize {
     let is_bind = |t: &Term| matches!(t, Term::BindMarker(_));
     match transaction_scoped_inner(stmt) {
@@ -3168,7 +3192,13 @@ fn count_bind_markers(stmt: &Statement) -> usize {
             ts + ttl + set_count + where_count + if_count
         }
         Statement::Delete(d) => {
-            // DELETE syntactic order: USING TIMESTAMP, then WHERE, then IF.
+            // DELETE syntactic order: selection (`m[?]`), USING TIMESTAMP,
+            // then WHERE, then IF.
+            let selection = d
+                .columns
+                .iter()
+                .filter(|t| matches!(t, DeleteTarget::MapElement { key, .. } if is_bind(key)))
+                .count();
             let ts = d
                 .using_timestamp
                 .as_ref()
@@ -3180,7 +3210,7 @@ fn count_bind_markers(stmt: &Statement) -> usize {
                 .filter(|wc| is_bind(&wc.value))
                 .count();
             let if_count = d.if_conditions.iter().filter(|c| is_bind(&c.value)).count();
-            ts + where_count + if_count
+            selection + ts + where_count + if_count
         }
         _ => 0,
     }
@@ -3915,7 +3945,14 @@ pub(crate) fn substitute_in_statement(
         }
         Statement::Delete(d) => {
             let mut d = d.clone();
-            // DELETE syntactic order: USING TIMESTAMP, then WHERE, then IF.
+            // DELETE syntactic order: selection (`m[?]`), USING TIMESTAMP,
+            // then WHERE, then IF. Must match `count_bind_markers` and
+            // `analyze_prepared_columns` (t_9f4fed77).
+            for target in &mut d.columns {
+                if let DeleteTarget::MapElement { key, .. } = target {
+                    substitute_in_term(key, terms, idx);
+                }
+            }
             if let Some(t) = d.using_timestamp.as_mut() {
                 substitute_in_term(t, terms, idx);
             }
