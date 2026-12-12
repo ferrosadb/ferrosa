@@ -200,12 +200,14 @@ impl<R: RowSource> MutationParts<'_, R> {
     }
 }
 
-/// [`MutationParts::size`] for a whole mutation. Public for benchmarks.
+/// Sizes a whole mutation as a v2 entry, refusing it before anything is
+/// allocated if it cannot be logged. Public for benchmarks.
 pub fn encoded_size(m: &Mutation, table: u32, base_ts: i64) -> Result<EntrySize, V2EncodeError> {
     MutationParts::of(m).size(table, base_ts)
 }
 
-/// [`MutationParts::encode`] for a whole mutation. Public for benchmarks.
+/// Encodes a whole mutation into `out`, which must be exactly the length
+/// [`encoded_size`] returned. Public for benchmarks.
 pub fn encode_into(
     out: &mut [u8],
     size: EntrySize,
