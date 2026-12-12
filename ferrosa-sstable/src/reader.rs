@@ -912,6 +912,31 @@ struct ScanBuffers {
     index: Option<usize>,
     input: Vec<u8>,
     output: Vec<u8>,
+    /// The verified chunk held before `output`, with its index. A merge reads
+    /// a row's metadata one read ahead of its values: when the metadata ends
+    /// in the next chunk, the value is back in this one. Keeping it means the
+    /// step back costs neither a second fetch from the device (the read-ahead
+    /// window has usually moved on) nor a second decompression.
+    previous_index: Option<usize>,
+    previous: Vec<u8>,
+}
+
+impl ScanBuffers {
+    /// Make the held previous chunk current again, if it is chunk `index`.
+    fn step_back_to(&mut self, index: usize) -> bool {
+        if self.previous_index != Some(index) {
+            return false;
+        }
+        std::mem::swap(&mut self.output, &mut self.previous);
+        self.previous_index = self.index.replace(index);
+        true
+    }
+
+    /// Keep the current chunk as the previous one before `output` is reloaded.
+    fn retire_current(&mut self) {
+        std::mem::swap(&mut self.output, &mut self.previous);
+        self.previous_index = self.index.take();
+    }
 }
 
 struct ScanChunkRead<'a, R>(&'a R, bool);
@@ -969,12 +994,14 @@ impl<R: ReadAt> ReadAt for ScanData<'_, R> {
         while copied < available {
             let pos = offset + copied as u64;
             let index = (pos / chunk_size as u64) as usize;
-            if buffers.index != Some(index) {
+            if buffers.index != Some(index) && !buffers.step_back_to(index) {
                 let sparse = buffers
                     .index
                     .is_some_and(|previous| previous.checked_add(1) != Some(index));
                 let source = ScanChunkRead(self.data, sparse);
-                buffers.index = None;
+                // On an error below neither slot claims a chunk it does not hold:
+                // `index` stays `None` and `output` is never served.
+                buffers.retire_current();
                 if let Some(ci) = self.compression {
                     let ScanBuffers { input, output, .. } = &mut *buffers;
                     read_compressed_chunk_into(&source, ci, self.file_len, index, input, output)?;
@@ -2010,6 +2037,12 @@ impl<R: ReadAt> SSTableReader<R> {
     /// Returns a reference to the compression info, if present.
     pub fn compression_info(&self) -> Option<&CompressionInfo> {
         self.compression_info.as_ref()
+    }
+
+    /// The `Data.db` source this reader was opened over, for a caller that
+    /// needs its I/O accounting. Reads go through the reader, not through this.
+    pub fn data_source_file(&self) -> &R {
+        &self.data
     }
 
     /// Returns the length of the Data.db file (or buffer) in bytes.

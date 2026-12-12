@@ -201,6 +201,9 @@ struct Snapshot {
     passes_compaction_verify: u64,
     direct_read: u64,
     direct_write: u64,
+    scan_window: u64,
+    scan_sparse: u64,
+    scan_discarded: u64,
 }
 
 fn snapshot() -> Snapshot {
@@ -231,8 +234,13 @@ fn snapshot() -> Snapshot {
         passes_compaction_verify: labelled(&storage, READ_PASSES, "purpose=\"compaction_verify\""),
         direct_read: ferrosa_sstable::direct::direct_read_bytes_total(),
         direct_write: ferrosa_sstable::direct::direct_write_bytes_total(),
+        scan_window: labelled(&storage, SCAN_FETCH, "cause=\"window\""),
+        scan_sparse: labelled(&storage, SCAN_FETCH, "cause=\"sparse\""),
+        scan_discarded: labelled(&storage, SCAN_FETCH, "cause=\"discarded_prefetch\""),
     }
 }
+
+const SCAN_FETCH: &str = "ferrosa_storage_compaction_scan_fetch_bytes_total";
 
 const READ_BYTES: &str = "ferrosa_storage_sstable_read_pass_bytes_total";
 const READ_PASSES: &str = "ferrosa_storage_sstable_read_passes_total";
@@ -322,6 +330,21 @@ fn main() {
         after.read_compaction_input_cached - before.read_compaction_input_cached;
     let read_total =
         read_flush_verify + read_compaction_verify + read_input_direct + read_input_cached;
+    // What the direct compaction scan fetched from the device, by cause. With
+    // one fetch per input byte, window + sparse equals the direct input bytes.
+    println!(
+        concat!(
+            "{{\"kind\":\"scan_fetch\",\"input_direct_bytes\":{},\"window_bytes\":{},",
+            "\"sparse_bytes\":{},\"discarded_prefetch_bytes\":{},\"fetched_per_input_byte\":{:.3}}}"
+        ),
+        read_input_direct,
+        after.scan_window - before.scan_window,
+        after.scan_sparse - before.scan_sparse,
+        after.scan_discarded - before.scan_discarded,
+        ((after.scan_window - before.scan_window) + (after.scan_sparse - before.scan_sparse))
+            as f64
+            / read_input_direct.max(1) as f64,
+    );
     // Zero flushes (a threshold above the whole run) reports zero per flush.
     let per_flush = |n: u64| n.checked_div(flushes).unwrap_or(0);
     println!(
