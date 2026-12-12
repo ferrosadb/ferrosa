@@ -6416,9 +6416,9 @@ mod tests {
 }
 
 #[cfg(test)]
-// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
-#[allow(clippy::result_large_err)]
 mod proptests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use proptest::prelude::*;
 
     proptest! {

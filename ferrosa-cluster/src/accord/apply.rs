@@ -2081,9 +2081,9 @@ impl StorageApplier for CdcPublishingApplier {
 // ===========================================================================
 
 #[cfg(test)]
-// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
-#[allow(clippy::result_large_err)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
     use ferrosa_common::accord::Timestamp;
 
@@ -3060,9 +3060,9 @@ mod tests {
 // gap at the storage seam.
 
 #[cfg(test)]
-// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
-#[allow(clippy::result_large_err)]
 mod engine_applier_tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
     use ferrosa_common::accord::{Timestamp, TxnId};
     use ferrosa_common::schema::{ColumnDefinition, TableSchema};
