@@ -281,10 +281,14 @@ fn golden_schema_error_mapping() {
             "role not found: r",
         ),
         (SchemaError::AuthenticationFailed, 0x0100, "bad credentials"),
+        // DT-101 (main 03d1acd0f): same 0x0100 code as bad credentials, but a
+        // throttled login says it was throttled.
         (
             SchemaError::AuthenticationThrottled,
             0x0100,
-            "bad credentials",
+            "authentication throttled: too many failed logins for this role, so this \
+             attempt was not checked; retry after the lockout expires, or change the \
+             role's password, which clears it",
         ),
         (
             SchemaError::PermissionDenied {
