@@ -76,7 +76,7 @@ repair or prove legacy/mixed-version peer receipts.
 
 | Module | Responsibility |
 |--------|----------------|
-| `raft/` | openraft type config, `FerrosStateMachine`/`RaftState`, `SledLogStore`, network, handlers, `election_guard`, `snapshot_pusher`, `snapshot_transport`, `multi_dc_apply`, `group_id` |
+| `raft/` | openraft type config, `FerrosStateMachine`/`RaftState`, `SledLogStore` (log appends and vote saves report durability from the `raft-log-flush` thread, off the Raft core loop; CL-95), network, handlers, `election_guard`, `snapshot_pusher`, `snapshot_transport`, `multi_dc_apply`, `group_id` |
 | `coordinator/` | `ClusterCoordinator`: `write`, `read`, `batch` (batchlog), `cl_routing`, `truncate`, streaming range reads (`range_read_stream`, `stream_*`) |
 | `consistency.rs` | `ConsistencyLevel` enum, `block_for`/`block_for_dc`, wire + string codecs |
 | `controller/` | `ModeController`, `ClusterStateHolder`, `bootstrap/` 8-phase pipeline, `membership` (`MembershipChanger`), `cluster_rejoin`, `invite`, `operator`, `peer_*` |
