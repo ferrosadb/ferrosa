@@ -34,6 +34,7 @@ pub(crate) mod mutation;
 pub(crate) mod reader;
 pub mod replay_progress;
 pub(crate) mod segment;
+pub(crate) mod segment_v2;
 pub(crate) mod sync;
 pub(crate) mod transaction_record;
 pub mod v2_codec;
@@ -175,6 +176,37 @@ fn write_prometheus(out: &mut String) {
         "ferrosa_commitlog_appends_total {}",
         COMMITLOG_APPENDS_TOTAL.load(Ordering::Relaxed)
     );
+    for (name, help, value) in [
+        (
+            "ferrosa_commitlog_quarantined_sections_total",
+            "Damaged commit-log v2 runs copied to a quarantine file on replay and not applied.",
+            reader::quarantined_sections_total(),
+        ),
+        (
+            "ferrosa_commitlog_quarantined_bytes_total",
+            "Bytes in the quarantined commit-log v2 runs.",
+            reader::quarantined_bytes_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_incomplete_tails_total",
+            "Commit-log v2 segments that ended in a torn, never-acknowledged frame.",
+            reader::incomplete_tails_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_slot_exhausted_total",
+            "Commit-log v2 allocations refused because the segment ran out of entry slots first.",
+            segment_v2::slot_exhausted_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_registry_full_total",
+            "Commit-log v2 allocations refused because the segment trailer could not list another table.",
+            segment_v2::registry_full_total(),
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
     out.push_str("# HELP ferrosa_commitlog_replay_set_aside_mutations_total Mutations set aside on disk at startup because no schema was available to replay them.\n");
     out.push_str("# TYPE ferrosa_commitlog_replay_set_aside_mutations_total counter\n");
     let _ = writeln!(
@@ -551,6 +583,59 @@ pub struct CommitLog {
     cdc: ArcSwapOption<CdcBus>,
 }
 
+/// The two shapes an append hands the segment, borrowed.
+enum EntryRef<'a> {
+    /// An owned mutation (also the transaction envelope).
+    Mutation(&'a Mutation),
+    /// The single-row hot path, which never builds a `Mutation`.
+    SingleRow {
+        mutation_id: [u8; 16],
+        table: &'a TableId,
+        key: &'a DecoratedKey,
+        row: &'a Arc<Row>,
+        timestamp: i64,
+    },
+}
+
+impl EntryRef<'_> {
+    fn legacy_size(&self) -> usize {
+        match self {
+            Self::Mutation(m) => Segment::entry_total_size(m),
+            Self::SingleRow {
+                table, key, row, ..
+            } => Segment::entry_total_size_single_row(&table.keyspace, &table.table, key, row),
+        }
+    }
+
+    fn append_v2(
+        &self,
+        segment: &Segment,
+    ) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
+        match self {
+            Self::Mutation(m) => {
+                let table = TableId::new(&m.keyspace, &m.table);
+                segment.append_v2(&table, &v2_entry::MutationParts::of(m))
+            }
+            Self::SingleRow {
+                mutation_id,
+                table,
+                key,
+                row,
+                timestamp,
+            } => segment.append_v2(
+                table,
+                &v2_entry::MutationParts {
+                    mutation_id: *mutation_id,
+                    keyspace: &table.keyspace,
+                    key,
+                    rows: std::slice::from_ref(*row),
+                    timestamp: *timestamp,
+                },
+            ),
+        }
+    }
+}
+
 /// What a replay consumer uses to keep a replayed mutation durable.
 ///
 /// Replay deletes each segment of the previous generation once its entries
@@ -611,11 +696,17 @@ impl CommitLog {
             );
         }
 
-        let first_segment = Segment::with_sync_mode(
+        tracing::info!(
+            format = config.batch.format.name(),
+            env = config::CommitLogFormat::ENV,
+            "commit log: new segments are written in this format"
+        );
+        let first_segment = Segment::with_format(
             first_segment_id,
             config.segment_size,
             &config.log_dir,
             config.batch.sync_mode,
+            config.batch.format,
         );
         #[cfg(any(test, feature = "test-support"))]
         let sync_faults = Arc::new(segment::SyncFaults::default());
@@ -1037,50 +1128,14 @@ impl CommitLog {
             keyspace = %mutation.keyspace,
         )
         .entered();
-        let total_size = Segment::entry_total_size(mutation);
-
-        // Load active segment and try to allocate. The segment reference MUST
-        // stay paired with the offset — writing to a different segment than
-        // the one where CAS succeeded would corrupt data.
-        //
-        // allocate_and_begin_write() increments in_flight_writers BEFORE the CAS,
-        // closing the window where flush could read partially-written data.
-        let alloc_start = Instant::now();
-        if total_size > self.max_entry_size() {
-            return Err(ferrosa_common::Error::InvalidData(format!(
-                "commit log entry ({total_size} bytes) exceeds segment capacity; increase segment_size"
-            )));
-        }
-        let (segment, offset) = loop {
-            let segment = self.active.load_full();
-            if let Some(offset) = segment.allocate_and_begin_write(total_size) {
-                break (segment, offset);
-            }
-            drop(segment);
-            let rotate_start = Instant::now();
-            self.force_rotate()?;
-            COMMITLOG_APPEND_ROTATIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
-            observe_duration(
-                &COMMITLOG_APPEND_ROTATE_MICROS_TOTAL,
-                &COMMITLOG_APPEND_ROTATE_MICROS_MAX,
-                rotate_start.elapsed(),
-            );
+        let Some((segment, position, total_size)) =
+            self.place_entry(&EntryRef::Mutation(mutation), SegmentRotation::Allowed)?
+        else {
+            return Err(ferrosa_common::Error::InvalidData(
+                "commit log: append reported a full segment although it may rotate".into(),
+            ));
         };
-        observe_duration(
-            &COMMITLOG_APPEND_ALLOC_MICROS_TOTAL,
-            &COMMITLOG_APPEND_ALLOC_MICROS_MAX,
-            alloc_start.elapsed(),
-        );
-
-        let write_start = Instant::now();
-        let position = segment.write_entry(offset, mutation);
-        observe_duration(
-            &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX,
-            write_start.elapsed(),
-        );
-        COMMITLOG_APPENDS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        COMMITLOG_APPEND_BYTES_TOTAL.fetch_add(total_size as u64, Ordering::Relaxed);
+        let offset = position.offset;
 
         // Track the table before releasing the writer fence. Registered tables
         // use immutable snapshots and offset CAS, with no map-shard lock.
@@ -1144,6 +1199,95 @@ impl CommitLog {
         Ok(position)
     }
 
+    /// Reserves and writes one entry in the active segment, rotating when it
+    /// is full, in the segment's format. Returns the segment (the writer is
+    /// still counted in flight: the caller marks dirty tables, then calls
+    /// `writer_done`), the entry's position and its total size. `None` only
+    /// when `rotation` is refused and the segment is full.
+    ///
+    /// The segment reference stays paired with the position: writing into a
+    /// different segment than the one whose CAS succeeded would corrupt it.
+    fn place_entry(
+        &self,
+        entry: &EntryRef<'_>,
+        rotation: SegmentRotation,
+    ) -> ferrosa_common::Result<Option<(Arc<Segment>, CommitLogPosition, usize)>> {
+        let alloc_start = Instant::now();
+        let placed = loop {
+            let segment = self.active.load_full();
+            let write_start = Instant::now();
+            let attempt = match segment.format() {
+                config::CommitLogFormat::Legacy => self.place_legacy(&segment, entry)?,
+                config::CommitLogFormat::Fnf => entry.append_v2(&segment)?,
+            };
+            if let Some((position, total)) = attempt {
+                observe_duration(
+                    &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL,
+                    &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX,
+                    write_start.elapsed(),
+                );
+                break (segment, position, total);
+            }
+            drop(segment);
+            if rotation == SegmentRotation::Refused {
+                return Ok(None);
+            }
+            let rotate_start = Instant::now();
+            self.force_rotate()?;
+            COMMITLOG_APPEND_ROTATIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            observe_duration(
+                &COMMITLOG_APPEND_ROTATE_MICROS_TOTAL,
+                &COMMITLOG_APPEND_ROTATE_MICROS_MAX,
+                rotate_start.elapsed(),
+            );
+        };
+        observe_duration(
+            &COMMITLOG_APPEND_ALLOC_MICROS_TOTAL,
+            &COMMITLOG_APPEND_ALLOC_MICROS_MAX,
+            alloc_start.elapsed(),
+        );
+        COMMITLOG_APPENDS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        COMMITLOG_APPEND_BYTES_TOTAL.fetch_add(placed.2 as u64, Ordering::Relaxed);
+        Ok(Some(placed))
+    }
+
+    /// The legacy half of [`place_entry`](Self::place_entry): one CAS for the
+    /// bytes (counting the writer first), then the big-endian entry.
+    fn place_legacy(
+        &self,
+        segment: &Segment,
+        entry: &EntryRef<'_>,
+    ) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
+        let total_size = entry.legacy_size();
+        if total_size > self.max_entry_size() {
+            return Err(ferrosa_common::Error::InvalidData(format!(
+                "commit log entry ({total_size} bytes) exceeds segment capacity; increase segment_size"
+            )));
+        }
+        let Some(offset) = segment.allocate_and_begin_write(total_size) else {
+            return Ok(None);
+        };
+        let position = match entry {
+            EntryRef::Mutation(mutation) => segment.write_entry(offset, mutation),
+            EntryRef::SingleRow {
+                mutation_id,
+                table,
+                key,
+                row,
+                timestamp,
+            } => segment.write_single_row_entry(
+                offset,
+                *mutation_id,
+                &table.keyspace,
+                &table.table,
+                key,
+                row,
+                *timestamp,
+            ),
+        };
+        Ok(Some((position, total_size)))
+    }
+
     /// Appends a single-row mutation without cloning the row into an owned
     /// [`Mutation`] first. This is the storage write hot path.
     pub fn append_single_row(
@@ -1191,57 +1335,18 @@ impl CommitLog {
         timestamp: i64,
         rotation: SegmentRotation,
     ) -> ferrosa_common::Result<Option<CommitLogPosition>> {
-        let total_size =
-            Segment::entry_total_size_single_row(&table_id.keyspace, &table_id.table, key, row);
-
-        let alloc_start = Instant::now();
-        if total_size > self.max_entry_size() {
-            return Err(ferrosa_common::Error::InvalidData(format!(
-                "commit log entry ({total_size} bytes) exceeds segment capacity; increase segment_size"
-            )));
-        }
-        let (segment, offset) = loop {
-            let segment = self.active.load_full();
-            if let Some(offset) = segment.allocate_and_begin_write(total_size) {
-                break (segment, offset);
-            }
-            drop(segment);
-            if rotation == SegmentRotation::Refused {
-                return Ok(None);
-            }
-            let rotate_start = Instant::now();
-            self.force_rotate()?;
-            COMMITLOG_APPEND_ROTATIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
-            observe_duration(
-                &COMMITLOG_APPEND_ROTATE_MICROS_TOTAL,
-                &COMMITLOG_APPEND_ROTATE_MICROS_MAX,
-                rotate_start.elapsed(),
-            );
-        };
-        observe_duration(
-            &COMMITLOG_APPEND_ALLOC_MICROS_TOTAL,
-            &COMMITLOG_APPEND_ALLOC_MICROS_MAX,
-            alloc_start.elapsed(),
-        );
-
-        let write_start = Instant::now();
         let mutation_id = Uuid::new_v4().into_bytes();
-        let position = segment.write_single_row_entry(
-            offset,
+        let entry = EntryRef::SingleRow {
             mutation_id,
-            &table_id.keyspace,
-            &table_id.table,
+            table: table_id,
             key,
             row,
             timestamp,
-        );
-        observe_duration(
-            &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX,
-            write_start.elapsed(),
-        );
-        COMMITLOG_APPENDS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        COMMITLOG_APPEND_BYTES_TOTAL.fetch_add(total_size as u64, Ordering::Relaxed);
+        };
+        let Some((segment, position, total_size)) = self.place_entry(&entry, rotation)? else {
+            return Ok(None);
+        };
+        let offset = position.offset;
 
         #[cfg(test)]
         if let Some(hook) = self.before_dirty_hook.lock().take() {
@@ -1526,11 +1631,12 @@ impl CommitLog {
     pub fn force_rotate(&self) -> ferrosa_common::Result<()> {
         let _rotation = self.rotation.lock();
         let new_id = self.next_segment_id.fetch_add(1, Ordering::AcqRel);
-        let new_segment = Segment::with_sync_mode(
+        let new_segment = Segment::with_format(
             new_id,
             self.config.segment_size,
             &self.config.log_dir,
             self.config.batch.sync_mode,
+            self.config.batch.format,
         );
         #[cfg(any(test, feature = "test-support"))]
         let new_segment = new_segment.with_sync_faults(Arc::clone(&self.sync_faults));
@@ -1822,6 +1928,8 @@ fn parse_segment_id(filename: &str) -> Option<u64> {
 // `write_prometheus` hides it from `prometheus_renderer_does_not_format_per_line`.
 #[cfg(test)]
 mod entry_size_tests;
+#[cfg(test)]
+mod v2_integration_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1919,6 +2027,21 @@ mod tests {
         "# HELP ferrosa_commitlog_appends_total Total commit-log appends.",
         "# TYPE ferrosa_commitlog_appends_total counter",
         "ferrosa_commitlog_appends_total",
+        "# HELP ferrosa_commitlog_quarantined_sections_total Damaged commit-log v2 runs copied to a quarantine file on replay and not applied.",
+        "# TYPE ferrosa_commitlog_quarantined_sections_total counter",
+        "ferrosa_commitlog_quarantined_sections_total",
+        "# HELP ferrosa_commitlog_quarantined_bytes_total Bytes in the quarantined commit-log v2 runs.",
+        "# TYPE ferrosa_commitlog_quarantined_bytes_total counter",
+        "ferrosa_commitlog_quarantined_bytes_total",
+        "# HELP ferrosa_commitlog_v2_incomplete_tails_total Commit-log v2 segments that ended in a torn, never-acknowledged frame.",
+        "# TYPE ferrosa_commitlog_v2_incomplete_tails_total counter",
+        "ferrosa_commitlog_v2_incomplete_tails_total",
+        "# HELP ferrosa_commitlog_v2_slot_exhausted_total Commit-log v2 allocations refused because the segment ran out of entry slots first.",
+        "# TYPE ferrosa_commitlog_v2_slot_exhausted_total counter",
+        "ferrosa_commitlog_v2_slot_exhausted_total",
+        "# HELP ferrosa_commitlog_v2_registry_full_total Commit-log v2 allocations refused because the segment trailer could not list another table.",
+        "# TYPE ferrosa_commitlog_v2_registry_full_total counter",
+        "ferrosa_commitlog_v2_registry_full_total",
         "# HELP ferrosa_commitlog_replay_set_aside_mutations_total Mutations set aside on disk at startup because no schema was available to replay them.",
         "# TYPE ferrosa_commitlog_replay_set_aside_mutations_total counter",
         "ferrosa_commitlog_replay_set_aside_mutations_total",

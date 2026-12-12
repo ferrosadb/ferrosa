@@ -23,8 +23,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::config::CommitLogPosition;
-use super::descriptor::{SegmentDescriptor, FORMAT_VERSION, HEADER_SIZE};
+use super::descriptor::{SegmentDescriptor, FORMAT_VERSION_V2, HEADER_SIZE, MAX_FORMAT_VERSION};
 use super::mutation::Mutation;
+
+mod v2;
+#[cfg(test)]
+pub(crate) use v2::quarantine_path;
+pub(crate) use v2::{incomplete_tails_total, quarantined_bytes_total, quarantined_sections_total};
 
 pub(crate) enum SegmentEntryRead {
     Mutation(CommitLogPosition, Mutation),
@@ -60,6 +65,13 @@ pub struct SegmentReader {
     /// Whether this segment's legacy nanosecond timestamps were already
     /// logged (once per segment, t_cf637b6e).
     legacy_ns_reported: bool,
+    /// The segment file, for quarantine files beside it.
+    path: std::path::PathBuf,
+    /// `Some(next unread offset)` for a v2 segment.
+    v2_next: Option<u64>,
+    /// The last v2 scan ended in a torn frame. Counts as rejected bytes
+    /// until a [`refresh`](Self::refresh) rescans.
+    incomplete_tail: bool,
 }
 
 impl SegmentReader {
@@ -79,12 +91,14 @@ impl SegmentReader {
         let mut header = [0_u8; HEADER_SIZE];
         file.read_exact(&mut header)?;
         let descriptor = SegmentDescriptor::read_from(&header)?;
-        if descriptor.version > FORMAT_VERSION {
+        if descriptor.version > MAX_FORMAT_VERSION {
             return Err(ferrosa_common::Error::UnsupportedVersion(format!(
-                "WAL format {} exceeds supported version {FORMAT_VERSION}",
+                "WAL format {} exceeds supported version {MAX_FORMAT_VERSION}",
                 descriptor.version
             )));
         }
+        descriptor.check_partitioner()?;
+        let v2_next = (descriptor.version == FORMAT_VERSION_V2).then_some(HEADER_SIZE as u64);
 
         Ok(Self {
             rejected_records: false,
@@ -99,6 +113,9 @@ impl SegmentReader {
             section_active: false,
             finished: false,
             legacy_ns_reported: false,
+            path: path.to_path_buf(),
+            v2_next,
+            incomplete_tail: false,
         })
     }
 
@@ -115,6 +132,12 @@ impl SegmentReader {
     /// in place to a forward link, and re-reading is correct for both.
     pub(crate) fn refresh(&mut self) -> ferrosa_common::Result<()> {
         self.file_len = self.file.metadata()?.len();
+        if self.v2_next.is_some() {
+            // A v2 scan resumes at the first byte it did not consume.
+            self.incomplete_tail = false;
+            self.finished = false;
+            return Ok(());
+        }
         if self.section_active {
             self.file.seek(SeekFrom::Start(self.marker_offset))?;
             let mut marker = [0_u8; SYNC_MARKER_SIZE];
@@ -148,7 +171,7 @@ impl SegmentReader {
     /// this source and durably record incomplete admission before retiring it.
     /// This does not change the bounded CDC entry interface or allocate payloads.
     pub(crate) fn rejected_records(&self) -> bool {
-        self.rejected_records
+        self.rejected_records || self.incomplete_tail
     }
 
     /// Distinguish unwritten zero padding from rejected nonempty bytes, with
@@ -210,6 +233,10 @@ impl SegmentReader {
             }
             if self.finished {
                 return Ok(None);
+            }
+            if let Some(start) = self.v2_next {
+                self.fill_v2(start)?;
+                continue;
             }
             if !self.section_active {
                 self.open_next_section()?;
@@ -470,7 +497,7 @@ mod tests {
         drop(current);
         let mut bytes = fs::read(&path).unwrap();
         let mut descriptor = SegmentDescriptor::read_from(&bytes[..HEADER_SIZE]).unwrap();
-        descriptor.version = super::super::descriptor::FORMAT_VERSION + 1;
+        descriptor.version = MAX_FORMAT_VERSION + 1;
         descriptor.write_to(&mut bytes[..HEADER_SIZE]);
         assert_eq!(
             SegmentDescriptor::read_from(&bytes[..HEADER_SIZE])

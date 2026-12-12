@@ -2890,6 +2890,7 @@ version = "0.40.8"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "bytemuck",
  "bytes",
  "crc32c",
  "crc32fast",

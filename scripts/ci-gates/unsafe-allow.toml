@@ -451,6 +451,30 @@ reason = "Reads the published prefix below `end` after wait_for_writers drained 
 owner  = "storage"
 since  = "2026-11-06"
 
+[[allow]]
+file   = "ferrosa-storage/src/commitlog/segment.rs"
+item   = "write_v2_entry"
+kind   = "sync-primitive"
+reason = "The v2 writer's view over its own reservation, as write_entry: allocate_v2's single CAS returned [off, off+len) and its slot to this writer alone, the bytes are published Release before the slot is, so a flusher that sees the slot sees the bytes."
+owner  = "storage"
+since  = "2026-12-12"
+
+[[allow]]
+file   = "ferrosa-storage/src/commitlog/segment.rs"
+item   = "write_v2_frame_ends"
+kind   = "sync-primitive"
+reason = "Writes a closed v2 section's 38-byte prefix, reserved by the previous close's CAS and handed to no writer, under marker_link, after checking the end against the allocated length."
+owner  = "storage"
+since  = "2026-12-12"
+
+[[allow]]
+file   = "ferrosa-storage/src/commitlog/segment.rs"
+item   = "write_v2_frame_ends"
+kind   = "sync-primitive"
+reason = "The second site in that function: the section trailer, reserved by this close's own CAS (no slot, so no writer owns it) and disjoint from the prefix, written under the same marker_link."
+owner  = "storage"
+since  = "2026-12-12"
+
 # ── findings ────────────────────────────────────────────────────────────────────────────────────────
 # These are not permitted. Each one is a `perf` or `unknown` site with the safe alternative that
 # removes it. Ranked by blast radius in docs/unsafe-policy.md §6.

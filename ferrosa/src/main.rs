@@ -283,6 +283,20 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "commitlog_format",
         TunableKind::Word,
     ),
+    // v2 slot granularity and last-trailer reserve; ranges are checked by
+    // `ferrosa_storage::validate_tunable_env`.
+    (
+        "FERROSA_COMMITLOG_V2_SLOT_BYTES",
+        "storage",
+        "commitlog_v2_slot_bytes",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMMITLOG_V2_TRAILER_RESERVE_BYTES",
+        "storage",
+        "commitlog_v2_trailer_reserve_bytes",
+        TunableKind::Count,
+    ),
     (
         "FERROSA_CACHE_HOT_WINDOW_SECS",
         "storage",
@@ -5587,6 +5601,20 @@ mod tests {
 
     /// `(section, key, TOML literal, env var, value pinned into the env)`.
     const PERF_KEYS: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "storage",
+            "commitlog_v2_slot_bytes",
+            "64",
+            "FERROSA_COMMITLOG_V2_SLOT_BYTES",
+            "64",
+        ),
+        (
+            "storage",
+            "commitlog_v2_trailer_reserve_bytes",
+            "131072",
+            "FERROSA_COMMITLOG_V2_TRAILER_RESERVE_BYTES",
+            "131072",
+        ),
         (
             "storage",
             "inline_read_enabled",

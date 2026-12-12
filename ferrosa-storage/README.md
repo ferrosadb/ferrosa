@@ -162,6 +162,46 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   so it never changed anything. For the same reason every other
   `sync_all`/`sync_data` in this crate (flush, checkpoint, compaction intent,
   eviction marker) is already `F_FULLFSYNC` on macOS.
+  **Two on-disk formats; replay reads both** (FMEA ST-124..ST-128).
+  `[storage] commitlog_format` in `ferrosa.toml` (env
+  `FERROSA_COMMITLOG_FORMAT`) chooses what NEW segments are written in:
+  `legacy` (default; descriptor version 1, the format above) or `fnf`
+  (descriptor version 2; design in `ferrosa-suite/specs/commitlog-fnf/`).
+  An unknown value stops startup. In `fnf`:
+  - each section is an fnf LOG frame (`commitlog/v2_codec`, a pure module):
+    a 38-byte prefix (sync word, length, CRC32C, kind 3, ordinal, segment
+    id, `base_ts`, `entries_len`), then varint entries with a one-byte
+    check, then a trailer listing the tables the entries name by index;
+  - entries carry no token and no keyspace/table names: the lab KeyValue
+    entry is 140 B against 233 B legacy;
+  - the descriptor's flags name the partitioner (Murmur3 = 1), and replay
+    refuses a segment that names another;
+  - a writer gets its bytes AND a slot from one CAS on a packed
+    `(slot, offset)` word (`commitlog/segment_v2.rs`), encodes, then
+    publishes `(len, crc32c)` into the slot. The flusher waits only for
+    its section's slots, combines them with `crc32c_combine` into the
+    section CRC and never re-reads entry bytes (decision D7);
+  - the trailer is the segment's table registry, frozen while the flusher
+    reserves trailer and next prefix in one CAS, so a table registered later
+    lands in a later section;
+  - the encoder refuses a non-idempotent mutation (a list append) with a
+    zero id;
+  - replay (`commitlog/reader/v2.rs`) applies only CRC-verified sections.
+    Any other non-zero run is copied byte for byte to
+    `<segment>.quarantine.<offset>` with a `.report` listing the entries its
+    check bytes walk (never applied), logged at ERROR and counted
+    (`ferrosa_commitlog_quarantined_sections_total`, `_bytes_total`), and
+    the segment is retained as one with rejected records; replay resyncs on
+    the next sync word and continues. A torn final frame counts in
+    `ferrosa_commitlog_v2_incomplete_tails_total` and also retains the
+    segment;
+  - tunables `FERROSA_COMMITLOG_V2_SLOT_BYTES` (32: one slot per 32 B of
+    segment; running out rotates early, counted in
+    `ferrosa_commitlog_v2_slot_exhausted_total`) and
+    `FERROSA_COMMITLOG_V2_TRAILER_RESERVE_BYTES` (64 KiB kept free for the
+    last trailer; a segment that cannot list another table rotates,
+    `ferrosa_commitlog_v2_registry_full_total`). Both are bridged from
+    `[storage] commitlog_v2_slot_bytes` / `commitlog_v2_trailer_reserve_bytes`.
 - **Flush** (`flush.rs`, `store.rs`) — `TableStore` composes active/flushing
   memtables + SSTable descriptors behind a single `ArcSwap<StoreView>`, and
   every view change is a compare-and-swap derived from the current view.
