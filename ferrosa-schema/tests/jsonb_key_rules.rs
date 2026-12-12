@@ -101,13 +101,9 @@ fn udt(name: &str, fields: Vec<(&str, CqlType)>) -> UserTypeMetadata {
 
 fn assert_in_key(err: SchemaError, column: &str, position: &str) {
     match err {
-        SchemaError::JsonbInKey {
-            column: c,
-            position: p,
-            ..
-        } => {
-            assert_eq!(c, column);
-            assert_eq!(p, position);
+        SchemaError::JsonbInKey(info) => {
+            assert_eq!(info.column, column);
+            assert_eq!(info.position, position);
         }
         other => panic!("expected JsonbInKey, got {other:?}"),
     }

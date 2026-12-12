@@ -130,7 +130,7 @@ pub fn check_permission(
         Err(SchemaError::PermissionDenied {
             role: auth.role.clone(),
             permission: perm,
-            resource: resource.clone(),
+            resource: Box::new(resource.clone()),
         })
     }
 }
