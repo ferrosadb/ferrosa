@@ -269,6 +269,13 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "cache_max_bytes",
         TunableKind::Count,
     ),
+    // `legacy` or `fnf`; checked by `ferrosa_storage::validate_tunable_env`.
+    (
+        "FERROSA_COMMITLOG_FORMAT",
+        "storage",
+        "commitlog_format",
+        TunableKind::Word,
+    ),
     (
         "FERROSA_CACHE_HOT_WINDOW_SECS",
         "storage",
@@ -701,6 +708,8 @@ enum TunableKind {
     DecayMillis,
     /// A whole number of at least one (a thread count, a pool size).
     Positive,
+    /// A TOML string naming a choice; the reading crate checks the name.
+    Word,
 }
 
 fn bridged_value(
@@ -740,6 +749,11 @@ fn bridged_value(
                 "[{section}] {key} = {raw:?} is not a whole number of at least one"
             )),
         },
+        TunableKind::Word => value
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("[{section}] {key} = {value} must be a non-empty string")),
     }
 }
 
@@ -5476,6 +5490,23 @@ mod tests {
             let err = storage_tunables_from_toml(&cfg).unwrap_err();
             assert!(err.contains("cache_max_bytes"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn the_commitlog_format_is_bridged_from_toml_and_a_non_string_is_refused() {
+        let cfg: toml::Value = toml::from_str("[storage]\ncommitlog_format = \"fnf\"\n").unwrap();
+        let pairs = storage_tunables_from_toml(&cfg).unwrap();
+        assert_eq!(pairs, vec![("FERROSA_COMMITLOG_FORMAT", "fnf".to_string())]);
+        for bad in ["1", "true", "\"\""] {
+            let cfg: toml::Value =
+                toml::from_str(&format!("[storage]\ncommitlog_format = {bad}\n")).unwrap();
+            let err = storage_tunables_from_toml(&cfg).unwrap_err();
+            assert!(err.contains("commitlog_format"), "{bad}: {err}");
+        }
+        // An unknown name passes the bridge and is refused by the storage
+        // crate's own check, which names the accepted values.
+        let err = ferrosa_storage::commitlog::CommitLogFormat::parse("v2").unwrap_err();
+        assert!(err.contains("legacy") && err.contains("fnf"), "{err}");
     }
 
     /// `(section, key, TOML literal, env var, value pinned into the env)`.

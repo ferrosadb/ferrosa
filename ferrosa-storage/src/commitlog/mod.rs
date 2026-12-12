@@ -40,8 +40,8 @@ pub mod v2_codec;
 pub mod v2_entry;
 
 pub use config::{
-    ArchiveConfig, CommitLogBatchConfig, CommitLogConfig, CommitLogPosition, CommitLogSyncMode,
-    SyncStrategyConfig, TableId,
+    ArchiveConfig, CommitLogBatchConfig, CommitLogConfig, CommitLogFormat, CommitLogPosition,
+    CommitLogSyncMode, SyncStrategyConfig, TableId,
 };
 pub use mutation::{Mutation, MutationError, CELL_REBIND_LIST_PATH_FLAG};
 pub use replay_progress::{
