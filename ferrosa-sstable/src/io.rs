@@ -811,6 +811,16 @@ impl FileReadAt {
         }
     }
 
+    /// Bytes a scan reader ([`Self::open_scan`]) has fetched from its file, by
+    /// cause; `None` for every other kind of reader.
+    pub fn scan_read_stats(&self) -> Option<crate::scan::ScanReadStats> {
+        #[cfg(unix)]
+        if let FileReadAtInner::Scan(reader) = &self.inner {
+            return Some(reader.read_stats());
+        }
+        None
+    }
+
     /// Open `path` for a one-pass sequential scan (compaction input): reads bypass
     /// the OS page cache ([`crate::direct::DirectReadFile`]) and the next
     /// `window`-byte span is fetched in the background while the current one is

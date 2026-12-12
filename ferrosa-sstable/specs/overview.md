@@ -542,3 +542,5 @@ The receipt also reports `raw_bytes()`, the stored bytes the forward stream read
 Compaction cache peeks export separate relaxed-atomic hit/miss counters and
 logical resident bytes. They do not inflate foreground cache-hit totals. These
 are logical chunk observations, not physical device reads or compressed bytes.
+
+The sequential scan cursor keeps the previous verified chunk beside the current one (2026-12-12), so a one-chunk step back is a buffer swap. `ScanReadStats` reports what a `ReadAheadReader` fetched from its file by cause (whole windows, reads around the window, discarded prefetches); a one-pass scan fetches each stored byte about once.

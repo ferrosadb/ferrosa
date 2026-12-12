@@ -396,6 +396,12 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         TunableKind::Count,
     ),
     (
+        "FERROSA_MEMTABLE_BACKPRESSURE_BYTES",
+        "storage",
+        "memtable_backpressure_bytes",
+        TunableKind::Count,
+    ),
+    (
         "FERROSA_FLUSH_MAX_AGE_SECS",
         "storage",
         "flush_max_age_secs",
@@ -5524,6 +5530,13 @@ mod tests {
             "1000",
             "FERROSA_FLUSH_THRESHOLD_BYTES",
             "1000",
+        ),
+        (
+            "storage",
+            "memtable_backpressure_bytes",
+            "4000",
+            "FERROSA_MEMTABLE_BACKPRESSURE_BYTES",
+            "4000",
         ),
         (
             "storage",

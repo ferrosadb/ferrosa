@@ -2127,6 +2127,63 @@ task, for callers and tests that share the process with other work.
 `benches/write_amplification.rs` prints them per payload byte beside
 `/proc/self/io`.
 
+### What the direct input scan fetches (2026-12-12)
+
+`ferrosa_storage_compaction_scan_fetch_bytes_total{cause}` reports the device
+bytes a direct compaction scan fetched: `window` (whole read-ahead windows),
+`sparse` (reads around the window) and `discarded_prefetch` (windows fetched
+and not used, a subset of `window`). `window` plus `sparse` above the
+`compaction_input_direct` bytes is input fetched more than once.
+`ExecutedCompaction::read_passes.input_fetch` carries the same per task.
+
+The merge reads a row's metadata before its values. When the metadata ends in
+the next compression chunk the value is back in the previous one, and the
+cursor used to reload that chunk: a second decompression every time, and a
+second device read whenever the window had moved on. The scan cursor now keeps
+the previous verified chunk beside the current one (one more chunk of memory
+per input), so the step back is a buffer swap.
+
+## Memtable size is resident bytes (2026-12-12)
+
+`Memtable::size_bytes` is compared with the flush threshold
+(`FERROSA_FLUSH_THRESHOLD_BYTES`), the write backpressure limit and the
+retained-memory metrics. It now charges what the memtable holds:
+
+- per row: the `Arc<Row>` allocation, the clustering bytes, the cell buffer
+  and each value's backing allocation, at reserved capacity;
+- per partition: its own allocation, both copies of the key bytes (the map's
+  and the partition's), the `rows` buffer at reserved capacity, and the map
+  entry (a skip-list node with its mean tower, or a B-tree slot at two-thirds
+  fill).
+
+Before this it charged the row struct, one cell slot and the value, and
+nothing for a new partition, so a key-value table (12-byte key, 150-byte
+value) was accounted at 350 bytes per row while holding 662. Measured against
+a counting allocator the estimate is now within 0.5% for one-row partitions,
+overwrites and wide partitions, on both backends;
+`tests/memtable_accounting_tracks_resident_bytes.rs` holds it to 3%.
+
+**This changes when a table flushes.** A threshold now means that many bytes
+of memory: 64 MiB counted the old way held about 121 MiB. A key-value table
+flushes after roughly half as many rows per configured byte as before.
+Operators who set the threshold by observed flush volume should raise it.
+Allocator size-class rounding is not included.
+
+### Default limits (2026-12-12)
+
+| Setting | Env / TOML `[storage]` | Default |
+|---|---|---|
+| Flush threshold | `FERROSA_FLUSH_THRESHOLD_BYTES` / `flush_threshold_bytes` | 128 MiB (`DEFAULT_FLUSH_THRESHOLD_BYTES`) |
+| Write-refusal limit | `FERROSA_MEMTABLE_BACKPRESSURE_BYTES` / `memtable_backpressure_bytes` | `max(4 × flush threshold, 64 MiB)`: 512 MiB at the default |
+
+The flush default was 64 MiB and the refusal limit 256 MiB. Counted the old
+way those held about 121 MiB and 484 MiB, so the new defaults keep a node's
+memtable memory where it was (flush 6% higher, refusal 6% higher) while the
+numbers now state bytes held. Both are read by `resolve_memtable_limits`. A
+value that is set but not a whole number of bytes is a startup error naming the
+variable; before this change a malformed refusal limit fell back to the default
+without a log line.
+
 ## Seeded automatic maintenance
 
 The server attaches a scheduling policy using its validated persisted host ID,

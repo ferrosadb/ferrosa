@@ -71,7 +71,8 @@ cluster_name  = "ferrosa"
 # ---------------------------------------------------------------------------
 [storage]
 data_dir                 = "~/.ferrosa/data"
-flush_threshold_bytes    = 67108864   # 64 MiB — memtable size before flush
+flush_threshold_bytes    = 134217728  # 128 MiB — resident memtable size before flush
+# memtable_backpressure_bytes = 536870912  # writes refused above this; default 4 x flush_threshold_bytes
 flush_interval_secs      = 30         # background flush cadence
 commit_log_segment_size  = 33554432   # 32 MiB
 
