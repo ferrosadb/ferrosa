@@ -113,7 +113,10 @@ async fn a_cluster_transaction_read_waits_for_the_open_fence() {
     // acknowledgement: the fence waits for the repair, which never runs here.
     let refused = run(&state, &auth, &select).await;
     match &refused {
-        Err(error @ CqlError::TransactionFenceClosed(info)) => {
+        Err(error) => {
+            let crate::error::CqlErrorKind::TransactionFenceClosed(info) = error.kind() else {
+                panic!("a read whose fence stays closed must fail loud: {error:?}");
+            };
             let reason = &info.reason;
             assert_eq!((info.keyspace.as_str(), info.table.as_str()), ("ks", "adv"));
             assert!(

@@ -232,15 +232,19 @@ async fn enforcing_mode_still_denies_and_keeps_the_warn_counter_at_zero() {
 
     assert!(
         matches!(
-            run(&state, &granted, "SELECT * FROM b.t").await,
-            Err(CqlError::Unauthorized(_))
+            run(&state, &granted, "SELECT * FROM b.t")
+                .await
+                .map_err(CqlError::into_kind),
+            Err(ferrosa_cql::error::CqlErrorKind::Unauthorized(_))
         ),
         "enforcement mode must deny"
     );
     assert!(
         matches!(
-            run(&state, &granted, "INSERT INTO b.t (k, v) VALUES (2, 2)").await,
-            Err(CqlError::Unauthorized(_))
+            run(&state, &granted, "INSERT INTO b.t (k, v) VALUES (2, 2)")
+                .await
+                .map_err(CqlError::into_kind),
+            Err(ferrosa_cql::error::CqlErrorKind::Unauthorized(_))
         ),
         "enforcement mode must deny"
     );

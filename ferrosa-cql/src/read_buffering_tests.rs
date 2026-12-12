@@ -841,10 +841,10 @@ fn an_unsupported_version_fails_the_same_way_and_ends_the_stream() {
     bad[0] = 0x06;
     wire.extend(bad);
     wire.extend(stream(mode, &[20]));
-    let expected = CqlError::ProtocolVersionMismatch {
+    let expected = CqlError::from(crate::error::CqlErrorKind::ProtocolVersionMismatch {
         requested: 0x06,
         supported: 0x05,
-    }
+    })
     .to_string();
     for cut in 1..wire.len() {
         let decoded = assert_decodes_the_same(mode, &wire, &[cut, wire.len()], false);

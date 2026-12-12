@@ -599,10 +599,12 @@ impl TransactionRegistry {
             let timeout_ms = entry.timeout.as_millis() as u64;
             let elapsed_ms = elapsed.as_millis() as u64;
             self.entries.remove(&id);
-            return Err(CqlError::TransactionTimeout {
-                timeout_ms,
-                elapsed_ms,
-            });
+            return Err(CqlError::from(
+                crate::error::CqlErrorKind::TransactionTimeout {
+                    timeout_ms,
+                    elapsed_ms,
+                },
+            ));
         }
         Ok(())
     }
@@ -750,8 +752,8 @@ mod tests {
             Err(crate::error::CqlErrorKind::Unauthorized(_))
         ));
         assert!(matches!(
-            reg.abort(id, "mallory"),
-            Err(CqlError::Unauthorized(_))
+            reg.abort(id, "mallory").map_err(CqlError::into_kind),
+            Err(crate::error::CqlErrorKind::Unauthorized(_))
         ));
 
         // Alice's transaction is untouched by Mallory's rejected attempts.
@@ -966,8 +968,10 @@ mod tests {
         let now = Instant::now();
         capped.begin("alice", now, None).unwrap();
         assert!(matches!(
-            capped.begin("alice", now, None),
-            Err(CqlError::Overloaded(_))
+            capped
+                .begin("alice", now, None)
+                .map_err(CqlError::into_kind),
+            Err(crate::error::CqlErrorKind::Overloaded(_))
         ));
 
         let mut write_limited = TransactionRegistry::with_config(

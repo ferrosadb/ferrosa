@@ -534,16 +534,16 @@ pub(crate) async fn handle_connection<S>(
             }
             // M11: idle timeout — drop connection if no frame arrives within IDLE_TIMEOUT.
             result = timeout(IDLE_TIMEOUT, framed.next()), if can_read_input => {
-                match result {
+                match result.map(|next| next.map(|decoded| decoded.map_err(CqlError::into_kind))) {
                     Ok(Some(Ok(frame))) => FrameOrPush::ClientFrame(frame),
-                    Ok(Some(Err(CqlError::ProtocolVersionMismatch { requested, supported }))) => {
+                    Ok(Some(Err(crate::error::CqlErrorKind::ProtocolVersionMismatch { requested, supported }))) => {
                         warn!(
                             "protocol version mismatch from {peer}: \
                              requested v{requested}, max supported v{supported}"
                         );
                         // Send an ERROR response using v4 framing so the
                         // driver knows to fall back to a lower version.
-                        let err = CqlError::ProtocolVersionMismatch { requested, supported };
+                        let err = CqlError::from(crate::error::CqlErrorKind::ProtocolVersionMismatch { requested, supported });
                         let body = err.encode_body();
                         let resp = CqlFrame {
                             header: FrameHeader {

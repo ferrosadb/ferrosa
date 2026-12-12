@@ -3322,9 +3322,11 @@ fn build_transaction_write(
     // condition, so encoding one here would silently drop it and let the
     // COMMIT apply the write unconditionally. Reject loudly instead.
     if crate::accord_router::classify_lwt(stmt).is_some() {
-        return Err(CqlError::ConditionalUnsupported {
-            scope: "a BEGIN TRANSACTION block",
-        });
+        return Err(CqlError::from(
+            crate::error::CqlErrorKind::ConditionalUnsupported {
+                scope: "a BEGIN TRANSACTION block",
+            },
+        ));
     }
 
     let now_micros = || -> Result<i64, CqlError> {
@@ -5028,13 +5030,15 @@ pub async fn route(
             // A blind LOGGED batch's atomicity lives in `route_batch` below,
             // which both CQL spellings (text and the 0x0D opcode) reach.
             if matches!(stmt, Statement::Batch(_)) {
-                return Err(CqlError::ConditionalUnsupported {
-                    scope: concat!(
-                        "a BATCH statement at SERIAL consistency (Batch CAS is not ",
-                        "implemented; issue it at a non-serial consistency level or send ",
-                        "the conditional statements individually)",
-                    ),
-                });
+                return Err(CqlError::from(
+                    crate::error::CqlErrorKind::ConditionalUnsupported {
+                        scope: concat!(
+                            "a BATCH statement at SERIAL consistency (Batch CAS is not ",
+                            "implemented; issue it at a non-serial consistency level or send ",
+                            "the conditional statements individually)",
+                        ),
+                    },
+                ));
             }
             // Route through the Accord consensus protocol when the coordinator
             // layer (PeerManager + replica list + HLC) has been wired in.
@@ -11086,9 +11090,11 @@ async fn route_update(
 
     if let Some(vtable) = state.schema.virtual_tables().get(ks, &s.table) {
         if s.if_exists || !s.if_conditions.is_empty() {
-            return Err(CqlError::ConditionalUnsupported {
-                scope: "an UPDATE of a virtual table",
-            });
+            return Err(CqlError::from(
+                crate::error::CqlErrorKind::ConditionalUnsupported {
+                    scope: "an UPDATE of a virtual table",
+                },
+            ));
         }
         return route_update_virtual_table(ctx, vtable.as_ref(), &s);
     }
@@ -11906,9 +11912,11 @@ async fn route_batch(
         .iter()
         .any(|s| crate::accord_router::classify_lwt(s).is_some())
     {
-        return Err(CqlError::ConditionalUnsupported {
-            scope: "a BATCH statement",
-        });
+        return Err(CqlError::from(
+            crate::error::CqlErrorKind::ConditionalUnsupported {
+                scope: "a BATCH statement",
+            },
+        ));
     }
 
     match b.batch_type {
@@ -19490,7 +19498,10 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(fast, Some(Err(CqlError::Overloaded(_)))),
+            matches!(
+                fast.map(|r| r.map_err(CqlError::into_kind)),
+                Some(Err(crate::error::CqlErrorKind::Overloaded(_)))
+            ),
             "prepared fast path must reject replica writes"
         );
         let block = crate::parser::parse(
@@ -19501,7 +19512,10 @@ mod tests {
         let transaction =
             route_transactional(&state, &ctx, &block, &mut shim, std::time::Instant::now()).await;
         assert!(
-            matches!(transaction, Some(Err(CqlError::Overloaded(_)))),
+            matches!(
+                transaction.map(|r| r.map_err(CqlError::into_kind)),
+                Some(Err(crate::error::CqlErrorKind::Overloaded(_)))
+            ),
             "transaction dispatch must reject replica mutations before staging"
         );
         let selected = route(
@@ -22367,8 +22381,10 @@ mod tests {
         }
         let denied = crate::parser::parse("SELECT * FROM restricted.private_rows").unwrap();
         assert!(matches!(
-            route(&state, &ctx, denied).await,
-            Err(CqlError::Unauthorized(_))
+            route(&state, &ctx, denied)
+                .await
+                .map_err(CqlError::into_kind),
+            Err(crate::error::CqlErrorKind::Unauthorized(_))
         ));
     }
 

@@ -383,15 +383,20 @@ SQL-front-end FMEA risk.
 ## Error size and the wire contract
 
 Every `Result` on the request path is at least as large as its error and is
-moved through async state machines per request, so `CqlError` is kept small:
-variants whose payload is larger than a `String` (`DdlProposalNotAgreed`,
-`WriteTimeout`, `AlreadyExists`, `TransactionFenceClosed`) carry it boxed
-(`*Info` structs, built with `CqlError::write_timeout(..)` and friends), and
-`RowDecodeError` is itself one pointer. `CqlError` is 32 bytes (was 104);
-`cql_error_is_small` pins it, and the workspace `clippy.toml`
-`large-error-threshold` (65) stops any returned error from growing past the
-largest hot-path type. The target is 16 bytes (a boxed newtype); see forge task
-t_6e068600 for the call-site census.
+moved through async state machines per request, so `CqlError` is a boxed
+newtype, `CqlError(Box<CqlErrorKind>)`: 8 bytes (was 104, then 32), and
+`Result<(), CqlError>` is 8 bytes and comes back in a register. Match on
+`err.kind()` / `err.into_kind()`; variant-named constructors
+(`CqlError::Invalid(msg)`, `CqlError::bad_credentials()`) build one. Inside
+the kind, variants whose payload is larger than a `String`
+(`DdlProposalNotAgreed`, `WriteTimeout`, `AlreadyExists`,
+`TransactionFenceClosed`) carry it boxed again (`*Info` structs, built with
+`CqlError::write_timeout(..)` and friends), so the heap allocation behind an
+error stays at 32 bytes. `cql_error_is_small` pins the sizes, and the
+workspace `clippy.toml` `large-error-threshold` (17) stops any returned error
+from growing past two words. Wire bytes and messages are pinned by
+`tests/error_wire_golden.rs` and did not change. Forge task t_6e068600 has
+the call-site census.
 
 The code, message and trailer each variant puts on the wire are pinned by
 `tests/error_wire_golden.rs`, including the mappings from `SchemaError`,

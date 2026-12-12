@@ -6,10 +6,19 @@
 use bytes::{BufMut, BytesMut};
 use ferrosa_cluster::consistency::ConsistencyLevel;
 
-/// CQL protocol error with structured data for each error code.
+/// A CQL protocol error.
+///
+/// The payload is boxed, so `CqlError` is one pointer and a
+/// `Result<(), CqlError>` comes back in a register on the request path.
+/// Match on [`CqlError::kind`] or [`CqlError::into_kind`].
+#[derive(Clone)]
+pub struct CqlError(Box<CqlErrorKind>);
+
+/// What went wrong, with structured data for each CQL error code: the
+/// payload of a [`CqlError`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum CqlError {
+pub enum CqlErrorKind {
     /// 0x0000 — unexpected internal failure.
     ServerError(String),
     /// 0x000A — malformed frame, wrong version, bad opcode.
@@ -94,10 +103,10 @@ pub enum CqlError {
     CorruptCell(ferrosa_row_bridge::RowDecodeError),
 }
 
-// Variants whose payload is larger than a `String` carry it boxed, so
-// `CqlError` (and every `Result<_, CqlError>` on the request path) stays
-// 32 bytes instead of the 104 the largest inline payload made it. The
-// `cql_error_is_small` test guards the size.
+// `CqlError` boxes the whole kind, so it is 8 bytes (it was 104, then 32).
+// Variants whose payload is larger than a `String` carry it boxed again
+// inside the kind, which keeps the heap allocation behind each error at 32
+// bytes. The `cql_error_is_small` test guards both sizes.
 
 /// Payload of [`CqlError::DdlProposalNotAgreed`].
 #[derive(Debug, Clone)]
@@ -134,25 +143,109 @@ pub struct TransactionFenceClosedInfo {
     pub reason: String,
 }
 
-/// The payload of a [`CqlError`], for matching: `match err.kind() { .. }`.
-///
-/// Transitional: still the same type as `CqlError` until it is boxed.
-pub type CqlErrorKind = CqlError;
-
 impl CqlError {
     /// The error's payload, for matching.
     pub fn kind(&self) -> &CqlErrorKind {
-        self
+        &self.0
     }
 
     /// Take the payload by value.
     pub fn into_kind(self) -> CqlErrorKind {
-        self
+        *self.0
     }
 
     /// [`CqlErrorKind::BadCredentials`].
     pub fn bad_credentials() -> Self {
-        CqlErrorKind::BadCredentials
+        CqlErrorKind::BadCredentials.into()
+    }
+}
+
+impl From<CqlErrorKind> for CqlError {
+    fn from(kind: CqlErrorKind) -> Self {
+        Self(Box::new(kind))
+    }
+}
+
+impl std::fmt::Debug for CqlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.kind(), f)
+    }
+}
+
+/// Constructors named after the variant they build, so the call sites that
+/// built a tuple variant (`CqlError::Invalid(msg)`, or
+/// `.map_err(CqlError::ServerError)`) read the same after the payload was
+/// boxed. CamelCase on purpose: each one stands in for an enum variant.
+#[allow(non_snake_case)]
+impl CqlError {
+    /// [`CqlErrorKind::ServerError`].
+    pub fn ServerError(message: String) -> Self {
+        CqlErrorKind::ServerError(message).into()
+    }
+
+    /// [`CqlErrorKind::Protocol`].
+    pub fn Protocol(message: String) -> Self {
+        CqlErrorKind::Protocol(message).into()
+    }
+
+    /// [`CqlErrorKind::DdlProposalNotAgreed`].
+    pub fn DdlProposalNotAgreed(info: Box<DdlProposalNotAgreedInfo>) -> Self {
+        CqlErrorKind::DdlProposalNotAgreed(info).into()
+    }
+
+    /// [`CqlErrorKind::WriteTimeout`].
+    pub fn WriteTimeout(info: Box<WriteTimeoutInfo>) -> Self {
+        CqlErrorKind::WriteTimeout(info).into()
+    }
+
+    /// [`CqlErrorKind::Overloaded`].
+    pub fn Overloaded(message: String) -> Self {
+        CqlErrorKind::Overloaded(message).into()
+    }
+
+    /// [`CqlErrorKind::SyntaxError`].
+    pub fn SyntaxError(message: String) -> Self {
+        CqlErrorKind::SyntaxError(message).into()
+    }
+
+    /// [`CqlErrorKind::Unauthorized`].
+    pub fn Unauthorized(message: String) -> Self {
+        CqlErrorKind::Unauthorized(message).into()
+    }
+
+    /// [`CqlErrorKind::Invalid`].
+    pub fn Invalid(message: String) -> Self {
+        CqlErrorKind::Invalid(message).into()
+    }
+
+    /// [`CqlErrorKind::ReadConflict`].
+    pub fn ReadConflict(message: String) -> Self {
+        CqlErrorKind::ReadConflict(message).into()
+    }
+
+    /// [`CqlErrorKind::ConfigError`].
+    pub fn ConfigError(message: String) -> Self {
+        CqlErrorKind::ConfigError(message).into()
+    }
+
+    /// [`CqlErrorKind::AlreadyExists`].
+    pub fn AlreadyExists(info: Box<AlreadyExistsInfo>) -> Self {
+        CqlErrorKind::AlreadyExists(info).into()
+    }
+
+    /// [`CqlErrorKind::Unprepared`].
+    pub fn Unprepared(id: [u8; 16]) -> Self {
+        CqlErrorKind::Unprepared(id).into()
+    }
+
+    /// [`CqlErrorKind::TransactionFenceClosed`].
+    pub fn TransactionFenceClosed(info: Box<TransactionFenceClosedInfo>) -> Self {
+        CqlErrorKind::TransactionFenceClosed(info).into()
+    }
+
+    /// [`CqlErrorKind::CorruptCell`].
+    pub fn CorruptCell(error: ferrosa_row_bridge::RowDecodeError) -> Self {
+        CqlErrorKind::CorruptCell(error).into()
     }
 }
 
@@ -207,23 +300,23 @@ impl CqlError {
 impl CqlError {
     /// Returns the CQL error code for this error.
     pub fn error_code(&self) -> u32 {
-        match self {
-            Self::ServerError(_) | Self::CorruptCell(_) => 0x0000,
-            Self::Protocol(_) | Self::ProtocolVersionMismatch { .. } => 0x000A,
-            Self::BadCredentials => 0x0100,
-            Self::Unavailable { .. } | Self::DdlProposalNotAgreed { .. } => 0x1000,
-            Self::Overloaded(_) => 0x1001,
-            Self::WriteTimeout { .. } | Self::TransactionTimeout { .. } => 0x1100,
-            Self::ReadTimeout { .. } => 0x1200,
-            Self::SyntaxError(_) => 0x2000,
-            Self::Unauthorized(_) => 0x2100,
-            Self::Invalid(_)
-            | Self::ConditionalUnsupported { .. }
-            | Self::ReadConflict(_)
-            | Self::TransactionFenceClosed { .. } => 0x2200,
-            Self::ConfigError(_) => 0x2300,
-            Self::AlreadyExists { .. } => 0x2400,
-            Self::Unprepared(_) => 0x2500,
+        match self.kind() {
+            CqlErrorKind::ServerError(_) | CqlErrorKind::CorruptCell(_) => 0x0000,
+            CqlErrorKind::Protocol(_) | CqlErrorKind::ProtocolVersionMismatch { .. } => 0x000A,
+            CqlErrorKind::BadCredentials => 0x0100,
+            CqlErrorKind::Unavailable { .. } | CqlErrorKind::DdlProposalNotAgreed { .. } => 0x1000,
+            CqlErrorKind::Overloaded(_) => 0x1001,
+            CqlErrorKind::WriteTimeout { .. } | CqlErrorKind::TransactionTimeout { .. } => 0x1100,
+            CqlErrorKind::ReadTimeout { .. } => 0x1200,
+            CqlErrorKind::SyntaxError(_) => 0x2000,
+            CqlErrorKind::Unauthorized(_) => 0x2100,
+            CqlErrorKind::Invalid(_)
+            | CqlErrorKind::ConditionalUnsupported { .. }
+            | CqlErrorKind::ReadConflict(_)
+            | CqlErrorKind::TransactionFenceClosed { .. } => 0x2200,
+            CqlErrorKind::ConfigError(_) => 0x2300,
+            CqlErrorKind::AlreadyExists { .. } => 0x2400,
+            CqlErrorKind::Unprepared(_) => 0x2500,
         }
     }
 
@@ -239,8 +332,8 @@ impl CqlError {
         buf.put_slice(msg.as_bytes());
 
         // Extra fields for specific error types.
-        match self {
-            Self::Unavailable {
+        match self.kind() {
+            CqlErrorKind::Unavailable {
                 consistency,
                 required,
                 alive,
@@ -249,13 +342,13 @@ impl CqlError {
                 buf.put_i32(saturating_i32(*required));
                 buf.put_i32(saturating_i32(*alive));
             }
-            Self::WriteTimeout(info) => {
+            CqlErrorKind::WriteTimeout(info) => {
                 put_consistency(&mut buf, info.consistency);
                 buf.put_i32(saturating_i32(info.received));
                 buf.put_i32(saturating_i32(info.required));
                 put_string(&mut buf, info.write_type);
             }
-            Self::ReadTimeout {
+            CqlErrorKind::ReadTimeout {
                 consistency,
                 received,
                 required,
@@ -266,7 +359,7 @@ impl CqlError {
                 buf.put_i32(saturating_i32(*required));
                 buf.put_u8(u8::from(*data_present));
             }
-            Self::TransactionTimeout { .. } => {
+            CqlErrorKind::TransactionTimeout { .. } => {
                 // Shares the Write_timeout code (0x1100), so it MUST carry the
                 // Write_timeout trailer — without it the driver reads past the
                 // buffer ("Malformed error field CONSISTENCY … failed to fill
@@ -279,7 +372,7 @@ impl CqlError {
                 buf.put_i32(0); // blockfor
                 put_string(&mut buf, "CAS");
             }
-            Self::DdlProposalNotAgreed(info) => {
+            CqlErrorKind::DdlProposalNotAgreed(info) => {
                 // Shares the Unavailable code (0x1000), so it MUST carry the
                 // Unavailable trailer (`[consistency][required][alive]`) or the
                 // driver reads past the buffer. The DDL went through Raft
@@ -290,13 +383,13 @@ impl CqlError {
                 buf.put_i32(saturating_i32(info.required));
                 buf.put_i32(saturating_i32(info.alive));
             }
-            Self::AlreadyExists(info) => {
+            CqlErrorKind::AlreadyExists(info) => {
                 buf.put_u16(info.keyspace.len() as u16);
                 buf.put_slice(info.keyspace.as_bytes());
                 buf.put_u16(info.table.len() as u16);
                 buf.put_slice(info.table.as_bytes());
             }
-            Self::Unprepared(id) => {
+            CqlErrorKind::Unprepared(id) => {
                 buf.put_u16(16);
                 buf.put_slice(id);
             }
@@ -325,6 +418,12 @@ fn parse_consistency(value: &str) -> ConsistencyLevel {
 }
 
 impl std::fmt::Display for CqlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.kind(), f)
+    }
+}
+
+impl std::fmt::Display for CqlErrorKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ServerError(msg) => write!(f, "server error: {msg}"),
@@ -439,7 +538,7 @@ impl CqlError {
     /// `true` if this is a transaction-timeout error (URS-QEC-B03). Lets a
     /// transport map a timed-out, aborted transaction to its own FAILURE class.
     pub fn is_transaction_timeout(&self) -> bool {
-        matches!(self, Self::TransactionTimeout { .. })
+        matches!(self.kind(), CqlErrorKind::TransactionTimeout { .. })
     }
 }
 
@@ -466,8 +565,10 @@ impl From<ferrosa_schema::SchemaError> for CqlError {
             ferrosa_schema::error::SchemaErrorKind::RoleNotFound(r) => {
                 Self::Invalid(format!("role not found: {r}"))
             }
-            ferrosa_schema::error::SchemaErrorKind::AuthenticationFailed => Self::BadCredentials,
-            ferrosa_schema::error::SchemaErrorKind::AuthenticationThrottled => Self::BadCredentials,
+            ferrosa_schema::error::SchemaErrorKind::AuthenticationFailed => Self::bad_credentials(),
+            ferrosa_schema::error::SchemaErrorKind::AuthenticationThrottled => {
+                Self::bad_credentials()
+            }
             ferrosa_schema::error::SchemaErrorKind::PermissionDenied {
                 role,
                 permission,
@@ -512,12 +613,12 @@ impl From<ferrosa_common::Error> for CqlError {
                 required,
                 data_present,
             } => {
-                return Self::ReadTimeout {
+                return Self::from(CqlErrorKind::ReadTimeout {
                     consistency: parse_consistency(consistency),
                     received: *received,
                     required: *required,
                     data_present: *data_present,
-                };
+                });
             }
             ferrosa_common::ErrorKind::WriteTimeout {
                 consistency,
@@ -536,11 +637,11 @@ impl From<ferrosa_common::Error> for CqlError {
                 required,
                 alive,
             } => {
-                return Self::Unavailable {
+                return Self::from(CqlErrorKind::Unavailable {
                     consistency: parse_consistency(consistency),
                     required: *required,
                     alive: *alive,
-                };
+                });
             }
             _ => {}
         }
@@ -586,7 +687,7 @@ impl CqlError {
     /// through unchanged. Applied at the level that knows the table.
     #[must_use]
     pub fn in_table(mut self, table: &str) -> Self {
-        if let Self::CorruptCell(err) = &mut self {
+        if let CqlErrorKind::CorruptCell(err) = &mut *self.0 {
             *err = err.clone().in_table(table);
         }
         self
@@ -606,11 +707,11 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 consistency,
                 required,
                 alive,
-            } => Self::Unavailable {
+            } => Self::from(CqlErrorKind::Unavailable {
                 consistency: parse_consistency(&consistency),
                 required,
                 alive,
-            },
+            }),
             ferrosa_cluster::error::ClusterErrorKind::WriteTimeout {
                 consistency,
                 received,
@@ -633,12 +734,12 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 received,
                 required,
                 data_present,
-            } => Self::ReadTimeout {
+            } => Self::from(CqlErrorKind::ReadTimeout {
                 consistency: parse_consistency(&consistency),
                 received,
                 required,
                 data_present,
-            },
+            }),
             ferrosa_cluster::error::ClusterErrorKind::Overloaded(msg) => Self::Overloaded(msg),
             // Typed storage refusals map exactly as `From<ferrosa_common::Error>`
             // maps them (Overloaded keeps its `table=.. reason=..` text).
@@ -701,11 +802,11 @@ mod tests {
         assert_eq!(CqlError::Protocol("".into()).error_code(), 0x000A);
         assert_eq!(CqlError::bad_credentials().error_code(), 0x0100);
         assert_eq!(
-            CqlError::Unavailable {
+            CqlError::from(crate::error::CqlErrorKind::Unavailable {
                 consistency: ConsistencyLevel::Quorum,
                 required: 2,
                 alive: 1,
-            }
+            })
             .error_code(),
             0x1000
         );
@@ -720,12 +821,12 @@ mod tests {
             0x1100
         );
         assert_eq!(
-            CqlError::ReadTimeout {
+            CqlError::from(crate::error::CqlErrorKind::ReadTimeout {
                 consistency: ConsistencyLevel::LocalQuorum,
                 received: 1,
                 required: 2,
                 data_present: false,
-            }
+            })
             .error_code(),
             0x1200
         );
@@ -797,10 +898,10 @@ mod tests {
         // the driver fails to deserialize the frame ("Malformed error field
         // CONSISTENCY … failed to fill whole buffer"), as seen against Accord
         // commit timeouts in the nemesis certification (t_03c8b79b).
-        let err = CqlError::TransactionTimeout {
+        let err = CqlError::from(crate::error::CqlErrorKind::TransactionTimeout {
             timeout_ms: 1000,
             elapsed_ms: 1200,
-        };
+        });
         let body = err.encode_body();
 
         assert_eq!(&body[..4], &0x1100u32.to_be_bytes());
@@ -927,21 +1028,22 @@ mod tests {
     }
 
     /// Hot-path size guard: every CQL request's `Result` carries a `CqlError`,
-    /// moved through async state machines on each request. 32 bytes is a
-    /// `String` payload plus the tag: any variant whose payload is larger
-    /// carries it boxed. Reaching 16 means boxing the whole payload behind a
-    /// newtype (forge task t_6e068600).
+    /// moved through async state machines on each request. The error is one
+    /// pointer, so small results come back in registers (forge task
+    /// t_6e068600). The kind stays at a `String` payload plus the tag: a
+    /// variant whose payload is larger carries it boxed.
     #[test]
     fn cql_error_is_small() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<CqlError>(), 8);
+        assert_eq!(size_of::<Result<(), CqlError>>(), 8);
+        assert!(size_of::<Result<u64, CqlError>>() <= 16);
+        assert!(size_of::<Result<std::sync::Arc<()>, CqlError>>() <= 16);
+        assert!(size_of::<Result<bool, CqlError>>() <= 16);
         assert!(
-            std::mem::size_of::<CqlError>() <= 32,
-            "CqlError is {} bytes",
-            std::mem::size_of::<CqlError>()
-        );
-        assert!(
-            std::mem::size_of::<Result<(), CqlError>>() <= 32,
-            "Result<(), CqlError> is {} bytes",
-            std::mem::size_of::<Result<(), CqlError>>()
+            size_of::<CqlErrorKind>() <= 32,
+            "CqlErrorKind is {} bytes",
+            size_of::<CqlErrorKind>()
         );
     }
 

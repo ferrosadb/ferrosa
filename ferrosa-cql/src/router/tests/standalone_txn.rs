@@ -459,7 +459,7 @@ async fn a_below_quorum_write_to_an_advisory_table_is_refused_and_the_row_is_unc
             ),
             other => panic!(
                 "a {cl:?} write to an advisory table must be refused: {}",
-                shown(&other)
+                shown(&other.map_err(CqlError::from))
             ),
         }
         let batch = s
@@ -519,7 +519,10 @@ async fn the_prepared_insert_fast_path_refuses_a_below_quorum_advisory_write() {
     };
     let outcome = route_prepared_insert_fast(&state, &s.ctx, &insert, &[]).await;
     assert!(
-        matches!(&outcome, Some(Err(CqlError::Invalid(_)))),
+        matches!(
+            outcome.as_ref().map(|r| r.as_ref().map_err(CqlError::kind)),
+            Some(Err(crate::error::CqlErrorKind::Invalid(_)))
+        ),
         "the fast path must refuse a ONE write to an advisory table: {:?}",
         outcome.as_ref().map(shown)
     );

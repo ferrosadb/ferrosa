@@ -114,10 +114,10 @@ fn golden_unit_and_small_variants() {
     );
 
     assert_body(
-        &CqlError::ProtocolVersionMismatch {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::ProtocolVersionMismatch {
             requested: 6,
             supported: 5,
-        },
+        }),
         0x000A,
         "Invalid or unsupported protocol version (6); the lowest supported version is 3 \
          and the greatest is 5",
@@ -125,9 +125,9 @@ fn golden_unit_and_small_variants() {
     );
 
     assert_body(
-        &CqlError::ConditionalUnsupported {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::ConditionalUnsupported {
             scope: "a BEGIN TRANSACTION block",
-        },
+        }),
         0x2200,
         "IF conditions are not supported in a BEGIN TRANSACTION block: the statement was \
          rejected and nothing was written (issue the conditional statement on its own \
@@ -139,11 +139,11 @@ fn golden_unit_and_small_variants() {
 #[test]
 fn golden_availability_and_timeout_variants() {
     assert_body(
-        &CqlError::Unavailable {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::Unavailable {
             consistency: ConsistencyLevel::Quorum,
             required: 2,
             alive: 1,
-        },
+        }),
         0x1000,
         "unavailable: CL=QUORUM, required=2, alive=1",
         &cl_counts(ConsistencyLevel::Quorum, 2, 1),
@@ -161,12 +161,12 @@ fn golden_availability_and_timeout_variants() {
     let mut trailer = cl_counts(ConsistencyLevel::All, 2, 3);
     trailer.push(1);
     assert_body(
-        &CqlError::ReadTimeout {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::ReadTimeout {
             consistency: ConsistencyLevel::All,
             received: 2,
             required: 3,
             data_present: true,
-        },
+        }),
         0x1200,
         "read timeout: CL=ALL, received=2, required=3, data_present=true",
         &trailer,
@@ -175,11 +175,11 @@ fn golden_availability_and_timeout_variants() {
     // Counts past i32::MAX saturate on the wire but print in full.
     let huge = usize::MAX;
     assert_body(
-        &CqlError::Unavailable {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::Unavailable {
             consistency: ConsistencyLevel::One,
             required: huge,
             alive: 0,
-        },
+        }),
         0x1000,
         &format!("unavailable: CL=ONE, required={huge}, alive=0"),
         &cl_counts(ConsistencyLevel::One, i32::MAX, 0),
@@ -188,10 +188,10 @@ fn golden_availability_and_timeout_variants() {
     let mut trailer = cl_counts(ConsistencyLevel::Serial, 0, 0);
     trailer.extend_from_slice(&cql_string("CAS"));
     assert_body(
-        &CqlError::TransactionTimeout {
+        &CqlError::from(ferrosa_cql::error::CqlErrorKind::TransactionTimeout {
             timeout_ms: 1000,
             elapsed_ms: 1200,
-        },
+        }),
         0x1100,
         "transaction timed out and was aborted: budget=1000ms, elapsed=1200ms; nothing \
          was persisted",
