@@ -21,7 +21,8 @@ executive_summary: >
 
 Severity, occurrence and detection are each 1 to 10 (higher is worse, more
 frequent, harder to detect). RPN is their product. Occurrence is scored for the
-design as written, were it implemented without the mitigation. Work items exist
+design as written, were it implemented without the mitigation. Encryption is opt-in per
+table; FM-4 to FM-7, FM-11, FM-21 and FM-32 arise only for tables that turn it on. Work items exist
 for RPN of 200 or more and for every severity-10 item.
 
 ## Failure modes

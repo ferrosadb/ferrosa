@@ -715,8 +715,13 @@ covering read consults newer generations the way any index read does.
 
 ## Encryption at rest with a customer-held key
 
-Tables can be encrypted with a key the customer controls. It is configured the way compression
-is, per table, and applied at the same point in the writer:
+**Encryption is opt-in.** It is off by default, no table requires it, and an `fnf` table
+without it is a fully supported configuration: framing, checksums, ranged reads, indexes and
+integrity evidence all work without a key. Nothing in this section applies to a table that
+has not set the option, and a cluster with no encrypted table needs no key source at all.
+
+A table can be encrypted with a key the customer controls. It is configured the way
+compression is, per table, and applied at the same point in the writer:
 
 ```
 ALTER TABLE ks.t WITH encryption = {
@@ -774,8 +779,9 @@ inside TLS. An attacker who records that traffic today and has a quantum compute
 recovers the DEK or the data if the key exchange was classical, whatever cipher protects the
 file. So the requirement covers the key-service connection, internode connections and the
 object-store connection. How a supplied secret reaches the node is the secrets manager's
-transport, outside this format. A connection that cannot
-negotiate ML-KEM fails; it does not continue with a classical exchange.
+transport, outside this format. For a connection that carries an encrypted table's keys or
+data, one that cannot negotiate ML-KEM fails; it does not continue with a classical
+exchange. A cluster with no encrypted table is not held to this requirement.
 
 One decision is open here: whether a **hybrid** exchange (ML-KEM combined with X25519, the form
 most services deploy) is acceptable, or only pure ML-KEM. Hybrid is no weaker than ML-KEM
@@ -789,7 +795,7 @@ Limits, stated plainly:
   authentication of a live connection, not the confidentiality of recorded traffic, so it is
   not a store-now-decrypt-later risk. It is not post-quantum.
 - **Whether a given endpoint offers ML-KEM** has to be established per provider and Region. Where
-  it does not, production mode refuses to start against it.
+  it does not, production mode refuses to serve an encrypted table against it.
 - **On reports that language models have broken particular ciphers:** no such break is known to
   this document, and the design does not depend on the question. The defence against any
   future break, by any means, is the same: every file names its algorithms, the allow-list is

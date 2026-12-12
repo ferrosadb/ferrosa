@@ -33,7 +33,7 @@ raised and that only the owner can settle.
 | D4 | Object size, chunk size and read behaviour are tunables. Every file records the settings that shaped it. | ADR-022, Tunables |
 | D5 | Scalar secondary indexes are components of the format. Postings carry an in-file locator. | ADR-022, Secondary indexes and links |
 | D6 | A link is a typed reference cell. Links across files are logical keys, never physical pointers. | ADR-022, Links |
-| D7 | Encryption at rest uses a customer-held key, configured per table like compression, applied after compression. | ADR-022, Encryption |
+| D7 | Encryption at rest is opt-in per table and off by default; no table requires it. When on, it uses a customer-held key, is configured like compression, and is applied after compression. | ADR-022, Encryption; owner, 2026-12-12 |
 | D8 | Only post-quantum algorithms are supported. The allow-list is compiled in. | ADR-022, Algorithm policy |
 | D9 | An encrypted unit is bound to its owning record and ordinal, not to its byte offset. | ADR-022, Order and units; `ObjectFormat.lean` |
 | D11 | A partition is a chain of bounded frames. A reader refuses a chain with a gap or no last frame. (Was O4.) | Owner, 2026-12-11; ADR-022, Layout |
@@ -53,7 +53,7 @@ Each row names the failure mode or threat that raised it.
 | O3 | One object per component, or one object per generation? | One per component. It matches the upload manager and the evicted-read path. | ADR-022 open point |
 | O5 | How is a small partition encrypted? Two units and a directory per record add about 102 bytes (26 of framing, 56 of encryption, 20 of directory). | One unit per record below a size threshold, with no directory. | FM-11 |
 | O6 | With the `kms` source, is there a table-level key between the customer's key and the per-file key? | Yes. It reduces key-service calls from one per file to one per table. Not needed for `env`. | FM-32 |
-| O7 | Under the post-quantum policy, what happens with an object store or key-service endpoint that does not offer ML-KEM key exchange? | Production mode refuses it. A development-mode override is allowed and logged. | T-5 |
+| O7 | Under the post-quantum policy, what happens with an object store or key-service endpoint that does not offer ML-KEM key exchange? | Production mode refuses to serve an encrypted table against it; unencrypted tables are unaffected. A development-mode override is allowed and logged. | T-5 |
 | O11 | Where does the manifest signing key live? | The same two sources as the encryption key (D14): signed by the key service, or an ML-DSA-87 private key supplied as a secret. | D13 |
 | O9 | Does the graph layer derive incoming adjacency from an index on the link column? | No. Keep the synchronous OUT and IN rows; an index is built per file and can lag. | FM-23 |
 

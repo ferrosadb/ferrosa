@@ -28,6 +28,11 @@ model's T19 (SSTables readable by anyone with bucket access).
 
 Nothing here is implemented. Threats are against the design as written.
 
+Encryption is opt-in per table and off by default. Threats about keys, wrapping and
+key exchange (T-2, T-4 to T-6, T-8 to T-11, T-15, T-16) apply only to tables that turn it on.
+An unencrypted table relies on bucket-side encryption and access control for
+confidentiality, as today, and still gets the integrity controls (T-1, T-17).
+
 ## Data flow and trust boundaries
 
 ```mermaid
