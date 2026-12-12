@@ -2537,3 +2537,9 @@ Tests: `engine::tests::an_fnf_table_flushes_compacts_restarts_and_reads_back`,
 `changing_a_table_between_bti_and_fnf_keeps_every_row`,
 `write_options_take_the_data_file_format_from_the_table_then_the_node`,
 `runtime_tuning::tests::sstable_format_setting_names_bti_or_fnf_and_refuses_anything_else`.
+## Projected scans judge visibility on the whole row (t_f78d3899)
+
+`range_iter_projected` and `range_iter_projected_fragmented` return SSTable rows
+whose unwanted cells keep their liveness with empty values (see ferrosa-sstable),
+so a row kept alive only by an unread cell is returned, exactly as `range_iter`
+returns it. Evidence: `tests/projected_visibility.rs`.

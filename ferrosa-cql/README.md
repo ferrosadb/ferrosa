@@ -691,6 +691,12 @@ key-only no-LIMIT queries keep the bounded streaming path. `fts_score()` is
 rejected without an `fts_match` predicate. The parser does not accept
 `SELECT *, fts_score(...)`; project columns explicitly.
 
+## Projected scans and unread columns (t_f78d3899)
+
+A projected scan's rows carry value-elided cells for columns outside the SELECT
+list, so a row alive only through such a column is still returned. The router
+decodes every projected stream with `ferrosa_row_bridge::projected_storage_to_table`.
+
 ## Socket tunables
 
 `tunables.rs` resolves the client-socket numbers once from the environment.

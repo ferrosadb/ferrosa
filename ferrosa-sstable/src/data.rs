@@ -574,10 +574,9 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
     }
 
     /// Projection-aware companion to [`Self::read_next_clustered_row`].
-    /// Decodes only the cells whose ordinals are in `wanted`
-    /// (byte-skipping the rest via `read_cell_skip`), matching
-    /// [`Self::read_partition_projected`]. An empty `wanted` yields
-    /// rows with empty `cells`. Returns `Ok(None)` at
+    /// Decodes the values of only the cells whose ordinals are in
+    /// `wanted` (the rest come back value-elided via `read_cell_elided`),
+    /// matching [`Self::read_partition_projected`]. Returns `Ok(None)` at
     /// end-of-partition (or a range-tombstone marker).
     ///
     /// Must be preceded by [`Self::read_partition_header_only`].
@@ -1672,20 +1671,18 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
         )))
     }
 
-    /// Read the next partition with a column projection — only the
-    /// cells whose ordinals are in `wanted` are decoded; all others
-    /// are byte-skipped via `read_cell_skip`. Used by the CQL fast
+    /// Read the next partition with a column projection — the cells
+    /// whose ordinals are in `wanted` are decoded whole; every other
+    /// cell keeps its metadata with its value elided (`read_cell_elided`),
+    /// so row visibility matches a full read. Used by the CQL fast
     /// path for `SELECT col1, col2, ... FROM t` where many columns
     /// (especially wide embedding vectors) live in the table but
     /// only a few are projected.
     ///
     /// `wanted` is interpreted against the SerializationHeader's
     /// `regular_columns` ordinal space (and `static_columns` for
-    /// static rows). An empty `wanted` slice means "no cells at all"
-    /// — the row is returned with clustering + metadata only, same
-    /// shape as `read_partition_metadata` but going through the
-    /// per-cell skip path so it works even when the body-end
-    /// arithmetic isn't trusted.
+    /// static rows). An empty `wanted` slice decodes no value at all;
+    /// every cell comes back value-elided.
     ///
     /// Returns `Ok(None)` at EOF.
     pub fn read_partition_projected(&mut self, wanted: &[u16]) -> Result<Option<Partition>> {
@@ -1747,9 +1744,9 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
 
     /// Decode a row's clustering key + liveness + row deletion, then
     /// for each present column decode the cell if its ordinal is in
-    /// `wanted`, otherwise skip it via `read_cell_skip`. The
-    /// returned `Row.cells` contains only the cells the caller asked
-    /// for.
+    /// `wanted`, otherwise its metadata only (`read_cell_elided`). The
+    /// returned `Row.cells` holds every present cell; only the wanted
+    /// ones carry their value.
     fn read_row_projected(&mut self, flags: u8, is_static: bool, wanted: &[u16]) -> Result<Row> {
         self.legacy_fixed_value_lengths = false;
         // Clustering (same as read_row).
@@ -1824,99 +1821,25 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
             DeletionTime::LIVE
         };
 
-        // Columns present (same as read_row).
-        let columns = if is_static {
-            &self.header.static_columns
-        } else {
-            &self.header.regular_columns
-        };
-        let num_columns = columns.len();
-
+        // Every present cell is decoded: a wanted cell whole, any other with
+        // its metadata only and its value byte-skipped (`read_cell_elided`).
+        // Row visibility and the cross-source merge depend on every cell's
+        // timestamp, TTL and tombstone state, so a row kept alive only by a
+        // column the query did not ask for must still carry that column.
+        let mut cells = Vec::new();
         if wanted.is_empty() {
-            let skipped_cells = (|| -> Result<()> {
-                let present_columns = if flags & HAS_ALL_COLUMNS != 0 {
-                    PresentColumns::All
-                } else {
-                    PresentColumns::Subset(self.read_columns_subset(num_columns)?)
-                };
-                let has_complex_deletion = flags & HAS_COMPLEX_DELETION != 0;
-                for col_idx in present_columns.iter(num_columns) {
-                    let (is_complex, value_type) =
-                        complex_col_meta(&columns[col_idx].1, self.header.complex_collections);
-                    if is_complex {
-                        // Skip-all path: consume the complex deletion, emit nothing.
-                        self.read_complex_deletion(has_complex_deletion)?;
-                        let (count, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-                        self.pos += n as u64;
-                        for _ in 0..count {
-                            self.read_cell_skip(&liveness, value_type, true)?;
-                        }
-                    } else {
-                        self.read_cell_skip(&liveness, value_type, false)?;
-                    }
-                }
-                Ok(())
-            })();
-
-            if skipped_cells.is_err() {
+            // Key-only projections tolerate a legacy sparse row whose cell
+            // area does not decode: its body length still bounds it, and the
+            // row is returned without cells, as before.
+            if self
+                .read_projected_cells(flags, is_static, wanted, &liveness, &mut cells)
+                .is_err()
+            {
+                cells.clear();
                 self.pos = body_end;
             }
-
-            return Ok(Row {
-                clustering,
-                cells: Vec::new(),
-                deletion,
-                primary_key_liveness: liveness,
-            });
-        }
-
-        let present_columns = if flags & HAS_ALL_COLUMNS != 0 {
-            PresentColumns::All
         } else {
-            PresentColumns::Subset(self.read_columns_subset(num_columns)?)
-        };
-
-        // Per-column (is_complex, value_type) is derived INLINE in the loop below
-        // rather than precomputed into a `Vec<(usize, bool, String)>`: the table
-        // allocated one `String` per column per row, and `columns` borrows
-        // through `Self::header` (`&'a`) while `collection_value_type` returns a
-        // `&str`, so no owned metadata is required.
-        let has_complex_deletion = flags & HAS_COMPLEX_DELETION != 0;
-
-        // For each present column: decode if wanted, skip otherwise. A complex
-        // (collection) column is `[complex deletion?] uvint(cell-count)` then that
-        // many element cells — read or skip all of them as a unit.
-        // `wanted` is small (typical SELECT projects a few cols), so linear
-        // contains() is faster than a HashSet for the common case.
-        let mut cells = Vec::with_capacity(wanted.len().min(present_columns.len(num_columns)));
-        for col_idx in present_columns.iter(num_columns) {
-            let (is_complex, value_type) =
-                complex_col_meta(&columns[col_idx].1, self.header.complex_collections);
-            let col_u16 = col_idx as u16;
-            let want = wanted.contains(&col_u16);
-            if is_complex {
-                let dt = self.read_complex_deletion(has_complex_deletion)?;
-                if want {
-                    if let Some(sentinel) = complex_deletion_sentinel(dt) {
-                        cells.push((col_u16, sentinel));
-                    }
-                }
-                let (count, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-                self.pos += n as u64;
-                for _ in 0..count {
-                    if want {
-                        let cell = self.read_cell(&liveness, value_type, true)?;
-                        cells.push((col_u16, cell));
-                    } else {
-                        self.read_cell_skip(&liveness, value_type, true)?;
-                    }
-                }
-            } else if want {
-                let cell = self.read_cell(&liveness, value_type, false)?;
-                cells.push((col_u16, cell));
-            } else {
-                self.read_cell_skip(&liveness, value_type, false)?;
-            }
+            self.read_projected_cells(flags, is_static, wanted, &liveness, &mut cells)?;
         }
 
         Ok(Row {
@@ -1925,6 +1848,61 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
             deletion,
             primary_key_liveness: liveness,
         })
+    }
+
+    /// The cell area of a projected row: cells whose ordinal is in `wanted`
+    /// are decoded whole, every other cell (and complex-column deletion)
+    /// with its metadata only. `wanted` is small (a SELECT projects a few
+    /// columns), so a linear `contains` beats a set.
+    fn read_projected_cells(
+        &mut self,
+        flags: u8,
+        is_static: bool,
+        wanted: &[u16],
+        liveness: &LivenessInfo,
+        cells: &mut Vec<(u16, CellValue)>,
+    ) -> Result<()> {
+        let columns = if is_static {
+            &self.header.static_columns
+        } else {
+            &self.header.regular_columns
+        };
+        let num_columns = columns.len();
+        let present_columns = if flags & HAS_ALL_COLUMNS != 0 {
+            PresentColumns::All
+        } else {
+            PresentColumns::Subset(self.read_columns_subset(num_columns)?)
+        };
+        let has_complex_deletion = flags & HAS_COMPLEX_DELETION != 0;
+        cells.reserve(present_columns.len(num_columns));
+        // A complex (collection) column is `[complex deletion?]
+        // uvint(cell-count)` then that many element cells.
+        for col_idx in present_columns.iter(num_columns) {
+            let (is_complex, value_type) =
+                complex_col_meta(&columns[col_idx].1, self.header.complex_collections);
+            let col_u16 = col_idx as u16;
+            let want = wanted.contains(&col_u16);
+            let count = if is_complex {
+                let dt = self.read_complex_deletion(has_complex_deletion)?;
+                if let Some(sentinel) = complex_deletion_sentinel(dt) {
+                    cells.push((col_u16, sentinel));
+                }
+                let (count, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
+                self.pos += n as u64;
+                count
+            } else {
+                1
+            };
+            for _ in 0..count {
+                let cell = if want {
+                    self.read_cell(liveness, value_type, is_complex)?
+                } else {
+                    self.read_cell_elided(liveness, value_type, is_complex)?
+                };
+                cells.push((col_u16, cell));
+            }
+        }
+        Ok(())
     }
 
     fn read_columns_subset(&mut self, num_columns: usize) -> Result<Vec<usize>> {
@@ -2030,82 +2008,33 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
     // Reference: Cell.Serializer in Cell.java lines 377-419
     // -----------------------------------------------------------------------
 
-    /// Advance the read position past a single cell without
-    /// materializing its value. Reads the same flag + varint sequence
-    /// as `read_cell` but discards the parsed timestamps and skips
-    /// the value bytes via a position bump rather than allocating
-    /// a buffer + read_exact_at — saves one syscall, one heap alloc,
-    /// and the value-byte memcpy per skipped cell. Used by the
-    /// projection-aware decode path so cells outside the SELECT list
-    /// never pay the read+decode cost (especially big values like
-    /// vector embeddings).
-    fn read_cell_skip(
+    /// Decode a single cell's metadata without materializing its value:
+    /// the same flags, timestamp, TTL, local deletion time and complex path
+    /// as `read_cell`, with the value bytes skipped by a position bump (no
+    /// buffer, no read). A live or expiring cell comes back with an empty
+    /// value ([`CellValue::elide_value`]); a tombstone as a tombstone.
+    ///
+    /// The projection path decodes every column it does not want this way, so
+    /// a large unwanted value (a vector embedding) is never read while the
+    /// row's visibility still sees the cell.
+    fn read_cell_elided(
         &mut self,
         row_liveness: &LivenessInfo,
         value_type: &str,
         is_complex: bool,
-    ) -> Result<()> {
-        let mut cell_flags_buf = [0u8; 1];
-        self.reader.read_exact_at(&mut cell_flags_buf, self.pos)?;
-        self.pos += 1;
-        let cell_flags = cell_flags_buf[0];
-        validate_cell_flags(cell_flags)?;
-
-        let is_deleted = cell_flags & CELL_IS_DELETED != 0;
-        let is_expiring = cell_flags & CELL_IS_EXPIRING != 0;
-        let has_empty_value = cell_flags & CELL_HAS_EMPTY_VALUE != 0;
-        let use_row_timestamp = cell_flags & CELL_USE_ROW_TIMESTAMP != 0;
-        let use_row_ttl = cell_flags & CELL_USE_ROW_TTL != 0;
-        let _ = row_liveness; // borrow only to mirror read_cell signature.
-
-        if !use_row_timestamp {
-            let (_, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-            self.pos += n as u64;
-        }
-        if !use_row_ttl && (is_deleted || is_expiring) {
-            let (_, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-            self.pos += n as u64;
-        }
-        if !use_row_ttl && is_expiring {
-            let (_, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-            self.pos += n as u64;
-        }
-        // Cell path (complex columns): skip `uvint(len) + bytes`.
-        if is_complex {
+    ) -> Result<CellValue> {
+        let head = self.read_cell_head(row_liveness)?;
+        let path = if is_complex {
             let (plen, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
             self.pos += n as u64;
-            if plen > MAX_VALUE_LEN as u64 {
-                return Err(Error::from(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "cell path length {plen} exceeds maximum ({MAX_VALUE_LEN}), likely corrupt SSTable"
-                    ),
-                )));
-            }
-            self.pos += plen;
-        }
-        if !has_empty_value {
-            let vlen = if is_complex {
-                // Collection element values are always length-prefixed.
-                let (vlen, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-                self.pos += n as u64;
-                vlen
-            } else if let Some(fixed_len) = marshal::value_length_if_fixed(value_type) {
-                if self.legacy_fixed_value_lengths {
-                    let saved = self.pos;
-                    let (encoded_len, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-                    if encoded_len == fixed_len as u64 {
-                        self.pos += n as u64;
-                    } else {
-                        self.pos = saved;
-                    }
-                }
-                fixed_len as u64
-            } else {
-                let (vlen, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-                self.pos += n as u64;
-                vlen
-            };
+            let mut path = Vec::new();
+            self.read_value_bytes_into(plen as usize, "cell path", &mut path)?;
+            Some(path)
+        } else {
+            None
+        };
+        if !head.has_empty_value {
+            let vlen = self.read_value_len(value_type, is_complex)?;
             // Same corruption guard as read_value_bytes so a bogus vlen
             // doesn't carry us past EOF silently. This path only skips the
             // value (no allocation), so it guards without reading.
@@ -2119,7 +2048,94 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
             }
             self.pos += vlen;
         }
-        Ok(())
+        let mut cell = CellValue::tombstone(0, 0);
+        head.apply_to(&mut cell);
+        if !head.is_deleted {
+            cell.value = Some(CellBytes::default());
+        }
+        cell.path = path;
+        Ok(cell)
+    }
+
+    /// The length of a non-empty cell value at the read position, consuming
+    /// its length prefix when it has one.
+    fn read_value_len(&mut self, value_type: &str, is_complex: bool) -> Result<u64> {
+        if is_complex {
+            // A collection element value is always length-prefixed (uvint),
+            // even when its element type is fixed-width.
+            let (vlen, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
+            self.pos += n as u64;
+            return Ok(vlen);
+        }
+        if let Some(fixed_len) = marshal::value_length_if_fixed(value_type) {
+            if self.legacy_fixed_value_lengths {
+                let saved = self.pos;
+                let (encoded_len, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
+                if encoded_len == fixed_len as u64 {
+                    self.pos += n as u64;
+                } else {
+                    self.pos = saved;
+                }
+            }
+            return Ok(fixed_len as u64);
+        }
+        let (vlen, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
+        self.pos += n as u64;
+        Ok(vlen)
+    }
+
+    /// A cell's flags, timestamp, local deletion time and TTL, in that order
+    /// on disk. Shared by the value and the metadata-only readers so the two
+    /// cannot decode a cell's liveness differently.
+    fn read_cell_head(&mut self, row_liveness: &LivenessInfo) -> Result<CellHead> {
+        let mut cell_flags_buf = [0u8; 1];
+        self.reader.read_exact_at(&mut cell_flags_buf, self.pos)?;
+        self.pos += 1;
+        let cell_flags = cell_flags_buf[0];
+        validate_cell_flags(cell_flags)?;
+
+        let is_deleted = cell_flags & CELL_IS_DELETED != 0;
+        let is_expiring = cell_flags & CELL_IS_EXPIRING != 0;
+        let use_row_timestamp = cell_flags & CELL_USE_ROW_TIMESTAMP != 0;
+        let use_row_ttl = cell_flags & CELL_USE_ROW_TTL != 0;
+
+        let timestamp = if use_row_timestamp {
+            row_liveness.timestamp
+        } else {
+            let (delta, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
+            self.pos += n as u64;
+            self.decode_timestamp(delta)
+        };
+        // Local deletion time (for tombstones and expiring cells).
+        let local_deletion_time = if use_row_ttl {
+            row_liveness.local_deletion_time
+        } else if is_deleted || is_expiring {
+            let (ldt_delta, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
+            self.pos += n as u64;
+            self.header
+                .min_local_deletion_time
+                .wrapping_add(ldt_delta as i32)
+        } else {
+            ferrosa_common::NO_DELETION_TIME
+        };
+        // TTL (for expiring cells only).
+        let ttl = if use_row_ttl {
+            row_liveness.ttl
+        } else if is_expiring {
+            let (ttl_delta, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
+            self.pos += n as u64;
+            self.header.min_ttl.wrapping_add(ttl_delta as i32)
+        } else {
+            ferrosa_common::NO_TTL
+        };
+        Ok(CellHead {
+            is_deleted,
+            is_expiring,
+            has_empty_value: cell_flags & CELL_HAS_EMPTY_VALUE != 0,
+            timestamp,
+            ttl,
+            local_deletion_time,
+        })
     }
 
     fn read_value_or_span(
@@ -2233,50 +2249,8 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
         out: &mut CellValue,
         mut span: Option<&mut ValueSpan>,
     ) -> Result<()> {
-        let mut cell_flags_buf = [0u8; 1];
-        self.reader.read_exact_at(&mut cell_flags_buf, self.pos)?;
-        self.pos += 1;
-        let cell_flags = cell_flags_buf[0];
-        validate_cell_flags(cell_flags)?;
-
-        let is_deleted = cell_flags & CELL_IS_DELETED != 0;
-        let is_expiring = cell_flags & CELL_IS_EXPIRING != 0;
-        let has_empty_value = cell_flags & CELL_HAS_EMPTY_VALUE != 0;
-        let use_row_timestamp = cell_flags & CELL_USE_ROW_TIMESTAMP != 0;
-        let use_row_ttl = cell_flags & CELL_USE_ROW_TTL != 0;
-
-        // Timestamp (unsigned varint delta)
-        let timestamp = if use_row_timestamp {
-            row_liveness.timestamp
-        } else {
-            let (delta, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-            self.pos += n as u64;
-            self.decode_timestamp(delta)
-        };
-
-        // Local deletion time (for tombstones and expiring cells)
-        let local_deletion_time = if use_row_ttl {
-            row_liveness.local_deletion_time
-        } else if is_deleted || is_expiring {
-            let (ldt_delta, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-            self.pos += n as u64;
-            self.header
-                .min_local_deletion_time
-                .wrapping_add(ldt_delta as i32)
-        } else {
-            ferrosa_common::NO_DELETION_TIME
-        };
-
-        // TTL (for expiring cells only)
-        let ttl = if use_row_ttl {
-            row_liveness.ttl
-        } else if is_expiring {
-            let (ttl_delta, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-            self.pos += n as u64;
-            self.header.min_ttl.wrapping_add(ttl_delta as i32)
-        } else {
-            ferrosa_common::NO_TTL
-        };
+        let head = self.read_cell_head(row_liveness)?;
+        let has_empty_value = head.has_empty_value;
 
         // Cell path (complex/collection columns only): `uvint(len) + bytes`,
         // between the ttl and the value. Present for every element cell of a
@@ -2305,51 +2279,48 @@ impl<'a, R: ReadAt> DataReader<'a, R> {
                     len: 0,
                 };
             }
-        } else if is_complex {
-            // A collection element value is always length-prefixed (uvint), even
-            // when its element type is fixed-width — matching Cassandra.
-            let (vlen, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-            self.pos += n as u64;
+        } else {
+            let vlen = self.read_value_len(value_type, is_complex)?;
             self.read_value_or_span(
                 vlen as usize,
                 out.value.get_or_insert_with(CellBytes::default),
                 span,
             )?;
-        } else {
-            let vlen = if let Some(fixed_len) = marshal::value_length_if_fixed(value_type) {
-                if self.legacy_fixed_value_lengths {
-                    let saved = self.pos;
-                    let (encoded_len, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-                    if encoded_len == fixed_len as u64 {
-                        self.pos += n as u64;
-                    } else {
-                        self.pos = saved;
-                    }
-                }
-                fixed_len
-            } else {
-                let (vlen, n) = varint::read_unsigned_vint_at(self.reader, self.pos)?;
-                self.pos += n as u64;
-                vlen as usize
-            };
-            self.read_value_or_span(vlen, out.value.get_or_insert_with(CellBytes::default), span)?;
         };
 
-        out.timestamp = timestamp;
-        out.ttl = if is_expiring && !is_deleted {
-            ttl
+        head.apply_to(out);
+        Ok(())
+    }
+}
+
+/// The metadata at the head of an encoded cell, ahead of its path and value.
+struct CellHead {
+    is_deleted: bool,
+    is_expiring: bool,
+    has_empty_value: bool,
+    timestamp: i64,
+    ttl: i32,
+    local_deletion_time: i32,
+}
+
+impl CellHead {
+    /// Write this head's timestamp, TTL and local deletion time to `out`,
+    /// and drop its value when the cell is a tombstone.
+    fn apply_to(&self, out: &mut CellValue) {
+        out.timestamp = self.timestamp;
+        out.ttl = if self.is_expiring && !self.is_deleted {
+            self.ttl
         } else {
             ferrosa_common::NO_TTL
         };
-        out.local_deletion_time = if is_deleted || is_expiring {
-            local_deletion_time
+        out.local_deletion_time = if self.is_deleted || self.is_expiring {
+            self.local_deletion_time
         } else {
             ferrosa_common::NO_DELETION_TIME
         };
-        if is_deleted {
+        if self.is_deleted {
             out.value = None;
         }
-        Ok(())
     }
 }
 
@@ -2468,7 +2439,7 @@ mod tests {
                 "org.apache.cassandra.db.marshal.UTF8Type",
                 false,
             );
-            let skip = skip_reader.read_cell_skip(
+            let skip = skip_reader.read_cell_elided(
                 &liveness,
                 "org.apache.cassandra.db.marshal.UTF8Type",
                 false,

@@ -8093,8 +8093,9 @@ impl<F: FlushTarget> TableStore<F> {
     }
 
     /// Projection-aware variant of `range_iter`. SSTable cells
-    /// whose ordinals are NOT in `wanted` are byte-skipped via
-    /// `DataReader::read_cell_skip` — saves one syscall + one heap
+    /// whose ordinals are NOT in `wanted` keep their liveness metadata and
+    /// have their values skipped (`DataReader::read_cell_elided`, so row
+    /// visibility is judged on the whole row) — saves one syscall + one heap
     /// alloc + the value-byte memcpy per skipped cell. Memtable
     /// partitions retain their full cells (already in memory).
     ///
@@ -14652,10 +14653,15 @@ mod tests {
             .unwrap();
 
         // Then the reader decodes legacy physical ordinal 1 and exposes it as ordinal 0.
+        // Column b keeps its metadata with its value elided.
         let row = &partition.rows[0];
-        assert_eq!(row.cells.len(), 1);
+        assert_eq!(row.cells.len(), 2);
         assert_eq!(row.cells[0].0, 0);
         assert_eq!(row.cells[0].1.value.as_deref(), Some(b"aye".as_slice()));
+        assert_eq!(
+            (row.cells[1].0, row.cells[1].1.value.as_deref()),
+            (1, Some(b"".as_slice()))
+        );
         assert!(
             futures::StreamExt::next(&mut stream).await.is_none(),
             "expected exactly one partition"

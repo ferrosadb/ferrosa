@@ -8886,6 +8886,10 @@ async fn route_select_user_table_inner(
                                 });
                         let wanted = projection_storage_ordinals_for_select_scan(s, table_meta)
                             .expect("full partition-key projection is always projectable");
+                        let projected_mapping = ferrosa_row_bridge::projected_storage_to_table(
+                            &storage_to_table,
+                            &wanted,
+                        );
                         let stream = state
                             .write_path
                             .load()
@@ -8906,7 +8910,7 @@ async fn route_select_user_table_inner(
                                 all_col_types: &all_col_types,
                                 pk_indices: &pk_indices,
                                 ck_indices: &ck_indices,
-                                storage_to_table: &storage_to_table,
+                                storage_to_table: &projected_mapping,
                                 clustering_order: &clustering_order,
                             },
                         )
@@ -8954,6 +8958,14 @@ async fn route_select_user_table_inner(
                         // an unprojected cell).
                         let scan_projection =
                             projection_storage_ordinals_for_select_scan(s, table_meta);
+                        // A projected scan's unselected cells carry no value.
+                        let scan_mapping = match &scan_projection {
+                            Some(wanted) => ferrosa_row_bridge::projected_storage_to_table(
+                                &storage_to_table,
+                                wanted,
+                            ),
+                            None => storage_to_table.to_vec(),
+                        };
 
                         let stream = if let Some(wanted) = scan_projection {
                             state
@@ -8989,7 +9001,7 @@ async fn route_select_user_table_inner(
                                 all_col_types: &all_col_types,
                                 pk_indices: &pk_indices,
                                 ck_indices: &ck_indices,
-                                storage_to_table: &storage_to_table,
+                                storage_to_table: &scan_mapping,
                                 clustering_order: &clustering_order,
                             },
                             progress.remaining_limit(),
@@ -9244,6 +9256,17 @@ async fn route_select_user_table_inner(
                             } else {
                                 None
                             };
+                            // Rows of a projected scan carry no value for an
+                            // unprojected cell; decode only the projection.
+                            let projected_mapping = |wanted: &Option<Vec<u16>>| match wanted {
+                                Some(wanted) => ferrosa_row_bridge::projected_storage_to_table(
+                                    &storage_to_table,
+                                    wanted,
+                                ),
+                                None => storage_to_table.to_vec(),
+                            };
+                            let stream_mapping = projected_mapping(&projection_wanted);
+                            let count_mapping = projected_mapping(&count_projection_wanted);
                             // Projected full-scan stream. When the query only needs
                             // a subset of regular cells (e.g. `SELECT DISTINCT
                             // <partition-key column>`), route through the streaming,
@@ -9431,7 +9454,7 @@ async fn route_select_user_table_inner(
                                     all_col_types: &all_col_types,
                                     pk_indices: &pk_indices,
                                     ck_indices: &ck_indices,
-                                    storage_to_table: &storage_to_table,
+                                    storage_to_table: &count_mapping,
                                     clustering_order: &clustering_order,
                                 };
                                 let predicate_context = SelectPredicateContext {
@@ -9512,7 +9535,7 @@ async fn route_select_user_table_inner(
                                         all_col_types: &all_col_types,
                                         pk_indices: &pk_indices,
                                         ck_indices: &ck_indices,
-                                        storage_to_table: &storage_to_table,
+                                        storage_to_table: &stream_mapping,
                                         clustering_order: &clustering_order,
                                     },
                                 )
@@ -39003,6 +39026,70 @@ mod tests {
             n as usize,
             "a paged traversal must visit every row exactly once"
         );
+    }
+
+    /// A projected scan (`SELECT k, a`) decodes only `a`'s values, but row 1's
+    /// primary-key liveness has expired and only `b` (not selected) keeps it
+    /// alive. It must still be returned, from SSTables, unpaged and paged; and
+    /// the unselected `b` cells, whose values the projection never read, must
+    /// not be decoded as data (an empty int would fail the read).
+    #[tokio::test]
+    async fn a_projected_scan_keeps_rows_alive_through_unselected_columns() {
+        let (state, _dir) = setup();
+        let auth = dev_auth();
+        let ks = Some("projvis".to_string());
+        let ctx = paging_ctx(&auth, &ks, None, None);
+        for cql in [
+            "CREATE KEYSPACE projvis WITH replication = \
+             {'class': 'SimpleStrategy', 'replication_factor': 1}",
+            "CREATE TABLE projvis.t (k int PRIMARY KEY, a int, b int)",
+            // Row 1: `b` without TTL, then a newer write whose primary-key
+            // marker and `a` expire. Only the unselected `b` keeps it alive.
+            "INSERT INTO projvis.t (k, b) VALUES (1, 20)",
+            "INSERT INTO projvis.t (k, a) VALUES (1, 10) USING TTL 1",
+            "INSERT INTO projvis.t (k, a, b) VALUES (2, 30, 40)",
+            "INSERT INTO projvis.t (k, a) VALUES (3, 50) USING TTL 1",
+        ] {
+            run_ddl(&state, &ctx, cql).await;
+        }
+        state
+            .engine
+            .flush(&ferrosa_storage::TableId::new("projvis", "t"))
+            .expect("flush projvis.t");
+        // Row 1's marker and `a`, and all of row 3, expire.
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+
+        let expected = vec![
+            vec![Some(CqlValue::Int(1)), None],
+            vec![Some(CqlValue::Int(2)), Some(CqlValue::Int(30))],
+        ];
+        let select = match crate::parser::parse("SELECT k, a FROM projvis.t").unwrap() {
+            Statement::Select(s) => s,
+            other => panic!("expected select, got {other:?}"),
+        };
+        let mut unpaged = route_select_raw(&state, &ctx, &select).await.unwrap().rows;
+        unpaged.sort_by(|x, y| x[0].cmp(&y[0]));
+        assert_eq!(unpaged, expected, "unpaged projected scan");
+
+        let mut paged: Vec<_> = walk_pages(&state, &auth, &ks, "SELECT k, a FROM projvis.t", 1, 10)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        paged.sort_by(|x, y| x[0].cmp(&y[0]));
+        assert_eq!(paged, expected, "paged projected scan");
+
+        // A projected COUNT reads only the predicate column; `b` stays unread.
+        let count = match crate::parser::parse(
+            "SELECT COUNT(*) FROM projvis.t WHERE a = 30 ALLOW FILTERING",
+        )
+        .unwrap()
+        {
+            Statement::Select(s) => s,
+            other => panic!("expected select, got {other:?}"),
+        };
+        let rows = route_select_raw(&state, &ctx, &count).await.unwrap().rows;
+        assert_eq!(rows, vec![vec![Some(CqlValue::Bigint(1))]]);
     }
 
     /// Setup: keyspace `ks_name` + a clustered table `ks_name.wide (pk int,

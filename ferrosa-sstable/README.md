@@ -1043,3 +1043,11 @@ memory and file-backed; plus damage, missing-footer and cut-file cases.
 
 New dependency: `crc32c` (CRC32C, Castagnoli). BTI keeps CRC32 through
 `crc32fast`, which is what Cassandra writes.
+## Projected reads keep every cell's liveness (t_f78d3899)
+
+`next_partition_projected` decodes the cells in `wanted` whole. Every other cell
+is decoded for its metadata only (flags, timestamp, TTL, local deletion time,
+complex path) and its value bytes are skipped (`DataReader::read_cell_elided`);
+the row holds it with an empty value. A projected row therefore merges and
+answers `Row::is_visible_at` exactly as the full row does. Consumers must decode
+only the wanted ordinals (`ferrosa_row_bridge::projected_storage_to_table`).

@@ -386,3 +386,174 @@ fn verification_nts_range_scalar_cannot_shrink_configured_rf() {
     assert!(remote_count_for_cl(ConsistencyLevel::DcQuorum, 0, 0, 0) > 0);
     assert!(remote_count_for_cl(ConsistencyLevel::EachQuorum, 3, 3, 2) > 2);
 }
+
+// ── Projected scans decide visibility from the whole row (t_f78d3899) ──────
+//
+// Column v0 is projected; v1 is never read. Every replica holds, in SSTables:
+// - `alive`: an expired primary-key marker and a live v1 (kept alive by v1);
+// - `dead`: the same, but one replica also holds a newer v1 tombstone, so the
+//   merged row has nothing live and must not be returned;
+// - `plain`: a live marker and a live v0.
+// A projected cluster scan must return what a full scan returns, which needs
+// the unread v1 metadata to reach the coordinator's merge.
+
+fn vis_key(name: &str) -> DecoratedKey {
+    DecoratedKey::new(PartitionKey::new(name.as_bytes().to_vec()))
+}
+
+fn seed_visibility(engine: &StorageEngine, newer_tombstone: bool) {
+    let table = TableId::new(KS, TBL);
+    let row = |liveness, cells| {
+        Arc::new(Row {
+            clustering: vec![],
+            cells,
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: liveness,
+        })
+    };
+    let expired = LivenessInfo::with_ttl(1000, 1, 1);
+    for name in ["alive", "dead"] {
+        let cells = vec![(1, CellValue::live(b"unread".to_vec(), 1000))];
+        engine
+            .write(&table, &vis_key(name), row(expired, cells), 1000)
+            .unwrap();
+    }
+    let cells = vec![(0, CellValue::live(b"a".to_vec(), 1000))];
+    let marker = LivenessInfo::with_timestamp(1000);
+    engine
+        .write(&table, &vis_key("plain"), row(marker, cells), 1000)
+        .unwrap();
+    if newer_tombstone {
+        let cells = vec![(1, CellValue::tombstone(2000, 1))];
+        engine
+            .write(
+                &table,
+                &vis_key("dead"),
+                row(LivenessInfo::NONE, cells),
+                2000,
+            )
+            .unwrap();
+    }
+    engine.flush(&table).unwrap();
+}
+
+async fn visible_keys(mut stream: crate::write_path::PartitionResultStream) -> Vec<Vec<u8>> {
+    let now = i32::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let mut keys = Vec::new();
+    while let Some(partition) = stream.next().await {
+        let partition = partition.expect("scan item");
+        if partition.rows.iter().any(|row| row.is_visible_at(now)) {
+            keys.push(partition.key.key.as_bytes().to_vec());
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Three in-process replicas (no real cluster): the local node and node 2
+/// hold the base data, node 3 also the newer tombstone.
+async fn visibility_cluster(
+    streaming_range_reads: bool,
+) -> (WritePath, Vec<Arc<RpcServer>>, Vec<tempfile::TempDir>) {
+    let mut dirs = vec![tempfile::tempdir().unwrap()];
+    let storage = engine(dirs[0].path());
+    seed_visibility(&storage, false);
+    let local = uuid::Uuid::new_v4();
+    let peers = Arc::new(PeerManager::new(
+        Arc::new(net_config()),
+        local,
+        Arc::new(NoopListener),
+    ));
+    let mut ring = TokenRing::new();
+    let mut servers = Vec::new();
+    let mut backs = Vec::new();
+    for id in 1..=3u64 {
+        let host = if id == 1 { local } else { uuid::Uuid::new_v4() };
+        let mut node = ring_node(host, "127.0.0.1:1");
+        if id != 1 {
+            dirs.push(tempfile::tempdir().unwrap());
+            let (srv, addr, back) =
+                spawn_storage_replica_seeded(host, dirs.last().unwrap().path(), &|s| {
+                    seed_visibility(s, id == 3)
+                })
+                .await;
+            node.addr = addr.to_string();
+            peers.ensure_peer(host, &node.addr).await.unwrap();
+            servers.push(srv);
+            backs.push(back);
+        }
+        ring.add_node(id, node);
+        ring.assign_tokens(id, &[i64::MIN / 2 + (id as i64) * 1000]);
+    }
+    let mut coordinator = ClusterCoordinator::new(
+        Arc::new(ArcSwap::from_pointee(ring)),
+        peers,
+        1,
+        storage,
+        3,
+        ConsistencyLevel::All,
+    );
+    coordinator.streaming_range_reads = streaming_range_reads;
+    let coordinator = Arc::new(coordinator);
+    let registry = Arc::new(HandlerRegistry::new());
+    let router = Arc::new(StreamFrameRouter::new(coordinator.stream_router()));
+    registry.register(MsgType::RangeReadStreamChunk, router.clone());
+    registry.register(MsgType::RangeReadStreamHeartbeat, router.clone());
+    registry.register(MsgType::RangeReadStreamDone, router);
+    let srv = Arc::new(RpcServer::new(net_config(), local, registry));
+    let addr = srv.start_and_get_addr().await.unwrap();
+    for back in backs {
+        back.ensure_peer(local, &addr.to_string()).await.unwrap();
+    }
+    servers.push(srv);
+    (WritePath::cluster(coordinator), servers, dirs)
+}
+
+fn dc1_rf3() -> ReplicationStrategy {
+    ReplicationStrategy::NetworkTopology {
+        dc_rf: [("dc1".into(), 3)].into(),
+    }
+}
+
+#[tokio::test]
+async fn a_projected_cluster_scan_merges_unread_cell_metadata_across_replicas() {
+    let (wp, servers, _dirs) = visibility_cluster(true).await;
+    let table = TableId::new(KS, TBL);
+    let (cl, strategy) = (ConsistencyLevel::All, dc1_rf3());
+    // One row per fragment, so the fragmented replica path is exercised.
+    let _fragments = ferrosa_storage::range_merger::set_rows_per_fragment(1);
+    let full = wp
+        .range_read_stream_all_from(&table, None, cl, &strategy)
+        .await
+        .unwrap();
+    let full = visible_keys(full).await;
+    assert_eq!(
+        full,
+        vec![b"alive".to_vec(), b"plain".to_vec()],
+        "full scan"
+    );
+    let fragmented = wp
+        .range_read_projected_stream_all_from(&table, vec![0], None, cl, &strategy)
+        .await
+        .unwrap();
+    assert_eq!(
+        visible_keys(fragmented).await,
+        full,
+        "projected fragmented scan"
+    );
+    let whole = wp
+        .range_read_projected_stream_all_with(&table, vec![0], None, cl, &strategy)
+        .await
+        .unwrap();
+    assert_eq!(visible_keys(whole).await, full, "projected scan");
+    for server in servers {
+        server.shutdown(Duration::from_millis(10)).await;
+    }
+}

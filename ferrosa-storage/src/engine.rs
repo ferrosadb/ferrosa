@@ -11379,7 +11379,7 @@ impl StorageEngine {
 
     /// Projection-aware variant of `range_iter`. Only the cells whose
     /// ordinals are in `wanted` are decoded; SSTable cells outside
-    /// the projection are byte-skipped via
+    /// the projection keep their liveness metadata with their values skipped via
     /// `range_merger::merger_for_projected_sources`. An unregistered
     /// table is `Err(NoSuchTable)` as the stream's only item; a
     /// registered table with no rows yields an empty stream.

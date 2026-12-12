@@ -461,3 +461,9 @@ under: still resident-only, but with no budget and allowed to wait for
 memtable locks (`waits_for_locks()`). `TaskPool` blocking stats now include
 `wait_nanos_total` and `wait_nanos_max` (cancelled waits included), exported as
 `ferrosa_blocking_pool_wait_seconds_total` / `_max`.
+## Value-elided cells (t_f78d3899)
+
+`CellValue::elide_value` keeps a live cell's timestamp, TTL, local deletion time
+and path and replaces its value with an empty one. Projected SSTable reads use it
+for cells outside the projection so row visibility is judged on the whole row.
+The empty value is not data and is never decoded for a client.
