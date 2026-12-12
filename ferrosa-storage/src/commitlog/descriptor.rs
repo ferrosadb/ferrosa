@@ -17,8 +17,22 @@
 
 use ferrosa_common::Result;
 
-/// Current format version. Increment on breaking format changes.
+/// The legacy format version: big-endian entries, 8-byte section heads.
 pub const FORMAT_VERSION: u8 = 1;
+
+/// The v2 format version: fnf-framed sections (`super::v2_codec`).
+pub const FORMAT_VERSION_V2: u8 = 2;
+
+/// The newest version this reader understands.
+pub const MAX_FORMAT_VERSION: u8 = FORMAT_VERSION_V2;
+
+/// Partitioner id a v2 descriptor carries in the low byte of
+/// `config_flags`. Murmur3 is the only partitioner; replay recomputes tokens
+/// with it and refuses a segment that names any other.
+pub const PARTITIONER_MURMUR3: u32 = 1;
+
+/// The bits of `config_flags` that hold the partitioner id.
+pub const PARTITIONER_MASK: u32 = 0xFF;
 
 /// Size of the segment header in bytes.
 pub const HEADER_SIZE: usize = 17;
@@ -39,6 +53,34 @@ impl SegmentDescriptor {
             segment_id,
             config_flags: 0,
         }
+    }
+
+    /// A version-2 descriptor naming the Murmur3 partitioner.
+    pub fn v2(segment_id: u64) -> Self {
+        Self {
+            version: FORMAT_VERSION_V2,
+            segment_id,
+            config_flags: PARTITIONER_MURMUR3,
+        }
+    }
+
+    /// The partitioner id of a v2 descriptor.
+    pub fn partitioner(&self) -> u32 {
+        self.config_flags & PARTITIONER_MASK
+    }
+
+    /// Refuses a v2 segment written under a partitioner this node does not
+    /// use: its tokens would be recomputed wrongly (FMEA CF-2).
+    pub fn check_partitioner(&self) -> Result<()> {
+        if self.version < FORMAT_VERSION_V2 || self.partitioner() == PARTITIONER_MURMUR3 {
+            return Ok(());
+        }
+        Err(ferrosa_common::Error::InvalidFormat(format!(
+            "commit-log segment {} names partitioner id {}, but this node uses Murmur3 \
+             (id {PARTITIONER_MURMUR3}); refusing to replay it",
+            self.segment_id,
+            self.partitioner()
+        )))
     }
 
     /// Serialize the descriptor into a 17-byte buffer.
@@ -151,6 +193,31 @@ mod tests {
 
         let read_back = SegmentDescriptor::read_from(&buf).unwrap();
         assert_eq!(read_back.config_flags, 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn a_v2_descriptor_names_murmur3_and_a_foreign_partitioner_is_refused() {
+        let desc = SegmentDescriptor::v2(7);
+        let mut buf = [0u8; HEADER_SIZE];
+        desc.write_to(&mut buf);
+        let read_back = SegmentDescriptor::read_from(&buf).unwrap();
+        assert_eq!(read_back.version, FORMAT_VERSION_V2);
+        assert_eq!(read_back.partitioner(), PARTITIONER_MURMUR3);
+        read_back.check_partitioner().unwrap();
+
+        let foreign = SegmentDescriptor {
+            config_flags: 2,
+            ..desc
+        };
+        let err = foreign.check_partitioner().unwrap_err().to_string();
+        assert!(err.contains("partitioner id 2"), "{err}");
+        // A v1 segment carries no partitioner and is never refused for it.
+        let legacy = SegmentDescriptor {
+            version: FORMAT_VERSION,
+            config_flags: 2,
+            ..desc
+        };
+        legacy.check_partitioner().unwrap();
     }
 
     #[test]

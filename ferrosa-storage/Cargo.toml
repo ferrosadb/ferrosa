@@ -21,6 +21,10 @@ crc32fast = "1"
 # CRC32C for the commit log v2 (fnf framing) sections and entries; the same
 # crate and version line as ferrosa-sstable's fnf frames.
 crc32c = "0.6"
+# The v2 segment's slot table (decision D7): `zeroed_slice_box` allocates its
+# AtomicU64s zeroed (calloc), so a slot's page is committed only when a writer
+# first touches it, without an unsafe cast of our own.
+bytemuck = { version = "1", features = ["extern_crate_alloc", "zeroable_atomics"] }
 # CancelToken's closed channel and the compaction executor's task/result
 # queues (T-021, decisions.md D7): crossbeam bounded channels + blocking
 # select!, no polling.

@@ -13,6 +13,19 @@ open work lives in specs and the items below.
 
 ## Done (recent)
 
+- **Commit log v2 on fnf framing, behind `commitlog_format` (2026-12-12).**
+  Steps P0, P1 and P3 of `ferrosa-suite/specs/commitlog-fnf/project-plan.md`:
+  a pure codec (`commitlog/v2_codec`), descriptor version 2 naming the
+  partitioner, the D7 slot table, and replay that quarantines failed sections
+  (FMEA ST-124..ST-128). The lab KeyValue entry drops from 233 B to 140 B. The
+  default stays `legacy`. Open:
+  - P2: Lean extraction of the codec;
+  - P4: segment preallocation;
+  - P5: a lab A/B run;
+  - P6: flipping the default;
+  - dropping the 16-byte id from idempotent cluster writes (123 B entry);
+  - replay dedup of non-idempotent entries by id.
+
 - **Table-tombstone probe without a skiplist search (2026-12-11).** Every
   partition read probed the reserved table-tombstone key in each memtable, a
   full skiplist search (0.3% of node CPU in the lab profile). The skiplist
