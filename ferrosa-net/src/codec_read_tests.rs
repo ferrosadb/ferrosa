@@ -73,7 +73,7 @@ impl Decoder for UnbufferedCodec {
             return Err(NetError::Protocol(reason));
         }
         if header.length > self.max_frame_body_size {
-            return Err(NetError::FrameTooLarge {
+            return Err(NetErrorKind::FrameTooLarge {
                 size: header.length,
                 max: self.max_frame_body_size,
             });
@@ -303,7 +303,7 @@ fn an_oversized_frame_fails_as_before_and_ends_the_stream() {
     wire.extend(frame(WireFrameFormat::Legacy, 2, MAX_BODY as usize + 1));
     wire.truncate(good + HEADER_SIZE + 64);
     wire.extend(frame(WireFrameFormat::Legacy, 3, 20));
-    let expected = NetError::FrameTooLarge {
+    let expected = NetErrorKind::FrameTooLarge {
         size: MAX_BODY + 1,
         max: MAX_BODY,
     }

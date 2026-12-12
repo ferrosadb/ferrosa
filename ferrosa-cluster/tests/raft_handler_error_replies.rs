@@ -33,7 +33,7 @@ use ferrosa_cluster::raft::state_machine::FerrosStateMachine;
 use ferrosa_cluster::raft::{FerrosRaft, FerrosRaftConfig};
 use ferrosa_net::codec::{Lane, MsgType};
 use ferrosa_net::config::NetConfig;
-use ferrosa_net::error::NetError;
+use ferrosa_net::error::{NetError, NetErrorKind};
 use ferrosa_net::message::Message;
 use ferrosa_net::rpc::client::RpcClient;
 use ferrosa_net::rpc::error_reply::RemoteFailureKind;
@@ -186,7 +186,7 @@ fn check_remote_failure(
     want_kind: RemoteFailureKind,
 ) -> Result<String, String> {
     match result {
-        Err(NetError::RemoteHandlerFailed {
+        Err(NetErrorKind::RemoteHandlerFailed {
             msg_type,
             kind,
             detail,

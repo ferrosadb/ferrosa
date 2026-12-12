@@ -26,7 +26,7 @@
 //! timeout (10 s).
 //!
 //! RED as written on the unfixed handler: the send fails with
-//! `NetError::Timeout("Data lane timeout")` after ~10 s. It fails on the
+//! `NetErrorKind::Timeout("Data lane timeout")` after ~10 s. It fails on the
 //! handler's behaviour (no reply), not on a missing symbol.
 
 mod common;
@@ -40,7 +40,7 @@ use ferrosa_cluster::ddl_path::ClusterDdlForwardHandler;
 use ferrosa_cluster::pair::ddl::DdlOperation;
 use ferrosa_net::codec::{Lane, MsgType};
 use ferrosa_net::config::NetConfig;
-use ferrosa_net::error::NetError;
+use ferrosa_net::error::NetErrorKind;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::{PeerEventListener, PeerManager};
 use ferrosa_net::rpc::error_reply::RemoteFailureKind;
@@ -159,7 +159,7 @@ async fn a_forwarded_ddl_the_leader_cannot_commit_is_answered_with_its_failure_n
         Err(e) => e,
     };
     match &err {
-        NetError::RemoteHandlerFailed {
+        NetErrorKind::RemoteHandlerFailed {
             msg_type,
             kind,
             detail,

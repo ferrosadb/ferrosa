@@ -46,6 +46,38 @@ pub enum NetError {
     },
 }
 
+/// The payload of a [`NetError`], for matching: `match err.kind() { .. }`.
+///
+/// Transitional: still the same type as `NetError` until it is boxed.
+pub type NetErrorKind = NetError;
+
+impl NetError {
+    /// The error's payload, for matching.
+    pub fn kind(&self) -> &NetErrorKind {
+        self
+    }
+
+    /// Take the payload by value.
+    pub fn into_kind(self) -> NetErrorKind {
+        self
+    }
+
+    /// [`NetErrorKind::Overloaded`].
+    pub fn overloaded() -> Self {
+        NetErrorKind::Overloaded
+    }
+
+    /// [`NetErrorKind::Reconnecting`].
+    pub fn reconnecting() -> Self {
+        NetErrorKind::Reconnecting
+    }
+
+    /// [`NetErrorKind::LaneShutdown`].
+    pub fn lane_shutdown() -> Self {
+        NetErrorKind::LaneShutdown
+    }
+}
+
 impl fmt::Display for NetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

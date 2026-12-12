@@ -16,7 +16,7 @@ use tokio::sync::RwLock;
 
 use crate::codec::Lane;
 use crate::config::NetConfig;
-use crate::error::NetError;
+use crate::error::{NetError, NetErrorKind};
 use crate::message::Message;
 use crate::pool::{LaneOutcome, PriorityPool};
 use crate::reconnect::{inc_total_reconnect_attempts, redial_delay};
@@ -329,7 +329,7 @@ impl PeerManager {
     ///
     /// Resolving the pool and using it are not atomic: [`Self::add_peer`] may
     /// swap in a replacement and shut the old pool down in between, so `op`
-    /// then fails with [`NetError::LaneShutdown`] on a pool that is no longer
+    /// then fails with [`NetErrorKind::LaneShutdown`] on a pool that is no longer
     /// registered. That says nothing about the peer, so the request is
     /// re-issued ONCE on the current pool. If the map still holds the same
     /// (dead) pool, [`Self::replace_dead_pool`] deregisters it and dials one
@@ -346,7 +346,7 @@ impl PeerManager {
     {
         let (state, pool) = self.pool_for_peer(host_id).await?;
         let out = match op(Arc::clone(&pool)).await {
-            Err(NetError::LaneShutdown) => {
+            Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::LaneShutdown) => {
                 let (_, current) = self.pool_for_peer(host_id).await?;
                 let current = if Arc::ptr_eq(&pool, &current) {
                     self.replace_dead_pool(host_id, &pool).await?

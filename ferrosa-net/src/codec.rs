@@ -1,7 +1,7 @@
 use bytes::{Buf, BufMut, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
-use crate::error::{NetError, Result};
+use crate::error::{NetError, NetErrorKind, Result};
 
 /// Header size in bytes: version(1) + flags(1) + lane(1) + msg_type(1)
 /// + stream_id(4) + length(4) + trace_context(32) = 44.
@@ -657,7 +657,7 @@ impl Decoder for InternodeCodec {
             return Err(NetError::Protocol(reason));
         }
         if header.length > self.max_frame_body_size {
-            return Err(NetError::FrameTooLarge {
+            return Err(NetErrorKind::FrameTooLarge {
                 size: header.length,
                 max: self.max_frame_body_size,
             });
@@ -833,7 +833,7 @@ mod tests {
         };
         header.encode(&mut buf);
         let err = codec.decode(&mut buf).unwrap_err();
-        assert!(matches!(err, NetError::FrameTooLarge { .. }));
+        assert!(matches!(err.kind(), NetErrorKind::FrameTooLarge { .. }));
     }
 
     #[test]

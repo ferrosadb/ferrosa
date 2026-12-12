@@ -676,7 +676,7 @@ mod tests {
         let peer_manager = Arc::new(PeerManager::new(config, local_id, Arc::new(NoopListener)));
 
         // add_peer_entry inserts a pool-less entry — send_with_timeout on it
-        // returns Err(NetError::Protocol("no connection pool")), which is the
+        // returns Err(NetErrorKind::Protocol("no connection pool")), which is the
         // same error class produced by a crashed or unreachable secondary.
         let peer_addr: std::net::SocketAddr = "127.0.0.1:7001".parse().unwrap();
         peer_manager.add_peer_entry((peer_id, peer_addr)).await;

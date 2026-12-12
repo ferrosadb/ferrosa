@@ -726,6 +726,7 @@ mod tests {
     use super::*;
     use crate::codec::{Lane, MsgType};
     use crate::config::NetConfig;
+    use crate::error::NetErrorKind;
     use crate::handshake::initiate_handshake;
     use crate::message::Message;
     use crate::rpc::handler::{HandlerRegistry, PeerId, RpcHandler};
@@ -794,7 +795,9 @@ mod tests {
         let stream2 = TcpStream::connect(addr).await.unwrap();
         let mut framed2 = Framed::new(stream2, InternodeCodec::new(config.max_frame_body_size));
         let result = initiate_handshake(&mut framed2, &config, uuid::Uuid::new_v4()).await;
-        assert!(matches!(result, Err(NetError::HandshakeFailed(_))));
+        assert!(
+            matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::HandshakeFailed(_)))
+        );
     }
 
     #[tokio::test]
@@ -1079,7 +1082,7 @@ mod tests {
         );
     }
 
-    /// P0-07: bind on an unavailable port returns NetError::StartupFailed,
+    /// P0-07: bind on an unavailable port returns NetErrorKind::StartupFailed,
     /// not a hang or a Protocol error. The synchronous start branch
     /// (no data_runtime) surfaces the I/O error directly via `?`.
     #[tokio::test]
@@ -1100,9 +1103,9 @@ mod tests {
             res.is_err(),
             "binding to an in-use port should fail, got: {res:?}"
         );
-        // Sync path: I/O error from TcpListener::bind propagates as NetError::Io.
-        match res {
-            Err(NetError::Io(_)) | Err(NetError::StartupFailed(_)) => {}
+        // Sync path: I/O error from TcpListener::bind propagates as NetErrorKind::Io.
+        match res.as_ref().map_err(NetError::kind) {
+            Err(NetErrorKind::Io(_)) | Err(NetErrorKind::StartupFailed(_)) => {}
             other => panic!("expected Io or StartupFailed, got {other:?}"),
         }
         drop(blocker);
@@ -1431,8 +1434,8 @@ mod tests {
             want_type: MsgType,
             want_kind: RemoteFailureKind,
         ) -> String {
-            match result {
-                Err(NetError::RemoteHandlerFailed {
+            match result.as_ref().map_err(NetError::kind) {
+                Err(NetErrorKind::RemoteHandlerFailed {
                     msg_type,
                     kind,
                     detail,
@@ -1570,7 +1573,7 @@ mod tests {
             let result = lane.send(ping(3), None).await;
 
             assert!(
-                matches!(result, Err(NetError::Timeout(_))),
+                matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))),
                 "got {result:?}"
             );
             let waited = started.elapsed();
@@ -1827,7 +1830,7 @@ mod tests {
                 .send_with_timeout(ping(0), Lane::Data, Lane::Data.timeout())
                 .await;
             assert!(
-                matches!(failed, Err(NetError::Timeout(_))),
+                matches!(failed, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))),
                 "got {failed:?}"
             );
             assert_eq!(started.elapsed(), Lane::Data.timeout());
@@ -1875,8 +1878,8 @@ mod tests {
 
             for result in [results.0, results.1, results.2] {
                 assert!(
-                    matches!(&result, Err(NetError::Timeout(_)))
-                        || matches!(&result, Err(NetError::Protocol(m)) if m.contains("connection closed")),
+                    matches!(&result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_)))
+                        || matches!(&result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Protocol(m) if m.contains("connection closed"))),
                     "got {result:?}"
                 );
             }
@@ -1889,7 +1892,7 @@ mod tests {
                 .send_with_timeout(ping(4), Lane::Data, Lane::Data.timeout())
                 .await;
             assert!(
-                matches!(&after, Err(NetError::Protocol(m)) if m.contains("connection closed")),
+                matches!(&after, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Protocol(m) if m.contains("connection closed"))),
                 "got {after:?}"
             );
             assert_eq!(client.pending_len(), 0);
@@ -1929,7 +1932,7 @@ mod tests {
                 .await;
 
             assert!(
-                matches!(&result, Err(NetError::Protocol(m)) if m.contains("connection closed")),
+                matches!(&result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Protocol(m) if m.contains("connection closed"))),
                 "got {result:?}"
             );
             assert!(started.elapsed() < Lane::Data.timeout());
@@ -2079,7 +2082,10 @@ mod tests {
                 peer.gate.add_permits(1);
                 holder.await.unwrap().unwrap();
                 let (result, total) = queued.await.unwrap();
-                assert!(matches!(result, Err(NetError::Timeout(_))), "{result:?}");
+                assert!(
+                    matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))),
+                    "{result:?}"
+                );
                 assert!(
                     total <= budget + Duration::from_millis(5),
                     "a 200 ms request took {total:?} end to end: its deadline restarted at \
@@ -2106,7 +2112,10 @@ mod tests {
                 peer.gate.add_permits(1);
                 holder.await.unwrap().unwrap();
                 let (result, total) = expired.await.unwrap();
-                assert!(matches!(result, Err(NetError::Timeout(_))), "{result:?}");
+                assert!(
+                    matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))),
+                    "{result:?}"
+                );
                 assert!(
                     total < Duration::from_millis(260),
                     "an exhausted request must be answered at dispatch, took {total:?}"
@@ -2269,7 +2278,7 @@ mod tests {
             );
             for (nonce, result) in (1..=FLOOD).zip(&results) {
                 assert!(
-                    matches!(result, Err(NetError::Timeout(_))),
+                    matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))),
                     "nonce {nonce}: expected a timeout, got {result:?}"
                 );
             }
