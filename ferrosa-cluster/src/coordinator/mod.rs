@@ -1399,10 +1399,32 @@ mod tests {
         sizes
     }
 
+    /// Upper bound, in bytes, on each future in
+    /// [`cluster_request_future_sizes`]. See the test below for the measured
+    /// numbers this is calibrated from.
+    const CLUSTER_REQUEST_FUTURE_MAX_BYTES: usize = 4096;
+
+    /// t_7cba4b23: the write and read futures every CQL request awaits stay
+    /// small. Before: `WritePath::write` 6352 B (the pair arm inline), the
+    /// coordinator reads 7072-7248 B (peer dials and read repair inline).
+    /// After boxing those cold paths: `WritePath::write` 688 B, reads
+    /// 3800-3976 B. The bound is one page; it fails if a several-KiB cold
+    /// path is inlined again. The reads are near it: shrinking them further
+    /// is follow-up work (the CL=ONE and quorum gather paths share one future).
     #[tokio::test]
-    async fn report_cluster_request_future_sizes() {
-        for (name, size) in cluster_request_future_sizes() {
+    async fn cluster_request_futures_stay_small() {
+        let sizes = cluster_request_future_sizes();
+        for (name, size) in &sizes {
             eprintln!("future size: {name:<36} {size:>7} bytes");
         }
+        let oversized: Vec<_> = sizes
+            .iter()
+            .filter(|(_, size)| *size > CLUSTER_REQUEST_FUTURE_MAX_BYTES)
+            .collect();
+        assert!(
+            oversized.is_empty(),
+            "futures over {CLUSTER_REQUEST_FUTURE_MAX_BYTES} bytes: {oversized:?}; \
+             box the cold path that sized them"
+        );
     }
 }

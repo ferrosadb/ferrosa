@@ -1689,16 +1689,17 @@ impl ClusterCoordinator {
             let host = host.ok_or_else(|| {
                 ClusterError::Internal("mismatched digest has no replica identity".into())
             })?;
-            match self
-                .full_refetch_limited_rows(
-                    table_id,
-                    key,
-                    host,
-                    row_limit,
-                    clustering.as_deref(),
-                    start_clustering.as_deref(),
-                )
-                .await
+            // Read repair is the cold path; its futures are boxed so they do
+            // not size every read's future (t_7cba4b23).
+            match Box::pin(self.full_refetch_limited_rows(
+                table_id,
+                key,
+                host,
+                row_limit,
+                clustering.as_deref(),
+                start_clustering.as_deref(),
+            ))
+            .await
             {
                 Ok(Some(partition)) => {
                     targets.push(RepairTarget {
@@ -1759,8 +1760,7 @@ impl ClusterCoordinator {
                     "read repair: the full read left out data another replica's older live \
                      data sits under; reading it again in full"
                 );
-                match self
-                    .full_refetch_limited_rows(table_id, key, host, 0, None, None)
+                match Box::pin(self.full_refetch_limited_rows(table_id, key, host, 0, None, None))
                     .await
                 {
                     Ok(partition) => {
@@ -1821,7 +1821,7 @@ impl ClusterCoordinator {
         // stale data because the repair hasn't landed yet.
         if !targets.is_empty() {
             if let Some(ref partition) = result_partition {
-                send_repair_writes(
+                Box::pin(send_repair_writes(
                     &self.peer_manager,
                     self.storage.as_ref(),
                     &self.repair_metrics,
@@ -1832,7 +1832,7 @@ impl ClusterCoordinator {
                         gc_before,
                     },
                     &targets,
-                )
+                ))
                 .await;
             }
         }
