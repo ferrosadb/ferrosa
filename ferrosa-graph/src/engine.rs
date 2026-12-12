@@ -1561,7 +1561,7 @@ impl GraphEngine {
         let deadline = transaction.as_ref().map_or(query_deadline, |tx| {
             query_deadline.min(tokio::time::Instant::from_std(tx.deadline))
         });
-        let statement = bind_statement_params(parse(query)?, params)?;
+        let statement = parse_named(query).and_then(|s| bind_statement_params(s, params))?;
         let subscription = matches!(statement, Statement::Subscribe { .. });
         let writing = statement_writes(&statement);
         if subscription && (transaction.is_some() || writing) {
@@ -2381,7 +2381,7 @@ impl GraphEngine {
 
     /// Explain a query: parse -> validate -> plan (return plan description).
     pub fn explain(&self, query: &str, keyspace: &str, auth: &AuthContext) -> Result<String> {
-        let statement = parse(query)?;
+        let statement = parse_named(query)?;
         let snap = self.schema.snapshot();
         let logical = validate(&snap, auth, keyspace, statement)?;
         let physical = plan(logical)?;
@@ -2400,7 +2400,7 @@ impl GraphEngine {
         Duration,
         bool,
     )> {
-        let statement = parse(query)?;
+        let statement = parse_named(query)?;
 
         // Verify this is actually a SUBSCRIBE statement.
         match &statement {
@@ -2743,6 +2743,12 @@ fn bind_assignments_params(
             })
         })
         .collect()
+}
+
+/// Parse `query` and give its anonymous labelled nodes internal variables, so
+/// every later stage resolves them like the named form (t_4fdfeb33, t_4620c815).
+fn parse_named(query: &str) -> Result<Statement> {
+    Ok(crate::planner::anonymous::name_anonymous_nodes(parse(query)?))
 }
 
 fn bind_statement_params(

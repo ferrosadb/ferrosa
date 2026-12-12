@@ -1,0 +1,454 @@
+//! Bolt-protocol divergences found by the protocol benchmark harness.
+//!
+//! Each test drives the real `start_bolt_server` over TCP with a minimal Bolt
+//! 5.0 client, the way a driver does, and pins the reference behaviour
+//! (openCypher for statements, the Bolt protocol for the session). Every test
+//! was watched red on the tree before its fix.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use ferrosa_cluster::write_path::WritePath;
+use ferrosa_graph::bolt::codec::{chunk_encode, ChunkDecoder, PackValue, DEFAULT_MAX_CHUNK_SIZE};
+use ferrosa_graph::bolt::handshake::{BOLT_MAGIC, BOLT_VERSION_5_0};
+use ferrosa_graph::bolt::message::BoltMessage;
+use ferrosa_graph::bolt::server::{start_bolt_server, BoltConfig};
+use ferrosa_graph::engine::GraphEngine;
+use ferrosa_graph::executor::expand::GraphEngineConfig;
+use ferrosa_schema::auth::bootstrap::{
+    seed_default_roles_with_config, SeedConfig, SEED_ADMIN_USER,
+};
+use ferrosa_schema::auth::role::AuthContext;
+use ferrosa_schema::metadata::keyspace::{KeyspaceMetadata, ReplicationParams};
+use ferrosa_schema::metadata::table::{TableMetadata, TableParams};
+use ferrosa_schema::{
+    AuthMethod, ClusteringOrder, ColumnKind, ColumnMetadata, DeploymentMode, EnvSecretsProvider,
+    PasswordHasher, PasswordPolicy, RateLimitConfig, Schema, SchemaConfig, TestAuditSink,
+};
+use ferrosa_storage::{
+    CommitLogConfig, CompactionConfig, StorageEngine, StorageEngineConfig, SyncStrategyConfig,
+};
+use indexmap::IndexMap;
+use std::collections::HashSet;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const KEYSPACE: &str = "bench";
+
+/// The administrator password the owned test node is seeded with.
+const ADMIN_PASSWORD: &str = "bolt-divergences-test-admin";
+
+/// HELLO fields for the `basic` scheme.
+fn basic_auth(principal: &str, credentials: &str) -> Vec<(String, PackValue)> {
+    vec![
+        ("scheme".into(), PackValue::String("basic".into())),
+        ("principal".into(), PackValue::String(principal.into())),
+        ("credentials".into(), PackValue::String(credentials.into())),
+    ]
+}
+
+fn admin() -> AuthContext {
+    AuthContext {
+        role: "ferrosa_admin".to_string(),
+        is_superuser: true,
+        must_change_password: false,
+    }
+}
+
+fn build_storage(dir: &std::path::Path) -> Arc<StorageEngine> {
+    let config = StorageEngineConfig {
+        commit_log: CommitLogConfig {
+            segment_size: 4096,
+            max_segment_age: std::time::Duration::from_secs(60),
+            sync_strategy: SyncStrategyConfig::Batch,
+            batch: Default::default(),
+            log_dir: dir.to_path_buf(),
+            checkpoint_dir: dir.to_path_buf(),
+            archive: None,
+        },
+        compaction: CompactionConfig::from_env(dir.join("compaction")),
+        object_store: None,
+        local_cache_max_bytes: 1024 * 1024,
+        local_disk_free_reserve_bytes: 0,
+        flush_threshold_bytes: 1024 * 1024,
+        memtable_backpressure_bytes: u64::MAX,
+        flush_max_age_secs: 5,
+        data_dir: dir.to_path_buf(),
+        index_backend: ferrosa_storage::index::IndexBackendConfig::Local,
+        write_verify: true,
+        auth_enabled: false,
+        auth_warn: false,
+        max_pending_replay_mutations_without_schema: 1024,
+        memtable_num_shards: 64,
+        cache_hot_window_secs: 900,
+    };
+    Arc::new(StorageEngine::new(config, None).unwrap())
+}
+
+fn build_schema() -> Arc<Schema> {
+    let schema = Arc::new(
+        Schema::new(SchemaConfig {
+            hasher: PasswordHasher::default(),
+            password_policy: PasswordPolicy::permissive(),
+            auth_method: AuthMethod::Password,
+            rate_limit: RateLimitConfig::default(),
+            audit_sink: Box::new(TestAuditSink::new()),
+            secrets: Box::new(EnvSecretsProvider),
+            mode: DeploymentMode::Development,
+        })
+        .unwrap(),
+    );
+    schema
+        .create_keyspace(
+            KeyspaceMetadata {
+                name: KEYSPACE.to_string(),
+                durable_writes: true,
+                replication: ReplicationParams {
+                    strategy: "SimpleStrategy".to_string(),
+                    options: HashMap::from([("replication_factor".to_string(), "1".to_string())]),
+                },
+            },
+            &admin(),
+        )
+        .unwrap();
+    schema
+}
+
+fn column(name: &str, kind: ColumnKind, column_type: &str) -> ColumnMetadata {
+    ColumnMetadata {
+        name: name.to_string(),
+        kind,
+        position: if kind == ColumnKind::Regular { -1 } else { 0 },
+        column_type: column_type.to_string(),
+        clustering_order: ClusteringOrder::None,
+        mask: None,
+    }
+}
+
+/// `CREATE TABLE bench.benchrow (pk bigint PRIMARY KEY, bucket bigint, payload
+/// text) WITH extensions = {'graph.type': 'vertex', 'graph.label': 'BenchRow'}`
+fn benchrow_table() -> TableMetadata {
+    let columns = IndexMap::from([
+        (
+            "pk".to_string(),
+            column("pk", ColumnKind::PartitionKey, "bigint"),
+        ),
+        (
+            "bucket".to_string(),
+            column("bucket", ColumnKind::Regular, "bigint"),
+        ),
+        (
+            "payload".to_string(),
+            column("payload", ColumnKind::Regular, "text"),
+        ),
+    ]);
+    TableMetadata {
+        keyspace: KEYSPACE.to_string(),
+        name: "benchrow".to_string(),
+        id: uuid::Uuid::new_v4(),
+        columns,
+        partition_key: vec!["pk".to_string()],
+        clustering_key: vec![],
+        params: TableParams::default(),
+        flags: HashSet::new(),
+        extensions: HashMap::from([
+            ("graph.type".to_string(), "vertex".to_string()),
+            ("graph.label".to_string(), "BenchRow".to_string()),
+        ]),
+        is_system: false,
+    }
+}
+
+/// `CREATE TABLE bench.<name> (src bigint, dst bigint, PRIMARY KEY (src, dst))`
+/// declared as a `BenchRow -> BenchRow` edge with graph label `label`.
+fn bench_edge_table(name: &str, label: &str) -> TableMetadata {
+    let columns = IndexMap::from([
+        (
+            "src".to_string(),
+            column("src", ColumnKind::PartitionKey, "bigint"),
+        ),
+        (
+            "dst".to_string(),
+            column("dst", ColumnKind::Clustering, "bigint"),
+        ),
+    ]);
+    TableMetadata {
+        keyspace: KEYSPACE.to_string(),
+        name: name.to_string(),
+        id: uuid::Uuid::new_v4(),
+        columns,
+        partition_key: vec!["src".to_string()],
+        clustering_key: vec![("dst".to_string(), ClusteringOrder::Asc)],
+        params: TableParams::default(),
+        flags: HashSet::new(),
+        extensions: HashMap::from([
+            ("graph.type".to_string(), "edge".to_string()),
+            ("graph.label".to_string(), label.to_string()),
+            ("graph.source".to_string(), "src".to_string()),
+            ("graph.target".to_string(), "dst".to_string()),
+            ("graph.source_label".to_string(), "BenchRow".to_string()),
+            ("graph.target_label".to_string(), "BenchRow".to_string()),
+        ]),
+        is_system: false,
+    }
+}
+
+/// One in-process node: storage, schema, graph engine and a Bolt listener.
+struct Node {
+    schema: Arc<Schema>,
+    storage: Arc<StorageEngine>,
+    addr: std::net::SocketAddr,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    server: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Node {
+    /// An owned node: authentication on and `ferrosa_admin` seeded with
+    /// [`ADMIN_PASSWORD`], as `FERROSA_AUTH_ENABLED=true` plus
+    /// `FERROSA_SEED_ADMIN_PASSWORD` boots one.
+    async fn start() -> Self {
+        Self::start_with(true).await
+    }
+
+    async fn start_with(owned: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = build_storage(dir.path());
+        let schema = build_schema();
+        if owned {
+            seed_default_roles_with_config(
+                &schema,
+                &SeedConfig::from_parts(
+                    DeploymentMode::Development,
+                    Some(ADMIN_PASSWORD.to_string()),
+                ),
+            )
+            .expect("seed the login roles");
+        }
+        let path = Arc::new(arc_swap::ArcSwap::from_pointee(WritePath::direct(
+            storage.clone(),
+        )));
+        let engine = Arc::new(GraphEngine::new(
+            schema.clone(),
+            storage.clone(),
+            path,
+            GraphEngineConfig::default(),
+            std::time::Duration::ZERO,
+        ));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(start_bolt_server(
+            engine,
+            schema.clone(),
+            BoltConfig {
+                bind_addr: addr,
+                auth_disabled: !owned,
+                ..Default::default()
+            },
+            shutdown_rx,
+        ));
+        Self {
+            schema,
+            storage,
+            addr,
+            shutdown,
+            server: Some(server),
+            _dir: dir,
+        }
+    }
+
+    /// Declare the benchmark's BenchRow vertex table and NEXT / BUCKET_PEER
+    /// edge tables, as the CQL schema workload does.
+    fn declare_bench_schema(&self) {
+        for table in [
+            benchrow_table(),
+            bench_edge_table("next_e", "NEXT"),
+            bench_edge_table("bucket_peer_e", "BUCKET_PEER"),
+        ] {
+            self.schema
+                .create_table(table.clone(), &admin())
+                .unwrap_or_else(|e| panic!("DDL for {}: {e}", table.name));
+            self.storage
+                .register_table(table.to_storage_schema())
+                .unwrap_or_else(|e| panic!("storage registration for {}: {e}", table.name));
+        }
+    }
+
+    /// Connect and send HELLO with `auth` (scheme and, optionally, principal
+    /// and credentials); returns the client and the server's reply.
+    async fn hello(&self, auth: Vec<(String, PackValue)>) -> (BoltClient, BoltMessage) {
+        let mut client = BoltClient::connect(self.addr).await;
+        let mut extra = vec![(
+            "user_agent".into(),
+            PackValue::String("ferrosa-test/1.0".into()),
+        )];
+        extra.extend(auth);
+        client.send(&BoltMessage::Hello { extra }).await;
+        let reply = client.recv().await;
+        (client, reply)
+    }
+
+    /// A client logged in as `ferrosa_admin` with the seeded password.
+    async fn client(&self) -> BoltClient {
+        let (client, reply) = self
+            .hello(basic_auth(SEED_ADMIN_USER, ADMIN_PASSWORD))
+            .await;
+        assert!(
+            matches!(reply, BoltMessage::Success { .. }),
+            "Bolt HELLO with the admin credentials expected SUCCESS, got {reply:?}"
+        );
+        client
+    }
+
+    async fn stop(mut self) {
+        self.shutdown.send(true).unwrap();
+        self.server.take().unwrap().await.unwrap().unwrap();
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            let _ = self.shutdown.send(true);
+            server.abort();
+        }
+    }
+}
+
+type Failure = Vec<(String, PackValue)>;
+
+/// A minimal Bolt 5.0 client over TCP.
+struct BoltClient {
+    stream: tokio::net::TcpStream,
+    decoder: ChunkDecoder,
+    pending: VecDeque<Vec<u8>>,
+}
+
+impl BoltClient {
+    async fn connect(addr: std::net::SocketAddr) -> Self {
+        let mut stream = None;
+        for _ in 0..100 {
+            if let Ok(s) = tokio::net::TcpStream::connect(addr).await {
+                stream = Some(s);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut stream = stream.expect("Bolt TCP connect must succeed");
+        let mut hs = Vec::with_capacity(20);
+        hs.extend_from_slice(&BOLT_MAGIC);
+        hs.extend_from_slice(&BOLT_VERSION_5_0.to_be_bytes());
+        hs.extend_from_slice(&[0u8; 12]);
+        stream.write_all(&hs).await.expect("handshake write");
+        let mut resp = [0u8; 4];
+        stream.read_exact(&mut resp).await.expect("handshake read");
+        assert_eq!(u32::from_be_bytes(resp), BOLT_VERSION_5_0);
+        Self {
+            stream,
+            decoder: ChunkDecoder::new(),
+            pending: VecDeque::new(),
+        }
+    }
+
+    async fn send(&mut self, msg: &BoltMessage) {
+        let framed = chunk_encode(&msg.encode(), DEFAULT_MAX_CHUNK_SIZE);
+        self.stream.write_all(&framed).await.expect("bolt send");
+    }
+
+    async fn recv(&mut self) -> BoltMessage {
+        loop {
+            if let Some(data) = self.pending.pop_front() {
+                return BoltMessage::decode(&data).expect("decode bolt message");
+            }
+            let mut buf = [0u8; 4096];
+            let n = self.stream.read(&mut buf).await.expect("bolt recv read");
+            assert!(n > 0, "unexpected EOF from Bolt server");
+            self.pending.extend(self.decoder.feed(&buf[..n]));
+        }
+    }
+
+    async fn expect_success(&mut self, ctx: &str) {
+        match self.recv().await {
+            BoltMessage::Success { .. } => {}
+            other => panic!("Bolt {ctx} expected SUCCESS, got {other:?}"),
+        }
+    }
+
+    /// RUN + PULL; a FAILURE is returned (and the session RESET) so a test can
+    /// assert on it.
+    async fn run(&mut self, query: &str) -> Result<Vec<Vec<PackValue>>, Failure> {
+        self.send(&BoltMessage::Run {
+            query: query.to_string(),
+            params: vec![],
+            extra: vec![("db".into(), PackValue::String(KEYSPACE.into()))],
+        })
+        .await;
+        if let BoltMessage::Failure { metadata } = self.recv().await {
+            self.reset().await;
+            return Err(metadata);
+        }
+        self.send(&BoltMessage::Pull {
+            extra: vec![("n".into(), PackValue::Int(-1))],
+        })
+        .await;
+        let mut rows = Vec::new();
+        loop {
+            match self.recv().await {
+                BoltMessage::Record { values } => rows.push(values),
+                BoltMessage::Success { .. } => return Ok(rows),
+                BoltMessage::Failure { metadata } => {
+                    self.reset().await;
+                    return Err(metadata);
+                }
+                other => panic!("Bolt PULL `{query}` unexpected message {other:?}"),
+            }
+        }
+    }
+
+    async fn ok(&mut self, query: &str) -> Vec<Vec<PackValue>> {
+        self.run(query)
+            .await
+            .unwrap_or_else(|failure| panic!("Bolt `{query}` returned FAILURE: {failure:?}"))
+    }
+
+    async fn reset(&mut self) {
+        self.send(&BoltMessage::Reset).await;
+        self.expect_success("RESET").await;
+    }
+}
+
+fn ints(rows: &[Vec<PackValue>]) -> Vec<i64> {
+    rows.iter()
+        .map(|row| match row.first() {
+            Some(PackValue::Int(v)) => *v,
+            other => panic!("expected an integer column, got {other:?}"),
+        })
+        .collect()
+}
+
+// ── t_4fdfeb33: CREATE of an anonymous labelled node ─────────────────────────
+
+/// `CREATE (:L {..})` writes the node exactly as `CREATE (n:L {..})` does.
+#[tokio::test]
+async fn create_of_an_anonymous_labelled_node_writes_it() {
+    let node = Node::start().await;
+    node.declare_bench_schema();
+    let mut client = node.client().await;
+    client
+        .ok("CREATE (:BenchRow {pk: 900001, bucket: 1, payload: \"x\"})")
+        .await;
+    let rows = client
+        .ok("MATCH (n:BenchRow {pk: 900001}) RETURN n.bucket AS bucket")
+        .await;
+    assert_eq!(ints(&rows), vec![1], "the anonymous node was written");
+    // Negative control: the named form still writes one node, and the
+    // anonymous form wrote exactly one, not zero or two.
+    client
+        .ok("CREATE (n:BenchRow {pk: 900002, bucket: 2, payload: \"y\"})")
+        .await;
+    let count = client.ok("MATCH (n:BenchRow) RETURN count(n) AS c").await;
+    assert_eq!(ints(&count), vec![2]);
+    node.stop().await;
+}
+
