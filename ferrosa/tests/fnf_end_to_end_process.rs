@@ -52,7 +52,15 @@ struct Ports {
     flight: u16,
 }
 
-fn alloc_ports(alloc: &mut PortAllocator) -> Ports {
+/// One allocator for every test of this binary: the tests run at once in
+/// one process, and an allocator each would hand out the same ports.
+fn alloc_ports() -> Ports {
+    static ALLOCATOR: std::sync::OnceLock<std::sync::Mutex<PortAllocator>> =
+        std::sync::OnceLock::new();
+    let mut alloc = ALLOCATOR
+        .get_or_init(|| std::sync::Mutex::new(PortAllocator::new()))
+        .lock()
+        .expect("the port allocator lock");
     Ports {
         cql: alloc.get(),
         web: alloc.get(),
@@ -190,6 +198,11 @@ fn data_files(root: &Path, needle: &str) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            // `.sstable-staging/` holds files still being written.
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            if hidden {
+                continue;
+            }
             if path.is_dir() {
                 pending.push(path);
             } else if path.to_string_lossy().ends_with("Data.db")
@@ -450,8 +463,7 @@ async fn an_fnf_table_answers_as_its_bti_twin_across_flush_and_restart() {
     std::fs::create_dir_all(&store_dir).unwrap();
     let store = store_dir.to_string_lossy().to_string();
     let env = [("FERROSA_LOCAL_STORE_PATH", store.as_str())];
-    let mut alloc = PortAllocator::new();
-    let ports = alloc_ports(&mut alloc);
+    let ports = alloc_ports();
 
     let mut node = spawn_node(&data_dir, ports, "fnf-e2e-option", &env);
     wait_ready(&mut node);
@@ -524,8 +536,7 @@ async fn a_node_whose_default_is_fnf_stores_every_table_as_fnf_and_restarts() {
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let env = [("FERROSA_SSTABLE_FORMAT", "fnf")];
-    let mut alloc = PortAllocator::new();
-    let ports = alloc_ports(&mut alloc);
+    let ports = alloc_ports();
 
     let mut node = spawn_node(&data_dir, ports, "fnf-e2e-default", &env);
     wait_ready(&mut node);
@@ -580,6 +591,34 @@ async fn a_node_whose_default_is_fnf_stores_every_table_as_fnf_and_restarts() {
     .await;
 }
 
+/// Waits until `node` runs the replicated DDL path and lists every other
+/// node of a cluster of `size` in `system.peers`.
+async fn wait_for_full_membership(node: &Node, size: usize, budget: Duration) {
+    let web: SocketAddr = format!("127.0.0.1:{}", node.ports.web).parse().unwrap();
+    let deadline = Instant::now() + budget;
+    let mut client = connect(node).await;
+    loop {
+        let status = http_get(web, "/api/cluster/status").unwrap_or_default();
+        let replicated = status.contains("\"ddl_path\":\"cluster\"");
+        let peers = match client.ask("SELECT peer FROM system.peers").await {
+            Ok(_) => rows(&mut client, "SELECT peer FROM system.peers")
+                .await
+                .len(),
+            Err(_) => 0,
+        };
+        if replicated && peers == size - 1 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the node did not see a cluster of {size} within {budget:?}: \
+             replicated DDL path {replicated}, peers {peers}; status {status}\n{}",
+            node.log_tail(60)
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 /// Three real nodes, replication factor three. The `fnf` table is created
 /// through the cluster's own DDL path, which lets it through only because
 /// every node advertises that it reads `fnf`; every node then stores its
@@ -590,9 +629,19 @@ async fn a_three_node_cluster_stores_an_fnf_table_as_fnf_on_every_replica() {
     const NODES: usize = 3;
     let dir = tempfile::tempdir().unwrap();
     let name = format!("fnf-e2e-cluster-{}", std::process::id());
-    let mut alloc = PortAllocator::new();
-    let ports: Vec<Ports> = (0..NODES).map(|_| alloc_ports(&mut alloc)).collect();
-    let seed = format!("127.0.0.1:{}", ports[0].internode);
+    let ports: Vec<Ports> = (0..NODES).map(|_| alloc_ports()).collect();
+    // A full mesh: every node seeds off the other two, as
+    // `drop_table_replica_process` does. With a star the third node does not
+    // reliably become a replica before the writes.
+    let seeds: Vec<String> = (0..NODES)
+        .map(|n| {
+            (0..NODES)
+                .filter(|other| *other != n)
+                .map(|other| format!("127.0.0.1:{}", ports[other].internode))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
     // Distinct in both halves: Raft reads bytes 8..16 and Accord bytes 0..8.
     let host_id = |n: usize| {
         let d = 0x11u8 * (n as u8 + 1);
@@ -605,13 +654,11 @@ async fn a_three_node_cluster_stores_an_fnf_table_as_fnf_on_every_replica() {
         let data_dir = dir.path().join(format!("node{n}"));
         std::fs::create_dir_all(&data_dir).unwrap();
         let id = host_id(n);
-        let mut env = vec![
+        let env = [
             ("FERROSA_HOST_ID", id.as_str()),
             ("FERROSA_EXPECTED_CLUSTER_SIZE", "3"),
+            ("FERROSA_SEED", seeds[n].as_str()),
         ];
-        if n > 0 {
-            env.push(("FERROSA_SEED", seed.as_str()));
-        }
         spawn_node(&data_dir, ports[n], &name, &env)
     };
     let mut nodes: Vec<Node> = (0..NODES).map(start).collect();
@@ -619,9 +666,14 @@ async fn a_three_node_cluster_stores_an_fnf_table_as_fnf_on_every_replica() {
         wait_ready(node);
     }
 
+    let budget = Duration::from_secs(180);
+    // `/readyz` on one node does not say the other two have joined. Writing
+    // before they have leaves a replica with nothing to store.
+    for node in &nodes {
+        wait_for_full_membership(node, NODES, budget).await;
+    }
     let mut client = connect(&nodes[0]).await;
     client.quorum = true;
-    let budget = Duration::from_secs(180);
     run_until_accepted(
         &mut client,
         "CREATE KEYSPACE clu WITH REPLICATION = \
@@ -647,6 +699,16 @@ async fn a_three_node_cluster_stores_an_fnf_table_as_fnf_on_every_replica() {
         &nodes[0],
     )
     .await;
+    // A QUORUM write succeeds with two replicas. Every node must hold both
+    // tables before the rows are written, or a node still applying the schema
+    // misses them and has nothing to flush.
+    for node in &nodes {
+        let mut local = connect(node).await;
+        for table in ["clu.native", "clu.classic"] {
+            let probe = format!("SELECT k FROM {table} LIMIT 1");
+            run_until_accepted(&mut local, &probe, budget, node).await;
+        }
+    }
     write_rows(&mut client, "clu").await;
     change_rows(&mut client, "clu").await;
     assert_twins_agree(&mut client, "clu.native", "clu.classic", "on the cluster").await;
