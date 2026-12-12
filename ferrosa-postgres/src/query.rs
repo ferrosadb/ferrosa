@@ -11765,6 +11765,75 @@ mod scalar_subquery_tests {
             .collect()
     }
 
+    /// A JOIN must distinguish missing storage registration from
+    /// a registered empty table.
+    #[tokio::test]
+    async fn join_distinguishes_unregistered_from_empty_table() {
+        let (_dir, engine, schema) = new_engine();
+
+        let table = "join_scan_target";
+        let mut cols = IndexMap::new();
+
+        cols.insert("k".to_string(), column("k", ColumnKind::PartitionKey));
+        cols.insert("pad".to_string(), column("pad", ColumnKind::Regular));
+
+        // Create the catalog entry without registering storage.
+        schema
+            .create_table(
+                TableMetadata {
+                    keyspace: "public".to_string(),
+                    name: table.to_string(),
+                    id: Uuid::new_v4(),
+                    columns: cols,
+                    partition_key: vec!["k".to_string()],
+                    clustering_key: vec![],
+                    params: TableParams::default(),
+                    flags: HashSet::new(),
+                    extensions: HashMap::new(),
+                    is_system: false,
+                },
+                &superuser(),
+            )
+            .unwrap();
+
+        seed(&engine, &schema, "pgbench_accounts", 1).await;
+
+        let sql = "SELECT a.k FROM pgbench_accounts AS a \
+                   INNER JOIN join_scan_target AS t ON a.k = t.k";
+
+        // Experiment A: catalog entry exists, storage is absent.
+        let missing = run(&engine, &schema, sql).await;
+
+        assert_eq!(
+            error_sqlstate(&missing).as_deref(),
+            Some("42P01"),
+            "JOIN against unregistered storage must fail: {missing:?}"
+        );
+
+        assert!(
+            text_rows(&missing).is_empty(),
+            "a failed JOIN must not return rows"
+        );
+
+        // Experiment B: register the same table, without adding rows.
+        engine.register_table(storage_schema(table)).unwrap();
+
+        let empty = run(&engine, &schema, sql).await;
+
+        assert_eq!(error_sqlstate(&empty), None, "{empty:?}");
+        assert!(text_rows(&empty).is_empty());
+
+        // Experiment C: a matching row must appear after insertion.
+        seed(&engine, &schema, table, 1).await;
+
+        let populated = run(&engine, &schema, sql).await;
+
+        assert_eq!(error_sqlstate(&populated), None, "{populated:?}");
+        assert_eq!(text_rows(&populated), vec![vec![Some("k0".to_string())]]);
+
+        engine.shutdown().unwrap();
+    }
+
     #[tokio::test]
     async fn a_general_select_runs_through_the_front_end() {
         let (_dir, engine, schema) = new_engine();
