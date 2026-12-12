@@ -1,0 +1,138 @@
+//! Commit log v2 (fnf framing) codec costs, step P1 of
+//! `ferrosa-suite/specs/commitlog-fnf/project-plan.md`.
+//!
+//! - `section_crc/combine_3000`: the flusher's section checksum built from
+//!   3,000 published entry checksums (decision D7), the lab's entries per sync,
+//!   against `section_crc/rehash_3000`, one CRC32C pass over the same bytes,
+//!   which D7 rules out because it re-reads the section.
+//! - `encode/legacy` vs `encode/v2`: one lab KeyValue entry (10 B key, 100 B
+//!   text value, fresh id), sized, encoded and checksummed as the write path
+//!   does it. Legacy is `serialize_into` plus its two CRC32s; v2 is the
+//!   varint encoding plus the check byte and the entry CRC32C the writer
+//!   publishes to its slot.
+//!
+//! Microbenchmarks only: no I/O, no concurrency.
+use std::hint::black_box;
+use std::sync::Arc;
+
+use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
+use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+use ferrosa_storage::commitlog::v2_codec::{EntryCrc, SectionCrc, SectionHead};
+use ferrosa_storage::commitlog::{v2_entry, Mutation};
+
+const ENTRIES_PER_SECTION: usize = 3_000;
+const TS: i64 = 1_765_500_000_123_456;
+
+fn lab_mutation(n: u32) -> Mutation {
+    let key = format!("key{n:07}").into_bytes();
+    let value: Vec<u8> = (0..100u8).map(|i| b'a' + (i + n as u8) % 26).collect();
+    Mutation {
+        mutation_id: *uuid_like(n),
+        keyspace: "baselines".into(),
+        table: "keyvalue".into(),
+        key: DecoratedKey::new(PartitionKey::new(key)),
+        rows: vec![Arc::new(Row {
+            clustering: vec![],
+            cells: vec![(0, CellValue::live(value, TS))],
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: LivenessInfo::with_timestamp(TS),
+        })],
+        timestamp: TS,
+    }
+}
+
+fn uuid_like(n: u32) -> &'static [u8; 16] {
+    let mut id = [0x5Au8; 16];
+    id[..4].copy_from_slice(&n.to_le_bytes());
+    Box::leak(Box::new(id))
+}
+
+/// One section's worth of encoded lab entries and their published checksums.
+fn section(base: i64) -> (Vec<u8>, Vec<EntryCrc>) {
+    let mut bytes = Vec::new();
+    let mut crcs = Vec::with_capacity(ENTRIES_PER_SECTION);
+    for n in 0..ENTRIES_PER_SECTION as u32 {
+        let m = lab_mutation(n);
+        let size = v2_entry::encoded_size(&m, 0, base).expect("encodable");
+        let start = bytes.len();
+        bytes.resize(start + size.total, 0);
+        crcs.push(v2_entry::encode_into(
+            &mut bytes[start..],
+            size,
+            &m,
+            0,
+            base,
+        ));
+    }
+    (bytes, crcs)
+}
+
+fn bench_section_crc(c: &mut Criterion) {
+    let base = TS - 1_000_000;
+    let (bytes, crcs) = section(base);
+    let head = SectionHead {
+        ordinal: 1,
+        segment_id: 42,
+        base_ts: base,
+        entries_len: bytes.len() as u32,
+    };
+    let trailer = [1u8, 0, 9, b'b', 8, b'k'];
+    let mut group = c.benchmark_group("section_crc");
+    group.throughput(Throughput::Elements(ENTRIES_PER_SECTION as u64));
+    group.bench_function("combine_3000", |b| {
+        b.iter(|| {
+            let mut crc = SectionCrc::new(head);
+            for e in black_box(&crcs) {
+                crc.push(*e);
+            }
+            black_box(crc.finish(&trailer).expect("complete"))
+        })
+    });
+    group.bench_function("rehash_3000", |b| {
+        b.iter(|| black_box(crc32c::crc32c(black_box(&bytes))))
+    });
+    group.finish();
+}
+
+/// What `Segment::write_entry` does for one legacy entry.
+fn legacy_entry(m: &Mutation, out: &mut [u8]) -> usize {
+    let payload = m.serialized_size();
+    let total = 12 + payload;
+    let buf = &mut out[..total];
+    let size = (payload as u32).to_be_bytes();
+    buf[..4].copy_from_slice(&size);
+    buf[4..8].copy_from_slice(&crc32fast::hash(&size).to_be_bytes());
+    m.serialize_into(&mut buf[8..8 + payload]);
+    let crc = crc32fast::hash(&buf[8..8 + payload]);
+    buf[8 + payload..].copy_from_slice(&crc.to_be_bytes());
+    total
+}
+
+fn bench_encode(c: &mut Criterion) {
+    let m = lab_mutation(7);
+    let base = TS - 1_000_000;
+    let mut out = vec![0u8; 4096];
+    let mut group = c.benchmark_group("encode");
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("legacy", |b| {
+        b.iter(|| black_box(legacy_entry(black_box(&m), &mut out)))
+    });
+    group.bench_function("v2", |b| {
+        b.iter(|| {
+            let m = black_box(&m);
+            let size = v2_entry::encoded_size(m, 0, base).expect("encodable");
+            black_box(v2_entry::encode_into(
+                &mut out[..size.total],
+                size,
+                m,
+                0,
+                base,
+            ))
+        })
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_section_crc, bench_encode);
+criterion_main!(benches);

@@ -36,10 +36,12 @@ pub mod replay_progress;
 pub(crate) mod segment;
 pub(crate) mod sync;
 pub(crate) mod transaction_record;
+pub mod v2_codec;
+pub mod v2_entry;
 
 pub use config::{
-    ArchiveConfig, CommitLogBatchConfig, CommitLogConfig, CommitLogPosition, CommitLogSyncMode,
-    SyncStrategyConfig, TableId,
+    ArchiveConfig, CommitLogBatchConfig, CommitLogConfig, CommitLogFormat, CommitLogPosition,
+    CommitLogSyncMode, SyncStrategyConfig, TableId,
 };
 pub use mutation::{Mutation, MutationError, CELL_REBIND_LIST_PATH_FLAG};
 pub use replay_progress::{
@@ -1815,6 +1817,11 @@ fn parse_segment_id(filename: &str) -> Option<u64> {
     let id_str = name.strip_suffix(".log")?;
     id_str.parse().ok()
 }
+
+// Declared down here, not with the other modules: a `#[cfg(test)]` above
+// `write_prometheus` hides it from `prometheus_renderer_does_not_format_per_line`.
+#[cfg(test)]
+mod entry_size_tests;
 
 #[cfg(test)]
 mod tests {

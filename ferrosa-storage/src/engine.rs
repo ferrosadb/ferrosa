@@ -998,6 +998,8 @@ impl StorageEngineConfig {
             crate::commitlog::config::CommitLogBatchConfig::from_env(commit_log.batch.clone());
         commit_log.batch.sync_mode = crate::commitlog::config::CommitLogSyncMode::from_env()
             .map_err(ferrosa_common::Error::InvalidFormat)?;
+        commit_log.batch.format = crate::commitlog::config::CommitLogFormat::from_env()
+            .map_err(ferrosa_common::Error::InvalidFormat)?;
 
         let compaction = CompactionConfig::try_from_env(data_dir.join("compaction"))
             .map_err(ferrosa_common::Error::InvalidFormat)?;

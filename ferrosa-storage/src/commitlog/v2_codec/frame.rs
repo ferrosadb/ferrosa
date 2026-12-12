@@ -1,0 +1,468 @@
+//! One section as one fnf frame of kind LOG: the 38-byte reserved prefix,
+//! the entries, the trailer. Model: `CommitLogFrame.encFrame` / `decFrame`.
+
+use super::crc::CrcAccumulator;
+use super::entry::{decode_entry, encode_entry, entry_size, Entry};
+use super::{CodecError, Reader, Sink};
+
+/// fnf's sync word, the first four bytes of every frame (little-endian).
+pub const SYNC: u32 = 0x464E_4601;
+/// Bytes before the checksummed region: sync, length, checksum.
+pub const FRAME_PREFIX_LEN: usize = 12;
+/// Bytes of the fnf frame head inside the checksummed region.
+pub const FRAME_HEAD_LEN: usize = 14;
+/// The prefix a section reserves when it opens: frame prefix, frame head,
+/// `base_ts`, `entries_len`. Written once, at flush.
+pub const SECTION_PREFIX_LEN: usize = FRAME_PREFIX_LEN + FRAME_HEAD_LEN + 8 + 4;
+/// The fnf frame kind of a commit-log section.
+pub const KIND_LOG: u8 = 3;
+/// Checksummed bytes before the entries: frame head, `base_ts`, `entries_len`.
+const CHECKED_HEAD_LEN: usize = SECTION_PREFIX_LEN - FRAME_PREFIX_LEN;
+
+/// One table of a section's dictionary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrailerTable {
+    /// The index entries use.
+    pub index: u32,
+    /// Keyspace name bytes.
+    pub keyspace: Vec<u8>,
+    /// Table name bytes.
+    pub table: Vec<u8>,
+}
+
+/// A decoded, verified section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    /// The section's ordinal in its segment.
+    pub ordinal: u32,
+    /// The segment the section names.
+    pub segment_id: u64,
+    /// Timestamp base of the entries.
+    pub base_ts: i64,
+    /// The table dictionary.
+    pub tables: Vec<TrailerTable>,
+    /// The entries with their offsets from the frame's first byte.
+    pub entries: Vec<(u32, Entry)>,
+}
+
+impl Section {
+    /// The dictionary row for `index`.
+    pub fn table(&self, index: u32) -> Option<&TrailerTable> {
+        self.tables.iter().find(|t| t.index == index)
+    }
+}
+
+/// One finished entry's CRC32C and length: what a writer publishes into the
+/// section's slot table (decision D7). A slot value of zero is "not finished";
+/// every entry has at least one byte, so a finished one is never zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryCrc {
+    /// CRC32C of the entry's bytes, length and check byte included.
+    pub crc: u32,
+    /// The entry's length in bytes.
+    pub len: u32,
+}
+
+impl EntryCrc {
+    /// The slot value: length in the high half, CRC in the low half.
+    pub fn to_slot(self) -> u64 {
+        (u64::from(self.len) << 32) | u64::from(self.crc)
+    }
+
+    /// The finished entry a slot holds, or `None` while its writer is still
+    /// encoding.
+    pub fn from_slot(slot: u64) -> Option<Self> {
+        let len = (slot >> 32) as u32;
+        (len != 0).then_some(Self {
+            crc: slot as u32,
+            len,
+        })
+    }
+}
+
+/// The fields of a section's prefix other than its length and checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionHead {
+    /// The section's ordinal in its segment (`seq`).
+    pub ordinal: u32,
+    /// The segment id (`head_off`).
+    pub segment_id: u64,
+    /// Timestamp base of the entries.
+    pub base_ts: i64,
+    /// Length of the entry region.
+    pub entries_len: u32,
+}
+
+impl SectionHead {
+    /// The checksummed head bytes: frame head, `base_ts`, `entries_len`.
+    fn checked_bytes(&self) -> [u8; CHECKED_HEAD_LEN] {
+        let mut b = [0u8; CHECKED_HEAD_LEN];
+        b[0] = KIND_LOG;
+        b[1] = 0;
+        b[2..6].copy_from_slice(&self.ordinal.to_le_bytes());
+        b[6..14].copy_from_slice(&self.segment_id.to_le_bytes());
+        b[14..22].copy_from_slice(&self.base_ts.to_le_bytes());
+        b[22..26].copy_from_slice(&self.entries_len.to_le_bytes());
+        b
+    }
+}
+
+/// The section checksum, built from the writers' published entry checksums
+/// and never from the entry bytes (decision D7).
+///
+/// An entry can only be pushed as an [`EntryCrc`], which exists only for a
+/// finished slot: a checksum over an unfinished section cannot be formed.
+pub struct SectionCrc {
+    acc: CrcAccumulator,
+    head: SectionHead,
+    pushed: u64,
+}
+
+impl SectionCrc {
+    /// Starts the checksum of a section with this head.
+    pub fn new(head: SectionHead) -> Self {
+        Self {
+            acc: CrcAccumulator::new(crc32c::crc32c(&head.checked_bytes())),
+            head,
+            pushed: 0,
+        }
+    }
+
+    /// Appends the next entry, in offset order.
+    pub fn push(&mut self, entry: EntryCrc) {
+        self.acc.push(entry.crc, entry.len);
+        self.pushed += u64::from(entry.len);
+    }
+
+    /// The 38-byte prefix for this section followed by `trailer`.
+    ///
+    /// Fails if the entries pushed do not add up to the head's `entries_len`,
+    /// or the frame would not fit its `u32` length.
+    pub fn finish(mut self, trailer: &[u8]) -> Result<[u8; SECTION_PREFIX_LEN], FrameError> {
+        if self.pushed != u64::from(self.head.entries_len) {
+            return Err(FrameError::Shape(
+                "the entry checksums pushed do not cover entries_len",
+            ));
+        }
+        self.acc.push_bytes(trailer);
+        let len = CHECKED_HEAD_LEN as u64 + self.pushed + trailer.len() as u64;
+        let len = u32::try_from(len).map_err(|_| FrameError::Length {
+            len,
+            limit: u32::MAX,
+        })?;
+        Ok(encode_frame_prefix(&self.head, len, self.acc.finish()))
+    }
+}
+
+/// The 38-byte prefix: sync, `len`, `crc`, then the checksummed head.
+pub fn encode_frame_prefix(head: &SectionHead, len: u32, crc: u32) -> [u8; SECTION_PREFIX_LEN] {
+    let mut out = [0u8; SECTION_PREFIX_LEN];
+    out[0..4].copy_from_slice(&SYNC.to_le_bytes());
+    out[4..8].copy_from_slice(&len.to_le_bytes());
+    out[8..12].copy_from_slice(&crc.to_le_bytes());
+    out[12..].copy_from_slice(&head.checked_bytes());
+    out
+}
+
+/// The trailer naming `tables`: `(index, keyspace, table)`.
+pub fn encode_trailer(tables: &[(u32, &[u8], &[u8])]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(trailer_len(tables));
+    out.varint(tables.len() as u64);
+    for (index, keyspace, table) in tables {
+        out.varint(u64::from(*index));
+        out.lp(keyspace);
+        out.lp(table);
+    }
+    out
+}
+
+/// The bytes [`encode_trailer`] writes for `tables`.
+pub fn trailer_len(tables: &[(u32, &[u8], &[u8])]) -> usize {
+    let mut counter = super::Counter::default();
+    counter.varint(tables.len() as u64);
+    for (index, keyspace, table) in tables {
+        counter.varint(u64::from(*index));
+        counter.lp(keyspace);
+        counter.lp(table);
+    }
+    counter.0
+}
+
+/// Encodes a whole section, for tests and tools. The checksum comes from the
+/// per-entry checksums through [`SectionCrc`], the path the flusher takes.
+pub fn encode_section(
+    head: (u32, u64, i64),
+    tables: &[(u32, &[u8], &[u8])],
+    entries: &[Entry],
+) -> Result<Vec<u8>, CodecError> {
+    let (ordinal, segment_id, base_ts) = head;
+    let mut body = Vec::new();
+    let mut crcs = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let size = entry_size(&entry.head(), base_ts, &entry.rows)?;
+        let start = body.len();
+        body.resize(start + size.total, 0);
+        crcs.push(encode_entry(
+            &mut body[start..],
+            size,
+            &entry.head(),
+            base_ts,
+            &entry.rows,
+        ));
+    }
+    let entries_len = u32::try_from(body.len())
+        .map_err(|_| CodecError::too_long("section entries", body.len()))?;
+    let head = SectionHead {
+        ordinal,
+        segment_id,
+        base_ts,
+        entries_len,
+    };
+    let mut crc = SectionCrc::new(head);
+    for c in crcs {
+        crc.push(c);
+    }
+    let trailer = encode_trailer(tables);
+    let prefix = crc
+        .finish(&trailer)
+        .map_err(|_| CodecError::too_long("section", body.len() + trailer.len()))?;
+    let mut out = prefix.to_vec();
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&trailer);
+    Ok(out)
+}
+
+/// Why the bytes at a position are not a verified section of this segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameError {
+    /// Fewer bytes than the frame needs.
+    Truncated {
+        /// Bytes the frame needs.
+        need: u64,
+        /// Bytes present.
+        have: u64,
+    },
+    /// No sync word here.
+    Sync,
+    /// The length is below the head or above the reader's ceiling.
+    Length {
+        /// The length read.
+        len: u64,
+        /// The ceiling.
+        limit: u32,
+    },
+    /// The CRC32C does not match the bytes.
+    Checksum {
+        /// Stored.
+        stored: u32,
+        /// Computed.
+        computed: u32,
+    },
+    /// The frame is not a commit-log section, or its fields contradict.
+    Shape(&'static str),
+    /// The frame names another segment.
+    ForeignSegment {
+        /// The segment it names.
+        found: u64,
+    },
+    /// The checksum verified but the body does not decode: a writer defect,
+    /// never torn I/O. Quarantined like any failed section, and logged as an
+    /// error by the reader (FMEA CF-5).
+    Body(Box<CodecError>),
+    /// An entry names a table the trailer does not list (FMEA CF-5).
+    UnknownTable {
+        /// The index.
+        index: u32,
+    },
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Truncated { need, have } => write!(f, "frame needs {need} bytes, {have} present"),
+            Self::Sync => write!(f, "no sync word"),
+            Self::Length { len, limit } => write!(f, "frame length {len} outside 26..={limit}"),
+            Self::Checksum { stored, computed } => {
+                write!(f, "crc32c {stored:#010x} stored, {computed:#010x} computed")
+            }
+            Self::Shape(why) => write!(f, "not a commit-log section: {why}"),
+            Self::ForeignSegment { found } => write!(f, "section names segment {found}"),
+            Self::Body(e) => write!(f, "verified section does not decode: {e}"),
+            Self::UnknownTable { index } => {
+                write!(
+                    f,
+                    "entry names table {index}, which the trailer does not list"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+fn le_u32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().expect("four bytes"))
+}
+
+/// Checks sync, length, checksum and shape of the frame at the front of
+/// `buf`; returns its checksummed bytes. Cheapest checks first, and the
+/// length is bounded by `limit` before any byte past the prefix is read.
+fn verified_body(buf: &[u8], segment_id: u64, limit: u32) -> Result<&[u8], FrameError> {
+    if buf.len() < FRAME_PREFIX_LEN {
+        return Err(FrameError::Truncated {
+            need: FRAME_PREFIX_LEN as u64,
+            have: buf.len() as u64,
+        });
+    }
+    if le_u32(buf, 0) != SYNC {
+        return Err(FrameError::Sync);
+    }
+    let len = le_u32(buf, 4);
+    if (len as usize) < CHECKED_HEAD_LEN || len > limit {
+        return Err(FrameError::Length {
+            len: u64::from(len),
+            limit,
+        });
+    }
+    let need = FRAME_PREFIX_LEN as u64 + u64::from(len);
+    let Some(body) = buf.get(FRAME_PREFIX_LEN..FRAME_PREFIX_LEN + len as usize) else {
+        return Err(FrameError::Truncated {
+            need,
+            have: buf.len() as u64,
+        });
+    };
+    let stored = le_u32(buf, 8);
+    let computed = crc32c::crc32c(body);
+    if stored != computed {
+        return Err(FrameError::Checksum { stored, computed });
+    }
+    if body[0] != KIND_LOG {
+        return Err(FrameError::Shape("frame kind is not LOG"));
+    }
+    if body[1] != 0 {
+        return Err(FrameError::Shape("reserved frame flags are set"));
+    }
+    let found = u64::from_le_bytes(body[6..14].try_into().expect("eight bytes"));
+    if found != segment_id {
+        return Err(FrameError::ForeignSegment { found });
+    }
+    Ok(body)
+}
+
+/// Decodes and verifies the section at the front of `buf` for segment
+/// `segment_id`; returns it and the bytes the frame takes. A section is
+/// accepted only whole: every entry and the trailer must decode.
+pub fn decode_frame(
+    buf: &[u8],
+    segment_id: u64,
+    limit: u32,
+) -> Result<(Section, usize), FrameError> {
+    let body = verified_body(buf, segment_id, limit)?;
+    let ordinal = le_u32(body, 2);
+    let base_ts = i64::from_le_bytes(body[14..22].try_into().expect("eight bytes"));
+    let entries_len = le_u32(body, 22) as usize;
+    let region = &body[CHECKED_HEAD_LEN..];
+    if entries_len > region.len() {
+        return Err(FrameError::Shape("entries_len runs past the frame"));
+    }
+    let (entry_bytes, trailer) = region.split_at(entries_len);
+    let tables = decode_trailer(trailer).map_err(|e| FrameError::Body(Box::new(e)))?;
+    let entries = decode_entries(entry_bytes, base_ts, &tables)?;
+    Ok((
+        Section {
+            ordinal,
+            segment_id,
+            base_ts,
+            tables,
+            entries,
+        },
+        FRAME_PREFIX_LEN + body.len(),
+    ))
+}
+
+fn decode_entries(
+    bytes: &[u8],
+    base_ts: i64,
+    tables: &[TrailerTable],
+) -> Result<Vec<(u32, Entry)>, FrameError> {
+    let mut entries = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let (entry, used) =
+            decode_entry(&bytes[at..], base_ts).map_err(|e| FrameError::Body(Box::new(e)))?;
+        if !tables.iter().any(|t| t.index == entry.table) {
+            return Err(FrameError::UnknownTable { index: entry.table });
+        }
+        let offset = (SECTION_PREFIX_LEN + at) as u32;
+        entries.push((offset, entry));
+        at += used;
+    }
+    Ok(entries)
+}
+
+fn decode_trailer(bytes: &[u8]) -> Result<Vec<TrailerTable>, CodecError> {
+    let mut r = Reader::new(bytes);
+    let count = r.varint("trailer.count")?;
+    let mut tables = Vec::with_capacity(usize::try_from(count).map_or(0, |c| c.min(bytes.len())));
+    for _ in 0..count {
+        let index = r.varint_u32("trailer.index")?;
+        let keyspace = r.lp("trailer.keyspace")?.to_vec();
+        let table = r.lp("trailer.table")?.to_vec();
+        if tables.iter().any(|t: &TrailerTable| t.index == index) {
+            return Err(CodecError::out_of_range(
+                "trailer.index (listed twice)",
+                u64::from(index),
+            ));
+        }
+        tables.push(TrailerTable {
+            index,
+            keyspace,
+            table,
+        });
+    }
+    if r.remaining() != 0 {
+        return Err(CodecError::TrailingBytes {
+            extra: r.remaining(),
+        });
+    }
+    Ok(tables)
+}
+
+/// Whether `bytes` could be the start of a frame whose write was cut short:
+/// a prefix of the sync word, or a sync word and a plausible length that runs
+/// past the end. A write that tore leaves exactly this shape.
+pub(crate) fn is_torn_frame_start(bytes: &[u8], limit: u32) -> bool {
+    let sync = SYNC.to_le_bytes();
+    if bytes.len() < sync.len() {
+        return sync.starts_with(bytes);
+    }
+    if bytes[..4] != sync {
+        return false;
+    }
+    if bytes.len() < 8 {
+        return true;
+    }
+    let len = le_u32(bytes, 4);
+    (len as usize) >= CHECKED_HEAD_LEN
+        && len <= limit
+        && FRAME_PREFIX_LEN as u64 + u64::from(len) > bytes.len() as u64
+}
+
+/// The entry-region bounds a damaged frame claims, if its prefix is readable.
+pub(crate) fn claimed_entries(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < SECTION_PREFIX_LEN || le_u32(bytes, 0) != SYNC {
+        return None;
+    }
+    let entries_len = le_u32(bytes, 34) as usize;
+    let end = SECTION_PREFIX_LEN
+        .saturating_add(entries_len)
+        .min(bytes.len());
+    Some(&bytes[SECTION_PREFIX_LEN..end])
+}
+
+/// Base timestamp a damaged frame claims; only meaningful with
+/// [`claimed_entries`].
+pub(crate) fn claimed_base_ts(bytes: &[u8]) -> Option<i64> {
+    (bytes.len() >= SECTION_PREFIX_LEN)
+        .then(|| i64::from_le_bytes(bytes[26..34].try_into().expect("eight bytes")))
+}

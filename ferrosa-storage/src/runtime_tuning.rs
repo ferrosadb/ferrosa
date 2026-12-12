@@ -294,6 +294,7 @@ pub fn validate_env() -> Result<(), String> {
     }
     crate::compaction::strategy::CompactionConfig::try_from_env(std::path::PathBuf::new())
         .map(|_| ())?;
+    crate::commitlog::config::CommitLogFormat::from_env()?;
     ferrosa_common::tunable::read_num_in("FERROSA_FLUSH_THRESHOLD_BYTES", 0u64, 0, u64::MAX)?;
     ferrosa_common::tunable::read_num_in("FERROSA_FLUSH_MAX_AGE_SECS", 0u64, 0, u64::MAX)?;
     let host = std::thread::available_parallelism().map_or(4, |n| n.get());

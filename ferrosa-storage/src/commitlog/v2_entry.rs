@@ -1,0 +1,427 @@
+//! Module: Map the engine's [`Mutation`] onto the v2 commit-log entry and back.
+//! Correctness: A mutation encodes only if its token is the Murmur3 token of its key and it is
+//! not a non-idempotent write without an id; decoding recomputes the token from the key.
+//! Last revised: 2026-12-12
+//! Last changed: First version (commit log on fnf framing, step P1).
+//!
+//! The codec ([`super::v2_codec`]) knows nothing of the engine's types; this
+//! module is the seam. It reads rows in place through [`RowSource`], so the
+//! write path copies no row into a codec type.
+//!
+//! What a v2 entry does not store, and how it comes back:
+//! * the token: replay recomputes it with the partitioner the segment
+//!   descriptor names (FMEA CF-2), so the encoder refuses a mutation whose
+//!   token is not the Murmur3 token of its key;
+//! * keyspace and table: an index into the section trailer (decision D6).
+//!
+//! Non-idempotent mutations. The storage cell has no counter kind today, so the
+//! only non-idempotent write that can reach the log is an Accord list append
+//! still carrying its rebind flag ([`CELL_REBIND_LIST_PATH_FLAG`]). Such a
+//! mutation is marked non-idempotent, and the encoder refuses it without a
+//! non-zero `mutation_id` (decision D2).
+
+use std::sync::Arc;
+
+use ferrosa_common::{CellValue, DecoratedKey, PartitionKey, Token};
+use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+
+use super::mutation::{Mutation, CELL_REBIND_LIST_PATH_FLAG};
+use super::v2_codec::{
+    entry_size, CellView, CodecError, Entry, EntryCell, EntryCrc, EntryHead, EntryKind, EntrySize,
+    RowSource, Section,
+};
+
+/// The keyspace a bounded local transaction's envelope is logged under.
+const TRANSACTION_KEYSPACE: &str = "\0ferrosa.transaction.v1";
+
+/// The column index bits that are a real index; the rest are legacy flags.
+const COLUMN_MASK: u16 = !CELL_REBIND_LIST_PATH_FLAG;
+
+fn cell_view(column_index: u16, cell: &CellValue) -> CellView<'_> {
+    CellView {
+        column: column_index & COLUMN_MASK,
+        rebind_list_path: column_index & CELL_REBIND_LIST_PATH_FLAG != 0,
+        timestamp: cell.timestamp,
+        ttl: cell.ttl,
+        local_deletion_time: cell.local_deletion_time,
+        value: cell.value.as_deref(),
+        path: cell.path.as_deref(),
+    }
+}
+
+impl RowSource for Row {
+    fn clustering(&self) -> &[u8] {
+        &self.clustering
+    }
+    fn deletion(&self) -> (i64, u32) {
+        (
+            self.deletion.marked_for_delete_at,
+            self.deletion.local_deletion_time,
+        )
+    }
+    fn liveness(&self) -> (i64, i32, i32) {
+        let l = &self.primary_key_liveness;
+        (l.timestamp, l.ttl, l.local_deletion_time)
+    }
+    fn cell_count(&self) -> usize {
+        self.cells.len()
+    }
+    fn cells(&self) -> impl Iterator<Item = CellView<'_>> {
+        self.cells
+            .iter()
+            .map(|(column, cell)| cell_view(*column, cell))
+    }
+}
+
+impl RowSource for Arc<Row> {
+    fn clustering(&self) -> &[u8] {
+        Row::clustering(self)
+    }
+    fn deletion(&self) -> (i64, u32) {
+        RowSource::deletion(&**self)
+    }
+    fn liveness(&self) -> (i64, i32, i32) {
+        RowSource::liveness(&**self)
+    }
+    fn cell_count(&self) -> usize {
+        RowSource::cell_count(&**self)
+    }
+    fn cells(&self) -> impl Iterator<Item = CellView<'_>> {
+        RowSource::cells(&**self)
+    }
+}
+
+/// Why a mutation cannot be written as a v2 entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V2EncodeError {
+    /// The codec refused the entry.
+    Codec(CodecError),
+    /// The key's token is not its Murmur3 token, so replay, which recomputes
+    /// the token, would place the rows elsewhere (FMEA CF-2).
+    ForeignToken(Box<TokenMismatch>),
+}
+
+/// The two tokens of a [`V2EncodeError::ForeignToken`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenMismatch {
+    /// The token the mutation carries.
+    pub carried: i64,
+    /// The Murmur3 token of its key.
+    pub murmur3: i64,
+}
+
+impl std::fmt::Display for V2EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Codec(e) => e.fmt(f),
+            Self::ForeignToken(t) => write!(
+                f,
+                "commit-log v2 does not store tokens and replay recomputes Murmur3; this \
+                 mutation carries token {}, not its key's Murmur3 token {}",
+                t.carried, t.murmur3
+            ),
+        }
+    }
+}
+
+impl std::error::Error for V2EncodeError {}
+
+impl From<V2EncodeError> for ferrosa_common::Error {
+    fn from(e: V2EncodeError) -> Self {
+        ferrosa_common::Error::InvalidData(e.to_string())
+    }
+}
+
+/// A row-shaped view of the fields shared by every write path.
+pub(crate) struct MutationParts<'a, R> {
+    pub(crate) mutation_id: [u8; 16],
+    pub(crate) keyspace: &'a str,
+    pub(crate) key: &'a DecoratedKey,
+    pub(crate) rows: &'a [R],
+    pub(crate) timestamp: i64,
+}
+
+impl<'a> MutationParts<'a, Arc<Row>> {
+    pub(crate) fn of(m: &'a Mutation) -> Self {
+        Self {
+            mutation_id: m.mutation_id,
+            keyspace: &m.keyspace,
+            key: &m.key,
+            rows: &m.rows,
+            timestamp: m.timestamp,
+        }
+    }
+}
+
+impl<R: RowSource> MutationParts<'_, R> {
+    fn non_idempotent(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.cells().any(|cell| cell.rebind_list_path))
+    }
+
+    /// The entry head, with `table` the segment registry's index.
+    pub(crate) fn head(&self, table: u32) -> EntryHead<'_> {
+        EntryHead {
+            kind: if self.keyspace == TRANSACTION_KEYSPACE {
+                EntryKind::TransactionRecord
+            } else {
+                EntryKind::Mutation
+            },
+            non_idempotent: self.non_idempotent(),
+            mutation_id: self.mutation_id,
+            table,
+            key: self.key.key.as_bytes(),
+            timestamp: self.timestamp,
+        }
+    }
+
+    /// The v2 entry size, or why the mutation cannot be logged in v2.
+    pub(crate) fn size(&self, table: u32, base_ts: i64) -> Result<EntrySize, V2EncodeError> {
+        let murmur3 = Token::from_key(self.key.key.as_bytes());
+        if murmur3 != self.key.token {
+            return Err(V2EncodeError::ForeignToken(Box::new(TokenMismatch {
+                carried: self.key.token.0,
+                murmur3: murmur3.0,
+            })));
+        }
+        entry_size(&self.head(table), base_ts, self.rows).map_err(V2EncodeError::Codec)
+    }
+
+    /// Encodes into `out`, exactly `size.total` bytes from [`Self::size`].
+    pub(crate) fn encode(
+        &self,
+        out: &mut [u8],
+        size: EntrySize,
+        table: u32,
+        base_ts: i64,
+    ) -> EntryCrc {
+        super::v2_codec::encode_entry(out, size, &self.head(table), base_ts, self.rows)
+    }
+}
+
+/// [`MutationParts::size`] for a whole mutation. Public for benchmarks.
+pub fn encoded_size(m: &Mutation, table: u32, base_ts: i64) -> Result<EntrySize, V2EncodeError> {
+    MutationParts::of(m).size(table, base_ts)
+}
+
+/// [`MutationParts::encode`] for a whole mutation. Public for benchmarks.
+pub fn encode_into(
+    out: &mut [u8],
+    size: EntrySize,
+    m: &Mutation,
+    table: u32,
+    base_ts: i64,
+) -> EntryCrc {
+    MutationParts::of(m).encode(out, size, table, base_ts)
+}
+
+/// Why a verified v2 entry does not map back onto a mutation.
+fn invalid(why: String) -> ferrosa_common::Error {
+    ferrosa_common::Error::InvalidFormat(format!("commit-log v2 entry: {why}"))
+}
+
+/// Rebuilds the mutation a verified entry of `section` holds. The token is
+/// recomputed with Murmur3, the only partitioner, which replay has checked the
+/// segment descriptor names.
+pub fn entry_to_mutation(entry: Entry, section: &Section) -> ferrosa_common::Result<Mutation> {
+    let names = section
+        .table(entry.table)
+        .ok_or_else(|| invalid(format!("table index {} not in the trailer", entry.table)))?;
+    let keyspace = String::from_utf8(names.keyspace.clone())
+        .map_err(|_| invalid("keyspace is not UTF-8".into()))?;
+    let table =
+        String::from_utf8(names.table.clone()).map_err(|_| invalid("table is not UTF-8".into()))?;
+    let expect_txn = keyspace == TRANSACTION_KEYSPACE;
+    if expect_txn != (entry.kind == EntryKind::TransactionRecord) {
+        return Err(invalid(format!(
+            "entry kind {:?} disagrees with keyspace {keyspace:?}",
+            entry.kind
+        )));
+    }
+    let rows = entry
+        .rows
+        .into_iter()
+        .map(|r| Arc::new(row_of(r)))
+        .collect();
+    Ok(Mutation {
+        mutation_id: entry.mutation_id,
+        keyspace,
+        table,
+        key: DecoratedKey::new(PartitionKey::new(entry.key)),
+        rows,
+        timestamp: entry.timestamp,
+    })
+}
+
+fn row_of(row: super::v2_codec::EntryRow) -> Row {
+    let (lts, lttl, lldt) = row.liveness;
+    Row {
+        clustering: row.clustering,
+        cells: row.cells.into_iter().map(cell_of).collect(),
+        deletion: DeletionTime::new(row.deletion.0, row.deletion.1),
+        primary_key_liveness: LivenessInfo {
+            timestamp: lts,
+            ttl: lttl,
+            local_deletion_time: lldt,
+        },
+    }
+}
+
+/// The stored cell. The rebind flag is transient, as in the legacy decode:
+/// the clean column index is stored and the flag dropped.
+fn cell_of(cell: EntryCell) -> (u16, CellValue) {
+    (
+        cell.column,
+        CellValue {
+            value: cell.value.map(Into::into),
+            timestamp: cell.timestamp,
+            ttl: cell.ttl,
+            local_deletion_time: cell.local_deletion_time,
+            path: cell.path,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::entry_size_tests::{
+        lab_keyvalue_mutation, LAB_TS, LEGACY_KEYVALUE_ENTRY_BYTES,
+    };
+    use super::super::v2_codec::{encode_section, scan, Piece};
+    use super::*;
+
+    /// The section a single mutation round-trips through, as replay reads it.
+    fn round_trip(m: &Mutation) -> Mutation {
+        let size = encoded_size(m, 0, LAB_TS).expect("encodable");
+        let mut bytes = vec![0u8; size.total];
+        encode_into(&mut bytes, size, m, 0, LAB_TS);
+        let (entry, used) = super::super::v2_codec::decode_entry(&bytes, LAB_TS).expect("decodes");
+        assert_eq!(used, size.total);
+        let section = Section {
+            ordinal: 0,
+            segment_id: 1,
+            base_ts: LAB_TS,
+            tables: vec![super::super::v2_codec::TrailerTable {
+                index: 0,
+                keyspace: m.keyspace.as_bytes().to_vec(),
+                table: m.table.as_bytes().to_vec(),
+            }],
+            entries: vec![],
+        };
+        entry_to_mutation(entry, &section).expect("maps back")
+    }
+
+    fn assert_same(a: &Mutation, b: &Mutation) {
+        assert_eq!(a.mutation_id, b.mutation_id);
+        assert_eq!(a.keyspace, b.keyspace);
+        assert_eq!(a.table, b.table);
+        assert_eq!(
+            a.key, b.key,
+            "the recomputed token must equal the written one"
+        );
+        assert_eq!(a.timestamp, b.timestamp);
+        let rows = |m: &Mutation| m.rows.iter().map(|r| (**r).clone()).collect::<Vec<_>>();
+        assert_eq!(rows(a), rows(b));
+    }
+
+    /// P1 size gate: the lab KeyValue row in v2 with its fresh 16-byte id,
+    /// entry framing included; the section's 38 B prefix and trailer are per
+    /// section and excluded (under 1 B an entry at the lab's section sizes).
+    const V2_KEYVALUE_ENTRY_BYTES: usize = 140;
+    /// The same row written with a zero id, as an ordinary cluster write may
+    /// be once producers stop minting ids nothing consumes (decision D2).
+    const V2_KEYVALUE_ENTRY_BYTES_NO_ID: usize = 123;
+
+    #[test]
+    fn v2_keyvalue_entry_size_is_pinned_and_at_least_30_percent_below_legacy() {
+        let m = lab_keyvalue_mutation();
+        // The writer's base is the segment's, so the delta is the time since the
+        // segment opened; a second is a realistic upper end for a 32 MiB segment.
+        let base = LAB_TS - 1_000_000;
+        let size = encoded_size(&m, 0, base).expect("encodable");
+        assert_eq!(
+            size.total, V2_KEYVALUE_ENTRY_BYTES,
+            "v2 KeyValue entry size changed"
+        );
+        let no_id = Mutation {
+            mutation_id: [0u8; 16],
+            ..m.clone()
+        };
+        assert_eq!(
+            encoded_size(&no_id, 0, base).expect("encodable").total,
+            V2_KEYVALUE_ENTRY_BYTES_NO_ID
+        );
+        let saving = 1.0 - size.total as f64 / LEGACY_KEYVALUE_ENTRY_BYTES as f64;
+        assert!(
+            saving >= 0.30,
+            "v2 entry {} B vs legacy {} B saves only {:.1}%; the plan's gate is 30%",
+            size.total,
+            LEGACY_KEYVALUE_ENTRY_BYTES,
+            saving * 100.0
+        );
+    }
+
+    #[test]
+    fn the_lab_keyvalue_mutation_round_trips() {
+        let m = lab_keyvalue_mutation();
+        assert_same(&m, &round_trip(&m));
+    }
+
+    #[test]
+    fn a_foreign_token_is_refused_before_anything_is_allocated() {
+        let mut m = lab_keyvalue_mutation();
+        m.key.token = Token(m.key.token.0.wrapping_add(1));
+        assert!(matches!(
+            encoded_size(&m, 0, LAB_TS),
+            Err(V2EncodeError::ForeignToken(_))
+        ));
+    }
+
+    /// `clippy.toml` admits errors of at most 24 bytes on returned `Result`s.
+    #[test]
+    fn the_v2_errors_stay_small() {
+        assert!(std::mem::size_of::<V2EncodeError>() <= 24);
+        assert!(std::mem::size_of::<CodecError>() <= 24);
+        assert!(std::mem::size_of::<super::super::v2_codec::FrameError>() <= 24);
+    }
+
+    /// FMEA CF-3, at the engine's type: a list append still carrying its
+    /// rebind flag is non-idempotent and needs an id.
+    #[test]
+    fn a_list_append_without_an_id_is_refused() {
+        let mut m = lab_keyvalue_mutation();
+        let mut row = (*m.rows[0]).clone();
+        row.cells[0].0 |= CELL_REBIND_LIST_PATH_FLAG;
+        row.cells[0].1.path = Some(vec![7u8; 16]);
+        m.rows = vec![Arc::new(row)];
+        assert!(
+            encoded_size(&m, 0, LAB_TS).is_ok(),
+            "with an id it is logged"
+        );
+        m.mutation_id = [0u8; 16];
+        assert_eq!(
+            encoded_size(&m, 0, LAB_TS),
+            Err(V2EncodeError::Codec(CodecError::NonIdempotentWithoutId))
+        );
+    }
+
+    #[test]
+    fn a_whole_section_of_mutations_scans_back_to_the_same_mutations() {
+        let m = lab_keyvalue_mutation();
+        let parts = MutationParts::of(&m);
+        let size = parts.size(4, LAB_TS).unwrap();
+        let mut bytes = vec![0u8; size.total];
+        parts.encode(&mut bytes, size, 4, LAB_TS);
+        let (entry, _) = super::super::v2_codec::decode_entry(&bytes, LAB_TS).unwrap();
+        let tables: [(u32, &[u8], &[u8]); 1] = [(4, b"baselines", b"keyvalue")];
+        let frame = encode_section((0, 9, LAB_TS), &tables, &[entry.clone(), entry]).unwrap();
+        let pieces = scan(&frame, 9, u32::MAX);
+        let [Piece::Frame { section, .. }] = &pieces[..] else {
+            panic!("one verified frame expected, got {pieces:?}");
+        };
+        for (_, e) in section.entries.clone() {
+            assert_same(&m, &entry_to_mutation(e, section).unwrap());
+        }
+    }
+}
