@@ -5806,17 +5806,7 @@ fn temporal_vertex_fixture() -> (Arc<Schema>, Arc<StorageEngine>, TempDir) {
     }
     let (schema, storage, directory) = setup();
     create_agent_memory_real_graph_schema(&schema);
-    for name in ["entity_store", "typed_edges", "co_occurs_with"] {
-        let metadata = schema
-            .snapshot()
-            .tables
-            .get(&("agent_memory".to_owned(), name.to_owned()))
-            .cloned()
-            .unwrap();
-        storage
-            .register_table(metadata.to_storage_schema())
-            .unwrap();
-    }
+    register_agent_memory_real_tables_with_storage(&storage);
     for metadata in [
         table(
             "temporal_events",
