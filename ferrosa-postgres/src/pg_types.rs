@@ -126,7 +126,7 @@ pub const ALL_PG_TYPES: [PgType; 19] = [
     entry(1083, "time", 8, ColumnType::Time, true),
     entry(869, "inet", -1, ColumnType::Inet, true),
     // Binary numeric is not implemented: the encoder refuses it.
-    entry(1700, "numeric", -1, ColumnType::Numeric, false),
+    entry(1700, "numeric", -1, ColumnType::Numeric, true),
     // T-160: the engine carries jsonb, json (stored as jsonb, D11), jsonpath and
     // text[]. jsonb has its wire codec (T-161a, `binary: true`); the other three
     // have none yet, so `binary` is false and `query::encode_value` refuses them
@@ -535,7 +535,8 @@ mod tests {
         for (t, oid) in cases {
             assert_eq!(pg_type_of(&t).oid, oid, "{t:?}");
         }
-        assert!(!pg_type_of(&CqlType::Decimal).binary);
+        // numeric has its codec (`numeric_wire`, t_fc9f020a).
+        assert!(pg_type_of(&CqlType::Decimal).binary);
         assert!(pg_type_of(&CqlType::Int).binary);
     }
 

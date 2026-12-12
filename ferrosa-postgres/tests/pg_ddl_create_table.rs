@@ -1370,59 +1370,87 @@ async fn derived_columns_advertise_the_oid_their_bytes_carry() {
     assert_eq!(row.get::<_, i64>(3), 60, "sum");
 }
 
-/// I6b — where PostgreSQL's result type is `numeric` (`sum(int8)`,
-/// `sum(numeric)`, and every `avg` over an integer/numeric argument) the engine
-/// has no numeric-valued result and the PG wire layer has no binary numeric
-/// codec (`pg_types::for_column_type(Numeric).binary == false`). The front end
-/// MUST fail loud (`0A000`, feature_not_supported) on the DECLARED numeric type
-/// rather than hand the driver `int`/`float` bytes under OID 1700, which it would
-/// decode as garbage. A silent wrong type is the one outcome that is not
-/// acceptable, so the refusal is asserted through a real client, which requests
-/// binary results — the format where the mislabelling would otherwise happen.
+/// The raw bytes of a result column, whatever its type: what a binary-format
+/// client receives before it decodes anything.
+struct RawBytes(Vec<u8>);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for RawBytes {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(RawBytes(raw.to_vec()))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// I6b / t_fc9f020a — a `numeric` result is sent in binary as PostgreSQL's
+/// `numeric_send` bytes: a numeric column, and the aggregates PostgreSQL types
+/// as `numeric` (`sum(bigint)`, `avg(integer)`), whose engine values are an
+/// integer and a float. tokio-postgres asks for every result column in binary.
+/// The expected bytes were taken from PostgreSQL 16 (`numeric_send(x)`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn numeric_typed_aggregates_fail_loud_instead_of_mislabelling_bytes() {
+async fn numeric_results_are_sent_in_binary_as_postgresql_does() {
     let fx = start().await;
     fx.client
-        .batch_execute("CREATE TABLE numagg (aid bigint, aval integer)")
+        .batch_execute("CREATE TABLE numagg (aid bigint, aval integer, amount numeric)")
         .await
         .expect("a PK-less CREATE TABLE executes");
     fx.client
-        .batch_execute("INSERT INTO numagg (aid, aval) VALUES (1, 10), (2, 20), (3, 30)")
+        .batch_execute(
+            "INSERT INTO numagg (aid, aval, amount) VALUES (1, 10, 0), (2, 20, 1.5), \
+             (3, 30, -12345.678), (4, 40, 0.00000123), (5, 50, 10000), (6, 60, NULL)",
+        )
         .await
         .expect("rows land");
 
-    // `sum(bigint)` -> numeric in PostgreSQL, never int8 bytes under OID 1700.
-    let err = fx
+    let rows = fx
         .client
-        .query("SELECT sum(aid) FROM numagg", &[])
+        .query("SELECT amount FROM numagg ORDER BY aid", &[])
         .await
-        .expect_err("sum(bigint) types as numeric, which this front end cannot encode");
-    assert_numeric_refused(&err, "sum(bigint)");
+        .expect("a numeric column is readable in binary");
+    let got: Vec<Option<String>> = rows
+        .iter()
+        .map(|r| r.get::<_, Option<RawBytes>>(0).map(|b| hex(&b.0)))
+        .collect();
+    let want = [
+        Some("0000000000000000"),
+        Some("000200000000000100011388"),
+        Some("0003000140000003000109291a7c"),
+        Some("0001fffe00000008007b"),
+        Some("00010001000000000001"),
+        None,
+    ];
+    assert_eq!(got, want.map(|w| w.map(str::to_string)), "numeric column");
 
-    // `avg(integer)` -> numeric in PostgreSQL: also refused.
-    let err = fx
-        .client
-        .query("SELECT avg(aval) FROM numagg", &[])
-        .await
-        .expect_err("avg(integer) types as numeric, which this front end cannot encode");
-    assert_numeric_refused(&err, "avg(integer)");
+    // 1 + ... + 6 = 21.
+    let sum = numeric_result(&fx, "SELECT sum(aid) FROM numagg").await;
+    assert_eq!(hex(&sum), "00010000000000000015", "sum(bigint)");
+    // avg(10..60) = 35. PostgreSQL sends 00010000000000100023: display scale 16
+    // (35.0000000000000000). The engine computes avg in floating point and shows
+    // it as 35 (t_a64dd303), so the display scale (bytes 6..8) is not compared;
+    // the value is.
+    let avg = numeric_result(&fx, "SELECT avg(aval) FROM numagg").await;
+    let pg = "00010000000000100023";
+    assert_eq!(
+        (hex(&avg[..6]), hex(&avg[8..])),
+        (pg[..12].to_string(), pg[16..].to_string()),
+        "avg(integer): {}",
+        hex(&avg)
+    );
 }
 
-/// Assert the client surfaced the front end's fail-loud refusal: a server-side
-/// `ErrorResponse` with SQLSTATE `0A000` whose message names `numeric`.
-fn assert_numeric_refused(err: &tokio_postgres::Error, what: &str) {
-    let db = err
-        .as_db_error()
-        .unwrap_or_else(|| panic!("{what}: expected a server ErrorResponse, got {err:?}"));
-    assert_eq!(
-        db.code(),
-        &tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED,
-        "{what}: the refusal must be 0A000 (feature_not_supported), not {:?}: {err}",
-        db.code()
-    );
-    assert!(
-        db.message().contains("numeric"),
-        "{what}: the refusal must name the type it cannot encode: {}",
-        db.message()
-    );
+/// The one value of a one-column, one-row query whose column is `numeric`.
+async fn numeric_result(fx: &Fixture, sql: &str) -> Vec<u8> {
+    let row = fx
+        .client
+        .query_one(sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert_eq!(row.columns()[0].type_(), &Type::NUMERIC, "{sql}");
+    row.get::<_, RawBytes>(0).0
 }

@@ -1005,20 +1005,13 @@ pub fn encode_value(
     if v.is_null() {
         return Ok(None);
     }
-    // A `numeric`-declared column has NO binary codec
-    // (`pg_types::for_column_type(Numeric).binary == false`), and a computed
-    // column that PostgreSQL types as `numeric` (`sum(int8)`, `sum(numeric)`,
-    // `avg(int2|int4|int8|numeric)`) carries an `Int`/`Float` engine value, not
-    // a `Numeric`. Emitting those bytes under OID 1700 would hand the driver a
-    // value it decodes wrongly, so refuse LOUDLY (`0A000`,
-    // feature_not_supported) instead of mislabelling them. This is the same
-    // rule the `SqlValue::Numeric` arm below enforces for a numeric VALUE; here
-    // it is keyed on the DECLARED type, so a non-numeric value can no longer
-    // slip out under a numeric OID.
+    // A `numeric`-declared column is sent as PostgreSQL's `numeric_send`
+    // (t_fc9f020a), keyed on the DECLARED type: a computed column PostgreSQL
+    // types as `numeric` (`sum(int8)`, `avg(int4)`) carries an `Int`/`Float`
+    // engine value, which must go out as numeric bytes, never as int8/float8
+    // bytes under OID 1700.
     if col_type == ColumnType::Numeric {
-        return Err(EncodeError::unsupported(
-            "binary result format for numeric is not implemented",
-        ));
+        return encode_numeric_binary(v).map(Some);
     }
     Ok(match v {
         SqlValue::Null => None,
@@ -1051,13 +1044,12 @@ pub fn encode_value(
         SqlValue::Time(micros) => Some(micros.to_be_bytes().to_vec()),
         // inet (OID 869): the Postgres inet binary (family/bits/is_cidr/len/addr).
         SqlValue::Inet(ip) => Some(encode_inet_binary(ip)),
-        // Sending text bytes under binary format violates PostgreSQL's wire
-        // contract. Until numeric binary encoding is implemented, fail the
-        // statement instead of returning data the driver may misdecode.
+        // A numeric VALUE under a non-numeric declared type has no honest
+        // binary form under that type's OID; refuse rather than mislabel it.
         SqlValue::Numeric { .. } => {
-            return Err("binary result format for numeric is not supported"
-                .to_string()
-                .into());
+            return Err(EncodeError::unsupported(&format!(
+                "a numeric value cannot be sent in binary as {col_type:?}"
+            )));
         }
         // jsonb_send: version byte 0x01 then the PostgreSQL text form (D11, D26).
         SqlValue::Jsonb(doc) => Some(crate::jsonb_wire::render_binary(doc)?),
@@ -1798,6 +1790,35 @@ pub(crate) fn encode_data_row(
     Ok(BackendMessage::DataRow { columns })
 }
 
+/// A non-NULL value of a `numeric`-declared column in PostgreSQL's binary
+/// `numeric` format. An `Int` is exact. A `Float` (an `avg` the engine computes
+/// in floating point, SQL-6) goes out as the decimal its text form shows, so
+/// the binary and text results agree; NaN and the infinities are numeric's own.
+fn encode_numeric_binary(v: &SqlValue) -> Result<Vec<u8>, EncodeError> {
+    let from_text = |text: &str| match parse_numeric_text(text) {
+        Some(SqlValue::Numeric { unscaled, scale }) => {
+            crate::numeric_wire::encode(&unscaled, scale).map_err(EncodeError::from)
+        }
+        _ => Err(EncodeError::from(format!("{text:?} is not a numeric"))),
+    };
+    match v {
+        SqlValue::Numeric { unscaled, scale } => {
+            crate::numeric_wire::encode(unscaled, *scale).map_err(EncodeError::from)
+        }
+        SqlValue::Int(i) => {
+            crate::numeric_wire::encode(&num_bigint::BigInt::from(*i), 0).map_err(EncodeError::from)
+        }
+        SqlValue::Float(f) => match crate::numeric_wire::encode_special(f.0) {
+            Some(bytes) => Ok(bytes),
+            None => from_text(&f.0.to_string()),
+        },
+        other => Err(EncodeError::unsupported(&format!(
+            "no binary numeric form for {}",
+            value_type_name(other)
+        ))),
+    }
+}
+
 /// Append one complete row, retaining prior output when encoding fails.
 pub(crate) fn encode_data_row_into(
     row: &Row,
@@ -1839,9 +1860,8 @@ fn encode_scalar_into(
 ) -> Result<(), EncodeError> {
     use bytes::BufMut;
     if format == 1 && ty == ColumnType::Numeric {
-        return Err(EncodeError::unsupported(
-            "binary result format for numeric is not implemented",
-        ));
+        out.extend_from_slice(&encode_numeric_binary(value)?);
+        return Ok(());
     }
     match (value, format == 1) {
         (SqlValue::Text(text), _) => out.extend_from_slice(text.as_bytes()),
@@ -7737,10 +7757,20 @@ mod tests {
     }
 
     #[test]
-    fn numeric_binary_encoding_fails_instead_of_sending_text_bytes() {
+    fn numeric_binary_encoding_sends_numeric_send_bytes_not_text() {
         use num_bigint::BigInt;
+        // 123.45: PostgreSQL 16 `numeric_send` gives 0002 0000 0000 0002 007b 1194.
         let n = SqlValue::numeric(BigInt::from(12345), 2);
-        assert!(super::encode_value(1, ColumnType::Numeric, &n).is_err());
+        let bytes = super::encode_value(1, ColumnType::Numeric, &n)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bytes,
+            [0, 2, 0, 0, 0, 0, 0, 2, 0, 0x7b, 0x11, 0x94],
+            "{bytes:02x?}"
+        );
+        // A numeric value under a non-numeric declared type has no binary form.
+        assert!(super::encode_value(1, ColumnType::Int, &n).is_err());
     }
 
     #[test]
