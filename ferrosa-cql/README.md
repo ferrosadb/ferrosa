@@ -506,6 +506,17 @@ allocator, plus criterion times:
 cargo bench -p ferrosa-cql --bench request_path_alloc
 ```
 
+A request's partition key is decoded from the frame once and never copied
+after that (t_7a1e2cc3). EXECUTE hands the prepared fast paths its bind values
+to take (`route_prepared_insert_fast_taking`,
+`route_prepared_select_fast_cached_taking`; a `None` return leaves them for
+the general path), so a blob bind moves from the decoded value into the term,
+the `CqlValue` and the key (`bridge::term_into_cql_value`,
+`bridge::build_decorated_key_owned`); the raw read writers borrow the key's
+components. `tests/partition_key_alloc.rs` counts allocations of exactly the
+key's length per request: 1 (the decode) for a new-partition write, an
+overwrite and a read, where it was 5, 3 and 6.
+
 ## Specs
 
 - [Architecture overview](specs/overview.md) — module map, invariants, position

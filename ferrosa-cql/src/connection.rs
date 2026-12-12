@@ -2345,7 +2345,7 @@ async fn handle_execute(
     // complex statements fall back to the generic AST substitution path.
     // t_a0f922a3 (LIVE): a paged prepared SELECT sends fetch_size / paging_state
     // in this same section — decoding only values dropped them, wedging paging.
-    let (bound_terms, paging) = match decode_query_params(&plan, cursor, protocol_version) {
+    let (mut bound_terms, paging) = match decode_query_params(&plan, cursor, protocol_version) {
         Ok(parsed) => parsed,
         Err(e) => {
             return HandleResult::Reply(Opcode::Error, e.encode_body());
@@ -2365,10 +2365,12 @@ async fn handle_execute(
     // only when no compat-shim transaction is open on this connection: a bare
     // prepared INSERT inside `BEGIN ... COMMIT` must stage, not apply. QUERY's
     // param-cache fast path has the same guard.
-    if let (Some(bound_terms), false) = (bound_terms.as_ref(), conn_txn.active()) {
+    // They take the bind values (a blob key moves into the partition key, not
+    // a copy), and leave them untouched whenever they decline with `None`.
+    if let (Some(bound_terms), false) = (bound_terms.as_mut(), conn_txn.active()) {
         let fast_result = match &plan.statement {
             Statement::Select(select) => {
-                crate::router::route_prepared_select_fast_cached(
+                crate::router::route_prepared_select_fast_cached_taking(
                     state,
                     &ctx,
                     select,
@@ -2378,7 +2380,8 @@ async fn handle_execute(
                 .await
             }
             Statement::Insert(insert) => {
-                crate::router::route_prepared_insert_fast(state, &ctx, insert, bound_terms).await
+                crate::router::route_prepared_insert_fast_taking(state, &ctx, insert, bound_terms)
+                    .await
             }
             _ => None,
         };
@@ -3256,6 +3259,17 @@ fn build_result_columns(
     result
 }
 
+/// [`cql_value_to_term`] for a value the caller owns: a blob moves its decoded
+/// buffer into the term instead of copying it. A bind value's bytes were just
+/// decoded from the frame; for a partition key they become the key, so a copy
+/// here was one key allocation per request (t_7a1e2cc3).
+fn cql_value_into_term(v: CqlValue) -> Term {
+    match v {
+        CqlValue::Blob(b) => Term::BlobLiteral(b.into_vec()),
+        other => cql_value_to_term(&other),
+    }
+}
+
 /// Convert a decoded `CqlValue` back into a parser-level `Term` for AST substitution.
 ///
 /// This is the reverse of `bridge::term_to_cql_value`. We only need to cover the
@@ -3353,7 +3367,7 @@ fn raw_bytes_to_term(cql_type: &CqlType, bytes: &[u8]) -> Term {
         | CqlType::Duration
         | CqlType::Tuple(_)
         | CqlType::Udt { .. } => match decode_value(cql_type, bytes) {
-            Ok(cql_value) => cql_value_to_term(&cql_value),
+            Ok(cql_value) => cql_value_into_term(cql_value),
             Err(_) => Term::BlobLiteral(bytes.to_vec()),
         },
     }

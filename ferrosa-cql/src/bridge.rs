@@ -107,6 +107,23 @@ pub(crate) fn jsonb_unsupported(what: &str) -> CqlError {
 // Function 1: term_to_cql_value
 // ---------------------------------------------------------------------------
 
+/// [`term_to_cql_value`] for a term the caller may own. An owned blob term
+/// bound to a blob column moves its buffer into the value instead of copying
+/// it: a prepared EXECUTE's bind values are owned, and for a partition key
+/// that buffer becomes the key (t_7a1e2cc3). Every other shape converts
+/// exactly as [`term_to_cql_value`] does.
+pub fn term_into_cql_value(
+    term: std::borrow::Cow<'_, Term>,
+    target: &CqlType,
+) -> Result<CqlValue, CqlError> {
+    match (term, target) {
+        (std::borrow::Cow::Owned(Term::BlobLiteral(b)), CqlType::Blob) => {
+            Ok(CqlValue::Blob(b.into()))
+        }
+        (term, target) => term_to_cql_value(&term, target),
+    }
+}
+
 /// Convert a parser-level [`Term`] to a wire-level [`CqlValue`], coercing
 /// according to the target column's [`CqlType`].
 ///
@@ -1037,7 +1054,7 @@ fn resolve_builtin_type(name: &str) -> Option<CqlType> {
 // `decode_value` (used internally below) maps RowBridgeError back to CqlError
 // via the `crate::types::decode_value` wrapper.
 pub use ferrosa_row_bridge::{
-    build_decorated_key, build_delete_row, build_row, column_projection,
+    build_decorated_key, build_decorated_key_owned, build_delete_row, build_row, column_projection,
     consume_partition_rows_with_clustering, decode_clustering, decode_pk, encode_clustering,
     partition_to_rows, partition_to_rows_with_clustering, partition_to_rows_with_storage_mapping,
     projected_column_raw_encodable, visit_partition_rows_with_clustering,
