@@ -3281,12 +3281,14 @@ pub(crate) fn text_to_sql_value(ty: &CqlType, text: &str) -> Result<SqlValue, Ba
             )),
             None => Err(invalid_timestamp_text("timestamp without time zone", text)),
         },
+        // `date` (`YYYY-MM-DD`) and `time` (`HH:MM:SS[.ffffff]`) text, the forms this front
+        // end renders; a COPY cell or an untyped literal arrives this way (t_522dfd58).
+        CqlType::Date => parse_date_text(trimmed).map_or_else(|| bad("date"), Ok),
+        CqlType::Time => parse_time_text(trimmed).map_or_else(|| bad("time"), Ok),
         // Types whose text form is NOT implemented here. Refused by name rather than guessed,
         // and deliberately not routed through the `42804` catch-all so the message says which
         // thing is missing instead of blaming the client's value.
-        CqlType::Date
-        | CqlType::Time
-        | CqlType::Duration
+        CqlType::Duration
         | CqlType::Varint
         | CqlType::List(_)
         | CqlType::Map(_, _)
@@ -8003,24 +8005,24 @@ mod tests {
     }
 
     /// A type with no text form is refused by NAME rather than blamed on the client's value, so
-    /// the message says what is missing. Date/Time are not implemented for text input yet;
-    /// that is a documented gap, not a silent misread.
+    /// the message says what is missing. Duration has no text input yet; that is a
+    /// documented gap, not a silent misread. (Date and time gained one in t_522dfd58.)
     #[test]
     fn a_column_type_without_a_text_form_is_refused_by_name() {
         let limits = crate::jsonb_wire::test_limits();
         let err = value_to_cql(
-            &SqlValue::Text("2024-01-01".to_string().into()),
-            &CqlType::Date,
+            &SqlValue::Text("1 day".to_string().into()),
+            &CqlType::Duration,
             &limits,
         )
-        .expect_err("text into date is not implemented");
+        .expect_err("text into duration is not implemented");
         let dbg = format!("{err:?}");
         assert!(
             dbg.contains("0A000"),
             "unimplemented, not a value mismatch: {dbg}"
         );
         assert!(
-            dbg.contains("Date"),
+            dbg.contains("Duration"),
             "the message must name the type: {dbg}"
         );
     }

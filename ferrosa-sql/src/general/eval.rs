@@ -722,6 +722,27 @@ pub(crate) fn cast(v: Value, ty: ColumnType) -> R<Value> {
             other => Err(cannot_cast(&other, ty)),
         },
         ColumnType::Array(elem) => cast_array(v, elem),
+        // `date` and `time` from text (an untyped literal compared with a date
+        // column: `d >= '2025-07-10'`, t_522dfd58) and from a timestamp.
+        ColumnType::Date => match v {
+            Value::Date(_) => Ok(v),
+            Value::Text(t) => parse_date_days(t.as_str().trim())
+                .and_then(|d| i32::try_from(d).ok())
+                .map(Value::Date)
+                .ok_or_else(|| invalid_datetime("date", t.as_str())),
+            Value::Timestamp(us) => i32::try_from(us.div_euclid(86_400_000_000))
+                .map(Value::Date)
+                .map_err(|_| out_of_range("date")),
+            other => Err(cannot_cast(&other, ty)),
+        },
+        ColumnType::Time => match v {
+            Value::Time(_) => Ok(v),
+            Value::Text(t) => parse_time_micros(t.as_str().trim())
+                .map(Value::Time)
+                .ok_or_else(|| invalid_datetime("time", t.as_str())),
+            Value::Timestamp(us) => Ok(Value::Time(us.rem_euclid(86_400_000_000))),
+            other => Err(cannot_cast(&other, ty)),
+        },
         ColumnType::Interval => match v {
             Value::Interval(_) => Ok(v),
             Value::Text(t) => super::interval::parse(t.as_str()).map(Value::Interval),
@@ -1128,6 +1149,14 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
 
 fn out_of_range(ty: &str) -> ExecError {
     ExecError::eval("22003", format!("{ty} out of range"))
+}
+
+/// `22007` (invalid_datetime_format), as PostgreSQL reports bad date/time text.
+fn invalid_datetime(ty: &str, input: &str) -> ExecError {
+    ExecError::eval(
+        "22007",
+        format!("invalid input syntax for type {ty}: \"{input}\""),
+    )
 }
 
 fn invalid_input(ty: &str, input: &str) -> ExecError {

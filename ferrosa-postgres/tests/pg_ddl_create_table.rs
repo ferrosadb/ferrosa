@@ -1524,3 +1524,74 @@ async fn an_iso_8601_timestamp_parameter_is_accepted() {
         .collect();
     assert_eq!(shown, cases.map(|(_, s)| s));
 }
+
+/// The text of each column of the first row a simple query returns.
+async fn first_row_text(fx: &Fixture, sql: &str) -> Vec<Option<String>> {
+    fx.client
+        .simple_query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        .into_iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => {
+                Some((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{sql}: no row"))
+}
+
+/// t_522dfd58 — `date` and `time` values arrive as TEXT (an untyped literal, a
+/// COPY cell) and compare with an untyped literal, as PostgreSQL reads them. The
+/// smoke's COPY into a table with a date column failed with `no text form is
+/// implemented for column type Date`, leaving the table empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn date_and_time_text_round_trips_through_insert_copy_and_where() {
+    use futures::SinkExt;
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE days (id bigint, d date, t time, ts timestamp)")
+        .await
+        .expect("a PK-less CREATE TABLE executes");
+    fx.client
+        .batch_execute(
+            "INSERT INTO days (id, d, t, ts) VALUES \
+             (1, '2024-02-29', '10:30:00.25', '2024-02-29 01:02:03')",
+        )
+        .await
+        .expect("an untyped date/time literal is stored");
+    let sink = fx
+        .client
+        .copy_in("COPY days (id, d, t, ts) FROM STDIN")
+        .await
+        .expect("COPY starts");
+    let mut sink = Box::pin(sink);
+    sink.send(bytes::Bytes::from_static(
+        b"2\t2025-07-15\t23:59:59\t2025-07-15 12:00:00\n",
+    ))
+    .await
+    .expect("COPY payload is sent");
+    let copied = sink
+        .as_mut()
+        .finish()
+        .await
+        .expect("COPY of date/time text lands");
+    assert_eq!(copied, 1);
+
+    assert_eq!(
+        first_row_text(&fx, "SELECT d, t, ts FROM days WHERE id = 1").await,
+        [
+            Some("2024-02-29".to_string()),
+            Some("10:30:00.25".to_string()),
+            Some("2024-02-29 01:02:03".to_string()),
+        ]
+    );
+    assert_eq!(
+        first_row_text(
+            &fx,
+            "SELECT count(*) FROM days WHERE d >= '2025-07-10' AND d <= '2025-07-20'"
+        )
+        .await,
+        [Some("1".to_string())]
+    );
+}
