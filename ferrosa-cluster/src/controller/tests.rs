@@ -7821,11 +7821,25 @@ mod raft_leader_liveness_after_restart {
         let members: std::collections::BTreeMap<u64, openraft::BasicNode> =
             [(1, openraft::BasicNode::default())].into_iter().collect();
         raft.initialize(members).await.expect("initialize {1}");
+        // `initialize` may already elect node 1. The election triggered below
+        // then runs at a higher term, and its candidate names no leader until
+        // its own vote is durable (openraft saves votes off the core loop). So
+        // wait for the leader of THAT term, not for any leader at all: an
+        // earlier term's leader would satisfy `current_leader(1)` and leave
+        // the check below racing the new candidacy.
+        let term_before = raft.metrics().borrow().current_term;
         raft.trigger().elect().await.expect("trigger election");
         raft.wait(Some(std::time::Duration::from_secs(10)))
-            .current_leader(1, "single voter elects itself")
+            .metrics(
+                |m| {
+                    m.current_term > term_before
+                        && m.state == openraft::ServerState::Leader
+                        && m.current_leader == Some(1)
+                },
+                "single voter leads the term it triggered",
+            )
             .await
-            .expect("node 1 becomes leader");
+            .expect("node 1 becomes leader of the triggered term");
         let controller = ModeController::standalone_for_test(
             test_schema(),
             test_storage(&dir.path().join("data")),
