@@ -639,6 +639,59 @@ const SSTABLE_BASE_COMPONENTS: [&str; 9] = [
     "CRC.db",
 ];
 
+const FLUSH_THRESHOLD_ENV: &str = "FERROSA_FLUSH_THRESHOLD_BYTES";
+const MEMTABLE_BACKPRESSURE_ENV: &str = "FERROSA_MEMTABLE_BACKPRESSURE_BYTES";
+
+/// Resident memtable bytes at which a flush is scheduled, when
+/// `FERROSA_FLUSH_THRESHOLD_BYTES` (TOML `[storage] flush_threshold_bytes`) is
+/// unset. 128 MiB since 2026-12-12: the memtable is now accounted at the bytes
+/// it holds, and the previous 64 MiB default, counted the old way, held about
+/// 121 MiB.
+pub const DEFAULT_FLUSH_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The write-refusal limit is this many flush thresholds unless
+/// `FERROSA_MEMTABLE_BACKPRESSURE_BYTES` (TOML `[storage]
+/// memtable_backpressure_bytes`) sets it.
+pub const MEMTABLE_BACKPRESSURE_FLUSH_MULTIPLE: u64 = 4;
+
+/// Lowest derived write-refusal limit, so a deliberately tiny flush threshold
+/// does not also refuse writes.
+const MIN_DERIVED_MEMTABLE_BACKPRESSURE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The write-refusal limit derived from a flush threshold.
+pub fn derived_memtable_backpressure_bytes(flush_threshold_bytes: u64) -> u64 {
+    flush_threshold_bytes
+        .saturating_mul(MEMTABLE_BACKPRESSURE_FLUSH_MULTIPLE)
+        .max(MIN_DERIVED_MEMTABLE_BACKPRESSURE_BYTES)
+}
+
+/// The flush threshold and the write-refusal limit from their raw settings
+/// (`None` when unset), in that order.
+///
+/// # Errors
+/// Either value is set but is not a whole number of bytes. The message names
+/// the variable; the default never stands in for a malformed value.
+pub fn resolve_memtable_limits(
+    flush_threshold_raw: Option<&str>,
+    backpressure_raw: Option<&str>,
+) -> Result<(u64, u64), String> {
+    let flush_threshold_bytes = ferrosa_common::tunable::resolve_num_in(
+        FLUSH_THRESHOLD_ENV,
+        flush_threshold_raw,
+        DEFAULT_FLUSH_THRESHOLD_BYTES,
+        0,
+        u64::MAX,
+    )?;
+    let backpressure_bytes = ferrosa_common::tunable::resolve_num_in(
+        MEMTABLE_BACKPRESSURE_ENV,
+        backpressure_raw,
+        derived_memtable_backpressure_bytes(flush_threshold_bytes),
+        0,
+        u64::MAX,
+    )?;
+    Ok((flush_threshold_bytes, backpressure_bytes))
+}
+
 /// Composes sub-configurations for each component. Use `from_env()` for
 /// production (reads `FERROSA_*` env vars) or `test_config()` for tests.
 pub struct StorageEngineConfig {
@@ -662,7 +715,9 @@ pub struct StorageEngineConfig {
     /// trigger. The backpressure trigger is much higher so it only fires under
     /// sustained-write pressure where writes outpace the maintenance loop's
     /// drain rate.
-    /// Default: `max(flush_threshold_bytes * 4, 64 MB)`.
+    /// Default: `max(flush_threshold_bytes * 4, 64 MiB)`, which is 512 MiB at
+    /// the default 128 MiB flush threshold
+    /// ([`derived_memtable_backpressure_bytes`]).
     pub memtable_backpressure_bytes: u64,
     /// Maximum age (seconds) of unflushed memtable data before a time-based
     /// flush is triggered, regardless of size. Protects small/infrequent
@@ -950,25 +1005,13 @@ impl StorageEngineConfig {
         // A set-but-malformed value is an error naming the variable, never the
         // default: a typo must not leave a node flushing at a size the
         // operator believes they changed.
-        let flush_threshold_bytes: u64 = ferrosa_common::tunable::read_num_in(
-            "FERROSA_FLUSH_THRESHOLD_BYTES",
-            64 * 1024 * 1024, // 64 MB default
-            0,
-            u64::MAX,
-        )
-        .map_err(ferrosa_common::Error::InvalidFormat)?;
-
-        let memtable_backpressure_bytes: u64 = std::env::var("FERROSA_MEMTABLE_BACKPRESSURE_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| {
-                // Default: max(threshold × 4, 64 MB) so tests
-                // with intentionally tiny thresholds (for testing
-                // flush behaviour) don't trip the production
-                // backpressure path. Production deployments with
-                // the default 64 MB threshold land on 256 MB.
-                std::cmp::max(flush_threshold_bytes.saturating_mul(4), 64 * 1024 * 1024)
-            });
+        let flush_raw = ferrosa_common::tunable::env_text(FLUSH_THRESHOLD_ENV)
+            .map_err(ferrosa_common::Error::InvalidFormat)?;
+        let backpressure_raw = ferrosa_common::tunable::env_text(MEMTABLE_BACKPRESSURE_ENV)
+            .map_err(ferrosa_common::Error::InvalidFormat)?;
+        let (flush_threshold_bytes, memtable_backpressure_bytes) =
+            resolve_memtable_limits(flush_raw.as_deref(), backpressure_raw.as_deref())
+                .map_err(ferrosa_common::Error::InvalidFormat)?;
 
         let flush_max_age_secs: u64 = ferrosa_common::tunable::read_num_in(
             "FERROSA_FLUSH_MAX_AGE_SECS",
@@ -18114,6 +18157,56 @@ mod tests {
             cfg.commit_log.log_dir.starts_with(dir.path()),
             "commit-log dir must be derived from the configured data_dir, got {:?}",
             cfg.commit_log.log_dir
+        );
+    }
+
+    /// The defaults Ben approved on 2026-12-12: flush at 128 MiB of resident
+    /// memtable, refuse writes at four times that.
+    #[test]
+    fn memtable_limits_default_to_128_mib_flush_and_512_mib_refusal() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            resolve_memtable_limits(None, None),
+            Ok((128 * MIB, 512 * MIB))
+        );
+        assert_eq!(DEFAULT_FLUSH_THRESHOLD_BYTES, 128 * MIB);
+    }
+
+    /// The refusal limit follows a configured flush threshold, and an explicit
+    /// limit wins over the derived one.
+    #[test]
+    fn memtable_refusal_limit_scales_with_the_flush_threshold() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            resolve_memtable_limits(Some("268435456"), None),
+            Ok((256 * MIB, 1024 * MIB))
+        );
+        assert_eq!(
+            resolve_memtable_limits(Some("268435456"), Some("300000000")),
+            Ok((256 * MIB, 300_000_000))
+        );
+        // A test-sized threshold must not also refuse writes.
+        assert_eq!(
+            resolve_memtable_limits(Some("4096"), None),
+            Ok((4096, 64 * MIB))
+        );
+    }
+
+    /// A set-but-malformed value names its variable and is never replaced by
+    /// the default.
+    #[test]
+    fn malformed_memtable_limits_fail_loud() {
+        let flush = resolve_memtable_limits(Some("128MiB"), None).unwrap_err();
+        assert!(flush.contains("FERROSA_FLUSH_THRESHOLD_BYTES"), "{flush}");
+        let refusal = resolve_memtable_limits(None, Some("512MiB")).unwrap_err();
+        assert!(
+            refusal.contains("FERROSA_MEMTABLE_BACKPRESSURE_BYTES"),
+            "{refusal}"
+        );
+        // Positive control: the same shape parses when well formed.
+        assert_eq!(
+            resolve_memtable_limits(None, Some("536870912")),
+            Ok((128 * 1024 * 1024, 536_870_912))
         );
     }
 
