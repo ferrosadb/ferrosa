@@ -938,6 +938,33 @@ pub fn cql_type_display_name(t: &CqlType) -> String {
     ferrosa_common::cql_type::names::display_name(t)
 }
 
+/// A UDT field's type as Cassandra writes it in `system_schema.types`
+/// `field_types` (t_cdc02e9c).
+///
+/// Every field of a user type is frozen, so each collection, tuple and user
+/// type is written `frozen<...>`, nested ones included:
+/// `frozen<set<text>>`, `frozen<map<text, frozen<list<int>>>>`. A user type in
+/// `owner_keyspace` is named without its keyspace (`frozen<address>`), one in
+/// another keyspace with it. Scalars and vectors are written as they are.
+pub fn udt_field_type_name(t: &CqlType, owner_keyspace: &str) -> String {
+    let inner = |t: &CqlType| udt_field_type_name(t, owner_keyspace);
+    match t {
+        CqlType::List(e) => format!("frozen<list<{}>>", inner(e)),
+        CqlType::Set(e) => format!("frozen<set<{}>>", inner(e)),
+        CqlType::Map(k, v) => format!("frozen<map<{}, {}>>", inner(k), inner(v)),
+        CqlType::Tuple(es) => {
+            let es: Vec<String> = es.iter().map(inner).collect();
+            format!("frozen<tuple<{}>>", es.join(", "))
+        }
+        CqlType::Udt { keyspace, name, .. } if keyspace == owner_keyspace => {
+            format!("frozen<{name}>")
+        }
+        CqlType::Udt { keyspace, name, .. } => format!("frozen<{keyspace}.{name}>"),
+        CqlType::Vector(e, dim) => format!("vector<{}, {dim}>", inner(e)),
+        other => cql_type_display_name(other),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Function 2: parse_cql_type  (moved to ferrosa-row-bridge — D10 decoupling)
 // ---------------------------------------------------------------------------

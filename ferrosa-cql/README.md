@@ -308,6 +308,9 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   `[applied]=false` alone when the row is missing, the whole row for
   `IF [NOT] EXISTS`, and only the conditioned columns for `IF <col> ...`, on
   the standalone and the Accord path alike.
+  **system_schema.types matches Cassandra (CQL-38).** Field types are written
+  frozen (`frozen<set<text>>`, `frozen<address>`), and the route honours its
+  WHERE clause and SELECT list.
   **Every conditional write is evaluated, never dropped (t_cd5142b5).**
   Standalone `UPDATE`/`DELETE ... IF <cond>`, `IF EXISTS` and `INSERT ... IF NOT
   EXISTS` read the current row and evaluate the clause with the same

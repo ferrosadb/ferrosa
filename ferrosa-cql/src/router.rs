@@ -6182,8 +6182,26 @@ async fn route_select(
                 .engine
                 .read_persisted_types()
                 .map_err(|e| CqlError::ServerError(format!("read system_schema.types: {e}")))?;
+            // WHERE equality on the key columns, as system_schema.columns does
+            // (t_cdc02e9c: the route used to answer every type in every
+            // keyspace, whatever the WHERE clause).
             let rows: Vec<Vec<Option<CqlValue>>> = stored
                 .into_iter()
+                .filter(|udt| {
+                    s.where_clauses.iter().all(|wc| {
+                        let crate::ast::Term::StringLiteral(val) = &wc.value else {
+                            return true;
+                        };
+                        if wc.op != crate::ast::ComparisonOp::Eq {
+                            return true;
+                        }
+                        match wc.column.as_str() {
+                            "keyspace_name" => udt.keyspace_name == *val,
+                            "type_name" => udt.type_name == *val,
+                            _ => true,
+                        }
+                    })
+                })
                 .map(|udt| {
                     let field_names: Vec<CqlValue> = udt
                         .fields
@@ -6194,7 +6212,8 @@ async fn route_select(
                         .fields
                         .iter()
                         .map(|(_, t)| {
-                            CqlValue::Text(bridge::cql_type_display_name(t).to_string().into())
+                            let name = bridge::udt_field_type_name(t, &udt.keyspace_name);
+                            CqlValue::Text(name.into())
                         })
                         .collect();
                     vec![
@@ -6205,13 +6224,14 @@ async fn route_select(
                     ]
                 })
                 .collect();
-            Ok(result::encode_rows(
+            apply_system_select(
+                &s.columns,
                 &col_names,
                 &col_types,
+                &rows,
                 "system_schema",
                 "types",
-                &rows,
-            ))
+            )
         }
         ("system_schema", "indexes") => {
             // Dogfooding step 4: serve from the persisted `system_schema.indexes`

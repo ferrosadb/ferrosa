@@ -314,6 +314,10 @@ See [data-flow.md](data-flow.md) for the sequence diagrams.
   failed conditional write shows, for the standalone and the Accord path:
   none for a missing row, the whole row for `IF [NOT] EXISTS`, the
   conditioned columns for `IF <col>` (FMEA CQL-37, t_05ab006c).
+- **system_schema.types.** Field types are rendered by
+  `bridge::udt_field_type_name` (every collection, tuple and user type
+  frozen), and the route filters and projects like system_schema.columns
+  (FMEA CQL-38, t_cdc02e9c).
 - Remaining v5-only features not yet complete are tracked in
   [roadmap.md](roadmap.md).
 
