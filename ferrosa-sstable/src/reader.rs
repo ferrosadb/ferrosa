@@ -1488,10 +1488,6 @@ impl<R: ReadAt> SSTableReader<R> {
         self.data_source_sized(data, true)
     }
 
-    fn point_read<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<T> {
-        read()
-    }
-
     /// Build the source using the immutable extent captured at open.
     /// `pin_first_chunk` is set for
     /// point reads, whose decoder makes many small reads inside one chunk: the
@@ -1763,19 +1759,17 @@ impl<R: ReadAt> SSTableReader<R> {
         // an uncompressed-offset view that decompresses only addressed
         // chunks; for uncompressed tables with a loaded CRC.db, verify each
         // chunk as it is read.
-        self.point_read(|| {
-            self.data.with_read_session(|data| {
-                let source = self.point_read_source(data)?;
-                if self.rows_need_resort() {
-                    return self.read_resorted_partition(&source, data_position, None, row_limit);
-                }
-                let mut data_reader = DataReader::new(&source, &self.stored, data_position);
-                if row_limit > 0 {
-                    data_reader.read_partition_prefix_rows(row_limit)
-                } else {
-                    data_reader.read_partition_limited_rows(0)
-                }
-            })
+        self.data.with_read_session(|data| {
+            let source = self.point_read_source(data)?;
+            if self.rows_need_resort() {
+                return self.read_resorted_partition(&source, data_position, None, row_limit);
+            }
+            let mut data_reader = DataReader::new(&source, &self.stored, data_position);
+            if row_limit > 0 {
+                data_reader.read_partition_prefix_rows(row_limit)
+            } else {
+                data_reader.read_partition_limited_rows(0)
+            }
         })
     }
 
@@ -1846,19 +1840,17 @@ impl<R: ReadAt> SSTableReader<R> {
             PartitionLookup::DataDirect { position } => position,
             PartitionLookup::NotFound => return Ok(None),
         };
-        self.point_read(|| {
-            let source = self.point_read_source(&self.data)?;
-            if self.rows_need_resort() {
-                return self.read_resorted_partition(
-                    &source,
-                    data_position,
-                    Some(start_clustering),
-                    row_limit,
-                );
-            }
-            let mut reader = DataReader::new(&source, &self.stored, data_position);
-            reader.read_partition_suffix_rows(start_clustering, row_limit, &self.stored_order)
-        })
+        let source = self.point_read_source(&self.data)?;
+        if self.rows_need_resort() {
+            return self.read_resorted_partition(
+                &source,
+                data_position,
+                Some(start_clustering),
+                row_limit,
+            );
+        }
+        let mut reader = DataReader::new(&source, &self.stored, data_position);
+        reader.read_partition_suffix_rows(start_clustering, row_limit, &self.stored_order)
     }
 
     /// Return whether a point read should probe this SSTable for `key`.
