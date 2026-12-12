@@ -237,6 +237,136 @@ mod tests {
         assert!(msg.contains("retry"), "got: {msg}");
     }
 
+    /// Golden: every variant's exact Display text. `CqlError::from` embeds it
+    /// in client-visible messages, so a layout change must not alter it.
+    #[test]
+    fn display_golden() {
+        let s = |v: &str| v.to_string();
+        let host = Uuid::from_u128(1);
+        let cases: Vec<(ClusterError, String)> = vec![
+            (
+                ClusterError::Unavailable {
+                    consistency: s("QUORUM"),
+                    required: 2,
+                    alive: 1,
+                },
+                s("unavailable: CL=QUORUM, required=2, alive=1"),
+            ),
+            (
+                ClusterError::WriteTimeout {
+                    consistency: s("ONE"),
+                    received: 0,
+                    required: 1,
+                },
+                s("write timeout: CL=ONE, received=0, required=1"),
+            ),
+            (
+                ClusterError::ReadTimeout {
+                    consistency: s("ALL"),
+                    received: 2,
+                    required: 3,
+                    data_present: true,
+                },
+                s("read timeout: CL=ALL, received=2, required=3, data_present=true"),
+            ),
+            (ClusterError::Overloaded(s("q")), s("overloaded: q")),
+            (
+                ClusterError::PairWriteUnavailable,
+                s("pair mode: primary unavailable"),
+            ),
+            (ClusterError::NotPrimary, s("this node is not the primary")),
+            (
+                ClusterError::NotLeader { leader_id: Some(4) },
+                s("not Raft leader; forward to node 4"),
+            ),
+            (
+                ClusterError::NotLeader { leader_id: None },
+                s("not Raft leader; leader unknown"),
+            ),
+            (
+                ClusterError::DdlProposalNotAgreed {
+                    operation: s("DropTable ks.t"),
+                    required: 2,
+                    alive: 1,
+                    timeout_ms: 5000,
+                    elapsed_ms: 5004,
+                },
+                s(
+                    "DDL proposal not agreed: DropTable ks.t was accepted by the Raft leader \
+                   but was not committed within 5000ms (waited 5004ms, quorum required=2, \
+                   alive=1); the DDL is unconfirmed, retry it",
+                ),
+            ),
+            (
+                ClusterError::DdlFormationInProgress {
+                    waited_ms: 10,
+                    bound_ms: 9,
+                },
+                s(
+                    "DDL unavailable: cluster formation in progress, no Raft leader elected \
+                   within 9ms (waited 10ms); the DDL was not applied, retry it",
+                ),
+            ),
+            (
+                ClusterError::ModeTransitionRejected(s("m")),
+                s("mode transition rejected: m"),
+            ),
+            (
+                ClusterError::ReplicationFailed(s("p")),
+                s("replication failed: p"),
+            ),
+            (
+                ClusterError::CatchUpRequired,
+                s("peer requires full catch-up"),
+            ),
+            (ClusterError::RaftError(s("e")), s("raft error: e")),
+            (
+                ClusterError::NotApproved(host),
+                s("node 00000000-0000-0000-0000-000000000001 not approved to join"),
+            ),
+            (
+                ClusterError::Storage(ferrosa_common::Error::InvalidData(s("x"))),
+                s("storage: invalid data: x"),
+            ),
+            (
+                ClusterError::Net(ferrosa_net::error::NetError::Timeout(s("t"))),
+                s("net: timeout: t"),
+            ),
+            (ClusterError::Internal(s("i")), s("internal: i")),
+            (
+                ClusterError::NotImplemented {
+                    feature: s("EACH_QUORUM cross-DC"),
+                },
+                s("not implemented: EACH_QUORUM cross-DC"),
+            ),
+            (
+                ClusterError::DataMovementUnverified(s("d")),
+                s("data movement not verified, membership change aborted: d"),
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected, "{err:?}");
+        }
+    }
+
+    /// Hot-path size ratchet: every coordinator read and write returns
+    /// `Result<_, ClusterError>`, moved through async state machines on each
+    /// request. Pinned at today's 64 bytes so it cannot grow; the target is 16
+    /// (a boxed newtype), see forge task t_6e068600.
+    #[test]
+    fn cluster_error_is_small() {
+        assert!(
+            std::mem::size_of::<ClusterError>() <= 64,
+            "ClusterError is {} bytes",
+            std::mem::size_of::<ClusterError>()
+        );
+        assert!(
+            std::mem::size_of::<Result<()>>() <= 64,
+            "Result<()> is {} bytes",
+            std::mem::size_of::<Result<()>>()
+        );
+    }
+
     #[test]
     fn net_error_conversion() {
         let net_err = ferrosa_net::error::NetError::Timeout("test".into());

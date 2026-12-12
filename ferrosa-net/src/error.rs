@@ -139,6 +139,79 @@ mod tests {
         assert!(e.to_string().contains("max internode connections"));
     }
 
+    /// Golden: every variant's exact Display text, so a change to the type's
+    /// layout cannot change a log line or a message a peer or operator sees.
+    #[test]
+    fn display_golden() {
+        use crate::codec::MsgType;
+        use crate::rpc::error_reply::RemoteFailureKind;
+        let id = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let cases: Vec<(NetError, &str)> = vec![
+            (
+                NetError::FrameTooLarge { size: 9, max: 8 },
+                "frame body too large: 9 bytes (max 8)",
+            ),
+            (
+                NetError::UnknownMessageType(0x1f),
+                "unknown message type: 0x1f",
+            ),
+            (NetError::InvalidLane(7), "invalid lane: 7 (expected 0-2)"),
+            (
+                NetError::HandshakeFailed("psk".into()),
+                "handshake failed: psk",
+            ),
+            (NetError::Timeout("lane 1".into()), "timeout: lane 1"),
+            (
+                NetError::PeerSuspected(id),
+                "peer suspected dead: 01234567-89ab-cdef-0123-456789abcdef",
+            ),
+            (NetError::Protocol("bad".into()), "protocol error: bad"),
+            (NetError::Overloaded, "max internode connections reached"),
+            (
+                NetError::Io(std::io::Error::other("disk")),
+                "I/O error: disk",
+            ),
+            (NetError::Reconnecting, "lane is reconnecting; retry later"),
+            (
+                NetError::LaneShutdown,
+                "lane actor shut down (connection replaced or closed)",
+            ),
+            (
+                NetError::StartupFailed("bind".into()),
+                "startup failed: bind",
+            ),
+            (
+                NetError::RemoteHandlerFailed {
+                    msg_type: MsgType::Ping,
+                    kind: RemoteFailureKind::HandlerPanicked,
+                    detail: "boom".into(),
+                },
+                "peer failed to handle Ping: handler_panicked: boom",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected, "{err:?}");
+        }
+    }
+
+    /// Hot-path size ratchet: every internode `Result` carries a `NetError`,
+    /// moved through async state machines on each request. 32 bytes is a
+    /// `String` payload plus the tag; a variant with a larger payload must box
+    /// it. The target is 16 (a boxed newtype); see forge task t_6e068600.
+    #[test]
+    fn net_error_is_small() {
+        assert!(
+            std::mem::size_of::<NetError>() <= 32,
+            "NetError is {} bytes",
+            std::mem::size_of::<NetError>()
+        );
+        assert!(
+            std::mem::size_of::<std::result::Result<(), NetError>>() <= 32,
+            "Result<(), NetError> is {} bytes",
+            std::mem::size_of::<std::result::Result<(), NetError>>()
+        );
+    }
+
     #[test]
     fn io_error_conversion() {
         let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
