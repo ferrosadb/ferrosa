@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sstable
 doc: roadmap
-last_updated: 2026-11-15
+last_updated: 2026-12-11
 ---
 
 # ferrosa-sstable — Roadmap
@@ -183,3 +183,20 @@ growth, budget pressure and retirement tests accompany the change. Next: matched
 Linux end-to-end run with backing-page verification, retained OS/network/profiling
 metrics and final cache counters. No new database speedup is claimed from the
 local microbenchmark. Disk-cache extent/layout changes remain separate work.
+
+## `fnf` native format (2026-12-11)
+
+Plan: `specs/proposed/fnf-format/project-plan.md`. Done: the framing layer
+(`src/fnf/`: header, footer, frame, chain, in-memory scan, file states).
+
+Next, in order:
+
+1. A windowed scan over `ReadAt`, with a resync budget (FNF-6, FNF-7).
+2. A `Format` choice on the reader and writer behind the existing I/O traits,
+   and one function for component names.
+3. The record body: frame head for a partition (key, partition deletion), rows,
+   and the frame-plus-row-ordinal address the row trie will use.
+4. The `fnf` writer and reader, BTI export and ingest.
+
+Not started: chunk directories and ranged reads, index components, encryption,
+integrity evidence. `fnf` stays opt-in per table; BTI is the default.

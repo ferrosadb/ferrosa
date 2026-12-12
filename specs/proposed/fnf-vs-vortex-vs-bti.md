@@ -62,8 +62,8 @@ candidate for the `Columns.db` sidecar, not for the primary format.
 ## Compare and contrast
 
 - **`fnf` vs SSTable.** `fnf` keeps the trie, the sort order and the write-time semantics, and
-  changes framing and body layout. The gains are integrity and recovery. The cost is about 8 B per
-  record plus 4 B per trie block, and losing direct Cassandra readability (BTI stays as the export
+  changes framing and body layout. The gains are integrity and recovery. The cost is 26 B per
+  frame (one frame for a small partition) plus 4 B per trie block, and losing direct Cassandra readability (BTI stays as the export
   and ingest path).
 - **`fnf` vs Vortex.** They overlap only in the sidecar. Vortex has far richer encodings and
   pushdown, but nothing for keys, tombstones, timestamps or torn writes. Using it as the primary

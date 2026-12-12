@@ -1524,6 +1524,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3bf17ca9970796968718fdfc1285ac5ac21e2973e69a494ffb3ddac92263016"
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2855,6 +2864,7 @@ name = "ferrosa-sstable"
 version = "0.40.6"
 dependencies = [
  "arc-swap",
+ "crc32c",
  "crc32fast",
  "criterion",
  "crossbeam-channel",

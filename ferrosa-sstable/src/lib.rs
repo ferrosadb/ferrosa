@@ -32,6 +32,7 @@ pub mod compression;
 pub mod data;
 pub mod dio_align;
 pub mod direct;
+pub mod fnf;
 mod index_memory;
 pub mod io;
 #[cfg(test)]

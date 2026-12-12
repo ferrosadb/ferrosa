@@ -47,7 +47,7 @@ Each row names the failure mode or threat that raised it.
 | O1 | Does `Columns.db` hold its own copy of the values it covers, or answer only from statistics and dictionaries? | Own copy. It is the only form that makes a column scan sequential on object storage. | ADR-022 open point; forge `t_d334f067` |
 | O2 | Is a hybrid key exchange (ML-KEM with X25519) acceptable, or only pure ML-KEM? | Hybrid. It is no weaker than ML-KEM alone and is what endpoints offer. | ADR-022; forge `t_1f44b350` |
 | O3 | One object per component, or one object per generation? | One per component. It matches the upload manager and the evicted-read path. | ADR-022 open point |
-| O5 | How is a small partition encrypted? Two units and a directory per record add about 84 bytes. | One unit per record below a size threshold, with no directory. | FM-11 |
+| O5 | How is a small partition encrypted? Two units and a directory per record add about 102 bytes (26 of framing, 56 of encryption, 20 of directory). | One unit per record below a size threshold, with no directory. | FM-11 |
 | O6 | Is there a table-level key between the customer's key and the per-file key? | Yes. It reduces KMS calls from one per file to one per table. | FM-5 |
 | O7 | Under the post-quantum policy, what happens with a store or KMS endpoint that does not offer ML-KEM? | Production mode refuses it. A development-mode override is allowed and logged. | T-5 |
 | O11 | Where does the manifest signing key live? | The customer's key service where one is configured (it signs and never releases the key); a cluster key from the secrets provider otherwise. | D13 |

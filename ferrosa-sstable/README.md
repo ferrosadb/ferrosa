@@ -873,3 +873,46 @@ are logical chunk observations, not physical device reads or compressed bytes.
 ## Index buffer and mapping ceilings
 
 `FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES` (default 16 MiB; TOML `[storage] index_buffer_max_bytes`) is the largest index component loaded once into a shared heap buffer. `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES` (default half of effective memory; TOML `[storage] index_mmap_max_bytes`) is the largest served from a whole-file map. A value that is set but not a whole number of bytes is an error naming the variable: `io::validate_index_env` reports it at startup and an index open returns it as `InvalidData`. It is never replaced by the default.
+
+## `fnf` framing layer (2026-12-11)
+
+`src/fnf/` is the first slice of the Ferrosa native format proposed in ADR-022
+(`specs/decisions/022-ferrosa-native-sstable-format.md`). It is the framing
+layer only. **Nothing in the engine reads or writes `fnf`**: no reader or writer
+selects it, `fnf` is opt-in per table, and BTI stays the default.
+
+What exists:
+
+| Module | What it does |
+|---|---|
+| `fnf::header` | 48-byte file header: magic, version, generation, partition-count hint, random 16-byte file id, CRC32C. |
+| `fnf::footer` | 64-byte file footer: partition count, token range, data and index checksums, index location, CRC32C. |
+| `fnf::frame` | One frame: sync word, length, CRC32C, kind, flags, chain position, back-pointer to the chain's head, opaque body. |
+| `fnf::chain` | `ChainWriter` frames a partition as a chain of bounded frames; `reassemble` refuses a chain with a gap, no last frame, or no head. |
+| `fnf::scan` | `Scanner` walks a data region with no index and yields whole partitions, damaged regions and an unfinished tail; `state_of` decides `Complete`, `Recoverable` or `Torn`. |
+| `fnf::sniff_format` | Tells `fnf` from BTI by the header magic. |
+
+Rules the code holds:
+
+- No frame, header or footer is returned before its CRC32C passes.
+- A frame's length is bounded by a limit the reader supplies, before any byte
+  past the 12-byte prefix is read. A length from the file never sizes a read.
+- After a frame that does not verify, the scan resumes only where two
+  consecutive frames verify. A lone frame after damage, including the last
+  frame of a file, is not trusted.
+- A partition with a frame missing is reported as damage. It is never returned
+  as a shorter partition.
+
+What does not exist yet: the record body (meta block, cells, value arena), the
+trie index, chunk directories and ranged reads, a reader over `ReadAt` (the scan
+takes an in-memory region), encryption, integrity evidence, and any wiring into
+`SSTableReader`, `SSTableWriter` or the storage engine.
+
+All integers are little-endian. The format version is 1 and is not stable.
+
+Tests: `tests/fnf_framing.rs` (33 tests, two of them properties). Each names
+the ADR-022 property or the Lean theorem it checks
+(`specs/lean4/Ferrosa/Storage/Format.lean`, `ObjectFormat.lean`).
+
+New dependency: `crc32c` (CRC32C, Castagnoli). BTI keeps CRC32 through
+`crc32fast`, which is what Cassandra writes.

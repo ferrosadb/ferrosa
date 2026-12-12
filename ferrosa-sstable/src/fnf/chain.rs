@@ -1,0 +1,158 @@
+//! Module: A partition as a chain of bounded `fnf` frames: the writer and the reader's check.
+//! Correctness: A chain with a missing frame or no last frame is refused, never read as shorter.
+//! Last revised: 2026-12-11
+//! Last changed: First version.
+//!
+//! A partition is one or more frames written back to back. The writer holds one
+//! frame at a time, so its memory does not grow with the partition. The reader
+//! refuses a chain that does not start at its head, has a gap, or has no last
+//! frame: rows missing because a frame is gone must be reported, since a lost
+//! frame can hold a tombstone (ADR-022, "Frame chain").
+//!
+//! Model: `ObjectFormat.mkChain`, `wellFormed`, `reassemble`.
+
+use super::frame::{encode_frame, FrameHead, FrameKind, FrameRef, FRAME_HEAD_LEN};
+use super::FnfError;
+
+/// The chain being written, if a partition is open.
+#[derive(Debug, Clone, Copy)]
+struct OpenChain {
+    head_off: u64,
+    next_seq: u32,
+}
+
+/// Frames partitions into a data region, tracking offsets and chain positions.
+#[derive(Debug)]
+pub struct ChainWriter {
+    offset: u64,
+    ceiling: u32,
+    open: Option<OpenChain>,
+}
+
+impl ChainWriter {
+    /// A writer whose next frame lands at file offset `start_offset`.
+    ///
+    /// `ceiling` bounds each frame's length field (frame head plus body) and
+    /// must leave room for a body.
+    pub fn new(start_offset: u64, ceiling: u32) -> Result<Self, FnfError> {
+        if ceiling as usize <= FRAME_HEAD_LEN {
+            return Err(FnfError::ChainMisuse {
+                why: "frame ceiling leaves no room for a body",
+            });
+        }
+        Ok(Self {
+            offset: start_offset,
+            ceiling,
+            open: None,
+        })
+    }
+
+    /// File offset the next frame will be written at.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Whether a partition is open, that is, its last frame has not been written.
+    pub fn in_partition(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Appends the next frame of the current partition to `out`, starting a new
+    /// partition if none is open. `last` ends the partition.
+    ///
+    /// Returns the file offset of the frame. On error nothing is appended and
+    /// the writer is unchanged.
+    pub fn append(&mut self, body: &[u8], last: bool, out: &mut Vec<u8>) -> Result<u64, FnfError> {
+        let frame_off = self.offset;
+        let head = match self.open {
+            None => FrameHead {
+                kind: FrameKind::Head,
+                last,
+                seq: 0,
+                head_off: 0,
+            },
+            Some(chain) => FrameHead {
+                kind: FrameKind::Cont,
+                last,
+                seq: chain.next_seq,
+                head_off: chain.head_off,
+            },
+        };
+        let next_seq = head.seq.checked_add(1).ok_or(FnfError::ChainMisuse {
+            why: "a partition has more frames than a u32 position can number",
+        })?;
+        let before = out.len();
+        encode_frame(&head, body, self.ceiling, out)?;
+        let written = (out.len() - before) as u64;
+        debug_assert!(written > 0);
+
+        self.offset += written;
+        self.open = if last {
+            None
+        } else {
+            Some(OpenChain {
+                head_off: self.open.map_or(frame_off, |c| c.head_off),
+                next_seq,
+            })
+        };
+        Ok(frame_off)
+    }
+}
+
+/// Checks that `frames` are exactly one whole partition, in order, and returns
+/// their bodies.
+///
+/// The frames must already be verified (see [`super::frame::decode_frame`]).
+pub fn reassemble<'a>(frames: &[FrameRef<'a>]) -> Result<Vec<&'a [u8]>, FnfError> {
+    let Some(first) = frames.first() else {
+        return Err(FnfError::ChainEmpty);
+    };
+    if first.head.kind != FrameKind::Head {
+        return Err(FnfError::ChainNotAtHead);
+    }
+    let mut bodies = Vec::with_capacity(frames.len());
+    bodies.push(first.body);
+    let mut ended = first.head.last;
+
+    for (i, frame) in frames.iter().enumerate().skip(1) {
+        if ended {
+            return Err(FnfError::ChainPastLast);
+        }
+        check_continuation(frame, first.offset, i)?;
+        bodies.push(frame.body);
+        ended = frame.head.last;
+    }
+    if !ended {
+        return Err(FnfError::ChainNoLast);
+    }
+    Ok(bodies)
+}
+
+/// Checks that `frame` is the continuation at position `position` of the chain
+/// whose head is at `head_off`.
+fn check_continuation(
+    frame: &FrameRef<'_>,
+    head_off: u64,
+    position: usize,
+) -> Result<(), FnfError> {
+    if frame.head.kind != FrameKind::Cont {
+        // A new head before the last frame: the chain was cut.
+        return Err(FnfError::ChainNoLast);
+    }
+    // A chain longer than u32::MAX frames cannot be written; saturating keeps the
+    // comparison honest if a caller hands in one anyway.
+    let expected = u32::try_from(position).unwrap_or(u32::MAX);
+    if frame.head.seq != expected {
+        return Err(FnfError::ChainGap {
+            expected,
+            found: frame.head.seq,
+        });
+    }
+    if frame.head.head_off != head_off {
+        return Err(FnfError::FrameShape {
+            offset: frame.offset,
+            why: "a continuation frame belongs to another partition",
+        });
+    }
+    Ok(())
+}

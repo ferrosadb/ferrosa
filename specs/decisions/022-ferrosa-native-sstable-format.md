@@ -65,13 +65,16 @@ magic sniff, so migration and ingest work per table with no cluster-wide flag da
 ### Layout
 
 ```text
+All integers are little-endian.
+
 fnf header  (48 B)
   magic:8 = "FRSSTB01" | version:u16 | flags:u16 | generation:u64
-  | partition_count_hint:u64 | header_crc32c:u32 | pad
+  | partition_count_hint:u64 | file_id:16 (random) | header_crc32c:u32
 
 data region
   partition* = frame+                                (a chain; see "Frame chain" below)
-  frame      = len:u32 | crc32c:u32 | kind:u8 | flags:u8 | seq:u32 | head_off:u64 | frame body
+  frame      = sync:u32 | len:u32 | crc32c:u32 | kind:u8 | flags:u8 | seq:u32 | head_off:u64 | frame body
+    sync  = 0x464E4601; crc32c covers the `len` bytes after it (frame head and body)
     kind  = HEAD (body begins key_len:u16 | key | partition-level deletion) or CONT
     flags = LAST on the final frame of the chain
     seq   = position in the chain, from 0
@@ -80,17 +83,17 @@ data region
 trie index  (Partitions.db, Rows.db)
   trie blocks, each: payload | crc32c:u32          (4 KiB target block size)
 
-fnf footer  (48 B, written last, fsync'd before publish)
-  magic:8 | partition_count:u64 | min_token:i64 | max_token:i64
+fnf footer  (64 B, written last, fsync'd before publish)
+  magic:8 = "FRSSTF01" | partition_count:u64 | min_token:i64 | max_token:i64
   | data_rolling_crc32c:u32 | index_off:u64 | index_len:u64
-  | index_crc32c:u32 | footer_crc32c:u32
+  | index_crc32c:u32 | reserved:u32 | footer_crc32c:u32
 ```
 
 **Frame chain** (decided 2026-12-11). A partition is one or more frames, written
 back-to-back. A frame is bounded by the frame ceiling (a tunable; default 2 MiB, the same as
 the unit ceiling), so the writer holds one frame at a time and its memory does not depend on
 the partition's size. A small partition is a single frame that is both HEAD and LAST, at a cost
-of 14 bytes over the earlier single-record frame. Each frame holds whole rows and is
+of 26 bytes in all (12 of sync, length and checksum; 14 of frame head). Each frame holds whole rows and is
 self-contained: its own meta block and value arena. A value larger than a frame keeps its
 chunk directory. The row trie points at a frame offset and a row ordinal. A scanner that lands
 on a CONT frame finds its partition through `head_off`.
@@ -102,6 +105,13 @@ as damage to that partition, never served as if its rows had not been written: a
 can hold a tombstone. In a `RECOVERABLE` file the last partition's chain may be unfinished;
 its verified frames are kept and the rest comes from commit-log replay, as for a torn record.
 The unit of damage becomes the frame; the unit of refusal stays the partition.
+
+Corrections made when the framing was implemented (`ferrosa-sstable/src/fnf/`): the sync word
+is in the layout, as the resync rule always required; the footer is 64 bytes, because the
+fields listed add up to 60 and not 48; the header's padding became a random file id, since
+generation numbers are not unique across nodes; the footer has its own magic so that a header
+cannot be read as a footer. After damage the scan trusts only two consecutive verified
+frames, so a lone frame after damage, including the last frame of a file, is not recovered.
 
 The record body is unchanged BTI, so the data codec, the bloom filter and the statistics file
 are shared. `len` is redundant with the body's internal lengths **on purpose**: it is what lets
@@ -998,7 +1008,7 @@ threats. Those that contradict or qualify text above:
   after the old key version is disabled.
 - **Default-on removes the rollback path**, since an older binary cannot read `fnf`.
   *Decided: `fnf` is opt-in per table and the default is `bti`.*
-- **Small partitions pay about 84 bytes** of framing, directory and encryption overhead each.
+- **Small partitions pay about 102 bytes** of framing, directory and encryption overhead each.
 - **Generation numbers are not unique across nodes**, so key binding, cache keys and index
   binding need a random file id.
 
