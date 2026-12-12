@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CI = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 SUITE = REPO_ROOT / "scripts" / "ci" / "pr-test-suite.sh"
 CHECKER = REPO_ROOT / "scripts" / "ci" / "check-test-shards.py"
+PLANNER = REPO_ROOT / "scripts" / "ci" / "plan-test-shards.py"
 NEXTEST_CONFIG = (REPO_ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8")
 
 # Old required-check name -> (alias job id, the jobs whose verdict it carries).
@@ -43,11 +44,13 @@ def suite() -> dict:
     selection = re.search(r"(?m)^SELECTION=\((.*)\)$", text).group(1)
     main_filter = re.search(r"(?m)^MAIN_FILTER='([^']+)'$", text).group(1)
     harness_filter = re.search(r"(?m)^HARNESS_FILTER='([^']+)'$", text).group(1)
+    oracle = re.search(r"(?m)^ORACLE_FILTER='([^']+)'$", text)
     skips_block = re.search(r"(?ms)^SKIPS=\(\n(.*?)\n\)$", text).group(1)
     return {
         "selection": selection,
         "main_filter": main_filter,
         "harness_filter": harness_filter,
+        "oracle_filter": oracle.group(1) if oracle else "",
         "skips": re.findall(r"--skip (\S+)", skips_block),
         "text": text,
     }
@@ -121,52 +124,180 @@ class TheShardCheckerCatchesEveryWayToLoseATest(unittest.TestCase):
         self.assertEqual(got.returncode, 1)
         self.assertIn("selected nothing", got.stdout)
 
+    def run_split(self, lists: list[dict], shards: list[str], *extra: str):
+        """Each shard lists its own binaries; the union is the selection."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            expected = []
+            for index, cases in enumerate(lists):
+                path = tmp / f"expected-{index}.json"
+                path.write_text(json.dumps(nextest_list(cases)))
+                expected.append(str(path))
+            junits = []
+            for index, body in enumerate(shards):
+                path = tmp / f"junit-{index}.xml"
+                path.write_text(body)
+                junits.append(str(path))
+            return subprocess.run(
+                [sys.executable, str(CHECKER), "--expected", *expected, "--junit", *junits, *extra],
+                capture_output=True, text=True,
+            )
+
+    def test_per_shard_lists_add_up_to_the_selection(self):
+        got = self.run_split(
+            [{"a::t": {"one": "matches"}}, {"b::u": {"three": "matches"}}],
+            [junit([("a::t", "one")]), junit([("b::u", "three")])],
+        )
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+
+    def test_a_binary_two_shards_built_fails(self):
+        # Partitioned by binary, a binary listed by two shards was compiled twice.
+        got = self.run_split(
+            [{"a::t": {"one": "matches"}}, {"a::t": {"one": "mismatch"}}],
+            [junit([("a::t", "one")]), junit([])],
+        )
+        self.assertEqual(got.returncode, 1)
+        self.assertIn("built by more than one shard: 1", got.stdout)
+
+    def test_require_pass_fails_on_a_failed_test(self):
+        failed = '<testsuites><testsuite name="x"><testcase name="one" classname="a::t"><failure/></testcase></testsuite></testsuites>'
+        lists = [{"a::t": {"one": "matches"}}]
+        self.assertEqual(self.run_split(lists, [failed]).returncode, 0, "presence alone passes")
+        got = self.run_split(lists, [failed], "--require-pass")
+        self.assertEqual(got.returncode, 1)
+        self.assertIn("failed: 1", got.stdout)
+
+
+def fake_metadata(packages: dict[str, list[tuple[str, list[str], bool]]]) -> dict:
+    """`cargo metadata --no-deps` shape: package -> [(target, kinds, test)]."""
+    pkgs = [
+        {"id": f"{name}#0", "name": name,
+         "targets": [{"name": t, "kind": k, "test": test} for t, k, test in targets]}
+        for name, targets in packages.items()
+    ]
+    return {"workspace_members": [p["id"] for p in pkgs], "packages": pkgs}
+
+
+def load_planner():
+    spec = importlib.util.spec_from_file_location("plan_test_shards", PLANNER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ThePlanBuildsEveryTestBinaryInExactlyOneShard(unittest.TestCase):
+    METADATA = fake_metadata({
+        "lib-a": [("lib_a", ["lib"], True), ("t1", ["test"], True), ("common", ["test"], True)],
+        "lib-b": [("lib_b", ["lib"], True), ("common", ["test"], True)],
+        "server": [("server", ["bin"], True), ("s1", ["test"], True), ("s2", ["test"], True)],
+        "skipped": [("x", ["test"], True)],
+    })
+
+    def plan(self, tests, unit=1):
+        return {"shards": 2, "exclude": ["skipped"], "unit_tests_shard": unit, "tests": tests}
+
+    def setUp(self):
+        self.planner = load_planner()
+
+    def test_a_complete_plan_passes(self):
+        plan = self.plan({"t1": 2, "common": 1, "s1": 2, "s2": 2})
+        self.assertEqual(self.planner.check(plan, self.METADATA), [])
+
+    def test_a_new_test_binary_in_no_shard_fails(self):
+        problems = self.planner.check(self.plan({"common": 1, "s1": 2, "s2": 2}), self.METADATA)
+        self.assertTrue(any("assigned to no shard" in p and "t1" in p for p in problems), problems)
+
+    def test_a_target_that_no_longer_exists_fails(self):
+        plan = self.plan({"t1": 2, "common": 1, "s1": 2, "s2": 2, "gone": 1})
+        self.assertTrue(any("do not exist" in p for p in self.planner.check(plan, self.METADATA)))
+
+    def test_splitting_a_bin_packages_tests_fails(self):
+        # cargo builds `server` for each shard that builds one of its tests.
+        problems = self.planner.check(self.plan({"t1": 2, "common": 1, "s1": 1, "s2": 2}), self.METADATA)
+        self.assertTrue(any("split across shards" in p for p in problems), problems)
+
+    def test_an_example_with_test_true_fails_loud(self):
+        metadata = fake_metadata({"lib-a": [("lib_a", ["lib"], True), ("ex", ["example"], True)]})
+        with self.assertRaises(SystemExit):
+            self.planner.check(self.plan({}), metadata)
+
+    def test_targets_select_by_target_never_by_package(self):
+        plan = self.plan({"t1": 2, "common": 1, "s1": 2, "s2": 2})
+        self.assertEqual(self.planner.shard_targets(plan, 1), ["--lib", "--bins", "--test", "common"])
+        self.assertEqual(self.planner.shard_targets(plan, 2), ["--test", "s1", "--test", "s2", "--test", "t1"])
+
+    def test_the_generator_keeps_groups_together_and_assigns_everything(self):
+        plan = self.planner.plan(self.METADATA, [], [], 2, 4, ["skipped"])
+        self.assertEqual(self.planner.check(plan, self.METADATA), [])
+        self.assertEqual(plan["tests"]["s1"], plan["tests"]["s2"])
+
+    def test_the_checked_in_plan_covers_this_workspace(self):
+        metadata = json.loads(subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+            cwd=REPO_ROOT, check=True, capture_output=True, text=True).stdout)
+        plan = self.planner.load_plan()
+        self.assertEqual(self.planner.check(plan, metadata), [])
+        excluded = re.findall(r"--exclude (\S+)", suite()["selection"])
+        self.assertEqual(sorted(excluded), sorted(plan["exclude"]))
+        self.assertEqual(plan["shards"], int(re.search(r"(?m)^SHARDS=(\d+)$", suite()["text"]).group(1)))
+
 
 class TheWorkflowShards(unittest.TestCase):
     def setUp(self):
         self.jobs = jobs(CI)
         self.suite = suite()
 
-    def test_every_list_and_run_uses_the_one_selection(self):
-        # Every CI test job shares one feature set (test_ci_cache_workflow.py).
+    def test_every_list_and_run_uses_the_one_selection_and_the_shards_targets(self):
+        # Every CI test job shares one feature set (test_ci_cache_workflow.py),
+        # and `--workspace` keeps it the full build's: a `-p` subset resolves
+        # features over the subset and builds different artifacts.
         self.assertIn("--all-features --workspace", self.suite["selection"])
+        self.assertNotIn("--lib", self.suite["selection"], "targets come from the shard plan")
+        self.assertNotIn("--tests", self.suite["selection"], "targets come from the shard plan")
+        self.assertNotRegex(self.suite["selection"], r"(?:^|\s)-p\s")
         commands = [l for l in self.suite["text"].splitlines() if re.search(r"cargo nextest (?:run|list)\b", l)]
-        self.assertEqual(len(commands), 4, commands)
+        self.assertEqual(len(commands), 6, commands)
         for line in commands:
-            self.assertIn('"${SELECTION[@]}"', line)
+            self.assertIn('"${SELECTION[@]}" "${TARGETS[@]}"', line)
+        self.assertIn('scripts/ci/plan-test-shards.py targets "$shard"', self.suite["text"])
 
-    def test_the_matrix_is_every_shard_the_script_partitions_into(self):
+    def test_the_matrix_is_every_shard_the_plan_partitions_into(self):
         shards = int(re.search(r"(?m)^SHARDS=(\d+)$", self.suite["text"]).group(1))
         job = self.jobs["test"]
         matrix = re.search(r"(?m)^        shard: \[(.*)\]$", job).group(1)
         self.assertEqual([int(s) for s in matrix.split(",")], list(range(1, shards + 1)))
         self.assertIn("fail-fast: false", job)
-        self.assertIn("scripts/ci/pr-test-suite.sh run-main ${{ matrix.shard }}", job)
-        self.assertIn('--partition "hash:$1/$SHARDS"', self.suite["text"])
+        for command in ("list", "run-main", "run-harness", "run-oracle"):
+            self.assertIn(f"scripts/ci/pr-test-suite.sh {command} ${{{{ matrix.shard }}}}", job, command)
+
+    def test_no_shard_partitions_tests_by_hash(self):
+        # A hash partition needs every binary in every shard: three compiles.
+        self.assertNotIn("--partition", self.suite["text"])
 
     def test_the_list_and_the_run_use_the_same_filter(self):
         text = self.suite["text"]
-        main = [l for l in text.splitlines() if "cargo nextest" in l and "MAIN_FILTER" in l]
-        harness = [l for l in text.splitlines() if "cargo nextest" in l and "HARNESS_FILTER" in l]
-        self.assertEqual(len(main), 2, "list-main and run-main")
-        self.assertEqual(len(harness), 2, "list-harness and run-harness")
-        for line in main:
+        for name, count in (("MAIN_FILTER", 2), ("HARNESS_FILTER", 2), ("ORACLE_FILTER", 2)):
+            lines = [l for l in text.splitlines() if "cargo nextest" in l and name in l]
+            self.assertEqual(len(lines), count, name)
+        for line in (l for l in text.splitlines() if "cargo nextest" in l and "MAIN_FILTER" in l):
             self.assertIn('-E "$MAIN_FILTER" -- "${SKIPS[@]}"', line)
-        for line in harness:
-            self.assertIn('-E "$HARNESS_FILTER"', line)
+        for line in (l for l in text.splitlines() if "cargo nextest" in l and "HARNESS_FILTER" in l):
             self.assertNotIn("SKIPS", line)
+        self.assertIn("binary(differential_oracle)", self.suite["oracle_filter"])
 
-    def test_shard_one_lists_and_runs_the_harnesses_once(self):
-        steps = re.split(r"(?m)^      - ", self.jobs["test"])
-        for marker in ("list-main", "run-harness"):
-            step = next(s for s in steps if f"pr-test-suite.sh {marker}" in s)
-            self.assertIn("if: matrix.shard == 1", step, marker)
+    def test_the_list_compiles_with_timings_for_the_next_rebalance(self):
+        listing = next(l for l in self.suite["text"].splitlines() if "cargo nextest list" in l and "MAIN_FILTER" in l)
+        self.assertIn("--timings", listing)
+        self.assertIn("cargo-timing.html", self.suite["text"])
 
     def test_each_run_writes_its_own_junit_report(self):
-        self.assertIn('[profile.ci.junit]\npath = "junit.xml"', NEXTEST_CONFIG)
-        self.assertIn('[profile.ci-harness.junit]\npath = "junit.xml"', NEXTEST_CONFIG)
-        self.assertIn("--profile ci --partition", self.suite["text"])
-        self.assertIn("--profile ci-harness -E", self.suite["text"])
+        for profile in ("ci", "ci-harness", "ci-oracle"):
+            self.assertIn(f'[profile.{profile}.junit]\npath = "junit.xml"', NEXTEST_CONFIG, profile)
+        self.assertIn("--profile ci -E", self.suite["text"])
+        self.assertIn("--profile ci-harness", self.suite["text"])
+        self.assertIn("--profile ci-oracle", self.suite["text"])
+        # The oracle ran one test at a time under libtest; keep that.
+        self.assertRegex(NEXTEST_CONFIG, r'\[profile\.ci-oracle\]\ntest-threads = 1')
 
     def test_tests_proves_the_shards_are_the_whole(self):
         job = self.jobs["tests"]
@@ -174,12 +305,26 @@ class TheWorkflowShards(unittest.TestCase):
         self.assertRegex(job, r"(?m)^    needs: test$")
         self.assertIn("if: always()", job)
         self.assertIn("if: needs.test.result != 'success'", job)
-        self.assertIn("--expected shard-report/expected-main.json", job)
+        self.assertIn("python3 scripts/ci/plan-test-shards.py check", job)
+        for kind in ("main", "harness"):
+            self.assertIn(
+                f"--expected shard-report/expected-{kind}-1.json shard-report/expected-{kind}-2.json "
+                f"shard-report/expected-{kind}-3.json",
+                job,
+            )
         self.assertIn(
             "--junit shard-report/junit-main-1.xml shard-report/junit-main-2.xml shard-report/junit-main-3.xml",
             job,
         )
-        self.assertIn("--expected shard-report/expected-harness.json", job)
+
+    def test_the_oracle_check_keeps_its_name_and_proves_the_oracle_passed(self):
+        job = self.jobs["postgres-oracle"]
+        self.assertRegex(job, r"(?m)^    name: Differential Oracle \(vs PostgreSQL\)$")
+        self.assertRegex(job, r"(?m)^    needs: test$")
+        self.assertIn("if: always()", job)
+        self.assertIn("--require-pass", job)
+        self.assertIn("shard-report/expected-oracle-1.json", job)
+        self.assertEqual(cargo_commands(job), [], "the oracle runs in the shard that builds it")
 
     def test_one_shard_saves_the_dependency_cache(self):
         job = self.jobs["test"]

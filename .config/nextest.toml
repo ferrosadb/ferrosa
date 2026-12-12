@@ -193,13 +193,22 @@ slow-timeout = { period = "300s", terminate-after = 2 }
 final-status-level = "slow"
 fail-fast = false
 
-# PR CI (scripts/ci/pr-test-suite.sh). Both inherit everything above from the
-# default profile; they add only a JUnit report, which the `Tests` job reads to
-# prove the three shards ran the whole selection, each test once
-# (scripts/ci/check-test-shards.py). Two profiles so the harness run in shard 1
-# does not overwrite the main run's report.
+# PR CI (scripts/ci/pr-test-suite.sh). All three inherit everything above from
+# the default profile and add a JUnit report, which `Tests` and `Differential
+# Oracle (vs PostgreSQL)` read to prove the shards ran the whole selection, each
+# test once (scripts/ci/check-test-shards.py). One profile per run so no run
+# overwrites another's report.
 [profile.ci.junit]
 path = "junit.xml"
 
 [profile.ci-harness.junit]
+path = "junit.xml"
+
+# The differential oracle against a real PostgreSQL container. It ran under
+# libtest with --test-threads=1 in its own job; it now runs in the shard that
+# builds it, still one test at a time.
+[profile.ci-oracle]
+test-threads = 1
+
+[profile.ci-oracle.junit]
 path = "junit.xml"
