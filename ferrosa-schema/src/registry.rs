@@ -747,14 +747,34 @@ impl Schema {
         // store it directly without re-hashing. hashed_password (HASHED
         // PASSWORD) is likewise an already-hashed value, validated on the
         // coordinator before replication.
-        if let Some(hash) = updates.password.or(updates.hashed_password) {
-            role.salted_hash = Some(hash);
-        }
+        let password_changed = match updates.password.or(updates.hashed_password) {
+            Some(hash) => {
+                role.salted_hash = Some(hash);
+                true
+            }
+            None => false,
+        };
         if let Some(member_of) = updates.member_of {
             role.member_of = member_of;
         }
         self.inner.store(Arc::new(snap));
+        if password_changed {
+            self.clear_login_throttle_after_password_change(name);
+        }
         Ok(())
+    }
+
+    /// A password change invalidates the failures counted against the old
+    /// credential (see [`AuthRateLimiter::clear_failures`]). Logged, because a
+    /// lockout that ends early is a security-relevant event.
+    fn clear_login_throttle_after_password_change(&self, name: &str) {
+        if self.rate_limiter.clear_failures(name) {
+            tracing::warn!(
+                role = %name,
+                "cleared the login throttle on a password change: the failed logins counted \
+                 against the replaced password no longer apply"
+            );
+        }
     }
 
     /// Drop a role without auth checks. Idempotent — succeeds silently if role doesn't exist.
@@ -1752,6 +1772,7 @@ impl Schema {
         self.inner.store(Arc::new(snap));
         if password_changed {
             self.default_password_roles.lock().unwrap().remove(name);
+            self.clear_login_throttle_after_password_change(name);
         }
         self.emit_audit_with_actor(
             AuditEventKind::RoleAltered {
