@@ -4511,6 +4511,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 512,
                 verify_output: false,
+                format: Default::default(),
             },
             test_header(),
         );
