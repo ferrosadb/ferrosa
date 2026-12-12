@@ -235,7 +235,7 @@ async fn adjacency_write_with_retry(
 /// from a path that wraps it). Any other error (unavailable, validation,
 /// storage I/O) is final.
 pub(super) fn is_transient_replica_lag(e: &ferrosa_common::Error) -> bool {
-    if matches!(e, ferrosa_common::Error::WriteTimeout { .. }) {
+    if matches!(e.kind(), ferrosa_common::ErrorKind::WriteTimeout { .. }) {
         return true;
     }
     let msg = e.to_string();

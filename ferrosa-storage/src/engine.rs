@@ -5519,9 +5519,20 @@ impl StorageEngine {
                 )
                 .map(|()| normalized)
             };
-            match normalized.and_then(|normalized| state.store.write(&mutation.key, normalized)) {
-                Ok(()) => {}
-                Err(ferrosa_common::Error::InvalidData(reason)) => {
+            let outcome =
+                normalized.and_then(|normalized| state.store.write(&mutation.key, normalized));
+            // A malformed row (InvalidData) is quarantined; any other failure
+            // retains the frame. The reason is copied out only on that path.
+            let malformed_reason = match &outcome {
+                Err(e) => match e.kind() {
+                    ferrosa_common::ErrorKind::InvalidData(reason) => Some(reason.clone()),
+                    _ => None,
+                },
+                Ok(()) => None,
+            };
+            match (outcome, malformed_reason) {
+                (Ok(()), _) => {}
+                (Err(_), Some(reason)) => {
                     // Set the live latch BEFORE attempting persistence. If
                     // persistence fails, callers retain the frame and return
                     // an error; even later valid writes cannot checkpoint it.
@@ -5564,7 +5575,7 @@ impl StorageEngine {
                         quarantined_in_partition += 1;
                     }
                 }
-                Err(e) => {
+                (Err(e), None) => {
                     state.recovery_incomplete.store(true, Ordering::Release);
                     if let Err(status_error) = recovery_status::record(data_dir, &table_id) {
                         first_error.get_or_insert(status_error);
@@ -23104,7 +23115,7 @@ mod tests {
         let refused =
             refused.expect("the engine must refuse once past memtable_backpressure_bytes");
         assert!(
-            matches!(refused, ferrosa_common::Error::Overloaded { .. }),
+            matches!(refused.kind(), ferrosa_common::ErrorKind::Overloaded { .. }),
             "the refusal must be the typed, retryable overload: {refused}"
         );
         assert!(
@@ -23180,7 +23191,10 @@ mod tests {
             err.to_string().contains("memtable backpressure"),
             "write past memtable_backpressure_bytes must fail closed; got {err}"
         );
-        assert!(matches!(err, ferrosa_common::Error::Overloaded { .. }));
+        assert!(matches!(
+            err.kind(),
+            ferrosa_common::ErrorKind::Overloaded { .. }
+        ));
         assert_eq!(
             engine.sstable_count(&tid),
             0,

@@ -467,51 +467,51 @@ impl From<ferrosa_schema::SchemaError> for CqlError {
 
 impl From<ferrosa_common::Error> for CqlError {
     fn from(err: ferrosa_common::Error) -> Self {
-        let err = match err {
-            ferrosa_common::Error::Overloaded { reason, table } => {
+        match err.kind() {
+            ferrosa_common::ErrorKind::Overloaded { reason, table } => {
                 return Self::Overloaded(format!("table={table} reason={reason}"));
             }
             // A coordinator's timeouts and unavailability arrive typed through
             // `WritePath` and leave as the protocol's own errors, so drivers
             // classify them (outage 2026-10-10, t_43f70b3a).
-            ferrosa_common::Error::ReadTimeout {
+            ferrosa_common::ErrorKind::ReadTimeout {
                 consistency,
                 received,
                 required,
                 data_present,
             } => {
                 return Self::ReadTimeout {
-                    consistency: parse_consistency(&consistency),
-                    received,
-                    required,
-                    data_present,
+                    consistency: parse_consistency(consistency),
+                    received: *received,
+                    required: *required,
+                    data_present: *data_present,
                 };
             }
-            ferrosa_common::Error::WriteTimeout {
+            ferrosa_common::ErrorKind::WriteTimeout {
                 consistency,
                 received,
                 required,
             } => {
                 return Self::write_timeout(
-                    parse_consistency(&consistency),
-                    received,
-                    required,
+                    parse_consistency(consistency),
+                    *received,
+                    *required,
                     "SIMPLE",
                 );
             }
-            ferrosa_common::Error::Unavailable {
+            ferrosa_common::ErrorKind::Unavailable {
                 consistency,
                 required,
                 alive,
             } => {
                 return Self::Unavailable {
-                    consistency: parse_consistency(&consistency),
-                    required,
-                    alive,
+                    consistency: parse_consistency(consistency),
+                    required: *required,
+                    alive: *alive,
                 };
             }
-            other => other,
-        };
+            _ => {}
+        }
         if err.is_backpressure() {
             tracing::warn!(error = %err, "legacy string-matched storage backpressure error");
             Self::Overloaded(format!("storage backpressure: {err}"))
@@ -609,14 +609,19 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 data_present,
             },
             ClusterError::Overloaded(msg) => Self::Overloaded(msg),
-            ClusterError::Storage(ferrosa_common::Error::Overloaded { reason, table }) => {
-                Self::Overloaded(format!("table={table} reason={reason}"))
+            // Typed storage refusals map exactly as `From<ferrosa_common::Error>`
+            // maps them (Overloaded keeps its `table=.. reason=..` text).
+            ClusterError::Storage(e)
+                if matches!(
+                    e.kind(),
+                    ferrosa_common::ErrorKind::Overloaded { .. }
+                        | ferrosa_common::ErrorKind::ReadTimeout { .. }
+                        | ferrosa_common::ErrorKind::WriteTimeout { .. }
+                        | ferrosa_common::ErrorKind::Unavailable { .. }
+                ) =>
+            {
+                Self::from(e)
             }
-            ClusterError::Storage(
-                e @ (ferrosa_common::Error::ReadTimeout { .. }
-                | ferrosa_common::Error::WriteTimeout { .. }
-                | ferrosa_common::Error::Unavailable { .. }),
-            ) => Self::from(e),
             ClusterError::Storage(e) if e.is_backpressure() => {
                 tracing::warn!(error = %e, "legacy string-matched cluster storage backpressure error");
                 Self::Overloaded(format!("storage backpressure: {e}"))

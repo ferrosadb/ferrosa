@@ -2063,8 +2063,10 @@ mod tests {
             consistency: "QUORUM".into(),
             received: 1,
             required: 2,
-        }) {
-            ferrosa_common::Error::WriteTimeout {
+        })
+        .into_kind()
+        {
+            ferrosa_common::ErrorKind::WriteTimeout {
                 consistency,
                 received,
                 required,
@@ -2075,8 +2077,10 @@ mod tests {
             consistency: "LOCAL_QUORUM".into(),
             required: 2,
             alive: 1,
-        }) {
-            ferrosa_common::Error::Unavailable {
+        })
+        .into_kind()
+        {
+            ferrosa_common::ErrorKind::Unavailable {
                 consistency,
                 required,
                 alive,
@@ -2091,8 +2095,10 @@ mod tests {
             received: 1,
             required: 2,
             data_present: false,
-        }) {
-            ferrosa_common::Error::ReadTimeout {
+        })
+        .into_kind()
+        {
+            ferrosa_common::ErrorKind::ReadTimeout {
                 consistency,
                 received,
                 required,

@@ -619,7 +619,8 @@ mod tests {
                 decoded.len(),
                 String::from_utf8_lossy(&decoded)
             ),
-            Err(Error::InvalidData(_)) => {} // the behaviour the fix must produce
+            Err(ref err_k) if matches!(err_k.kind(), ferrosa_common::ErrorKind::InvalidData(_)) => {
+            } // the behaviour the fix must produce
             Err(other) => panic!("expected InvalidData, got {other:?}"),
         }
     }
@@ -640,7 +641,8 @@ mod tests {
                 "uncompressed payload exceeded limit: returned {} bytes",
                 decoded.len()
             ),
-            Err(Error::InvalidData(_)) => {}
+            Err(ref err_k) if matches!(err_k.kind(), ferrosa_common::ErrorKind::InvalidData(_)) => {
+            }
             Err(other) => panic!("expected InvalidData, got {other:?}"),
         }
     }
@@ -661,7 +663,11 @@ mod tests {
                 "zstd payload exceeded limit: returned {} bytes",
                 decoded.len()
             ),
-            Err(Error::InvalidData(_)) | Err(Error::Io(_)) => {}
+            Err(ref err_k)
+                if matches!(
+                    err_k.kind(),
+                    ferrosa_common::ErrorKind::InvalidData(_) | ferrosa_common::ErrorKind::Io(_)
+                ) => {}
             Err(other) => panic!("expected bounded-decode error, got {other:?}"),
         }
     }

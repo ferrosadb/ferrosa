@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn empty_buffer_is_rejected() {
         let err = parse_wkb(&[]).unwrap_err();
-        assert!(matches!(err, Error::InvalidData(_)));
+        assert!(matches!(err.kind(), crate::ErrorKind::InvalidData(_)));
     }
 
     #[test]

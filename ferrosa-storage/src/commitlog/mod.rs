@@ -3941,8 +3941,8 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        match append("while_dead", &mut acked) {
-            Err(ferrosa_common::Error::CommitLogNotDurable { reason }) => {
+        match append("while_dead", &mut acked).map_err(ferrosa_common::Error::into_kind) {
+            Err(ferrosa_common::ErrorKind::CommitLogNotDurable { reason }) => {
                 assert!(reason.contains("sync thread died"), "{reason}")
             }
             other => panic!("a dead sync thread must refuse the write, got {other:?}"),

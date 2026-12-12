@@ -1344,8 +1344,8 @@ mod tests {
 
         let result = read_statistics(&encoded);
         assert!(result.is_err());
-        match result.unwrap_err() {
-            Error::ChecksumMismatch { .. } => {} // expected
+        match result.unwrap_err().into_kind() {
+            ferrosa_common::ErrorKind::ChecksumMismatch { .. } => {} // expected
             other => panic!("expected ChecksumMismatch, got: {other}"),
         }
     }

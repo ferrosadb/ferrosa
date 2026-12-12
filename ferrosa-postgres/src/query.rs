@@ -1967,7 +1967,7 @@ pub(crate) fn write_error_response(error: &ferrosa_common::Error) -> BackendMess
         // it silently stops matching and a refusal is reported as 58000 again,
         // with nothing to show it regressed. So say when we relied on it. The
         // CQL side already logs this; this keeps the two front ends symmetric.
-        if !matches!(error, ferrosa_common::Error::Overloaded { .. }) {
+        if !matches!(error.kind(), ferrosa_common::ErrorKind::Overloaded { .. }) {
             tracing::warn!(
                 %error,
                 "backpressure classified by the legacy string match, not by type; \

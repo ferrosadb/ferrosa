@@ -2753,7 +2753,7 @@ pub fn range_scan_compaction_resumes_total() -> u64 {
 
 /// A read that failed because a file is gone: the error a retired input gives.
 fn is_missing_file(error: &ferrosa_common::Error) -> bool {
-    matches!(error, ferrosa_common::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+    matches!(error.kind(), ferrosa_common::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether `later` no longer has some SSTable `earlier` had: compaction (or
@@ -4800,14 +4800,15 @@ impl<F: FlushTarget> TableStore<F> {
                 Ok(v) => return Ok(v),
                 Err(e) => e,
             };
-            let ferrosa_common::Error::CorruptSstable {
-                ref gen,
+            let ferrosa_common::ErrorKind::CorruptSstable {
+                gen,
                 min_token,
                 max_token,
-            } = err
+            } = err.kind()
             else {
                 return Err(err);
             };
+            let (min_token, max_token) = (*min_token, *max_token);
             if retries < MAX_VIEW_RETRIES && !delivered.get() {
                 retries += 1;
                 #[cfg(test)]

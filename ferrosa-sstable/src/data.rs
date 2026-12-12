@@ -2475,11 +2475,17 @@ mod tests {
             );
             if future {
                 assert!(
-                    matches!(value, Err(Error::UnsupportedVersion(_))),
+                    matches!(
+                        value.as_ref().map_err(Error::kind),
+                        Err(ferrosa_common::ErrorKind::UnsupportedVersion(_))
+                    ),
                     "future value flags must fail closed"
                 );
                 assert!(
-                    matches!(skip, Err(Error::UnsupportedVersion(_))),
+                    matches!(
+                        skip.as_ref().map_err(Error::kind),
+                        Err(ferrosa_common::ErrorKind::UnsupportedVersion(_))
+                    ),
                     "projection must not skip unknown framing"
                 );
             } else {
@@ -3048,14 +3054,14 @@ mod tests {
             .read_partition()
             .expect_err("an out-of-range present index must fail the read");
         assert!(
-            matches!(err, Error::InvalidData(ref m) if m.contains("present index")),
+            matches!(err.kind(), ferrosa_common::ErrorKind::InvalidData(m) if m.contains("present index")),
             "unexpected error: {err:?}"
         );
         let err = DataReader::new(&data, &header, 0)
             .read_partition_projected(&[3])
             .expect_err("an out-of-range present index must fail a projected read");
         assert!(
-            matches!(err, Error::InvalidData(ref m) if m.contains("present index")),
+            matches!(err.kind(), ferrosa_common::ErrorKind::InvalidData(m) if m.contains("present index")),
             "unexpected error: {err:?}"
         );
     }
@@ -3072,7 +3078,7 @@ mod tests {
                 .read_partition()
                 .expect_err("a non-ascending present list must fail the read");
             assert!(
-                matches!(err, Error::InvalidData(ref m) if m.contains("present index")),
+                matches!(err.kind(), ferrosa_common::ErrorKind::InvalidData(m) if m.contains("present index")),
                 "{present:?}: unexpected error: {err:?}"
             );
         }

@@ -111,8 +111,8 @@ mod tests {
         let result = SegmentDescriptor::read_from(&buf);
         assert!(result.is_err());
         assert!(matches!(
-            result.unwrap_err(),
-            ferrosa_common::Error::ChecksumMismatch { .. }
+            result.unwrap_err().kind(),
+            ferrosa_common::ErrorKind::ChecksumMismatch { .. }
         ));
     }
 

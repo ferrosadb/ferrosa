@@ -526,8 +526,8 @@ mod tests {
             "loading a version-99 checkpoint should fail"
         );
         assert!(matches!(
-            result.unwrap_err(),
-            ferrosa_common::Error::UnsupportedVersion(_)
+            result.unwrap_err().kind(),
+            ferrosa_common::ErrorKind::UnsupportedVersion(_)
         ));
     }
 }

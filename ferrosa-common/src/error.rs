@@ -97,7 +97,22 @@ pub enum Error {
     },
 }
 
+/// The payload of an [`Error`], for matching: `match err.kind() { .. }`.
+///
+/// Transitional: still the same type as `Error` until it is boxed.
+pub type ErrorKind = Error;
+
 impl Error {
+    /// The error's payload, for matching.
+    pub fn kind(&self) -> &ErrorKind {
+        self
+    }
+
+    /// Take the payload by value.
+    pub fn into_kind(self) -> ErrorKind {
+        self
+    }
+
     /// Returns true when this error represents deliberate server-side
     /// backpressure rather than a malformed request or unexpected failure.
     pub fn is_backpressure(&self) -> bool {

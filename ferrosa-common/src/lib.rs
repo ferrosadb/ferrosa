@@ -64,7 +64,7 @@ pub use complex_cell::{
 };
 pub use cql_type::{jsonb_canonical_text, CqlType, CqlValue};
 pub use data_type::DataType;
-pub use error::{Error, Result};
+pub use error::{Error, ErrorKind, Result};
 pub use ferrosa_jsonb::JsonbValue;
 pub use geometry::{marshal_wkb, parse_wkb, Geometry};
 pub use key::{DecoratedKey, PartitionKey};

@@ -49,8 +49,9 @@ impl FlightError {
     pub fn from_error(error: &ferrosa_common::Error) -> Self {
         Self {
             invalid_data: matches!(
-                error,
-                ferrosa_common::Error::InvalidData(_) | ferrosa_common::Error::InvalidFormat(_)
+                error.kind(),
+                ferrosa_common::ErrorKind::InvalidData(_)
+                    | ferrosa_common::ErrorKind::InvalidFormat(_)
             ),
             message: error.to_string(),
         }
