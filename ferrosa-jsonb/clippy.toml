@@ -4,3 +4,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
+
+# Clippy reads only the nearest clippy.toml, so this repeats the workspace
+# root's hot-path error-size limit (see ../clippy.toml).
+large-error-threshold = 65
