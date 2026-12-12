@@ -20,7 +20,9 @@ real backlog is structural and security-shaped.
   `SchemaError`, `ClusterError`, `ferrosa_common::Error` and `NetError` are
   each `struct E(Box<EKind>)`: 8 bytes, with `Result<(), E>` 8 bytes and
   `Result<u64 | bool | Arc<_>, E>` at most 16, so they return in registers.
-  `large-error-threshold` is 17. Wire bytes and Display text are unchanged
+  `large-error-threshold` is 25 (String-sized errors still pass; the
+  `result_size_ratchets.rs` modules in cql, cluster, storage and net hold
+  the 16-byte line, and t_89e82938 tracks converting String errors). Wire bytes and Display text are unchanged
   (goldens). Open: hot-path functions whose Ok type alone exceeds 16 bytes
   (`RouteResult` 56, `Option<Partition>` 152, `Message` 192) still return
   through memory; see the census on t_6e068600.

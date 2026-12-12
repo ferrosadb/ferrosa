@@ -269,6 +269,12 @@ one, and there is no timer. A connection's read buffer never exceeds
 `4 * (HEADER_SIZE + max_frame_body_size) + 2 * READ_CHUNK`; an idle
 connection that has decoded a frame holds 64 KiB where it held 8 KiB.
 
+## Result sizes (t_6e068600)
+
+`result_size_ratchets.rs` pins `Result<(), NetError>` at 8 B and
+`Result<Message, NetError>` at the size of `Message` (the oversized Ok, at most
+192 B), so the boxed `NetError` never widens a send or receive result.
+
 ## Public API (key entry points)
 
 | Area | Types / functions |

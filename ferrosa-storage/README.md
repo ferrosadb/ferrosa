@@ -1355,6 +1355,16 @@ tests: `write_raw_sstable` writes an SSTable with raw stamps straight into a
 table directory, and `seed_legacy` seeds an engine through a raw SSTable, a
 replayed commit log or in-process writes.
 
+## Result sizes on the hot path (t_6e068600)
+
+`result_size_ratchets.rs` pins the write and commit-log `Result` sizes so a
+fat error cannot push them past the 16-byte register return:
+`StorageEngine::write` returns `Result<()>` of 8 B; `CommitLog::append_single_row`
+returns `Result<CommitLogPosition>` of 24 B (the 16-byte position is the
+oversized Ok, pinned so it cannot grow). `MutationError::Truncated` boxes its
+`TruncatedRead` detail so the decode error stays under the workspace
+`large-error-threshold` of 25.
+
 ## Public API (key entry points)
 
 | Area | Items |

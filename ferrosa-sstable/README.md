@@ -407,6 +407,12 @@ legacy values; `count_legacy_ns_timestamps()` decodes the file once and
 counts them. Each `DataReader` adds what it normalised to the
 `sstable` source of the counter when dropped.
 
+## Error size
+
+`resident_cache::flight::FlightError` carries its message as `Box<str>`
+(24 B, was 32) to stay under the `large-error-threshold` of 25 set in
+`clippy.toml` (t_6e068600).
+
 ## Public API (key entry points)
 
 | Area | Items |

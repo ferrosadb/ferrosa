@@ -586,6 +586,15 @@ build; the codec's own cost is its delta against `none`.
   `ClusterError::not_primary()` / `pair_write_unavailable()` /
   `catch_up_required()`, or `ClusterErrorKind::X { .. }.into()`. Display and
   `{:?}` are unchanged (`error::tests::display_golden`).
+- Other hot-path errors are boxed the same way (t_6e068600):
+  `accord::apply::ApplyError` (was 56 B) and `raft::quarantine::RecoveryRefusal`
+  (was 40 B) are `X(Box<XInfo>)` with `Deref` to the info struct, built with
+  `X::from(XInfo { .. })`. `StreamConsumeError::Decode` carries a boxed
+  `StreamDecodeFailure`, so the range-read consumer's error is 24 B (was 44).
+  `result_size_ratchets.rs` pins the coordinator's `Result` sizes: unit
+  results 8 B, counts and stream handles at most 16, and the oversized-`Ok`
+  reads (`Option<Vec<Arc<Row>>>` 24, `Vec<Partition>` 24, `Option<Partition>`)
+  at their current size.
 - `ConsistencyLevel` — full CQL CL set incl. `Serial`/`LocalSerial`; `block_for` /
   `block_for_dc` quorum math, wire + string codecs.
 - `write_path.rs` — the front-end-facing replica-placement boundary (ADR-021):

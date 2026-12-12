@@ -393,8 +393,9 @@ the kind, variants whose payload is larger than a `String`
 `TransactionFenceClosed`) carry it boxed again (`*Info` structs, built with
 `CqlError::write_timeout(..)` and friends), so the heap allocation behind an
 error stays at 32 bytes. `cql_error_is_small` pins the sizes, and the
-workspace `clippy.toml` `large-error-threshold` (17) stops any returned error
-from growing past two words. Wire bytes and messages are pinned by
+workspace `clippy.toml` `large-error-threshold` (25) stops any returned error
+from growing past a `String`; `result_size_ratchets.rs` holds the 16-byte
+register-return line for `route` and `handle` results. Wire bytes and messages are pinned by
 `tests/error_wire_golden.rs` and did not change. Forge task t_6e068600 has
 the call-site census.
 
