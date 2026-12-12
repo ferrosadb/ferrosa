@@ -63,17 +63,31 @@ impl ChainWriter {
     /// Returns the file offset of the frame. On error nothing is appended and
     /// the writer is unchanged.
     pub fn append(&mut self, body: &[u8], last: bool, out: &mut Vec<u8>) -> Result<u64, FnfError> {
+        self.append_stored(body, false, last, out)
+    }
+
+    /// [`Self::append`] for a body that is already in its stored form:
+    /// `packed` says whether it was compressed with the file's codec.
+    pub fn append_stored(
+        &mut self,
+        body: &[u8],
+        packed: bool,
+        last: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<u64, FnfError> {
         let frame_off = self.offset;
         let head = match self.open {
             None => FrameHead {
                 kind: FrameKind::Head,
                 last,
+                packed,
                 seq: 0,
                 head_off: 0,
             },
             Some(chain) => FrameHead {
                 kind: FrameKind::Cont,
                 last,
+                packed,
                 seq: chain.next_seq,
                 head_off: chain.head_off,
             },

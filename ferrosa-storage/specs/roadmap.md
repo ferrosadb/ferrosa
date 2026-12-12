@@ -393,7 +393,9 @@ or changing the compaction concurrency/throughput policy.
 
 Done: a table's new SSTables are written as `bti` or `fnf` from the table's
 `sstable_format` extension, else the node default `FERROSA_SSTABLE_FORMAT`.
-Flush, compaction and restart are covered by tests on a single node with no
-object store. Not yet run with `fnf`: upload and evicted reads against a real
-object store, repair and streaming between nodes, snapshots and PITR restore.
-Not built: the cluster feature gate (t_ac228e4d).
+The whole storage suite passes with `FERROSA_SSTABLE_FORMAT=fnf`, and real
+node processes (single node with a local object store, three-node cluster)
+pass `ferrosa/tests/fnf_end_to_end_process.rs`. Not yet run with `fnf`: a real
+S3-compatible store, repair and streaming between nodes, snapshots and PITR
+restore, the remote index builder (t_339e6c0f). The node default is not
+behind the cluster feature gate (t_ac228e4d).

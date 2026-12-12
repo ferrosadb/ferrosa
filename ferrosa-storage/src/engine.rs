@@ -19054,10 +19054,13 @@ mod tests {
         use ferrosa_sstable::fnf::SstableFormat::{Bti, Fnf};
         let key = ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION;
         let plain = test_schema();
+        // The node's own setting is read from the environment, so this
+        // assertion follows it; the rule itself is checked with explicit
+        // defaults below.
         assert_eq!(
             write_options_for_schema(&plain, true).unwrap().format,
-            Bti,
-            "a table with no option on a node with no setting is BTI"
+            crate::runtime_tuning::storage_runtime_tuning().sstable_format,
+            "a table with no option takes the node's setting"
         );
         assert_eq!(resolve_sstable_format(&plain, Bti).unwrap(), Bti);
         assert_eq!(
@@ -38637,13 +38640,15 @@ mod tests {
         let tid = table_id();
         let engine =
             StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
-        engine.register_table(schema_with_format(None)).unwrap();
+        engine
+            .register_table(schema_with_format(Some("bti")))
+            .unwrap();
         write_keys(&engine, &tid, 0..100, "bti", 1000);
         engine.flush(&tid).unwrap();
         assert_eq!(
             data_file_formats(dir.path(), &tid),
             vec![Bti],
-            "BTI is the default"
+            "the table names BTI"
         );
 
         // ALTER TABLE ... WITH sstable_format = 'fnf': the next flush is fnf,

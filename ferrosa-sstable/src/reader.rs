@@ -1339,8 +1339,13 @@ impl<R: ReadAt> SSTableReader<R> {
                 opened.state
             )));
         }
+        let codec =
+            crate::fnf::pack::FrameCodec::from_flags(opened.header.flags).ok_or_else(|| {
+                ferrosa_common::Error::InvalidFormat("fnf header names an unknown codec".into())
+            })?;
         Ok(Some(fnf_source::FnfFile {
             directory: opened.directory,
+            codec,
             physical_len,
         }))
     }
@@ -1506,15 +1511,25 @@ impl<R: ReadAt> SSTableReader<R> {
             },
             // A compaction source peeks the cache and reads the rest once; it
             // is built only by the compaction scan, never by `data_source`.
-            ReadSource::Raw(_)
-            | ReadSource::Scan(_)
-            | ReadSource::Compaction(_)
-            | ReadSource::Fnf(_) => WarmReport::skipped(WarmOutcome::NotCacheable),
+            ReadSource::Raw(_) | ReadSource::Scan(_) | ReadSource::Compaction(_) => {
+                WarmReport::skipped(WarmOutcome::NotCacheable)
+            }
+            // An `fnf` slot is cached as a chunk is.
+            ReadSource::Fnf(_) => match (&self.fnf, &self.decompressed_chunks.resident) {
+                (Some(file), Some(cache)) => cache.warm(
+                    &fnf_source::FnfSlots {
+                        data: &self.data,
+                        file,
+                    },
+                    config,
+                ),
+                _ => WarmReport::skipped(WarmOutcome::NotCacheable),
+            },
         }
     }
 
     fn resident_handle(&self) -> Option<&crate::resident_cache::chunks::CacheHandle> {
-        if self.compression_info.is_some() {
+        if self.compression_info.is_some() || self.fnf.is_some() {
             self.decompressed_chunks.resident.as_ref()
         } else if self.crc_table.is_some() {
             self.verified_uncompressed_chunks.resident.as_ref()
@@ -1524,6 +1539,9 @@ impl<R: ReadAt> SSTableReader<R> {
     }
 
     fn data_chunk_count(&self) -> usize {
+        if let Some(file) = &self.fnf {
+            return file.directory.slots();
+        }
         if let Some(ci) = &self.compression_info {
             ci.chunk_offsets.len()
         } else if let Some(table) = &self.crc_table {

@@ -1,7 +1,7 @@
 //! Module: The `fnf` data file writer: turns the partition stream into frames, a directory and a footer.
 //! Correctness: Every partition ends in a frame marked last, and the footer is written only after all of them.
 //! Last revised: 2026-12-12
-//! Last changed: First version.
+//! Last changed: Frame bodies are compressed with the file's codec.
 //!
 //! The caller feeds the bytes of each partition with [`Framer::write`] and
 //! marks its end with [`Framer::end_partition`]. The framer holds one frame
@@ -16,6 +16,7 @@ use super::directory::{Directory, MAX_FRAME_BODY};
 use super::footer::Footer;
 use super::frame::FRAME_HEAD_LEN;
 use super::header::{Header, HEADER_LEN};
+use super::pack::Packer;
 use super::FnfError;
 
 /// Default frame body size.
@@ -48,6 +49,7 @@ pub struct Framer {
     frame_body: usize,
     chain: ChainWriter,
     body: Vec<u8>,
+    packer: Packer,
     out: Vec<u8>,
     directory: Directory,
     data_crc: u32,
@@ -56,8 +58,24 @@ pub struct Framer {
 }
 
 impl Framer {
-    /// Starts a file. The encoded header is the first pending output.
+    /// Starts a file whose frame bodies are stored as written. The encoded
+    /// header is the first pending output.
     pub fn new(header: &Header, config: FramerConfig) -> Result<Self, FnfError> {
+        Self::with_compression(header, config, crate::compression::Compression::None)
+    }
+
+    /// Starts a file whose frame bodies are compressed with `compression`.
+    /// The header's flags are set to name the codec.
+    pub fn with_compression(
+        header: &Header,
+        config: FramerConfig,
+        compression: crate::compression::Compression,
+    ) -> Result<Self, FnfError> {
+        let packer = Packer::new(compression);
+        let header = &Header {
+            flags: packer.codec().flags(),
+            ..*header
+        };
         if config.frame_body == 0 || config.frame_body > MAX_FRAME_BODY || config.stride == 0 {
             return Err(FnfError::ChainMisuse {
                 why: "frame body size or directory stride is out of range",
@@ -70,6 +88,7 @@ impl Framer {
             frame_body: config.frame_body as usize,
             chain: ChainWriter::new(HEADER_LEN as u64, max_frame_len)?,
             body: Vec::with_capacity(config.frame_body as usize),
+            packer,
             out,
             directory: Directory::new(max_frame_len, config.stride),
             data_crc: 0,
@@ -123,7 +142,12 @@ impl Framer {
     /// Encodes the held body as one frame.
     fn emit(&mut self, last: bool) -> Result<(), FnfError> {
         let before = self.out.len();
-        let file = self.chain.append(&self.body, last, &mut self.out)?;
+        let file = match self.packer.pack(&self.body)? {
+            Some(packed) => self
+                .chain
+                .append_stored(packed, true, last, &mut self.out)?,
+            None => self.chain.append(&self.body, last, &mut self.out)?,
+        };
         self.data_crc = crc32c::crc32c_append(self.data_crc, &self.out[before..]);
         self.directory
             .note_frame(file, self.chain.offset(), self.body.len() as u64);

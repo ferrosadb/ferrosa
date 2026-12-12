@@ -552,7 +552,7 @@ writer and the reader above use it when a table selects it (2026-12-12):
   `fnf::framer::Framer` when `WriteOptions.format` is `Fnf`. The framer wraps
   the stream in frames, ends each partition's chain where the writer ends the
   partition, and finishes the file with the slot directory and the footer.
-  The table's compression codec is not applied.
+  The table's compression codec is applied to each frame body.
 - **Read.** `SSTableReader::open` sniffs the first eight bytes of `Data.db`.
   For an `fnf` file it loads the slot directory (a file whose footer or
   directory does not verify is refused) and serves every read through `reader::fnf_source::FnfData`, which

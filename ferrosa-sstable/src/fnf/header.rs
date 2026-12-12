@@ -6,7 +6,7 @@
 //! ```text
 //! [0..8)    magic "FRSSTB01"
 //! [8..10)   version: u16
-//! [10..12)  flags: u16                 (none defined; must be zero)
+//! [10..12)  flags: u16                 (the codec of the frame bodies: 0 none, 1 LZ4, 2 Zstd)
 //! [12..20)  generation: u64
 //! [20..28)  partition_count_hint: u64
 //! [28..44)  file_id: [u8; 16]          (random; unique across nodes, unlike generation)
@@ -29,7 +29,7 @@ const CRC_AT: usize = 44;
 pub struct Header {
     /// Format version. Only [`VERSION`] decodes.
     pub version: u16,
-    /// Reserved. Must be zero.
+    /// The codec the frame bodies are compressed with (`fnf::pack::FrameCodec`).
     pub flags: u16,
     /// SSTable generation, as in the file name. Not unique across nodes.
     pub generation: u64,
@@ -82,7 +82,7 @@ impl Header {
             return Err(FnfError::UnsupportedVersion(version));
         }
         let flags = le_u16(bytes, 10);
-        if flags != 0 {
+        if super::pack::FrameCodec::from_flags(flags).is_none() {
             return Err(FnfError::ReservedNotZero { what: "header" });
         }
         let mut file_id = [0u8; 16];

@@ -17,6 +17,10 @@
 //!   the node default. Every table that names no format is written as `fnf`,
 //!   the node comes back up from those files, and so does a node whose
 //!   default is BTI.
+//! * `a_three_node_cluster_stores_an_fnf_table_as_fnf_on_every_replica`:
+//!   three nodes at replication factor three. The table is created through
+//!   the cluster feature gate, every node stores its replica as `fnf`, and a
+//!   killed and restarted node answers as the others do.
 
 mod common;
 
@@ -228,24 +232,65 @@ fn wait_for_data_files(root: &Path, needle: &str, node: &Node) -> Vec<SstableFor
 
 // ── CQL ───────────────────────────────────────────────────────────────────────
 
-async fn connect(node: &Node) -> CqlClient {
-    CqlClient::connect(format!("127.0.0.1:{}", node.ports.cql).parse().unwrap())
-        .await
-        .expect("CQL handshake")
+/// A CQL connection and the consistency level its statements run at.
+struct Session {
+    client: CqlClient,
+    /// QUORUM when set, else ONE. A cluster test writes and reads at QUORUM
+    /// so that what it reads is what it wrote, whichever replica answers.
+    quorum: bool,
 }
 
-async fn run(client: &mut CqlClient, cql: &str) {
+impl Session {
+    async fn ask(
+        &mut self,
+        cql: &str,
+    ) -> Result<ferrosa_cql::client::QueryResult, ferrosa_cql::error::CqlError> {
+        if self.quorum {
+            self.client.query_quorum(cql).await
+        } else {
+            self.client.query(cql).await
+        }
+    }
+}
+
+async fn connect(node: &Node) -> Session {
+    let client = CqlClient::connect(format!("127.0.0.1:{}", node.ports.cql).parse().unwrap())
+        .await
+        .expect("CQL handshake");
+    Session {
+        client,
+        quorum: false,
+    }
+}
+
+async fn run(client: &mut Session, cql: &str) {
     client
-        .query(cql)
+        .ask(cql)
         .await
         .unwrap_or_else(|e| panic!("{cql}: {e:?}"));
 }
 
+/// Runs a statement a forming cluster may not accept yet, until it does.
+async fn run_until_accepted(client: &mut Session, cql: &str, budget: Duration, node: &Node) {
+    let deadline = Instant::now() + budget;
+    loop {
+        match client.ask(cql).await {
+            Ok(_) => return,
+            Err(error) => assert!(
+                Instant::now() < deadline,
+                "{cql} was not accepted within {budget:?}; last error: {error:?}\n{}",
+                node.log_tail(60)
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 type Rows = Vec<Vec<Option<Vec<u8>>>>;
 
-async fn rows(client: &mut CqlClient, cql: &str) -> Rows {
+async fn rows(client: &mut Session, cql: &str) -> Rows {
     let result = client
-        .query(cql)
+        .ask(cql)
         .await
         .unwrap_or_else(|e| panic!("{cql}: {e:?}"));
     result.rows.into_iter().map(|row| row.columns).collect()
@@ -269,7 +314,7 @@ const QUERIES: &[&str] = &[
 
 /// Assert that the `fnf` table and its BTI twin answer every query alike, and
 /// that the answers are not empty by accident.
-async fn assert_twins_agree(client: &mut CqlClient, fnf: &str, bti: &str, when: &str) {
+async fn assert_twins_agree(client: &mut Session, fnf: &str, bti: &str, when: &str) {
     for query in QUERIES {
         let from_fnf = rows(client, &query.replace("{t}", fnf)).await;
         let from_bti = rows(client, &query.replace("{t}", bti)).await;
@@ -306,7 +351,7 @@ fn value(k: i32, c: i32) -> String {
     format!("{k}-{c}-").repeat(900)
 }
 
-async fn create_twins(client: &mut CqlClient, ks: &str, fnf_option: &str) {
+async fn create_twins(client: &mut Session, ks: &str, fnf_option: &str) {
     run(
         client,
         &format!(
@@ -315,6 +360,10 @@ async fn create_twins(client: &mut CqlClient, ks: &str, fnf_option: &str) {
         ),
     )
     .await;
+    create_twin_tables(client, ks, fnf_option).await;
+}
+
+async fn create_twin_tables(client: &mut Session, ks: &str, fnf_option: &str) {
     let columns = "(k int, c int, v text, n bigint, PRIMARY KEY (k, c))";
     run(
         client,
@@ -328,7 +377,7 @@ async fn create_twins(client: &mut CqlClient, ks: &str, fnf_option: &str) {
     .await;
 }
 
-async fn write_rows(client: &mut CqlClient, ks: &str) {
+async fn write_rows(client: &mut Session, ks: &str) {
     for table in ["native", "classic"] {
         for k in 0..PARTITIONS {
             for c in 0..ROWS_PER_PARTITION {
@@ -347,7 +396,7 @@ async fn write_rows(client: &mut CqlClient, ks: &str) {
 }
 
 /// Deletes and overwrites, so the second generation of files shadows the first.
-async fn change_rows(client: &mut CqlClient, ks: &str) {
+async fn change_rows(client: &mut Session, ks: &str) {
     for table in ["native", "classic"] {
         for cql in [
             format!("DELETE FROM {ks}.{table} WHERE k = 11"),
@@ -527,6 +576,114 @@ async fn a_node_whose_default_is_fnf_stores_every_table_as_fnf_and_restarts() {
         "dflt.native",
         "dflt.classic",
         "after a restart with a BTI default",
+    )
+    .await;
+}
+
+/// Three real nodes, replication factor three. The `fnf` table is created
+/// through the cluster's own DDL path, which lets it through only because
+/// every node advertises that it reads `fnf`; every node then stores its
+/// replica as `fnf`, answers as the BTI twin does, and one of them does so
+/// again after being killed and restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_three_node_cluster_stores_an_fnf_table_as_fnf_on_every_replica() {
+    const NODES: usize = 3;
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("fnf-e2e-cluster-{}", std::process::id());
+    let mut alloc = PortAllocator::new();
+    let ports: Vec<Ports> = (0..NODES).map(|_| alloc_ports(&mut alloc)).collect();
+    let seed = format!("127.0.0.1:{}", ports[0].internode);
+    // Distinct in both halves: Raft reads bytes 8..16 and Accord bytes 0..8.
+    let host_id = |n: usize| {
+        let d = 0x11u8 * (n as u8 + 1);
+        format!(
+            "{d:02x}{d:02x}{d:02x}{d:02x}-{d:02x}{d:02x}-{d:02x}{d:02x}-\
+             {d:02x}{d:02x}-{d:02x}{d:02x}{d:02x}{d:02x}{d:02x}{d:02x}"
+        )
+    };
+    let start = |n: usize| {
+        let data_dir = dir.path().join(format!("node{n}"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let id = host_id(n);
+        let mut env = vec![
+            ("FERROSA_HOST_ID", id.as_str()),
+            ("FERROSA_EXPECTED_CLUSTER_SIZE", "3"),
+        ];
+        if n > 0 {
+            env.push(("FERROSA_SEED", seed.as_str()));
+        }
+        spawn_node(&data_dir, ports[n], &name, &env)
+    };
+    let mut nodes: Vec<Node> = (0..NODES).map(start).collect();
+    for node in &mut nodes {
+        wait_ready(node);
+    }
+
+    let mut client = connect(&nodes[0]).await;
+    client.quorum = true;
+    let budget = Duration::from_secs(180);
+    run_until_accepted(
+        &mut client,
+        "CREATE KEYSPACE clu WITH REPLICATION = \
+         {'class': 'SimpleStrategy', 'replication_factor': '3'}",
+        budget,
+        &nodes[0],
+    )
+    .await;
+    // The gate refuses `fnf` until this node has heard from both others.
+    run_until_accepted(
+        &mut client,
+        "CREATE TABLE clu.native (k int, c int, v text, n bigint, PRIMARY KEY (k, c)) \
+         WITH sstable_format = 'fnf'",
+        budget,
+        &nodes[0],
+    )
+    .await;
+    run_until_accepted(
+        &mut client,
+        "CREATE TABLE clu.classic (k int, c int, v text, n bigint, PRIMARY KEY (k, c)) \
+         WITH sstable_format = 'bti'",
+        budget,
+        &nodes[0],
+    )
+    .await;
+    write_rows(&mut client, "clu").await;
+    change_rows(&mut client, "clu").await;
+    assert_twins_agree(&mut client, "clu.native", "clu.classic", "on the cluster").await;
+
+    for (n, node) in nodes.iter().enumerate() {
+        let sstables = node.data_dir.join("sstables");
+        let native = wait_for_data_files(&sstables, "clu.native", node);
+        let classic = wait_for_data_files(&sstables, "clu.classic", node);
+        assert!(
+            native.iter().all(|format| *format == SstableFormat::Fnf),
+            "node {n} stores the fnf table as {native:?}"
+        );
+        assert!(
+            classic.iter().all(|format| *format == SstableFormat::Bti),
+            "node {n} stores the BTI table as {classic:?}"
+        );
+        let mut client = connect(node).await;
+        client.quorum = true;
+        assert_twins_agree(
+            &mut client,
+            "clu.native",
+            "clu.classic",
+            &format!("through node {n}"),
+        )
+        .await;
+    }
+
+    nodes[2].stop();
+    nodes[2] = start(2);
+    wait_ready(&mut nodes[2]);
+    let mut client = connect(&nodes[2]).await;
+    client.quorum = true;
+    assert_twins_agree(
+        &mut client,
+        "clu.native",
+        "clu.classic",
+        "through the restarted node",
     )
     .await;
 }

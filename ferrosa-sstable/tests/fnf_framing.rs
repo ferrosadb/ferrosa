@@ -168,6 +168,7 @@ fn head_frame(last: bool) -> FrameHead {
     FrameHead {
         kind: FrameKind::Head,
         last,
+        packed: false,
         seq: 0,
         head_off: 0,
     }
@@ -242,6 +243,7 @@ fn a_head_frame_that_is_not_first_in_its_chain_is_refused() {
     let bad = FrameHead {
         kind: FrameKind::Head,
         last: true,
+        packed: false,
         seq: 3,
         head_off: 0,
     };

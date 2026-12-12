@@ -13,10 +13,11 @@
 //! - **How a position is found.** [`directory`] maps a position in the
 //!   partition stream to the frame that holds it; [`framer`] writes the
 //!   frames, the directory and the footer.
-//! - **What is missing.** Compression of frame bodies, encryption, integrity
-//!   evidence, ranged reads against object storage, and the cluster feature
-//!   gate. A table selects the format with `sstable_format = 'fnf'`; BTI is
-//!   the default.
+//! - **Compression.** [`pack`] compresses each frame body with the table's
+//!   codec; the header names the codec.
+//! - **What is missing.** The hand-rolled body, encryption, integrity
+//!   evidence and ranged reads against object storage. A table selects the
+//!   format with `sstable_format = 'fnf'`; BTI is the default.
 //!
 //! All integers are little-endian. The format version is 1 and is a preview:
 //! it may change, and a file written now may need rewriting (by compaction
@@ -31,6 +32,7 @@ pub mod footer;
 pub mod frame;
 pub mod framer;
 pub mod header;
+pub mod pack;
 pub mod scan;
 
 use std::fmt;

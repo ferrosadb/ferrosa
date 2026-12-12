@@ -8,7 +8,7 @@
 //! [4..8)    len: u32                   (bytes after the checksum: frame head + body)
 //! [8..12)   crc32c of the `len` bytes that follow: u32
 //! [12]      kind: u8                   (1 = HEAD, 2 = CONT)
-//! [13]      flags: u8                  (bit 0 = LAST; other bits must be zero)
+//! [13]      flags: u8                  (bit 0 = LAST, bit 1 = PACKED; other bits must be zero)
 //! [14..18)  seq: u32                   (position in the partition's chain, from 0)
 //! [18..26)  head_off: u64              (file offset of the chain's HEAD; 0 in the HEAD)
 //! [26..)    body
@@ -35,6 +35,8 @@ pub const FRAME_HEAD_LEN: usize = 14;
 pub const FRAME_OVERHEAD: usize = FRAME_PREFIX_LEN + FRAME_HEAD_LEN;
 
 const FLAG_LAST: u8 = 0x01;
+/// The body is compressed with the file's codec (`fnf::pack`).
+const FLAG_PACKED: u8 = 0x02;
 const KIND_HEAD: u8 = 1;
 const KIND_CONT: u8 = 2;
 
@@ -54,6 +56,8 @@ pub struct FrameHead {
     pub kind: FrameKind,
     /// Whether this frame ends the chain.
     pub last: bool,
+    /// Whether the body is compressed with the file's codec.
+    pub packed: bool,
     /// Position in the chain, from 0.
     pub seq: u32,
     /// File offset of the chain's head frame. Zero in the head frame itself.
@@ -109,7 +113,8 @@ pub fn encode_frame(
         FrameKind::Head => KIND_HEAD,
         FrameKind::Cont => KIND_CONT,
     };
-    frame_head[1] = if head.last { FLAG_LAST } else { 0 };
+    frame_head[1] =
+        if head.last { FLAG_LAST } else { 0 } | if head.packed { FLAG_PACKED } else { 0 };
     frame_head[2..6].copy_from_slice(&head.seq.to_le_bytes());
     frame_head[6..14].copy_from_slice(&head.head_off.to_le_bytes());
     let crc = crc32c::crc32c_append(crc32c::crc32c(&frame_head), body);
@@ -186,7 +191,7 @@ fn decode_head(checked: &[u8], offset: u64) -> Result<FrameHead, FnfError> {
         }
     };
     let flags = checked[1];
-    if flags & !FLAG_LAST != 0 {
+    if flags & !(FLAG_LAST | FLAG_PACKED) != 0 {
         return Err(FnfError::FrameShape {
             offset,
             why: "unknown frame flags",
@@ -195,6 +200,7 @@ fn decode_head(checked: &[u8], offset: u64) -> Result<FrameHead, FnfError> {
     let head = FrameHead {
         kind,
         last: flags & FLAG_LAST != 0,
+        packed: flags & FLAG_PACKED != 0,
         seq: le_u32(checked, 2),
         head_off: le_u64(checked, 6),
     };

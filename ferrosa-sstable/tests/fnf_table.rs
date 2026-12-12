@@ -119,6 +119,21 @@ fn scan_all(reader: &SSTableReader<Vec<u8>>) -> Vec<Partition> {
     out
 }
 
+/// Whether a full scan of `reader` ends in an error.
+fn scan_fails(reader: &SSTableReader<Vec<u8>>) -> bool {
+    let Ok(mut iter) = reader.scan_iter() else {
+        return true;
+    };
+    // Bounded: every pass yields a partition or ends the scan.
+    loop {
+        match iter.next_partition() {
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
 /// Asserts the components that hold positions are the same in both formats.
 fn assert_same_index_components(bti: &ComponentBytes, fnf: &ComponentBytes) {
     assert_eq!(bti.partitions, fnf.partitions, "Partitions.db differs");
@@ -212,28 +227,153 @@ fn an_empty_fnf_table_opens_with_no_partitions() {
     assert_eq!(reader.data_file_length().unwrap(), 0);
 }
 
-#[test]
-fn the_table_codec_is_not_applied_to_an_fnf_file() {
-    let header = clustered_schema().header();
-    let input = partitions(10, 4, 200);
-    let options = WriteOptions {
-        compression: Some(Compression::Lz4),
+fn fnf_with(compression: Compression) -> WriteOptions {
+    WriteOptions {
+        compression: Some(compression),
         format: SstableFormat::Fnf,
         ..WriteOptions::default()
+    }
+}
+
+/// Values no codec can shrink.
+fn noisy_partitions(n: usize) -> Vec<Partition> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut all: Vec<Partition> = (0..n)
+        .map(|i| {
+            let mut p = partition(format!("noise-{i:05}").as_bytes(), 3, 1);
+            for row in &mut p.rows {
+                let bytes: Vec<u8> = (0..700)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        (state >> 24) as u8
+                    })
+                    .collect();
+                Arc::make_mut(row).cells[0].1 = CellValue::live(bytes, 1);
+            }
+            p
+        })
+        .collect();
+    all.sort_by(|a, b| a.key.cmp(&b.key));
+    all
+}
+
+#[test]
+fn the_table_codec_compresses_an_fnf_file_and_changes_nothing_else() {
+    let header = clustered_schema().header();
+    let input = partitions(200, 6, 400);
+    let plain = legacy_write(&input, &header, fnf_options()).unwrap();
+    for codec in [Compression::Lz4, Compression::Zstd { level: 3 }] {
+        let packed = legacy_write(&input, &header, fnf_with(codec.clone())).unwrap();
+        assert!(packed.compression_info.is_none(), "no CompressionInfo.db");
+        assert!(
+            packed.data.len() * 4 < plain.data.len(),
+            "{codec:?}: {} bytes compressed, {} stored as written",
+            packed.data.len(),
+            plain.data.len()
+        );
+        // Positions are positions in the partition stream, so the index
+        // components do not depend on the codec.
+        assert_eq!(packed.partitions, plain.partitions, "{codec:?}");
+        assert_eq!(packed.rows, plain.rows, "{codec:?}");
+        assert_eq!(packed.filter, plain.filter, "{codec:?}");
+        let reader = open(&packed);
+        assert!(reader.is_fnf());
+        assert_eq!(read_all(&reader), input, "{codec:?}");
+        for p in input.iter().step_by(17) {
+            assert_eq!(
+                reader.get_partition(&p.key).unwrap().as_ref(),
+                Some(p),
+                "{codec:?}: point read"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_frame_that_does_not_shrink_is_stored_as_written() {
+    let header = clustered_schema().header();
+    let input = noisy_partitions(120);
+    let plain = legacy_write(&input, &header, fnf_options()).unwrap();
+    let packed = legacy_write(&input, &header, fnf_with(Compression::Lz4)).unwrap();
+    assert_eq!(
+        packed.data.len(),
+        plain.data.len(),
+        "incompressible bodies are not stored larger than they are"
+    );
+    assert_ne!(packed.data, plain.data, "the header names the codec");
+    assert_eq!(read_all(&open(&packed)), input);
+}
+
+#[test]
+fn a_compressed_file_refuses_damage_and_a_codec_it_was_not_written_with() {
+    let header = clustered_schema().header();
+    let input = partitions(60, 6, 400);
+    let packed = legacy_write(&input, &header, fnf_with(Compression::Lz4)).unwrap();
+    let frames_end = Directory::open(&packed.data)
+        .unwrap()
+        .directory
+        .frames_end() as usize;
+
+    // Any flipped byte inside the frames fails the read of its slot.
+    for at in [
+        HEADER_LEN + 13,
+        HEADER_LEN + 30,
+        frames_end / 2,
+        frames_end - 1,
+    ] {
+        let mut damaged = clone_components(&packed);
+        flip(&mut damaged.data, at);
+        let reader = open(&damaged);
+        assert!(scan_fails(&reader), "a flipped byte at {at} went unnoticed");
+    }
+
+    // A header that names another codec, with its checksum made valid: the
+    // packed frames do not decode, and nothing is returned in their place.
+    let opened = Directory::open(&packed.data).unwrap();
+    for flags in [0u16, 2] {
+        let mut other = clone_components(&packed);
+        let forged = Header {
+            flags,
+            ..opened.header
+        };
+        other.data[..HEADER_LEN].copy_from_slice(&forged.encode());
+        let reader = open(&other);
+        assert!(
+            scan_fails(&reader),
+            "flags {flags}: frames decoded with the wrong codec"
+        );
+    }
+
+    // Flags no reader knows are refused at open.
+    let mut unknown = clone_components(&packed);
+    let forged = Header {
+        flags: 9,
+        ..opened.header
     };
-    let fnf = legacy_write(&input, &header, options).unwrap();
-    assert!(fnf.compression_info.is_none(), "no CompressionInfo.db");
-    assert_eq!(read_all(&open(&fnf)), input);
+    unknown.data[..HEADER_LEN].copy_from_slice(&forged.encode());
+    assert!(try_open(&unknown).is_err());
 }
 
 #[test]
 fn the_file_backed_writer_produces_the_same_fnf_table_and_it_verifies() {
+    for options in [
+        fnf_options(),
+        fnf_with(Compression::Lz4),
+        fnf_with(Compression::Zstd { level: 3 }),
+    ] {
+        file_backed_fnf_table_verifies(options);
+    }
+}
+
+fn file_backed_fnf_table_verifies(options: WriteOptions) {
     let header = clustered_schema().header();
     let input = partitions(300, 6, 300);
     let dir = tempfile::tempdir().unwrap();
     let staging = dir.path().join("staging");
     let mut writer =
-        SSTableWriter::new_file_backed(fnf_options(), header.clone(), staging.join("Data.raw"))
+        SSTableWriter::new_file_backed(options.clone(), header.clone(), staging.join("Data.raw"))
             .unwrap();
     for p in &input {
         writer.add_partition(p).unwrap();
@@ -276,7 +416,7 @@ fn the_file_backed_writer_produces_the_same_fnf_table_and_it_verifies() {
     }
 
     // The streamed rows path (begin/row/end) frames the same way.
-    let in_memory = legacy_write(&input, &header, fnf_options()).unwrap();
+    let in_memory = legacy_write(&input, &header, options).unwrap();
     assert_eq!(read_all(&open(&in_memory)), input);
 }
 

@@ -12951,12 +12951,65 @@ async fn route_drop_keyspace(
 
 // ── DDL: Table ───────────────────────────────────────────────────────────
 
+/// Why `peers` do not all read `fnf` files, or `None` when they do. Each peer
+/// is its host id and the capability bits it last advertised (`None` when no
+/// handshake with it has been seen). Unknown is not "reads `fnf`".
+fn fnf_unreadable_by(peers: &[(uuid::Uuid, Option<u32>)]) -> Option<String> {
+    let missing: Vec<String> = peers
+        .iter()
+        .filter(|(_, caps)| !caps.is_some_and(|c| c & ferrosa_net::handshake::CAP_FNF_READ != 0))
+        .map(|(host_id, caps)| match caps {
+            Some(_) => format!("{host_id} (its build does not read fnf)"),
+            None => format!("{host_id} (not connected, so its build is unknown)"),
+        })
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "sstable_format = 'fnf' needs every node of the cluster to run a build that reads fnf \
+         files; these do not: {}",
+        missing.join(", ")
+    ))
+}
+
+/// The cluster feature gate of ADR-022: a table takes `sstable_format = 'fnf'`
+/// only when every other node advertises `CAP_FNF_READ`. BTI needs no gate.
+/// A node with no peers (standalone) passes.
+async fn require_every_node_reads(
+    state: &SharedState,
+    format: ferrosa_sstable::fnf::SstableFormat,
+) -> Result<(), CqlError> {
+    use ferrosa_schema::system::peers::ClusterState as _;
+    if format != ferrosa_sstable::fnf::SstableFormat::Fnf {
+        return Ok(());
+    }
+    let peers = state.cluster_state.load().peers();
+    let mut seen = Vec::with_capacity(peers.len());
+    for peer in &peers {
+        let caps = match &state.peer_manager {
+            Some(manager) => manager.peer_capabilities(peer.host_id).await,
+            None => None,
+        };
+        seen.push((peer.host_id, caps));
+    }
+    match fnf_unreadable_by(&seen) {
+        None => Ok(()),
+        Some(why) => Err(CqlError::Invalid(why)),
+    }
+}
+
 async fn route_create_table(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: CreateTableStatement,
 ) -> Result<BytesMut, CqlError> {
     let ks = resolve_keyspace(&s.keyspace, ctx.current_keyspace)?;
+    // Parsed before anything is built, so a bad value changes nothing.
+    let sstable_format = crate::table_options::sstable_format_option(&s.table_options)?;
+    if let Some(format) = sstable_format {
+        require_every_node_reads(state, format).await?;
+    }
 
     // Permission check (M8)
     state.schema.check_permission(
@@ -13047,7 +13100,7 @@ async fn route_create_table(
                 .unwrap_or_default();
             // `WITH sstable_format = 'fnf'` is stored as a table extension,
             // where the storage engine reads it (ADR-022).
-            if let Some(format) = crate::table_options::sstable_format_option(&s.table_options)? {
+            if let Some(format) = sstable_format {
                 extensions.insert(
                     ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
                     format.name().to_string(),
@@ -13484,6 +13537,7 @@ async fn route_alter_table(
     }
     // `WITH sstable_format = '...'` is stored as a table extension.
     if let Some(format) = option_patch.sstable_format() {
+        require_every_node_reads(state, format).await?;
         extensions.get_or_insert_with(HashMap::new).insert(
             ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
             format.name().to_string(),
@@ -25196,6 +25250,34 @@ mod tests {
             }
         }
         found
+    }
+
+    /// The cluster feature gate: `fnf` is refused while any other node has not
+    /// advertised that it reads `fnf`, and a node nobody has heard from counts
+    /// as one that does not.
+    #[test]
+    fn fnf_is_refused_until_every_other_node_advertises_it() {
+        use ferrosa_net::handshake::{CAP_FNF_READ, LOCAL_CAPABILITIES};
+        let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        assert_eq!(fnf_unreadable_by(&[]), None, "a node with no peers");
+        assert_eq!(
+            fnf_unreadable_by(&[(a, Some(LOCAL_CAPABILITIES)), (b, Some(CAP_FNF_READ))]),
+            None
+        );
+        let old_build = LOCAL_CAPABILITIES & !CAP_FNF_READ;
+        let why = fnf_unreadable_by(&[(a, Some(LOCAL_CAPABILITIES)), (b, Some(old_build))])
+            .expect("a node on an older build refuses the option");
+        assert!(
+            why.contains(&b.to_string()) && !why.contains(&a.to_string()),
+            "{why}"
+        );
+        let why = fnf_unreadable_by(&[(a, None)]).expect("an unknown node refuses the option");
+        assert!(why.contains("unknown"), "{why}");
+        assert_ne!(
+            LOCAL_CAPABILITIES & CAP_FNF_READ,
+            0,
+            "this build advertises it"
+        );
     }
 
     /// From CQL down to the bytes on disk: a table created with

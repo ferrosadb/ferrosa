@@ -196,16 +196,18 @@ compacted and reopened.
 
 Next, in order of what a user of version 1 will feel first:
 
-1. The cluster feature gate (t_ac228e4d), before any multi-node use, and a
-   run of the object-store and multi-node paths with `fnf` (t_339e6c0f).
-2. Compress frame bodies with the table's codec (t_e2c2fa91).
-3. Decoded slots in the resident chunk cache and the inline read path
-   (t_57c62868).
-4. A salvage tool, and a windowed scan over `ReadAt` with a resync budget
+Done since: frame bodies compressed with the table's codec; decoded slots
+in the resident chunk cache and on the inline read path; the cluster feature
+gate for the table option; end-to-end tests on real node processes.
+
+1. Run the paths not yet exercised with `fnf`: a real S3-compatible store,
+   repair and streaming, snapshots and PITR, the remote index builder
+   (t_339e6c0f). Gate the node default (t_ac228e4d).
+2. A salvage tool, and a windowed scan over `ReadAt` with a resync budget
    (FNF-6, FNF-7; t_42b6a92d, t_91c7c2dd).
-5. One-pass `verify_integrity` (t_bbdead52); no `CRC.db` for `fnf`
+3. One-pass `verify_integrity` (t_bbdead52); no `CRC.db` for `fnf`
    (t_f9ab0ae7).
-6. The record body of ADR-022 (t_4c3d3270), which changes what a frame holds
+4. The record body of ADR-022 (t_4c3d3270), which changes what a frame holds
    and so needs format version 2.
 
 Not started: ranged reads against object storage, index components,

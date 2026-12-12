@@ -557,6 +557,12 @@ table that names no format carries no extension and follows the node's
 default (`[storage] sstable_format`, BTI unless set). Existing SSTables are
 not rewritten; compaction writes the format the table names when it runs.
 
+`'fnf'` is behind a cluster feature gate: the statement is InvalidRequest
+unless every other node of the cluster has advertised the internode handshake
+capability `CAP_FNF_READ`. A node this one has not heard from counts as one
+that does not read `fnf`, and the error names each such node. `'bti'` is
+never gated, and a node with no peers passes.
+
 ### jsonb DDL is standalone-only for now (T-300)
 
 `CREATE TABLE`, `ALTER TABLE ADD`, `CREATE TYPE` and `ALTER TYPE ADD` that

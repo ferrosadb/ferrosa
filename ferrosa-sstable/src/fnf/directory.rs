@@ -21,6 +21,7 @@
 use super::footer::{Footer, FOOTER_LEN};
 use super::frame::{decode_frame, FRAME_HEAD_LEN, FRAME_PREFIX_LEN, SYNC};
 use super::header::{Header, HEADER_LEN};
+use super::pack::FrameCodec;
 use super::scan::FileState;
 use super::{le_u32, le_u64, FnfError};
 use crate::io::ReadAt;
@@ -38,6 +39,10 @@ pub const MAX_FRAME_BODY: u32 = 16 * 1024 * 1024;
 pub const MAX_FRAME_LEN: u32 = MAX_FRAME_BODY + FRAME_HEAD_LEN as u32;
 /// Largest stretch of file one slot may cover. A slot above this is refused.
 pub const MAX_SLOT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Most partition stream bytes one slot may hold. A slot is a stride of the
+/// stream plus at most one frame body; this bounds what a directory can ask a
+/// reader to allocate.
+pub const MAX_SLOT_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest encoded directory a reader loads (about 64 million slots).
 pub const MAX_DIRECTORY_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -224,6 +229,71 @@ impl Directory {
         (start, end)
     }
 
+    /// Where slot `slot` sits in the file: `(offset, length)` of its frames.
+    pub fn slot_extent(&self, slot: usize) -> Result<(u64, usize)> {
+        let Some(entry) = self.entries.get(slot) else {
+            return Err(refuse("slot is past the end of the directory").into());
+        };
+        let file_end = self
+            .entries
+            .get(slot + 1)
+            .map_or(self.frames_end, |e| e.file);
+        let file_len = file_end - entry.file;
+        if file_len > MAX_SLOT_FILE_BYTES {
+            return Err(refuse("slot covers more of the file than a reader accepts").into());
+        }
+        Ok((entry.file, file_len as usize))
+    }
+
+    /// Bytes of the partition stream slot `slot` holds.
+    pub fn slot_len(&self, slot: usize) -> Result<usize> {
+        if slot >= self.entries.len() {
+            return Err(refuse("slot is past the end of the directory").into());
+        }
+        let (start, end) = self.slot_range(slot);
+        if end - start > MAX_SLOT_STREAM_BYTES {
+            return Err(refuse("slot holds more of the stream than a reader accepts").into());
+        }
+        Ok((end - start) as usize)
+    }
+
+    /// Decodes the frames of slot `slot`, given as its file bytes `raw`, into
+    /// `out`, which must be [`Self::slot_len`] bytes. Every frame is
+    /// verified; packed frames are decompressed with `codec`. Returns the
+    /// bytes written, which is always `out.len()`.
+    pub fn decode_slot(
+        &self,
+        codec: FrameCodec,
+        slot: usize,
+        raw: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let (file, file_len) = self.slot_extent(slot)?;
+        if raw.len() != file_len || out.len() != self.slot_len(slot)? {
+            return Err(refuse("slot buffers do not match the directory").into());
+        }
+        let limit = self.max_frame_len as usize - FRAME_HEAD_LEN;
+        let (mut pos, mut done) = (0usize, 0usize);
+        // Each pass consumes a whole frame of `raw`.
+        while pos < raw.len() {
+            let frame = decode_frame(&raw[pos..], file + pos as u64, self.max_frame_len)?;
+            if frame.head.packed {
+                done += codec.unpack(frame.body, frame.offset, limit, &mut out[done..])?;
+            } else {
+                let Some(dst) = out.get_mut(done..done + frame.body.len()) else {
+                    return Err(refuse("slot holds more bytes than the directory says").into());
+                };
+                dst.copy_from_slice(frame.body);
+                done += frame.body.len();
+            }
+            pos += frame.total_len;
+        }
+        if done != out.len() {
+            return Err(refuse("slot does not hold the bytes the directory says it does").into());
+        }
+        Ok(done)
+    }
+
     /// Reads slot `slot` from `data` into `out`, verifying every frame.
     /// `raw` is scratch for the slot's file bytes; both buffers are reused.
     pub fn read_slot<R: ReadAt>(
@@ -233,31 +303,25 @@ impl Directory {
         raw: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let Some(entry) = self.entries.get(slot) else {
-            return Err(refuse("slot is past the end of the directory").into());
-        };
-        let file_end = self
-            .entries
-            .get(slot + 1)
-            .map_or(self.frames_end, |e| e.file);
-        let (logical_start, logical_end) = self.slot_range(slot);
-        let file_len = file_end - entry.file;
-        if file_len > MAX_SLOT_FILE_BYTES {
-            return Err(refuse("slot covers more of the file than a reader accepts").into());
-        }
-        raw.resize(file_len as usize, 0);
-        data.read_exact_at(raw, entry.file)?;
-        out.clear();
-        let mut pos = 0usize;
-        while pos < raw.len() {
-            let frame = decode_frame(&raw[pos..], entry.file + pos as u64, self.max_frame_len)?;
-            out.extend_from_slice(frame.body);
-            pos += frame.total_len;
-        }
-        if out.len() as u64 != logical_end - logical_start {
-            return Err(refuse("slot does not hold the bytes the directory says it does").into());
-        }
-        Ok(())
+        self.read_slot_with(FrameCodec::None, data, slot, raw, out)
+    }
+
+    /// [`Self::read_slot`] for a file whose header names `codec`: packed
+    /// frames are decompressed, each bounded by the directory's frame limit.
+    pub fn read_slot_with<R: ReadAt>(
+        &self,
+        codec: FrameCodec,
+        data: &R,
+        slot: usize,
+        raw: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let (file, file_len) = self.slot_extent(slot)?;
+        let stream_len = self.slot_len(slot)?;
+        raw.resize(file_len, 0);
+        data.read_exact_at(raw, file)?;
+        out.resize(stream_len, 0);
+        self.decode_slot(codec, slot, raw, out).map(|_| ())
     }
 
     /// Opens an `fnf` data file: verifies the header, then loads the stored
@@ -371,7 +435,16 @@ impl Directory {
             let Ok(decoded) = decode_frame(&frame, off, MAX_FRAME_LEN) else {
                 break;
             };
-            built.note_frame(off, off + total, decoded.body.len() as u64);
+            let body_len = if decoded.head.packed {
+                let Ok(len) = FrameCodec::packed_len(decoded.body, off, MAX_FRAME_BODY as usize)
+                else {
+                    break;
+                };
+                len
+            } else {
+                decoded.body.len()
+            };
+            built.note_frame(off, off + total, body_len as u64);
             off += total;
             if decoded.head.last {
                 partitions += 1;

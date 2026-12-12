@@ -903,22 +903,26 @@ How version 1 works:
   and report the whole partitions before the first frame that does not
   verify; that is for a salvage tool, which is not built.
 
-Limits of version 1, each stated in the code that has it:
+What it shares with BTI, so a table can be swapped between the two:
 
-- **No compression.** The table's codec is not applied to an `fnf` file
-  (warned once per process). An `fnf` file is larger than the same data as
-  LZ4 or Zstd BTI.
+- **Compression.** The table's codec (LZ4, Zstd, none) is applied to each
+  frame body (`fnf::pack`). The header names the codec; a frame that does not
+  shrink is stored as written. There is no `CompressionInfo.db`.
+- **Caching.** A decoded slot is cached as a decompressed BTI chunk is: in the
+  process-wide resident cache, warmed before the file serves reads, so a warm
+  point read completes on the storage engine's inline path.
+- **Every read path.** Point reads, partition iteration, scans, the
+  compaction scan, digest and integrity verification.
+
+Limits of version 1:
+
 - **`CRC.db` is written but not used** for reads; the frames' own CRC32C is.
   `Digest.crc32` covers the stored file as for BTI.
-- **Decoded slots are not in the resident chunk cache.** A point read
-  verifies its slot again unless the legacy per-reader cache is configured.
 - **`verify_integrity` reads the file twice** (digest pass, decode pass).
 - A damaged frame fails the reads of its own slot only; a scan stops there.
-- **Point reads do not take the storage engine's inline fast path**; they go
-  through the blocking read pool.
 - An `fnf` file is not byte-reproducible: its header carries a random file id.
-- The record body of ADR-022, encryption, integrity evidence and the cluster
-  feature gate are not built.
+- The record body of ADR-022, the in-file index, ranged-read chunk
+  directory, encryption and integrity evidence are not built.
 
 What exists:
 
@@ -931,6 +935,7 @@ What exists:
 | `fnf::scan` | `Scanner` walks a data region with no index and yields whole partitions, damaged regions and an unfinished tail; `state_of` decides `Complete`, `Recoverable` or `Torn`. |
 | `fnf::sniff_format` | Tells `fnf` from BTI by the header magic. |
 | `fnf::framer` | `Framer` turns the partition stream into frames, then writes the slot directory and the footer. Holds one frame body at a time. |
+| `fnf::pack` | `FrameCodec` (the codec a header names) and `Packer`: compresses a frame body, decompresses one into a bounded buffer. |
 | `fnf::directory` | `Directory` maps stream positions to frames, reads and verifies one slot, opens a file (`Complete`) or rebuilds from its frames (`Recoverable`). |
 | `reader::fnf_source` | Presents an `fnf` file to the BTI decoder as the partition stream. |
 

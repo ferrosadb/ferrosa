@@ -38,7 +38,11 @@ Cassandra ships an `sstablescrub --reinsert-overflowed-ttl` flag for (CASSANDRA-
 ## Implementation status (2026-12-12)
 
 Version 1 of the data file is built and can be selected. It is a **preview**: it implements
-the framing of this record and not yet the rest.
+the framing of this record and not yet the rest. It is swappable with BTI in the engine:
+`ferrosa/tests/fnf_end_to_end_process.rs` runs real node processes (one node with the table
+option and a local object store, one node whose default is `fnf`, and a three-node cluster)
+and requires an `fnf` table to answer every query as an identical BTI table does, across
+flush, deletes, restart and a switch back to BTI.
 
 | Part of this record | Status |
 |---|---|
@@ -47,12 +51,12 @@ the framing of this record and not yet the rest.
 | Body: a hand-rolled layout | **Not built.** A version 1 frame holds the partition's bytes in the BTI encoding. The partition index, row index, filter and statistics are those of a BTI table. |
 | Trie index inside the file | Not built. Version 1 keeps `Partitions.db` and `Rows.db` as separate components and adds a slot directory after the last frame (16 bytes per 32 KiB), which maps a position in the partition stream to a frame. |
 | Recovery of a file with no footer | The reader refuses such a file, so the engine excludes and re-fetches it. The frame walk that finds its whole partitions is built (`Directory::rebuild`); a salvage tool that uses it, and reading past damage in the middle of a file, are not. |
-| Compression | **Not built.** `fnf` files are stored uncompressed and the table's codec is ignored. |
+| Compression | Built. The table's codec (LZ4, Zstd) is applied to each frame body; the header names the codec and a frame that does not shrink is stored as written. |
 | Object-storage ranged reads, very large objects | Not built. An `fnf` generation is uploaded, evicted and rehydrated as a BTI generation is. |
 | Secondary index components and links | Not built. Existing sidecar indexes work unchanged. |
 | Encryption at rest | Not built. |
 | Integrity evidence | Not built. |
-| Cluster feature gate | **Not built.** Nothing stops a table selecting `fnf` while a node that cannot read it is in the cluster. |
+| Cluster feature gate | Built for the table option: `CREATE`/`ALTER` to `'fnf'` is refused unless every other node advertises the handshake capability `CAP_FNF_READ`; a node not yet heard from counts as one that does not. **Not gated:** the node default in the config file, and readers outside the cluster (an older binary reattached to the data, the remote index builder). |
 | Export to Cassandra | Works as described: switch the table to `'bti'` and compact. |
 
 The format version is 1 and may change. A later version that builds the hand-rolled body

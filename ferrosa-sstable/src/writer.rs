@@ -486,7 +486,7 @@ struct DataSink {
 }
 
 /// A framer for a new `fnf` data file with a fresh random file id.
-fn new_fnf_framer() -> Box<crate::fnf::framer::Framer> {
+fn new_fnf_framer(compression: Compression) -> Box<crate::fnf::framer::Framer> {
     let header = crate::fnf::header::Header {
         version: crate::fnf::VERSION,
         flags: 0,
@@ -496,32 +496,28 @@ fn new_fnf_framer() -> Box<crate::fnf::framer::Framer> {
     };
     let config = crate::fnf::framer::FramerConfig::default();
     // The default sizes are constants inside the framer's accepted range.
-    Box::new(crate::fnf::framer::Framer::new(&header, config).expect("default fnf framer config"))
+    Box::new(
+        crate::fnf::framer::Framer::with_compression(&header, config, compression)
+            .expect("default fnf framer config"),
+    )
 }
 
-/// The options a writer runs with. An `fnf` file is written without the BTI
-/// chunk compressor, so the table's codec is not applied; this is said once
-/// per process rather than once per file.
-fn effective_options(mut options: WriteOptions) -> WriteOptions {
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Splits a writer's options into the options the BTI machinery runs with
+/// and the codec an `fnf` file compresses its frame bodies with. An `fnf`
+/// file is not chunk-compressed and has no `CompressionInfo.db`: the table's
+/// codec is applied to each frame body instead.
+fn effective_options(mut options: WriteOptions) -> (WriteOptions, Compression) {
     if options.format != crate::fnf::SstableFormat::Fnf {
-        return options;
+        return (options, Compression::None);
     }
-    let requested = matches!(&options.compression, Some(c) if !matches!(c, Compression::None));
-    if requested && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(
-            "sstable_format 'fnf' does not compress data yet; the table's compression \
-             setting is not applied to fnf files"
-        );
-    }
-    options.compression = None;
-    options
+    let codec = options.compression.take().unwrap_or(Compression::None);
+    (options, codec)
 }
 
 impl DataSink {
-    fn memory(format: crate::fnf::SstableFormat) -> Self {
+    fn memory(format: crate::fnf::SstableFormat, fnf_codec: Compression) -> Self {
         Self {
-            fnf: (format == crate::fnf::SstableFormat::Fnf).then(new_fnf_framer),
+            fnf: (format == crate::fnf::SstableFormat::Fnf).then(|| new_fnf_framer(fnf_codec)),
             store: DataStore::Memory(Vec::new()),
         }
     }
@@ -574,10 +570,12 @@ impl DataSink {
         data_path: PathBuf,
         info_path: PathBuf,
         options: &WriteOptions,
+        fnf_codec: Compression,
         abort: Arc<dyn AbortSignal>,
     ) -> Result<Self> {
         Ok(Self {
-            fnf: (options.format == crate::fnf::SstableFormat::Fnf).then(new_fnf_framer),
+            fnf: (options.format == crate::fnf::SstableFormat::Fnf)
+                .then(|| new_fnf_framer(fnf_codec)),
             store: DataStore::Stream(Box::new(StreamSink::open(
                 data_path, info_path, options, abort,
             )?)),
@@ -1254,8 +1252,8 @@ pub struct SSTableWriter {
 impl SSTableWriter {
     /// Create a new SSTableWriter with the given options and serialization header.
     pub fn new(options: WriteOptions, header: SerializationHeader) -> Self {
-        let options = effective_options(options);
-        let data_buf = DataSink::memory(options.format);
+        let (options, fnf_codec) = effective_options(options);
+        let data_buf = DataSink::memory(options.format, fnf_codec);
         // Size the bloom filter for a reasonable default; we'll accept up to 10K keys.
         // This is a simplification — production would resize or use a builder pattern.
         let bloom = BloomFilter::new(10_000, options.bloom_fp_chance);
@@ -1337,7 +1335,7 @@ impl SSTableWriter {
         raw_data_path: PathBuf,
         abort: Arc<dyn AbortSignal>,
     ) -> Result<Self> {
-        let options = effective_options(options);
+        let (options, fnf_codec) = effective_options(options);
         let staging_dir = raw_data_path
             .parent()
             .map(Path::to_path_buf)
@@ -1348,6 +1346,7 @@ impl SSTableWriter {
             staging_dir.join("Data.db"),
             staging_dir.join("CompressionInfo.db"),
             &options,
+            fnf_codec,
             abort,
         )?;
         Ok(SSTableWriter {

@@ -2206,19 +2206,22 @@ files"). What that means for this crate:
   `Digest.crc32`, `CRC.db`, `TOC.txt`; no `CompressionInfo.db`). Upload,
   manifest, eviction, rehydration and digest checks treat it as any other
   generation.
-- `fnf` files are **not compressed**; the table's codec is ignored (warned
-  once per process).
-- `fnf` point reads do not take the inline read path (`engine/inline_read`);
-  they use the blocking read pool. Decoded slots are not in the resident
-  chunk cache.
+- The table's compression codec applies to `fnf` files (per frame). Decoded
+  slots live in the resident chunk cache and are warmed before a new
+  generation serves reads, so warm point reads complete inline
+  (`engine/inline_read`) as for BTI.
 - A cut or damaged `fnf` file is refused at open and handled as a cut BTI
-  file is (excluded at startup, quarantined, re-fetched by self-heal). The
-  storage suite was run once with `FERROSA_SSTABLE_FORMAT=fnf`: the only
-  failures were tests that assert BTI's own components, chunk residency,
-  the inline path, or the default.
-- There is **no cluster feature gate**. A build that predates `fnf` cannot
-  read these files. Every node, and every other reader of the bucket, must run
-  a build that reads `fnf` before a table selects it.
+  file is (excluded at startup, quarantined, re-fetched by self-heal).
+- **The whole storage suite passes with `FERROSA_SSTABLE_FORMAT=fnf`** (2,422
+  tests). Three test groups name `sstable_format = 'bti'` because they assert
+  BTI's own components, byte-for-byte reproducible files, or which pages a
+  BTI open leaves uncached.
+- The cluster feature gate is in the CQL layer: `CREATE`/`ALTER` to `'fnf'`
+  is refused unless every other node advertises `CAP_FNF_READ`. **The node
+  default is not gated**: set `[storage] sstable_format = "fnf"` only after
+  every node runs a build that reads `fnf`.
+
+End to end on real node processes: `ferrosa/tests/fnf_end_to_end_process.rs`.
 
 Tests: `engine::tests::an_fnf_table_flushes_compacts_restarts_and_reads_back`,
 `changing_a_table_between_bti_and_fnf_keeps_every_row`,
