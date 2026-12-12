@@ -560,7 +560,7 @@ mod tests {
     #[tokio::test]
     async fn transient_reconnecting_error_is_backed_off_before_openraft_error() {
         let start = tokio::time::Instant::now();
-        backoff_transient_raft_reconnect(&ferrosa_net::error::NetError::Reconnecting).await;
+        backoff_transient_raft_reconnect(&ferrosa_net::error::NetError::reconnecting()).await;
         assert!(
             start.elapsed() >= RAFT_RECONNECTING_ERROR_BACKOFF,
             "Reconnecting lanes must be delayed before returning Unreachable to OpenRaft"

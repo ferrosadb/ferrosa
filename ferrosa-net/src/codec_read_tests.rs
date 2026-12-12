@@ -76,7 +76,8 @@ impl Decoder for UnbufferedCodec {
             return Err(NetErrorKind::FrameTooLarge {
                 size: header.length,
                 max: self.max_frame_body_size,
-            });
+            }
+            .into());
         }
         let total = HEADER_SIZE + header.length as usize;
         if src.len() < total {

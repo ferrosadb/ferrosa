@@ -67,7 +67,8 @@ fn decode_reply(frame: &Frame, peer: std::net::SocketAddr) -> Result<Message> {
                 msg_type,
                 kind: reply.kind,
                 detail: reply.detail,
-            }),
+            }
+            .into()),
             Err(e) => {
                 tracing::error!(%peer, stream_id, ?msg_type, %e, "RPC error reply could not be decoded");
                 Err(NetError::Protocol(format!(

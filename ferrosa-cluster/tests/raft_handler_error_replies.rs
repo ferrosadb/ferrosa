@@ -185,7 +185,7 @@ fn check_remote_failure(
     want_type: MsgType,
     want_kind: RemoteFailureKind,
 ) -> Result<String, String> {
-    match result {
+    match result.as_ref().map_err(NetError::kind) {
         Err(NetErrorKind::RemoteHandlerFailed {
             msg_type,
             kind,

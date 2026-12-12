@@ -114,8 +114,8 @@ fn capnp_envelope_frames_use_explicit_header_version_and_reject_mismatch() {
     FrameHeader::new(MsgType::Ping, Lane::Raft, 9, 4).encode(&mut legacy);
     legacy.extend_from_slice(b"ping");
     assert!(matches!(
-        codec.decode(&mut legacy),
-        Err(ferrosa_net::error::NetError::Protocol(reason)) if reason.contains("legacy frame received on CapnProto envelope connection")
+        codec.decode(&mut legacy).as_ref().map_err(ferrosa_net::error::NetError::kind),
+        Err(ferrosa_net::error::NetErrorKind::Protocol(reason)) if reason.contains("legacy frame received on CapnProto envelope connection")
     ));
 }
 

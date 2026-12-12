@@ -156,7 +156,7 @@ async fn psk_mismatch_rejects_connection() {
     )
     .await;
     assert!(matches!(
-        result,
-        Err(ferrosa_net::error::NetError::HandshakeFailed(_))
+        result.as_ref().map_err(ferrosa_net::error::NetError::kind),
+        Err(ferrosa_net::error::NetErrorKind::HandshakeFailed(_))
     ));
 }

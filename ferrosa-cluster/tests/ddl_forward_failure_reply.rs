@@ -158,7 +158,7 @@ async fn a_forwarded_ddl_the_leader_cannot_commit_is_answered_with_its_failure_n
         ),
         Err(e) => e,
     };
-    match &err {
+    match err.kind() {
         NetErrorKind::RemoteHandlerFailed {
             msg_type,
             kind,
