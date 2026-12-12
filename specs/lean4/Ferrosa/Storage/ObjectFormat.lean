@@ -454,6 +454,7 @@ def flat : List (List Nat) → List Nat
 def reassemble (fs : List Frame) : Option (List Nat) :=
   if wellFormed 0 fs then some (rowsOf fs) else none
 
+/-- Every chain the writer produces passes the reader's check. -/
 theorem a_written_chain_is_well_formed :
     ∀ (cs : List (List Nat)) (n : Nat), cs ≠ [] → wellFormed n (mkChain n cs) = true := by
   intro cs
@@ -467,6 +468,7 @@ theorem a_written_chain_is_well_formed :
       have h := ih (n + 1) (by simp)
       simpa [mkChain, wellFormed] using h
 
+/-- A chain holds exactly the rows it was written from, in order. -/
 theorem a_chain_holds_the_rows_in_order :
     ∀ (cs : List (List Nat)) (n : Nat), rowsOf (mkChain n cs) = flat cs := by
   intro cs
