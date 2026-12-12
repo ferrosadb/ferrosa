@@ -50,13 +50,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: workspace-test-all-features-debug1
-          # Restore only. This job compiles a different graph from ci.yml's
-          # build-tests (ferrosa-loadgen is in it, and a second `-p
-          # ferrosa-storage` build), so a save here could win the shared key
-          # for a lockfile and leave every PR build restoring the wrong
-          # dependencies, which is what `integration` did until F3.
-          save-if: false
+          # Its own key. It restored the PR test shards' key, but those now
+          # build instrumented for coverage, and an instrumented cache is no
+          # use to this uninstrumented build. Scheduled runs are on main, so
+          # this saves; nothing else uses the key.
+          shared-key: nightly-fuzz-all-features-debug1
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
 
       - name: Free disk space
         # This job builds the whole workspace with --all-features in debug —

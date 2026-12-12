@@ -116,7 +116,7 @@ class NightlyRunsEveryIgnoredTest(unittest.TestCase):
         cls.pr_step = step(cls.ci, "Run ignored (cluster-gated) tests")
         cls.run_step = step(cls.nightly, "Run the ignored (cluster-gated) tests")
         cls.count_step = step(cls.nightly, "Fail if no slow or ignored tests were selected")
-        cls.pr_cmd = cargo_command(cls.pr_step)
+        cls.export_step = step(cls.ci, "Export the live-cluster test binaries this shard built")
         cls.run_cmd = cargo_command(cls.run_step)
         cls.count_cmd = cargo_command_containing(cls.count_step, "--ignored")
 
@@ -135,22 +135,25 @@ class NightlyRunsEveryIgnoredTest(unittest.TestCase):
         self.assertIn("--workspace", self.run_cmd)
         self.assertLessEqual(excluded_packages(self.run_cmd), WORKSPACE_EXCLUDES)
 
-    def test_pr_ci_targets_every_ignored_test_without_a_workspace_compile(self):
+    def test_pr_ci_targets_every_ignored_test_without_a_second_compile(self):
         # PR CI used to run `cargo test --workspace --all-features -- --ignored`,
-        # compiling all ~214 test binaries a second time to run ONE test. It
-        # now names the targets that hold ignored tests, so this must fail when
-        # a new `#[ignore]` appears in a target it does not name.
-        self.assertNotIn("--workspace", self.pr_cmd)
-        self.assertIn("--ignored", self.pr_cmd)
-        self.assertIn("--all-features", self.pr_cmd)
+        # compiling all ~214 test binaries a second time to run ONE test, and
+        # then `cargo test -p <package> --test <target>`, a second compile of
+        # one binary. Now the shard that builds each target (--all-features,
+        # scripts/ci/pr-test-suite.sh) exports it and the live-cluster job runs
+        # it, so this must fail when a new `#[ignore]` appears in a target
+        # neither the export nor the run names.
+        self.assertEqual(cargo_commands(self.pr_step), [], "the live-cluster job compiles nothing")
+        self.assertIn("--ignored", self.pr_step)
         targets = ignored_test_targets()
         self.assertTrue(targets, "no #[ignore]d test found; the premise is gone")
         for package, target in sorted(targets):
-            self.assertRegex(
-                self.pr_cmd, rf"-p {re.escape(package)}\b", f"PR CI does not build {package}"
+            self.assertIn(
+                f"{package}::{target}", self.export_step,
+                f"{package}/tests/{target}.rs holds an #[ignore]d test no shard exports",
             )
             self.assertRegex(
-                self.pr_cmd, rf"--test {re.escape(target)}\b",
+                self.pr_step, rf"live-cluster-bins/{re.escape(target)}\b",
                 f"{package}/tests/{target}.rs holds an #[ignore]d test PR CI does not run",
             )
 

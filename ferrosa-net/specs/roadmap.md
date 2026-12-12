@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-net
 doc: roadmap
-last_updated: 2026-09-09
+last_updated: 2026-12-11
 ---
 
 # ferrosa-net — Roadmap
@@ -12,6 +12,14 @@ this roadmap is gap- and risk-driven rather than scraped from the code.
 
 ## Recently addressed
 
+- **Send futures carried the dial path (2026-12-11, t_7cba4b23).** A future's
+  size is its largest await point, so `PeerManager::send` (5032 B) and
+  `ensure_peer` (3384 B) carried the peer dial and pool replacement inline,
+  and so did every replica read and write future that awaits them, though a
+  dial runs only on reconnect. Both cold paths are boxed: `send` 1760 B,
+  `ensure_peer` 216 B (`send_future_stays_small` in `peer.rs`). **Next:**
+  `send` is now mostly two by-value `Message`s (192 B each); the
+  `async_trait` RPC handler boxes twice per inbound RPC.
 - **Dead-client dispatch during reconnect (NET-11).** A dropped TCP connection
   now moves the lane to `Reconnecting` immediately, rejects new work
   transiently, and resumes `Connected` after a successful handshake. This is

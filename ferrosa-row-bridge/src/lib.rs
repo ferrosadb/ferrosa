@@ -139,82 +139,101 @@ impl std::error::Error for RowBridgeError {}
 ///
 /// The bridge knows the column and partition key; the caller knows the table
 /// and attaches it with [`RowDecodeError::in_table`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowDecodeError {
+///
+/// One pointer wide: the fields live behind a `Box`, so every per-row
+/// `Result<_, RowDecodeError>` on the read path stays small (it was 104 bytes
+/// inline). The `row_decode_error_is_small` test guards the size.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RowDecodeError(Box<RowDecodeErrorFields>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct RowDecodeErrorFields {
     table: Option<String>,
     column: String,
     partition_key: Vec<u8>,
     reason: String,
-    /// Boxed to keep `Result<_, RowDecodeError>` small (clippy `result_large_err`).
     jsonb: Option<Box<JsonbFault>>,
+}
+
+/// Prints as the struct did before its fields were boxed.
+impl std::fmt::Debug for RowDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowDecodeError")
+            .field("table", &self.0.table)
+            .field("column", &self.0.column)
+            .field("partition_key", &self.0.partition_key)
+            .field("reason", &self.0.reason)
+            .field("jsonb", &self.0.jsonb)
+            .finish()
+    }
 }
 
 impl RowDecodeError {
     /// Build an error for `column` in the partition identified by `partition_key`.
     pub fn new(column: impl Into<String>, partition_key: &[u8], reason: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(RowDecodeErrorFields {
             table: None,
             column: column.into(),
             partition_key: partition_key.to_vec(),
             reason: reason.into(),
             jsonb: None,
-        }
+        }))
     }
 
     /// Attach the typed jsonb fault behind this error (`None` leaves it unset).
     #[must_use]
     pub fn with_jsonb_fault(mut self, fault: Option<JsonbFault>) -> Self {
-        self.jsonb = fault.map(Box::new);
+        self.0.jsonb = fault.map(Box::new);
         self
     }
 
     /// The typed jsonb fault, when the failing cell was jsonb (T-151).
     pub fn jsonb_fault(&self) -> Option<&JsonbFault> {
-        self.jsonb.as_deref()
+        self.0.jsonb.as_deref()
     }
 
     /// Attach the table name (`keyspace.table`) if none is set yet. The
     /// innermost caller that knows the table wins.
     #[must_use]
     pub fn in_table(mut self, table: impl Into<String>) -> Self {
-        if self.table.is_none() {
-            self.table = Some(table.into());
+        if self.0.table.is_none() {
+            self.0.table = Some(table.into());
         }
         self
     }
 
     /// The table this error was raised in, if a caller attached it.
     pub fn table(&self) -> Option<&str> {
-        self.table.as_deref()
+        self.0.table.as_deref()
     }
 
     /// The column whose stored value could not be decoded.
     pub fn column(&self) -> &str {
-        &self.column
+        &self.0.column
     }
 
     /// Raw partition key bytes of the affected partition.
     pub fn partition_key(&self) -> &[u8] {
-        &self.partition_key
+        &self.0.partition_key
     }
 
     /// Why decoding failed.
     pub fn reason(&self) -> &str {
-        &self.reason
+        &self.0.reason
     }
 }
 
 impl std::fmt::Display for RowDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "corrupt cell")?;
-        if let Some(table) = &self.table {
+        if let Some(table) = &self.0.table {
             write!(f, " in table {table}")?;
         }
-        write!(f, ", column {}, partition key 0x", self.column)?;
-        for b in &self.partition_key {
+        write!(f, ", column {}, partition key 0x", self.0.column)?;
+        for b in &self.0.partition_key {
             write!(f, "{b:02x}")?;
         }
-        write!(f, ": {}", self.reason)
+        write!(f, ": {}", self.0.reason)
     }
 }
 
@@ -243,3 +262,34 @@ pub use collection::{
     assemble_collection, assemble_column_cells, build_collection_cells, corrupt_element_count,
     list_cell_path, timeuuid_time, AssembleError, CollectionOp, UnsupportedCollectionOp,
 };
+
+#[cfg(test)]
+mod row_decode_error_tests {
+    use super::RowDecodeError;
+
+    /// Size guard: every per-row decode returns `Result<_, RowDecodeError>`.
+    /// Keep the error one pointer wide.
+    #[test]
+    fn row_decode_error_is_small() {
+        assert_eq!(std::mem::size_of::<RowDecodeError>(), 8);
+        assert_eq!(std::mem::size_of::<Result<(), RowDecodeError>>(), 8);
+    }
+
+    /// Golden: Display and accessors read the same after the fields moved
+    /// behind a `Box`.
+    #[test]
+    fn display_and_accessors_golden() {
+        let err = RowDecodeError::new("v", &[0xab, 0x01], "truncated").in_table("ks.t");
+        assert_eq!(
+            err.to_string(),
+            "corrupt cell in table ks.t, column v, partition key 0xab01: truncated"
+        );
+        assert_eq!(err.table(), Some("ks.t"));
+        assert_eq!(err.column(), "v");
+        assert_eq!(err.partition_key(), &[0xab, 0x01]);
+        assert_eq!(err.reason(), "truncated");
+        assert!(err.jsonb_fault().is_none());
+        // The innermost table wins.
+        assert_eq!(err.in_table("other").table(), Some("ks.t"));
+    }
+}

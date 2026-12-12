@@ -26,6 +26,13 @@
 //! wrappers run against the live activation; the owned store's `RefCell` is
 //! borrowed only at the outermost call. See `with_store_ctx`.
 
+// `rquickjs::Error` is 72 bytes, above the workspace `large-error-threshold`
+// that keeps hot-path errors small. Every JS<->Rust bridge function here must
+// return `rquickjs::Result` (QuickJS's own callback contract), the type is
+// third-party, and this module runs only when a `CREATE FUNCTION ... LANGUAGE
+// assemblyscript` is compiled, never per request.
+#![allow(clippy::result_large_err)]
+
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;

@@ -87,36 +87,57 @@ class CoverageWorkflowTest(unittest.TestCase):
     def setUp(self):
         self.jobs = load_yaml(CI)["jobs"]
 
-    def test_shards_run_the_test_shards_selection_under_llvm_cov(self):
-        job = self.jobs["coverage-shard"]
-        self.assertEqual(job["strategy"]["matrix"]["shard"], [1, 2, 3])
-        self.assertIs(job["strategy"]["fail-fast"], False)
-        self.assertNotIn("needs", job, "coverage runs in parallel with the tests, not after them")
-        runs = "\n".join(s.get("run", "") for s in job["steps"])
-        self.assertIn("scripts/ci/pr-test-suite.sh cover-main ${{ matrix.shard }}", runs)
-        self.assertEqual(job["runs-on"], "ubuntu-24.04")
+    def test_the_test_shards_run_instrumented_so_tests_run_once(self):
+        # There is no second, instrumented copy of the shards: they compiled
+        # the selection again and ran every test a second time. The test
+        # shards build instrumented and export their coverage.
+        self.assertNotIn("coverage-shard", self.jobs)
+        job = self.jobs["test"]
+        steps = job["steps"]
+        runs = "\n".join(s.get("run", "") for s in steps)
+        self.assertIn("scripts/ci/pr-test-suite.sh report ${{ matrix.shard }} coverage-report/lcov-${{ matrix.shard }}.info", runs)
+        tools = next(s for s in steps if s.get("uses", "").startswith("taiki-e/install-action@"))
+        self.assertIn("cargo-llvm-cov", tools["with"]["tool"])
+        upload = [s for s in steps if s.get("with", {}).get("name") == "coverage-report-${{ matrix.shard }}"]
+        self.assertEqual(len(upload), 1)
 
-    def test_cover_main_is_run_main_instrumented(self):
+    def test_the_coverage_export_follows_every_instrumented_run(self):
+        # The lcov holds only the profiles written before the export, so it
+        # comes after the main run, the harnesses and the oracle.
+        runs = [s.get("run", "") for s in self.jobs["test"]["steps"]]
+
+        def at(command):
+            hits = [i for i, run in enumerate(runs) if f"pr-test-suite.sh {command} " in run]
+            self.assertEqual(len(hits), 1, command)
+            return hits[0]
+
+        for command in ("run-main", "run-harness", "run-oracle"):
+            self.assertLess(at(command), at("report"), command)
+
+    def test_the_report_command_takes_the_shard_then_the_output(self):
+        # Every command parses the shard first (it picks the shard's targets),
+        # so `report <N> <out>` leaves exactly one argument, the lcov path.
         text = SUITE.read_text()
-        run = text[text.index("  run-main)"):text.index("  list-harness)")]
-        cover = text[text.index("  cover-main)"):text.index("  *)")]
-        for part in ('"${SELECTION[@]}"', "--profile ci", '--partition "hash:$1/$SHARDS"',
-                     '-E "$MAIN_FILTER"', '-- "${SKIPS[@]}"'):
-            self.assertIn(part, run)
-            self.assertIn(part, cover)
-        self.assertIn("cargo llvm-cov nextest", cover)
-        self.assertIn("--lcov --output-path", cover)
+        report = text[text.index("  report)"):text.index("  *)")]
+        self.assertIn("[ $# -eq 1 ] || usage", report)
+        self.assertIn('--output-path "$1"', report)
+
+    def test_every_shard_command_builds_and_runs_instrumented(self):
+        text = SUITE.read_text()
+        self.assertIn('eval "$(cargo llvm-cov show-env --export-prefix)"', text)
+        self.assertLess(text.index("cargo llvm-cov show-env"), text.index("case \"$command\" in"))
+        report = text[text.index("  report)"):text.index("  *)")]
+        self.assertIn("cargo llvm-cov report --lcov --output-path", report)
+        self.assertNotIn("cover-main", text, "one instrumented run, not a second one")
 
     def test_the_gate_merges_every_shard_against_the_floor(self):
         job = self.jobs["coverage"]
-        self.assertEqual(job["needs"], "coverage-shard")
+        self.assertEqual(job["needs"], "test")
         self.assertEqual(job["if"], "always()")
         runs = "\n".join(s.get("run", "") for s in job["steps"])
         self.assertIn("scripts/ci/coverage-gate.py --floor scripts/ci/coverage-floor.json", runs)
         for n in (1, 2, 3):
             self.assertIn(f"coverage-report/lcov-{n}.info", runs)
-        guard = next(s for s in job["steps"] if s.get("name") == "Every coverage shard succeeded")
-        self.assertIn("needs.coverage-shard.result != 'success'", guard["if"])
 
     def test_the_old_required_check_carries_the_coverage_verdict(self):
         alias = self.jobs["test-coverage-required-check"]

@@ -45,7 +45,7 @@ rows are the source of truth on reboot.
 | `startup` | `DeploymentMode`, `validate_production_requirements`, `ProductionViolation` |
 | `convert` | `cql_to_marshal_type`, `TableMetadata → ferrosa_common::schema::TableSchema` |
 | `secrets` | `SecretsProvider` trait + `EnvSecretsProvider` |
-| `error` | `SchemaError` (`#[non_exhaustive]`), `Result` alias |
+| `error` | `SchemaError` (`#[non_exhaustive]`, 56 bytes: payloads above two `String`s boxed as `UdtField`, `JsonbInKeyInfo`, `JsonbNestingInfo`, `Box<Resource>`), `Result` alias |
 
 ## Data flow
 

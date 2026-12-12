@@ -110,6 +110,9 @@ impl Worker {
         })
     }
 
+    // The `Err` hands the caller's buffer back so it is reused, not dropped;
+    // it only fires when the prefetch worker is gone, never per block.
+    #[allow(clippy::result_large_err)]
     fn request(
         &self,
         pos: u64,

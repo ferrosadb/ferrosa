@@ -2399,6 +2399,7 @@ name = "ferrosa-cql"
 version = "0.40.6"
 dependencies = [
  "ahash 0.8.12",
+ "allocation-counter",
  "arc-swap",
  "async-trait",
  "bytes",

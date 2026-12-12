@@ -34,10 +34,17 @@ impl WritePath {
                     vec![row],
                     timestamp,
                 );
-                let res = coordinator
-                    .coordinate_write_with(&mutation, cl, strategy.replication_factor())
-                    .await
-                    .map_err(cluster_error_to_common);
+                // Boxed: the pair coordinator's future is several KiB, and an
+                // inline arm sizes this future for every mode, so each cluster
+                // write would copy that space too (t_7cba4b23;
+                // `write_path_futures_stay_small`). Pair mode pays one allocation.
+                let res = Box::pin(coordinator.coordinate_write_with(
+                    &mutation,
+                    cl,
+                    strategy.replication_factor(),
+                ))
+                .await
+                .map_err(cluster_error_to_common);
                 if res.is_ok() {
                     if let Some((bus, ev)) = committed_cdc_event(
                         coordinator.local_storage(),
