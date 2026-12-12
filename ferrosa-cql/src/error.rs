@@ -134,6 +134,28 @@ pub struct TransactionFenceClosedInfo {
     pub reason: String,
 }
 
+/// The payload of a [`CqlError`], for matching: `match err.kind() { .. }`.
+///
+/// Transitional: still the same type as `CqlError` until it is boxed.
+pub type CqlErrorKind = CqlError;
+
+impl CqlError {
+    /// The error's payload, for matching.
+    pub fn kind(&self) -> &CqlErrorKind {
+        self
+    }
+
+    /// Take the payload by value.
+    pub fn into_kind(self) -> CqlErrorKind {
+        self
+    }
+
+    /// [`CqlErrorKind::BadCredentials`].
+    pub fn bad_credentials() -> Self {
+        CqlErrorKind::BadCredentials
+    }
+}
+
 impl CqlError {
     /// Build a [`CqlError::DdlProposalNotAgreed`].
     pub fn ddl_proposal_not_agreed(
@@ -677,7 +699,7 @@ mod tests {
     fn error_code_values() {
         assert_eq!(CqlError::ServerError("".into()).error_code(), 0x0000);
         assert_eq!(CqlError::Protocol("".into()).error_code(), 0x000A);
-        assert_eq!(CqlError::BadCredentials.error_code(), 0x0100);
+        assert_eq!(CqlError::bad_credentials().error_code(), 0x0100);
         assert_eq!(
             CqlError::Unavailable {
                 consistency: ConsistencyLevel::Quorum,
@@ -899,7 +921,9 @@ mod tests {
         });
         let cql_error: CqlError = error.into();
         assert_eq!(cql_error.error_code(), 0x1001);
-        assert!(matches!(cql_error, CqlError::Overloaded(message) if message.contains("ks.tbl")));
+        assert!(
+            matches!(cql_error.kind(), crate::error::CqlErrorKind::Overloaded(message) if message.contains("ks.tbl"))
+        );
     }
 
     /// Hot-path size guard: every CQL request's `Result` carries a `CqlError`,

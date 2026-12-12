@@ -174,7 +174,7 @@ impl CqlClient {
         // If the server demanded auth and we have credentials, send an
         // AUTH_RESPONSE frame containing a SASL PLAIN payload.
         if !ready {
-            let (user, pass) = credentials.ok_or(CqlError::BadCredentials)?;
+            let (user, pass) = credentials.ok_or_else(CqlError::bad_credentials)?;
 
             let mut sasl = Vec::with_capacity(2 + user.len() + pass.len());
             sasl.push(0); // empty authzid
@@ -213,7 +213,7 @@ impl CqlClient {
                     if msg.to_lowercase().contains("credential")
                         || msg.to_lowercase().contains("auth")
                     {
-                        return Err(CqlError::BadCredentials);
+                        return Err(CqlError::bad_credentials());
                     }
                     return Err(CqlError::ServerError(msg));
                 }

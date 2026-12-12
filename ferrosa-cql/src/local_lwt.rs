@@ -276,7 +276,10 @@ mod tests {
             .err()
             .expect("conditional in a transaction must be rejected");
         assert!(
-            matches!(err, CqlError::ConditionalUnsupported { .. }),
+            matches!(
+                err.kind(),
+                crate::error::CqlErrorKind::ConditionalUnsupported { .. }
+            ),
             "got {err:?}"
         );
         assert_eq!(current_v(&state).await.as_deref(), Some("orig"));
@@ -295,7 +298,10 @@ mod tests {
         .await
         .expect_err("conditional batch must be rejected");
         assert!(
-            matches!(err, CqlError::ConditionalUnsupported { .. }),
+            matches!(
+                err.kind(),
+                crate::error::CqlErrorKind::ConditionalUnsupported { .. }
+            ),
             "got {err:?}"
         );
         assert_eq!(current_v(&state).await.as_deref(), Some("orig"));
@@ -318,7 +324,10 @@ mod tests {
         )
         .await
         .expect_err("conditional batch must be rejected");
-        assert!(matches!(err, CqlError::ConditionalUnsupported { .. }));
+        assert!(matches!(
+            err.kind(),
+            crate::error::CqlErrorKind::ConditionalUnsupported { .. }
+        ));
         assert_eq!(current_v(&state).await.as_deref(), Some("orig"));
     }
 

@@ -98,7 +98,7 @@ fn golden_string_variants() {
 
 #[test]
 fn golden_unit_and_small_variants() {
-    assert_body(&CqlError::BadCredentials, 0x0100, "bad credentials", &[]);
+    assert_body(&CqlError::bad_credentials(), 0x0100, "bad credentials", &[]);
 
     let mut id = [0u8; 16];
     for (i, b) in id.iter_mut().enumerate() {

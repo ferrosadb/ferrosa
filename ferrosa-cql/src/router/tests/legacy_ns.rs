@@ -131,7 +131,10 @@ async fn legacy_ns_using_timestamp_at_or_above_1e18_is_refused() {
         ] {
             let res = route(&state, &ctx, crate::parser::parse(&cql).unwrap()).await;
             assert!(
-                matches!(res, Err(CqlError::Invalid(_))),
+                matches!(
+                    res.as_ref().map_err(CqlError::kind),
+                    Err(crate::error::CqlErrorKind::Invalid(_))
+                ),
                 "[{cql}] must be an invalid request, got {:?}",
                 res.map(|_| ())
             );

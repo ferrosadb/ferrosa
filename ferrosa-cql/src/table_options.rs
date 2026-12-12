@@ -192,6 +192,8 @@ mod tests {
     #[test]
     fn a_malformed_map_entry_is_refused() {
         let err = TableOptionPatch::parse(&opts(&[("compression", "{'class'}")])).unwrap_err();
-        assert!(matches!(err, CqlError::Invalid(msg) if msg.contains("compression")));
+        assert!(
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(msg) if msg.contains("compression"))
+        );
     }
 }

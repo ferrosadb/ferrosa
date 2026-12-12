@@ -832,12 +832,12 @@ pub enum ForwardPageReply {
 
 impl ForwardPageReply {
     fn from_result(result: Result<(Vec<Row>, Option<CursorToken>), CqlError>) -> Self {
-        match result {
+        match result.map_err(CqlError::into_kind) {
             Ok((rows, next)) => Self::Page {
                 rows,
                 next_token: next.map(|t| t.encode()),
             },
-            Err(CqlError::Overloaded(message)) => Self::Refused {
+            Err(crate::error::CqlErrorKind::Overloaded(message)) => Self::Refused {
                 message,
                 overloaded: true,
             },
@@ -1058,8 +1058,8 @@ mod tests {
         let mut forged = bytes.clone();
         forged[10] ^= 1;
         assert!(matches!(
-            CursorToken::decode(&forged),
-            Err(CqlError::Protocol(m)) if m.contains("signature")
+            (CursorToken::decode(&forged)).as_ref().map_err(CqlError::kind),
+            Err(crate::error::CqlErrorKind::Protocol(m)) if m.contains("signature")
         ));
     }
 
@@ -1296,7 +1296,10 @@ mod tests {
         );
         let a = registry.admit().unwrap();
         let _b = registry.admit().unwrap();
-        assert!(matches!(registry.admit(), Err(CqlError::Overloaded(_))));
+        assert!(matches!(
+            registry.admit().as_ref().map_err(CqlError::kind),
+            Err(crate::error::CqlErrorKind::Overloaded(_))
+        ));
         assert_eq!(registry.stats().refused, 1);
         drop(a);
         assert!(registry.admit().is_ok());

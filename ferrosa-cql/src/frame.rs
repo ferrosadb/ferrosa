@@ -1624,8 +1624,8 @@ mod tests {
         let err = result.unwrap_err();
         assert!(
             matches!(
-                err,
-                CqlError::ProtocolVersionMismatch {
+                err.kind(),
+                crate::error::CqlErrorKind::ProtocolVersionMismatch {
                     requested: 6,
                     supported: 5
                 }

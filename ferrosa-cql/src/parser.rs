@@ -3872,7 +3872,7 @@ mod tests {
     fn parse_select_rejects_zero_limit_before_unbounded_routing() {
         let error = parse("SELECT * FROM t WHERE pk = 1 LIMIT 0").unwrap_err();
         assert!(
-            matches!(error, CqlError::SyntaxError(ref message) if message.contains("must be positive")),
+            matches!(error.kind(), crate::error::CqlErrorKind::SyntaxError(ref message) if message.contains("must be positive")),
             "zero LIMIT must fail loudly instead of aliasing the unbounded sentinel: {error:?}"
         );
     }
@@ -4912,8 +4912,8 @@ mod tests {
     fn parse_unsupported_returns_error() {
         // CREATE MATERIALIZED VIEW is not yet supported
         let err = parse("CREATE MATERIALIZED VIEW mv AS SELECT * FROM t").unwrap_err();
-        match err {
-            CqlError::SyntaxError(msg) => assert!(
+        match err.into_kind() {
+            crate::error::CqlErrorKind::SyntaxError(msg) => assert!(
                 msg.contains("not yet supported"),
                 "expected 'not yet supported' in error, got: {}",
                 msg
@@ -5018,10 +5018,16 @@ mod tests {
     #[test]
     fn parse_syntax_error() {
         let err = parse("SELECTT * FROM t").unwrap_err();
-        assert!(matches!(err, CqlError::SyntaxError(_)));
+        assert!(matches!(
+            err.kind(),
+            crate::error::CqlErrorKind::SyntaxError(_)
+        ));
 
         let err = parse("").unwrap_err();
-        assert!(matches!(err, CqlError::SyntaxError(_)));
+        assert!(matches!(
+            err.kind(),
+            crate::error::CqlErrorKind::SyntaxError(_)
+        ));
     }
 
     #[test]
@@ -5038,8 +5044,8 @@ mod tests {
         input.push_str(", PRIMARY KEY (v))");
 
         let err = parse(&input).unwrap_err();
-        match err {
-            CqlError::SyntaxError(msg) => assert!(
+        match err.into_kind() {
+            crate::error::CqlErrorKind::SyntaxError(msg) => assert!(
                 msg.contains("nesting depth"),
                 "expected 'nesting depth' in error, got: {}",
                 msg
@@ -6470,9 +6476,9 @@ mod aggregate_node_tests {
     }
 
     fn syntax_error(cql: &str) -> String {
-        match parse(cql) {
+        match (parse(cql)).map_err(CqlError::into_kind) {
             Ok(stmt) => panic!("{cql:?} must be rejected, parsed as {stmt:?}"),
-            Err(CqlError::SyntaxError(msg)) => msg,
+            Err(crate::error::CqlErrorKind::SyntaxError(msg)) => msg,
             Err(other) => panic!("{cql:?} must be a syntax error, got {other:?}"),
         }
     }

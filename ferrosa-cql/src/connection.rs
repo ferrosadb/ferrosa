@@ -1690,7 +1690,7 @@ async fn handle_auth_response(
     let mut cursor = &body[..];
     let payload_len = cursor.get_i32();
     if payload_len < 0 || cursor.remaining() < payload_len as usize {
-        let err = CqlError::BadCredentials;
+        let err = CqlError::bad_credentials();
         return increment_auth_attempts_and_reply(phase, err);
     }
 
@@ -1699,7 +1699,7 @@ async fn handle_auth_response(
     let (username, password) = match parse_sasl_plain(payload) {
         Ok(creds) => creds,
         Err(_) => {
-            let err = CqlError::BadCredentials;
+            let err = CqlError::bad_credentials();
             return increment_auth_attempts_and_reply(phase, err);
         }
     };
@@ -1721,7 +1721,7 @@ async fn handle_auth_response(
             HandleResult::Reply(Opcode::AuthSuccess, body)
         }
         Err(_) => {
-            let err = CqlError::BadCredentials;
+            let err = CqlError::bad_credentials();
             increment_auth_attempts_and_reply(phase, err)
         }
     }
@@ -3832,7 +3832,10 @@ mod tests {
         ] {
             let err = consensus_gate_error(false, opcode)
                 .unwrap_or_else(|| panic!("{opcode:?} must fail after consensus stops"));
-            assert!(matches!(err, CqlError::Overloaded(_)));
+            assert!(matches!(
+                err.kind(),
+                crate::error::CqlErrorKind::Overloaded(_)
+            ));
         }
 
         assert!(consensus_gate_error(false, Opcode::Options).is_none());
@@ -4580,7 +4583,7 @@ mod tests {
 
         let error = substitute_bound_values(&plan, &payload, 4).unwrap_err();
         assert!(
-            matches!(error, CqlError::Invalid(ref message) if message.contains("missing prepared SELECT LIMIT")),
+            matches!(error.kind(), crate::error::CqlErrorKind::Invalid(ref message) if message.contains("missing prepared SELECT LIMIT")),
             "missing LIMIT must fail before routing, got {error:?}"
         );
     }
@@ -4597,7 +4600,7 @@ mod tests {
 
         let error = substitute_bound_values(&plan, &payload, 4).unwrap_err();
         assert!(
-            matches!(error, CqlError::Invalid(ref message) if message.contains("must be an integer")),
+            matches!(error.kind(), crate::error::CqlErrorKind::Invalid(ref message) if message.contains("must be an integer")),
             "NULL LIMIT must fail before routing, got {error:?}"
         );
     }
@@ -4613,7 +4616,7 @@ mod tests {
 
         let error = substitute_bound_values(&plan, &payload, 4).unwrap_err();
         assert!(
-            matches!(error, CqlError::Invalid(ref message) if message.contains("must be positive")),
+            matches!(error.kind(), crate::error::CqlErrorKind::Invalid(ref message) if message.contains("must be positive")),
             "zero LIMIT must fail before routing, got {error:?}"
         );
     }
@@ -4628,7 +4631,7 @@ mod tests {
 
         let error = substitute_bound_values(&plan, &payload, 4).unwrap_err();
         assert!(
-            matches!(error, CqlError::Invalid(ref message) if message.contains("must be an integer")),
+            matches!(error.kind(), crate::error::CqlErrorKind::Invalid(ref message) if message.contains("must be an integer")),
             "malformed LIMIT must fail before routing, got {error:?}"
         );
     }
