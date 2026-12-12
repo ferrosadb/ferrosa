@@ -256,6 +256,322 @@ async fn verification_membership_late_initial_five_publish_complete_routing() {
     );
 }
 
+/// A slow disk must not cost a healthy leader its leadership.
+///
+/// Every raft log fsync and vote save on all three nodes takes 700 ms, while a
+/// writer keeps the log busy. The leader must keep its term and every node
+/// must keep seeing it: no `ForwardToLeader`, no leader change, and a
+/// leadership check (`is_leader`, one heartbeat round through the core to a
+/// quorum) answered within the election timeout. A node
+/// whose Raft core waits for its own fsync handles no heartbeat, vote or
+/// replication reply meanwhile, so a 700 ms fsync is enough to trip
+/// CheckQuorum (0.75 x 800 ms) and step the leader down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_slow_raft_fsync_does_not_cost_the_leader_its_leadership() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("openraft=info,ferrosa_cluster::raft=info")
+        .with_test_writer()
+        .try_init();
+    const FSYNC: Duration = Duration::from_millis(700);
+    const ELECTION_TIMEOUT_MAX_MS: u64 = 800;
+    const RUN: Duration = Duration::from_secs(6);
+    let mut nodes = Vec::new();
+    for id in 31..=33 {
+        nodes.push(Node::start_with(Uuid::from_u128(id), 3, true).await);
+    }
+    mesh(&nodes).await;
+    for n in &nodes {
+        n.transition((**n.controller.connected_peers.load()).clone());
+    }
+    assert!(wait_ready(&nodes, 3).await, "three nodes must be ready");
+    let raft0 = nodes[0].controller.raft().unwrap();
+    let leader_id = raft0.current_leader().await.unwrap();
+    let leader = nodes
+        .iter()
+        .find(|n| uuid_to_node_id(n.id) == leader_id)
+        .unwrap();
+    let raft = leader.controller.raft().unwrap();
+    let term = raft.metrics().borrow().current_term;
+    let info = leader
+        .controller
+        .token_ring()
+        .unwrap()
+        .get_node(leader_id)
+        .unwrap()
+        .clone();
+
+    for n in &nodes {
+        crate::raft::log_store::FsyncDelay::set(n._dir.path(), FSYNC);
+    }
+    let writer = {
+        let raft = raft.clone();
+        let schema = leader.controller.schema.clone();
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            let (mut ok, mut failed) = (0u32, Vec::new());
+            while start.elapsed() < RUN {
+                let cmd = crate::raft::RaftCommand {
+                    op: crate::raft::RaftOp::UpdateNodeInfo(info.clone()),
+                    schema_version: schema.snapshot().version,
+                };
+                // A write that never returns is a failure too, not a hang.
+                match tokio::time::timeout(Duration::from_secs(5), raft.client_write(cmd)).await {
+                    Ok(Ok(_)) => ok += 1,
+                    Ok(Err(e)) => failed.push(e.to_string()),
+                    Err(_) => failed.push("client_write did not return in 5 s".into()),
+                }
+            }
+            (ok, failed)
+        })
+    };
+    let start = tokio::time::Instant::now();
+    let mut worst_quorum_ack_ms = 0u64;
+    let mut worst_leader_check = Duration::ZERO;
+    let mut leader_check_errors = Vec::new();
+    let mut next_check = start;
+    let mut seen_leaders = std::collections::BTreeSet::new();
+    let mut seen_terms = std::collections::BTreeSet::new();
+    while start.elapsed() < RUN {
+        for n in &nodes {
+            let m = n.controller.raft().unwrap().metrics().borrow().clone();
+            seen_leaders.insert(m.current_leader);
+            seen_terms.insert(m.current_term);
+            if n.id == leader.id {
+                worst_quorum_ack_ms =
+                    worst_quorum_ack_ms.max(m.millis_since_quorum_ack.unwrap_or(u64::MAX));
+            }
+        }
+        if tokio::time::Instant::now() >= next_check {
+            let t = tokio::time::Instant::now();
+            match tokio::time::timeout(Duration::from_secs(5), raft.is_leader()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => leader_check_errors.push(e.to_string()),
+                Err(_) => leader_check_errors.push("is_leader did not return in 5 s".into()),
+            }
+            worst_leader_check = worst_leader_check.max(t.elapsed());
+            next_check = tokio::time::Instant::now() + Duration::from_millis(100);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (ok, failed) = writer.await.unwrap();
+    for n in &nodes {
+        crate::raft::log_store::FsyncDelay::set(n._dir.path(), Duration::ZERO);
+    }
+    for node in &nodes {
+        tokio::time::timeout(Duration::from_secs(10), node.controller.shutdown())
+            .await
+            .expect("controller shutdown hung");
+        node.server.shutdown(Duration::from_millis(50)).await;
+    }
+    println!(
+        "fsync {FSYNC:?}: writes ok {ok}, failed {}, leaders seen {seen_leaders:?}, terms seen {seen_terms:?}, worst leader quorum-ack age {worst_quorum_ack_ms} ms, worst leadership check {worst_leader_check:?}, leadership check errors {}",
+        failed.len(),
+        leader_check_errors.len()
+    );
+    assert!(
+        leader_check_errors.is_empty(),
+        "the leader could not confirm its leadership under a slow fsync: {leader_check_errors:?}"
+    );
+    assert!(
+        worst_leader_check < Duration::from_millis(ELECTION_TIMEOUT_MAX_MS),
+        "a leadership check took {worst_leader_check:?}, beyond the {ELECTION_TIMEOUT_MAX_MS} ms election timeout"
+    );
+    assert!(failed.is_empty(), "writes failed under a slow fsync: {failed:?}");
+    assert_eq!(
+        seen_leaders,
+        std::collections::BTreeSet::from([Some(leader_id)]),
+        "the leader changed or a node lost it under a slow fsync"
+    );
+    assert_eq!(seen_terms, std::collections::BTreeSet::from([term]));
+    assert!(
+        worst_quorum_ack_ms < ELECTION_TIMEOUT_MAX_MS,
+        "leader quorum contact went {worst_quorum_ack_ms} ms stale (election timeout {ELECTION_TIMEOUT_MAX_MS} ms)"
+    );
+    assert!(ok > 0, "no write completed in {RUN:?}");
+}
+
+/// What a leader loss on a slow disk looked like from the two survivors.
+struct SlowVoteElection {
+    worst_probe: Duration,
+    probe_errors: Vec<String>,
+    elections_called: u32,
+    old_term: u64,
+    survivor_ids: Vec<u64>,
+    /// `(current_leader, current_term)` per survivor when the run ended.
+    ends: Vec<(Option<u64>, u64)>,
+}
+
+impl SlowVoteElection {
+    /// Did both survivors end following the same survivor, in a new term?
+    fn settled(&self) -> bool {
+        let leader = self.ends[0].0;
+        leader.is_some_and(|l| self.survivor_ids.contains(&l))
+            && self.ends.iter().all(|e| e.0 == leader && e.1 > self.old_term)
+    }
+}
+
+/// Start three nodes (ids `first..first+3`), stop the leader, give the two
+/// survivors a `fsync` delay on every raft flush and vote save, call an
+/// election from one survivor, and for `run` probe each survivor's Raft core
+/// (`with_raft_state` runs inside the core loop).
+///
+/// The followers would wait out their own election timers (and the
+/// election-storm guard), so the election is called from one survivor, again
+/// each second while the term has not moved. It is spawned, so a core stuck
+/// on a save cannot stall the probe loop.
+async fn slow_vote_election(first: u128, fsync: Duration, run: Duration) -> SlowVoteElection {
+    let mut nodes = Vec::new();
+    for id in first..first + 3 {
+        nodes.push(Node::start_with(Uuid::from_u128(id), 3, true).await);
+    }
+    mesh(&nodes).await;
+    for n in &nodes {
+        n.transition((**n.controller.connected_peers.load()).clone());
+    }
+    assert!(wait_ready(&nodes, 3).await, "three nodes must be ready");
+    let leader_id = nodes[0].controller.raft().unwrap().current_leader().await.unwrap();
+    let old_term = nodes[0].controller.raft().unwrap().metrics().borrow().current_term;
+    let (gone, survivors): (Vec<Node>, Vec<Node>) = nodes
+        .into_iter()
+        .partition(|n| uuid_to_node_id(n.id) == leader_id);
+    assert_eq!((gone.len(), survivors.len()), (1, 2));
+
+    for n in &survivors {
+        crate::raft::log_store::FsyncDelay::set(n._dir.path(), fsync);
+    }
+    for n in &gone {
+        let raft = n.controller.raft().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), raft.shutdown())
+            .await
+            .expect("leader raft shutdown hung")
+            .expect("leader raft shutdown failed");
+        tokio::time::timeout(Duration::from_secs(10), n.controller.shutdown())
+            .await
+            .expect("leader shutdown hung");
+        n.server.shutdown(Duration::from_millis(50)).await;
+    }
+
+    let start = tokio::time::Instant::now();
+    let mut worst_probe = Duration::ZERO;
+    let mut probe_errors = Vec::new();
+    let mut elections_called = 0u32;
+    let mut next_elect = start;
+    while start.elapsed() < run {
+        let term_now = survivors[0].controller.raft().unwrap().metrics().borrow().current_term;
+        if term_now == old_term && tokio::time::Instant::now() >= next_elect {
+            let raft = survivors[0].controller.raft().unwrap();
+            tokio::spawn(async move {
+                if let Err(e) = raft.trigger().elect().await {
+                    tracing::warn!(error = %e, "trigger election failed");
+                }
+            });
+            elections_called += 1;
+            next_elect = tokio::time::Instant::now() + Duration::from_secs(1);
+        }
+        for n in &survivors {
+            let raft = n.controller.raft().unwrap();
+            let t = tokio::time::Instant::now();
+            match tokio::time::timeout(Duration::from_secs(5), raft.with_raft_state(|_| ())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => probe_errors.push(e.to_string()),
+                Err(_) => probe_errors.push("core probe did not return in 5 s".into()),
+            }
+            worst_probe = worst_probe.max(t.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ends: Vec<(Option<u64>, u64)> = survivors
+        .iter()
+        .map(|n| {
+            let m = n.controller.raft().unwrap().metrics().borrow().clone();
+            (m.current_leader, m.current_term)
+        })
+        .collect();
+    for n in &survivors {
+        crate::raft::log_store::FsyncDelay::set(n._dir.path(), Duration::ZERO);
+    }
+    for n in &survivors {
+        tokio::time::timeout(Duration::from_secs(10), n.controller.shutdown())
+            .await
+            .expect("controller shutdown hung");
+        n.server.shutdown(Duration::from_millis(50)).await;
+    }
+    let out = SlowVoteElection {
+        worst_probe,
+        probe_errors,
+        elections_called,
+        old_term,
+        survivor_ids: survivors.iter().map(|n| uuid_to_node_id(n.id)).collect(),
+        ends,
+    };
+    println!(
+        "vote fsync {fsync:?}: worst core probe {:?}, probe errors {}, elections called {}, old term {}, survivors end at {:?}",
+        out.worst_probe,
+        out.probe_errors.len(),
+        out.elections_called,
+        out.old_term,
+        out.ends
+    );
+    out
+}
+
+/// A slow vote save must not stall a node's Raft core.
+///
+/// The leader of three goes away and every fsync on the two survivors takes
+/// 700 ms, so the elections that follow save votes on a slow disk: each
+/// candidate's own vote, each grant, the new leader's vote on the follower.
+/// Throughout, each survivor's Raft core must keep serving its loop: a probe
+/// that runs inside the core must return well inside the 700 ms a save takes.
+/// A core that waits for its own vote save handles nothing else meanwhile;
+/// before the fix, probes here waited out their 5 s timeout and the elections
+/// queued up behind the saves (terms 2, 3, 4 with nothing answered).
+///
+/// This test does NOT assert that a leader is elected. Raft sends a grant
+/// only once the voter's vote is on disk, and the candidate waits for a grant
+/// for `election_timeout_min` (400 ms in this harness), shorter than a 700 ms
+/// save, so at this fsync no election can complete however the core is
+/// built. That is this harness's timing envelope (production runs 3000 ms),
+/// pinned by `an_election_completes_when_the_vote_save_fits_the_vote_deadline`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_slow_vote_save_does_not_stall_the_raft_core() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("openraft=info,ferrosa_cluster::raft=info")
+        .with_test_writer()
+        .try_init();
+    // Well under one 700 ms save, well above a core turn on a loaded runner.
+    const CORE_PROBE_BOUND: Duration = Duration::from_millis(300);
+    let r = slow_vote_election(41, Duration::from_millis(700), Duration::from_secs(6)).await;
+    assert!(r.probe_errors.is_empty(), "core probes failed: {:?}", r.probe_errors);
+    assert!(
+        r.worst_probe < CORE_PROBE_BOUND,
+        "a Raft core went {:?} without serving its loop while a vote was saved (bound {CORE_PROBE_BOUND:?})",
+        r.worst_probe
+    );
+    assert!(
+        r.ends.iter().all(|e| e.1 > r.old_term),
+        "no election ran, so no vote was saved under test: {:?}",
+        r.ends
+    );
+}
+
+/// With every vote save slow but inside the vote deadline, the survivors of
+/// a leader loss elect a new leader and both follow it.
+///
+/// Guards the off-loop vote save: replies held until the vote is durable must
+/// still be sent, and the election timer, which now runs from when the vote
+/// is durable, must still let an election finish. A 250 ms save fits inside
+/// the 400 ms a candidate waits for a grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_election_completes_when_the_vote_save_fits_the_vote_deadline() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("openraft=info,ferrosa_cluster::raft=info")
+        .with_test_writer()
+        .try_init();
+    let r = slow_vote_election(51, Duration::from_millis(250), Duration::from_secs(6)).await;
+    assert!(r.probe_errors.is_empty(), "core probes failed: {:?}", r.probe_errors);
+    assert!(r.settled(), "the survivors did not settle on one new leader: {:?}", r.ends);
+}
+
 async fn mesh(nodes: &[Node]) {
     for source in nodes {
         let mut peers = Vec::new();

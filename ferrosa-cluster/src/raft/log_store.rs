@@ -22,7 +22,7 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use openraft::storage::LogFlushed;
+use openraft::storage::{LogFlushed, VoteFlushed};
 use openraft::{
     AnyError, Entry, LogId, LogState, RaftLogReader, StorageError, StorageIOError, Vote,
 };
@@ -295,6 +295,55 @@ pub struct SledLogStore {
     recovery_admission: std::sync::Arc<super::quarantine::RecoveryAdmission>,
     /// Makes appends durable off the Raft core loop; see [`GroupFlusher`].
     flusher: GroupFlusher,
+    fsync_delay: FsyncDelay,
+}
+
+/// Test-only fsync delay. Every raft log store whose path lies under a
+/// registered root sleeps for the registered time after each real flush, so a
+/// test can make one cluster's disk slow without touching other tests in the
+/// same process. Compiled to nothing outside tests.
+#[derive(Clone, Default)]
+pub(crate) struct FsyncDelay {
+    #[cfg(test)]
+    path: std::path::PathBuf,
+}
+
+#[cfg(test)]
+static FSYNC_DELAYS: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Duration)>> =
+    std::sync::Mutex::new(Vec::new());
+
+impl FsyncDelay {
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn for_path(path: &Path) -> Self {
+        Self {
+            #[cfg(test)]
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// Delay every fsync of a log store under `root` by `delay`.
+    #[cfg(test)]
+    pub(crate) fn set(root: &Path, delay: std::time::Duration) {
+        let mut delays = FSYNC_DELAYS.lock().expect("fsync delay registry poisoned");
+        delays.retain(|(r, _)| r != root);
+        delays.push((root.to_path_buf(), delay));
+    }
+
+    /// Sleep for this store's registered delay, if any.
+    fn apply(&self) {
+        #[cfg(test)]
+        {
+            let delay = FSYNC_DELAYS
+                .lock()
+                .expect("fsync delay registry poisoned")
+                .iter()
+                .find(|(root, _)| self.path.starts_with(root))
+                .map(|(_, d)| *d);
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
+        }
+    }
 }
 
 /// One append waiting for the fsync that makes it durable. It carries its own
@@ -327,16 +376,16 @@ impl GroupFlusher {
     /// thread, which waits (never the async runtime) when this is full.
     const QUEUE: usize = 4096;
 
-    fn spawn() -> std::io::Result<Self> {
+    fn spawn(delay: FsyncDelay) -> std::io::Result<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel(Self::QUEUE);
         std::thread::Builder::new()
             .name("raft-log-flush".into())
-            .spawn(move || Self::run(&rx))?;
+            .spawn(move || Self::run(&rx, &delay))?;
         Ok(Self { tx })
     }
 
     /// Exits when every store handle (and so every sender) is gone.
-    fn run(rx: &std::sync::mpsc::Receiver<FlushRequest>) {
+    fn run(rx: &std::sync::mpsc::Receiver<FlushRequest>, delay: &FsyncDelay) {
         let mut failing = false;
         while let Ok(first) = rx.recv() {
             // Take what is queued now, at most one queue's worth so a steady
@@ -351,6 +400,7 @@ impl GroupFlusher {
                 }
             }
             let flushed = group[0].db.flush();
+            delay.apply();
             // Report edges, not every failed group.
             match (&flushed, failing) {
                 (Err(error), false) => {
@@ -658,7 +708,8 @@ impl SledLogStore {
             meta,
             durable_applied: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             recovery_admission: std::sync::Arc::new(super::quarantine::RecoveryAdmission::new()),
-            flusher: GroupFlusher::spawn().map_err(sled::Error::Io)?,
+            flusher: GroupFlusher::spawn(FsyncDelay::for_path(path)).map_err(sled::Error::Io)?,
+            fsync_delay: FsyncDelay::for_path(path),
         })
     }
 
@@ -1480,11 +1531,13 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
             durable_applied: self.durable_applied.clone(),
             recovery_admission: std::sync::Arc::clone(&self.recovery_admission),
             flusher: self.flusher.clone(),
+            fsync_delay: self.fsync_delay.clone(),
         }
     }
 
     async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StorageError<u64>> {
         let meta = self.meta.clone();
+        let fsync_delay = self.fsync_delay.clone();
         let bytes =
             bincode::serialize(vote).map_err(|e| StorageIOError::write_vote(to_any_error(e)))?;
         ferrosa_net::task_pool::TaskPool::current("raft-log-store")
@@ -1493,6 +1546,50 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
                     .map_err(|e| Box::new(StorageIOError::write_vote(to_any_error(e))))?;
                 meta.flush()
                     .map_err(|e| Box::new(StorageIOError::write_vote(to_any_error(e))))?;
+                fsync_delay.apply();
+                Ok(())
+            })
+            .await
+            .await
+            .map_err(|e| StorageIOError::write_vote(to_any_error(e)))?
+            .map_err(|e| *e)?;
+        Ok(())
+    }
+
+    /// Stage the vote, then let the group flusher report it durable, so the
+    /// Raft core keeps serving its loop while the disk works. openraft holds
+    /// every reply, and does not count this node's own vote, until `callback`
+    /// reports `Ok`. The flusher flushes the whole database in submission
+    /// order, so the vote reaches disk no later than any log append queued
+    /// after it. Every error path still fires `callback`, with `Err`.
+    async fn save_vote_flushed(
+        &mut self,
+        vote: &Vote<u64>,
+        callback: VoteFlushed<FerrosRaftConfig>,
+    ) -> Result<(), StorageError<u64>> {
+        let bytes = match bincode::serialize(vote) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                callback.vote_io_completed(Err(std::io::Error::other(format!(
+                    "vote encode failed: {e}"
+                ))));
+                return Err(StorageIOError::write_vote(to_any_error(e)).into());
+            }
+        };
+        let meta = self.meta.clone();
+        let db = self.db.clone();
+        let flusher = self.flusher.clone();
+        // A panic here drops `callback`, which openraft sees as a failed
+        // save, never as success.
+        ferrosa_net::task_pool::TaskPool::current("raft-log-store")
+            .spawn_blocking(move || -> Result<(), Box<StorageIOError<u64>>> {
+                if let Err(e) = meta.insert(META_VOTE, bytes) {
+                    callback.vote_io_completed(Err(std::io::Error::other(format!(
+                        "vote save failed: {e}"
+                    ))));
+                    return Err(Box::new(StorageIOError::write_vote(to_any_error(e))));
+                }
+                flusher.submit(db, Box::new(move |result| callback.vote_io_completed(result)));
                 Ok(())
             })
             .await

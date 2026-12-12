@@ -495,7 +495,12 @@ build; the codec's own cost is its delta against `none`.
   is seeded, and `main` refuses to start (exit 65). Seed roles it creates are
   persisted to `system_auth.roles` immediately (CL-89, t_95557f4c).
 - `SledLogStore` — sled-backed log + meta trees, legacy-format migration, log
-  inspection/reset tooling. An open retries a transient directory lock under
+  inspection/reset tooling. Log appends AND vote saves (`save_vote_flushed`)
+  report durability through one group-flush thread (`raft-log-flush`), never on
+  the Raft core loop; the openraft fork holds replies until what they claim is
+  on disk (CL-95). A vote fsync longer than `raft_election_timeout_min_ms`
+  fails every election, so keep that timeout well above the disk's worst
+  fsync. An open retries a transient directory lock under
   `LockRetryPolicy::DEFAULT` (main's 10 attempts, 50 ms apart, about 490 ms) —
   deliberately short, because a longer wait misses the Raft leader window
   (CL-Tsledrevert). That budget is exhausted by an IN-PROCESS double-open —
