@@ -2,7 +2,8 @@ name: Nightly Multi-DC Jepsen Tier
 
 # Sprint 7 W7.11. Brings up the T3 (3+3 dual-DC) topology and runs
 # the bank workload at QUORUM under `dc-partition + dc-slow` for
-# 1 hour. Failure files a GitHub issue tagged sprint-7.
+# 1 hour. A scheduled failure is filed by the `alert` job
+# (scheduled-failure-alert.yml), with the driver and tier logs quoted.
 #
 # 12-factor build/release/run separation: NOTHING is compiled in the job that
 # runs Docker.
@@ -23,9 +24,9 @@ env:
   RUST_BACKTRACE: 1
   CARGO_INCREMENTAL: "0"
 
+# `issues: write` belongs to the `alert` job alone (scheduled-failure-alert.yml).
 permissions:
   contents: read
-  issues: write
 
 jobs:
   # ── Build phase: compile the jepsen driver ONCE (no Docker here) ─────────
@@ -321,29 +322,6 @@ jobs:
           docker compose -f ferrosa-jepsen/tests/docker/jepsen-cluster-t3.yml \
             down -v || true
 
-      - name: File issue on failure
-        if: failure()
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const fs = require('fs');
-            let body = '## Nightly tier-multi-dc Jepsen run failed\n\n';
-            for (const f of ['driver/tier-config.log', 'tier-multi-dc.log']) {
-              if (fs.existsSync(f)) {
-                const txt = fs.readFileSync(f, 'utf8').slice(-3000);
-                body += '### ' + f + '\n```\n' + txt + '\n```\n';
-              }
-            }
-            body += '\n[Workflow run](' + context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ')\n';
-            await github.rest.issues.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              title: 'Nightly tier-multi-dc Jepsen failed (' + new Date().toISOString().slice(0, 10) + ')',
-              body,
-              labels: ['bug', 'testing', 'sprint-7']
-            });
-
   # A failed or cancelled scheduled run opens (or comments on) this workflow's
   # `scheduled-failure` issue. See scheduled-failure-alert.yml.
   alert:
@@ -355,3 +333,7 @@ jobs:
     uses: ./.github/workflows/scheduled-failure-alert.yml
     with:
       needs-json: ${{ toJSON(needs) }}
+      labels: bug,testing
+      log-artifact: tier-multi-dc-logs
+      log-files: driver/tier-config.log tier-multi-dc.log
+      details: The nightly tier-multi-dc Jepsen run (bank workload at QUORUM under dc-partition + dc-slow) failed.

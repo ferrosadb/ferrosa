@@ -482,9 +482,10 @@ jobs:
   # says its third passed; this says the thirds are the whole: every test of
   # the unpartitioned selection ran in exactly one shard, and nothing else ran.
   tests:
-    # Was "Test + Coverage" (it never computed coverage). The old name still
-    # reports through `test-coverage-required-check` below until the ruleset
-    # requires this one.
+    # Was "Test + Coverage", which computed no coverage after 2026-04-03
+    # (6358cf912 removed the non-gating "Coverage Report" job). Coverage is now
+    # the `Coverage` job below. The old name reports both through
+    # `test-coverage-required-check` until the ruleset requires the new names.
     name: Tests
     needs: test
     if: always()
@@ -511,12 +512,101 @@ jobs:
             --expected shard-report/expected-harness.json \
             --junit shard-report/junit-harness.xml
 
-  # The required check "Test + Coverage" was renamed "Tests" (D13). Until the
-  # ruleset requires the new name, this reports the old one with the same
-  # verdict. Remove it once the ruleset swap is done.
+  # Line coverage of the PR selection, in parallel with the test shards. Each
+  # shard runs the same third as `Tests (shard N/3)`, instrumented by
+  # cargo-llvm-cov, and uploads lcov; `Coverage` merges the three and fails the
+  # PR below the floor in scripts/ci/coverage-floor.json. The real-process
+  # harnesses are not covered (they measure separate node processes).
+  coverage-shard:
+    name: Coverage (shard ${{ matrix.shard }}/3)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "1"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space (in the background)
+        # The same reclaim as the test shards; the instrumented build is larger.
+        run: |
+          df -h /
+          nohup bash -c 'set -e
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+              /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost /usr/share/swift
+            sudo docker system prune -af >/dev/null
+            echo reclaimed' > /tmp/disk-reclaim.log 2>&1 &
+          echo $! > /tmp/disk-reclaim.pid
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
+        with:
+          components: llvm-tools-preview
+      - name: Install capnproto
+        run: sudo apt-get update && sudo apt-get install -y capnproto libunwind-dev
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: false
+          # Instrumented artifacts differ from the test shards', so their own
+          # key, saved by shard 1 on main only (one saver per key).
+          shared-key: workspace-coverage-all-features-debug1
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' && matrix.shard == 1 }}
+      - name: Install cargo-nextest and cargo-llvm-cov
+        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        with:
+          tool: nextest,cargo-llvm-cov
+      - name: Build AssemblyScript UDF toolchain bundle
+        run: bash ferrosa-udf/examples/asc-poc/build-bundle.sh /tmp/asc-host/asc-bundle.mjs
+      - name: Run the shard under llvm-cov
+        env:
+          FERROSA_ASC_BUNDLE: /tmp/asc-host/asc-bundle.mjs
+        run: |
+          mkdir -p coverage-report
+          scripts/ci/pr-test-suite.sh cover-main ${{ matrix.shard }} coverage-report/lcov-${{ matrix.shard }}.info
+      - name: Report the disk reclaim
+        if: always()
+        run: |
+          pid=$(cat /tmp/disk-reclaim.pid)
+          while kill -0 "$pid" 2>/dev/null; do sleep 2; done
+          cat /tmp/disk-reclaim.log
+          df -h /
+          grep -qx reclaimed /tmp/disk-reclaim.log || { echo "::error::the background disk reclaim failed"; exit 1; }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-report-${{ matrix.shard }}
+          path: coverage-report/
+          retention-days: 14
+          if-no-files-found: error
+
+  coverage:
+    name: Coverage
+    needs: coverage-shard
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every coverage shard succeeded
+        if: needs.coverage-shard.result != 'success'
+        run: |
+          echo "::error::a coverage shard did not succeed (result: ${{ needs.coverage-shard.result }})"
+          exit 1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          pattern: coverage-report-*
+          path: coverage-report
+          merge-multiple: true
+      - name: Line coverage is at or above the floor
+        run: |
+          python3 scripts/ci/coverage-gate.py --floor scripts/ci/coverage-floor.json \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            coverage-report/lcov-1.info coverage-report/lcov-2.info coverage-report/lcov-3.info
+
+  # The required check "Test + Coverage" was split into "Tests" and "Coverage"
+  # (D13). Until the ruleset requires the new names, this reports the old one
+  # and passes only if both pass. Remove it once the ruleset swap is done.
   test-coverage-required-check:
     name: Test + Coverage
-    needs: [tests]
+    needs: [tests, coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

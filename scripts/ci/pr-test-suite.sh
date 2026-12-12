@@ -6,6 +6,7 @@
 #   run-main <N>             run shard N of 3 of that selection
 #   list-harness <out.json>  shard 1: the real-process harnesses
 #   run-harness              shard 1: run them, alone on the machine
+#   cover-main <N> <out>     `Coverage (shard N/3)`: shard N under llvm-cov, lcov to <out>
 #
 # Each shard compiles the selection itself (the dependency cache makes that
 # mostly a link) and runs its third. Building once and shipping a nextest
@@ -171,7 +172,7 @@ SKIPS=(
 HARNESS_FILTER='package(ferrosa) and (binary(commit_guarantee_replica_process) or binary(data_center_process) or binary(data_dir_lock_process) or binary(drop_table_replica_process) or binary(formation_late_node_first_ddl_process) or binary(jsonb_first_class_cluster_process) or binary(pg_advisory_cluster_process) or binary(pg_public_keyspace_rf_process) or binary(pg_select_cluster_read_process) or binary(pg_txn_value_process) or binary(raft_repair_process) or binary(role_replay_failure_process) or binary(sentry_dsn_startup_process))'
 
 usage() {
-  sed -n '2,9p' "$0" >&2
+  sed -n '2,10p' "$0" >&2
   exit 2
 }
 
@@ -194,6 +195,15 @@ case "$command" in
   run-harness)
     [ $# -eq 0 ] || usage
     cargo nextest run "${SELECTION[@]}" --profile ci-harness -E "$HARNESS_FILTER"
+    ;;
+  cover-main)
+    # The same shard of the same selection as run-main, instrumented. The
+    # `Coverage` job merges the three lcov files and applies the floor
+    # (scripts/ci/coverage-gate.py). The harnesses are not covered: they
+    # measure separate node processes, not the test binary.
+    [ $# -eq 2 ] && [ "$1" -ge 1 ] && [ "$1" -le "$SHARDS" ] || usage
+    cargo llvm-cov nextest "${SELECTION[@]}" --profile ci --partition "hash:$1/$SHARDS" \
+      -E "$MAIN_FILTER" --lcov --output-path "$2" -- "${SKIPS[@]}"
     ;;
   *)
     usage

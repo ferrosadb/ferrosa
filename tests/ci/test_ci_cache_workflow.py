@@ -56,6 +56,8 @@ SCRIPT_COMPILES = {
     ("install-smoke.yml", "memory-smoke"): "workspaces: ferrosa-memory -> target",
     # scripts/ci/pr-test-suite.sh: `cargo nextest list|run` of SELECTION.
     ("ci.yml", "test"): "shared-key: workspace-test-all-features-debug1",
+    # scripts/ci/pr-test-suite.sh cover-main: `cargo llvm-cov nextest` of SELECTION.
+    ("ci.yml", "coverage-shard"): "shared-key: workspace-coverage-all-features-debug1",
 }
 
 CARGO_COMPILE = re.compile(
