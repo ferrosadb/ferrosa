@@ -1430,6 +1430,55 @@ fn detect_cyclic_pattern(
 }
 
 /// Plan a MATCH statement: find anchor and build hops.
+/// Whether `pattern` is a node whose variable resolved to a table.
+fn is_bound_node(
+    pattern: &Pattern,
+    bindings: &std::collections::HashMap<String, ResolvedTable>,
+) -> bool {
+    matches!(pattern, Pattern::Node { var: Some(var), .. } if bindings.contains_key(var))
+}
+
+/// A path is anchored on its first node. When that node has no table (`()` or
+/// an unlabelled `(a)`) but the last one does, as in `()-[:R]->(b:L {..})`,
+/// the same path read from its other end is anchored: reverse the elements and
+/// flip every relationship's direction (t_4620c815). `None` when the path is
+/// already anchored at its start or has no bound end to start from.
+fn reversed_toward_bound_end(
+    elements: &[&Pattern],
+    bindings: &std::collections::HashMap<String, ResolvedTable>,
+) -> Option<Vec<Pattern>> {
+    let (first, last) = (elements.first()?, elements.last()?);
+    let has_rel = elements.iter().any(|p| matches!(p, Pattern::Rel { .. }));
+    if !has_rel || is_bound_node(first, bindings) || !is_bound_node(last, bindings) {
+        return None;
+    }
+    let reversed = elements
+        .iter()
+        .rev()
+        .map(|pattern| match pattern {
+            Pattern::Rel {
+                var,
+                rel_type,
+                direction,
+                props,
+                length_range,
+            } => Pattern::Rel {
+                var: var.clone(),
+                rel_type: rel_type.clone(),
+                direction: match direction {
+                    Direction::Out => Direction::In,
+                    Direction::In => Direction::Out,
+                    Direction::Both => Direction::Both,
+                },
+                props: props.clone(),
+                length_range: *length_range,
+            },
+            other => (*other).clone(),
+        })
+        .collect();
+    Some(reversed)
+}
+
 fn plan_match(
     patterns: &[Pattern],
     bindings: &std::collections::HashMap<String, ResolvedTable>,
@@ -1445,6 +1494,11 @@ fn plan_match(
         }
     } else {
         patterns.iter().collect()
+    };
+    let reversed = reversed_toward_bound_end(&elements, bindings);
+    let elements: Vec<&Pattern> = match &reversed {
+        Some(reversed) => reversed.iter().collect(),
+        None => elements,
     };
 
     // Check for cyclic patterns suitable for WCO join before building Expand.

@@ -194,6 +194,7 @@ fn bench_edge_table(name: &str, label: &str) -> TableMetadata {
 
 /// One in-process node: storage, schema, graph engine and a Bolt listener.
 struct Node {
+    engine: Arc<GraphEngine>,
     schema: Arc<Schema>,
     storage: Arc<StorageEngine>,
     addr: std::net::SocketAddr,
@@ -239,7 +240,7 @@ impl Node {
         drop(listener);
         let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
         let server = tokio::spawn(start_bolt_server(
-            engine,
+            engine.clone(),
             schema.clone(),
             BoltConfig {
                 bind_addr: addr,
@@ -249,6 +250,7 @@ impl Node {
             shutdown_rx,
         ));
         Self {
+            engine,
             schema,
             storage,
             addr,
@@ -272,6 +274,25 @@ impl Node {
             self.storage
                 .register_table(table.to_storage_schema())
                 .unwrap_or_else(|e| panic!("storage registration for {}: {e}", table.name));
+        }
+    }
+
+    /// `n` BenchRow vertices `pk = 1..=n` and the chain `pk -[:NEXT]-> pk + 1`,
+    /// written through the engine with the forms that already work.
+    async fn seed_chain(&self, n: i64) {
+        for pk in 1..=n {
+            self.admin_query(&format!(
+                "CREATE (n:BenchRow {{pk: {pk}, bucket: {}, payload: 'x'}})",
+                pk % 10
+            ))
+            .await;
+        }
+        for pk in 1..n {
+            self.admin_query(&format!(
+                "MATCH (a:BenchRow {{pk: {pk}}}), (b:BenchRow {{pk: {}}}) MERGE (a)-[:NEXT]->(b)",
+                pk + 1
+            ))
+            .await;
         }
     }
 
@@ -299,6 +320,17 @@ impl Node {
             "Bolt HELLO with the admin credentials expected SUCCESS, got {reply:?}"
         );
         client
+    }
+
+    /// Run through the engine directly as a superuser, bypassing Bolt.
+    async fn admin_query(&self, query: &str) -> Vec<Vec<serde_json::Value>> {
+        use futures::StreamExt as _;
+        let (_, rows, _) = self
+            .engine
+            .execute_stream_with_params(query, KEYSPACE, &admin(), &HashMap::new())
+            .await
+            .unwrap_or_else(|e| panic!("admin query {query:?} failed: {e}"));
+        rows.map(|row| row.unwrap()).collect().await
     }
 
     async fn stop(mut self) {
@@ -449,6 +481,59 @@ async fn create_of_an_anonymous_labelled_node_writes_it() {
         .await;
     let count = client.ok("MATCH (n:BenchRow) RETURN count(n) AS c").await;
     assert_eq!(ints(&count), vec![2]);
+    node.stop().await;
+}
+
+// ── t_4620c815: relationship patterns that start from an anonymous node ──────
+
+/// `MATCH (:L {..})-[:R]->(m)` anchors on the anonymous node like the named form.
+#[tokio::test]
+async fn an_anonymous_labelled_anchor_expands_like_a_named_one() {
+    let node = Node::start().await;
+    node.declare_bench_schema();
+    node.seed_chain(3).await;
+    let mut client = node.client().await;
+    let named = client
+        .ok("MATCH (a:BenchRow {pk: 1})-[:NEXT]->(m) RETURN m.pk AS pk")
+        .await;
+    assert_eq!(ints(&named), vec![2], "positive control: the named form");
+    let anonymous = client
+        .ok("MATCH (:BenchRow {pk: 1})-[:NEXT]->(m) RETURN m.pk AS pk")
+        .await;
+    assert_eq!(ints(&anonymous), vec![2]);
+    let rels = client
+        .ok("MATCH (:BenchRow)-[r:NEXT]->() RETURN count(r) AS c")
+        .await;
+    assert_eq!(ints(&rels), vec![2], "two NEXT edges in a chain of three");
+    // Negative control: the end of the chain has no outgoing NEXT.
+    let none = client
+        .ok("MATCH (:BenchRow {pk: 3})-[:NEXT]->(m) RETURN m.pk AS pk")
+        .await;
+    assert!(none.is_empty(), "{none:?}");
+    node.stop().await;
+}
+
+/// `MATCH ()-[:R]->(b:L {..})` and `MATCH (a)-[:R]->(b:L {..})` start from an
+/// unlabelled node; the labelled end anchors the match.
+#[tokio::test]
+async fn an_unlabelled_first_node_matches_through_the_labelled_end() {
+    let node = Node::start().await;
+    node.declare_bench_schema();
+    node.seed_chain(3).await;
+    let mut client = node.client().await;
+    let anonymous = client
+        .ok("MATCH ()-[:NEXT]->(b:BenchRow {pk: 2}) RETURN b.pk AS pk")
+        .await;
+    assert_eq!(ints(&anonymous), vec![2]);
+    let named = client
+        .ok("MATCH (a)-[:NEXT]->(b:BenchRow {pk: 2}) RETURN a.pk AS pk")
+        .await;
+    assert_eq!(ints(&named), vec![1], "the unlabelled start binds to pk 1");
+    // Negative control: the head of the chain has no incoming NEXT.
+    let none = client
+        .ok("MATCH (a)-[:NEXT]->(b:BenchRow {pk: 1}) RETURN a.pk AS pk")
+        .await;
+    assert!(none.is_empty(), "{none:?}");
     node.stop().await;
 }
 

@@ -256,7 +256,9 @@ use those same stored endpoint keys.
 A query flows: **parse → bind params → validate + authorize → logical plan →
 physical plan → execute**. Right after parsing, every anonymous labelled node
 such as `(:L {k: 1})` gets an internal variable (`planner::anonymous`), so the
-planners resolve its table exactly as for `(n:L {k: 1})`. Every query in a keyspace that touches edges first
+planners resolve its table exactly as for `(n:L {k: 1})`. A path whose
+first node has no table but whose last one does (`()-[:R]->(b:L {k: 1})`) is
+planned from its last node, read in reverse. Every query in a keyspace that touches edges first
 awaits `GraphEngine::ensure_adjacency_ready`: once per process and keyspace it
 lazily creates `system_graph_<ks>.adjacency`, registers the
 `AdjacencyIndexObserver` and (if configured) starts the background
