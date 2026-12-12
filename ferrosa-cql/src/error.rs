@@ -16,6 +16,11 @@ pub enum CqlError {
     Protocol(String),
     /// 0x0100 — authentication rejected.
     BadCredentials,
+    /// 0x0100 — the login was not checked: the role is throttled after
+    /// repeated failures. Same code as `BadCredentials` (drivers treat it as
+    /// an authentication error), a different message, so "wrong password" and
+    /// "locked out" are not indistinguishable (DT-101).
+    AuthenticationThrottled,
     /// 0x1000 — not enough replicas.
     Unavailable {
         consistency: ConsistencyLevel,
@@ -115,7 +120,7 @@ impl CqlError {
         match self {
             Self::ServerError(_) | Self::CorruptCell(_) => 0x0000,
             Self::Protocol(_) | Self::ProtocolVersionMismatch { .. } => 0x000A,
-            Self::BadCredentials => 0x0100,
+            Self::BadCredentials | Self::AuthenticationThrottled => 0x0100,
             Self::Unavailable { .. } | Self::DdlProposalNotAgreed { .. } => 0x1000,
             Self::Overloaded(_) => 0x1001,
             Self::WriteTimeout { .. } | Self::TransactionTimeout { .. } => 0x1100,
@@ -243,6 +248,12 @@ impl std::fmt::Display for CqlError {
             Self::CorruptCell(err) => write!(f, "server error: {err}"),
             Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
             Self::BadCredentials => write!(f, "bad credentials"),
+            Self::AuthenticationThrottled => write!(
+                f,
+                "authentication throttled: too many failed logins for this role, so this \
+                 attempt was not checked; retry after the lockout expires, or change the \
+                 role's password, which clears it"
+            ),
             Self::Unavailable {
                 consistency,
                 required,
@@ -366,7 +377,7 @@ impl From<ferrosa_schema::SchemaError> for CqlError {
             SchemaError::RoleExists(r) => Self::Invalid(format!("role already exists: {r}")),
             SchemaError::RoleNotFound(r) => Self::Invalid(format!("role not found: {r}")),
             SchemaError::AuthenticationFailed => Self::BadCredentials,
-            SchemaError::AuthenticationThrottled => Self::BadCredentials,
+            SchemaError::AuthenticationThrottled => Self::AuthenticationThrottled,
             SchemaError::PermissionDenied {
                 role,
                 permission,
@@ -600,6 +611,7 @@ mod tests {
         assert_eq!(CqlError::ServerError("".into()).error_code(), 0x0000);
         assert_eq!(CqlError::Protocol("".into()).error_code(), 0x000A);
         assert_eq!(CqlError::BadCredentials.error_code(), 0x0100);
+        assert_eq!(CqlError::AuthenticationThrottled.error_code(), 0x0100);
         assert_eq!(
             CqlError::Unavailable {
                 consistency: ConsistencyLevel::Quorum,
