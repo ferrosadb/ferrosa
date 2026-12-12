@@ -2403,9 +2403,17 @@ files"). What that means for this crate:
   BTI's own components, byte-for-byte reproducible files, or which pages a
   BTI open leaves uncached.
 - The cluster feature gate is in the CQL layer: `CREATE`/`ALTER` to `'fnf'`
-  is refused unless every other node advertises `CAP_FNF_READ`. **The node
-  default is not gated**: set `[storage] sstable_format = "fnf"` only after
-  every node runs a build that reads `fnf`.
+  is refused unless every other node advertises `CAP_FNF_READ`.
+- **The node default is gated too** (`fnf_gate`). A default of `fnf` applies
+  to a table that names no format only while every other node is known to
+  read `fnf`. Until then the table is written as BTI, and the node logs the
+  change in both directions. The engine does not know the cluster: the node
+  binary reports into `fnf_gate::process_gate()` every two seconds
+  (`ferrosa_cql::fnf_gate`). A node with seeds starts with the gate closed,
+  before the engine opens, so files written during commit log replay are
+  BTI. A node with no seeds starts with it open. Not covered: a node with no
+  seeds that later gains a peer of an older build writes `fnf` until the
+  next two-second check.
 
 End to end on real node processes: `ferrosa/tests/fnf_end_to_end_process.rs`.
 

@@ -231,23 +231,28 @@ fn adjacent_misses_in_the_window_merge_into_one_read() {
     wait_until("the leader to open its gather", || {
         reader.owner.flights.in_flight() == 1
     });
-    let joiners: Vec<_> = [5usize, 7]
-        .into_iter()
-        .map(|c| {
-            let (reader, source) = (Arc::clone(&reader), Arc::clone(&source));
-            std::thread::spawn(move || {
-                (
-                    c,
-                    reader
-                        .load_from(c, &*source, config)
-                        .unwrap()
-                        .unwrap()
-                        .as_ref()
-                        .to_vec(),
-                )
-            })
-        })
-        .collect();
+    // Chunk 5 must join before chunk 7 asks. The gather admits a chunk at
+    // most one chunk away from what it already holds: 7 is two away from
+    // 4..=4 and one away from 4..=5. Started together, 7 sometimes asked
+    // first, was refused, and led a read of its own (t_02a1c01d).
+    let mut joiners = Vec::new();
+    for (c, in_flight) in [(5usize, 2usize), (7, 3)] {
+        let (joining, source) = (Arc::clone(&reader), Arc::clone(&source));
+        joiners.push(std::thread::spawn(move || {
+            (
+                c,
+                joining
+                    .load_from(c, &*source, config)
+                    .unwrap()
+                    .unwrap()
+                    .as_ref()
+                    .to_vec(),
+            )
+        }));
+        wait_until("the joiner to take its place in the gather", || {
+            reader.owner.flights.in_flight() == in_flight
+        });
+    }
     assert_eq!(leader.join().unwrap(), expected(4));
     for joiner in joiners {
         let (c, bytes) = joiner.join().unwrap();

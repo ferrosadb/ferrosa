@@ -17,11 +17,13 @@
 //!   the node default. Every table that names no format is written as `fnf`,
 //!   the node comes back up from those files, and so does a node whose
 //!   default is BTI.
-//!
-//! A three-node test of the same claim was written and is not here: on the
-//! branch this is based on, a QUORUM range read on a freshly formed cluster
-//! times out in about one run in five, with BTI tables and without this
-//! change (t_5615f746). It is in this file's history.
+//! * `a_three_node_cluster_stores_an_fnf_table_as_fnf_on_every_replica`:
+//!   three nodes at replication factor three. The table is created through
+//!   the cluster feature gate, every node stores its replica as `fnf`, and a
+//!   killed and restarted node answers as the others do.
+//! * `a_three_node_cluster_whose_default_is_fnf_stores_plain_tables_as_fnf`:
+//!   the same with the node default. Each node holds the default back until
+//!   both others have advertised that they read `fnf`.
 
 mod common;
 
@@ -289,6 +291,22 @@ async fn run(client: &mut Session, cql: &str) {
         .ask(cql)
         .await
         .unwrap_or_else(|e| panic!("{cql}: {e:?}"));
+}
+
+/// Runs a statement a forming cluster may not accept yet, until it does.
+async fn run_until_accepted(client: &mut Session, cql: &str, budget: Duration, node: &Node) {
+    let deadline = Instant::now() + budget;
+    loop {
+        match client.ask(cql).await {
+            Ok(_) => return,
+            Err(error) => assert!(
+                Instant::now() < deadline,
+                "{cql} was not accepted within {budget:?}; last error: {error:?}\n{}",
+                node.log_tail(60)
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 type Rows = Vec<Vec<Option<Vec<u8>>>>;
@@ -583,4 +601,218 @@ async fn a_node_whose_default_is_fnf_stores_every_table_as_fnf_and_restarts() {
         "after a restart with a BTI default",
     )
     .await;
+}
+
+/// Waits until `node` runs the replicated DDL path and lists every other
+/// node of a cluster of `size` in `system.peers`.
+async fn wait_for_full_membership(node: &Node, size: usize, budget: Duration) {
+    let web: SocketAddr = format!("127.0.0.1:{}", node.ports.web).parse().unwrap();
+    let deadline = Instant::now() + budget;
+    let mut client = connect(node).await;
+    loop {
+        let status = http_get(web, "/api/cluster/status").unwrap_or_default();
+        let replicated = status.contains("\"ddl_path\":\"cluster\"");
+        let peers = match client.ask("SELECT peer FROM system.peers").await {
+            Ok(_) => rows(&mut client, "SELECT peer FROM system.peers")
+                .await
+                .len(),
+            Err(_) => 0,
+        };
+        if replicated && peers == size - 1 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the node did not see a cluster of {size} within {budget:?}: \
+             replicated DDL path {replicated}, peers {peers}; status {status}\n{}",
+            node.log_tail(60)
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Three real nodes on one machine, seeded as a full mesh.
+struct Cluster {
+    dir: tempfile::TempDir,
+    name: String,
+    ports: Vec<Ports>,
+    extra_env: Vec<(&'static str, &'static str)>,
+    nodes: Vec<Node>,
+}
+
+impl Cluster {
+    const NODES: usize = 3;
+    const BUDGET: Duration = Duration::from_secs(180);
+
+    /// Starts the nodes with `extra_env` on each and waits until every node
+    /// is ready and sees the other two.
+    async fn start(label: &str, extra_env: &[(&'static str, &'static str)]) -> Self {
+        let mut cluster = Self {
+            dir: tempfile::tempdir().unwrap(),
+            name: format!("fnf-e2e-{label}-{}", std::process::id()),
+            ports: (0..Self::NODES).map(|_| alloc_ports()).collect(),
+            extra_env: extra_env.to_vec(),
+            nodes: Vec::new(),
+        };
+        for n in 0..Self::NODES {
+            let node = cluster.spawn(n);
+            cluster.nodes.push(node);
+        }
+        for node in &mut cluster.nodes {
+            wait_ready(node);
+        }
+        // `/readyz` on one node does not say the other two have joined.
+        // Writing before they have leaves a replica with nothing to store.
+        for node in &cluster.nodes {
+            wait_for_full_membership(node, Self::NODES, Self::BUDGET).await;
+        }
+        cluster
+    }
+
+    fn spawn(&self, n: usize) -> Node {
+        let data_dir = self.dir.path().join(format!("node{n}"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        // A full mesh: every node seeds off the other two, as
+        // `drop_table_replica_process` does. With a star the third node does
+        // not reliably become a replica before the writes.
+        let seeds = (0..Self::NODES)
+            .filter(|other| *other != n)
+            .map(|other| format!("127.0.0.1:{}", self.ports[other].internode))
+            .collect::<Vec<_>>()
+            .join(",");
+        // Distinct in both halves: Raft reads bytes 8..16, Accord bytes 0..8.
+        let d = 0x11u8 * (n as u8 + 1);
+        let id = format!(
+            "{d:02x}{d:02x}{d:02x}{d:02x}-{d:02x}{d:02x}-{d:02x}{d:02x}-\
+             {d:02x}{d:02x}-{d:02x}{d:02x}{d:02x}{d:02x}{d:02x}{d:02x}"
+        );
+        let mut env = vec![
+            ("FERROSA_HOST_ID", id.as_str()),
+            ("FERROSA_EXPECTED_CLUSTER_SIZE", "3"),
+            ("FERROSA_SEED", seeds.as_str()),
+        ];
+        env.extend(self.extra_env.iter().copied());
+        spawn_node(&data_dir, self.ports[n], &self.name, &env)
+    }
+
+    /// Kills node `n` and starts it again on the same data directory.
+    fn restart(&mut self, n: usize) {
+        self.nodes[n].stop();
+        self.nodes[n] = self.spawn(n);
+        wait_ready(&mut self.nodes[n]);
+    }
+
+    async fn quorum_client(&self, n: usize) -> Session {
+        let mut client = connect(&self.nodes[n]).await;
+        client.quorum = true;
+        client
+    }
+}
+
+/// On a running cluster: creates keyspace `ks` at replication factor three
+/// with the twin tables (`fnf_option` on the first, BTI named on the second),
+/// writes through node 0, and requires every node to store the first table
+/// as `fnf` and the second as BTI and to answer alike for both. Then kills
+/// and restarts the last node and asks it again.
+async fn store_twins_on_every_replica(cluster: &mut Cluster, ks: &str, fnf_option: &str) {
+    let budget = Cluster::BUDGET;
+    let columns = "(k int, c int, v text, n bigint, PRIMARY KEY (k, c))";
+    let (native, classic) = (format!("{ks}.native"), format!("{ks}.classic"));
+    let mut client = cluster.quorum_client(0).await;
+    let statements = [
+        format!(
+            "CREATE KEYSPACE {ks} WITH REPLICATION = \
+             {{'class': 'SimpleStrategy', 'replication_factor': '3'}}"
+        ),
+        // The gate refuses `fnf` until this node has heard from both others.
+        format!("CREATE TABLE {native} {columns}{fnf_option}"),
+        format!("CREATE TABLE {classic} {columns} WITH sstable_format = 'bti'"),
+    ];
+    for statement in &statements {
+        run_until_accepted(&mut client, statement, budget, &cluster.nodes[0]).await;
+    }
+    // A QUORUM write succeeds with two replicas. Every node must hold both
+    // tables before the rows are written, or a node still applying the schema
+    // misses them and has nothing to flush.
+    for node in &cluster.nodes {
+        let mut local = connect(node).await;
+        for table in [&native, &classic] {
+            let probe = format!("SELECT k FROM {table} LIMIT 1");
+            run_until_accepted(&mut local, &probe, budget, node).await;
+        }
+    }
+    write_rows(&mut client, ks).await;
+    change_rows(&mut client, ks).await;
+    assert_twins_agree(&mut client, &native, &classic, "on the cluster").await;
+
+    for (n, node) in cluster.nodes.iter().enumerate() {
+        let sstables = node.data_dir.join("sstables");
+        let fnf = wait_for_data_files(&sstables, &native, node);
+        let bti = wait_for_data_files(&sstables, &classic, node);
+        assert!(
+            fnf.iter().all(|format| *format == SstableFormat::Fnf),
+            "node {n} stores {native} as {fnf:?}\n{}",
+            node.log_tail(40)
+        );
+        assert!(
+            bti.iter().all(|format| *format == SstableFormat::Bti),
+            "node {n} stores {classic} as {bti:?}"
+        );
+        let mut client = cluster.quorum_client(n).await;
+        assert_twins_agree(&mut client, &native, &classic, &format!("through node {n}")).await;
+    }
+
+    let last = Cluster::NODES - 1;
+    cluster.restart(last);
+    let mut client = cluster.quorum_client(last).await;
+    assert_twins_agree(&mut client, &native, &classic, "through the restarted node").await;
+}
+
+/// Three real nodes, replication factor three. The `fnf` table is created
+/// through the cluster's own DDL path, which lets it through only because
+/// every node advertises that it reads `fnf`; every node then stores its
+/// replica as `fnf`, answers as the BTI twin does, and one of them does so
+/// again after being killed and restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_three_node_cluster_stores_an_fnf_table_as_fnf_on_every_replica() {
+    let mut cluster = Cluster::start("option", &[]).await;
+    store_twins_on_every_replica(&mut cluster, "clu", " WITH sstable_format = 'fnf'").await;
+}
+
+/// Waits until `node` has logged that the `fnf` node default is in force.
+fn wait_for_the_default_to_take_effect(node: &Node, budget: Duration) {
+    let deadline = Instant::now() + budget;
+    let log = node.data_dir.join("node.log");
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("the node default sstable_format = fnf is in force") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fnf node default did not take effect within {budget:?}\n{}",
+            node.log_tail(60)
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Three real nodes whose default is `fnf`. Each starts with the default
+/// held back, because it has seeds and has not heard what they read, and
+/// puts it in force once both others have advertised that they read `fnf`.
+/// A table that names no format is then stored as `fnf` on every replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_three_node_cluster_whose_default_is_fnf_stores_plain_tables_as_fnf() {
+    let mut cluster = Cluster::start("default", &[("FERROSA_SSTABLE_FORMAT", "fnf")]).await;
+    for node in &cluster.nodes {
+        let log = std::fs::read_to_string(node.data_dir.join("node.log")).unwrap_or_default();
+        assert!(
+            log.contains("the node default sstable_format = fnf is not in force yet"),
+            "a node with seeds starts with the fnf default held back\n{}",
+            node.log_tail(40)
+        );
+        wait_for_the_default_to_take_effect(node, Cluster::BUDGET);
+    }
+    // The fnf twin names no format: it takes the nodes' default.
+    store_twins_on_every_replica(&mut cluster, "dfl", "").await;
 }

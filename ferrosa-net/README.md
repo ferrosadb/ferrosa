@@ -380,7 +380,8 @@ drops the internode connection.
 
 `CAP_FNF_READ` (bit 13) advertises that the node reads `fnf` data files
 (ADR-022). The CQL layer refuses `sstable_format = 'fnf'` in `CREATE TABLE`
-and `ALTER TABLE` unless every other node advertises it.
+and `ALTER TABLE` unless every other node advertises it, and a node default
+of `fnf` is in force only while every other node does.
 
 ## Socket tunables
 

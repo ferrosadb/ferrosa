@@ -248,5 +248,6 @@ Done: type threading. Remaining: T-170/T-171: CQL jsonb literals, bind values an
 Done: `CREATE TABLE` and `ALTER TABLE ... WITH sstable_format = 'bti' | 'fnf'`,
 stored as a table extension and validated in both statements; `'fnf'` is
 refused unless every other node advertises `CAP_FNF_READ`
-(`require_every_node_reads`). Not done: `DESCRIBE TABLE` does not print the
+(`require_every_node_reads`); the node default is checked on a timer by
+`fnf_gate`. Not done: `DESCRIBE TABLE` does not print the
 option (t_d7d2286b).

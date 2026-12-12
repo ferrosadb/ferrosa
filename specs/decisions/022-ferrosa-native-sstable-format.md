@@ -40,7 +40,8 @@ Cassandra ships an `sstablescrub --reinsert-overflowed-ttl` flag for (CASSANDRA-
 Version 1 of the data file is built and can be selected. It is a **preview**: it implements
 the framing of this record and not yet the rest. It is swappable with BTI in the engine:
 `ferrosa/tests/fnf_end_to_end_process.rs` runs real node processes (one node with the table
-option and a local object store, and one node whose default is `fnf`; no multi-node test yet)
+option and a local object store, one node whose default is `fnf`, and three-node clusters at
+replication factor three with the table option and with the default)
 and requires an `fnf` table to answer every query as an identical BTI table does, across
 flush, deletes, restart and a switch back to BTI.
 
@@ -56,7 +57,7 @@ flush, deletes, restart and a switch back to BTI.
 | Secondary index components and links | Not built. Existing sidecar indexes work unchanged. |
 | Encryption at rest | Not built. |
 | Integrity evidence | Not built. |
-| Cluster feature gate | Built for the table option: `CREATE`/`ALTER` to `'fnf'` is refused unless every other node advertises the handshake capability `CAP_FNF_READ`; a node not yet heard from counts as one that does not. **Not gated:** the node default in the config file, and readers outside the cluster (an older binary reattached to the data, the remote index builder). |
+| Cluster feature gate | Built for the table option: `CREATE`/`ALTER` to `'fnf'` is refused unless every other node advertises the handshake capability `CAP_FNF_READ`; a node not yet heard from counts as one that does not. Built for the node default: it is in force only while every other node advertises the capability, and until then tables that name no format are written as BTI (logged). **Not gated:** readers outside the cluster (an older binary reattached to the data, the remote index builder), and a node of an older build that joins after `fnf` files exist. |
 | Export to Cassandra | Works as described: switch the table to `'bti'` and compact. |
 
 The format version is 1 and may change. A later version that builds the hand-rolled body

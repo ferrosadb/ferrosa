@@ -6,6 +6,9 @@
 //! must return the same partitions from the `fnf` data file as from the BTI
 //! one. Damage tests then check that a bad frame is refused, not served.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 mod support;
 
 use std::sync::Arc;

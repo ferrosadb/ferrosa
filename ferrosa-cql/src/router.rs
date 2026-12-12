@@ -13022,10 +13022,20 @@ async fn require_every_node_reads(
     state: &SharedState,
     format: ferrosa_sstable::fnf::SstableFormat,
 ) -> Result<(), CqlError> {
-    use ferrosa_schema::system::peers::ClusterState as _;
     if format != ferrosa_sstable::fnf::SstableFormat::Fnf {
         return Ok(());
     }
+    match fnf_unreadable_nodes(state).await {
+        None => Ok(()),
+        Some(why) => Err(CqlError::Invalid(why)),
+    }
+}
+
+/// Why the other nodes of this node's cluster do not all read `fnf` files, or
+/// `None` when they do. A node with no peers (standalone) has none to wait
+/// for.
+pub async fn fnf_unreadable_nodes(state: &SharedState) -> Option<String> {
+    use ferrosa_schema::system::peers::ClusterState as _;
     let peers = state.cluster_state.load().peers();
     let mut seen = Vec::with_capacity(peers.len());
     for peer in &peers {
@@ -13035,10 +13045,7 @@ async fn require_every_node_reads(
         };
         seen.push((peer.host_id, caps));
     }
-    match fnf_unreadable_by(&seen) {
-        None => Ok(()),
-        Some(why) => Err(CqlError::Invalid(why)),
-    }
+    fnf_unreadable_by(&seen)
 }
 
 async fn route_create_table(

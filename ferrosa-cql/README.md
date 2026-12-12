@@ -580,6 +580,15 @@ capability `CAP_FNF_READ`. A node this one has not heard from counts as one
 that does not read `fnf`, and the error names each such node. `'bti'` is
 never gated, and a node with no peers passes.
 
+The node default (`[storage] sstable_format = "fnf"`) is a setting, so no
+statement checks it. `fnf_gate::spawn_node_default_watcher` asks the same
+question every two seconds and reports the answer to the storage engine
+(`ferrosa_storage::fnf_gate`), which writes BTI for tables that name no
+format while the answer is no. Each change is logged.
+
+Tests: `tests/fnf_cluster_gate.rs` runs both over real internode handshakes,
+with a peer standing in for a build that does not read `fnf`.
+
 ### jsonb DDL is standalone-only for now (T-300)
 
 `CREATE TABLE`, `ALTER TABLE ADD`, `CREATE TYPE` and `ALTER TYPE ADD` that

@@ -1331,6 +1331,14 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   never be pooled under another node's id. `PeerFireSink` (range-stream
   replies) also refuses to stream to the local host_id with a specific error
   instead of a bare "unknown peer" (t_b78e8e9a).
+- **A stream reply waits for a reconnecting lane.** A coordinator that has
+  just restarted asks its replicas for a range before their outbound lanes to
+  it are back (about a second). `PeerFireSink` retries a frame while the lane
+  reports `Reconnecting`, for at most 10 s (`fire_through_reconnect`); before,
+  the first chunk was dropped with a warning and the coordinator failed the
+  read at its 30 s timeout (t_5615f746). A frame that is lost all the same is
+  logged as an error once and closes the stream: no later frame, above all no
+  `Done`, follows a hole.
 - **Streaming range reads serve the local replica locally.** A ring entry that
   carries this node's own host_id (under any node id) is the local replica, not
   a remote: `range_read_remotes` (and the fulltext fan-out) drop it, so the

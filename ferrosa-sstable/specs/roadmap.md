@@ -198,12 +198,13 @@ Next, in order of what a user of version 1 will feel first:
 
 Done since: frame bodies compressed with the table's codec; decoded slots
 in the resident chunk cache and on the inline read path; the cluster feature
-gate for the table option; end-to-end tests on real node processes.
+gate for the table option and for the node default; end-to-end tests on
+real node processes, single node and three nodes at replication factor three.
 
-1. Run the paths not yet exercised with `fnf`: a multi-node cluster
-   (blocked on t_5615f746), a real S3-compatible store,
-   repair and streaming, snapshots and PITR, the remote index builder
-   (t_339e6c0f). Gate the node default (t_ac228e4d).
+1. Run the paths not yet exercised with `fnf`: a real S3-compatible store,
+   a node bootstrapping into a cluster that already holds `fnf` files,
+   repair, snapshots and PITR, the remote index builder (t_339e6c0f).
+   Readers outside the cluster are not gated (t_ac228e4d).
 2. A salvage tool, and a windowed scan over `ReadAt` with a resync budget
    (FNF-6, FNF-7; t_42b6a92d, t_91c7c2dd).
 3. One-pass `verify_integrity` (t_bbdead52); no `CRC.db` for `fnf`

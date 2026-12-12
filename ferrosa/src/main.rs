@@ -2884,6 +2884,7 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
     let restore_data_dir = storage_config.data_dir.clone();
     let pending_restore = ferrosa_storage::restore::RestoreIntent::resolve(&restore_data_dir)?;
 
+    close_fnf_default_gate_until_peers_are_known(&file_config);
     let (storage, pending_mutations) = if let Some(intent) = &pending_restore {
         tracing::warn!(
             snapshot = %intent.snapshot,
@@ -3804,6 +3805,12 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
     // Start the open-transaction reaper (A1b): sweep cadence is configured with
     // the registry bounds; expired transactions are evicted without client input.
     ferrosa_cql::txn_registry::spawn_transaction_reaper(shared_state.txn_registry.clone());
+    // ADR-022: an `fnf` node default applies only while every peer reads fnf.
+    if ferrosa_storage::fnf_gate::configured_node_default()
+        == ferrosa_sstable::fnf::SstableFormat::Fnf
+    {
+        ferrosa_cql::fnf_gate::spawn_node_default_watcher(shared_state.clone());
+    }
     let auth_disabled = cql_config.auth_disabled;
 
     // 9a. Register observability virtual tables into the schema's shared registry
@@ -4847,6 +4854,43 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
 /// Shared with the tests deliberately. The test for this used to re-implement
 /// the split inline, so it verified a copy of the logic rather than the logic,
 /// and a change here could not fail it.
+/// Whether the gate on an `fnf` node default starts closed (ADR-022).
+///
+/// A node with seeds is joining or rejoining a cluster, and until it has
+/// shaken hands with its peers it does not know what they read. Its storage
+/// engine can write files before that (commit log replay at startup), so the
+/// gate is closed before the engine opens. A node with no seeds has, as far
+/// as its configuration says, no peers to wait for.
+fn fnf_default_starts_closed(
+    node_default: ferrosa_sstable::fnf::SstableFormat,
+    seeds: &[String],
+) -> bool {
+    node_default == ferrosa_sstable::fnf::SstableFormat::Fnf && !seeds.is_empty()
+}
+
+/// Closes the storage engine's gate on an `fnf` node default when
+/// [`fnf_default_starts_closed`] says so, and says so in the log. The watcher
+/// started with the CQL state reopens it once every peer reads `fnf`.
+fn close_fnf_default_gate_until_peers_are_known(file_config: &toml::Value) {
+    let seeds = parse_seed_list(&config_val(
+        "FERROSA_SEED",
+        file_config,
+        "internode",
+        "seed",
+        "",
+    ));
+    let node_default = ferrosa_storage::fnf_gate::configured_node_default();
+    if !fnf_default_starts_closed(node_default, &seeds) {
+        return;
+    }
+    ferrosa_storage::fnf_gate::process_gate().set(false);
+    tracing::warn!(
+        "the node default sstable_format = fnf is not in force yet: this node has seeds and has \
+         not heard what its peers read. Tables with no sstable_format option are written as bti \
+         until every node is known to read fnf"
+    );
+}
+
 fn parse_seed_list(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|s| s.trim().to_string())
@@ -7731,6 +7775,15 @@ mod tests {
     /// churns the peer's pool (old lane actors shut down, stale TCP
     /// connections accumulate) until the peer hits `max_connections` and
     /// rejects new inbound connections — "max connections reached".
+    #[test]
+    fn an_fnf_default_starts_closed_only_on_a_node_with_seeds() {
+        use ferrosa_sstable::fnf::SstableFormat::{Bti, Fnf};
+        let seeds = vec!["node2:7000".to_string()];
+        assert!(fnf_default_starts_closed(Fnf, &seeds));
+        assert!(!fnf_default_starts_closed(Fnf, &[]), "no peers to wait for");
+        assert!(!fnf_default_starts_closed(Bti, &seeds), "bti needs no gate");
+    }
+
     #[test]
     fn seeds_to_connect_excludes_already_connected_seeds() {
         let seeds = vec!["node2:7000".to_string(), "node3:7000".to_string()];

@@ -370,14 +370,19 @@ pub(crate) fn write_options_for_schema(
 
 /// The data file format new SSTables of this table are written in: the
 /// table's `sstable_format` option when it has one, otherwise the node's
-/// default (`FERROSA_SSTABLE_FORMAT`, BTI unless set). A value that names no
-/// format is an error: the table must not silently fall back to another one.
+/// default (`FERROSA_SSTABLE_FORMAT`, BTI unless set). A default of `fnf`
+/// applies only while every other node is known to read `fnf`
+/// ([`crate::fnf_gate`]). A value that names no format is an error: the table
+/// must not silently fall back to another one.
 pub(crate) fn sstable_format_for_schema(
     schema: &TableSchema,
 ) -> ferrosa_common::Result<ferrosa_sstable::fnf::SstableFormat> {
     resolve_sstable_format(
         schema,
-        crate::runtime_tuning::storage_runtime_tuning().sstable_format,
+        crate::fnf_gate::effective_node_default(
+            crate::runtime_tuning::storage_runtime_tuning().sstable_format,
+            crate::fnf_gate::process_gate().reads_fnf(),
+        ),
     )
 }
 
