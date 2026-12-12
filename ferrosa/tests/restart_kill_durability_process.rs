@@ -92,6 +92,11 @@ struct Node {
 
 impl Node {
     fn start(root: &Path, ports: Ports, name: &str) -> Self {
+        Self::start_with(root, ports, name, &[])
+    }
+
+    /// [`Self::start`] with extra environment, e.g. `FERROSA_RESTORE_SNAPSHOT`.
+    fn start_with(root: &Path, ports: Ports, name: &str, extra: &[(&str, &str)]) -> Self {
         let log_dir = root.join(format!("logs-{name}"));
         std::fs::create_dir_all(&log_dir).expect("create log dir");
         let out = std::fs::File::create(log_dir.join("stdout.log")).expect("stdout log");
@@ -101,8 +106,12 @@ impl Node {
             std::fs::write(&config, "").expect("write empty config");
         }
         let bind = |p: u16| format!("127.0.0.1:{p}");
-        let child = Command::new(env!("CARGO_BIN_EXE_ferrosa"))
-            .env_clear()
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ferrosa"));
+        command.env_clear();
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        let child = command
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", root)
             .env("RUST_LOG", "info")
@@ -448,16 +457,59 @@ fn graceful_restart_then_kill(before: BeforeRestart) {
     insert(&node, 100..150);
     node.stop();
 
+    // A restore serves the snapshot's 100 rows (t_7c6be59d); otherwise all 150.
+    let kept = match before {
+        BeforeRestart::SnapshotAndRestoreRequest => 100,
+        BeforeRestart::Nothing | BeforeRestart::Snapshot => 150,
+    };
     let node = Node::start(root.path(), ports, "after-sigterm");
-    assert_all(&node, 150, "after the graceful restart");
-    insert(&node, 150..160);
+    assert_all(&node, kept, "after the graceful restart");
+    insert(&node, kept..kept + 10);
     node.kill();
 
     let node = Node::start(root.path(), ports, "after-sigkill");
     assert_all(
         &node,
-        160,
+        kept + 10,
         &format!("{before:?}: SIGKILL after a graceful restart"),
+    );
+    node.stop();
+}
+
+/// t_7c6be59d, the board repro: a node started with FERROSA_RESTORE_SNAPSHOT
+/// serves the snapshot's rows, not the ones written after it, and records
+/// the restore as applied. RED before: 150 rows and `.restore-applied`.
+#[test]
+fn a_restore_snapshot_boot_serves_the_snapshot_state() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let ports = Ports::alloc();
+    let node = Node::start(root.path(), ports, "first");
+    create_schema(&node);
+    insert(&node, 0..100);
+    snapshot_and_maybe_restore(&node, BeforeRestart::Snapshot);
+    insert(&node, 100..150);
+    node.stop();
+
+    let env = [("FERROSA_RESTORE_SNAPSHOT", "snap1")];
+    let node = Node::start_with(root.path(), ports, "restored", &env);
+    assert_all(&node, 100, "after FERROSA_RESTORE_SNAPSHOT=snap1");
+    let data = root.path().join("data");
+    assert!(
+        data.join(".restore-applied").exists(),
+        "the restore is recorded"
+    );
+    node.stop();
+
+    // The env var survives the reboot; the marker stops a second restore, so
+    // a write after the restore is kept.
+    let node = Node::start_with(root.path(), ports, "restored-again", &env);
+    insert(&node, 100..105);
+    node.stop();
+    let node = Node::start_with(root.path(), ports, "restored-third", &env);
+    assert_all(
+        &node,
+        105,
+        "a reboot with the same env var does not restore again",
     );
     node.stop();
 }

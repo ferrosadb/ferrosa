@@ -1117,10 +1117,18 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   restore to the wrong moment, which is worse than refusing. Validation happens
   at startup, before any SSTable is downloaded.
 
-  > **The HTTP endpoint is not wired to this.** `POST /api/restore` validates a
-  > request and replies `202 "restart the node to complete restore"`, but it
-  > persists no intent, so restarting after calling it does **not** restore.
-  > The env-var path above is the only one that works today.
+  `POST /api/restore` persists the same intent as `{data_dir}/.restore-intent`
+  and replies `202`; the next boot applies it and clears the file.
+
+  A restore replaces the node's local state (FMEA ST-116): the `sstables`
+  tree, every `commitlog-*.log` and the commit-log checkpoint move to
+  `{data_dir}/pre-restore-<snapshot>-<unix_ms>/` (`restore/set_aside.rs`;
+  moved, not deleted, with a WARN naming the dir; nothing prunes these dirs
+  yet). Without a point in time the node serves exactly the snapshot, with no
+  replay; with one, it replays the archive from the snapshot boundary up to the
+  cutoff. A snapshot first gets the SSTables its own flush wrote into the live
+  manifest (`sync_sstables_to_s3`), and refuses after 30 attempts rather than
+  silently leaving them out.
 - **Quarantine + self-heal** (`quarantine.rs`, `self_heal/`) — malformed rows
   found at flush/replay are written to a durable `quarantine/*.jsonl` sidecar
   instead of crashing; the self-heal controller detects corrupt SSTables and

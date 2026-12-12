@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use super::config::{CommitLogPosition, TableId};
 
 const CHECKPOINT_FORMAT_VERSION: u32 = 1;
-const CHECKPOINT_FILENAME: &str = "commitlog_checkpoint.json";
+pub(crate) const CHECKPOINT_FILENAME: &str = "commitlog_checkpoint.json";
 
 // ---------------------------------------------------------------------------
 // On-disk representation

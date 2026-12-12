@@ -667,6 +667,15 @@ impl RebuildOutcome {
 /// Default `FERROSA_CACHE_HOT_WINDOW_SECS`: 15 minutes.
 const DEFAULT_CACHE_HOT_WINDOW_SECS: u64 = 900;
 
+/// Passes a snapshot makes to get its flushed SSTables into the live manifest
+/// before it refuses (t_7c6be59d). Each pass is one `sync_sstables_to_s3`,
+/// which awaits its uploads; retries only cover a concurrent sync that made
+/// the pass skip.
+const SNAPSHOT_PUBLISH_ATTEMPTS: u32 = 30;
+/// Pause between those passes: 30 × 1 s bounds the wait at about 30 s plus
+/// upload time.
+const SNAPSHOT_PUBLISH_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The fixed SSTable component files of one generation (index artifacts are
 /// named per index and listed separately).
 const SSTABLE_BASE_COMPONENTS: [&str; 9] = [
@@ -12295,7 +12304,12 @@ impl StorageEngine {
         // 2. Validate node ID — cross-node restore requires force = true.
         crate::restore::validation::validate_node_id(&metadata.node_id, node_id, force)?;
 
-        // 3. Download SSTables to {data_dir}/sstables/.
+        // 3. Set aside the local state the snapshot replaces (t_7c6be59d):
+        //    SSTables, commit-log segments and checkpoint written after the
+        //    snapshot would otherwise be served next to it.
+        crate::restore::set_aside::set_aside_local_state(&config, snapshot_name)?;
+
+        // 3b. Download SSTables to {data_dir}/sstables/.
         let sstable_dir = config.data_dir.join("sstables");
         std::fs::create_dir_all(&sstable_dir).map_err(|e| {
             ferrosa_common::Error::InvalidFormat(format!(
@@ -12306,6 +12320,17 @@ impl StorageEngine {
         let _sst_count = restore_mgr
             .download_sstables(&manifest, &sstable_dir)
             .await?;
+
+        // A restore without a point in time IS the snapshot's state: replaying
+        // the archive past the snapshot boundary (as this did before
+        // t_7c6be59d) brought back every write the restore was asked to undo.
+        let Some(pit) = point_in_time else {
+            tracing::info!(
+                snapshot = snapshot_name,
+                "restore: no point in time, so the snapshot's state is served without replay"
+            );
+            return StorageEngine::new(config, None);
+        };
 
         // 4. Download archived commit log segments.
         let segment_dir = config.commit_log.log_dir.clone();
@@ -12382,18 +12407,14 @@ impl StorageEngine {
             }
 
             // Apply point-in-time cutoff: drop mutations after the target timestamp.
-            let replay_mutations = match point_in_time {
-                Some(pit) => {
-                    crate::restore::validation::filter_mutations_by_timestamp(raw_mutations, pit)
-                }
-                None => raw_mutations,
-            };
+            let replay_mutations =
+                crate::restore::validation::filter_mutations_by_timestamp(raw_mutations, pit);
 
             tracing::info!(
                 snapshot = snapshot_name,
                 segment_count = segment_ids.len(),
                 mutation_count = replay_mutations.len(),
-                point_in_time = ?point_in_time,
+                point_in_time = pit,
                 "PITR: replaying archived commit log mutations"
             );
 
@@ -12401,6 +12422,79 @@ impl StorageEngine {
         }
 
         Ok(engine)
+    }
+
+    /// The live manifest, once it lists every complete local generation of
+    /// every unpinned table (t_7c6be59d).
+    ///
+    /// A snapshot is the live manifest's SSTable list. Uploads are
+    /// write-behind, so the generations the snapshot's own flush just wrote
+    /// were not listed yet and the snapshot silently left them out: a node
+    /// restored from it came back without the rows it was taken to keep. This
+    /// publishes them through [`Self::sync_sstables_to_s3`] (when an upload
+    /// manager runs; a concurrent sync makes it skip, hence the bounded retry)
+    /// and refuses the snapshot, naming the generations, if the manifest still
+    /// misses one after [`SNAPSHOT_PUBLISH_ATTEMPTS`] passes. Generations the
+    /// sync already found incomplete (crash leftovers it will never upload)
+    /// are not required.
+    async fn manifest_listing_every_flushed_generation(
+        &self,
+        snapshot: &str,
+        store: &dyn object_store::ObjectStore,
+        prefix: &str,
+    ) -> ferrosa_common::Result<crate::manifest::Manifest> {
+        let mut missing = Vec::new();
+        for attempt in 1..=SNAPSHOT_PUBLISH_ATTEMPTS {
+            if self.upload_manager.is_some() {
+                self.sync_sstables_to_s3().await?;
+            }
+            let (manifest, _version) = crate::manifest::Manifest::load(store, prefix).await?;
+            missing = self.local_generations_missing_from(&manifest);
+            if missing.is_empty() {
+                return Ok(manifest);
+            }
+            tracing::info!(
+                snapshot,
+                attempt,
+                missing = missing.len(),
+                "snapshot: waiting for flushed SSTables to reach the manifest"
+            );
+            tokio::time::sleep(SNAPSHOT_PUBLISH_PAUSE).await;
+        }
+        Err(ferrosa_common::Error::InvalidFormat(format!(
+            "snapshot {snapshot:?} refused: {} flushed SSTable generation(s) never reached the \
+             object-store manifest after {SNAPSHOT_PUBLISH_ATTEMPTS} attempts, so the snapshot \
+             would leave their rows out: {missing:?}",
+            missing.len()
+        )))
+    }
+
+    /// `table/generation` for every complete local generation of an unpinned
+    /// table that `manifest` does not list.
+    fn local_generations_missing_from(&self, manifest: &crate::manifest::Manifest) -> Vec<String> {
+        let tables = self.tables.load();
+        let mut missing = Vec::new();
+        for (id, _) in tables.iter().filter(|(_, state)| !state.is_pinned()) {
+            let table = id.to_string();
+            let dir = self.config.data_dir.join("sstables").join(&table);
+            if !dir.exists() {
+                continue;
+            }
+            let listed: std::collections::HashSet<&str> = manifest
+                .sstables
+                .get(&table)
+                .map(|entries| entries.iter().map(|e| e.id.as_str()).collect())
+                .unwrap_or_default();
+            for generation in Self::scan_generations(&dir) {
+                let key = format!("{table}/{generation}");
+                if !listed.contains(generation.to_string().as_str())
+                    && !self.generation_is_known_incomplete(&key)
+                {
+                    missing.push(key);
+                }
+            }
+        }
+        missing
     }
 
     /// Creates a snapshot using an injected object store (for testing).
@@ -12427,8 +12521,11 @@ impl StorageEngine {
         // Step 2: Record commit log position.
         let position = self.commit_log_position();
 
-        // Step 3: Load live manifest and schema from S3.
-        let (manifest, _version) = crate::manifest::Manifest::load(store.as_ref(), prefix).await?;
+        // Step 3: Load the live manifest once it lists what step 1 flushed, and
+        // the schema, from S3.
+        let manifest = self
+            .manifest_listing_every_flushed_generation(name, store.as_ref(), prefix)
+            .await?;
         let schema_json = crate::manifest::load_schema_snapshot(store.as_ref(), prefix)
             .await?
             .unwrap_or_default();
@@ -27481,6 +27578,12 @@ mod tests {
             engine
                 .write(&tid, &key, Arc::new(make_row(b"value", 1000)), 1000)
                 .unwrap();
+            // No UploadManager here: publish the flushed generation the way one
+            // would, or the snapshot refuses rather than leave k1 out (ST-116).
+            engine.flush(&tid).unwrap();
+            engine
+                .upload_manifest_for_test(std::sync::Arc::clone(&store), prefix)
+                .await;
 
             // Create snapshot via injected store.
             let metadata = engine
@@ -28320,6 +28423,169 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(restore_via_intent_e2e());
+    }
+
+    /// A node with rows written after `snap`, restored IN ITS OWN data dir
+    /// (t_7c6be59d): the restore-on-boot shape, where FERROSA_RESTORE_SNAPSHOT
+    /// or POST /api/restore names a snapshot of the node's own past. Writes
+    /// `keep-*` (flushed, in the snapshot), snapshots, writes `drop-*` (half
+    /// flushed to local SSTables, half left in the commit log, all archived),
+    /// then restores. Returns the restored engine and the data dir.
+    async fn restore_own_snapshot_in_place(
+        point_in_time: Option<i64>,
+    ) -> (StorageEngine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = "restore-in-place";
+        crate::manifest::Manifest::new()
+            .save_with_retry(store.as_ref(), prefix)
+            .await
+            .unwrap();
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+            .await
+            .unwrap();
+        let config = StorageEngineConfig {
+            commit_log: CommitLogConfig {
+                segment_size: 256,
+                archive: Some(crate::commitlog::config::ArchiveConfig {
+                    enabled: true,
+                    poll_interval: std::time::Duration::from_millis(20),
+                    ..crate::commitlog::config::ArchiveConfig::default()
+                }),
+                ..CommitLogConfig::test_config(dir.path())
+            },
+            ..StorageEngineConfig::test_config(dir.path())
+        };
+        let engine = StorageEngine::new_with_archive_store(
+            config,
+            Some(&tokio::runtime::Handle::current()),
+            Some(Arc::clone(&store)),
+            prefix.to_string(),
+        )
+        .unwrap();
+        engine.register_table(test_schema()).unwrap();
+        let tid = table_id();
+        let write = |name: &str, value: &[u8], ts: i64| {
+            engine
+                .write(&tid, &make_key(name), Arc::new(make_row(value, ts)), ts)
+                .unwrap();
+        };
+        for i in 0..5i64 {
+            write(&format!("keep-{i}"), b"keep", (1_000 + i) * 1_000);
+        }
+        engine.flush(&tid).unwrap();
+        engine
+            .upload_manifest_for_test(Arc::clone(&store), prefix)
+            .await;
+        engine
+            .create_snapshot_with_store("snap", "node-1", None, false, Arc::clone(&store), prefix)
+            .await
+            .unwrap();
+        for i in 0..5i64 {
+            write(&format!("drop-{i}"), b"drop", 2_000_000_000 + i);
+        }
+        engine.flush(&tid).unwrap();
+        for i in 5..10i64 {
+            write(&format!("drop-{i}"), b"drop", 2_000_000_000 + i);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        std::mem::forget(engine); // stopped without a final flush, as a kill would
+
+        let restore_config = StorageEngineConfig {
+            commit_log: CommitLogConfig::test_config(dir.path()),
+            ..StorageEngineConfig::test_config(dir.path())
+        };
+        let restored = StorageEngine::open_from_snapshot_with_store(
+            restore_config,
+            "snap",
+            point_in_time,
+            "node-1",
+            false,
+            Arc::clone(&store),
+            prefix,
+        )
+        .await
+        .unwrap();
+        restored.register_table(test_schema()).unwrap();
+        (restored, dir)
+    }
+
+    /// The rows a restored engine serves, as `(keep, drop)` present counts.
+    fn keep_and_drop_counts(engine: &StorageEngine) -> (usize, usize) {
+        let tid = table_id();
+        let present = |prefix: &str, n: usize| {
+            (0..n)
+                .filter(|i| {
+                    engine
+                        .read(&tid, &make_key(&format!("{prefix}-{i}")))
+                        .unwrap()
+                        .is_some()
+                })
+                .count()
+        };
+        (present("keep", 5), present("drop", 10))
+    }
+
+    /// The local state a restore replaced, kept beside the data rather than
+    /// deleted: the `pre-restore-*` directory under the data dir.
+    fn set_aside_dirs(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(data_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("pre-restore-"))
+            })
+            .collect()
+    }
+
+    /// RED before t_7c6be59d: 10 `drop` rows survived (post-snapshot local
+    /// SSTables stayed in place, and every archived segment after the snapshot
+    /// was replayed), so the restore reported success at the current state.
+    #[test]
+    fn restoring_a_snapshot_in_place_serves_the_snapshot_state() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (restored, dir) = restore_own_snapshot_in_place(None).await;
+            assert_eq!(
+                keep_and_drop_counts(&restored),
+                (5, 0),
+                "(keep, drop) rows after restoring 'snap' in place: only the snapshot's rows"
+            );
+            let aside = set_aside_dirs(dir.path());
+            assert_eq!(aside.len(), 1, "the replaced local state is set aside once");
+            assert!(
+                aside[0].join("sstables").is_dir(),
+                "the post-snapshot SSTables are kept in {}",
+                aside[0].display()
+            );
+            restored.shutdown().unwrap();
+        });
+    }
+
+    /// Positive control: an in-place restore with a cutoff still replays the
+    /// archive up to it.
+    #[test]
+    fn restoring_in_place_to_a_point_in_time_replays_up_to_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Every drop row is 2_000_000_000 + i: the cutoff keeps i <= 2.
+            let (restored, _dir) = restore_own_snapshot_in_place(Some(2_000_000_002)).await;
+            assert_eq!(
+                keep_and_drop_counts(&restored),
+                (5, 3),
+                "(keep, drop) rows after restoring 'snap' to 2_000_000_002"
+            );
+            restored.shutdown().unwrap();
+        });
     }
 
     /// FM1/FM8: Archiver SHA-256 verification — archived segment data in S3
