@@ -34,6 +34,10 @@ impl<R: ReadAt> SSTableReader<R> {
         window: usize,
         open_cold: fn(&R, usize) -> Result<R>,
     ) -> Result<PartitionIter<'_, R>> {
+        if self.fnf.is_some() {
+            // An fnf scan owns its one decoded slot and shares nothing.
+            return self.scan_iter();
+        }
         if let Some(crc) = &self.crc_table {
             if crc.expected_chunk_count(self.data_len) != crc.crcs.len() as u64 {
                 return Err(ferrosa_common::Error::InvalidData(
@@ -320,6 +324,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 1024,
                 verify_output: false,
+                format: Default::default(),
             },
             header,
         );

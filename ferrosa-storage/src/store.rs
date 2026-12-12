@@ -4038,6 +4038,16 @@ impl<F: FlushTarget> TableStore<F> {
             .collect()
     }
 
+    /// Write options for a generation written under `schema`: the options
+    /// this store was opened with, and the data file format the schema names
+    /// now. The format is read per write so `ALTER TABLE ... WITH
+    /// sstable_format` applies from the next flush, not the next restart.
+    fn options_for(&self, schema: &TableSchema) -> Result<WriteOptions> {
+        let mut options = self.options.clone();
+        options.format = crate::engine::sstable_format_for_schema(schema)?;
+        Ok(options)
+    }
+
     /// Create a new `TableStore` with an empty memtable and no SSTables.
     pub fn new(schema: TableSchema, flush_target: F, options: WriteOptions) -> Self {
         Self::new_with_indexes(schema, flush_target, options, vec![])
@@ -6568,7 +6578,7 @@ impl<F: FlushTarget> TableStore<F> {
         );
 
         // Step 5: Build the SSTable, under the schema captured at the swap.
-        let options = self.options.clone();
+        let options = self.options_for(&flush_schema)?;
 
         let schema = Arc::clone(&flush_schema);
 
@@ -7253,12 +7263,12 @@ impl<F: FlushTarget> TableStore<F> {
         let table_label = format!("{}.{}", schema.keyspace, schema.table);
         let mut writer = if let Some(staging_dir) = staged_output.as_ref() {
             SSTableWriter::new_file_backed(
-                self.options.clone(),
+                self.options_for(schema)?,
                 header.clone(),
                 staging_dir.join("Data.db"),
             )?
         } else {
-            SSTableWriter::new(self.options.clone(), header.clone())
+            SSTableWriter::new(self.options_for(schema)?, header.clone())
         };
         let phase_start = Instant::now();
         for p in partitions.iter_mut() {
@@ -7495,7 +7505,7 @@ impl<F: FlushTarget> TableStore<F> {
         // Only used for this phase's elapsed-time metric; the sharded path is
         // entered directly from `flush()`, so it measures from here.
         let total_start = Instant::now();
-        let options = self.options.clone();
+        let options = self.options_for(&schema)?;
         // `schema` is the one captured at the memtable swap (owned, Send+Sync),
         // so the encode closures share it across the rayon pool and a
         // concurrent ALTER cannot change the layout mid-flush.

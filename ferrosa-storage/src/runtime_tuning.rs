@@ -79,6 +79,10 @@ pub(crate) struct StorageRuntimeTuning {
     /// the built-in LZ4 default — compress harder where CPU is plentiful and
     /// bandwidth is not (`FERROSA_SSTABLE_COMPRESSION`, `FERROSA_SSTABLE_ZSTD_LEVEL`).
     pub sstable_compression: SstableCompressionTuning,
+    /// Data file format for a table whose schema does not name one
+    /// (`FERROSA_SSTABLE_FORMAT`, `[storage] sstable_format`): `bti`, the
+    /// default, or `fnf`.
+    pub sstable_format: ferrosa_sstable::fnf::SstableFormat,
 }
 
 /// SSTable compression defaults applied when a table schema does not select a
@@ -233,6 +237,11 @@ impl StorageRuntimeTuning {
                     MAX_SSTABLE_ZSTD_LEVEL,
                 ),
             },
+            sstable_format: parse_sstable_format_env(
+                "FERROSA_SSTABLE_FORMAT",
+                env::var("FERROSA_SSTABLE_FORMAT"),
+                defaults.sstable_format,
+            )?,
         })
     }
 }
@@ -259,6 +268,7 @@ impl Default for StorageRuntimeTuning {
                 kind: DEFAULT_SSTABLE_COMPRESSION_KIND,
                 zstd_level: DEFAULT_SSTABLE_ZSTD_LEVEL,
             },
+            sstable_format: ferrosa_sstable::fnf::SstableFormat::Bti,
         }
     }
 }
@@ -397,6 +407,24 @@ fn parse_i32_env(
 
 /// Parse the default SSTable codec selector.
 ///
+/// The data file format a setting names. Unset or empty keeps `default`; a
+/// value that is neither `bti` nor `fnf` is an error naming the setting, so a
+/// typo cannot leave a node writing a format its operator did not choose.
+fn parse_sstable_format_env(
+    name: &str,
+    value: Result<String, env::VarError>,
+    default: ferrosa_sstable::fnf::SstableFormat,
+) -> Result<ferrosa_sstable::fnf::SstableFormat, String> {
+    match value {
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid Unicode")),
+        Ok(raw) if raw.trim().is_empty() => Ok(default),
+        Ok(raw) => ferrosa_sstable::fnf::SstableFormat::parse(&raw).ok_or_else(|| {
+            format!("{name}={raw:?} is not a data file format; expected bti or fnf")
+        }),
+    }
+}
+
 /// A value that is *set but empty* is treated as unset and falls back to
 /// `default`: `fly machine update --env KEY=` is the only way to clear a Fly
 /// variable, so rejecting the empty string would make the knob impossible to
@@ -554,6 +582,34 @@ mod tests {
             tuning.sstable_compression.zstd_level,
             DEFAULT_SSTABLE_ZSTD_LEVEL
         );
+        assert_eq!(
+            tuning.sstable_format,
+            ferrosa_sstable::fnf::SstableFormat::Bti,
+            "BTI stays the default data file format"
+        );
+    }
+
+    #[test]
+    fn sstable_format_setting_names_bti_or_fnf_and_refuses_anything_else() {
+        use ferrosa_sstable::fnf::SstableFormat::{Bti, Fnf};
+        let parse = |raw: &str| parse_sstable_format_env("TEST", Ok(raw.into()), Bti);
+        assert_eq!(
+            parse_sstable_format_env("TEST", Err(env::VarError::NotPresent), Bti),
+            Ok(Bti)
+        );
+        assert_eq!(parse(""), Ok(Bti));
+        assert_eq!(parse("  "), Ok(Bti));
+        assert_eq!(parse("fnf"), Ok(Fnf));
+        assert_eq!(parse(" FNF "), Ok(Fnf));
+        assert_eq!(parse("bti"), Ok(Bti));
+        assert_eq!(
+            parse_sstable_format_env("TEST", Ok("".into()), Fnf),
+            Ok(Fnf)
+        );
+        for bad in ["big", "fnf2", "native", "true"] {
+            let err = parse(bad).unwrap_err();
+            assert!(err.contains("TEST") && err.contains(bad), "{err}");
+        }
     }
 
     #[test]

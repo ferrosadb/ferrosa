@@ -388,3 +388,12 @@ or changing the compaction concurrency/throughput policy.
 ## Now
 
 - Validate scored full-text search end-to-end: engine, CQL projection, cluster merge, and memory RRF consumption.
+
+## Data file format per table (2026-12-12)
+
+Done: a table's new SSTables are written as `bti` or `fnf` from the table's
+`sstable_format` extension, else the node default `FERROSA_SSTABLE_FORMAT`.
+Flush, compaction and restart are covered by tests on a single node with no
+object store. Not yet run with `fnf`: upload and evicted reads against a real
+object store, repair and streaming between nodes, snapshots and PITR restore.
+Not built: the cluster feature gate (t_ac228e4d).

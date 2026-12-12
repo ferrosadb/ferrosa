@@ -35,6 +35,29 @@ Two related findings from the Lean specs: the commitlog records carry no CRC eit
 wraps past 2038 (`Storage/Tombstone.ldt_overflows_before_2038_reachable_now`) — a bug class
 Cassandra ships an `sstablescrub --reinsert-overflowed-ttl` flag for (CASSANDRA-14092).
 
+## Implementation status (2026-12-12)
+
+Version 1 of the data file is built and can be selected. It is a **preview**: it implements
+the framing of this record and not yet the rest.
+
+| Part of this record | Status |
+|---|---|
+| Opt-in per table, BTI the default | Built. `CREATE TABLE` / `ALTER TABLE ... WITH sstable_format = 'fnf'`, or `[storage] sstable_format = "fnf"` in the node's config file as the default for tables that name no format. The table option wins. |
+| Header, footer, frames, partition as a chain of frames | Built (`ferrosa-sstable/src/fnf/`). |
+| Body: a hand-rolled layout | **Not built.** A version 1 frame holds the partition's bytes in the BTI encoding. The partition index, row index, filter and statistics are those of a BTI table. |
+| Trie index inside the file | Not built. Version 1 keeps `Partitions.db` and `Rows.db` as separate components and adds a slot directory after the last frame (16 bytes per 32 KiB), which maps a position in the partition stream to a frame. |
+| Recovery of a file with no footer | The reader refuses such a file, so the engine excludes and re-fetches it. The frame walk that finds its whole partitions is built (`Directory::rebuild`); a salvage tool that uses it, and reading past damage in the middle of a file, are not. |
+| Compression | **Not built.** `fnf` files are stored uncompressed and the table's codec is ignored. |
+| Object-storage ranged reads, very large objects | Not built. An `fnf` generation is uploaded, evicted and rehydrated as a BTI generation is. |
+| Secondary index components and links | Not built. Existing sidecar indexes work unchanged. |
+| Encryption at rest | Not built. |
+| Integrity evidence | Not built. |
+| Cluster feature gate | **Not built.** Nothing stops a table selecting `fnf` while a node that cannot read it is in the cluster. |
+| Export to Cassandra | Works as described: switch the table to `'bti'` and compact. |
+
+The format version is 1 and may change. A later version that builds the hand-rolled body
+will not read version 1 frames as its own; version 1 files are rewritten by compaction.
+
 ## Decision
 
 Add a second on-disk format, **`fnf` (Ferrosa native format)**, which is **opt-in per table.

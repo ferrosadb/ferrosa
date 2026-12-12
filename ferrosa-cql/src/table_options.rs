@@ -7,8 +7,9 @@
 //!
 //! The accepted options are the ones `CREATE TABLE` already stores:
 //! `compaction`, `compression`, `comment`, `default_time_to_live`,
-//! `gc_grace_seconds` and `bloom_filter_fp_chance`. Like Cassandra, a map
-//! option (`compaction`, `compression`) replaces the whole map.
+//! `gc_grace_seconds` and `bloom_filter_fp_chance`, and `sstable_format`
+//! (`'bti'` or `'fnf'`, ADR-022), which is stored as a table extension. Like
+//! Cassandra, a map option (`compaction`, `compression`) replaces the whole map.
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,6 +28,7 @@ enum TableOption {
     DefaultTimeToLive(i32),
     GcGraceSeconds(i32),
     BloomFilterFpChance(f64),
+    SstableFormat(ferrosa_sstable::fnf::SstableFormat),
 }
 
 /// A validated set of table option assignments from `ALTER TABLE ... WITH`.
@@ -71,10 +73,54 @@ impl TableOptionPatch {
                 TableOption::DefaultTimeToLive(ttl) => params.default_time_to_live = *ttl,
                 TableOption::GcGraceSeconds(gc) => params.gc_grace_seconds = *gc,
                 TableOption::BloomFilterFpChance(fp) => params.bloom_filter_fp_chance = *fp,
+                // Stored as a table extension, not a param: see `sstable_format`.
+                TableOption::SstableFormat(_) => {}
             }
         }
         params
     }
+
+    /// The data file format the statement selects, if it names one. The
+    /// caller stores it under the `sstable_format` table extension.
+    pub fn sstable_format(&self) -> Option<ferrosa_sstable::fnf::SstableFormat> {
+        self.options.iter().find_map(|option| match option {
+            TableOption::SstableFormat(format) => Some(*format),
+            _ => None,
+        })
+    }
+}
+
+/// The `sstable_format` a `CREATE TABLE ... WITH` names, validated. `CREATE
+/// TABLE` ignores options it does not know, so this one is checked on its
+/// own: a misspelt format must refuse the statement, not create a BTI table.
+pub fn sstable_format_option(
+    options: &[(String, String)],
+) -> Result<Option<ferrosa_sstable::fnf::SstableFormat>, CqlError> {
+    let mut found = None;
+    for (name, value) in options {
+        if !name.eq_ignore_ascii_case(ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(CqlError::Invalid(format!(
+                "table option '{}' is given more than once",
+                ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION
+            )));
+        }
+        found = Some(parse_sstable_format(value)?);
+    }
+    Ok(found)
+}
+
+fn parse_sstable_format(value: &str) -> Result<ferrosa_sstable::fnf::SstableFormat, CqlError> {
+    let name = value.trim().trim_matches('\'');
+    ferrosa_sstable::fnf::SstableFormat::parse(name).ok_or_else(|| {
+        invalid(
+            ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION,
+            value,
+            "expected 'bti' or 'fnf'",
+        )
+    })
 }
 
 fn parse_option(name: &str, value: &str) -> Result<TableOption, CqlError> {
@@ -109,10 +155,11 @@ fn parse_option(name: &str, value: &str) -> Result<TableOption, CqlError> {
             }
             Ok(TableOption::BloomFilterFpChance(fp))
         }
+        "sstable_format" => parse_sstable_format(value).map(TableOption::SstableFormat),
         _ => Err(CqlError::Invalid(format!(
             "unknown or unsupported table option '{name}' in ALTER TABLE ... WITH; \
              supported: compaction, compression, comment, default_time_to_live, \
-             gc_grace_seconds, bloom_filter_fp_chance"
+             gc_grace_seconds, bloom_filter_fp_chance, sstable_format"
         ))),
     }
 }
@@ -187,6 +234,62 @@ mod tests {
     #[test]
     fn an_empty_patch_is_empty() {
         assert!(TableOptionPatch::parse(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sstable_format_names_bti_or_fnf_and_changes_no_param() {
+        use ferrosa_sstable::fnf::SstableFormat::{Bti, Fnf};
+        let current = TableParams::default();
+        let patch = TableOptionPatch::parse(&opts(&[("SSTABLE_FORMAT", "fnf")])).unwrap();
+        assert!(!patch.is_empty());
+        assert_eq!(patch.sstable_format(), Some(Fnf));
+        assert_eq!(
+            serde_json::to_value(patch.apply_to(&current)).unwrap(),
+            serde_json::to_value(&current).unwrap(),
+            "the format is a table extension, not a param"
+        );
+        let both = TableOptionPatch::parse(&opts(&[
+            ("gc_grace_seconds", "10"),
+            ("sstable_format", "BTI"),
+        ]))
+        .unwrap();
+        assert_eq!(both.sstable_format(), Some(Bti));
+        assert_eq!(both.apply_to(&current).gc_grace_seconds, 10);
+        assert_eq!(
+            TableOptionPatch::parse(&opts(&[("gc_grace_seconds", "10")]))
+                .unwrap()
+                .sstable_format(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_unknown_sstable_format_is_refused_in_alter_and_in_create() {
+        for bad in ["big", "", "fnf2", "{'class': 'fnf'}"] {
+            let err = TableOptionPatch::parse(&opts(&[("sstable_format", bad)])).unwrap_err();
+            assert!(
+                matches!(&err, CqlError::Invalid(msg) if msg.contains("sstable_format")),
+                "{bad}: {err:?}"
+            );
+            let err = sstable_format_option(&opts(&[("sstable_format", bad)])).unwrap_err();
+            assert!(
+                matches!(&err, CqlError::Invalid(msg) if msg.contains("sstable_format")),
+                "{bad}: {err:?}"
+            );
+        }
+        assert_eq!(
+            sstable_format_option(&opts(&[("comment", "x")])).unwrap(),
+            None
+        );
+        assert_eq!(
+            sstable_format_option(&opts(&[("comment", "x"), ("Sstable_Format", "fnf")])).unwrap(),
+            Some(ferrosa_sstable::fnf::SstableFormat::Fnf)
+        );
+        assert!(sstable_format_option(&opts(&[
+            ("sstable_format", "fnf"),
+            ("sstable_format", "bti")
+        ]))
+        .is_err());
     }
 
     #[test]

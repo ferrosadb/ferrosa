@@ -1,24 +1,35 @@
 //! Module: `fnf` (Ferrosa native format) framing: header, footer, frame chain and scan.
 //! Correctness: No byte is handed to a caller as a frame, header or footer before its CRC32C passes.
-//! Last revised: 2026-12-11
-//! Last changed: First slice of ADR-022: framing only, nothing reads or writes fnf in the engine.
+//! Last revised: 2026-12-12
+//! Last changed: The writer and reader can produce and read fnf data files (framer, slot directory).
 //!
-//! This is the framing layer of the format proposed in ADR-022
-//! (`specs/decisions/022-ferrosa-native-sstable-format.md`). It treats a frame
-//! body as opaque bytes. The record body (meta block, cells, value arena), the
-//! trie index, chunk directories, encryption and integrity evidence are not
-//! here yet, and no engine path selects this format: `fnf` is opt-in per table
-//! and BTI stays the default.
+//! This is the data file of the format proposed in ADR-022
+//! (`specs/decisions/022-ferrosa-native-sstable-format.md`), version 1:
 //!
-//! All integers are little-endian. The format version is 1 and is not stable:
-//! nothing in a release writes it.
+//! - **What a frame holds.** The bytes of a partition in the BTI encoding,
+//!   split into bounded frames. The hand-rolled body of ADR-022 (meta block,
+//!   cells, value arena) is not built, so the partition index, row index,
+//!   filter and statistics components are the same as for a BTI table.
+//! - **How a position is found.** [`directory`] maps a position in the
+//!   partition stream to the frame that holds it; [`framer`] writes the
+//!   frames, the directory and the footer.
+//! - **What is missing.** Compression of frame bodies, encryption, integrity
+//!   evidence, ranged reads against object storage, and the cluster feature
+//!   gate. A table selects the format with `sstable_format = 'fnf'`; BTI is
+//!   the default.
+//!
+//! All integers are little-endian. The format version is 1 and is a preview:
+//! it may change, and a file written now may need rewriting (by compaction
+//! with `sstable_format = 'bti'`) before a later version reads it.
 //!
 //! Formal model: `specs/lean4/Ferrosa/Storage/Format.lean` (framing, scan,
 //! file states, resynchronisation) and `ObjectFormat.lean` (frame chain).
 
 pub mod chain;
+pub mod directory;
 pub mod footer;
 pub mod frame;
+pub mod framer;
 pub mod header;
 pub mod scan;
 
@@ -35,12 +46,36 @@ pub const FOOTER_MAGIC: [u8; 8] = *b"FRSSTF01";
 pub const VERSION: u16 = 1;
 
 /// Which on-disk format a data file is in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SstableFormat {
     /// Cassandra's BTI format. It has no magic, so it is "anything that is not fnf".
+    #[default]
     Bti,
     /// Ferrosa native format.
     Fnf,
+}
+
+impl SstableFormat {
+    /// The format an option value names: `bti` or `fnf`, in any case, with
+    /// surrounding space ignored. `None` for anything else.
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("bti") {
+            Some(Self::Bti)
+        } else if name.eq_ignore_ascii_case("fnf") {
+            Some(Self::Fnf)
+        } else {
+            None
+        }
+    }
+
+    /// The name [`Self::parse`] accepts for this format.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bti => "bti",
+            Self::Fnf => "fnf",
+        }
+    }
 }
 
 /// Decides the format from the first bytes of a data file.
@@ -95,6 +130,8 @@ pub enum FnfError {
     ChainPastLast,
     /// A frame was appended at a position its chain does not allow.
     ChainMisuse { why: &'static str },
+    /// The slot directory does not describe the file it is stored in.
+    Directory { why: &'static str },
 }
 
 impl fmt::Display for FnfError {
@@ -139,6 +176,7 @@ impl fmt::Display for FnfError {
             Self::ChainNoLast => write!(f, "fnf: a partition chain has no last frame"),
             Self::ChainPastLast => write!(f, "fnf: frames follow the last frame of a chain"),
             Self::ChainMisuse { why } => write!(f, "fnf: chain writer misuse: {why}"),
+            Self::Directory { why } => write!(f, "fnf: slot directory refused: {why}"),
         }
     }
 }

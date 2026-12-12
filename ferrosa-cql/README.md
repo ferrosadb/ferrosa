@@ -510,6 +510,18 @@ passed `params: None` and every `ALTER ... WITH` was acknowledged as a no-op
 (t_970e689b). `CREATE TABLE` still ignores unknown options and bad values
 (t_3505b66b).
 
+### `sstable_format` table option (2026-12-12)
+
+`CREATE TABLE ... WITH sstable_format = 'fnf'` and `ALTER TABLE ks.t WITH
+sstable_format = 'fnf'` select the data file format of the table's new
+SSTables: `'bti'` (the default) or `'fnf'` (ADR-022, a preview). The value is
+stored under the `sstable_format` table extension, where the storage engine
+reads it; it is not a `TableParams` field. Any other value is InvalidRequest
+naming the option, in `CREATE` as well as `ALTER`, and changes nothing. A
+table that names no format carries no extension and follows the node's
+default (`[storage] sstable_format`, BTI unless set). Existing SSTables are
+not rewritten; compaction writes the format the table names when it runs.
+
 ### jsonb DDL is standalone-only for now (T-300)
 
 `CREATE TABLE`, `ALTER TABLE ADD`, `CREATE TYPE` and `ALTER TYPE ADD` that

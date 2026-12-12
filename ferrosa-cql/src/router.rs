@@ -12987,11 +12987,22 @@ async fn route_create_table(
             .collect(),
         params: parse_table_params(&s.table_options),
         flags: HashSet::new(),
-        extensions: s
-            .extensions
-            .as_ref()
-            .map(|pairs| pairs.iter().cloned().collect())
-            .unwrap_or_default(),
+        extensions: {
+            let mut extensions: HashMap<String, String> = s
+                .extensions
+                .as_ref()
+                .map(|pairs| pairs.iter().cloned().collect())
+                .unwrap_or_default();
+            // `WITH sstable_format = 'fnf'` is stored as a table extension,
+            // where the storage engine reads it (ADR-022).
+            if let Some(format) = crate::table_options::sstable_format_option(&s.table_options)? {
+                extensions.insert(
+                    ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
+                    format.name().to_string(),
+                );
+            }
+            extensions
+        },
         is_system: false,
     };
 
@@ -13414,10 +13425,17 @@ async fn route_alter_table(
     // must carry the CURRENT params with the patch merged on.
     let option_patch = crate::table_options::TableOptionPatch::parse(&s.table_options)?;
 
-    let extensions: Option<HashMap<String, String>> =
+    let mut extensions: Option<HashMap<String, String>> =
         s.extensions.map(|pairs| pairs.into_iter().collect());
     if let Some(extensions) = &extensions {
         refuse_server_only_extensions(extensions)?;
+    }
+    // `WITH sstable_format = '...'` is stored as a table extension.
+    if let Some(format) = option_patch.sstable_format() {
+        extensions.get_or_insert_with(HashMap::new).insert(
+            ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
+            format.name().to_string(),
+        );
     }
 
     let mut updates = TableUpdates {
@@ -25013,6 +25031,164 @@ mod tests {
         let ctx = alter_options_ctx(&auth);
         let stmt = crate::parser::parse(cql)?;
         route(state, &ctx, stmt).await.map(|_| ())
+    }
+
+    /// The `sstable_format` extension of `ks.<table>` as the schema registry
+    /// and the storage engine each hold it.
+    fn sstable_format_of(state: &SharedState, table: &str) -> (Option<String>, Option<String>) {
+        let key = ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION;
+        let registry = state
+            .schema
+            .snapshot()
+            .tables
+            .get(&("ks".to_string(), table.to_string()))
+            .expect("table exists")
+            .extensions
+            .get(key)
+            .cloned();
+        let engine = state
+            .engine
+            .table_schema(&ferrosa_storage::TableId::new("ks", table))
+            .expect("table registered with the engine")
+            .extensions
+            .get(key)
+            .cloned();
+        (registry, engine)
+    }
+
+    /// `CREATE TABLE ... WITH sstable_format` and `ALTER TABLE ... WITH
+    /// sstable_format` reach the storage engine, which is what picks the
+    /// format of the next data file; a table that names none carries none.
+    #[tokio::test]
+    async fn sstable_format_is_set_by_create_and_alter_and_reaches_the_engine() {
+        let (state, _dir) = alter_options_fixture().await;
+        assert_eq!(
+            sstable_format_of(&state, "t"),
+            (None, None),
+            "a table that names no format carries none: BTI stays the default"
+        );
+
+        run_alter(
+            &state,
+            "CREATE TABLE ks.native (k int PRIMARY KEY, v text) WITH sstable_format = 'fnf'",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sstable_format_of(&state, "native"),
+            (Some("fnf".to_string()), Some("fnf".to_string()))
+        );
+
+        let before = alter_options_params(&state);
+        run_alter(&state, "ALTER TABLE ks.t WITH sstable_format = 'fnf'")
+            .await
+            .unwrap();
+        assert_eq!(
+            sstable_format_of(&state, "t"),
+            (Some("fnf".to_string()), Some("fnf".to_string()))
+        );
+        assert_eq!(
+            params_json(&alter_options_params(&state)),
+            params_json(&before),
+            "no other option changes"
+        );
+        run_alter(&state, "ALTER TABLE ks.t WITH sstable_format = 'bti'")
+            .await
+            .unwrap();
+        assert_eq!(
+            sstable_format_of(&state, "t"),
+            (Some("bti".to_string()), Some("bti".to_string()))
+        );
+
+        for refused in [
+            "ALTER TABLE ks.t WITH sstable_format = 'parquet'",
+            "CREATE TABLE ks.bad (k int PRIMARY KEY, v text) WITH sstable_format = 'parquet'",
+        ] {
+            let err = run_alter(&state, refused).await.unwrap_err();
+            assert!(
+                matches!(&err, CqlError::Invalid(msg) if msg.contains("sstable_format")),
+                "{refused}: {err:?}"
+            );
+        }
+        assert_eq!(
+            sstable_format_of(&state, "t").0,
+            Some("bti".to_string()),
+            "a refused ALTER changes nothing"
+        );
+        assert!(
+            !state
+                .schema
+                .snapshot()
+                .tables
+                .contains_key(&("ks".to_string(), "bad".to_string())),
+            "a refused CREATE creates nothing"
+        );
+    }
+
+    /// Every `Data.db` under `dir` whose path names `table`.
+    fn data_files_of(dir: &std::path::Path, table: &str) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        // Bounded by the directory tree of one test's temp dir.
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(&next).expect("read_dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.to_string_lossy().ends_with("Data.db")
+                    && path.to_string_lossy().contains(table)
+                {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    /// From CQL down to the bytes on disk: a table created with
+    /// `sstable_format = 'fnf'` flushes an fnf data file, and a SELECT reads
+    /// the row back out of it.
+    #[tokio::test]
+    async fn a_table_created_as_fnf_writes_fnf_files_and_selects_from_them() {
+        let (state, dir) = alter_options_fixture().await;
+        run_alter(
+            &state,
+            "CREATE TABLE ks.native (k int PRIMARY KEY, v text) WITH sstable_format = 'fnf'",
+        )
+        .await
+        .unwrap();
+        for i in 0..50 {
+            run_alter(
+                &state,
+                &format!("INSERT INTO ks.native (k, v) VALUES ({i}, 'value-{i}-end')"),
+            )
+            .await
+            .unwrap();
+        }
+        let tid = ferrosa_storage::TableId::new("ks", "native");
+        state.engine.flush(&tid).unwrap();
+
+        let files = data_files_of(dir.path(), "native");
+        assert!(!files.is_empty(), "the flush wrote a data file");
+        for file in &files {
+            let bytes = std::fs::read(file).unwrap();
+            assert_eq!(
+                ferrosa_sstable::fnf::sniff_format(&bytes),
+                ferrosa_sstable::fnf::SstableFormat::Fnf,
+                "{} is not an fnf file",
+                file.display()
+            );
+        }
+
+        let auth = dev_auth();
+        let ctx = alter_options_ctx(&auth);
+        let stmt = crate::parser::parse("SELECT v FROM ks.native WHERE k = 7").unwrap();
+        let RouteResult::Result(body) = route(&state, &ctx, stmt).await.unwrap() else {
+            panic!("a SELECT returns a result frame");
+        };
+        let contains = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(b"value-7-end"), "the row for k = 7 is returned");
+        assert!(!contains(b"value-8-end"), "and no other row");
     }
 
     /// The red at the real entry point: ALTER, then read the options back from

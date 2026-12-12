@@ -190,6 +190,7 @@ bandwidth-rich, CPU-poor host should not.
 |---|---|---|
 | `FERROSA_SSTABLE_COMPRESSION` | Default codec for tables whose schema selects none. Set-but-empty is treated as unset, so `fly machine update --env KEY=` clears it | `lz4`; one of `lz4`, `zstd`, `none` |
 | `FERROSA_SSTABLE_ZSTD_LEVEL` | Zstd level for that codec and for the zstd schema fallback | `3`; `-7`–`22` |
+| `FERROSA_SSTABLE_FORMAT` (TOML `[storage] sstable_format`) | Data file format for tables whose schema names none. `fnf` is a preview and is not compressed (ADR-022) | `bti`; one of `bti`, `fnf` |
 
 A per-table `compression.class` schema extension always wins over these; the
 knobs only supply the fallback. The extension is matched on its **last dotted

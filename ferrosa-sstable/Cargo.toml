@@ -21,6 +21,7 @@ lz4_flex = "0.14"
 memmap2 = "0.9"
 rayon = "1"
 tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
 zstd = "0.14.3"
 # T-034 (L6 loom model, tests/pump_loom.rs). Optional and feature-gated
 # rather than a plain dev-dependency behind `RUSTFLAGS="--cfg loom"` (loom's

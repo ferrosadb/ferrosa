@@ -388,6 +388,9 @@ impl<R: ReadAt> SSTableReader<R> {
                 "independent verification requires Digest.crc32".into(),
             ))
         })?;
+        if let Some(file) = &self.fnf {
+            return self.verify_fnf_integrity(file, expected, mode, check);
+        }
         self.data
             .with_read_session(|data| {
                 let source = match VerificationSource::new(
@@ -429,6 +432,44 @@ impl<R: ReadAt> SSTableReader<R> {
                 Ok(VerifiedData {
                     reader: self,
                     counts,
+                })
+            })
+    }
+}
+
+impl<R: ReadAt> SSTableReader<R> {
+    /// The `fnf` form of [`Self::verify_integrity`]: one pass hashes the
+    /// stored file against the digest, a second decodes every partition from
+    /// frames whose CRC32C is checked as they are read. Two passes over the
+    /// file, where BTI needs one.
+    fn verify_fnf_integrity(
+        &self,
+        file: &fnf_source::FnfFile,
+        expected: u32,
+        mode: VerificationMode,
+        mut check: impl FnMut(VerificationEvent) -> Result<()>,
+    ) -> std::result::Result<VerifiedData<'_, R>, VerificationError> {
+        self.data
+            .with_read_session(|data| {
+                let digest = PhysicalStream::new(data, file.physical_len).finish(expected);
+                let source = fnf_source::FnfData::new(data, file, None);
+                let mut parser = DataReader::new(&source, &self.stored, 0);
+                let parsed = match mode {
+                    VerificationMode::Framing => scan_framing(&mut parser, &mut check),
+                    VerificationMode::DecodeRows => scan_rows(&mut parser, &mut check),
+                };
+                Ok((digest, parsed))
+            })
+            .map_err(VerificationError::Digest)
+            .and_then(|(digest, parsed)| {
+                digest.map_err(VerificationError::Digest)?;
+                let counts = parsed.map_err(VerificationError::Readback)?;
+                Ok(VerifiedData {
+                    reader: self,
+                    counts: Counts {
+                        raw_bytes: file.physical_len,
+                        ..counts
+                    },
                 })
             })
     }

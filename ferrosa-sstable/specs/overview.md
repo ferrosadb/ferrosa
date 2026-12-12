@@ -535,8 +535,23 @@ are logical chunk observations, not physical device reads or compressed bytes.
 
 ## `fnf` framing layer (2026-12-11)
 
-`src/fnf/` holds the framing layer of the format in ADR-022. It has no callers
-in this crate or any other. The reader and writer above are BTI only.
+`src/fnf/` holds version 1 of the data file of the format in ADR-022. The
+writer and the reader above use it when a table selects it (2026-12-12):
+
+- **Write.** `SSTableWriter` sends its partition stream through
+  `fnf::framer::Framer` when `WriteOptions.format` is `Fnf`. The framer wraps
+  the stream in frames, ends each partition's chain where the writer ends the
+  partition, and finishes the file with the slot directory and the footer.
+  The table's compression codec is not applied.
+- **Read.** `SSTableReader::open` sniffs the first eight bytes of `Data.db`.
+  For an `fnf` file it loads the slot directory (a file whose footer or
+  directory does not verify is refused) and serves every read through `reader::fnf_source::FnfData`, which
+  presents the frames as the partition stream the BTI decoder already reads.
+  Point reads, partition iteration, scans, the compaction scan and
+  `verify_integrity` all go through it.
+- **Positions.** The partition index and the row index hold positions in the
+  partition stream, as for BTI. They are byte-identical to those of an
+  uncompressed BTI table holding the same data.
 
 ```text
 fnf data file

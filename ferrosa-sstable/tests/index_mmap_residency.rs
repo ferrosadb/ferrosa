@@ -322,6 +322,7 @@ fn write_sstable(n: usize) -> (tempfile::TempDir, std::path::PathBuf, u64) {
         bloom_fp_chance: 0.01,
         chunk_size: 16 * 1024,
         verify_output: false,
+        format: Default::default(),
     };
     let mut writer = SSTableWriter::new_file_backed(options, header(), staging.join("Data.db"))
         .expect("new_file_backed");

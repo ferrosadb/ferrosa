@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sstable
 doc: fmea
-last_updated: 2026-12-11 (fnf framing layer)
+last_updated: 2026-12-12 (fnf data files)
 ---
 
 # ferrosa-sstable — FMEA / Known Issues
@@ -263,5 +263,13 @@ The design-level analysis for the whole format is in
 | FNF-5 | A valid footer with a wrong count is trusted | A file missing partitions is treated as complete | 9 | 2 | 2 | 36 | `state_of` compares the footer's count with the scan; `file_state_follows_the_model` |
 | FNF-6 | Resync cost on adversarial data | A region dense with sync words and plausible lengths makes resync compute a checksum per candidate | 4 | 2 | 6 | 48 | None yet. Bounded by region size times frame limit. Needs a budget before the scan is exposed to untrusted files. |
 | FNF-7 | The scan needs the whole region in memory | Cannot be used on a large file | 6 | 9 | 1 | 54 | Not wired to any caller. A windowed scan over `ReadAt` is on the roadmap. |
+| FNF-8 | A slot directory entry points at the wrong frame | Bytes of another partition are decoded at a position | 10 | 2 | 2 | 40 | The directory is covered by a CRC32C in the footer; `Directory::decode` refuses entries that are out of order or outside the file; `read_slot` refuses a slot whose verified frames do not add up to the length the directory gives. `a_slot_pointing_at_the_wrong_frame_is_refused`, `a_directory_that_does_not_describe_a_file_is_refused` |
+| FNF-9 | An `fnf` file is read by the BTI path, or a BTI file by the `fnf` path | Garbage decoded | 9 | 2 | 3 | 54 | The format is taken from the file's own first eight bytes at open, never from the table option. An `fnf` data file with a `CompressionInfo.db` is refused. `fnf_reads_back_what_bti_reads_back`, `changing_a_table_between_bti_and_fnf_keeps_every_row` (storage) |
+| FNF-10 | The writer ends a file inside a partition, or frames a partition without its last frame | A partition missing rows is published | 10 | 2 | 2 | 40 | `Framer::finish` refuses while a partition is open; the writer's own gate refuses an unfinished streamed partition; the read-back check after every write counts partitions. `the_framer_refuses_misuse` |
+| FNF-11 | A file with no footer is served with fewer partitions than were written | Missing rows, silently | 9 | 2 | 2 | 36 | `SSTableReader::open` refuses an `fnf` file whose footer or directory does not verify, so the engine excludes it at startup and self-heal re-fetches it. `a_file_with_no_footer_is_refused_by_the_reader_and_walkable_by_a_tool`, `a_damaged_stored_directory_is_not_trusted`; in storage, the truncated-file startup and self-heal tests pass with `FERROSA_SSTABLE_FORMAT=fnf`. |
+| FNF-12 | Salvage of a file damaged in the middle | A tool walking the frames recovers only the partitions before the damage | 4 | 2 | 4 | 32 | Stated limit of version 1: positions count from the start of the stream. Needs the windowed scan with resync, or frames that carry their stream position. No salvage tool exists yet. |
+| FNF-13 | `fnf` files are not compressed | Larger files, more storage and transfer cost than BTI with LZ4 | 5 | 10 | 1 | 50 | Warned once per process; documented. Open work: compress frame bodies. |
+| FNF-14 | A node that predates `fnf` opens an `fnf` file | It parses the file as BTI and fails, or decodes garbage | 9 | 3 | 5 | 135 | None in code. There is no cluster feature gate yet (t_ac228e4d). Every node must run a build that reads `fnf` before any table selects it. |
+| FNF-15 | The directory grows with the file | 16 bytes of memory per 32 KiB of data in the writer and in every open reader | 4 | 5 | 3 | 60 | Same order as BTI's chunk offsets (8 bytes per 16 KiB). A directory over 1 GiB is refused at open. |
 
 Each control was checked by breaking it and confirming the named test fails.
