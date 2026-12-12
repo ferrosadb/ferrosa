@@ -107,7 +107,10 @@ pub fn query_audit_log(
         return Err(SchemaError::PermissionDenied {
             role: auth.role.clone(),
             permission: Permission::Select,
-            resource: Resource::Table("system_auth".to_string(), "audit_log".to_string()),
+            resource: Box::new(Resource::Table(
+                "system_auth".to_string(),
+                "audit_log".to_string(),
+            )),
         });
     }
     Ok(sink.query())

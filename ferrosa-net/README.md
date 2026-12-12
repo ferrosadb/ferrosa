@@ -331,6 +331,11 @@ TEST-NET-2 addresses (198.51.100.0/24) in memory: `RpcClient` dials them over a
 slow-retry lane tests use it; the `peer.rs` outage tests still use loopback
 with a real `RpcServer` (t_cfdc0f61).
 
+`send_future_stays_small` (`peer.rs`) bounds the size of the
+`PeerManager::send` and `ensure_peer` futures (2048 B and 512 B). Every replica
+read and write holds one, so a dial or pool replacement inlined into them
+again (5032 B and 3384 B before they were boxed, t_7cba4b23) fails the test.
+
 ## Specs
 
 - [Architecture overview](specs/overview.md) — module map, invariants, position

@@ -1541,12 +1541,12 @@ mod tests {
         let mut encoder = CqlCodec::new(DEFAULT_MAX_FRAME_SIZE);
         encoder.set_compression(Compression::Lz4);
 
-        let body = crate::error::CqlError::WriteTimeout {
-            consistency: ferrosa_cluster::consistency::ConsistencyLevel::LocalQuorum,
-            received: 1,
-            required: 2,
-            write_type: "SIMPLE",
-        }
+        let body = crate::error::CqlError::write_timeout(
+            ferrosa_cluster::consistency::ConsistencyLevel::LocalQuorum,
+            1,
+            2,
+            "SIMPLE",
+        )
         .encode_body();
 
         let frame = CqlFrame {

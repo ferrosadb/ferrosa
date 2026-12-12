@@ -54,7 +54,14 @@ SSTable rows for `system_schema.*` / `system_auth.*` are written by
   vector element. One check serves `create_table[_internal]`,
   `alter_table[_internal]`, `alter_type_add_field`, `apply_snapshot` and the
   propose-side `check_create_table_jsonb` / `check_alter_table_jsonb`. Errors
-  are `SchemaError::JsonbInKey` and `SchemaError::JsonbNesting`.
+  are `SchemaError::JsonbInKey` and `SchemaError::JsonbNesting` (payloads
+  boxed as `JsonbInKeyInfo` / `JsonbNestingInfo`).
+- **Error size** ([`error.rs`](src/error.rs)) — `SchemaError` is returned on
+  every CQL request's schema lookups, so payloads larger than two `String`s are
+  boxed (`PermissionDenied.resource`, `FieldExists`/`FieldNotFound` as
+  `UdtField`, the jsonb variants). It is 56 bytes (was 104; this also shrinks
+  `GraphError`, which wraps it); `schema_error_is_small` pins the size and
+  `display_golden` pins every message.
 - **jsonb DDL capability gate — REMOVED** (T-300, D24, D32) — the interim
   capability gate was removed from the tree, not disabled. jsonb is a first-class
   data type: it ships standalone, paired and clustered with no flag, env var,

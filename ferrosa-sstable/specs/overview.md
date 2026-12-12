@@ -460,6 +460,16 @@ reads still fail even when the cached extent is larger than the current file.
 Restoring the original bytes lets a fresh read succeed without another metadata
 probe. Mutating a published generation in place is not a supported update path.
 
+End of file is judged against the captured extent, so a Data.db cut short after
+open fails a scan, an iterator or a clustering read instead of ending it early,
+including a cut that falls on a partition boundary. The partition-offsets walk
+(`partition_offsets`, used by `skip_to_next_partition` in the range merger)
+stops at the first read error; the reader then marks the list incomplete and
+logs one error line. A skip past the last walked partition decodes forward
+instead of jumping to end of file, so the read error reaches the caller and no
+later partition is dropped. The token-summary walk logs the same condition; a
+seek already decodes forward from an earlier sample.
+
 A read that probes several SSTables prepares its key once as a
 `reader::PointKey`. The key's Murmur3 filter hash and its byte-comparable
 encoding depend only on the key, so each is computed at most once per read, on

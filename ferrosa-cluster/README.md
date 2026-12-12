@@ -1356,6 +1356,13 @@ pins that a stuck `Joining` member is reported unhealthy and repaired, while
 `Leaving` / `Decommissioned` / `Learner` are never promoted, CL-29). All run on
 deterministic in-process harnesses unless gated behind `live-infra-tests`.
 
+Future-size bounds (t_7cba4b23): `cluster_request_futures_stay_small`
+(`coordinator/mod.rs`, 4096 B for `WritePath::write`, the coordinator writes
+and the limited-rows reads) and `remote_replica_write_future_stays_small`
+(`coordinator/write.rs`, 3072 B). A request's spawned task holds these
+futures, so a cold path (pair arm, full refetch, read repair, peer dial) that
+is inlined again fails them; each is boxed at its call site with a comment.
+
 Range-scan memory boundedness is guarded by two allocator-tracking suites:
 `range_scan_streaming_memory_bound` (the coordinator **Stream** API is O(1) in N)
 and `replica_scan_serialization_memory_bound` (drives the REAL wire serialization

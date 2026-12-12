@@ -385,9 +385,10 @@ and (by default) self-verifies.
 **Read path**: `get_partition` checks the bloom filter, walks the partition trie
 to a Data.db offset, then decodes the partition (decompressing chunks through a
 bounded immutable chunk cache when compressed). Streaming reads walk Data.db directly with
-constant per-partition memory. Point reads measure the immutable Data.db once per
-reader and measure it again after any failed point read (`specs/overview.md`,
-"Point-read probe cost").
+constant per-partition memory. The reader measures the immutable Data.db once,
+when it opens; point reads, scans and clustering reads all use that length and
+never measure the file again, so a file cut short afterwards fails the read
+instead of ending it early (`specs/overview.md`, "Point-read probe cost").
 
 ## Legacy nanosecond timestamps (t_cf637b6e)
 
