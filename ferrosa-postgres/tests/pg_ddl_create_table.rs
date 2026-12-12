@@ -1634,3 +1634,146 @@ async fn date_and_time_text_round_trips_through_insert_copy_and_where() {
         [Some("1".to_string())]
     );
 }
+
+/// The SQLSTATE, message, detail and constraint of a statement that must fail.
+fn db_error<T: std::fmt::Debug>(
+    what: &str,
+    result: Result<T, tokio_postgres::Error>,
+) -> [Option<String>; 4] {
+    let err = result.expect_err(what);
+    let db = err
+        .as_db_error()
+        .unwrap_or_else(|| panic!("{what}: not a server error: {err:?}"));
+    [
+        Some(db.code().code().to_string()),
+        Some(db.message().to_string()),
+        db.detail().map(str::to_string),
+        db.constraint().map(str::to_string),
+    ]
+}
+
+/// The `[code, message, detail, constraint]` PostgreSQL 17 sends for a duplicate key.
+fn unique_violation(table: &str, key: &str) -> [Option<String>; 4] {
+    [
+        Some("23505".to_string()),
+        Some(format!(
+            "duplicate key value violates unique constraint \"{table}_pkey\""
+        )),
+        Some(format!("Key {key} already exists.")),
+        Some(format!("{table}_pkey")),
+    ]
+}
+
+/// t_ffc81e6e — an INSERT whose primary key already exists raises 23505 and
+/// leaves the row as it was. A plain INSERT used to overwrite it, which loses
+/// data for any client that relies on first-writer-wins. Expected errors and
+/// rows are PostgreSQL 17's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inserting_an_existing_primary_key_is_a_unique_violation() {
+    use futures::SinkExt;
+    let fx = start().await;
+    for sql in [
+        "CREATE TABLE cov_kv (k text PRIMARY KEY, v integer DEFAULT 0, note text)",
+        "INSERT INTO cov_kv (k, v) VALUES ('a', 1)",
+        "CREATE TABLE ck2 (a integer, b integer, v integer, PRIMARY KEY (a, b))",
+        "INSERT INTO ck2 (a, b, v) VALUES (1, 1, 1), (1, 2, 2)",
+        "CREATE TABLE nokey (x integer)",
+    ] {
+        fx.client
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let v_of = |k: &'static str| {
+        let sql = format!("SELECT count(*), max(v) FROM cov_kv WHERE k = '{k}'");
+        let fx = &fx;
+        async move { first_row_text(fx, &sql).await }
+    };
+    let row = |n: &str, v: Option<&str>| vec![Some(n.to_string()), v.map(str::to_string)];
+
+    let dup = fx
+        .client
+        .batch_execute("INSERT INTO cov_kv (k, v) VALUES ('a', 9)")
+        .await;
+    assert_eq!(
+        db_error("a second 'a'", dup),
+        unique_violation("cov_kv", "(k)=(a)")
+    );
+    assert_eq!(v_of("a").await, row("1", Some("1")), "the first row stands");
+
+    // A statement is all or nothing: the fresh 'c' is not written either.
+    let mixed = fx
+        .client
+        .batch_execute("INSERT INTO cov_kv (k, v) VALUES ('c', 3), ('a', 5)")
+        .await;
+    assert_eq!(
+        db_error("'c' then 'a'", mixed),
+        unique_violation("cov_kv", "(k)=(a)")
+    );
+    assert_eq!(v_of("c").await, row("0", None));
+    assert_eq!(v_of("a").await, row("1", Some("1")));
+
+    // A key repeated inside one statement conflicts with itself.
+    let twice = fx
+        .client
+        .batch_execute("INSERT INTO cov_kv (k, v) VALUES ('b', 1), ('b', 2)")
+        .await;
+    assert_eq!(
+        db_error("'b' twice", twice),
+        unique_violation("cov_kv", "(k)=(b)")
+    );
+    assert_eq!(v_of("b").await, row("0", None));
+
+    // A composite key names every column.
+    let composite = fx
+        .client
+        .batch_execute("INSERT INTO ck2 (a, b, v) VALUES (1, 2, 9)")
+        .await;
+    assert_eq!(
+        db_error("(1, 2) again", composite),
+        unique_violation("ck2", "(a, b)=(1, 2)")
+    );
+    assert_eq!(
+        first_row_text(&fx, "SELECT v FROM ck2 WHERE a = 1 AND b = 2").await,
+        [Some("2".to_string())]
+    );
+
+    // COPY is an INSERT too.
+    let sink = fx
+        .client
+        .copy_in("COPY cov_kv (k, v) FROM STDIN")
+        .await
+        .expect("COPY starts");
+    let mut sink = Box::pin(sink);
+    sink.send(bytes::Bytes::from_static(b"a\t7\n"))
+        .await
+        .expect("COPY payload is sent");
+    let copied = sink.as_mut().finish().await;
+    assert_eq!(
+        db_error("COPY of 'a'", copied),
+        unique_violation("cov_kv", "(k)=(a)")
+    );
+    assert_eq!(v_of("a").await, row("1", Some("1")));
+
+    // Not a conflict: ON CONFLICT takes the row, a deleted key is free again, and
+    // a table with no primary key keeps duplicates.
+    for sql in [
+        "INSERT INTO cov_kv (k, v) VALUES ('a', 100) ON CONFLICT (k) DO NOTHING",
+        "INSERT INTO cov_kv (k, v) VALUES ('d', 4)",
+        "DELETE FROM cov_kv WHERE k = 'd'",
+        "INSERT INTO cov_kv (k, v) VALUES ('d', 5)",
+        "INSERT INTO nokey (x) VALUES (1), (1)",
+        "INSERT INTO nokey (x) VALUES (1)",
+    ] {
+        fx.client
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert_eq!(v_of("a").await, row("1", Some("1")));
+    assert_eq!(v_of("d").await, row("1", Some("5")));
+    assert_eq!(
+        first_row_text(&fx, "SELECT count(*) FROM nokey").await,
+        [Some("3".to_string())]
+    );
+}

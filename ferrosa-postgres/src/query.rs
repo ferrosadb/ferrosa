@@ -3607,6 +3607,15 @@ pub(crate) async fn execute_insert(
         _ => None,
     };
     let mut claimed: std::collections::HashSet<Vec<SqlValue>> = std::collections::HashSet::new();
+    // A plain INSERT never overwrites: where the declared key is the storage key, a key
+    // that exists (committed, written earlier in this transaction, or proposed earlier in
+    // this statement) is a unique violation, as in PostgreSQL (t_ffc81e6e). A PK-less
+    // table's synthetic key is fresh per row, so it has nothing to check.
+    let refuse_duplicates = conflict.is_none()
+        && !meta
+            .partition_key
+            .iter()
+            .any(|c| is_synthetic_key_column(c));
     let mut affected: usize = 0;
     // The statement's own tag: one INSERT of N rows, not N INSERTs of one.
     let mut combined_returning: Option<QueryResult> = None;
@@ -3745,6 +3754,26 @@ pub(crate) async fn execute_insert(
 
         if let Err(error) = own_row(mvcc, txn.as_deref_mut(), meta.id, &pk_values).await {
             return vec![error];
+        }
+
+        if refuse_duplicates {
+            let row = ConflictKey {
+                pk: &pk_values,
+                ck: &ck_values,
+                proposed: &sql_values,
+            };
+            let found = refuse_duplicate_key(
+                engine,
+                schema,
+                meta,
+                ks,
+                &row,
+                &mut claimed,
+                txn.as_deref_mut(),
+            );
+            if let Err(error) = found {
+                return vec![error];
+            }
         }
 
         if let Some(action) = conflict {
@@ -3940,6 +3969,85 @@ fn conflict_action<'s>(
         ));
     }
     Ok(Some(&clause.action))
+}
+
+/// Refuse one proposed row of a plain `INSERT` whose key already exists, or that an
+/// earlier row of the same statement proposed. The existing row is read with
+/// [`read_current_row_for_update`], as `ON CONFLICT` reads it, so the read joins the
+/// read set a serializable COMMIT validates.
+fn refuse_duplicate_key(
+    engine: &StorageEngine,
+    schema: &Schema,
+    meta: &ferrosa_schema::TableMetadata,
+    ks: &str,
+    row: &ConflictKey<'_>,
+    claimed: &mut std::collections::HashSet<Vec<SqlValue>>,
+    txn: Option<&mut TxnWriteSet>,
+) -> Result<(), BackendMessage> {
+    let key = row
+        .pk
+        .iter()
+        .chain(row.ck)
+        .map(|v| crate::storage_provider::cql_to_value(v).map_err(|e| error_response("22000", &e)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let repeated = !claimed.insert(key.clone());
+    if !repeated {
+        let existing =
+            read_current_row_for_update(engine, schema, ks, &meta.name, row.pk, row.ck, txn, None)?;
+        if existing.is_none() {
+            return Ok(());
+        }
+    }
+    Err(unique_violation(ks, meta, &key))
+}
+
+/// PostgreSQL's `23505` for a duplicate primary key: the `<table>_pkey` constraint, and
+/// `Key (a, b)=(1, 2) already exists.` as the detail.
+fn unique_violation(
+    ks: &str,
+    meta: &ferrosa_schema::TableMetadata,
+    key: &[SqlValue],
+) -> BackendMessage {
+    let columns = crate::pg_key::storage_key_columns(meta);
+    let mut values = Vec::with_capacity(key.len());
+    for value in key {
+        match value_text(value) {
+            Ok(Some(text)) => values.push(text),
+            Ok(None) => values.push("null".to_string()),
+            Err(e) => {
+                return error_response(
+                    "XX000",
+                    &format!(
+                        "duplicate key in \"{}\": key has no text form: {e}",
+                        meta.name
+                    ),
+                )
+            }
+        }
+    }
+    let constraint = format!("{}_pkey", meta.name);
+    BackendMessage::ErrorResponse {
+        fields: vec![
+            (b'S', "ERROR".to_string()),
+            (b'V', "ERROR".to_string()),
+            (b'C', "23505".to_string()),
+            (
+                b'M',
+                format!("duplicate key value violates unique constraint \"{constraint}\""),
+            ),
+            (
+                b'D',
+                format!(
+                    "Key ({})=({}) already exists.",
+                    columns.join(", "),
+                    values.join(", ")
+                ),
+            ),
+            (b's', ks.to_string()),
+            (b't', meta.name.clone()),
+            (b'n', constraint),
+        ],
+    }
 }
 
 /// What one proposed row of an `INSERT ... ON CONFLICT` does.
@@ -9570,15 +9678,14 @@ mod txn_buffer_tests {
         engine.shutdown().unwrap();
     }
 
-    /// INVARIANT: duplicate keys WITHIN one statement resolve LAST-WRITE-WINS, and one
-    /// key writes one row.
+    /// INVARIANT: duplicate keys WITHIN one statement are a unique violation, and the
+    /// statement writes nothing.
     ///
-    /// Two VALUES tuples naming the same partition key are two writes to one row; the
-    /// row that survives is the LAST tuple's, and there is exactly one row for the key.
-    /// A bug that keyed the whole statement off row 0 -- or that left the FIRST value
-    /// in place -- would surface here as the wrong surviving value.
+    /// Two VALUES tuples naming the same primary key are refused with `23505`, as in
+    /// PostgreSQL (t_ffc81e6e). This test used to pin last-write-wins, the overwrite
+    /// that t_ffc81e6e removed.
     #[tokio::test]
-    async fn duplicate_keys_in_one_multi_row_insert_are_last_write_wins() {
+    async fn duplicate_keys_in_one_multi_row_insert_are_a_unique_violation() {
         let (_dir, engine, schema) = new_engine_and_schema().await;
 
         let msgs = execute_query(
@@ -9590,12 +9697,19 @@ mod txn_buffer_tests {
             None,
         )
         .await;
-        assert_eq!(command_tag(&msgs), "INSERT 0 2", "one statement, one count");
+        let code = msgs.iter().find_map(|m| match m {
+            BackendMessage::ErrorResponse { fields } => fields
+                .iter()
+                .find(|(tag, _)| *tag == b'C')
+                .map(|(_, code)| code.clone()),
+            _ => None,
+        });
+        assert_eq!(code.as_deref(), Some("23505"), "got: {msgs:?}");
 
         assert_eq!(
             read_kv(&engine, &schema, "dup").await,
-            vec![(Some("dup".to_string()), Some("second".to_string()))],
-            "one key is one row, and the LAST write wins"
+            vec![],
+            "a refused statement writes neither tuple"
         );
 
         engine.shutdown().unwrap();

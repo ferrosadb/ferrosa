@@ -159,8 +159,18 @@ latest change have not yet been measured.
   typed by its use (mbx-cache's `CASE WHEN $5` is `bool`). The tag counts inserted plus
   updated rows; `RETURNING` reports those rows only. Refused: `ON CONSTRAINT`, a
   `WHERE` on the target or the update, and tables with triggers (`0A000`). Model
-  `specs/lean4/Ferrosa/Sql/Upsert.lean`; tests `tests/pg_on_conflict.rs`. A plain
-  INSERT of an existing key still overwrites it (no `23505`).
+  `specs/lean4/Ferrosa/Sql/Upsert.lean`; tests `tests/pg_on_conflict.rs`.
+- **A plain `INSERT` never overwrites (t_ffc81e6e)** — where the declared primary key is
+  the storage key, a proposed row whose key exists (committed, written earlier in the
+  transaction, or proposed earlier in the same statement) is refused with PostgreSQL's
+  `23505` (`duplicate key value violates unique constraint "<table>_pkey"`, detail
+  `Key (a, b)=(1, 2) already exists.`, constraint, schema and table fields), and the
+  statement writes nothing. The existing row is read with `read_current_row_for_update`,
+  as `ON CONFLICT` reads it. COPY FROM is checked the same way. A PK-less table's
+  synthetic key is fresh per row, so it keeps duplicates. Test:
+  `tests/pg_ddl_create_table.rs::inserting_an_existing_primary_key_is_a_unique_violation`.
+  Not checked: a key added later with `ALTER TABLE ADD PRIMARY KEY` that is not the
+  storage key (t_bf4e4647).
 - **`(VALUES …)` and `UNNEST(…) [WITH ORDINALITY]` as FROM items (items 5, 6)** — parsed
   and run by ferrosa-sql's general planner. Over the wire, mbx-cache's own statements work
   (`tests/pg_from_rows.rs`):
