@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-cql
 status: implemented
-last_updated: 2026-10-03
+last_updated: 2026-12-12
 executive_summary: >
   The CQL native-protocol (v3/v4/v5) server and the largest, most central crate in
   the workspace (~54k LoC). It owns the full client path — TCP accept, frame
@@ -290,6 +290,14 @@ See [data-flow.md](data-flow.md) for the sequence diagrams.
   connections that reconnect after a DDL can still receive the missed event.
   The forwarder is the sole replay path: each retained event is delivered at
   most once, preventing duplicate client metadata refreshes after index DDL.
+- **Bound "not set" values (v4+).** A `[value]` of length -2 decodes to
+  `Term::Unset`; -1 is null; any other negative length is a protocol error.
+  `connection::apply_unset_values` runs on every bound statement (QUERY with
+  values, EXECUTE, BATCH members) before routing: an unset INSERT value or SET
+  assignment is dropped so the stored cell is untouched, an unset
+  `USING TIMESTAMP`/`TTL` is absent, and an unset WHERE/IF value or map key is
+  refused naming the column. EXECUTE skips its fast paths when any value is
+  unset (FMEA CQL-33, t_55203bf0).
 - Remaining v5-only features not yet complete are tracked in
   [roadmap.md](roadmap.md).
 

@@ -674,6 +674,13 @@ pub fn term_to_cql_value(term: &Term, target: &CqlType) -> Result<CqlValue, CqlE
             "bind markers not supported in non-prepared queries".into(),
         )),
 
+        // `connection::apply_unset_values` drops or refuses every unset value
+        // before routing (t_55203bf0). Reaching here means a path skipped it:
+        // refuse rather than write a null the client never sent.
+        Term::Unset => Err(CqlError::Invalid(
+            "an unset value reached a write path that cannot leave the column untouched".into(),
+        )),
+
         Term::InList(_) => Err(CqlError::Invalid(
             "IN list not supported in this context".into(),
         )),

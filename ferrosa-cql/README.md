@@ -241,7 +241,9 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   MD5 of the query text, weight-bounded. EXECUTE preserves the exact wire
   encoding for scalar types that lack lossless parser literals (`date`, `time`,
   `duration`, `decimal`, and arbitrarily large `varint`) until the value is
-  decoded against its prepared column type.
+  decoded against its prepared column type. A value bound as "not set"
+  (length -2) leaves its column untouched: the write it names is dropped
+  before routing, and an unset key or condition is refused (CQL-33).
 - **Pagination** (`paging.rs`) — opaque `paging_state` cursor (pk + ck +
   remaining-in-partition flag, HMAC-signed) for CQL v5 paging. Queries served
   from a result cursor carry a different token instead (`result_cursor::CursorToken`:
