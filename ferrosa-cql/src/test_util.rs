@@ -122,6 +122,13 @@ pub fn standalone_for_test_with(data_dir: &Path, options: StandaloneOptions) -> 
         cache_hot_window_secs: 900,
     };
     let engine = Arc::new(StorageEngine::new(engine_config, None).unwrap());
+    // As the real boot does: register system_schema.* and system_auth.* before
+    // serving DDL. Without it, DDL that writes a system table (CREATE TYPE
+    // writes system_schema.types) failed here with "no local schema for
+    // system_schema.types", a refusal no real node gives.
+    engine
+        .register_system_tables()
+        .expect("register the system tables, as boot does");
     let schema = Arc::new(
         Schema::new(SchemaConfig {
             hasher: PasswordHasher::Bcrypt { cost: 4 },

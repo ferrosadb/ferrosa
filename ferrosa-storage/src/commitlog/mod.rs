@@ -41,7 +41,7 @@ pub use config::{
     ArchiveConfig, CommitLogBatchConfig, CommitLogConfig, CommitLogPosition, CommitLogSyncMode,
     SyncStrategyConfig, TableId,
 };
-pub use mutation::{Mutation, CELL_REBIND_LIST_PATH_FLAG};
+pub use mutation::{Mutation, MutationError, CELL_REBIND_LIST_PATH_FLAG};
 pub use replay_progress::{
     LogReplayProgress, ReplayProgress, ReplayProgressReport, REPLAY_PROGRESS_INTERVAL,
 };
