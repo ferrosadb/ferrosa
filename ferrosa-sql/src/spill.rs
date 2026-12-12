@@ -859,16 +859,9 @@ impl ReplayBuffer {
     }
 
     fn write_one(&mut self, item: &SeqRow) -> Result<(), SpillError> {
-        let bytes = serde_json::to_vec(item)
-            .map_err(|e| SpillError::new(self.label, format!("encode group row: {e}")))?;
-        let len = u32::try_from(bytes.len())
-            .map_err(|_| SpillError::new(self.label, "group row exceeds 4 GiB"))?;
         let w = self.writer.as_mut().expect("writer present");
-        w.write_all(&len.to_le_bytes())
-            .map_err(|e| SpillError::new(self.label, format!("write group row len: {e}")))?;
-        w.write_all(&bytes)
-            .map_err(|e| SpillError::new(self.label, format!("write group row: {e}")))?;
-        Ok(())
+        ferrosa_storage::external_sort::write_spill_record(w, item)
+            .map_err(|e| SpillError::new(self.label, format!("group run: {e}")))
     }
 
     /// Iterate the buffered rows in push order. Safe to call repeatedly.
@@ -925,29 +918,16 @@ impl Iterator for ReplayIter {
     }
 }
 
-/// Read one length-prefixed JSON record, or `Ok(None)` at a clean EOF.
+/// Read one length-prefixed record, or `Ok(None)` at a clean EOF.
 ///
+/// The record format, and the bound on its untrusted length prefix, are the
+/// external sorter's ([`ferrosa_storage::external_sort::read_spill_record`]).
 /// A truncated record is a corrupt run and fails loud — treating it as a clean
 /// end would silently drop rows, which is the failure this whole module exists
 /// to prevent.
 fn read_record<R: Read>(r: &mut R, label: &'static str) -> Result<Option<SeqRow>, SpillError> {
-    let mut len_buf = [0u8; 4];
-    match r.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(SpillError::new(label, format!("read group row len: {e}"))),
-    }
-    let len = u32::from_le_bytes(len_buf) as usize;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).map_err(|e| {
-        SpillError::new(
-            label,
-            format!("truncated group run record (want {len} bytes): {e}"),
-        )
-    })?;
-    serde_json::from_slice(&buf)
-        .map(Some)
-        .map_err(|e| SpillError::new(label, format!("decode group row: {e}")))
+    ferrosa_storage::external_sort::read_spill_record(r)
+        .map_err(|e| SpillError::new(label, format!("group run: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,6 +1231,19 @@ mod tests {
 
         let err = read_record(&mut encoded.as_slice(), "hash_join").unwrap_err();
         assert!(format!("{err}").contains("truncated"), "{err}");
+    }
+
+    /// A corrupt length prefix is refused before its claimed length is
+    /// allocated (`u32::MAX` would reserve 4 GiB for a three-byte record).
+    #[test]
+    fn a_corrupt_length_prefix_is_refused_without_allocating_it() {
+        let mut encoded = u32::MAX.to_le_bytes().to_vec();
+        encoded.extend_from_slice(&[1, 2, 3]);
+        let err = read_record(&mut encoded.as_slice(), "hash_join").unwrap_err();
+        assert!(
+            format!("{err}").contains("exceeds the largest spill record"),
+            "{err}"
+        );
     }
 
     #[test]

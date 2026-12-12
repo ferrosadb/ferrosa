@@ -1285,7 +1285,8 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
 - **External merge sort** (`external_sort.rs`) — bounded-memory spilling sort of
   CQL result rows (`Vec<Option<CqlValue>>`) for the unbounded `ORDER BY` (no
   `LIMIT`) shape. `ExternalSorter` moves rows into a buffer, spills sorted runs to
-  disk (length-prefixed serde_json) once the threshold is crossed, then
+  disk (length-prefixed serde_json; a length prefix above `MAX_SPILL_RECORD_BYTES`,
+  1 GiB, is refused before anything is allocated for it) once the threshold is crossed, then
   cascade-merges runs in fixed fan-in passes (`MERGE_FANIN = 64`) into a final
   bounded k-way merge (`SortedRows`, `RowOrder`). Peak working set is
   `O(MERGE_FANIN)` — independent of the row count. Spill/merge I/O errors fail
