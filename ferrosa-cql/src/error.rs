@@ -425,41 +425,51 @@ impl std::error::Error for CqlError {}
 
 impl From<ferrosa_schema::SchemaError> for CqlError {
     fn from(err: ferrosa_schema::SchemaError) -> Self {
-        use ferrosa_schema::SchemaError;
-        match err {
-            SchemaError::KeyspaceExists(ks) => Self::already_exists(ks, String::new()),
-            SchemaError::TableExists(ks, t) => Self::already_exists(ks, t),
-            SchemaError::KeyspaceNotFound(ks) => Self::Invalid(format!("keyspace not found: {ks}")),
-            SchemaError::TableNotFound(ks, t) => {
+        match err.into_kind() {
+            ferrosa_schema::error::SchemaErrorKind::KeyspaceExists(ks) => {
+                Self::already_exists(ks, String::new())
+            }
+            ferrosa_schema::error::SchemaErrorKind::TableExists(ks, t) => {
+                Self::already_exists(ks, t)
+            }
+            ferrosa_schema::error::SchemaErrorKind::KeyspaceNotFound(ks) => {
+                Self::Invalid(format!("keyspace not found: {ks}"))
+            }
+            ferrosa_schema::error::SchemaErrorKind::TableNotFound(ks, t) => {
                 Self::Invalid(format!("table not found: {ks}.{t}"))
             }
-            SchemaError::RoleExists(r) => Self::Invalid(format!("role already exists: {r}")),
-            SchemaError::RoleNotFound(r) => Self::Invalid(format!("role not found: {r}")),
-            SchemaError::AuthenticationFailed => Self::BadCredentials,
-            SchemaError::AuthenticationThrottled => Self::BadCredentials,
-            SchemaError::PermissionDenied {
+            ferrosa_schema::error::SchemaErrorKind::RoleExists(r) => {
+                Self::Invalid(format!("role already exists: {r}"))
+            }
+            ferrosa_schema::error::SchemaErrorKind::RoleNotFound(r) => {
+                Self::Invalid(format!("role not found: {r}"))
+            }
+            ferrosa_schema::error::SchemaErrorKind::AuthenticationFailed => Self::BadCredentials,
+            ferrosa_schema::error::SchemaErrorKind::AuthenticationThrottled => Self::BadCredentials,
+            ferrosa_schema::error::SchemaErrorKind::PermissionDenied {
                 role,
                 permission,
                 resource,
             } => Self::Unauthorized(format!("{role} lacks {permission} on {resource}")),
-            SchemaError::SystemKeyspaceProtected(ks) => {
+            ferrosa_schema::error::SchemaErrorKind::SystemKeyspaceProtected(ks) => {
                 Self::Invalid(format!("cannot modify system keyspace: {ks}"))
             }
-            SchemaError::PasswordTooWeak { violations } => {
+            ferrosa_schema::error::SchemaErrorKind::PasswordTooWeak { violations } => {
                 Self::Invalid(format!("password too weak: {}", violations.join(", ")))
             }
-            SchemaError::RoleCycleDetected(r) => {
+            ferrosa_schema::error::SchemaErrorKind::RoleCycleDetected(r) => {
                 Self::Invalid(format!("role cycle detected involving: {r}"))
             }
-            SchemaError::InvalidSchema(msg) => Self::ConfigError(msg),
+            ferrosa_schema::error::SchemaErrorKind::InvalidSchema(msg) => Self::ConfigError(msg),
             // T-154a: a jsonb placement refusal is InvalidRequest (0x2200),
             // naming the column and the rule in the message.
-            e @ (SchemaError::JsonbInKey { .. } | SchemaError::JsonbNesting { .. }) => {
+            e @ (ferrosa_schema::error::SchemaErrorKind::JsonbInKey { .. }
+            | ferrosa_schema::error::SchemaErrorKind::JsonbNesting { .. }) => {
                 Self::Invalid(e.to_string())
             }
-            _ => {
-                tracing::warn!("unmapped schema error variant: {err}");
-                Self::ServerError(format!("schema error: {err}"))
+            other => {
+                tracing::warn!("unmapped schema error variant: {other}");
+                Self::ServerError(format!("schema error: {other}"))
             }
         }
     }

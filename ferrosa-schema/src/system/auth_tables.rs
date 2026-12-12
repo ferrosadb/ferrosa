@@ -219,7 +219,10 @@ mod tests {
             must_change_password: false,
         };
         let result = query_audit_log(&sink, &non_super);
-        assert!(matches!(result, Err(SchemaError::PermissionDenied { .. })));
+        assert!(matches!(
+            result.as_ref().map_err(SchemaError::kind),
+            Err(crate::error::SchemaErrorKind::PermissionDenied { .. })
+        ));
     }
 
     #[test]

@@ -363,7 +363,12 @@ where
         })
         .await
         .await
-        .unwrap_or(Err(ferrosa_schema::SchemaError::AuthenticationFailed))
+        .unwrap_or_else(|join_error| {
+            // The blocking auth job did not finish (panicked or was dropped).
+            // The client sees bad credentials; the cause is logged here.
+            tracing::error!(error = ?join_error, "authentication job failed to complete");
+            Err(ferrosa_schema::SchemaError::authentication_failed())
+        })
 }
 
 /// Connection phase state machine (M7).
@@ -4298,8 +4303,8 @@ mod tests {
         let result =
             authenticate_off_runtime(schema, "ferrosa_admin".into(), "wrong-password".into()).await;
         assert!(matches!(
-            result,
-            Err(ferrosa_schema::SchemaError::AuthenticationFailed)
+            result.as_ref().map_err(ferrosa_schema::SchemaError::kind),
+            Err(ferrosa_schema::error::SchemaErrorKind::AuthenticationFailed)
         ));
     }
 

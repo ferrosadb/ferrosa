@@ -108,6 +108,33 @@ pub struct JsonbNestingInfo {
     pub rule: ferrosa_common::cql_type::names::JsonbNestingError,
 }
 
+/// The payload of a [`SchemaError`], for matching: `match err.kind() { .. }`.
+///
+/// Transitional: still the same type as `SchemaError` until it is boxed.
+pub type SchemaErrorKind = SchemaError;
+
+impl SchemaError {
+    /// The error's payload, for matching.
+    pub fn kind(&self) -> &SchemaErrorKind {
+        self
+    }
+
+    /// Take the payload by value.
+    pub fn into_kind(self) -> SchemaErrorKind {
+        self
+    }
+
+    /// [`SchemaErrorKind::AuthenticationFailed`].
+    pub fn authentication_failed() -> Self {
+        SchemaErrorKind::AuthenticationFailed
+    }
+
+    /// [`SchemaErrorKind::AuthenticationThrottled`].
+    pub fn authentication_throttled() -> Self {
+        SchemaErrorKind::AuthenticationThrottled
+    }
+}
+
 impl fmt::Display for SchemaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -217,7 +244,7 @@ mod tests {
 
     #[test]
     fn authentication_failed_is_vague() {
-        let err = SchemaError::AuthenticationFailed;
+        let err = SchemaError::authentication_failed();
         let msg = err.to_string();
         assert!(!msg.contains("not found"));
         assert!(!msg.contains("login"));
@@ -247,8 +274,8 @@ mod tests {
             SchemaError::TableNotFound("ks".into(), "t".into()),
             SchemaError::RoleExists("r".into()),
             SchemaError::RoleNotFound("r".into()),
-            SchemaError::AuthenticationFailed,
-            SchemaError::AuthenticationThrottled,
+            SchemaError::authentication_failed(),
+            SchemaError::authentication_throttled(),
             SchemaError::PermissionDenied {
                 role: "r".into(),
                 permission: Permission::Select,
@@ -301,11 +328,11 @@ mod tests {
             (SchemaError::RoleExists(s("r")), s("role already exists: r")),
             (SchemaError::RoleNotFound(s("r")), s("role not found: r")),
             (
-                SchemaError::AuthenticationFailed,
+                SchemaError::authentication_failed(),
                 s("authentication failed"),
             ),
             (
-                SchemaError::AuthenticationThrottled,
+                SchemaError::authentication_throttled(),
                 s("too many failed attempts, try again later"),
             ),
             (

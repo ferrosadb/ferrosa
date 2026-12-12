@@ -145,12 +145,12 @@ pub enum ApplyError {
 /// absorbed. Every other schema error still fences.
 fn schema_already_reflects(result: &ferrosa_schema::Result<()>) -> bool {
     matches!(
-        result,
-        Err(ferrosa_schema::SchemaError::TypeExists(..))
-            | Err(ferrosa_schema::SchemaError::TypeNotFound(..))
-            | Err(ferrosa_schema::SchemaError::FunctionExists(..))
-            | Err(ferrosa_schema::SchemaError::FunctionNotFound(..))
-            | Err(ferrosa_schema::SchemaError::AggregateExists(..))
+        result.as_ref().map_err(ferrosa_schema::SchemaError::kind),
+        Err(ferrosa_schema::error::SchemaErrorKind::TypeExists(..))
+            | Err(ferrosa_schema::error::SchemaErrorKind::TypeNotFound(..))
+            | Err(ferrosa_schema::error::SchemaErrorKind::FunctionExists(..))
+            | Err(ferrosa_schema::error::SchemaErrorKind::FunctionNotFound(..))
+            | Err(ferrosa_schema::error::SchemaErrorKind::AggregateExists(..))
             | Err(ferrosa_schema::SchemaError::AggregateNotFound(..))
     )
 }

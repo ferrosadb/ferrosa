@@ -375,8 +375,10 @@ async fn repeated_bad_passwords_lock_out_postgres_and_cql() {
     // login path refuses the same user.
     assert!(
         matches!(
-            fx.schema.authenticate("reader", PASSWORD),
-            Err(SchemaError::AuthenticationThrottled)
+            fx.schema
+                .authenticate("reader", PASSWORD)
+                .map_err(SchemaError::into_kind),
+            Err(ferrosa_schema::error::SchemaErrorKind::AuthenticationThrottled)
         ),
         "a lockout earned over PostgreSQL must also refuse CQL"
     );

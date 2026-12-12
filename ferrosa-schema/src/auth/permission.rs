@@ -477,8 +477,8 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(matches!(
-            result.unwrap_err(),
-            SchemaError::PermissionDenied { .. }
+            result.unwrap_err().kind(),
+            crate::error::SchemaErrorKind::PermissionDenied { .. }
         ));
     }
 

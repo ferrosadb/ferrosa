@@ -280,9 +280,13 @@ fn golden_schema_error_mapping() {
             0x2200,
             "role not found: r",
         ),
-        (SchemaError::AuthenticationFailed, 0x0100, "bad credentials"),
         (
-            SchemaError::AuthenticationThrottled,
+            SchemaError::authentication_failed(),
+            0x0100,
+            "bad credentials",
+        ),
+        (
+            SchemaError::authentication_throttled(),
             0x0100,
             "bad credentials",
         ),

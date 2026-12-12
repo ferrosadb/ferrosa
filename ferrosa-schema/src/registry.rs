@@ -919,7 +919,7 @@ impl Schema {
             self.emit_audit(AuditEventKind::AuthFailed {
                 role: username.to_string(),
             });
-            return Err(SchemaError::AuthenticationFailed);
+            return Err(SchemaError::authentication_failed());
         }
 
         self.rate_limiter.record_success(username);
@@ -996,7 +996,7 @@ impl Schema {
         let snap = self.snapshot();
         let Some(role) = snap.roles.get(username).filter(|r| r.can_login) else {
             self.record_login_failure(username);
-            return Err(SchemaError::AuthenticationFailed);
+            return Err(SchemaError::authentication_failed());
         };
         self.rate_limiter.record_success(username);
         let must_change = self
@@ -2437,8 +2437,8 @@ mod tests {
         let schema = test_schema();
         let result = schema.authenticate("cassandra", "wrong_password");
         assert!(result.is_err());
-        match result.unwrap_err() {
-            SchemaError::AuthenticationFailed => {}
+        match result.unwrap_err().into_kind() {
+            crate::error::SchemaErrorKind::AuthenticationFailed => {}
             other => panic!("expected AuthenticationFailed, got: {other}"),
         }
     }
@@ -2449,8 +2449,8 @@ mod tests {
         // Should return AuthenticationFailed, NOT RoleNotFound (security)
         let result = schema.authenticate("ghost_user", "any_password");
         assert!(result.is_err());
-        match result.unwrap_err() {
-            SchemaError::AuthenticationFailed => {}
+        match result.unwrap_err().into_kind() {
+            crate::error::SchemaErrorKind::AuthenticationFailed => {}
             other => panic!("expected AuthenticationFailed, got: {other}"),
         }
     }
@@ -2512,8 +2512,8 @@ mod tests {
         let _ = schema.authenticate("cassandra", "wrong2");
         let result = schema.authenticate("cassandra", "cassandra");
         assert!(result.is_err());
-        match result.unwrap_err() {
-            SchemaError::AuthenticationThrottled => {}
+        match result.unwrap_err().into_kind() {
+            crate::error::SchemaErrorKind::AuthenticationThrottled => {}
             other => panic!("expected AuthenticationThrottled, got: {other}"),
         }
     }
@@ -2547,13 +2547,17 @@ mod tests {
         schema.record_login_failure("cassandra");
         schema.record_login_failure("cassandra");
         assert!(matches!(
-            schema.check_login_rate_limit("cassandra"),
-            Err(SchemaError::AuthenticationThrottled)
+            schema
+                .check_login_rate_limit("cassandra")
+                .map_err(SchemaError::into_kind),
+            Err(crate::error::SchemaErrorKind::AuthenticationThrottled)
         ));
         assert!(
             matches!(
-                schema.authenticate("cassandra", "cassandra"),
-                Err(SchemaError::AuthenticationThrottled)
+                schema
+                    .authenticate("cassandra", "cassandra")
+                    .map_err(SchemaError::into_kind),
+                Err(crate::error::SchemaErrorKind::AuthenticationThrottled)
             ),
             "a lockout earned over PostgreSQL must also refuse CQL"
         );
@@ -2568,8 +2572,10 @@ mod tests {
         let _ = schema.authenticate("cassandra", "wrong2");
         assert!(
             matches!(
-                schema.check_login_rate_limit("cassandra"),
-                Err(SchemaError::AuthenticationThrottled)
+                schema
+                    .check_login_rate_limit("cassandra")
+                    .map_err(SchemaError::into_kind),
+                Err(crate::error::SchemaErrorKind::AuthenticationThrottled)
             ),
             "a lockout earned over CQL must also refuse PostgreSQL"
         );
@@ -2579,8 +2585,10 @@ mod tests {
     fn complete_login_refuses_unknown_and_nologin_roles() {
         let schema = test_schema();
         assert!(matches!(
-            schema.complete_login("nobody"),
-            Err(SchemaError::AuthenticationFailed)
+            schema
+                .complete_login("nobody")
+                .map_err(SchemaError::into_kind),
+            Err(crate::error::SchemaErrorKind::AuthenticationFailed)
         ));
         let su = superuser_auth();
         schema
@@ -2598,8 +2606,10 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            schema.complete_login("nologin"),
-            Err(SchemaError::AuthenticationFailed)
+            schema
+                .complete_login("nologin")
+                .map_err(SchemaError::into_kind),
+            Err(crate::error::SchemaErrorKind::AuthenticationFailed)
         ));
         schema
             .create_role(
@@ -2681,7 +2691,9 @@ mod tests {
             .create_keyspace(test_keyspace("dup_ks"), &auth)
             .unwrap();
         let result = schema.create_keyspace(test_keyspace("dup_ks"), &auth);
-        assert!(matches!(result, Err(SchemaError::KeyspaceExists(ref n)) if n == "dup_ks"));
+        assert!(
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::KeyspaceExists(ref n)) if n == "dup_ks")
+        );
     }
 
     #[test]
@@ -2737,7 +2749,9 @@ mod tests {
         let schema = test_schema();
         let auth = superuser_auth();
         let result = schema.drop_keyspace("nonexistent", &auth);
-        assert!(matches!(result, Err(SchemaError::KeyspaceNotFound(ref n)) if n == "nonexistent"));
+        assert!(
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::KeyspaceNotFound(ref n)) if n == "nonexistent")
+        );
     }
 
     #[test]
@@ -2775,13 +2789,13 @@ mod tests {
         // Cannot create a system keyspace
         let result = schema.create_keyspace(test_keyspace("system"), &auth);
         assert!(
-            matches!(result, Err(SchemaError::SystemKeyspaceProtected(ref n)) if n == "system")
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::SystemKeyspaceProtected(ref n)) if n == "system")
         );
 
         // Cannot drop a system keyspace
         let result = schema.drop_keyspace("system_auth", &auth);
         assert!(
-            matches!(result, Err(SchemaError::SystemKeyspaceProtected(ref n)) if n == "system_auth")
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::SystemKeyspaceProtected(ref n)) if n == "system_auth")
         );
 
         // Cannot alter a system keyspace
@@ -2791,7 +2805,7 @@ mod tests {
         };
         let result = schema.alter_keyspace("system_schema", updates, &auth);
         assert!(
-            matches!(result, Err(SchemaError::SystemKeyspaceProtected(ref n)) if n == "system_schema")
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::SystemKeyspaceProtected(ref n)) if n == "system_schema")
         );
     }
 
@@ -2800,7 +2814,10 @@ mod tests {
         let schema = test_schema();
         let auth = normal_auth("nobody");
         let result = schema.create_keyspace(test_keyspace("forbidden"), &auth);
-        assert!(matches!(result, Err(SchemaError::PermissionDenied { .. })));
+        assert!(matches!(
+            result.as_ref().map_err(SchemaError::kind),
+            Err(crate::error::SchemaErrorKind::PermissionDenied { .. })
+        ));
     }
 
     // ---- Task 21: Table CRUD tests ----
@@ -2860,7 +2877,9 @@ mod tests {
         let auth = superuser_auth();
         let table = test_table("no_such_ks", "users");
         let result = schema.create_table(table, &auth);
-        assert!(matches!(result, Err(SchemaError::KeyspaceNotFound(ref n)) if n == "no_such_ks"));
+        assert!(
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::KeyspaceNotFound(ref n)) if n == "no_such_ks")
+        );
     }
 
     #[test]
@@ -2874,7 +2893,10 @@ mod tests {
             .create_table(test_table("dup_tbl_ks", "t1"), &auth)
             .unwrap();
         let result = schema.create_table(test_table("dup_tbl_ks", "t1"), &auth);
-        assert!(matches!(result, Err(SchemaError::TableExists(_, _))));
+        assert!(matches!(
+            result.as_ref().map_err(SchemaError::kind),
+            Err(crate::error::SchemaErrorKind::TableExists(_, _))
+        ));
     }
 
     #[test]
@@ -2928,7 +2950,7 @@ mod tests {
         let table = test_table("system", "bad_table");
         let result = schema.create_table(table, &auth);
         assert!(
-            matches!(result, Err(SchemaError::SystemKeyspaceProtected(ref n)) if n == "system")
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::SystemKeyspaceProtected(ref n)) if n == "system")
         );
     }
 
@@ -2979,7 +3001,7 @@ mod tests {
 
         let result = schema.drop_table("sys_tbl_ks", "sys_t", &auth);
         assert!(
-            matches!(result, Err(SchemaError::SystemTableProtected(ref ks, ref t)) if ks == "sys_tbl_ks" && t == "sys_t")
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::SystemTableProtected(ref ks, ref t)) if ks == "sys_tbl_ks" && t == "sys_t")
         );
     }
 
@@ -3002,7 +3024,7 @@ mod tests {
         };
         let result = schema.alter_table("sys_tbl_ks2", "sys_t2", updates, &auth);
         assert!(
-            matches!(result, Err(SchemaError::SystemTableProtected(ref ks, ref t)) if ks == "sys_tbl_ks2" && t == "sys_t2")
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::SystemTableProtected(ref ks, ref t)) if ks == "sys_tbl_ks2" && t == "sys_t2")
         );
     }
 
@@ -3019,7 +3041,7 @@ mod tests {
             .insert("graph.type".to_string(), "invalid".to_string());
         let result = schema.create_table(table, &auth);
         assert!(
-            matches!(result, Err(SchemaError::InvalidSchema(ref msg)) if msg.contains("invalid graph.type"))
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::InvalidSchema(ref msg)) if msg.contains("invalid graph.type"))
         );
     }
 
@@ -3055,7 +3077,7 @@ mod tests {
             .insert("graph.target_label".to_string(), "nonexistent".to_string());
         let result = schema.create_table(edge, &auth);
         assert!(
-            matches!(result, Err(SchemaError::InvalidSchema(ref msg)) if msg.contains("non-existent vertex label"))
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::InvalidSchema(ref msg)) if msg.contains("non-existent vertex label"))
         );
     }
 
@@ -3284,7 +3306,10 @@ mod tests {
 
         let role = test_role("weak_user");
         let result = schema.create_role(role, Some("short"), &auth);
-        assert!(matches!(result, Err(SchemaError::PasswordTooWeak { .. })));
+        assert!(matches!(
+            result.as_ref().map_err(SchemaError::kind),
+            Err(crate::error::SchemaErrorKind::PasswordTooWeak { .. })
+        ));
     }
 
     #[test]
@@ -3407,7 +3432,10 @@ mod tests {
             },
             &auth,
         );
-        assert!(matches!(result, Err(SchemaError::RoleCycleDetected(_))));
+        assert!(matches!(
+            result.as_ref().map_err(SchemaError::kind),
+            Err(crate::error::SchemaErrorKind::RoleCycleDetected(_))
+        ));
     }
 
     // ---- Task 23: Grant/Revoke tests ----
@@ -3502,7 +3530,9 @@ mod tests {
 
         let perms: HashSet<Permission> = [Permission::Select].into_iter().collect();
         let result = schema.grant("ghost_role", &Resource::AllKeyspaces, perms, &auth);
-        assert!(matches!(result, Err(SchemaError::RoleNotFound(ref n)) if n == "ghost_role"));
+        assert!(
+            matches!(result.as_ref().map_err(SchemaError::kind), Err(crate::error::SchemaErrorKind::RoleNotFound(ref n)) if n == "ghost_role")
+        );
     }
 
     #[test]
@@ -4043,7 +4073,10 @@ mod tests {
         // Granting b membership in a would close the loop — must be rejected,
         // even though each grant is individually fine.
         let err = schema.grant_role_internal("b", "a").unwrap_err();
-        assert!(matches!(err, SchemaError::RoleCycleDetected(_)));
+        assert!(matches!(
+            err.kind(),
+            crate::error::SchemaErrorKind::RoleCycleDetected(_)
+        ));
     }
 
     #[test]

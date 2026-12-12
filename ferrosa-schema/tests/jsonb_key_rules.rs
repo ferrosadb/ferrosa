@@ -100,8 +100,8 @@ fn udt(name: &str, fields: Vec<(&str, CqlType)>) -> UserTypeMetadata {
 }
 
 fn assert_in_key(err: SchemaError, column: &str, position: &str) {
-    match err {
-        SchemaError::JsonbInKey(info) => {
+    match err.into_kind() {
+        ferrosa_schema::error::SchemaErrorKind::JsonbInKey(info) => {
             assert_eq!(info.column, column);
             assert_eq!(info.position, position);
         }
@@ -184,7 +184,10 @@ fn set_map_key_and_vector_of_jsonb_rejected_on_every_path() {
             .create_table(table("n", "int", None, ty), &su())
             .expect_err(ty);
         assert!(
-            matches!(create, SchemaError::JsonbNesting { .. }),
+            matches!(
+                create.kind(),
+                ferrosa_schema::error::SchemaErrorKind::JsonbNesting { .. }
+            ),
             "{create:?}"
         );
         assert!(create.to_string().contains("'v'"));
@@ -192,7 +195,10 @@ fn set_map_key_and_vector_of_jsonb_rejected_on_every_path() {
         let internal = s
             .create_table_internal(table("n", "int", None, ty))
             .expect_err(ty);
-        assert!(matches!(internal, SchemaError::JsonbNesting { .. }));
+        assert!(matches!(
+            internal.kind(),
+            ferrosa_schema::error::SchemaErrorKind::JsonbNesting { .. }
+        ));
     }
 }
 
@@ -215,11 +221,23 @@ fn alter_table_add_refuses_forbidden_jsonb_and_leaves_table_unchanged() {
         let e = s
             .alter_table("t_ks", "a", add(ty, ColumnKind::Regular), &su())
             .expect_err(ty);
-        assert!(matches!(e, SchemaError::JsonbNesting { .. }), "{e:?}");
+        assert!(
+            matches!(
+                e.kind(),
+                ferrosa_schema::error::SchemaErrorKind::JsonbNesting { .. }
+            ),
+            "{e:?}"
+        );
         let e = s
             .alter_table_internal("t_ks", "a", add(ty, ColumnKind::Regular))
             .expect_err(ty);
-        assert!(matches!(e, SchemaError::JsonbNesting { .. }), "{e:?}");
+        assert!(
+            matches!(
+                e.kind(),
+                ferrosa_schema::error::SchemaErrorKind::JsonbNesting { .. }
+            ),
+            "{e:?}"
+        );
     }
     // A key-kind column carrying jsonb cannot be added either.
     let e = s
@@ -284,7 +302,13 @@ fn snapshot_with_forbidden_nesting_is_refused_on_load() {
         table("n", "int", None, "set<jsonb>"),
     );
     let err = s.apply_snapshot(snapshot).expect_err("refused");
-    assert!(matches!(err, SchemaError::JsonbNesting { .. }), "{err:?}");
+    assert!(
+        matches!(
+            err.kind(),
+            ferrosa_schema::error::SchemaErrorKind::JsonbNesting { .. }
+        ),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -293,5 +317,11 @@ fn unparseable_column_type_is_an_error_not_a_skip() {
     let err = s
         .create_table_internal(table("u", "int", None, "list<"))
         .expect_err("refused");
-    assert!(matches!(err, SchemaError::InvalidSchema(_)), "{err:?}");
+    assert!(
+        matches!(
+            err.kind(),
+            ferrosa_schema::error::SchemaErrorKind::InvalidSchema(_)
+        ),
+        "{err:?}"
+    );
 }
