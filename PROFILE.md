@@ -324,10 +324,23 @@ Every key above follows the bridge rules: the TOML value wins over the environme
 | `FERROSA_MAX_CONCURRENT_COMPACTIONS` | Number of compactions allowed to execute concurrently | Auto-tuned from CPU and memory limits |
 | `FERROSA_COMPACTION_READAHEAD_BYTES` | Read-ahead window for direct compaction scans | SSTable scan default |
 | `FERROSA_INDEX_SIDECAR_TIMEOUT_MS` | Timeout for a remote index-sidecar request | `30000` (30 s) |
-| `FERROSA_BACKGROUND_MAX_BLOCKING` | Blocking-task thread cap for the background runtime | Runtime default |
-| `FERROSA_DATA_RUNTIME_THREADS` | Data runtime worker threads | `8` |
-| `FERROSA_CQL_RUNTIME_THREADS` | CQL runtime worker threads | `8` |
-| `FERROSA_BACKGROUND_RUNTIME_THREADS` | Background runtime worker threads | `2` |
+| `FERROSA_RAFT_RUNTIME_THREADS` (TOML `[runtime] raft_worker_threads`) | Raft runtime worker threads. Its blocking pool is deliberately not capped | `8` |
+| `FERROSA_DATA_RUNTIME_THREADS` (TOML `[runtime] data_worker_threads`) | Data runtime worker threads (internode lanes, forwarding, streaming, repair) | `8` |
+| `FERROSA_CQL_RUNTIME_THREADS` (TOML `[runtime] cql_worker_threads`) | CQL runtime worker threads (accept loop, connections, request dispatch) | `8` |
+| `FERROSA_BACKGROUND_RUNTIME_THREADS` (TOML `[runtime] background_worker_threads`) | Background runtime worker threads | `2` |
+| `FERROSA_DATA_MAX_BLOCKING` (TOML `[runtime] data_max_blocking_threads`) | Blocking-task thread cap for the data runtime | `max(cores × 8, 8)` |
+| `FERROSA_CQL_MAX_BLOCKING` (TOML `[runtime] cql_max_blocking_threads`) | Blocking-task thread cap for the CQL runtime (bcrypt logins run here) | `max(cores × 2, 4)` |
+| `FERROSA_BACKGROUND_MAX_BLOCKING` (TOML `[runtime] background_max_blocking_threads`) | Blocking-task thread cap for the background runtime | `max(cores × 2, 4)` |
+| `FERROSA_CQL_BLOCKING_KEEP_ALIVE_SECS` (TOML `[runtime] cql_blocking_keep_alive_secs`) | Seconds an idle CQL blocking-pool thread is kept for reuse | `10` |
+
+The eight runtime keys above follow the bridge rules: TOML wins over the environment
+(a differing environment value is logged at WARN), and a value that is zero, negative or
+not a whole number aborts startup naming the key or variable. They used to fall back to
+the default silently, so a typo ran the node with a thread count nobody chose. The
+resolved sizes are logged once at startup (`subsystem runtime sizes`). With the defaults a
+node runs 26 runtime workers whatever its core count; on a 4-vCPU host, set them
+explicitly. `ferrosa-storage/benches/runtime_hop.rs` prices a request crossing from one
+runtime to another, with and without that oversubscription.
 | `FERROSA_CQL_MAX_CONNECTIONS` | Maximum concurrent CQL client connections accepted (`[cql] max_connections`) | `1024` |
 | `FERROSA_CQL_MAX_CONNECTIONS_PER_IP` | Maximum concurrent CQL connections from one peer address (`[cql] max_connections_per_ip`) | `64` |
 | `FERROSA_CQL_MAX_IN_FLIGHT_PER_CONNECTION` | Concurrent CQL requests admitted per client connection before the node replies `Overloaded` (`"request backpressure"`). Also settable as `[cql] max_in_flight_per_connection`. **Raise only alongside a latency win:** sustained throughput is bounded by `in-flight ÷ service time`, so exceeding this valve converts a clean shed into unbounded queueing and tail latency. Values must be positive integers; an unparsable or zero value stops startup rather than silently defaulting | `128` |

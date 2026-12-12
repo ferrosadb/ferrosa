@@ -579,6 +579,56 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "jemalloc_muzzy_decay_ms",
         TunableKind::DecayMillis,
     ),
+    // Subsystem runtime sizes (runtime.rs `RuntimeConfig`). Defaults are
+    // unchanged; a lab or operator sets these explicitly.
+    (
+        "FERROSA_RAFT_RUNTIME_THREADS",
+        "runtime",
+        "raft_worker_threads",
+        TunableKind::Positive,
+    ),
+    (
+        "FERROSA_DATA_RUNTIME_THREADS",
+        "runtime",
+        "data_worker_threads",
+        TunableKind::Positive,
+    ),
+    (
+        "FERROSA_CQL_RUNTIME_THREADS",
+        "runtime",
+        "cql_worker_threads",
+        TunableKind::Positive,
+    ),
+    (
+        "FERROSA_BACKGROUND_RUNTIME_THREADS",
+        "runtime",
+        "background_worker_threads",
+        TunableKind::Positive,
+    ),
+    (
+        "FERROSA_DATA_MAX_BLOCKING",
+        "runtime",
+        "data_max_blocking_threads",
+        TunableKind::Positive,
+    ),
+    (
+        "FERROSA_CQL_MAX_BLOCKING",
+        "runtime",
+        "cql_max_blocking_threads",
+        TunableKind::Positive,
+    ),
+    (
+        "FERROSA_BACKGROUND_MAX_BLOCKING",
+        "runtime",
+        "background_max_blocking_threads",
+        TunableKind::Positive,
+    ),
+    (
+        "FERROSA_CQL_BLOCKING_KEEP_ALIVE_SECS",
+        "runtime",
+        "cql_blocking_keep_alive_secs",
+        TunableKind::Positive,
+    ),
 ];
 
 /// How a bridged TOML value is read.
@@ -592,6 +642,8 @@ enum TunableKind {
     Flag,
     /// A whole number of milliseconds, `-1` (never) or more.
     DecayMillis,
+    /// A whole number of at least one (a thread count, a pool size).
+    Positive,
 }
 
 fn bridged_value(
@@ -623,6 +675,12 @@ fn bridged_value(
             _ => Err(format!(
                 "[{section}] {key} = {raw:?} is not a decay in milliseconds \
                  (a whole number, -1 or more)"
+            )),
+        },
+        TunableKind::Positive => match raw.parse::<u64>() {
+            Ok(n) if n > 0 => Ok(n.to_string()),
+            _ => Err(format!(
+                "[{section}] {key} = {raw:?} is not a whole number of at least one"
             )),
         },
     }
@@ -2635,6 +2693,17 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
         eprintln!("FATAL: invalid performance tunable: {e}");
         lifecycle::fatal_exit(1, &format!("invalid performance tunable: {e}"));
     }
+    // Subsystem runtime sizes, from `[runtime]` or FERROSA_*_RUNTIME_THREADS /
+    // FERROSA_*_MAX_BLOCKING. Resolved here so a malformed value is refused by
+    // name before anything starts; the runtimes are built from it below.
+    let runtime_config = match runtime::RuntimeConfig::from_env() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("FATAL: invalid runtime configuration: {e}");
+            lifecycle::fatal_exit(1, &format!("invalid runtime configuration: {e}"));
+        }
+    };
+    tracing::info!(?runtime_config, "subsystem runtime sizes");
     // Allocator page decay, from `[memory]` or FERROSA_JEMALLOC_*, applied to
     // every arena (including those the runtimes already use) and read back.
     // Gated like the allocator itself: jemalloc is not the global allocator on MSVC.
@@ -2873,7 +2942,7 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
 
     // Dedicated subsystem runtimes. The main runtime stays supervisor-only;
     // work below is routed to an explicit pool.
-    let runtimes = runtime::RuntimeManager::new();
+    let runtimes = runtime::RuntimeManager::new(&runtime_config);
     // Pin them to the process lifetime so no early-error return can drop a
     // tokio Runtime on this async stack and mask the real error with the
     // "Cannot drop a runtime …" panic (issue #172). Must precede any `?` below.
@@ -5728,6 +5797,116 @@ mod tests {
                 toml::from_str(&format!("[storage]\ncompaction_bucket_low = {bad}\n")).unwrap();
             let err = storage_tunables_from_toml(&cfg).unwrap_err();
             assert!(err.contains("compaction_bucket_low"), "{bad}: {err}");
+        }
+    }
+
+    /// `[runtime]` keys for each runtime's worker-thread count, in the order
+    /// `raft`, `data`, `cql`, `background`.
+    const RUNTIME_WORKER_KEYS: [&str; 4] = [
+        "raft_worker_threads",
+        "data_worker_threads",
+        "cql_worker_threads",
+        "background_worker_threads",
+    ];
+
+    /// Every `[runtime]` key that must be a whole number of at least one.
+    const RUNTIME_POSITIVE_KEYS: [&str; 8] = [
+        "raft_worker_threads",
+        "data_worker_threads",
+        "cql_worker_threads",
+        "background_worker_threads",
+        "data_max_blocking_threads",
+        "cql_max_blocking_threads",
+        "background_max_blocking_threads",
+        "cql_blocking_keep_alive_secs",
+    ];
+
+    /// The startup path minus the env write: the TOML bridge's pairs feed
+    /// `RuntimeConfig::resolve` (production passes an env reader instead), and
+    /// the runtimes built from it report the configured worker counts.
+    ///
+    /// RED as first written (against the env path, before `RuntimeConfig`
+    /// existed): `[runtime]` was not bridged, so every runtime was built with
+    /// its default and the assertion failed on the value, `[8, 8, 8, 2]` vs
+    /// `[1, 2, 3, 4]`, not on a missing symbol.
+    #[test]
+    fn toml_runtime_threads_reach_each_built_runtime() {
+        let cfg: toml::Value = toml::from_str(
+            "[runtime]\nraft_worker_threads = 1\ndata_worker_threads = 2\n\
+             cql_worker_threads = 3\nbackground_worker_threads = 4\n\
+             data_max_blocking_threads = 5\ncql_max_blocking_threads = 6\n\
+             background_max_blocking_threads = 7\ncql_blocking_keep_alive_secs = 9\n",
+        )
+        .unwrap();
+        let pairs = storage_tunables_from_toml(&cfg).unwrap();
+        let lookup = |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        };
+        let config = runtime::RuntimeConfig::resolve(lookup, 4).unwrap();
+        assert_eq!(
+            (
+                config.data_max_blocking,
+                config.cql_max_blocking,
+                config.background_max_blocking,
+                config.cql_blocking_keep_alive,
+            ),
+            (5, 6, 7, std::time::Duration::from_secs(9)),
+            "max-blocking and keep-alive keys reach the runtime config"
+        );
+        let rm = runtime::RuntimeManager::new(&config);
+        let built = [
+            rm.raft.metrics().num_workers(),
+            rm.data.metrics().num_workers(),
+            rm.cql.metrics().num_workers(),
+            rm.background.metrics().num_workers(),
+        ];
+        assert_eq!(built, [1, 2, 3, 4], "{RUNTIME_WORKER_KEYS:?}");
+        // The data runtime's blocking pool honours its configured ceiling of 5.
+        let peak = blocking_peak(&rm.data, 20);
+        assert_eq!(peak, 5, "data runtime blocking peak");
+        rm.shutdown_all(std::time::Duration::from_secs(1));
+    }
+
+    /// Peak concurrency of `jobs` short blocking jobs on `rt`.
+    fn blocking_peak(rt: &tokio::runtime::Runtime, jobs: usize) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..jobs)
+            .map(|_| {
+                let (live, peak) = (live.clone(), peak.clone());
+                rt.spawn_blocking(move || {
+                    let now = live.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(now, Ordering::AcqRel);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    live.fetch_sub(1, Ordering::AcqRel);
+                })
+            })
+            .collect();
+        rt.block_on(async {
+            for h in handles {
+                h.await.expect("blocking job panicked");
+            }
+        });
+        peak.load(Ordering::Acquire)
+    }
+
+    /// RED as first written: an unknown `[runtime]` key was ignored, so a zero,
+    /// negative or non-numeric value was accepted and the runtime ran with its
+    /// default.
+    #[test]
+    fn a_zero_negative_or_non_numeric_runtime_value_is_refused_naming_its_key() {
+        for key in RUNTIME_POSITIVE_KEYS {
+            for bad in ["0", "-1", "\"eight\"", "1.5", "true"] {
+                let cfg: toml::Value =
+                    toml::from_str(&format!("[runtime]\n{key} = {bad}\n")).unwrap();
+                let err = storage_tunables_from_toml(&cfg)
+                    .expect_err(&format!("[runtime] {key} = {bad} must be refused"));
+                assert!(err.contains(key), "{key} = {bad}: {err}");
+            }
         }
     }
 
