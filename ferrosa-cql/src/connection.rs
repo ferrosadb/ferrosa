@@ -1758,10 +1758,19 @@ async fn handle_auth_response(
             let body = BytesMut::from(&encode_auth_success()[..]);
             HandleResult::Reply(Opcode::AuthSuccess, body)
         }
-        Err(_) => {
-            let err = CqlError::BadCredentials;
-            increment_auth_attempts_and_reply(phase, err)
-        }
+        Err(error) => increment_auth_attempts_and_reply(phase, login_refusal(&error)),
+    }
+}
+
+/// The wire error for a refused login. A throttled role is reported as
+/// throttled: folding it into "bad credentials" made a lockout look like a
+/// wrong password, so an installer that had just set the right one reported
+/// the ALTER as not applied (DT-101). Every other refusal stays "bad
+/// credentials", which names neither the role's existence nor its hash.
+fn login_refusal(error: &ferrosa_schema::SchemaError) -> CqlError {
+    match error {
+        ferrosa_schema::SchemaError::AuthenticationThrottled => CqlError::AuthenticationThrottled,
+        _ => CqlError::BadCredentials,
     }
 }
 
@@ -5601,5 +5610,28 @@ mod tests {
             2,
             "DELETE with 2 WHERE ? must count as 2"
         );
+    }
+}
+
+#[cfg(test)]
+mod login_refusal_tests {
+    use super::*;
+
+    /// DT-101: a throttled login is reported as throttled on the wire, with the
+    /// authentication error code drivers already handle.
+    #[test]
+    fn a_throttled_login_is_not_reported_as_bad_credentials() {
+        let err = login_refusal(&ferrosa_schema::SchemaError::AuthenticationThrottled);
+        assert_eq!(err.error_code(), 0x0100);
+        let text = err.to_string();
+        assert!(text.contains("throttled"), "{text}");
+        assert!(!text.contains("bad credentials"), "{text}");
+    }
+
+    /// Negative control: a wrong password stays "bad credentials".
+    #[test]
+    fn a_wrong_password_is_still_bad_credentials() {
+        let err = login_refusal(&ferrosa_schema::SchemaError::AuthenticationFailed);
+        assert_eq!(err.to_string(), "bad credentials");
     }
 }
