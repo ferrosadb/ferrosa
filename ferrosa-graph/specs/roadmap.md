@@ -16,6 +16,10 @@ Sourced from the FMEA gaps ([fmea.md](fmea.md)), the code review (no in-source
 
 ## Now (highest value)
 
+- **MATCH ... CREATE gaps (t_fdc2d73f) and parallel relationships (t_fc6075a9).**
+  CREATE after MATCH writes relationships between matched nodes only; new
+  nodes, RETURN and shared-variable joins are refused, the statement is not one
+  atomic batch, and an edge table holds one relationship of a type per pair.
 - **Edge-table scans in DETACH DELETE.** A statement is one staged, spilled,
   atomic batch (t_70c8e6ae, t_94d9dc03), but finding incident edges still streams
   every edge table twice per group of 1024 vertices. Reading incident edges

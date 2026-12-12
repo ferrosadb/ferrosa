@@ -157,6 +157,15 @@ impl Namer {
                 detach,
                 variables,
             },
+            Statement::MatchCreate {
+                pattern,
+                where_clause,
+                create,
+            } => Statement::MatchCreate {
+                pattern: self.patterns(pattern),
+                where_clause,
+                create: self.patterns(create),
+            },
             other => self.compound_statement(other),
         }
     }
@@ -216,7 +225,8 @@ impl Namer {
             | Statement::Merge { .. }
             | Statement::Set { .. }
             | Statement::Remove { .. }
-            | Statement::Delete { .. }) => named,
+            | Statement::Delete { .. }
+            | Statement::MatchCreate { .. }) => named,
         }
     }
 }

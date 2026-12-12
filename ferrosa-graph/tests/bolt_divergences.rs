@@ -450,6 +450,14 @@ impl BoltClient {
     }
 }
 
+fn failure_message(failure: &Failure) -> String {
+    failure
+        .iter()
+        .find(|(k, _)| k == "message")
+        .map(|(_, v)| format!("{v:?}"))
+        .unwrap_or_default()
+}
+
 fn ints(rows: &[Vec<PackValue>]) -> Vec<i64> {
     rows.iter()
         .map(|row| match row.first() {
@@ -537,3 +545,95 @@ async fn an_unlabelled_first_node_matches_through_the_labelled_end() {
     node.stop().await;
 }
 
+// ── t_80d4e74a: CREATE of a relationship between matched nodes ───────────────
+
+/// `MATCH (a ..), (b ..) CREATE (a)-[:R]->(b)` writes one relationship per
+/// matched row, readable from both ends; a MATCH that finds nothing creates
+/// nothing.
+#[tokio::test]
+async fn match_then_create_writes_the_relationship() {
+    let node = Node::start().await;
+    node.declare_bench_schema();
+    node.seed_chain(3).await;
+    let mut client = node.client().await;
+    client
+        .ok("MATCH (a:BenchRow {pk: 1}), (b:BenchRow {pk: 3}) CREATE (a)-[:BUCKET_PEER]->(b)")
+        .await;
+    let out = client
+        .ok("MATCH (a:BenchRow {pk: 1})-[:BUCKET_PEER]->(m) RETURN m.pk AS pk")
+        .await;
+    assert_eq!(ints(&out), vec![3]);
+    let back = client
+        .ok("MATCH (b:BenchRow {pk: 3})<-[:BUCKET_PEER]-(m) RETURN m.pk AS pk")
+        .await;
+    assert_eq!(ints(&back), vec![1], "the IN adjacency entry was written");
+    // A WHERE over both patterns selects the pair.
+    client
+        .ok(
+            "MATCH (a:BenchRow), (b:BenchRow) WHERE a.pk = 3 AND b.pk = 2 \
+             CREATE (a)-[:BUCKET_PEER]->(b)",
+        )
+        .await;
+    let from_three = client
+        .ok("MATCH (a:BenchRow {pk: 3})-[:BUCKET_PEER]->(m) RETURN m.pk AS pk")
+        .await;
+    assert_eq!(ints(&from_three), vec![2]);
+    // Negative control: no row matches pk 99, so nothing is created, not even
+    // the missing node.
+    client
+        .ok("MATCH (a:BenchRow {pk: 1}), (b:BenchRow {pk: 99}) CREATE (a)-[:BUCKET_PEER]->(b)")
+        .await;
+    let rels = client
+        .ok("MATCH (:BenchRow)-[r:BUCKET_PEER]->() RETURN count(r) AS c")
+        .await;
+    assert_eq!(ints(&rels), vec![2]);
+    let nodes = client.ok("MATCH (n:BenchRow) RETURN count(n) AS c").await;
+    assert_eq!(ints(&nodes), vec![3]);
+    node.stop().await;
+}
+
+/// An edge table holds one relationship of a type per node pair: a CREATE of a
+/// second one is refused by name and changes nothing.
+#[tokio::test]
+async fn match_then_create_of_an_existing_relationship_fails_loud() {
+    let node = Node::start().await;
+    node.declare_bench_schema();
+    node.seed_chain(2).await;
+    let mut client = node.client().await;
+    let failure = client
+        .run("MATCH (a:BenchRow {pk: 1}), (b:BenchRow {pk: 2}) CREATE (a)-[:NEXT]->(b)")
+        .await
+        .expect_err("a second NEXT between the same nodes has nowhere to go");
+    assert!(
+        failure_message(&failure).contains("already exists"),
+        "{}",
+        failure_message(&failure)
+    );
+    let rels = client
+        .ok("MATCH (:BenchRow)-[r:NEXT]->() RETURN count(r) AS c")
+        .await;
+    assert_eq!(ints(&rels), vec![1]);
+    node.stop().await;
+}
+
+/// CREATE of a new node after MATCH is not implemented: it is refused by name
+/// and writes nothing, rather than creating a relationship to nowhere.
+#[tokio::test]
+async fn match_then_create_of_a_new_node_is_refused_and_writes_nothing() {
+    let node = Node::start().await;
+    node.declare_bench_schema();
+    node.seed_chain(1).await;
+    let mut client = node.client().await;
+    let failure = client
+        .run("MATCH (a:BenchRow {pk: 1}) CREATE (a)-[:NEXT]->(:BenchRow {pk: 5})")
+        .await
+        .expect_err("a new node after MATCH is not supported");
+    assert!(
+        failure_message(&failure).contains("not supported"),
+        "{}",
+        failure_message(&failure)
+    );
+    let nodes = client.ok("MATCH (n:BenchRow) RETURN count(n) AS c").await;
+    assert_eq!(ints(&nodes), vec![1]);
+    node.stop().await;
+}

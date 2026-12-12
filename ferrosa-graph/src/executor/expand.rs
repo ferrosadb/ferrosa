@@ -43,6 +43,7 @@ use crate::parser::{
 };
 use crate::planner::physical::{AggregateProjection, Anchor, CreateOp, Hop, MergeOp, PhysicalPlan};
 mod adjacency_write;
+mod create_rel;
 pub mod detach_delete;
 #[cfg(test)]
 use adjacency_write::is_transient_replica_lag;
@@ -549,6 +550,30 @@ fn execute_streaming_inner<'a>(
                     config,
                     start,
                     schema,
+                )
+                .await?,
+            )),
+            PhysicalPlan::CreateRelationships {
+                parts,
+                filter,
+                rels,
+                endpoint_tables,
+            } => Ok(produced(
+                create_rel::execute_match_create(
+                    parts,
+                    create_rel::MatchCreate {
+                        filter: filter.as_ref(),
+                        rels: &rels,
+                        endpoint_tables: &endpoint_tables,
+                    },
+                    ExpandCtx {
+                        write_path,
+                        keyspace,
+                        config,
+                        virtual_tables,
+                        schema,
+                        start,
+                    },
                 )
                 .await?,
             )),

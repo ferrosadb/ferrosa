@@ -89,7 +89,8 @@ use those same stored endpoint keys.
 
 - **Cypher parser** — lexer + recursive-descent parser (`parser/`) covering
   `MATCH` / `OPTIONAL MATCH`, `WHERE`, `WITH` pipelines, `RETURN` (DISTINCT,
-  `ORDER BY`, `LIMIT`), `CREATE` / `SET` / `REMOVE` / `DELETE` / `DETACH DELETE`,
+  `ORDER BY`, `LIMIT`), `CREATE` / `MATCH ... CREATE (a)-[:R]->(b)` / `SET` /
+  `REMOVE` / `DELETE` / `DETACH DELETE`,
   `MERGE`, `UNWIND`, `UNION [ALL]`, `FOREACH`, correlated `CALL {}` subqueries,
   `SUBSCRIBE` / `UNSUBSCRIBE`, variable-length paths `[*min..max]`, pattern
   predicates/comprehensions, list comprehensions, and map projections.
