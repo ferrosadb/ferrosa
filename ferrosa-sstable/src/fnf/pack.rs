@@ -1,7 +1,7 @@
 //! Module: Compression of `fnf` frame bodies with the table's codec.
 //! Correctness: A packed body decodes to exactly the length it declares, bounded by the reader's limit, or is refused.
-//! Last revised: 2026-12-12
-//! Last changed: First version.
+//! Last revised: 2026-12-13
+//! Last changed: Bodies are packed into buffers of their own so a batch can be packed in parallel.
 //!
 //! The file header names one codec for the whole file. A frame whose body was
 //! compressed carries the `PACKED` flag and stores
@@ -115,20 +115,16 @@ impl FrameCodec {
     }
 }
 
-/// Compresses frame bodies for one file. Holds its scratch buffer.
+/// Compresses frame bodies for one file.
 #[derive(Debug)]
 pub struct Packer {
     compression: Compression,
-    scratch: Vec<u8>,
 }
 
 impl Packer {
     /// A packer for `compression`.
     pub fn new(compression: Compression) -> Self {
-        Self {
-            compression,
-            scratch: Vec::new(),
-        }
+        Self { compression }
     }
 
     /// The codec recorded in the file header.
@@ -136,21 +132,26 @@ impl Packer {
         FrameCodec::of(&self.compression)
     }
 
-    /// The packed form of `body`, or `None` when storing it as written is no
-    /// larger (always, for a file with no codec).
-    pub fn pack(&mut self, body: &[u8]) -> Result<Option<&[u8]>, FnfError> {
+    /// The packed form of `body` in a buffer of its own, or `None` when
+    /// storing it as written is no larger (always, for a file with no codec).
+    /// Takes `&self`, so many bodies can be packed at once from several
+    /// threads; one allocation per body.
+    pub fn pack_owned(&self, body: &[u8]) -> Result<Option<Vec<u8>>, FnfError> {
+        #[cfg(test)]
+        if let Some(&tag) = body.first_chunk::<8>() {
+            note_packed(u64::from_le_bytes(tag));
+        }
         if self.compression == Compression::None || body.is_empty() {
             return Ok(None);
         }
         let Ok(raw_len) = u32::try_from(body.len()) else {
             return Ok(None);
         };
-        let bound = self.compression.compress_bound(body.len());
-        self.scratch.resize(PACK_PREFIX_LEN + bound, 0);
-        self.scratch[..PACK_PREFIX_LEN].copy_from_slice(&raw_len.to_le_bytes());
+        let mut out = vec![0u8; PACK_PREFIX_LEN + self.compression.compress_bound(body.len())];
+        out[..PACK_PREFIX_LEN].copy_from_slice(&raw_len.to_le_bytes());
         let written = self
             .compression
-            .compress_into(body, &mut self.scratch[PACK_PREFIX_LEN..])
+            .compress_into(body, &mut out[PACK_PREFIX_LEN..])
             .map_err(|_| FnfError::ChainMisuse {
                 why: "the codec could not compress a frame body",
             })?;
@@ -158,6 +159,21 @@ impl Packer {
         if total >= body.len() {
             return Ok(None);
         }
-        Ok(Some(&self.scratch[..total]))
+        out.truncate(total);
+        Ok(Some(out))
     }
+}
+
+/// Threads that packed a frame body, so a test can see where compression ran.
+#[cfg(test)]
+pub(crate) static PACKED_ON: std::sync::Mutex<Vec<(u64, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Records that the body tagged `tag` was packed on this thread.
+#[cfg(test)]
+pub(crate) fn note_packed(tag: u64) {
+    PACKED_ON
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((tag, std::thread::current().id()));
 }

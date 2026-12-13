@@ -151,7 +151,7 @@ fn configured_max(name: &'static str, default: usize, absolute_max: usize) -> us
     }
 }
 
-fn compression_pool() -> Option<&'static rayon::ThreadPool> {
+pub(crate) fn compression_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let max_threads = configured_max(
@@ -185,7 +185,7 @@ fn compression_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-fn compression_batch_chunks() -> usize {
+pub(crate) fn compression_batch_chunks() -> usize {
     static VALUE: OnceLock<usize> = OnceLock::new();
     *VALUE.get_or_init(|| {
         let max = configured_max(
