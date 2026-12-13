@@ -1008,3 +1008,48 @@ fn rebuilding_a_directory_stops_at_a_broken_chain() {
     let (_, partitions) = Directory::rebuild(&file, frames_end).unwrap();
     assert_eq!(partitions, 1, "only the partition before the break is kept");
 }
+
+mod rebuild_cost {
+    mod slow {
+        use super::super::*;
+
+        /// Rebuild time per partition for `n` partitions of 64 bytes. A
+        /// rebuild uses the default 32 KiB stride, so the directory gains a
+        /// slot every 512 partitions and grows with `n`.
+        fn rebuild_nanos_per_partition(n: usize) -> f64 {
+            let parts: Vec<Vec<u8>> = (0..n).map(|i| vec![(i % 251) as u8; 64]).collect();
+            let config = FramerConfig {
+                frame_body: 64,
+                stride: 64,
+            };
+            let (file, _) = frame(&parts, config, 64);
+            let frames_end = Directory::open(&file).unwrap().directory.frames_end();
+            let started = std::time::Instant::now();
+            let (rebuilt, partitions) = Directory::rebuild(&file, frames_end).unwrap();
+            let nanos = started.elapsed().as_nanos() as f64;
+            assert_eq!(partitions, n as u64);
+            assert_eq!(rebuilt.slots(), (n * 64).div_ceil(32 * 1024));
+            nanos / n as f64
+        }
+
+        /// Rebuilding a directory costs the same per partition however many
+        /// partitions the file holds.
+        ///
+        /// Calibration (debug build, 2026-12-13): with the directory cloned
+        /// after every partition, ns per partition was 466 / 541 / 713 / 976
+        /// at 250k / 500k / 1M / 2M partitions, so the 2M:250k ratio was
+        /// 2.09. With one truncation at the end it was 0.97 / 0.99 / 1.07
+        /// over three runs. The bound of 1.5 sits between the two.
+        #[test]
+        fn rebuild_cost_per_partition_does_not_grow_with_the_file() {
+            let small = rebuild_nanos_per_partition(250_000);
+            let large = rebuild_nanos_per_partition(2_000_000);
+            let ratio = large / small;
+            assert!(
+                ratio < 1.5,
+                "rebuild cost per partition grew {ratio:.2}x from 250k to 2M partitions \
+                 ({small:.0} ns -> {large:.0} ns)"
+            );
+        }
+    }
+}

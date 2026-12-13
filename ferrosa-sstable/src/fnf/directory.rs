@@ -83,6 +83,15 @@ pub struct Directory {
     chain: ChainState,
 }
 
+/// A point in a directory's growth that it can be cut back to.
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    entries: usize,
+    logical_len: u64,
+    frames_end: u64,
+    chain: ChainState,
+}
+
 /// What opening an `fnf` data file found.
 #[derive(Debug, Clone)]
 pub struct Opened {
@@ -499,7 +508,9 @@ impl Directory {
     /// number of partitions it covers.
     pub fn rebuild<R: ReadAt>(data: &R, end: u64) -> Result<(Self, u64)> {
         let mut built = Self::new(MAX_FRAME_LEN, super::framer::DEFAULT_STRIDE);
-        let mut kept = built.clone();
+        // Where the last whole partition ended. Recorded per partition in
+        // O(1) and applied once, so the rebuild stays linear in the file.
+        let mut kept = built.mark();
         let mut partitions = 0u64;
         let mut frame = Vec::new();
         let mut off = HEADER_LEN as u64;
@@ -535,9 +546,30 @@ impl Directory {
             off += total;
             if decoded.head.last {
                 partitions += 1;
-                kept.clone_from(&built);
+                kept = built.mark();
             }
         }
-        Ok((kept, partitions))
+        built.truncate_to(kept);
+        Ok((built, partitions))
+    }
+
+    /// Where the directory stands now, for [`Self::truncate_to`].
+    fn mark(&self) -> Mark {
+        Mark {
+            entries: self.entries.len(),
+            logical_len: self.logical_len,
+            frames_end: self.frames_end,
+            chain: self.chain,
+        }
+    }
+
+    /// Forgets every frame noted after `mark` was taken.
+    fn truncate_to(&mut self, mark: Mark) {
+        debug_assert!(mark.entries <= self.entries.len());
+        debug_assert!(mark.frames_end <= self.frames_end);
+        self.entries.truncate(mark.entries);
+        self.logical_len = mark.logical_len;
+        self.frames_end = mark.frames_end;
+        self.chain = mark.chain;
     }
 }
