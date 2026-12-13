@@ -1490,13 +1490,13 @@ impl Segment {
                 ))
             })?);
         }
-        let prefix = crc.finish(&trailer).map_err(|e| {
+        let prefix = crc.finish(trailer).map_err(|e| {
             ferrosa_common::Error::InvalidData(format!(
                 "commit-log segment {}: section {} cannot be framed: {e}",
                 self.id, cursor.ordinal
             ))
         })?;
-        self.write_v2_frame_ends(head, &prefix, reserved.entries_end, &trailer)?;
+        self.write_v2_frame_ends(head, &prefix, reserved.entries_end, trailer)?;
         *v2.cursor.lock() = segment_v2::SectionCursor {
             ordinal: cursor.ordinal + 1,
             first_slot: reserved.slot_end,

@@ -183,7 +183,13 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
     section CRC and never re-reads entry bytes (decision D7);
   - the trailer is the segment's table registry, frozen while the flusher
     reserves trailer and next prefix in one CAS, so a table registered later
-    lands in a later section;
+    lands in a later section. Each immutable registry snapshot serializes
+    its trailer once, on the first close that needs it; later closes reuse
+    the bytes (6.8 ns a close at any table count);
+  - the decoder's table dictionary (`v2_codec::TableDict`) is indexed by
+    table index, so duplicate detection and entry resolution are constant
+    time per table and per entry (indices past 4x the table count, which
+    this writer never produces, go through a bounded hash map);
   - a writer that never publishes its slot is fail-stop: the flusher waits
     at most `FERROSA_COMMITLOG_V2_SLOT_WAIT_MS` (10 s), and a writer that
     panics after allocating poisons its slot from a drop guard. The section

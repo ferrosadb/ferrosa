@@ -17,10 +17,11 @@ open work lives in specs and the items below.
   Steps P0, P1 and P3 of `ferrosa-suite/specs/commitlog-fnf/project-plan.md`:
   a pure codec (`commitlog/v2_codec`), descriptor version 2 naming the
   partitioner, the D7 slot table, and replay that quarantines failed sections
-  (FMEA ST-124..ST-129). The lab KeyValue entry drops from 233 B to 140 B. The
+  (FMEA ST-124..ST-130). The lab KeyValue entry drops from 233 B to 140 B. The
   default stays `legacy`. Review fixes (2026-12-13): a bounded slot wait with a
-  fail-stop fence, non-idempotence derived from the cells, and a reader that
-  holds one section at a time. Open:
+  fail-stop fence, non-idempotence derived from the cells, a reader that
+  holds one section at a time, a constant-time table dictionary, and a
+  trailer serialized once per registry snapshot. Open:
   - P2: Lean extraction of the codec;
   - P4: segment preallocation;
   - P5: a lab A/B run;

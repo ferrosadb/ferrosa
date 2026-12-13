@@ -180,6 +180,53 @@ fn an_oversized_entry_is_refused_before_it_is_decoded_and_is_not_consumed() {
     assert!(reader.next_entry_bounded(4096).unwrap().is_none());
 }
 
+/// Review finding 6: a section close reuses the registry's serialized
+/// trailer; only a registration (a new snapshot) serializes it again.
+#[test]
+fn a_section_close_serializes_the_trailer_only_when_the_registry_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = Segment::with_format(
+        1,
+        4 << 20,
+        dir.path(),
+        Default::default(),
+        CommitLogFormat::Fnf,
+    );
+    let in_table = |table: &str, n: u32| Mutation {
+        table: table.into(),
+        ..mutation("t", n)
+    };
+    for t in 0..64 {
+        append(&segment, &in_table(&format!("t{t}"), t));
+    }
+    segment.flush_to_disk().unwrap();
+
+    let before = super::segment_v2::trailer_builds();
+    for n in 0..20 {
+        append(&segment, &in_table("t3", 100 + n));
+        segment.flush_to_disk().unwrap();
+    }
+    let builds = super::segment_v2::trailer_builds() - before;
+    assert!(
+        builds <= 1,
+        "20 closes over an unchanged 64-table registry serialized the trailer {builds} times"
+    );
+
+    append(&segment, &in_table("new_table", 500));
+    segment.flush_to_disk().unwrap();
+    assert_eq!(
+        super::segment_v2::trailer_builds() - before - builds,
+        1,
+        "a registration must serialize the new trailer once"
+    );
+    let replayed = SegmentReader::open(segment.path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(replayed.len(), 85);
+    assert_eq!(replayed[84].1.table, "new_table");
+}
+
 /// Deterministic byte flips (SplitMix64), so a failure names its seed.
 fn flips(seed: u64, len: usize, n: usize) -> Vec<usize> {
     let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
