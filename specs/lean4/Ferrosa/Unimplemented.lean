@@ -31,6 +31,7 @@ import Ferrosa.Cql.Batch
 import Ferrosa.Storage.Recovery
 import Ferrosa.Storage.Tombstone
 import Ferrosa.Storage.Format
+import Ferrosa.Storage.CommitLogFrame
 import Ferrosa.Storage.ObjectFormat
 import Ferrosa.Sql.Semantics
 import Ferrosa.Bolt.Session
@@ -87,6 +88,8 @@ def areas : List Area := [
   ⟨"Ferrosa.Storage.Recovery", Ferrosa.Storage.Recovery.ledger, Ferrosa.Storage.Recovery.main⟩,
   ⟨"Ferrosa.Storage.Tombstone", Ferrosa.Storage.Tombstone.ledger, Ferrosa.Storage.Tombstone.main⟩,
   ⟨"Ferrosa.Storage.Format", Ferrosa.Storage.Format.ledger, Ferrosa.Storage.Format.main⟩,
+  ⟨"Ferrosa.Storage.CommitLogFrame", Ferrosa.Storage.CommitLogFrame.ledger,
+   Ferrosa.Storage.CommitLogFrame.main⟩,
   ⟨"Ferrosa.Storage.ObjectFormat", Ferrosa.Storage.ObjectFormat.ledger,
    Ferrosa.Storage.ObjectFormat.main⟩,
   ⟨"Ferrosa.Sql.Semantics", Ferrosa.Sql.ledger, Ferrosa.Sql.main⟩,
@@ -143,7 +146,7 @@ theorem area_keys_are_distinct : (areas.map (·.key)).Nodup := by decide
 
 /-- Pinned so that dropping a ledger with no reds — which the total cannot see — is still a build
     failure rather than a quietly smaller registry. -/
-theorem registered_ledger_count : areas.length = 28 := by decide
+theorem registered_ledger_count : areas.length = 29 := by decide
 
 /-! ## The total, derived
 
@@ -164,8 +167,9 @@ theorem ledgerTotal_is_the_registry_sum :
     three reds without adding an area, the startup and replay audit added three, partial application
     two, the grant projection one, `6c270518` closed one, the projection layer added seven, the
     quarantine design added six, the memory-discipline audit added an area of thirty-six items
-    with fourteen reds, and removing the SSTable reader's vector-returning scan closed one. -/
-theorem ledgerTotal_pinned : ledgerTotal = 126 := by decide
+    with fourteen reds, removing the SSTable reader's vector-returning scan closed one, and the
+    v2 commit-log design added two (its codec and its quarantine action are not code yet). -/
+theorem ledgerTotal_pinned : ledgerTotal = 128 := by decide
 
 /-- Print every registered ledger, with the header its area module prints. -/
 def printAllLedgers : IO Unit := do
@@ -214,6 +218,10 @@ def unimplemented : List Item := [
    "Ferrosa.Storage.Format", "a flush can resume at the last verified record"⟩,
   ⟨"fnf", "a table can be exported to BTI for Cassandra by compaction",
    "Ferrosa.Storage.Format", "a table can be exported to BTI for Cassandra by compaction"⟩,
+  ⟨"commit log v2", "the Rust codec is the codec proved in CommitLogFrame",
+   "Ferrosa.Storage.CommitLogFrame", "code: the Rust codec is the codec proved here"⟩,
+  ⟨"commit log v2", "the engine quarantines a failed section instead of stopping",
+   "Ferrosa.Storage.CommitLogFrame", "code: the engine quarantines a failed section instead of stopping"⟩,
   ⟨"fnf object storage", "a partition larger than one frame is stored as a chain of bounded frames",
    "Ferrosa.Storage.ObjectFormat",
    "a partition larger than one frame is stored as a chain of bounded frames"⟩,
@@ -441,7 +449,7 @@ theorem every_red_is_classified_exactly_once (a : Area) (ha : a ∈ areas) :
     (a.ledger.filter isRed).all (fun i => rows.count (a.key, i.name) == 1) = true := by
   obtain ⟨k, l, p⟩ := a
   simp only [areas, List.mem_cons, List.not_mem_nil, or_false] at ha
-  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
   all_goals decide
 
 /-- **(c)** Each area's rows number exactly that area's reds. -/
@@ -449,7 +457,7 @@ theorem per_area_counts (a : Area) (ha : a ∈ areas) :
     (rows.filter fun r => r.1 == a.key).length = redCount a.ledger := by
   obtain ⟨k, l, p⟩ := a
   simp only [areas, List.mem_cons, List.not_mem_nil, or_false] at ha
-  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
   all_goals decide
 
 /-- The pairs the discharged rows name: not part of the classification, but still checked. -/
@@ -494,8 +502,9 @@ theorem every_ledger_item_is_classified :
     components with locators, per-unit encryption, the binding of an encrypted unit to its record,
     and settings recorded in the file. Its design review added four: a partition as a chain of
     frames, a signed and anchored manifest, a durable index checkpoint before each shipped part, and the file key durable before
-    the data. -/
-theorem unimplemented_has_the_right_length : unimplemented.length = 55 := by native_decide
+    the data. The v2 commit-log design added two: its Rust codec and the engine's quarantine
+    action. -/
+theorem unimplemented_has_the_right_length : unimplemented.length = 57 := by native_decide
 
 /-- Nine: two rows were discharged into the ledger itself (see `discharged`), one new
     row records the refuted constant-probe claim in the MVCC ledger, and one records the staging

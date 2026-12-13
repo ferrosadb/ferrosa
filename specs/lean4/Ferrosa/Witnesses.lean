@@ -40,6 +40,7 @@ import Ferrosa.Sql.Dml
 import Ferrosa.Cql.V5Framing
 import Ferrosa.Cql.RequestAccounting
 import Ferrosa.Storage.SyncHealth
+import Ferrosa.Storage.CommitLogFrame
 
 #check Ferrosa.Sql.Expr.legacy_compare_agrees
 #check Ferrosa.Sql.Expr.any_true_iff
@@ -111,6 +112,13 @@ import Ferrosa.Storage.SyncHealth
 #check Ferrosa.Storage.SyncHealth.failed_force_leaves_the_clock
 #check Ferrosa.Storage.SyncHealth.superseded_ticket_changes_nothing
 #check Ferrosa.Storage.SyncHealth.a_lost_race_keeps_the_clock_cleared
+#check Ferrosa.Storage.CommitLogFrame.scan_sound
+#check Ferrosa.Storage.CommitLogFrame.scan_preserves_bytes
+#check Ferrosa.Storage.CommitLogFrame.resync_recovers_later_sections
+#check Ferrosa.Storage.CommitLogFrame.replay_is_idempotent
+#check Ferrosa.Storage.CommitLogFrame.replay_without_id_double_counts
+#check Ferrosa.Storage.CommitLogFrame.flushed_frame_replays
+#check Ferrosa.Storage.CommitLogFrame.early_checksum_can_reject
 #check Ferrosa.Topology.DcQuorum.dc_quorum_writes_share_a_replica
 #check Ferrosa.Topology.DcQuorum.no_partition_admits_two_dc_quorum_writes
 #check Ferrosa.Topology.DcQuorum.node_gate_forces_a_shared_replica

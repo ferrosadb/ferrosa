@@ -479,6 +479,22 @@ pub const REDS: &[Red] = &[
         claim_kind: ClaimKind::Design,
     },
     Red {
+        name: "storage_commitlogframe__code_the_engine_quarantines_a_failed_section_instead_of_stopping",
+        module: "Ferrosa.Storage.CommitLogFrame",
+        claim: "code: the engine quarantines a failed section instead of stopping",
+        why: "the legacy reader stops at the first bad record; the v2 reader and quarantine action are not built",
+        witness: "none (implementation item)",
+        claim_kind: ClaimKind::Code,
+    },
+    Red {
+        name: "storage_commitlogframe__code_the_rust_codec_is_the_codec_proved_here",
+        module: "Ferrosa.Storage.CommitLogFrame",
+        claim: "code: the Rust codec is the codec proved here",
+        why: "the v2 codec is not written yet; these theorems are about the model until the extracted codec (specs/lean4-rust) carries them",
+        witness: "none (implementation item)",
+        claim_kind: ClaimKind::Code,
+    },
+    Red {
         name: "storage_format__a_corrupt_trie_block_is_detected",
         module: "Ferrosa.Storage.Format",
         claim: "a corrupt trie block is detected",
