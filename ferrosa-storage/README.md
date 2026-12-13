@@ -258,8 +258,13 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
     from the length varint's checksum, takes the length and check byte
     through a byte table, and needs one multiply. Bytes on disk are
     unchanged. `benches/commitlog_append.rs` measures the per-append cost
-    (`append/*`), the id mint (`mint/*`) and the checksum candidates
-    (`entry_crc/*`).
+    (`append/*`), the id mint (`mint/*`), the checksum candidates
+    (`entry_crc/*`) and each piece of the append alone (`pieces/*`). The
+    engine's single-row write passes the table's dense `TableKey`
+    (`CommitLog::table_key`, taken once per table and kept on its
+    `TableState`); a segment binds it to the table's trailer index on first
+    use and then places the table by array index instead of hashing and
+    comparing its name. A key bound to a second table panics.
 - **Flush** (`flush.rs`, `store.rs`) — `TableStore` composes active/flushing
   memtables + SSTable descriptors behind a single `ArcSwap<StoreView>`, and
   every view change is a compare-and-swap derived from the current view.

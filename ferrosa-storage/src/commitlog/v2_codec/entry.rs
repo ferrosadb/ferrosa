@@ -415,6 +415,87 @@ pub(crate) fn stage_entry<R: RowSource>(
     Ok(Staged::Entry { start, crc })
 }
 
+/// Pieces of [`stage_entry`] alone, for the per-component benchmark
+/// (t_30f20075). None of these is used to write the log.
+pub(crate) mod stage_variants {
+    use super::{encode_entry, entry_size, put_body, EntryHead, RowSource, Sink, STAGE_MAX};
+
+    /// The body through the staging sink, varints and all: `stage_entry`
+    /// less validation, the length varint, check byte and checksum.
+    pub(crate) fn body_varint<R: RowSource>(
+        stage: &mut Vec<u8>,
+        head: &EntryHead<'_>,
+        base_ts: i64,
+        rows: &[R],
+    ) -> usize {
+        stage.clear();
+        let mut s = super::super::Spill::new(stage, STAGE_MAX);
+        put_body(&mut s, head, base_ts, rows);
+        s.finish().0
+    }
+
+    /// [`body_varint`] with every varint written as 8 fixed bytes instead:
+    /// the same fields, cap check and copies, no variable-length encoding.
+    /// The difference between the two is what the varints cost.
+    pub(crate) fn body_fixed<R: RowSource>(
+        stage: &mut Vec<u8>,
+        head: &EntryHead<'_>,
+        base_ts: i64,
+        rows: &[R],
+    ) -> usize {
+        stage.clear();
+        let mut s = Fixed { buf: stage, len: 0 };
+        put_body(&mut s, head, base_ts, rows);
+        s.len
+    }
+
+    /// The two-pass alternative to staging: size with a counter, then encode
+    /// straight into `out` (standing in for the reservation), no copy.
+    pub(crate) fn in_place<R: RowSource>(
+        out: &mut Vec<u8>,
+        head: &EntryHead<'_>,
+        base_ts: i64,
+        rows: &[R],
+    ) -> u32 {
+        let size = entry_size(head, base_ts, rows).expect("a bench entry is valid");
+        out.resize(size.total, 0);
+        encode_entry(&mut out[..], size, head, base_ts, rows).crc
+    }
+
+    struct Fixed<'a> {
+        buf: &'a mut Vec<u8>,
+        len: usize,
+    }
+
+    impl Fixed<'_> {
+        #[inline]
+        fn fits(&self, n: usize) -> bool {
+            self.len + n <= STAGE_MAX
+        }
+    }
+
+    impl Sink for Fixed<'_> {
+        fn u8(&mut self, v: u8) {
+            if self.fits(1) {
+                self.buf.push(v);
+            }
+            self.len += 1;
+        }
+        fn bytes(&mut self, v: &[u8]) {
+            if self.fits(v.len()) {
+                self.buf.extend_from_slice(v);
+            }
+            self.len += v.len();
+        }
+        fn varint(&mut self, v: u64) {
+            if self.fits(8) {
+                self.buf.extend_from_slice(&v.to_le_bytes());
+            }
+            self.len += 8;
+        }
+    }
+}
+
 fn put_body<S: Sink, R: RowSource>(s: &mut S, head: &EntryHead<'_>, base_ts: i64, rows: &[R]) {
     let flags = entry_flags(head, rows);
     s.u8(flags);

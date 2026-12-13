@@ -554,6 +554,10 @@ pub(crate) struct RegistrySnapshot {
     /// (they add to it; `find` skips their indices). Held here rather than
     /// behind its own `ArcSwap`, so a lookup costs one snapshot load.
     index: Arc<NameIndex>,
+    /// `by_key[k] = index + 1` for a [`TableKey`](super::TableKey) `k` bound
+    /// to a registered table (0: not bound). In memory only; it never changes
+    /// the trailer.
+    by_key: Arc<Vec<u32>>,
     len: u32,
     /// Bytes of the per-table records (the count varint is not included).
     records_len: usize,
@@ -570,6 +574,7 @@ impl Default for RegistrySnapshot {
         Self {
             shared: Arc::default(),
             index: Arc::new(NameIndex::with_capacity(16)),
+            by_key: Arc::default(),
             len: 0,
             records_len: 0,
             prefixes: Arc::default(),
@@ -720,6 +725,7 @@ impl RegistrySnapshot {
             Self {
                 shared: Arc::clone(&self.shared),
                 index: Arc::clone(&self.index),
+                by_key: Arc::clone(&self.by_key),
                 len: self.len,
                 records_len: self.records_len,
                 prefixes: Arc::new(prefixes),
@@ -727,6 +733,38 @@ impl RegistrySnapshot {
             },
             record,
         )
+    }
+
+    /// The table index bound to dense key `key`, if any.
+    #[inline]
+    fn index_by_key(&self, key: u32) -> Option<u32> {
+        match self.by_key.get(key as usize) {
+            Some(&slot) if slot != 0 => Some(slot - 1),
+            _ => None,
+        }
+    }
+
+    /// This snapshot with `key` bound to table `index`. Same rules as
+    /// [`with`](Self::with). Copies the key table: once per table per segment.
+    fn with_key(&self, key: u32, index: u32) -> Self {
+        assert!(
+            index < self.len,
+            "binding key {key} to unregistered table {index}"
+        );
+        let mut by_key = Vec::clone(&self.by_key);
+        if by_key.len() <= key as usize {
+            by_key.resize(key as usize + 1, 0);
+        }
+        by_key[key as usize] = index + 1;
+        Self {
+            shared: Arc::clone(&self.shared),
+            index: Arc::clone(&self.index),
+            by_key: Arc::new(by_key),
+            len: self.len,
+            records_len: self.records_len,
+            prefixes: Arc::clone(&self.prefixes),
+            trailer: OnceLock::new(),
+        }
     }
 
     /// Registers `keyspace.table` as index `len` and returns the snapshot
@@ -760,6 +798,7 @@ impl RegistrySnapshot {
             Self {
                 shared: Arc::clone(&self.shared),
                 index: name_index,
+                by_key: Arc::clone(&self.by_key),
                 len: index + 1,
                 records_len,
                 prefixes: Arc::clone(&self.prefixes),
@@ -866,6 +905,37 @@ impl TableRegistry {
         }
         let record = snapshot.prefixes.get(high_half(id))?;
         Some((index, record.id_dict(id)))
+    }
+
+    /// [`placed`](Self::placed) for a table named by the log's dense
+    /// [`TableKey`](super::TableKey): an array index instead of hashing and
+    /// comparing the name. `None` also when the key is not yet bound in this
+    /// segment; the caller's slow path binds it ([`bind_key`](Self::bind_key)).
+    pub(crate) fn placed_by_key(&self, key: u32, id: &[u8; 16]) -> Option<(u32, Option<IdDict>)> {
+        let snapshot = self.snapshot.load();
+        let index = snapshot.index_by_key(key)?;
+        if !is_structured(id) {
+            return Some((index, None));
+        }
+        let record = snapshot.prefixes.get(high_half(id))?;
+        Some((index, record.id_dict(id)))
+    }
+
+    /// Binds dense key `key` to the registered table `index`, which the
+    /// caller found by name. A key is bound to one table for good: a second
+    /// binding to another table means two tables share a key, which would
+    /// write entries under the wrong table, so it panics.
+    pub(crate) fn bind_key(&self, key: u32, index: u32) {
+        let _insert = self.insert.lock();
+        let current = self.snapshot.load_full();
+        match current.index_by_key(key) {
+            Some(bound) if bound == index => {}
+            Some(bound) => panic!(
+                "commit log v2: table key {key} is bound to table {bound}, not {index}; \
+                 a TableKey was used with a table or log it does not belong to"
+            ),
+            None => self.snapshot.store(Arc::new(current.with_key(key, index))),
+        }
     }
 
     /// The index of `keyspace.table`, registering it on first use.

@@ -81,9 +81,16 @@ pub mod v2_bench_support {
         capacity: usize,
         next_id: u64,
         table: super::TableId,
+        table_key: Option<super::TableKey>,
     }
 
     impl SegmentAppender {
+        /// Appends carry a [`TableKey`](super::TableKey), as the engine's do.
+        pub fn with_table_key(mut self) -> Self {
+            self.table_key = Some(super::TableKey(0));
+            self
+        }
+
         /// A `capacity`-byte segment of `format` for `keyspace.table`, whose
         /// file (never written unless flushed) would live in `dir`.
         pub fn new(
@@ -100,6 +107,7 @@ pub mod v2_bench_support {
                 capacity,
                 next_id: 2,
                 table: super::TableId::new(keyspace, table),
+                table_key: None,
             }
         }
 
@@ -123,6 +131,7 @@ pub mod v2_bench_support {
             let entry = super::EntryRef::SingleRow {
                 mutation_id,
                 table: &self.table,
+                table_key: self.table_key,
                 key,
                 row,
                 timestamp,
@@ -146,6 +155,156 @@ pub mod v2_bench_support {
                 "an entry did not fit a fresh {}-byte segment",
                 self.capacity
             );
+        }
+    }
+
+    /// The v2 append taken apart, one piece per method, for attributing its
+    /// cost (t_30f20075). Each runs the code the append runs for that piece,
+    /// on one registered table and one listed id prefix.
+    pub struct AppendPieces {
+        registry: super::segment_v2::TableRegistry,
+        keyspace: String,
+        table: String,
+        at: super::v2_entry::EntryAt,
+        stage: Vec<u8>,
+        out: Vec<u8>,
+    }
+
+    /// The bench row: what the append encodes.
+    pub struct PiecesRow<'a> {
+        pub mutation_id: [u8; 16],
+        pub key: &'a ferrosa_common::DecoratedKey,
+        pub row: &'a std::sync::Arc<ferrosa_sstable::types::Row>,
+        pub timestamp: i64,
+    }
+
+    type IdDict = super::v2_codec::IdDict;
+
+    impl PiecesRow<'_> {
+        /// A section base one second before the row, as in a live segment:
+        /// the timestamp delta takes the varint width it takes there.
+        fn base_ts(&self) -> i64 {
+            self.timestamp - 1_000_000
+        }
+
+        fn parts(
+            &self,
+        ) -> super::v2_entry::MutationParts<'_, std::sync::Arc<ferrosa_sstable::types::Row>>
+        {
+            super::v2_entry::MutationParts {
+                mutation_id: self.mutation_id,
+                keyspace: "baselines",
+                key: self.key,
+                rows: std::slice::from_ref(self.row),
+                timestamp: self.timestamp,
+            }
+        }
+    }
+
+    impl AppendPieces {
+        /// `keyspace.table` registered and bound to key 0, and `prefix_id`'s
+        /// prefix listed.
+        pub fn new(keyspace: &str, table: &str, prefix_id: &[u8; 16]) -> Self {
+            let registry = super::segment_v2::TableRegistry::new(64 * 1024);
+            let index = match registry.index_of(1, keyspace, table) {
+                super::segment_v2::Lookup::Index(index) => index,
+                super::segment_v2::Lookup::Full => panic!("one table fits the trailer"),
+            };
+            registry.bind_key(0, index);
+            let id_dict = registry.id_dict(1, prefix_id);
+            assert!(id_dict.is_some(), "the bench id is a structured id");
+            Self {
+                registry,
+                keyspace: keyspace.into(),
+                table: table.into(),
+                at: super::v2_entry::EntryAt {
+                    table: index,
+                    id_dict,
+                },
+                stage: Vec::with_capacity(super::v2_codec::STAGE_MAX),
+                out: Vec::with_capacity(super::v2_codec::STAGE_MAX),
+            }
+        }
+
+        /// The steady-state registry step today: table by name, then prefix.
+        pub fn placed_by_name(&self, id: &[u8; 16]) -> Option<(u32, Option<IdDict>)> {
+            self.registry.placed(&self.keyspace, &self.table, id)
+        }
+
+        /// The same through the dense table key.
+        pub fn placed_by_key(&self, id: &[u8; 16]) -> Option<(u32, Option<IdDict>)> {
+            self.registry.placed_by_key(0, id)
+        }
+
+        /// The CF-2 token check (Murmur3 of the key).
+        pub fn token_check(&self, row: &PiecesRow<'_>) -> ferrosa_common::Token {
+            ferrosa_common::Token::from_key(row.key.key.as_bytes())
+        }
+
+        /// `stage_entry` whole: validate, body, length varint, check byte, CRC.
+        pub fn stage(&mut self, row: &PiecesRow<'_>) -> usize {
+            let parts = row.parts();
+            match super::v2_codec::stage_entry(
+                &mut self.stage,
+                &parts.head(self.at),
+                row.base_ts(),
+                parts.rows,
+            )
+            .expect("a bench entry is valid")
+            {
+                super::v2_codec::Staged::Entry { start, .. } => self.stage.len() - start,
+                super::v2_codec::Staged::TooLarge(_) => panic!("a bench entry stages"),
+            }
+        }
+
+        /// The body alone through the staging sink (varints as written).
+        pub fn body_varint(&mut self, row: &PiecesRow<'_>) -> usize {
+            let parts = row.parts();
+            super::v2_codec::stage_variants::body_varint(
+                &mut self.stage,
+                &parts.head(self.at),
+                row.base_ts(),
+                parts.rows,
+            )
+        }
+
+        /// The body with fixed 8-byte integers in place of varints.
+        pub fn body_fixed(&mut self, row: &PiecesRow<'_>) -> usize {
+            let parts = row.parts();
+            super::v2_codec::stage_variants::body_fixed(
+                &mut self.stage,
+                &parts.head(self.at),
+                row.base_ts(),
+                parts.rows,
+            )
+        }
+
+        /// Size with a counter, then encode straight into the destination.
+        pub fn in_place(&mut self, row: &PiecesRow<'_>) -> u32 {
+            let parts = row.parts();
+            super::v2_codec::stage_variants::in_place(
+                &mut self.out,
+                &parts.head(self.at),
+                row.base_ts(),
+                parts.rows,
+            )
+        }
+
+        /// Stage, then copy the staged entry into the destination.
+        pub fn stage_and_copy(&mut self, row: &PiecesRow<'_>) -> usize {
+            let n = self.stage(row);
+            let start = self.stage.len() - n;
+            self.out.clear();
+            self.out.extend_from_slice(&self.stage[start..]);
+            n
+        }
+
+        /// The copy alone: `n` staged bytes into the destination.
+        pub fn copy(&mut self, n: usize) -> usize {
+            self.stage.resize(n.max(self.stage.len()), 0);
+            self.out.clear();
+            self.out.extend_from_slice(&self.stage[..n]);
+            self.out.len()
         }
     }
 }
@@ -703,7 +862,14 @@ pub struct CommitLog {
     /// path entirely free of CDC cost. `ArcSwapOption` so the bus can be injected
     /// after the engine is built (lock-free load on the hot path).
     cdc: ArcSwapOption<CdcBus>,
+
+    /// [`TableKey`]s handed out by [`table_key`](Self::table_key).
+    table_keys: Mutex<HashMap<TableId, TableKey>>,
 }
+
+/// A table's dense key in one [`CommitLog`]; see [`CommitLog::table_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableKey(pub(crate) u32);
 
 /// The two shapes an append hands the segment, borrowed.
 enum EntryRef<'a> {
@@ -713,6 +879,8 @@ enum EntryRef<'a> {
     SingleRow {
         mutation_id: [u8; 16],
         table: &'a TableId,
+        /// The caller's [`TableKey`] for `table`, if it holds one.
+        table_key: Option<TableKey>,
         key: &'a DecoratedKey,
         row: &'a Arc<Row>,
         timestamp: i64,
@@ -740,6 +908,7 @@ fn place_legacy_in(
         EntryRef::SingleRow {
             mutation_id,
             table,
+            table_key: _,
             key,
             row,
             timestamp,
@@ -771,18 +940,27 @@ impl EntryRef<'_> {
         segment: &Segment,
     ) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
         match self {
-            Self::Mutation(m) => {
-                let table = TableId::new(&m.keyspace, &m.table);
-                segment.append_v2(&table, &v2_entry::MutationParts::of(m))
-            }
+            Self::Mutation(m) => segment.append_v2(
+                segment::TableRef {
+                    keyspace: &m.keyspace,
+                    table: &m.table,
+                    key: None,
+                },
+                &v2_entry::MutationParts::of(m),
+            ),
             Self::SingleRow {
                 mutation_id,
                 table,
+                table_key,
                 key,
                 row,
                 timestamp,
             } => segment.append_v2(
-                table,
+                segment::TableRef {
+                    keyspace: &table.keyspace,
+                    table: &table.table,
+                    key: *table_key,
+                },
                 &v2_entry::MutationParts {
                     mutation_id: *mutation_id,
                     keyspace: &table.keyspace,
@@ -895,7 +1073,24 @@ impl CommitLog {
             strict_archive: std::sync::atomic::AtomicBool::new(false),
             archive_tx: None,
             cdc: ArcSwapOption::empty(),
+            table_keys: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The dense key of `table` in this log, assigned on first call and
+    /// stable for the log's life. A caller that holds it (the engine keeps
+    /// one per table) passes it with each append, and a v2 segment then
+    /// places the table by array index instead of hashing and comparing its
+    /// name (t_30f20075). Bytes on disk do not depend on it. One entry per
+    /// table ever written; a dropped table's entry (a few bytes) stays.
+    pub fn table_key(&self, table: &TableId) -> TableKey {
+        let mut keys = self.table_keys.lock();
+        if let Some(key) = keys.get(table) {
+            return *key;
+        }
+        let key = TableKey(u32::try_from(keys.len()).expect("fewer than 2^32 tables"));
+        keys.insert(table.clone(), key);
+        key
     }
 
     /// Attaches a CDC bus so successful appends publish `WrittenOnNode` change
@@ -1434,12 +1629,40 @@ impl CommitLog {
         row: &Arc<Row>,
         timestamp: i64,
     ) -> ferrosa_common::Result<CommitLogPosition> {
-        self.append_single_row_with(table_id, key, row, timestamp, SegmentRotation::Allowed)?
+        self.append_keyed_row(table_id, None, key, row, timestamp)
+    }
+
+    /// [`Self::append_single_row`] with the table's [`TableKey`] from
+    /// [`Self::table_key`], so a v2 segment places the table by index.
+    pub fn append_keyed_row(
+        &self,
+        table_id: &TableId,
+        table_key: Option<TableKey>,
+        key: &DecoratedKey,
+        row: &Arc<Row>,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<CommitLogPosition> {
+        let table = (table_id, table_key);
+        self.append_single_row_with(table, key, row, timestamp, SegmentRotation::Allowed)?
             .ok_or_else(|| {
                 ferrosa_common::Error::InvalidData(
                     "commit log: append reported a full segment although it may rotate".into(),
                 )
             })
+    }
+
+    /// [`Self::try_append_single_row_without_rotation`] with the table's
+    /// [`TableKey`].
+    pub fn try_append_keyed_row_without_rotation(
+        &self,
+        table_id: &TableId,
+        table_key: Option<TableKey>,
+        key: &DecoratedKey,
+        row: &Arc<Row>,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<Option<CommitLogPosition>> {
+        let table = (table_id, table_key);
+        self.append_single_row_with(table, key, row, timestamp, SegmentRotation::Refused)
     }
 
     /// [`Self::append_single_row`] that never rotates: `Ok(None)` when the
@@ -1454,7 +1677,7 @@ impl CommitLog {
         row: &Arc<Row>,
         timestamp: i64,
     ) -> ferrosa_common::Result<Option<CommitLogPosition>> {
-        self.append_single_row_with(table_id, key, row, timestamp, SegmentRotation::Refused)
+        self.try_append_keyed_row_without_rotation(table_id, None, key, row, timestamp)
     }
 
     /// True when an acknowledged append waits for an fsync before it returns
@@ -1466,7 +1689,7 @@ impl CommitLog {
 
     fn append_single_row_with(
         &self,
-        table_id: &TableId,
+        (table_id, table_key): (&TableId, Option<TableKey>),
         key: &DecoratedKey,
         row: &Arc<Row>,
         timestamp: i64,
@@ -1476,6 +1699,7 @@ impl CommitLog {
         let entry = EntryRef::SingleRow {
             mutation_id,
             table: table_id,
+            table_key,
             key,
             row,
             timestamp,

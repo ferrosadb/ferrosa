@@ -19,6 +19,15 @@ open work lives in specs and the items below.
   95 ns; legacy 47-49 ns. One-pass staged encode, one snapshot load for the
   registry, a cheap in-memory name hash, a prefix scan, and a table-chained
   entry checksum (22.6 ns to 16.9 ns at a 174-byte body). Bytes unchanged.
+  Then the engine's write passes the table's dense `TableKey`
+  (`CommitLog::table_key`, cached on `TableState`), so a segment places the
+  table by array index: v2 with D8 97.9 ns to 89.3 ns (lab mean), 86.0 ns to
+  80.8 ns (fixture). Attribution (`pieces/*`, lab mean): body encode 25 ns,
+  of which the varints 4.4 ns (6.3 ns fixture) against fixed-width integers;
+  length, check byte and CRC about 26 ns; table lookup by name 5.8 ns (by key
+  0); prefix lookup 1-2 ns; token check 4.3 ns; staging copy 3.6 ns.
+  Encoding straight into the reservation (size pass, then encode) is no
+  faster than stage and copy (52.2 vs 55.2 ns; 79 vs 67 ns fixture).
   Open: v2 still costs about 2x legacy per append (t_89479eb6); write-path
   hot spots outside the commit log are t_893c8af8, t_208693b6, t_acb502b6,
   t_f5e93a59, t_a1c9adff, t_9cfe2be0, t_25e32cfa.

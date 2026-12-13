@@ -101,6 +101,86 @@ fn staging_refuses_what_sizing_refuses() {
     assert_eq!(sized, staged);
 }
 
+/// Keyed appends (the engine's: the table placed by its dense key) land in
+/// their own tables across rotations and several tables, interleaved with
+/// appends by name, and replay exactly.
+#[test]
+fn keyed_appends_replay_to_their_own_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = v2_config(dir.path(), 1 << 20);
+    let log = CommitLog::new(config.clone()).unwrap();
+    let tables: Vec<super::TableId> = (0..5)
+        .map(|t| super::TableId::new("ks", format!("t{t}")))
+        .collect();
+    // Keys taken in an order unlike the registration order in any segment.
+    let keys: Vec<super::TableKey> = tables.iter().rev().map(|t| log.table_key(t)).collect();
+    assert_eq!(log.table_key(&tables[4]), keys[0], "a key is stable");
+    let mut written = Vec::new();
+    for n in 0..2000u32 {
+        let t = (n as usize * 7) % tables.len();
+        let mut m = mutation_with_value(n, (n as usize * 13) % 600);
+        m.table = tables[t].table.clone();
+        if n % 3 == 0 {
+            log.append(&m).unwrap();
+        } else {
+            let key = Some(keys[tables.len() - 1 - t]);
+            log.append_keyed_row(&tables[t], key, &m.key, &m.rows[0], m.timestamp)
+                .unwrap();
+        }
+        written.push(without_id(&m));
+    }
+    log.shutdown().unwrap();
+    let (log, replayed) = CommitLog::open_and_replay(config).expect("replay");
+    log.shutdown().unwrap();
+    let got: Vec<String> = replayed.iter().map(without_id).collect();
+    assert_eq!(got.len(), written.len());
+    assert_eq!(got, written);
+}
+
+fn without_id(m: &Mutation) -> String {
+    format!(
+        "{}.{} {:?} {} {:?}",
+        m.keyspace, m.table, m.key, m.timestamp, m.rows
+    )
+}
+
+/// The key path places an entry exactly where the name path does, so the
+/// bytes are the same.
+#[test]
+fn placement_by_key_matches_placement_by_name() {
+    let registry = super::segment_v2::TableRegistry::new(64 * 1024);
+    let id = next_mutation_id();
+    for (key, name) in [(3u32, "a"), (0, "b"), (9, "c")] {
+        let super::segment_v2::Lookup::Index(index) = registry.index_of(1, "ks", name) else {
+            panic!("fits");
+        };
+        assert_eq!(registry.placed_by_key(key, &id), None, "unbound key");
+        registry.bind_key(key, index);
+        registry.bind_key(key, index);
+    }
+    assert!(registry.id_dict(1, &id).is_some());
+    for (key, name) in [(3u32, "a"), (0, "b"), (9, "c")] {
+        let by_name = registry.placed("ks", name, &id);
+        assert!(by_name.is_some());
+        assert_eq!(registry.placed_by_key(key, &id), by_name, "{name}");
+    }
+    assert_eq!(registry.placed_by_key(4, &id), None, "a gap stays unbound");
+}
+
+/// A key bound to one table and then offered for another is a caller bug
+/// that would log entries under the wrong table: it panics.
+#[test]
+#[should_panic(expected = "is bound to table")]
+fn binding_a_key_to_a_second_table_panics() {
+    let registry = super::segment_v2::TableRegistry::new(64 * 1024);
+    for name in ["a", "b"] {
+        let super::segment_v2::Lookup::Index(index) = registry.index_of(1, "ks", name) else {
+            panic!("fits");
+        };
+        registry.bind_key(0, index);
+    }
+}
+
 /// Through the real writer and reader, with rotations: entries on both sides
 /// of the cap (staged and in place), interleaved, replay exactly.
 #[test]

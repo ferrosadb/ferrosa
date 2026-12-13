@@ -2049,6 +2049,10 @@ mod position_high_water_tests {
 /// that changes after registration is atomic, `ArcSwap`-published or behind
 /// its own lock.
 struct TableState {
+    /// This table's dense key in the engine's commit log, taken on the first
+    /// write ([`CommitLog::table_key`]), so a v2 append places the table by
+    /// array index rather than by hashing its name (t_30f20075).
+    commit_log_key: std::sync::OnceLock<crate::commitlog::TableKey>,
     /// Soft scheduling threshold derived once from node seed and table identity.
     /// Stored as a scalar so request tasks never hash, allocate, sleep or wait.
     automatic_flush_threshold_bytes: AtomicU64,
@@ -6129,6 +6133,7 @@ impl StorageEngine {
             in_write_soft_zone: AtomicBool::new(false),
             last_foreground_read_unix_ms: AtomicU64::new(0),
             row_watermarks,
+            commit_log_key: std::sync::OnceLock::new(),
         })
     }
 

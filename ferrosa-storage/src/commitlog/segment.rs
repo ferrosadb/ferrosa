@@ -109,6 +109,26 @@ use super::segment_v2::{self, Lookup, V2State, V2Tunables, CLOSED_SLOTS, OFFSET_
 use super::v2_codec::{EntryCrc, SectionCrc, SectionHead, Staged, SECTION_PREFIX_LEN};
 use super::v2_entry::{EntryAt, MutationParts};
 
+/// The table a v2 append names: by name always, and by the log's dense
+/// [`TableKey`](super::TableKey) when the caller holds one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TableRef<'a> {
+    pub keyspace: &'a str,
+    pub table: &'a str,
+    pub key: Option<super::TableKey>,
+}
+
+impl<'a> From<&'a TableId> for TableRef<'a> {
+    /// By name only.
+    fn from(table: &'a TableId) -> Self {
+        Self {
+            keyspace: &table.keyspace,
+            table: &table.table,
+            key: None,
+        }
+    }
+}
+
 thread_local! {
     /// Each writer thread's v2 staging buffer: an entry is encoded here once,
     /// then copied into its reservation (t_30f20075). It holds at most
@@ -1125,21 +1145,36 @@ impl Segment {
     /// `Ok(None)`: the segment cannot take it (full, out of slots or table
     /// names, sealed); rotate and retry. Nothing fails after the allocation,
     /// so an allocated slot is always filled.
-    pub(crate) fn append_v2<R: super::v2_codec::RowSource>(
+    pub(crate) fn append_v2<'t, R: super::v2_codec::RowSource>(
         &self,
-        table: &TableId,
+        table: impl Into<TableRef<'t>>,
         parts: &MutationParts<'_, R>,
     ) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
+        let table = table.into();
         let Some(v2) = self.v2.as_deref() else {
             return Err(ferrosa_common::Error::InvalidData(format!(
                 "commit-log segment {} is legacy; append_v2 called on it",
                 self.id
             )));
         };
-        let at = match v2
-            .registry
-            .placed(&table.keyspace, &table.table, &parts.mutation_id)
-        {
+        let placed = match table.key {
+            Some(key) => v2.registry.placed_by_key(key.0, &parts.mutation_id),
+            None => v2
+                .registry
+                .placed(table.keyspace, table.table, &parts.mutation_id),
+        };
+        debug_assert!(
+            table.key.is_none()
+                || placed.is_none()
+                || placed
+                    == v2
+                        .registry
+                        .placed(table.keyspace, table.table, &parts.mutation_id),
+            "a TableKey placed {}.{} at another table",
+            table.keyspace,
+            table.table
+        );
+        let at = match placed {
             Some((table, id_dict)) => EntryAt { table, id_dict },
             None => match self.register_v2(v2, table, &parts.mutation_id)? {
                 Some(at) => at,
@@ -1162,14 +1197,17 @@ impl Segment {
     fn register_v2(
         &self,
         v2: &V2State,
-        table: &TableId,
+        table: TableRef<'_>,
         mutation_id: &[u8; 16],
     ) -> ferrosa_common::Result<Option<EntryAt>> {
-        let index = match v2.registry.index_of(self.id, &table.keyspace, &table.table) {
-            Lookup::Index(index) => index,
-            Lookup::Full if v2.registry.fits_alone(&table.keyspace, &table.table) => {
-                return Ok(None)
+        let index = match v2.registry.index_of(self.id, table.keyspace, table.table) {
+            Lookup::Index(index) => {
+                if let Some(key) = table.key {
+                    v2.registry.bind_key(key.0, index);
+                }
+                index
             }
+            Lookup::Full if v2.registry.fits_alone(table.keyspace, table.table) => return Ok(None),
             Lookup::Full => {
                 return Err(ferrosa_common::Error::InvalidData(format!(
                     "commit log v2: table name {}.{} does not fit the {}-byte trailer reserve \

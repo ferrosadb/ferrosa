@@ -60,7 +60,7 @@ pub use crc::crc32c_combine;
 #[doc(hidden)]
 pub use crc::entry_crc_variants;
 pub use entry::{decode_entry, decode_entry_in};
-pub(crate) use entry::{encode_entry, stage_entry, Staged, STAGE_MAX};
+pub(crate) use entry::{encode_entry, stage_entry, stage_variants, Staged, STAGE_MAX};
 pub use entry::{
     entry_size, rows_are_non_idempotent, CellView, Entry, EntryCell, EntryHead, EntryKind,
     EntryRow, EntrySize, IdDict, RowSource, DEFAULT_LIVENESS_TTL, NO_DELETION,

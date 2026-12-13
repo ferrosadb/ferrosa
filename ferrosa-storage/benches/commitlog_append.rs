@@ -21,7 +21,7 @@ use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use ferrosa_common::mutation_id::next_mutation_id;
 use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
-use ferrosa_storage::commitlog::v2_bench_support::SegmentAppender;
+use ferrosa_storage::commitlog::v2_bench_support::{AppendPieces, PiecesRow, SegmentAppender};
 use ferrosa_storage::commitlog::CommitLogFormat;
 
 const SEGMENT: usize = 64 << 20;
@@ -65,13 +65,17 @@ fn bench_append(c: &mut Criterion) {
         let (keys, row, ts) = workload(key_len, value_len);
         let mut group = c.benchmark_group(format!("append/{name}"));
         group.throughput(Throughput::Elements(1));
-        for (variant, format, ids) in [
-            ("legacy", CommitLogFormat::Legacy, &v4),
-            ("v2", CommitLogFormat::Fnf, &v4),
-            ("v2_d8", CommitLogFormat::Fnf, &d8),
+        for (variant, format, ids, keyed) in [
+            ("legacy", CommitLogFormat::Legacy, &v4, false),
+            ("v2", CommitLogFormat::Fnf, &v4, false),
+            ("v2_d8", CommitLogFormat::Fnf, &d8, false),
+            ("v2_d8_keyed", CommitLogFormat::Fnf, &d8, true),
         ] {
             let mut appender =
                 SegmentAppender::new(dir.path(), format, SEGMENT, "baselines", "keyvalue");
+            if keyed {
+                appender = appender.with_table_key();
+            }
             let mut n = 0usize;
             group.bench_function(variant, |b| {
                 b.iter(|| {
@@ -126,5 +130,101 @@ fn bench_entry_crc(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_append, bench_mint, bench_entry_crc);
+/// The v2 append taken apart (t_30f20075): each piece alone, on the same rows
+/// and D8 ids as `append`, to attribute the gap to legacy by component.
+fn bench_pieces(c: &mut Criterion) {
+    let d8: Vec<[u8; 16]> = (0..IDS).map(|_| next_mutation_id()).collect();
+    let unstructured = [0u8; 16];
+    for (name, key_len, value_len) in [("lab_mean_9_150", 9, 150), ("fixture_10_100", 10, 100)] {
+        let (keys, row, ts) = workload(key_len, value_len);
+        let mut p = AppendPieces::new("baselines", "keyvalue", &d8[0]);
+        let mut group = c.benchmark_group(format!("pieces/{name}"));
+        let mut n = 0usize;
+        let next = |n: &mut usize| {
+            *n = n.wrapping_add(1);
+            PiecesRow {
+                mutation_id: d8[*n % IDS],
+                key: &keys[*n % KEYS],
+                row: &row,
+                timestamp: ts,
+            }
+        };
+        let probe = next(&mut n);
+        let staged_len = p.stage(&probe);
+        group.bench_function("registry_by_name", |b| {
+            b.iter(|| {
+                black_box(p.placed_by_name(black_box(
+                    &d8[{
+                        n += 1;
+                        n % IDS
+                    }],
+                )))
+            })
+        });
+        group.bench_function("registry_by_name_table_only", |b| {
+            b.iter(|| black_box(p.placed_by_name(black_box(&unstructured))))
+        });
+        group.bench_function("registry_by_key", |b| {
+            b.iter(|| {
+                black_box(p.placed_by_key(black_box(
+                    &d8[{
+                        n += 1;
+                        n % IDS
+                    }],
+                )))
+            })
+        });
+        group.bench_function("registry_by_key_table_only", |b| {
+            b.iter(|| black_box(p.placed_by_key(black_box(&unstructured))))
+        });
+        group.bench_function("token_check", |b| {
+            b.iter(|| {
+                let r = next(&mut n);
+                black_box(p.token_check(black_box(&r)))
+            })
+        });
+        group.bench_function("stage_entry", |b| {
+            b.iter(|| {
+                let r = next(&mut n);
+                black_box(p.stage(black_box(&r)))
+            })
+        });
+        group.bench_function("body_varint", |b| {
+            b.iter(|| {
+                let r = next(&mut n);
+                black_box(p.body_varint(black_box(&r)))
+            })
+        });
+        group.bench_function("body_fixed_width", |b| {
+            b.iter(|| {
+                let r = next(&mut n);
+                black_box(p.body_fixed(black_box(&r)))
+            })
+        });
+        group.bench_function("stage_and_copy", |b| {
+            b.iter(|| {
+                let r = next(&mut n);
+                black_box(p.stage_and_copy(black_box(&r)))
+            })
+        });
+        group.bench_function("two_pass_in_place", |b| {
+            b.iter(|| {
+                let r = next(&mut n);
+                black_box(p.in_place(black_box(&r)))
+            })
+        });
+        group.bench_function("copy_only", |b| {
+            b.iter(|| black_box(p.copy(black_box(staged_len))))
+        });
+        group.finish();
+    }
+}
+
+criterion_group!(
+    benches,
+    bench_append,
+    bench_mint,
+    bench_entry_crc,
+    bench_pieces
+);
 criterion_main!(benches);

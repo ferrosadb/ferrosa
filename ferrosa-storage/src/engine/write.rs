@@ -321,7 +321,7 @@ impl StorageEngine {
         );
 
         let phase_start = Instant::now();
-        {
+        let log_key = {
             let tables = self.tables.load();
             let state = match tables.get(table_id) {
                 Some(state) => state,
@@ -356,7 +356,10 @@ impl StorageEngine {
                 );
                 return Err(e);
             }
-        }
+            *state
+                .commit_log_key
+                .get_or_init(|| self.commit_log.table_key(table_id))
+        };
         crate::metrics::observe_write_phase(
             crate::metrics::WritePhase::AdmissionMemtable,
             phase_start.elapsed(),
@@ -376,11 +379,15 @@ impl StorageEngine {
         let appended = match blocking {
             BlockingWork::Allowed => self
                 .commit_log
-                .append_single_row(table_id, key, &row, timestamp)
+                .append_keyed_row(table_id, Some(log_key), key, &row, timestamp)
                 .map(Some),
-            BlockingWork::Refused(_) => self
-                .commit_log
-                .try_append_single_row_without_rotation(table_id, key, &row, timestamp),
+            BlockingWork::Refused(_) => self.commit_log.try_append_keyed_row_without_rotation(
+                table_id,
+                Some(log_key),
+                key,
+                &row,
+                timestamp,
+            ),
         };
         let cl_pos = match appended {
             Ok(Some(pos)) => pos,
