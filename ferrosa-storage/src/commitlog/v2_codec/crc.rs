@@ -266,12 +266,12 @@ pub(crate) fn entry_check_and_crc(len_bytes: &[u8], body: &[u8]) -> (u8, u32) {
 
 /// The candidate ways to checksum an entry, side by side for
 /// `benches/commitlog_append.rs` (t_30f20075). Every one returns exactly
-/// [`entry_check_and_crc`]'s `(check, crc)`; a proptest pins that.
+/// the engine's `entry_check_and_crc` `(check, crc)`; a proptest pins that.
 #[doc(hidden)]
 pub mod entry_crc_variants {
     use super::{x_pow_8n, Multiplier};
 
-    /// The engine's path, [`entry_check_and_crc`](super::entry_check_and_crc):
+    /// The engine's path, `entry_check_and_crc`:
     /// table for the head bytes, one chained hardware pass, one multiply.
     pub fn current(len_bytes: &[u8], body: &[u8]) -> (u8, u32) {
         super::entry_check_and_crc(len_bytes, body)
