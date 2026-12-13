@@ -67,12 +67,11 @@ impl EntryKind {
 /// The fixed fields of an entry being encoded.
 #[derive(Debug, Clone, Copy)]
 pub struct EntryHead<'a> {
-    /// What the entry carries.
+    /// What the entry carries. Whether it is non-idempotent is not a field:
+    /// the encoder derives it from the cells ([`rows_are_non_idempotent`]).
     pub kind: EntryKind,
-    /// A counter increment or list append: applying it twice is not applying
-    /// it once, so it must carry a non-zero `mutation_id` (decision D2).
-    pub non_idempotent: bool,
-    /// Zero means "no id" and is not written.
+    /// Zero means "no id" and is not written. A non-idempotent entry must
+    /// carry one (decision D2).
     pub mutation_id: [u8; 16],
     /// Index into the section trailer's table dictionary.
     pub table: u32,
@@ -121,7 +120,9 @@ pub trait RowSource {
 pub struct Entry {
     /// What the entry carries.
     pub kind: EntryKind,
-    /// Whether the entry is a counter increment or list append.
+    /// Whether replay cannot safely apply the entry twice. Derived from the
+    /// cells ([`rows_are_non_idempotent`]); on decode the stored flag must
+    /// agree. Ignored when encoding.
     pub non_idempotent: bool,
     /// Zero when the entry carried no id.
     pub mutation_id: [u8; 16],
@@ -205,7 +206,6 @@ impl Entry {
     pub fn head(&self) -> EntryHead<'_> {
         EntryHead {
             kind: self.kind,
-            non_idempotent: self.non_idempotent,
             mutation_id: self.mutation_id,
             table: self.table,
             key: &self.key,
@@ -230,6 +230,18 @@ fn row_is_default<R: RowSource>(row: &R, entry_ts: i64) -> bool {
         && row.liveness() == (entry_ts, DEFAULT_LIVENESS_TTL, NO_LOCAL_DELETION_TIME)
 }
 
+/// Whether replay cannot safely apply these rows twice (decision D2).
+///
+/// The one non-idempotent cell this layer can carry is an Accord list append,
+/// marked by the transient list-path rebind flag: replay rebinds its path, so
+/// a second apply appends a second element. Storage has no counter cell kind;
+/// when one is added it must be listed here, and the stored flag of every
+/// entry is checked against this on decode.
+pub fn rows_are_non_idempotent<R: RowSource>(rows: &[R]) -> bool {
+    rows.iter()
+        .any(|row| row.cells().any(|cell| cell.rebind_list_path))
+}
+
 fn entry_flags<R: RowSource>(head: &EntryHead<'_>, rows: &[R]) -> u8 {
     let mut flags = head.kind.bits();
     if head.mutation_id != [0u8; 16] {
@@ -241,7 +253,7 @@ fn entry_flags<R: RowSource>(head: &EntryHead<'_>, rows: &[R]) -> u8 {
     if !rows.iter().all(|r| row_is_default(r, head.timestamp)) {
         flags |= E_ROW_META;
     }
-    if head.non_idempotent {
+    if rows_are_non_idempotent(rows) {
         flags |= E_NON_IDEMPOTENT;
     }
     flags
@@ -250,7 +262,7 @@ fn entry_flags<R: RowSource>(head: &EntryHead<'_>, rows: &[R]) -> u8 {
 /// Checks an entry before anything is allocated for it: a refusal after the
 /// CAS would leave a hole in the section.
 fn validate<R: RowSource>(head: &EntryHead<'_>, rows: &[R]) -> Result<(), CodecError> {
-    if head.non_idempotent && head.mutation_id == [0u8; 16] {
+    if head.mutation_id == [0u8; 16] && rows_are_non_idempotent(rows) {
         return Err(CodecError::NonIdempotentWithoutId);
     }
     for row in rows {
@@ -439,6 +451,14 @@ pub(crate) fn walk_entry(buf: &[u8]) -> Result<(usize, &[u8]), CodecError> {
     Ok((len_len + 1, body))
 }
 
+/// The table index of an entry body, read without decoding the rest.
+pub(crate) fn peek_entry_table(body: &[u8]) -> Result<u32, CodecError> {
+    let mut r = Reader::new(body);
+    let flags = r.u8("entry.flags")?;
+    check_reserved(flags, E_RESERVED, "entry.flags")?;
+    r.varint_u32("entry.table")
+}
+
 /// Decodes one entry from the front of `buf`; returns it and the bytes it
 /// took. Model: `CommitLogFrame.decEntry`.
 pub fn decode_entry(buf: &[u8], base_ts: i64) -> Result<(Entry, usize), CodecError> {
@@ -472,8 +492,8 @@ fn decode_body(r: &mut Reader<'_>, base_ts: i64) -> Result<Entry, CodecError> {
     if flags & E_HAS_ID != 0 {
         mutation_id.copy_from_slice(r.bytes(16, "entry.mutation_id")?);
     }
-    let non_idempotent = flags & E_NON_IDEMPOTENT != 0;
-    if non_idempotent && mutation_id == [0u8; 16] {
+    let flagged = flags & E_NON_IDEMPOTENT != 0;
+    if flagged && mutation_id == [0u8; 16] {
         return Err(CodecError::NonIdempotentWithoutId);
     }
     let key = r.lp("entry.key")?.to_vec();
@@ -488,6 +508,15 @@ fn decode_body(r: &mut Reader<'_>, base_ts: i64) -> Result<Entry, CodecError> {
     let mut rows = Vec::with_capacity(bounded(row_count, r.remaining() / 2));
     for _ in 0..row_count {
         rows.push(decode_row(r, timestamp, flags & E_ROW_META != 0)?);
+    }
+    // The flag is derived from the cells, so a disagreement is corruption,
+    // and the entry goes to quarantine rather than replay (decision D2).
+    let non_idempotent = rows_are_non_idempotent(&rows);
+    if flagged != non_idempotent {
+        return Err(CodecError::NonIdempotentFlagMismatch { flagged });
+    }
+    if non_idempotent && mutation_id == [0u8; 16] {
+        return Err(CodecError::NonIdempotentWithoutId);
     }
     Ok(Entry {
         kind,

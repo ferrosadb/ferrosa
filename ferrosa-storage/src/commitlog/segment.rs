@@ -109,6 +109,56 @@ use super::segment_v2::{self, Lookup, V2State, V2Tunables, CLOSED_SLOTS, OFFSET_
 use super::v2_codec::{SectionCrc, SectionHead, SECTION_PREFIX_LEN};
 use super::v2_entry::MutationParts;
 
+/// What [`Segment::allocate_v2`] did.
+enum V2Alloc {
+    /// `(offset, slot)` reserved for this writer.
+    Placed(u64, u32),
+    /// Full, out of slots, or sealed: rotate.
+    Rotate,
+    /// The open section would grow past `max_section`: close it and retry.
+    CloseSection,
+}
+
+fn not_durable(reason: String) -> ferrosa_common::Error {
+    ferrosa_common::Error::from(ferrosa_common::ErrorKind::CommitLogNotDurable { reason })
+}
+
+/// Held by a v2 writer from its allocation to its slot publish. Dropped while
+/// armed (the writer unwound), it poisons the slot, so the flusher fails the
+/// section at once instead of waiting or checksumming a hole, and releases
+/// the writer's in-flight count, which its caller will never release now.
+struct V2SlotGuard<'s> {
+    segment: &'s Segment,
+    v2: &'s V2State,
+    slot: u32,
+    armed: bool,
+}
+
+impl Drop for V2SlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.v2.slots.load_full() {
+            Some(slots) => slots.poison(self.slot),
+            // Released only after its writers drained; a writer still here
+            // means the release raced it, and its section can never close.
+            None => tracing::error!(
+                segment_id = self.segment.id,
+                slot = self.slot,
+                "commit log v2: a writer died after its slot table was released"
+            ),
+        }
+        tracing::error!(
+            segment_id = self.segment.id,
+            slot = self.slot,
+            "commit log v2: a writer unwound between its allocation and its publish; \
+             its slot is poisoned and its section will fail"
+        );
+        self.segment.writer_done();
+    }
+}
+
 /// Entry overhead in bytes: entry_size (4) + size_crc (4) + payload_crc (4).
 pub const ENTRY_OVERHEAD: usize = 12;
 
@@ -829,6 +879,30 @@ impl Segment {
         *self.after_v2_allocate_hook.lock() = Some(Box::new(hook));
     }
 
+    /// Shares one commit log's section fence with this segment, so a section
+    /// it cannot seal refuses the whole log's later writes. No-op for legacy.
+    pub(crate) fn with_fence(mut self, fence: Arc<segment_v2::SectionFence>) -> Self {
+        if let Some(v2) = self.v2.as_deref_mut() {
+            v2.fence = fence;
+        }
+        self
+    }
+
+    /// Shrinks the v2 max section of this segment alone.
+    #[cfg(test)]
+    pub(crate) fn set_v2_max_section_for_test(&self, bytes: usize) {
+        let v2 = self.v2.as_deref().expect("a v2 segment");
+        v2.max_section.store(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Shortens (or lengthens) the v2 slot deadline of this segment alone.
+    #[cfg(test)]
+    pub(crate) fn set_v2_slot_wait_for_test(&self, wait: Duration) {
+        let v2 = self.v2.as_deref().expect("a v2 segment");
+        v2.slot_wait_ms
+            .store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
     /// Share one commit log's sync fault injection with this segment.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_sync_faults(mut self, faults: Arc<SyncFaults>) -> Self {
@@ -908,14 +982,17 @@ impl Segment {
     /// One CAS for a v2 entry's bytes AND its slot (decision D7), counting
     /// the writer in `in_flight_writers` first, as
     /// [`allocate_and_begin_write`](Self::allocate_and_begin_write) does.
-    /// `None`: full, out of slots, or sealed; nothing was reserved.
-    fn allocate_v2(&self, v2: &V2State, total: usize) -> Option<(u64, u32)> {
+    /// Nothing is reserved unless it returns [`V2Alloc::Placed`].
+    fn allocate_v2(&self, v2: &V2State, total: usize) -> V2Alloc {
         self.in_flight_writers.fetch_add(1, Ordering::SeqCst);
         if self.sealed.load(Ordering::SeqCst) {
             self.in_flight_writers.fetch_sub(1, Ordering::SeqCst);
-            return None;
+            return V2Alloc::Rotate;
         }
         let limit = self.v2_entry_limit(v2);
+        // Every section stays within `max_section`, prefix and the largest
+        // trailer included, so the reader never buffers more than that.
+        let section_room = v2.max_section().saturating_sub(v2.trailer_reserve as u64);
         let mut current = self.position.load(Ordering::Acquire);
         loop {
             let (slot, offset) = segment_v2::unpack(current);
@@ -926,7 +1003,14 @@ impl Segment {
                     segment_v2::note_slot_exhausted(self.id, v2.slot_count);
                 }
                 self.in_flight_writers.fetch_sub(1, Ordering::SeqCst);
-                return None;
+                return V2Alloc::Rotate;
+            }
+            // A stale head is older, so the check is only ever stricter.
+            let head = self.head_marker_offset.load(Ordering::Acquire);
+            let has_entries = offset > head + SECTION_PREFIX_LEN as u64;
+            if has_entries && end.saturating_sub(head) > section_room {
+                self.in_flight_writers.fetch_sub(1, Ordering::SeqCst);
+                return V2Alloc::CloseSection;
             }
             let next = segment_v2::pack(slot + 1, end);
             match self.position.compare_exchange_weak(
@@ -935,7 +1019,7 @@ impl Segment {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some((offset, slot)),
+                Ok(_) => return V2Alloc::Placed(offset, slot),
                 Err(seen) => current = seen,
             }
         }
@@ -979,28 +1063,69 @@ impl Segment {
         let size = parts
             .size(index, v2.base_ts)
             .map_err(ferrosa_common::Error::from)?;
-        let largest = self.v2_entry_limit(v2) - (HEADER_SIZE + SECTION_PREFIX_LEN) as u64;
+        let in_segment = self.v2_entry_limit(v2) - (HEADER_SIZE + SECTION_PREFIX_LEN) as u64;
+        let in_section = v2
+            .max_section()
+            .saturating_sub((v2.trailer_reserve + SECTION_PREFIX_LEN) as u64);
+        let largest = in_segment.min(in_section);
         if size.total as u64 > largest {
             return Err(ferrosa_common::Error::InvalidData(format!(
-                "commit log entry ({} bytes) exceeds the v2 segment's {largest}-byte entry \
-                 limit; increase segment_size",
-                size.total
+                "commit log entry ({} bytes) exceeds the v2 {largest}-byte entry limit; \
+                 increase segment_size or {}",
+                size.total,
+                V2Tunables::MAX_SECTION_ENV
             )));
         }
-        let Some((offset, slot)) = self.allocate_v2(v2, size.total) else {
-            return Ok(None);
+        let (offset, slot) = match self.allocate_v2_closing_full_sections(v2, size.total)? {
+            Some(placed) => placed,
+            None => return Ok(None),
         };
+        let mut guard = V2SlotGuard {
+            segment: self,
+            v2,
+            slot,
+            armed: true,
+        };
+        // Taken first: an `if let` would hold the lock while the hook parks,
+        // and block every other writer's own take.
         #[cfg(test)]
-        if let Some(hook) = self.after_v2_allocate_hook.lock().take() {
+        let hook = self.after_v2_allocate_hook.lock().take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
             hook();
         }
         self.write_v2_entry(v2, offset, slot, size, index, parts);
+        guard.armed = false;
         Ok(Some((
             CommitLogPosition {
                 segment_id: self.id,
                 offset,
             },
             size.total,
+        )))
+    }
+
+    /// [`allocate_v2`](Self::allocate_v2), closing the open section (a flush)
+    /// when the entry would grow it past `max_section`. `None`: rotate.
+    fn allocate_v2_closing_full_sections(
+        &self,
+        v2: &V2State,
+        total: usize,
+    ) -> ferrosa_common::Result<Option<(u64, u32)>> {
+        // One close empties the section, and the entry fits an empty one (the
+        // caller checked), so a third attempt fails only if other writers
+        // refilled it twice in between.
+        for _ in 0..8 {
+            match self.allocate_v2(v2, total) {
+                V2Alloc::Placed(offset, slot) => return Ok(Some((offset, slot))),
+                V2Alloc::Rotate => return Ok(None),
+                V2Alloc::CloseSection => self.flush_to_disk()?,
+            }
+        }
+        Err(ferrosa_common::Error::InvalidData(format!(
+            "commit-log segment {}: no room in a section for a {total}-byte entry after 8 \
+             section closes",
+            self.id
         )))
     }
 
@@ -1320,6 +1445,9 @@ impl Segment {
     /// [`close_section_legacy`](Self::close_section_legacy).
     fn close_section_v2(&self, v2: &V2State) -> ferrosa_common::Result<(u64, Duration)> {
         let _linking = self.marker_link.lock();
+        if let Some(reason) = v2.failed.get() {
+            return Err(not_durable(reason.clone()));
+        }
         if self.chain_closed.load(Ordering::Acquire) {
             return Ok((self.offset_now(), Duration::ZERO));
         }
@@ -1338,7 +1466,10 @@ impl Segment {
                 self.id
             ))
         })?;
-        let waited = slots.wait_filled(cursor.first_slot..reserved.slot_end);
+        let waited = match slots.wait_filled(cursor.first_slot..reserved.slot_end, v2.slot_wait()) {
+            Ok(waited) => waited,
+            Err(failure) => return Err(self.fail_v2_section(v2, cursor.ordinal, &failure)),
+        };
         let entries_len = u32::try_from(reserved.entries_end - entries_start).map_err(|_| {
             ferrosa_common::Error::InvalidData(format!(
                 "commit-log segment {}: section entries exceed u32",
@@ -1381,6 +1512,25 @@ impl Segment {
                 Ok((trailer_end, waited))
             }
         }
+    }
+
+    /// A section whose slots cannot all be read: log it at ERROR with the
+    /// segment, section and slots, count it, make every later close of this
+    /// segment fail with the same reason (no section after the hole is ever
+    /// framed), seal the segment and fence the commit log. Nothing of the
+    /// section was written, so nothing in it is acknowledged.
+    fn fail_v2_section(
+        &self,
+        v2: &V2State,
+        section: u32,
+        failure: &segment_v2::SlotWaitFailure,
+    ) -> ferrosa_common::Error {
+        let reason = segment_v2::note_seal_failure(self.id, section, failure);
+        // First failure wins; the close holds `marker_link`, so there is one.
+        let reason = v2.failed.get_or_init(|| reason).clone();
+        self.sealed.store(true, Ordering::SeqCst);
+        v2.fence.trip(&reason);
+        not_durable(reason)
     }
 
     /// Step 2 of [`close_section_v2`](Self::close_section_v2). `None` when

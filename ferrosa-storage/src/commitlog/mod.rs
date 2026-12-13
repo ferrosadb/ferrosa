@@ -202,6 +202,11 @@ fn write_prometheus(out: &mut String) {
             "Commit-log v2 allocations refused because the segment trailer could not list another table.",
             segment_v2::registry_full_total(),
         ),
+        (
+            "ferrosa_commitlog_v2_section_seal_failures_total",
+            "Commit-log v2 sections that could not be sealed (a writer missed the slot deadline or died); each fences the commit log.",
+            segment_v2::section_seal_failures_total(),
+        ),
     ] {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} counter");
@@ -563,6 +568,9 @@ pub struct CommitLog {
     archived: Arc<Mutex<HashSet<u64>>>,
     /// Serializes rotation through final flush and closed-list publication.
     rotation: Mutex<()>,
+    /// Tripped when a v2 section cannot be sealed; every later append and
+    /// forced sync is refused (fail-stop, see `segment_v2::SectionFence`).
+    v2_fence: Arc<segment_v2::SectionFence>,
     #[cfg(test)]
     before_dirty_hook: Mutex<Option<BeforeDirtyHook>>,
     /// Injected sync delays and failures, shared with every segment.
@@ -708,6 +716,8 @@ impl CommitLog {
             config.batch.sync_mode,
             config.batch.format,
         );
+        let v2_fence = Arc::new(segment_v2::SectionFence::default());
+        let first_segment = first_segment.with_fence(Arc::clone(&v2_fence));
         #[cfg(any(test, feature = "test-support"))]
         let sync_faults = Arc::new(segment::SyncFaults::default());
         #[cfg(any(test, feature = "test-support"))]
@@ -726,6 +736,7 @@ impl CommitLog {
             next_segment_id: AtomicU64::new(first_segment_id + 1),
             archived: Arc::new(Mutex::new(HashSet::new())),
             rotation: Mutex::new(()),
+            v2_fence,
             #[cfg(test)]
             before_dirty_hook: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -1212,6 +1223,8 @@ impl CommitLog {
         entry: &EntryRef<'_>,
         rotation: SegmentRotation,
     ) -> ferrosa_common::Result<Option<(Arc<Segment>, CommitLogPosition, usize)>> {
+        // Every write path comes through here, whatever its ack policy.
+        self.v2_fence.check()?;
         let alloc_start = Instant::now();
         let placed = loop {
             let segment = self.active.load_full();
@@ -1637,7 +1650,8 @@ impl CommitLog {
             &self.config.log_dir,
             self.config.batch.sync_mode,
             self.config.batch.format,
-        );
+        )
+        .with_fence(Arc::clone(&self.v2_fence));
         #[cfg(any(test, feature = "test-support"))]
         let new_segment = new_segment.with_sync_faults(Arc::clone(&self.sync_faults));
         let new_segment = Arc::new(new_segment);
@@ -1816,6 +1830,8 @@ impl CommitLog {
         if segment.is_durable_through(offset) {
             return Ok(());
         }
+        // Not yet durable, and the log can no longer seal sections.
+        self.v2_fence.check()?;
         // A forced sync is accounted like the thread's own fsync: a completed
         // one clears the stall clock and a failed one leaves it running. The
         // flush can still find the target durable once it holds the lock, but
@@ -1930,6 +1946,8 @@ fn parse_segment_id(filename: &str) -> Option<u64> {
 mod entry_size_tests;
 #[cfg(test)]
 mod v2_integration_tests;
+#[cfg(test)]
+mod v2_reader_bound_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2042,6 +2060,9 @@ mod tests {
         "# HELP ferrosa_commitlog_v2_registry_full_total Commit-log v2 allocations refused because the segment trailer could not list another table.",
         "# TYPE ferrosa_commitlog_v2_registry_full_total counter",
         "ferrosa_commitlog_v2_registry_full_total",
+        "# HELP ferrosa_commitlog_v2_section_seal_failures_total Commit-log v2 sections that could not be sealed (a writer missed the slot deadline or died); each fences the commit log.",
+        "# TYPE ferrosa_commitlog_v2_section_seal_failures_total counter",
+        "ferrosa_commitlog_v2_section_seal_failures_total",
         "# HELP ferrosa_commitlog_replay_set_aside_mutations_total Mutations set aside on disk at startup because no schema was available to replay them.",
         "# TYPE ferrosa_commitlog_replay_set_aside_mutations_total counter",
         "ferrosa_commitlog_replay_set_aside_mutations_total",

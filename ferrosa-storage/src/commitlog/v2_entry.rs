@@ -154,12 +154,6 @@ impl<'a> MutationParts<'a, Arc<Row>> {
 }
 
 impl<R: RowSource> MutationParts<'_, R> {
-    fn non_idempotent(&self) -> bool {
-        self.rows
-            .iter()
-            .any(|row| row.cells().any(|cell| cell.rebind_list_path))
-    }
-
     /// The entry head, with `table` the segment registry's index.
     pub(crate) fn head(&self, table: u32) -> EntryHead<'_> {
         EntryHead {
@@ -168,7 +162,6 @@ impl<R: RowSource> MutationParts<'_, R> {
             } else {
                 EntryKind::Mutation
             },
-            non_idempotent: self.non_idempotent(),
             mutation_id: self.mutation_id,
             table,
             key: self.key.key.as_bytes(),

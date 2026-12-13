@@ -60,13 +60,14 @@ pub use crc::crc32c_combine;
 pub use entry::decode_entry;
 pub(crate) use entry::encode_entry;
 pub use entry::{
-    entry_size, CellView, Entry, EntryCell, EntryHead, EntryKind, EntryRow, EntrySize, RowSource,
-    DEFAULT_LIVENESS_TTL, NO_DELETION, NO_LOCAL_DELETION_TIME,
+    entry_size, rows_are_non_idempotent, CellView, Entry, EntryCell, EntryHead, EntryKind,
+    EntryRow, EntrySize, RowSource, DEFAULT_LIVENESS_TTL, NO_DELETION, NO_LOCAL_DELETION_TIME,
 };
+pub(crate) use frame::is_torn_frame_head;
 pub use frame::{
-    decode_frame, encode_frame_prefix, encode_section, encode_trailer, trailer_len, EntryCrc,
-    FrameError, Section, SectionCrc, SectionHead, TrailerTable, FRAME_HEAD_LEN, FRAME_PREFIX_LEN,
-    KIND_LOG, SECTION_PREFIX_LEN, SYNC,
+    decode_frame, encode_frame_prefix, encode_section, encode_trailer, trailer_len, verify_frame,
+    EntryCrc, FrameError, LazyEntry, Section, SectionCrc, SectionHead, TrailerTable, VerifiedFrame,
+    FRAME_HEAD_LEN, FRAME_PREFIX_LEN, KIND_LOG, SECTION_PREFIX_LEN, SYNC,
 };
 pub use scan::{salvage_walk, scan, Piece, SalvagedEntry};
 
@@ -123,6 +124,13 @@ pub enum CodecError {
     /// A counter increment or list append with a zero `mutation_id`: replay
     /// could apply it twice (decision D2). Refused, never written.
     NonIdempotentWithoutId,
+    /// The entry's stored non-idempotent flag disagrees with its cells: the
+    /// flag is derived from the cells (a list-path rebind cell), so a
+    /// disagreement is corruption. `flagged` is the stored flag.
+    NonIdempotentFlagMismatch {
+        /// The flag as stored.
+        flagged: bool,
+    },
     /// A field is longer than the format can describe; `value` is its length.
     TooLong(Box<FieldValue>),
 }
@@ -182,6 +190,12 @@ impl std::fmt::Display for CodecError {
                 f,
                 "commit-log v2: a non-idempotent mutation (counter increment or list append) \
                  needs a non-zero mutation_id; refusing to log it"
+            ),
+            Self::NonIdempotentFlagMismatch { flagged } => write!(
+                f,
+                "commit-log v2: entry stores non_idempotent = {flagged} but its cells say {}; \
+                 the entry is corrupt",
+                !flagged
             ),
             Self::TooLong(fv) => write!(
                 f,

@@ -78,13 +78,24 @@ fn arb_row() -> impl Strategy<Value = (EntryRow, bool)> {
 prop_compose! {
     fn arb_entry()(
         txn in any::<bool>(),
-        non_idempotent in any::<bool>(),
         id in prop_oneof![Just([0u8; 16]), any::<[u8; 16]>()],
         table in prop_oneof![0u32..8, any::<u32>()],
         key in arb_bytes(32),
         timestamp in arb_ts(),
         rows in proptest::collection::vec(arb_row(), 0..4),
     ) -> Entry {
+        let rows: Vec<EntryRow> = rows
+            .into_iter()
+            .map(|(mut row, default)| {
+                if default {
+                    row.liveness = (timestamp, 0, i32::MAX);
+                }
+                row
+            })
+            .collect();
+        // A valid entry: the flag is what the cells say, and a
+        // non-idempotent one carries an id.
+        let non_idempotent = rows_are_non_idempotent(&rows);
         let mut mutation_id = id;
         if non_idempotent && mutation_id == [0u8; 16] {
             mutation_id[0] = 1;
@@ -96,15 +107,73 @@ prop_compose! {
             table,
             key,
             timestamp,
-            rows: rows
-                .into_iter()
-                .map(|(mut row, default)| {
-                    if default {
-                        row.liveness = (timestamp, 0, i32::MAX);
+            rows,
+        }
+    }
+}
+
+prop_compose! {
+    /// Any entry at all: random cells (rebind or not), any id, and a caller
+    /// claim of non-idempotence the encoder must ignore.
+    fn arb_raw_entry()(
+        claimed in any::<bool>(),
+        id in prop_oneof![Just([0u8; 16]), any::<[u8; 16]>()],
+        key in arb_bytes(8),
+        rows in proptest::collection::vec(arb_row(), 0..3),
+    ) -> Entry {
+        Entry {
+            kind: EntryKind::Mutation,
+            non_idempotent: claimed,
+            mutation_id: id,
+            table: 0,
+            key,
+            timestamp: BASE,
+            rows: rows.into_iter().map(|(row, _)| row).collect(),
+        }
+    }
+}
+
+proptest! {
+    /// Decision D2, both sides: whatever the cells and flags, no
+    /// non-idempotent entry is written or read without an id, and the flag
+    /// read back is always the one the cells imply.
+    #[test]
+    fn no_non_idempotent_entry_exists_without_an_id(
+        entry in arb_raw_entry(),
+        flip_flag in any::<bool>(),
+    ) {
+        let derived = rows_are_non_idempotent(&entry.rows);
+        match entry_size(&entry.head(), BASE, &entry.rows) {
+            Err(CodecError::NonIdempotentWithoutId) => {
+                prop_assert!(derived && entry.mutation_id == [0u8; 16]);
+            }
+            Err(other) => prop_assert!(false, "unexpected refusal {other}"),
+            Ok(_) => {
+                prop_assert!(!derived || entry.mutation_id != [0u8; 16]);
+                let (bytes, _) = encode(&entry, BASE);
+                let stored = if flip_flag {
+                    with_entry_flags(&bytes, |f| f ^ NON_IDEMPOTENT_FLAG)
+                } else {
+                    bytes
+                };
+                match decode_entry(&stored, BASE) {
+                    Ok((decoded, _)) => {
+                        prop_assert!(!flip_flag, "a flipped flag decoded");
+                        prop_assert_eq!(decoded.non_idempotent, derived);
+                        let has_id = decoded.mutation_id != [0u8; 16];
+                        prop_assert!(!decoded.non_idempotent || has_id);
                     }
-                    row
-                })
-                .collect(),
+                    Err(e) => {
+                        prop_assert!(flip_flag, "an unflipped entry failed: {e}");
+                        let refused = matches!(
+                            e,
+                            CodecError::NonIdempotentFlagMismatch { .. }
+                                | CodecError::NonIdempotentWithoutId
+                        );
+                        prop_assert!(refused, "{e}");
+                    }
+                }
+            }
         }
     }
 }
@@ -364,8 +433,9 @@ proptest! {
     }
 }
 
-/// FMEA CF-3, decision D2: a counter increment or list append with a zero
-/// id is refused by the encoder, as an error, before any byte is allocated.
+/// FMEA CF-3, decision D2: a non-idempotent entry (here a list append, the
+/// one kind storage carries) with a zero id is refused by the encoder, as an
+/// error, before any byte is allocated.
 #[test]
 fn v2_encoder_refuses_counter_without_id() {
     let entry = Entry {
@@ -375,7 +445,7 @@ fn v2_encoder_refuses_counter_without_id() {
         table: 0,
         key: b"counter-row".to_vec(),
         timestamp: BASE,
-        rows: vec![],
+        rows: vec![rebind_row()],
     };
     assert_eq!(
         entry_size(&entry.head(), BASE, &entry.rows),
@@ -386,6 +456,102 @@ fn v2_encoder_refuses_counter_without_id() {
         ..entry
     };
     assert!(entry_size(&with_id.head(), BASE, &with_id.rows).is_ok());
+}
+
+fn rebind_row() -> EntryRow {
+    EntryRow {
+        clustering: vec![],
+        deletion: NO_DELETION,
+        liveness: (BASE, 0, i32::MAX),
+        cells: vec![EntryCell {
+            column: 3,
+            rebind_list_path: true,
+            timestamp: BASE,
+            ttl: 0,
+            local_deletion_time: i32::MAX,
+            value: Some(b"appended".to_vec()),
+            path: Some(vec![0; 16]),
+        }],
+    }
+}
+
+/// The entry's flag byte rewritten by `f`, with its check byte recomputed so
+/// only the decoder's own consistency checks can catch the change.
+fn with_entry_flags(bytes: &[u8], f: impl Fn(u8) -> u8) -> Vec<u8> {
+    let len_len = bytes
+        .iter()
+        .position(|b| b & 0x80 == 0)
+        .expect("varint end")
+        + 1;
+    let mut out = bytes.to_vec();
+    out[len_len + 1] = f(out[len_len + 1]);
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&out[..len_len]), &out[len_len + 1..]);
+    out[len_len] = (crc & 0xFF) as u8;
+    out
+}
+
+const NON_IDEMPOTENT_FLAG: u8 = 1 << 5;
+
+/// Decision D2 at the codec boundary: a list-path rebind cell makes the entry
+/// non-idempotent whatever the caller says, so a zero id is refused.
+#[test]
+fn the_encoder_derives_non_idempotent_from_a_rebind_cell_and_refuses_a_zero_id() {
+    let entry = Entry {
+        kind: EntryKind::Mutation,
+        non_idempotent: false,
+        mutation_id: [0u8; 16],
+        table: 0,
+        key: b"list-row".to_vec(),
+        timestamp: BASE,
+        rows: vec![rebind_row()],
+    };
+    assert_eq!(
+        entry_size(&entry.head(), BASE, &entry.rows),
+        Err(CodecError::NonIdempotentWithoutId)
+    );
+    let with_id = Entry {
+        mutation_id: [7u8; 16],
+        ..entry
+    };
+    let (bytes, _) = encode(&with_id, BASE);
+    let (decoded, _) = decode_entry(&bytes, BASE).unwrap();
+    assert!(
+        decoded.non_idempotent,
+        "the encoder must set the flag itself"
+    );
+}
+
+/// A stored flag that disagrees with the cells is corruption: the decoder
+/// refuses it rather than apply an entry whose replay safety it cannot know.
+#[test]
+fn the_decoder_rejects_a_non_idempotent_flag_that_disagrees_with_the_cells() {
+    let rebind = Entry {
+        kind: EntryKind::Mutation,
+        non_idempotent: true,
+        mutation_id: [7u8; 16],
+        table: 0,
+        key: b"list-row".to_vec(),
+        timestamp: BASE,
+        rows: vec![rebind_row()],
+    };
+    let (bytes, _) = encode(&rebind, BASE);
+    let cleared = with_entry_flags(&bytes, |f| f & !NON_IDEMPOTENT_FLAG);
+    assert!(matches!(
+        decode_entry(&cleared, BASE),
+        Err(CodecError::NonIdempotentFlagMismatch { flagged: false })
+    ));
+
+    let plain = one_entry(4);
+    let plain = Entry {
+        mutation_id: [5u8; 16],
+        ..plain
+    };
+    let (bytes, _) = encode(&plain, BASE);
+    let set = with_entry_flags(&bytes, |f| f | NON_IDEMPOTENT_FLAG);
+    assert!(matches!(
+        decode_entry(&set, BASE),
+        Err(CodecError::NonIdempotentFlagMismatch { flagged: true })
+    ));
 }
 
 /// `early_checksum_can_reject`: a section checksum built while an entry was
