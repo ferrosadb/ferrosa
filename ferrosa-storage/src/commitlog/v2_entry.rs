@@ -297,11 +297,14 @@ mod tests {
             ordinal: 0,
             segment_id: 1,
             base_ts: LAB_TS,
-            tables: vec![super::super::v2_codec::TrailerTable {
-                index: 0,
-                keyspace: m.keyspace.as_bytes().to_vec(),
-                table: m.table.as_bytes().to_vec(),
-            }],
+            tables: super::super::v2_codec::TableDict::from_tables(vec![
+                super::super::v2_codec::TrailerTable {
+                    index: 0,
+                    keyspace: m.keyspace.as_bytes().to_vec(),
+                    table: m.table.as_bytes().to_vec(),
+                },
+            ])
+            .expect("one table"),
             entries: vec![],
         };
         entry_to_mutation(entry, &section).expect("maps back")
