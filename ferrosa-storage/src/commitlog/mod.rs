@@ -1979,6 +1979,8 @@ mod entry_size_tests;
 mod v2_integration_tests;
 #[cfg(test)]
 mod v2_reader_bound_tests;
+#[cfg(test)]
+mod v2_replay_dedup_tests;
 
 #[cfg(test)]
 mod tests {

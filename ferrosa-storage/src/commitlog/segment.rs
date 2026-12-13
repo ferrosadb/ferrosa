@@ -1063,7 +1063,11 @@ impl Segment {
         let size = parts
             .size(index, v2.base_ts)
             .map_err(ferrosa_common::Error::from)?;
-        let in_segment = self.v2_entry_limit(v2) - (HEADER_SIZE + SECTION_PREFIX_LEN) as u64;
+        // Saturating: a segment smaller than its trailer reserve has no room
+        // at all, and refuses every entry below rather than underflowing.
+        let in_segment = self
+            .v2_entry_limit(v2)
+            .saturating_sub((HEADER_SIZE + SECTION_PREFIX_LEN) as u64);
         let in_section = v2
             .max_section()
             .saturating_sub((v2.trailer_reserve + SECTION_PREFIX_LEN) as u64);
