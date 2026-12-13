@@ -1,4 +1,9 @@
 //! Resident-first compaction input. All mutable cursor state is task-owned.
+//!
+//! A BTI input is cut into fixed chunks; an `fnf` input into the slots of its
+//! directory. Either way a unit is taken from the resident cache when a point
+//! read has already verified it, and otherwise loaded through the task's cold
+//! source, whose read-ahead window serves a sequential run of units.
 use super::*;
 use std::cell::RefCell;
 
@@ -83,10 +88,6 @@ impl<R: ReadAt> SSTableReader<R> {
         cold_stats: fn(&R) -> Option<ScanReadStats>,
         counters: Arc<CompactionInputCounters>,
     ) -> Result<PartitionIter<'_, R>> {
-        if self.fnf.is_some() {
-            // An fnf scan owns its one decoded slot and shares nothing.
-            return self.scan_iter();
-        }
         if let Some(crc) = &self.crc_table {
             if crc.expected_chunk_count(self.data_len) != crc.crcs.len() as u64 {
                 return Err(ferrosa_common::Error::InvalidData(
@@ -101,10 +102,11 @@ impl<R: ReadAt> SSTableReader<R> {
             stored_order: false,
             source: ReadSource::Compaction(CompactionData {
                 reader: self,
-                len: self
-                    .compression_info
-                    .as_ref()
-                    .map_or(self.data_len, |ci| ci.data_length),
+                len: match (&self.fnf, &self.compression_info) {
+                    (Some(file), _) => file.directory.logical_len(),
+                    (None, Some(ci)) => ci.data_length,
+                    (None, None) => self.data_len,
+                },
                 window,
                 open_cold,
                 cold_stats,
@@ -159,8 +161,24 @@ impl<R: ReadAt> CompactionData<'_, R> {
                     .map(|crc| crc.chunk_size as usize)
             })
     }
+    /// The unit holding stream position `pos`: its index, the stream
+    /// position it starts at, and its decoded length. `None` when the input
+    /// has no units and is read straight from the cold source.
+    fn locate(&self, pos: u64) -> Result<Option<(usize, u64, usize)>> {
+        if let Some(file) = &self.reader.fnf {
+            let slot = file.directory.slot_of(pos);
+            let (start, _) = file.directory.slot_range(slot);
+            return Ok(Some((slot, start, file.directory.slot_len(slot)?)));
+        }
+        Ok(self.chunk_size().map(|chunk_size| {
+            let index = (pos / chunk_size as u64) as usize;
+            let start = index as u64 * chunk_size as u64;
+            let len = self.len.saturating_sub(start).min(chunk_size as u64) as usize;
+            (index, start, len)
+        }))
+    }
     fn peek(&self, index: usize) -> Option<ChunkBytes> {
-        let cache = if self.reader.compression_info.is_some() {
+        let cache = if self.reader.compression_info.is_some() || self.reader.fnf.is_some() {
             &self.reader.decompressed_chunks
         } else {
             &self.reader.verified_uncompressed_chunks
@@ -180,6 +198,9 @@ impl<R: ReadAt> CompactionData<'_, R> {
 
     /// Stored bytes of chunk `index` in `Data.db`.
     fn stored_len(&self, index: usize, logical_len: usize) -> Result<u64> {
+        if let Some(file) = &self.reader.fnf {
+            return Ok(file.directory.slot_extent(index)?.1 as u64);
+        }
         match &self.reader.compression_info {
             Some(ci) => compressed_chunk_extent(ci, self.reader.data_len, index)
                 .map(|(_, extent)| extent as u64),
@@ -190,7 +211,7 @@ impl<R: ReadAt> CompactionData<'_, R> {
     /// Make chunk `index` the current slot: from the previous slot when the
     /// reader stepped back to it, from the resident cache when it is there,
     /// otherwise from the cold source.
-    fn make_current(&self, state: &mut State<R>, index: usize, chunk_size: usize) -> Result<()> {
+    fn make_current(&self, state: &mut State<R>, index: usize, expected: usize) -> Result<()> {
         // Whatever happens next, the chunk held now becomes the previous one.
         std::mem::swap(&mut state.current, &mut state.previous);
         if state.current.index == Some(index) {
@@ -198,15 +219,11 @@ impl<R: ReadAt> CompactionData<'_, R> {
         }
         state.current.index = None;
         state.current.resident = self.peek(index);
-        let expected = self
-            .len
-            .saturating_sub(index as u64 * chunk_size as u64)
-            .min(chunk_size as u64) as usize;
         if state.current.resident.is_some() {
             self.counters
                 .add_resident(self.stored_len(index, expected)?);
         } else {
-            self.load_cold(state, index, chunk_size, expected)?;
+            self.load_cold(state, index, expected)?;
         }
         if state.current.bytes().len() != expected {
             return Err(ferrosa_common::Error::InvalidData(
@@ -218,13 +235,7 @@ impl<R: ReadAt> CompactionData<'_, R> {
     }
 
     /// Load chunk `index` from the cold source into the current slot.
-    fn load_cold(
-        &self,
-        state: &mut State<R>,
-        index: usize,
-        chunk_size: usize,
-        expected: usize,
-    ) -> Result<()> {
+    fn load_cold(&self, state: &mut State<R>, index: usize, expected: usize) -> Result<()> {
         self.ensure_cold(state)?;
         // A miss that follows the last cold chunk continues a sequential run:
         // read it through the window so the next one is prefetched. Any other
@@ -238,7 +249,15 @@ impl<R: ReadAt> CompactionData<'_, R> {
             ..
         } = &mut *state;
         let source = ScanChunkRead(cold.as_ref().expect("cold source"), !sequential);
-        if let Some(ci) = &self.reader.compression_info {
+        if let Some(file) = &self.reader.fnf {
+            // The slot's frames are verified, chain included, as they decode.
+            let (offset, stored) = file.directory.slot_extent(index)?;
+            input.resize(stored, 0);
+            source.read_exact_at(input, offset)?;
+            current.output.resize(expected, 0);
+            file.directory
+                .decode_slot(file.codec, index, input, &mut current.output)?;
+        } else if let Some(ci) = &self.reader.compression_info {
             read_compressed_chunk_into(
                 &source,
                 ci,
@@ -249,7 +268,10 @@ impl<R: ReadAt> CompactionData<'_, R> {
             )?;
         } else {
             current.output.resize(expected, 0);
-            source.read_exact_at(&mut current.output, index as u64 * chunk_size as u64)?;
+            let start = self
+                .chunk_size()
+                .map_or(0, |size| index as u64 * size as u64);
+            source.read_exact_at(&mut current.output, start)?;
             let stored = self
                 .reader
                 .crc_table
@@ -278,15 +300,21 @@ impl<R: ReadAt> ReadAt for CompactionData<'_, R> {
             .ok_or_else(|| {
                 ferrosa_common::Error::InvalidData("payload extends beyond data".into())
             })?;
-        let Some(chunk_size) = self.chunk_size() else {
+        if self.locate(offset)?.is_none() {
             return self
                 .ensure_cold(&mut self.state.borrow_mut())?
                 .validate_range(offset, len);
-        };
+        }
         let mut pos = offset;
+        // Each pass moves to the start of the next unit, which is past `pos`.
         while pos < end {
             self.read_exact_at(&mut [0; 1], pos)?;
-            pos = (pos / chunk_size as u64 + 1) * chunk_size as u64;
+            let Some((_, start, unit_len)) = self.locate(pos)? else {
+                return Err(ferrosa_common::Error::InvalidData(
+                    "compaction input lost its unit layout mid-read".into(),
+                ));
+            };
+            pos = start + unit_len.max(1) as u64;
         }
         Ok(())
     }
@@ -296,20 +324,30 @@ impl<R: ReadAt> ReadAt for CompactionData<'_, R> {
             return Ok(0);
         }
         let mut state = self.state.borrow_mut();
-        let Some(chunk_size) = self.chunk_size() else {
+        if self.locate(offset)?.is_none() {
             return self
                 .ensure_cold(&mut state)?
                 .read_at(&mut buf[..available], offset);
-        };
+        }
         let mut copied = 0;
+        // Each pass copies at least one byte: no unit is empty.
         while copied < available {
             let pos = offset + copied as u64;
-            let index = (pos / chunk_size as u64) as usize;
+            let Some((index, start, expected)) = self.locate(pos)? else {
+                return Err(ferrosa_common::Error::InvalidData(
+                    "compaction input lost its unit layout mid-read".into(),
+                ));
+            };
             if state.current.index != Some(index) {
-                self.make_current(&mut state, index, chunk_size)?;
+                self.make_current(&mut state, index, expected)?;
             }
             let bytes = state.current.bytes();
-            let within = (pos % chunk_size as u64) as usize;
+            let within = (pos - start) as usize;
+            if within >= bytes.len() {
+                return Err(ferrosa_common::Error::InvalidData(
+                    "compaction input unit holds no bytes at a position it covers".into(),
+                ));
+            }
             let n = (bytes.len() - within).min(available - copied);
             buf[copied..copied + n].copy_from_slice(&bytes[within..within + n]);
             copied += n;
@@ -444,8 +482,16 @@ mod tests {
         Arc<ResidentCache>,
         DecoratedKey,
     ) {
-        let (output, key) = make_output(compression);
-
+        reader_over(make_output(compression))
+    }
+    fn reader_over(
+        (output, key): (crate::writer::SSTableOutput, DecoratedKey),
+    ) -> (
+        SSTableReader<CountingRead>,
+        CountingRead,
+        Arc<ResidentCache>,
+        DecoratedKey,
+    ) {
         let data = CountingRead::new(output.data);
         let mut reader = SSTableReader::open(SSTableComponents {
             data: data.clone(),
@@ -475,6 +521,13 @@ mod tests {
     fn make_output(
         compression: Option<Compression>,
     ) -> (crate::writer::SSTableOutput, DecoratedKey) {
+        make_output_in(compression, Default::default(), 4)
+    }
+    fn make_output_in(
+        compression: Option<Compression>,
+        format: crate::fnf::SstableFormat,
+        row_count: i32,
+    ) -> (crate::writer::SSTableOutput, DecoratedKey) {
         let header = SerializationHeader {
             complex_collections: false,
             min_timestamp: 1_000_000,
@@ -490,7 +543,7 @@ mod tests {
             )],
         };
         let key = DecoratedKey::new(PartitionKey::from(b"compaction-cache".as_slice()));
-        let rows = (0_i32..4)
+        let rows = (0_i32..row_count)
             .map(|i| {
                 Arc::new(Row {
                     clustering: i.to_be_bytes().to_vec(),
@@ -506,7 +559,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 1024,
                 verify_output: false,
-                format: Default::default(),
+                format,
             },
             header,
         );
@@ -671,5 +724,120 @@ mod tests {
         assert_eq!(cursor.next_partition().unwrap(), Some(expected));
         assert!(cursor.next_partition().unwrap().is_none());
         assert_eq!(native.stats().loads, before);
+    }
+
+    /// An `fnf` table of one partition spanning several slots: 200 rows of
+    /// 600 bytes against the default 32 KiB stride.
+    fn fnf_fixture(
+        compression: Option<Compression>,
+    ) -> (
+        SSTableReader<CountingRead>,
+        CountingRead,
+        Arc<ResidentCache>,
+        DecoratedKey,
+    ) {
+        let (reader, data, native, key) = reader_over(make_output_in(
+            compression,
+            crate::fnf::SstableFormat::Fnf,
+            200,
+        ));
+        let slots = reader.fnf.as_ref().expect("an fnf table").directory.slots();
+        assert!(slots >= 3, "fixture must span several slots, has {slots}");
+        (reader, data, native, key)
+    }
+
+    /// A cold `fnf` compaction input is read through the task's read-ahead
+    /// source, as a BTI one is: one cold open, and only the first slot of the
+    /// sequential run bypasses the window.
+    #[test]
+    fn a_cold_fnf_input_is_read_through_the_read_ahead_window() {
+        for compression in [None, Some(Compression::Lz4)] {
+            let (reader, data, _native, _) = fnf_fixture(compression.clone());
+            let largest_slot = (0..reader.fnf.as_ref().unwrap().directory.slots())
+                .map(|i| {
+                    reader
+                        .fnf
+                        .as_ref()
+                        .unwrap()
+                        .directory
+                        .slot_extent(i)
+                        .unwrap()
+                        .1
+                })
+                .max()
+                .unwrap() as u64;
+            let mut scan = reader
+                .compaction_scan_with(4096, CountingRead::cold)
+                .unwrap();
+            assert!(scan.next_partition().unwrap().is_some());
+            assert!(scan.next_partition().unwrap().is_none());
+            let fetched = data.reads.load(Ordering::Relaxed);
+            let sparse = data.sparse_reads.load(Ordering::Relaxed);
+            assert!(
+                fetched > 2 * largest_slot,
+                "{compression:?}: fixture must span several slots"
+            );
+            assert_eq!(
+                data.cold_opens.load(Ordering::Relaxed),
+                1,
+                "{compression:?}: the cold input must come from the read-ahead source"
+            );
+            assert!(
+                sparse <= largest_slot,
+                "{compression:?}: {sparse} of {fetched} fetched bytes bypassed the read-ahead window"
+            );
+        }
+    }
+
+    /// Slots a point read has already verified and cached are reused by the
+    /// compaction cursor without reading the file again or admitting more.
+    #[test]
+    fn fnf_compaction_reuses_resident_slots_without_reading_the_file() {
+        for compression in [None, Some(Compression::Lz4)] {
+            let (reader, data, native, key) = fnf_fixture(compression.clone());
+            let expected = reader.get_partition(&key).unwrap().unwrap();
+            let before_reads = data.reads.load(Ordering::Relaxed);
+            let before_loads = native.stats().loads;
+            assert!(before_reads > 0 && before_loads > 1, "warm several slots");
+            let mut scan = reader
+                .compaction_scan_with(4096, CountingRead::cold)
+                .unwrap();
+            assert_eq!(scan.next_partition().unwrap(), Some(expected));
+            assert!(scan.next_partition().unwrap().is_none());
+            assert_eq!(
+                data.reads.load(Ordering::Relaxed),
+                before_reads,
+                "{compression:?}: resident slots must not be read from the file again"
+            );
+            assert_eq!(data.cold_opens.load(Ordering::Relaxed), 0);
+            assert_eq!(native.stats().loads, before_loads, "no scan admission");
+        }
+    }
+
+    /// A damaged or cut `fnf` input fails the compaction cursor loudly.
+    #[test]
+    fn cold_fnf_corruption_and_truncation_fail_loud() {
+        for truncate in [false, true] {
+            let (mut reader, _, native, _) = fnf_fixture(Some(Compression::Lz4));
+            let mut bytes = reader.data.bytes.as_ref().clone();
+            let (offset, len) = reader
+                .fnf
+                .as_ref()
+                .unwrap()
+                .directory
+                .slot_extent(1)
+                .unwrap();
+            if truncate {
+                bytes.truncate(offset as usize + len / 2);
+            } else {
+                bytes[offset as usize + len / 2] ^= 0x80;
+            }
+            reader.data = CountingRead::new(bytes);
+            let mut scan = reader
+                .compaction_scan_with(4096, CountingRead::cold)
+                .unwrap();
+            assert!(scan.next_partition().is_err(), "truncate={truncate}");
+            assert_eq!(native.stats().loads, 0);
+        }
     }
 }

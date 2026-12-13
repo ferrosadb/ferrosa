@@ -528,6 +528,11 @@ validation of this candidate.
   admit scan data into the shared cache. Deferred value spans use this cursor too.
   Requested decoder/writer spans still copy through the existing `ReadAt` API.
 
+An `fnf` input (2026-12-13) uses the same cursor, with the slots of its
+directory as the units in place of fixed chunks: a resident slot is borrowed,
+and a cold one is read through the task's read-ahead source and verified by
+`Directory::decode_slot`.
+
 The cursor holds two chunks, current and previous (2026-12-12): the compaction
 merge reads row metadata ahead of values and steps back one chunk at each
 boundary, which used to fetch that chunk from the direct source again. Cold

@@ -33,6 +33,10 @@ resolution beyond the serialization header, or cluster routing.
   resident chunks reads only that chunk. `compaction_scan_iter_counted` adds
   what the cursor read to a `CompactionInputCounters`: stored bytes taken from
   memory, stored bytes loaded cold, and the cold source's fetches by cause.
+  An `fnf` input goes through the same cursor with its directory's slots as
+  the units (before 2026-12-13 it fell back to `scan_iter`, which re-read
+  resident slots and bypassed the read-ahead window); each cold slot is
+  verified frame by frame, chain included, as it decodes.
 
 - **Stored-checksum verifier** (`stored_checksums`) — `StoredChecksumVerifier`
   checks a `Data.db`'s chunk CRC32s and `Digest.crc32` as its bytes stream
