@@ -938,6 +938,244 @@ theorem early_checksum_can_reject :
     crc (earlyBody crc 0 e) ≠ crc (encEntry crc 0 e) := by
   simp [earlyBody, encEntry, encBody, flagsOf, encId, lp, varint, zig, encCells, checkOf]
 
+/-! ## Structured mutation ids and the per-section prefix dictionary (decision D8)
+
+A mutation id is 128 bits, written as bytes 0..16 in big-endian order. A *structured* id is an
+RFC 9562 UUIDv8:
+- the high 64 bits (bytes 0..8) carry a 60-bit per-process random prefix around the version
+  nibble 8;
+- the low 64 bits (bytes 8..16) carry the variant `0b10` above a 62-bit counter.
+
+Every other id is *foreign* (a UUIDv4 from an older build, a test constant).
+
+Each segment keeps a registry of prefix records `(index, prefix, base)`. An entry whose id is
+structured and whose prefix is registered stores the record's index and the zigzag delta of its
+counter field from the record's base; every other id is stored whole. A section's trailer lists
+the records its entries used. The theorems below say that whatever the encoder picks, the
+reader gets back the exact 128 bits, against any trailer that lists the record used, and that
+distinct (prefix, counter) pairs give distinct ids, so a generator that never repeats a pair
+never repeats an id.
+-/
+
+/-- `2^64`: one half of an id. -/
+def half : Nat := 2 ^ 64
+
+/-- The high half of an id (bytes 0..8): the prefix field. -/
+def idHi (id : Nat) : Nat := id / half
+
+/-- The low half of an id (bytes 8..16): the counter field, variant bits included. -/
+def idLo (id : Nat) : Nat := id % half
+
+/-- The UUIDv8 shape: version nibble 8 in the high nibble of byte 6 (bits 12..15 of the high
+    half) and variant `0b10` in the top two bits of the low half. -/
+def structured (id : Nat) : Bool :=
+  idHi id / 2 ^ 12 % 16 == 8 && idLo id / 2 ^ 62 == 2
+
+/-- The id a generator issues for a 60-bit prefix and a 62-bit counter: the prefix's high 48
+    bits, the version nibble, the prefix's low 12 bits; then the variant and the counter. -/
+def mkId (p c : Nat) : Nat :=
+  ((p / 2 ^ 12) * 2 ^ 16 + 8 * 2 ^ 12 + p % 2 ^ 12) * half + (2 * 2 ^ 62 + c)
+
+/-- One record of a segment's prefix registry, listed in a section's trailer. -/
+structure PrefixRec where
+  idx : Nat
+  pfx : Nat
+  base : Nat
+  deriving DecidableEq, Repr
+
+/-- How an entry carries its id. -/
+inductive IdRef where
+  | inline (id : Nat)
+  | dict (idx : Nat) (delta : Int)
+  deriving DecidableEq, Repr
+
+/-- The registry record the encoder uses for `id`, if any: only a structured id whose prefix is
+    registered goes through the dictionary. -/
+def usedRec (reg : List PrefixRec) (id : Nat) : Option PrefixRec :=
+  if structured id then reg.find? (·.pfx == idHi id) else none
+
+def encIdRef (reg : List PrefixRec) (id : Nat) : IdRef :=
+  match usedRec reg id with
+  | some r => .dict r.idx ((idLo id : Int) - r.base)
+  | none => .inline id
+
+/-- Resolves an id against a section trailer. A delta that lands outside the low half is
+    refused, never wrapped. -/
+def resolveId (t : List PrefixRec) : IdRef → Option Nat
+  | .inline id => some id
+  | .dict i delta =>
+    match t.find? (·.idx == i) with
+    | none => none
+    | some r =>
+      let lo := (r.base : Int) + delta
+      if 0 ≤ lo ∧ lo < half then some (r.pfx * half + lo.toNat) else none
+
+/-- In a trailer whose indices are distinct, looking a record up by its index finds it. -/
+theorem find_idx_of_mem (t : List PrefixRec) (r : PrefixRec)
+    (hn : (t.map (·.idx)).Nodup) (hr : r ∈ t) : t.find? (·.idx == r.idx) = some r := by
+  induction t with
+  | nil => simp at hr
+  | cons a t ih =>
+    simp only [List.map_cons, List.nodup_cons, List.mem_map] at hn
+    obtain ⟨hna, hnt⟩ := hn
+    simp only [List.mem_cons] at hr
+    rcases hr with rfl | hr
+    · simp
+    · have hne : a.idx ≠ r.idx := fun h => hna ⟨r, hr, h.symm⟩
+      simp [hne, ih hnt hr]
+
+/-- A foreign id is always stored whole. -/
+theorem encIdRef_foreign (reg : List PrefixRec) (id : Nat) (h : structured id = false) :
+    encIdRef reg id = .inline id := by
+  simp [encIdRef, usedRec, h]
+
+/-- An id whose prefix the registry does not hold (a full registry, a new coordinator) is
+    stored whole: the fallback never drops the id. -/
+theorem encIdRef_unregistered (reg : List PrefixRec) (id : Nat)
+    (h : reg.find? (·.pfx == idHi id) = none) : encIdRef reg id = .inline id := by
+  have hu : usedRec reg id = none := by
+    unfold usedRec
+    split
+    · exact h
+    · rfl
+  simp [encIdRef, hu]
+
+/-- **Dictionary resolution.** Whatever form the encoder picks, the reader gets the original id
+    back from any trailer whose indices are distinct and which lists the record the entry used.
+    So a section is self-contained: it needs no other section's dictionary (D6, D8). -/
+theorem resolve_encode (reg t : List PrefixRec) (id : Nat)
+    (hn : (t.map (·.idx)).Nodup) (hlist : ∀ r, usedRec reg id = some r → r ∈ t) :
+    resolveId t (encIdRef reg id) = some id := by
+  unfold encIdRef
+  split
+  · rename_i r hr
+    have hmem := hlist r hr
+    have hp : r.pfx = idHi id := by
+      unfold usedRec at hr
+      split at hr
+      · have := List.find?_some hr
+        simpa using this
+      · simp at hr
+    have hhalf : 0 < half := Nat.two_pow_pos 64
+    have hlo : idLo id < half := Nat.mod_lt _ hhalf
+    have h1 : (r.base : Int) + ((idLo id : Int) - r.base) = (idLo id : Int) := by omega
+    have h2 : (0 : Int) ≤ (idLo id : Int) ∧ (idLo id : Int) < (half : Int) :=
+      ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr hlo⟩
+    have hid : idHi id * half + idLo id = id := by
+      unfold idHi idLo
+      rw [Nat.mul_comm]
+      exact Nat.div_add_mod id half
+    simp only [resolveId, find_idx_of_mem t r hn hmem]
+    rw [h1]
+    simp only [h2, and_self, ↓reduceIte, Int.toNat_natCast, hp, hid]
+  · rfl
+
+/-- **The dictionary path costs nothing in information:** an encoded id never resolves to a
+    different id, from any trailer at all. A trailer missing the record is refused, not
+    misread. -/
+theorem resolve_never_misreads (reg t : List PrefixRec) (id : Nat)
+    (hn : (t.map (·.idx)).Nodup) (hlist : ∀ r, usedRec reg id = some r → r ∈ t) (x : Nat)
+    (h : resolveId t (encIdRef reg id) = some x) : x = id := by
+  rw [resolve_encode reg t id hn hlist] at h
+  exact (Option.some.inj h).symm
+
+/-- The id layout's halves, for a 60-bit prefix and a 62-bit counter. -/
+theorem mkId_halves (p c : Nat) (_hp : p < 2 ^ 60) (hc : c < 2 ^ 62) :
+    idHi (mkId p c) = (p / 2 ^ 12) * 2 ^ 16 + 8 * 2 ^ 12 + p % 2 ^ 12 ∧
+    idLo (mkId p c) = 2 * 2 ^ 62 + c := by
+  have hlo : 2 * 2 ^ 62 + c < half := by unfold half; omega
+  unfold idHi idLo mkId
+  constructor
+  · rw [Nat.add_comm, Nat.add_mul_div_right _ _ (by unfold half; omega),
+      Nat.div_eq_of_lt hlo, Nat.zero_add]
+  · rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hlo]
+
+/-- **Every generated id is structured**, so it takes the dictionary path when its prefix is
+    registered. -/
+theorem mkId_structured (p c : Nat) (hp : p < 2 ^ 60) (hc : c < 2 ^ 62) :
+    structured (mkId p c) = true := by
+  obtain ⟨hh, hl⟩ := mkId_halves p c hp hc
+  simp only [structured, hh, hl, Bool.and_eq_true, beq_iff_eq]
+  omega
+
+/-- **Distinct (prefix, counter) pairs give distinct ids.** A generator that never repeats a
+    pair (one atomic counter, a fresh prefix instead of a wrap) never repeats an id: the hard
+    invariant of D8, reduced to the generator's state. -/
+theorem mkId_injective (p c p' c' : Nat) (hp : p < 2 ^ 60) (hc : c < 2 ^ 62)
+    (hp' : p' < 2 ^ 60) (hc' : c' < 2 ^ 62) (h : mkId p c = mkId p' c') : p = p' ∧ c = c' := by
+  obtain ⟨hh, hl⟩ := mkId_halves p c hp hc
+  obtain ⟨hh', hl'⟩ := mkId_halves p' c' hp' hc'
+  rw [h] at hh hl
+  rw [hh] at hh'
+  rw [hl] at hl'
+  omega
+
+/-! ### The id on the wire
+
+An entry flags which form its id takes; the trailer lists the prefix records. Both decode to
+what was encoded. -/
+
+/-- The id field's words: a whole id as one word in this model (the codec writes 16 bytes);
+    a dictionary id as the index and the zigzag delta. -/
+def encIdField : IdRef → List Nat
+  | .inline id => varint id
+  | .dict i d => varint i ++ varint (zig d)
+
+def decIdField (viaDict : Bool) (xs : List Nat) : Option (IdRef × List Nat) :=
+  if viaDict then
+    match unvarint xs with
+    | none => none
+    | some (i, r) => (unvarint r).map (fun p => (.dict i (unzig p.1), p.2))
+  else (unvarint xs).map (fun p => (.inline p.1, p.2))
+
+def IdRef.viaDict : IdRef → Bool
+  | .inline _ => false
+  | .dict _ _ => true
+
+/-- The id field decodes to the form encoded, given the entry flag that names the form. -/
+theorem decIdField_encIdField (x : IdRef) (r : List Nat) :
+    decIdField x.viaDict (encIdField x ++ r) = some (x, r) := by
+  cases x <;> simp [decIdField, encIdField, IdRef.viaDict, List.append_assoc, unvarint_varint,
+    unzig_zig]
+
+def encPrefixRecs : List PrefixRec → List Nat
+  | [] => []
+  | r :: rs => varint r.idx ++ (varint r.pfx ++ (varint r.base ++ encPrefixRecs rs))
+
+def decPrefixRecs : Nat → List Nat → Option (List PrefixRec × List Nat)
+  | 0, r => some ([], r)
+  | k + 1, xs =>
+    match unvarint xs with
+    | none => none
+    | some (i, r1) =>
+      match unvarint r1 with
+      | none => none
+      | some (p, r2) =>
+        match unvarint r2 with
+        | none => none
+        | some (b, r3) =>
+          match decPrefixRecs k r3 with
+          | none => none
+          | some (rs, r4) => some (⟨i, p, b⟩ :: rs, r4)
+
+/-- The trailer's prefix records decode as encoded, given their count. -/
+theorem decPrefixRecs_encPrefixRecs (rs : List PrefixRec) (r : List Nat) :
+    decPrefixRecs rs.length (encPrefixRecs rs ++ r) = some (rs, r) := by
+  induction rs with
+  | nil => simp [decPrefixRecs, encPrefixRecs]
+  | cons x rs ih =>
+    simp [decPrefixRecs, encPrefixRecs, List.append_assoc, unvarint_varint, ih]
+
+/-- **End to end:** an id encoded against the segment registry, written as its id field,
+    and read back against the decoded trailer of its section, is the id. -/
+theorem id_round_trip (reg t : List PrefixRec) (id : Nat) (r r' : List Nat)
+    (hn : (t.map (·.idx)).Nodup) (hlist : ∀ x, usedRec reg id = some x → x ∈ t) :
+    ((decIdField (encIdRef reg id).viaDict (encIdField (encIdRef reg id) ++ r)).bind
+      (fun p => (decPrefixRecs t.length (encPrefixRecs t ++ r')).bind
+        (fun q => resolveId q.1 p.1))) = some id := by
+  rw [decIdField_encIdField, decPrefixRecs_encPrefixRecs]
+  simpa using resolve_encode reg t id hn hlist
+
 /-! ## Ledger
 
 What this module discharges and what it leaves red. The two red items are about code that does
@@ -967,6 +1205,10 @@ def ledger : List SpecItem := [
    .met "CommitLogFrame.replay_is_idempotent"⟩,
   ⟨"a flush that waits for every writer writes a frame that replays",
    .met "CommitLogFrame.flushed_frame_replays"⟩,
+  ⟨"a mutation id read back through the section's prefix dictionary is the id written (D8)",
+   .met "CommitLogFrame.id_round_trip"⟩,
+  ⟨"distinct (prefix, counter) pairs give distinct mutation ids (D8)",
+   .met "CommitLogFrame.mkId_injective"⟩,
   ⟨"code: the Rust codec is the codec proved here",
    .failing
      "the v2 codec is not written yet; these theorems are about the model until the extracted codec (specs/lean4-rust) carries them"

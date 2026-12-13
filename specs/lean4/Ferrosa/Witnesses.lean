@@ -119,6 +119,10 @@ import Ferrosa.Storage.CommitLogFrame
 #check Ferrosa.Storage.CommitLogFrame.replay_without_id_double_counts
 #check Ferrosa.Storage.CommitLogFrame.flushed_frame_replays
 #check Ferrosa.Storage.CommitLogFrame.early_checksum_can_reject
+#check Ferrosa.Storage.CommitLogFrame.resolve_encode
+#check Ferrosa.Storage.CommitLogFrame.id_round_trip
+#check Ferrosa.Storage.CommitLogFrame.mkId_injective
+#check Ferrosa.Storage.CommitLogFrame.mkId_structured
 #check Ferrosa.Topology.DcQuorum.dc_quorum_writes_share_a_replica
 #check Ferrosa.Topology.DcQuorum.no_partition_admits_two_dc_quorum_writes
 #check Ferrosa.Topology.DcQuorum.node_gate_forces_a_shared_replica

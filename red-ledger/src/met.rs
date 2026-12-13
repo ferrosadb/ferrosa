@@ -1263,6 +1263,13 @@ pub const METS: &[Met] = &[
         claim_kind: ClaimKind::Design,
     },
     Met {
+        name: "storage_commitlogframe__a_mutation_id_read_back_through_the_section_s_prefix_dictionary_is_the_id_written_d8",
+        module: "Ferrosa.Storage.CommitLogFrame",
+        claim: "a mutation id read back through the section's prefix dictionary is the id written (D8)",
+        proof: "CommitLogFrame.id_round_trip",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
         name: "storage_commitlogframe__a_section_decodes_to_the_section_encoded_when_it_names_this_segment",
         module: "Ferrosa.Storage.CommitLogFrame",
         claim: "a section decodes to the section encoded when it names this segment",
@@ -1302,6 +1309,13 @@ pub const METS: &[Met] = &[
         module: "Ferrosa.Storage.CommitLogFrame",
         claim: "damage holding no sync word is skipped exactly and later sections replay",
         proof: "CommitLogFrame.resync_when_damage_has_no_sync_word",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
+        name: "storage_commitlogframe__distinct_prefix_counter_pairs_give_distinct_mutation_ids_d8",
+        module: "Ferrosa.Storage.CommitLogFrame",
+        claim: "distinct (prefix, counter) pairs give distinct mutation ids (D8)",
+        proof: "CommitLogFrame.mkId_injective",
         claim_kind: ClaimKind::Design,
     },
     Met {
