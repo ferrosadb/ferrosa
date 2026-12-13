@@ -1649,6 +1649,7 @@ default. Values are process-wide for the lifetime of the engine.
 | `FERROSA_COMPACTION_RESULT_QUEUE_CAPACITY_PER_WORKER` | 2 | 1–32 | Bounded completed results and failures per compaction worker. |
 | `FERROSA_SSTABLE_COMPRESSION` | `lz4` | `lz4`, `zstd`, `none` | Default SSTable codec for tables whose schema selects none. Set-but-empty is treated as unset. |
 | `FERROSA_SSTABLE_ZSTD_LEVEL` | 3 | −7–22 | Zstd level for that codec and for the zstd schema fallback. |
+| `FERROSA_SSTABLE_FORMAT` (TOML `[storage] sstable_format`) | `bti` | `bti`, `fnf` | Data file format for tables whose schema names none. Set-but-empty is treated as unset; any other value refuses to start. |
 
 Values outside their documented ranges, including unreadable environment
 values, log at `ERROR` and use the corresponding default. These practical
@@ -2426,3 +2427,60 @@ before ordering/truncation. The key-only wrapper preserves the new order.
 File-backed flushes sync staged components, independently validate the stored Data.db digest and enabled framing/decoding checks in one forward pass, then promote and sync the directory. The gate checks any writer-delegated partition count and matches the verification receipt to its reader. Staged component identities are checked again before promotion under the existing exclusive generation-namespace ownership contract. Failed validation is quarantined.
 
 Compaction's optional full row/partition count verification runs inside that pre-promotion pass, with its cancellation checks, rather than rereading the output after promotion. Disabling the optional full decode retains mandatory digest and framing verification. Parsed metadata moves to the returned reader after the controlled rename; independent validation does not warm its shared point-read chunks. WAL synchronization, acknowledgment and cache-budget policies are unchanged.
+
+## Data file format per table: `bti` or `fnf` (2026-12-12)
+
+New SSTables of a table are written in the format `write_options_for_schema`
+resolves (`engine.rs`, `sstable_format_for_schema`):
+
+1. the table's `sstable_format` extension (`'bti'` or `'fnf'`), set by
+   `CREATE TABLE` / `ALTER TABLE ... WITH sstable_format`;
+2. otherwise the node's default, `FERROSA_SSTABLE_FORMAT` or
+   `[storage] sstable_format` in the config file;
+3. otherwise BTI.
+
+A value that names no format is an error at flush and at compaction; the
+table does not fall back to another format. Flush reads the format from the
+schema captured at the memtable swap, so an `ALTER` applies from the next
+flush. Compaction reads it from the task's schema, so a table switched to
+`fnf` converges to `fnf` as it compacts, and one switched back to `bti`
+converges to BTI (the export path). A table can hold files of both formats at
+once: the reader tells them apart by the file's first eight bytes.
+
+`fnf` is version 1 and a preview (`ferrosa-sstable/README.md`, "`fnf` data
+files"). What that means for this crate:
+
+- An `fnf` generation has the same component set as an uncompressed BTI one
+  (`Data.db`, `Partitions.db`, `Rows.db`, `Filter.db`, `Statistics.db`,
+  `Digest.crc32`, `CRC.db`, `TOC.txt`; no `CompressionInfo.db`). Upload,
+  manifest, eviction, rehydration and digest checks treat it as any other
+  generation.
+- The table's compression codec applies to `fnf` files (per frame). Decoded
+  slots live in the resident chunk cache and are warmed before a new
+  generation serves reads, so warm point reads complete inline
+  (`engine/inline_read`) as for BTI.
+- A cut or damaged `fnf` file is refused at open and handled as a cut BTI
+  file is (excluded at startup, quarantined, re-fetched by self-heal).
+- **The whole storage suite passes with `FERROSA_SSTABLE_FORMAT=fnf`** (2,422
+  tests). Three test groups name `sstable_format = 'bti'` because they assert
+  BTI's own components, byte-for-byte reproducible files, or which pages a
+  BTI open leaves uncached.
+- The cluster feature gate is in the CQL layer: `CREATE`/`ALTER` to `'fnf'`
+  is refused unless every other node advertises `CAP_FNF_READ`.
+- **The node default is gated too** (`fnf_gate`). A default of `fnf` applies
+  to a table that names no format only while every other node is known to
+  read `fnf`. Until then the table is written as BTI, and the node logs the
+  change in both directions. The engine does not know the cluster: the node
+  binary reports into `fnf_gate::process_gate()` every two seconds
+  (`ferrosa_cql::fnf_gate`). A node with seeds starts with the gate closed,
+  before the engine opens, so files written during commit log replay are
+  BTI. A node with no seeds starts with it open. Not covered: a node with no
+  seeds that later gains a peer of an older build writes `fnf` until the
+  next two-second check.
+
+End to end on real node processes: `ferrosa/tests/fnf_end_to_end_process.rs`.
+
+Tests: `engine::tests::an_fnf_table_flushes_compacts_restarts_and_reads_back`,
+`changing_a_table_between_bti_and_fnf_keeps_every_row`,
+`write_options_take_the_data_file_format_from_the_table_then_the_node`,
+`runtime_tuning::tests::sstable_format_setting_names_bti_or_fnf_and_refuses_anything_else`.

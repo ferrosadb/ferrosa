@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sstable
 doc: roadmap
-last_updated: 2026-11-15
+last_updated: 2026-12-11
 ---
 
 # ferrosa-sstable — Roadmap
@@ -183,3 +183,84 @@ growth, budget pressure and retirement tests accompany the change. Next: matched
 Linux end-to-end run with backing-page verification, retained OS/network/profiling
 metrics and final cache counters. No new database speedup is claimed from the
 local microbenchmark. Disk-cache extent/layout changes remain separate work.
+
+## `fnf` native format (2026-12-11)
+
+Plan: `specs/proposed/fnf-format/project-plan.md`.
+
+Done (2026-12-12): the framing layer, and version 1 of the data file: the
+writer and reader produce and read `fnf` when a table selects it, with the BTI
+partition encoding inside the frames and a slot directory for positions. A
+table can be created as `fnf`, altered between `fnf` and `bti`, flushed,
+compacted and reopened.
+
+Next, in order of what a user of version 1 will feel first:
+
+Done since: frame bodies compressed with the table's codec; decoded slots
+in the resident chunk cache and on the inline read path; the cluster feature
+gate for the table option and for the node default; end-to-end tests on
+real node processes, single node and three nodes at replication factor three.
+
+1. Run the paths not yet exercised with `fnf`: a real S3-compatible store,
+   a node bootstrapping into a cluster that already holds `fnf` files,
+   repair, snapshots and PITR, the remote index builder (t_339e6c0f).
+   Readers outside the cluster are not gated (t_ac228e4d).
+2. A salvage tool, and a windowed scan over `ReadAt` with a resync budget
+   (FNF-6, FNF-7; t_42b6a92d, t_91c7c2dd).
+3. One-pass `verify_integrity` (t_bbdead52); no `CRC.db` for `fnf`
+   (t_f9ab0ae7).
+4. The record body of ADR-022 (t_4c3d3270), which changes what a frame holds
+   and so needs format version 2.
+
+Not started: ranged reads against object storage, index components,
+encryption, integrity evidence. `fnf` stays opt-in per table; BTI is the
+default.
+
+### Open work on the task board (2026-12-12)
+
+Every open item for `fnf`, by forge task id. "Close on merge" means PR #735
+does the work and the task is closed when it merges.
+
+Version 1, built and running:
+
+| Task | What is left |
+|------|--------------|
+| t_339e6c0f | Not run with `fnf`: MinIO/S3 evict and rehydrate, a node bootstrapping into a cluster that holds `fnf` files, repair, snapshots and PITR, the remote index builder (it downloads `CompressionInfo.db`, which `fnf` does not have), the `ferrosa-ctl` SSTable tools |
+| t_ac228e4d | Gate gaps: readers outside the cluster (older binary on the same data, the index builder); an older-build node that joins after `fnf` files exist; a node with no seeds that gains an older-build peer writes `fnf` for up to two seconds; `FERROSA_EXPECTED_CLUSTER_SIZE` without seeds does not close the gate at startup. Also the version and compatibility policy |
+| t_d7d2286b | `DESCRIBE TABLE` and `system_schema` do not print `sstable_format` |
+| t_bbdead52 | `verify_integrity` reads the file twice |
+| t_f9ab0ae7 | `CRC.db` is written for `fnf` and never read |
+| t_298cde44 | One function for component names (format choice is done) |
+| t_b47c6792 | Per-component sizes in the file and the manifest (file id is done) |
+| t_42b6a92d | Salvage tool for a file with no footer or damage mid-file |
+| t_91c7c2dd | Scan over `ReadAt` in bounded windows with a resync budget |
+| t_e2c2fa91, t_57c62868, t_0b133aa6 | Compression, resident cache, bounded frames: close on merge |
+
+Found while testing `fnf`, not `fnf` defects:
+
+| Task | What |
+|------|------|
+| t_5615f746 | Range-stream reply dropped while a lane reconnects: fixed in PR #735, close on merge |
+| t_02a1c01d | Coalescing test raced its two joiners: fixed in PR #735, close on merge |
+| t_7ec94ce3 | Readiness test: fixed on the base branch, close |
+| t_5ae1cb0a | A restarted node of a three-node cluster pushes a pair schema sync and waits 10 s on a refused reply |
+| t_8b71f1ff | Commit log test failed once in PR CI; not investigated |
+| t_d9c811ff | The base branch conflicts with `main` in four files |
+
+Design of the rest of ADR-022, not started in code:
+
+| Task | What |
+|------|------|
+| t_7c44b0eb | Decide open decisions O1 to O10, then compile the project plan |
+| t_baa8ecf3 | Resolve the ADR's internal inconsistencies before acceptance |
+| t_4c3d3270 | The record body inside frames (format version 2) |
+| t_d334f067 | `Columns.db` value storage for object-storage scans |
+| t_770d3410 | Covering reads must respect shadowing, tombstones and TTL |
+| t_9eb6701b, t_41c6dcbd | Index memory model without mmap; whether full-text, vector and geo artifacts adopt `fnf` rules |
+| t_5c9ab18c, t_3c26dab4, t_0d0e7d32, t_6819d7f4 | Multi-TB uploads: streamed resumable multipart, checkpointing, bounded part buffer, orphan sweep |
+| t_dc14de17 | Remove full-generation rehydration as a requirement |
+| t_8446d8af | Measure defaults for the S3 tunables |
+| t_5eed63c7 | Scrub for multi-terabyte objects |
+| t_51118af2, t_e6992f28, t_9c2e3b24, t_fc9c461a, t_534c5f3d, t_99caf3b4, t_1f44b350, t_a02e0435 | Encryption at rest: other artifacts, key lifecycle, authenticated header and manifest, index builds inside the trust boundary, key material in memory, small-record mode, ML-KEM on connections, dbaas fork and tenant model |
+| t_01b80b90 | `ferrosa-ctl verify` and signed checkpoints |
+| t_06bd89c2, t_a2ae2068 | Lean specs for ranged reads and encryption; regenerate the stale theorem register |

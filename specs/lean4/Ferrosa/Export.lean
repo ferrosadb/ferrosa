@@ -372,7 +372,7 @@ def run (args : List String) : IO UInt32 := do
   -- a pin in this file and a pin in `Unimplemented.lean` are two facts that can disagree,
   -- and the first ledger added after this comment was written proved they do (26 here,
   -- 27 in the theorem, so the export failed with the theorem green).
-  let expectedAreas := 27
+  let expectedAreas := 28
   if areas.length != expectedAreas then
     throw <| IO.userError s!"registered areas {areas.length}, expected {expectedAreas} (registered_ledger_count)"
 

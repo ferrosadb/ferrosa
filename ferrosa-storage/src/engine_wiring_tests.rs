@@ -22,6 +22,11 @@ async fn wiring_flush_compaction_restart_components() {
             "compression.class".to_owned(),
             if compressed { "lz4" } else { "none" }.to_owned(),
         );
+        // This test names BTI's own checksum components.
+        schema.extensions.insert(
+            ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_owned(),
+            "bti".to_owned(),
+        );
         engine.register_table(schema.clone()).unwrap();
         let tid = TableId::new(&schema.keyspace, &schema.table);
         for batch in 0..2 {
@@ -121,6 +126,12 @@ fn wiring_runtime_settings_preserve_component_bytes() {
             schema.extensions.insert(
                 "compression.class".to_owned(),
                 if compressed { "lz4" } else { "none" }.to_owned(),
+            );
+            // Byte-for-byte reproducible files are a BTI property: an fnf
+            // file carries a random file id.
+            schema.extensions.insert(
+                ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_owned(),
+                "bti".to_owned(),
             );
             let tid = TableId::new(&schema.keyspace, &schema.table);
             engine.register_table(schema).unwrap();

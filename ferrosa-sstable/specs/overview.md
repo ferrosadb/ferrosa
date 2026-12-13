@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sstable
 status: implemented
-last_updated: 2026-11-15
+last_updated: 2026-12-11
 executive_summary: >
   The Cassandra-compatible BTI (Big Trie-Indexed) SSTable reader and writer —
   the engine's on-disk data layer. Reads and writes the 8-component BTI format
@@ -528,6 +528,11 @@ validation of this candidate.
   admit scan data into the shared cache. Deferred value spans use this cursor too.
   Requested decoder/writer spans still copy through the existing `ReadAt` API.
 
+An `fnf` input (2026-12-13) uses the same cursor, with the slots of its
+directory as the units in place of fixed chunks: a resident slot is borrowed,
+and a cold one is read through the task's read-ahead source and verified by
+`Directory::decode_slot`.
+
 The cursor holds two chunks, current and previous (2026-12-12): the compaction
 merge reads row metadata ahead of values and steps back one chunk at each
 boundary, which used to fetch that chunk from the direct source again. Cold
@@ -567,3 +572,52 @@ logical resident bytes. They do not inflate foreground cache-hit totals. These
 are logical chunk observations, not physical device reads or compressed bytes.
 
 The sequential scan cursor keeps the previous verified chunk beside the current one (2026-12-12), so a one-chunk step back is a buffer swap. `ScanReadStats` reports what a `ReadAheadReader` fetched from its file by cause (whole windows, reads around the window, discarded prefetches); a one-pass scan fetches each stored byte about once.
+
+## `fnf` framing layer (2026-12-11)
+
+`src/fnf/` holds version 1 of the data file of the format in ADR-022. The
+writer and the reader above use it when a table selects it (2026-12-12):
+
+- **Write.** `SSTableWriter` sends its partition stream through
+  `fnf::framer::Framer` when `WriteOptions.format` is `Fnf`. The framer wraps
+  the stream in frames, ends each partition's chain where the writer ends the
+  partition, and finishes the file with the slot directory and the footer.
+  The table's compression codec is applied to each frame body.
+- **Read.** `SSTableReader::open` sniffs the first eight bytes of `Data.db`.
+  For an `fnf` file it loads the slot directory (a file whose footer or
+  directory does not verify is refused) and serves every read through `reader::fnf_source::FnfData`, which
+  presents the frames as the partition stream the BTI decoder already reads.
+  Point reads, partition iteration, scans, the compaction scan and
+  `verify_integrity` all go through it.
+- **Positions.** The partition index and the row index hold positions in the
+  partition stream, as for BTI. They are byte-identical to those of an
+  uncompressed BTI table holding the same data.
+
+```text
+fnf data file
+  header (48 B)   magic | version | flags | generation | count hint | file id | crc32c
+  data region     partition*
+    partition     frame+                      a chain, written back to back
+    frame         sync | len | crc32c | kind | flags | seq | head_off | body
+  ...index, not yet built...
+  footer (64 B)   magic | count | min/max token | data crc | index off/len/crc | crc32c
+```
+
+Invariants:
+
+- **Verified before use.** `decode_frame`, `Header::decode` and `Footer::decode`
+  return bytes only after the CRC32C over them matches.
+- **Bounded by the reader.** `decode_frame` takes the reader's frame limit and
+  refuses a larger declared length before touching the body.
+- **A chain is whole or refused.** `reassemble` and `Scanner` accept a partition
+  only if its frames run from position 0 with no gap, all point at the same
+  head, and end with a frame marked last.
+- **Damage is reported.** `Scanner` yields `Damaged` for every byte that is not
+  part of a whole partition. It resumes after damage only at two consecutive
+  verified frames.
+- **Three states.** `state_of` returns `Torn` for a bad header, `Complete` only
+  when a valid footer's count equals what the scan verified, and `Recoverable`
+  otherwise.
+
+The scan works on an in-memory region. A scan over `ReadAt` in bounded windows
+is the next step before any file of real size is read.

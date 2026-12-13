@@ -15,6 +15,7 @@ import Ferrosa.Cql.AggregateObligations
 import Ferrosa.Storage.Recovery
 import Ferrosa.Storage.Tombstone
 import Ferrosa.Storage.Format
+import Ferrosa.Storage.ObjectFormat
 import Ferrosa.Sql.Semantics
 import Ferrosa.Bolt.Session
 import Ferrosa.Sparql.Semantics

@@ -932,3 +932,29 @@ Status: fixed on `feat/postgres-oban`; regression tests
 `a_forced_sync_clears_the_stall_clock_and_writes_are_admitted`,
 `a_failed_forced_sync_leaves_the_stall_clock_running` and
 `a_superseded_sync_does_not_reopen_the_stall_clock` in `commitlog/mod.rs`.
+
+## G22 — `fnf` encryption: binding a unit to its offset lets a tampered directory return another unit
+
+Source: `specs/decisions/022-ferrosa-native-sstable-format.md` ("Encryption at rest with a
+customer-held key", first draft), model `Ferrosa/Storage/ObjectFormat.lean`. A finding against a
+design, not against shipping code: no encryption is implemented.
+
+The draft authenticated each encrypted unit with its byte offset as associated data, and claimed
+that a tampered chunk-directory entry therefore could not redirect a read. The directory is
+plaintext. An entry repointed at a different genuine unit sends the reader to that unit's own
+offset, where it authenticates, and its contents are returned as the value that was asked for.
+
+- **The violation** (`binding_to_the_offset_alone_admits_a_redirect`): the reader wants chunk 0 of
+  one record and is handed chunk 3 of another, which opens.
+- **The fix** (`binding_to_the_identity_refuses_a_redirect`): a unit is bound to the record that
+  owns it and its ordinal within that record, which the reader supplies from the question it is
+  asking. A unit opens only as the chunk it was written as.
+- **What offset binding does give** (`a_moved_unit_does_not_open`): a unit copied elsewhere fails.
+  That is kept; it is not sufficient.
+
+Two further corrections came from the same model. The fixed 8 MiB upload part caps an object under
+79 GiB, not at 80 (`a_fixed_8MiB_part_caps_an_object_under_79_GiB`). And an upload that ships parts
+while the file is being written is resumable only if it ships synced bytes
+(`resume_never_rewrites_shipped_bytes` against `shipping_unsynced_bytes_breaks_resume`).
+
+Status: ADR-022 corrected on `docs/fnf-vs-vortex-vs-bti`; nothing to fix in code.

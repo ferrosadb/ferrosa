@@ -151,7 +151,7 @@ fn configured_max(name: &'static str, default: usize, absolute_max: usize) -> us
     }
 }
 
-fn compression_pool() -> Option<&'static rayon::ThreadPool> {
+pub(crate) fn compression_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let max_threads = configured_max(
@@ -185,7 +185,7 @@ fn compression_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-fn compression_batch_chunks() -> usize {
+pub(crate) fn compression_batch_chunks() -> usize {
     static VALUE: OnceLock<usize> = OnceLock::new();
     *VALUE.get_or_init(|| {
         let max = configured_max(
@@ -453,7 +453,7 @@ impl ChecksummedDataDbWriter {
 /// `Data.raw` intermediate file for the `Stream` case to buffer into and then
 /// read back — `StreamSink` compresses (or checksums, for uncompressed
 /// tables) each byte as it arrives and hands it straight to `AlignedPump`.
-enum DataSink {
+enum DataStore {
     Memory(Vec<u8>),
     // Boxed: `StreamSink` (an `AlignedPump` plus an optional `ChunkCompressor`,
     // itself another `AlignedPump` plus its reusable chunk buffers) is far
@@ -462,9 +462,104 @@ enum DataSink {
     Stream(Box<StreamSink>),
 }
 
+impl DataStore {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        match self {
+            Self::Memory(buf) => {
+                buf.extend_from_slice(bytes);
+                Ok(())
+            }
+            Self::Stream(s) => s.write_all(bytes),
+        }
+    }
+}
+
+/// Encoded `fnf` bytes held back before they are handed to the store.
+const FNF_PENDING_FLUSH_BYTES: usize = 64 * 1024;
+
+/// Where the writer's partition stream goes: straight to the store for BTI,
+/// or through the `fnf` framer, which wraps it in frames and ends the file
+/// with a directory and a footer.
+struct DataSink {
+    fnf: Option<Box<crate::fnf::framer::Framer>>,
+    store: DataStore,
+}
+
+/// A framer for a new `fnf` data file with a fresh random file id.
+fn new_fnf_framer(compression: Compression) -> Box<crate::fnf::framer::Framer> {
+    let header = crate::fnf::header::Header {
+        version: crate::fnf::VERSION,
+        flags: 0,
+        generation: 0,
+        partition_count_hint: 0,
+        file_id: *uuid::Uuid::new_v4().as_bytes(),
+    };
+    let config = crate::fnf::framer::FramerConfig::default();
+    // The default sizes are constants inside the framer's accepted range.
+    Box::new(
+        crate::fnf::framer::Framer::with_compression(&header, config, compression)
+            .expect("default fnf framer config"),
+    )
+}
+
+/// Splits a writer's options into the options the BTI machinery runs with
+/// and the codec an `fnf` file compresses its frame bodies with. An `fnf`
+/// file is not chunk-compressed and has no `CompressionInfo.db`: the table's
+/// codec is applied to each frame body instead.
+fn effective_options(mut options: WriteOptions) -> (WriteOptions, Compression) {
+    if options.format != crate::fnf::SstableFormat::Fnf {
+        return (options, Compression::None);
+    }
+    let codec = options.compression.take().unwrap_or(Compression::None);
+    (options, codec)
+}
+
 impl DataSink {
-    fn memory() -> Self {
-        Self::Memory(Vec::new())
+    fn memory(format: crate::fnf::SstableFormat, fnf_codec: Compression) -> Self {
+        Self {
+            fnf: (format == crate::fnf::SstableFormat::Fnf).then(|| new_fnf_framer(fnf_codec)),
+            store: DataStore::Memory(Vec::new()),
+        }
+    }
+
+    fn is_stream(&self) -> bool {
+        matches!(self.store, DataStore::Stream(_))
+    }
+
+    /// Hands the framer's encoded bytes to the store once enough are held,
+    /// or all of them when `all` is set.
+    fn flush_fnf(&mut self, all: bool) -> Result<()> {
+        let Some(framer) = &mut self.fnf else {
+            return Ok(());
+        };
+        let pending = framer.pending();
+        if pending.is_empty() || (!all && pending.len() < FNF_PENDING_FLUSH_BYTES) {
+            return Ok(());
+        }
+        self.store.write_all(pending)?;
+        pending.clear();
+        Ok(())
+    }
+
+    /// Marks the end of the partition whose key has token `token`. BTI needs
+    /// no marker beyond the bytes already written.
+    fn end_partition(&mut self, token: i64) -> Result<()> {
+        let Some(framer) = &mut self.fnf else {
+            return Ok(());
+        };
+        framer.end_partition(token)?;
+        self.flush_fnf(false)
+    }
+
+    /// Ends the data file and returns the store holding it. For `fnf` this
+    /// writes the directory and the footer.
+    fn into_store(mut self) -> Result<DataStore> {
+        self.flush_fnf(true)?;
+        if let Some(framer) = self.fnf.take() {
+            let tail = framer.finish()?;
+            self.store.write_all(&tail)?;
+        }
+        Ok(self.store)
     }
 
     /// Open a file-backed sink. `data_path`/`info_path` are the FINAL
@@ -475,20 +570,28 @@ impl DataSink {
         data_path: PathBuf,
         info_path: PathBuf,
         options: &WriteOptions,
+        fnf_codec: Compression,
         abort: Arc<dyn AbortSignal>,
     ) -> Result<Self> {
-        Ok(Self::Stream(Box::new(StreamSink::open(
-            data_path, info_path, options, abort,
-        )?)))
+        Ok(Self {
+            fnf: (options.format == crate::fnf::SstableFormat::Fnf)
+                .then(|| new_fnf_framer(fnf_codec)),
+            store: DataStore::Stream(Box::new(StreamSink::open(
+                data_path, info_path, options, abort,
+            )?)),
+        })
     }
 
     /// Uncompressed logical length written so far — what partition and row
     /// offsets are measured in (`architecture.md` § `DataSink`), regardless
     /// of whether the underlying bytes end up compressed on disk.
     fn len(&self) -> u64 {
-        match self {
-            Self::Memory(buf) => buf.len() as u64,
-            Self::Stream(s) => s.uncompressed_len,
+        if let Some(framer) = &self.fnf {
+            return framer.logical_len();
+        }
+        match &self.store {
+            DataStore::Memory(buf) => buf.len() as u64,
+            DataStore::Stream(s) => s.uncompressed_len,
         }
     }
 
@@ -497,13 +600,11 @@ impl DataSink {
     }
 
     fn extend_from_slice(&mut self, bytes: &[u8]) -> Result<()> {
-        match self {
-            Self::Memory(buf) => {
-                buf.extend_from_slice(bytes);
-                Ok(())
-            }
-            Self::Stream(s) => s.write_all(bytes),
+        if let Some(framer) = &mut self.fnf {
+            framer.write(bytes)?;
+            return self.flush_fnf(false);
         }
+        self.store.write_all(bytes)
     }
 }
 
@@ -951,6 +1052,8 @@ pub struct WriteOptions {
     /// self-readback once the class of partial-write bugs it guards
     /// against is known-dead. Roundtrip is ~200-500µs for a memtable.
     pub verify_output: bool,
+    /// Data file format. BTI by default; `fnf` is opt-in per table (ADR-022).
+    pub format: crate::fnf::SstableFormat,
 }
 
 impl Default for WriteOptions {
@@ -960,6 +1063,7 @@ impl Default for WriteOptions {
             bloom_fp_chance: 0.01,
             chunk_size: default_compression_chunk_bytes(),
             verify_output: true,
+            format: crate::fnf::SstableFormat::Bti,
         }
     }
 }
@@ -1065,6 +1169,7 @@ struct OpenPartition {
     rows: usize,
     deletion: crate::types::DeletionTime,
     hashes: (i64, i64),
+    token: i64,
 }
 
 /// The order a writer's rows arrive in and its row-index trie is keyed by:
@@ -1147,6 +1252,8 @@ pub struct SSTableWriter {
 impl SSTableWriter {
     /// Create a new SSTableWriter with the given options and serialization header.
     pub fn new(options: WriteOptions, header: SerializationHeader) -> Self {
+        let (options, fnf_codec) = effective_options(options);
+        let data_buf = DataSink::memory(options.format, fnf_codec);
         // Size the bloom filter for a reasonable default; we'll accept up to 10K keys.
         // This is a simplification — production would resize or use a builder pattern.
         let bloom = BloomFilter::new(10_000, options.bloom_fp_chance);
@@ -1155,7 +1262,7 @@ impl SSTableWriter {
             sort_key: Vec::new(),
             options,
             header,
-            data_buf: DataSink::memory(),
+            data_buf,
             row_trie: TrieBuilder::with_sink(ComponentSink::memory()),
             bloom,
             trie_builder: TrieBuilder::with_sink(ComponentSink::memory()),
@@ -1228,6 +1335,7 @@ impl SSTableWriter {
         raw_data_path: PathBuf,
         abort: Arc<dyn AbortSignal>,
     ) -> Result<Self> {
+        let (options, fnf_codec) = effective_options(options);
         let staging_dir = raw_data_path
             .parent()
             .map(Path::to_path_buf)
@@ -1238,6 +1346,7 @@ impl SSTableWriter {
             staging_dir.join("Data.db"),
             staging_dir.join("CompressionInfo.db"),
             &options,
+            fnf_codec,
             abort,
         )?;
         Ok(SSTableWriter {
@@ -1307,6 +1416,7 @@ impl SSTableWriter {
             rows: 0,
             deletion,
             hashes: key.filter_hash(),
+            token: key.token.0,
         });
         self.data_buf
             .extend_from_slice(&(self.stream_key.len() as u16).to_be_bytes())?;
@@ -1386,6 +1496,7 @@ impl SSTableWriter {
             .ok_or_else(|| ferrosa_common::Error::InvalidData("no open partition".into()))?;
         self.stream_failed = true;
         self.data_buf.push(END_OF_PARTITION)?;
+        self.data_buf.end_partition(state.token)?;
         let mut index_pos = !(state.data_pos as i64);
         if state.rows > 0 && !self.header.clustering_types.is_empty() {
             let root = self.row_trie.finish_trie()?;
@@ -1572,8 +1683,8 @@ impl SSTableWriter {
         // reproduce every other combination byte-exactly, and a silently
         // unsupported combination here would be exactly the kind of gap the
         // fail-loud standing order exists to catch.
-        let (data, compression_info, digest, crc) = match self.data_buf {
-            DataSink::Memory(data_buf) => {
+        let (data, compression_info, digest, crc) = match self.data_buf.into_store()? {
+            DataStore::Memory(data_buf) => {
                 let (data, compression_info) = Self::build_data_db(data_buf, &self.options)?;
                 let digest = checksum::format_digest(checksum::digest_bytes(&data));
                 let crc = if has_compression {
@@ -1583,7 +1694,7 @@ impl SSTableWriter {
                 };
                 (data, compression_info, digest, crc)
             }
-            DataSink::Stream(stream) => {
+            DataStore::Stream(stream) => {
                 let artifacts = stream.finish(true)?;
                 let data = std::fs::read(&artifacts.data_path)?;
                 if let Err(e) = std::fs::remove_file(&artifacts.data_path) {
@@ -1675,7 +1786,7 @@ impl SSTableWriter {
         self,
         staging_dir: impl AsRef<Path>,
     ) -> Result<SSTableOutputFiles> {
-        if !matches!(&self.data_buf, DataSink::Stream(_)) {
+        if !self.data_buf.is_stream() {
             return Err(ferrosa_common::Error::InvalidData(
                 "deferred-sync SSTable finish requires a file-backed writer".into(),
             ));
@@ -1749,9 +1860,11 @@ impl SSTableWriter {
         // (`StreamFinish`/`CompressionInfoFinish`), never a post-hoc
         // `fs::metadata` guess. `DataSink::Memory` has no such producer-side
         // length yet, so it still stats the file it just finished writing.
-        let (compression_info, compression_info_len, digest, crc_db, data_len) = match self.data_buf
+        let (compression_info, compression_info_len, digest, crc_db, data_len) = match self
+            .data_buf
+            .into_store()?
         {
-            DataSink::Memory(data_buf) => {
+            DataStore::Memory(data_buf) => {
                 let artifacts = Self::build_data_db_to_file(data_buf, &self.options, &data_path)?;
                 let compression_info_len = if let Some(info) = artifacts.compression_info.as_ref() {
                     pump_component_with_sync(&compression_info_path, info, sync_components)?
@@ -1769,7 +1882,7 @@ impl SSTableWriter {
                     data_len,
                 )
             }
-            DataSink::Stream(stream) => {
+            DataStore::Stream(stream) => {
                 let artifacts = stream.finish(sync_components)?;
                 debug_assert_eq!(
                     artifacts.data_path, data_path,
@@ -2138,6 +2251,7 @@ impl SSTableWriter {
 
         // END_OF_PARTITION marker
         self.data_buf.push(END_OF_PARTITION)?;
+        self.data_buf.end_partition(partition.key.token.0)?;
 
         if build_row_index {
             let root_pos = self.row_trie.finish_trie()?;
@@ -3468,6 +3582,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let timestamp = 1_000_042i64;
@@ -3528,6 +3643,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         // 100KB value — larger than a typical SSTable chunk.
@@ -3590,6 +3706,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let timestamp = 1_000_042i64;
@@ -3737,6 +3854,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
         let ts = 1_000_042i64;
 
@@ -3865,6 +3983,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         // Create partitions and sort by token order
@@ -3922,6 +4041,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let mut partitions: Vec<Partition> = (0..2000u64)
@@ -3971,6 +4091,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let mut p1 = make_partition(b"p1", &[0, 0, 0, 1], b"v1", 1);
@@ -4021,6 +4142,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let timestamp = 1_000_100i64;
@@ -4164,6 +4286,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 4096,
             verify_output: true,
+            format: Default::default(),
         };
         let partition = make_partition(
             b"compressed-checksum",
@@ -4201,6 +4324,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size,
             verify_output: true,
+            format: Default::default(),
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -4245,6 +4369,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
         let partition = make_wide_partition(b"wide-index", ROW_INDEX_MIN_ROWS);
         let key = partition.key.clone();
@@ -4286,6 +4411,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 64, // Small chunks to test chunking
             verify_output: true,
+            format: Default::default(),
         };
 
         // Create enough data to span multiple chunks
@@ -4358,6 +4484,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 64,
             verify_output: true,
+            format: Default::default(),
         };
 
         let mut partitions: Vec<Partition> = (0..20)
@@ -4391,6 +4518,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let row_ts = 1_000_100i64;
@@ -4444,6 +4572,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let row_ts = 1_000_050i64;
@@ -4500,6 +4629,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let timestamp = 1_000_042i64;
@@ -4561,6 +4691,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let timestamp = 1_000_100i64;
@@ -4639,6 +4770,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let dk1 = DecoratedKey::new(PartitionKey::from(b"pk1".as_slice()));
@@ -4775,6 +4907,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
         let partition = Partition {
             key: DecoratedKey::new(PartitionKey::from(b"pk1".as_slice())),
@@ -4844,6 +4977,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
         let partition = Partition {
             key: DecoratedKey::new(PartitionKey::from(b"pk2".as_slice())),
@@ -4925,6 +5059,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
         let mut writer = SSTableWriter::new(options, header);
         // This MUST panic — writing a row with deletion ts < header min
@@ -4968,6 +5103,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let timestamp = 1_000_100i64;
@@ -5045,6 +5181,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let timestamp = 1_000_042i64;
@@ -5112,6 +5249,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         let ts = 1_000_042i64;
@@ -5197,6 +5335,7 @@ mod tests {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         };
 
         // Composite PK encoding: [u16 len][bytes][0x00] per component.

@@ -32,6 +32,7 @@ pub(crate) mod eviction_plan;
 pub mod external_sort;
 pub mod flush;
 pub(crate) mod flush_executor;
+pub mod fnf_gate;
 pub mod fulltext_observability;
 pub mod fulltext_scratch;
 pub(crate) mod generation_guard;

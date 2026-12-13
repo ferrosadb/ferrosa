@@ -407,3 +407,17 @@ or changing the compaction concurrency/throughput policy.
 ## Now
 
 - Validate scored full-text search end-to-end: engine, CQL projection, cluster merge, and memory RRF consumption.
+
+## Data file format per table (2026-12-12)
+
+Done: a table's new SSTables are written as `bti` or `fnf` from the table's
+`sstable_format` extension, else the node default `FERROSA_SSTABLE_FORMAT`.
+The whole storage suite passes with `FERROSA_SSTABLE_FORMAT=fnf`, and real
+node processes (single node with a local object store, single node with an
+`fnf` default, and three nodes at replication factor three with the table
+option and with the default) pass `ferrosa/tests/fnf_end_to_end_process.rs`.
+The node default is behind the cluster feature gate (`fnf_gate`). Not yet run
+with `fnf`: a real S3-compatible store, a node bootstrapping into a cluster
+that holds `fnf` files, repair, snapshots and PITR restore, the remote index
+builder (t_339e6c0f). Readers outside the cluster are not gated
+(t_ac228e4d).

@@ -562,6 +562,33 @@ passed `params: None` and every `ALTER ... WITH` was acknowledged as a no-op
 (t_970e689b). `CREATE TABLE` still ignores unknown options and bad values
 (t_3505b66b).
 
+### `sstable_format` table option (2026-12-12)
+
+`CREATE TABLE ... WITH sstable_format = 'fnf'` and `ALTER TABLE ks.t WITH
+sstable_format = 'fnf'` select the data file format of the table's new
+SSTables: `'bti'` (the default) or `'fnf'` (ADR-022, a preview). The value is
+stored under the `sstable_format` table extension, where the storage engine
+reads it; it is not a `TableParams` field. Any other value is InvalidRequest
+naming the option, in `CREATE` as well as `ALTER`, and changes nothing. A
+table that names no format carries no extension and follows the node's
+default (`[storage] sstable_format`, BTI unless set). Existing SSTables are
+not rewritten; compaction writes the format the table names when it runs.
+
+`'fnf'` is behind a cluster feature gate: the statement is InvalidRequest
+unless every other node of the cluster has advertised the internode handshake
+capability `CAP_FNF_READ`. A node this one has not heard from counts as one
+that does not read `fnf`, and the error names each such node. `'bti'` is
+never gated, and a node with no peers passes.
+
+The node default (`[storage] sstable_format = "fnf"`) is a setting, so no
+statement checks it. `fnf_gate::spawn_node_default_watcher` asks the same
+question every two seconds and reports the answer to the storage engine
+(`ferrosa_storage::fnf_gate`), which writes BTI for tables that name no
+format while the answer is no. Each change is logged.
+
+Tests: `tests/fnf_cluster_gate.rs` runs both over real internode handshakes,
+with a peer standing in for a build that does not read `fnf`.
+
 ### jsonb DDL is standalone-only for now (T-300)
 
 `CREATE TABLE`, `ALTER TABLE ADD`, `CREATE TYPE` and `ALTER TYPE ADD` that

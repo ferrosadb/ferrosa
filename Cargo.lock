@@ -2865,6 +2865,7 @@ name = "ferrosa-sstable"
 version = "0.40.8"
 dependencies = [
  "arc-swap",
+ "crc32c",
  "crc32fast",
  "criterion",
  "crossbeam-channel",
@@ -2879,6 +2880,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tracing",
+ "uuid",
  "zstd",
 ]
 

@@ -26,6 +26,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 mod compaction_scan;
+mod fnf_source;
 pub mod verification;
 
 const DEFAULT_DECOMPRESSED_CHUNK_CACHE_ENTRIES: usize = 128;
@@ -1043,6 +1044,8 @@ enum ReadSource<'a, R: ReadAt> {
     Compressed(ChunkedCompressedData<'a, R>),
     Verified(ChunkedUncompressedData<'a, R>),
     Raw(FixedLengthRead<'a, R>),
+    /// An `fnf` data file, read as the partition stream its frames hold.
+    Fnf(fnf_source::FnfData<'a, R>),
 }
 
 impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
@@ -1053,6 +1056,7 @@ impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
             Self::Compressed(d) => d.read_exact_slice(scratch, offset),
             Self::Verified(d) => d.read_exact_slice(scratch, offset),
             Self::Raw(d) => d.read_exact_slice(scratch, offset),
+            Self::Fnf(d) => d.read_exact_slice(scratch, offset),
         }
     }
 
@@ -1063,6 +1067,7 @@ impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
             Self::Compressed(d) => d.validate_range(offset, len),
             Self::Verified(d) => d.validate_range(offset, len),
             Self::Raw(d) => d.validate_range(offset, len),
+            Self::Fnf(d) => d.validate_range(offset, len),
         }
     }
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
@@ -1072,6 +1077,7 @@ impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
             Self::Compressed(d) => d.read_at(buf, offset),
             Self::Verified(d) => d.read_at(buf, offset),
             Self::Raw(d) => d.read_at(buf, offset),
+            Self::Fnf(d) => d.read_at(buf, offset),
         }
     }
 
@@ -1082,6 +1088,7 @@ impl<R: ReadAt> ReadAt for ReadSource<'_, R> {
             Self::Compressed(d) => d.len(),
             Self::Verified(d) => d.len(),
             Self::Raw(d) => d.len(),
+            Self::Fnf(d) => d.len(),
         }
     }
 }
@@ -1215,6 +1222,9 @@ pub struct SSTableReader<R: ReadAt> {
     /// What the writer of this file recorded about the write times in it, if
     /// it recorded them. See [`Self::write_time_bounds`].
     write_time_bounds: Option<crate::statistics::WriteTimeBounds>,
+    /// Set when Data.db is an `fnf` file. `data_len` is then the length of
+    /// the partition stream its frames hold, not of the file.
+    fnf: Option<fnf_source::FnfFile>,
 }
 
 impl<R: ReadAt> SSTableReader<R> {
@@ -1247,6 +1257,7 @@ impl<R: ReadAt> SSTableReader<R> {
             clustering_cmp: self.clustering_cmp,
             stored_order: self.stored_order,
             write_time_bounds: self.write_time_bounds,
+            fnf: self.fnf,
         })
     }
 
@@ -1255,7 +1266,12 @@ impl<R: ReadAt> SSTableReader<R> {
     /// Parses the bloom filter, compression info, and statistics from their
     /// in-memory byte buffers, and opens the partition index from its reader.
     pub fn open(components: SSTableComponents<R>) -> Result<Self> {
-        let data_len = components.data.len()?;
+        // Measured once: an immutable generation's extent does not change.
+        let physical_len = components.data.len()?;
+        let fnf = Self::open_fnf(&components, physical_len)?;
+        let data_len = fnf
+            .as_ref()
+            .map_or(physical_len, |file| file.directory.logical_len());
         let bloom_filter = BloomFilter::read(&components.filter)?;
 
         let compression_info = match components.compression_info {
@@ -1315,7 +1331,55 @@ impl<R: ReadAt> SSTableReader<R> {
             clustering_cmp,
             stored_order,
             write_time_bounds,
+            fnf,
         })
+    }
+
+    /// Sniffs Data.db and, when it is an `fnf` file, opens its slot directory.
+    /// `None` for a BTI file. `physical_len` is the stored length of Data.db.
+    fn open_fnf(
+        components: &SSTableComponents<R>,
+        physical_len: u64,
+    ) -> Result<Option<fnf_source::FnfFile>> {
+        let mut magic = [0u8; 8];
+        if physical_len < magic.len() as u64 {
+            return Ok(None);
+        }
+        components.data.read_exact_at(&mut magic, 0)?;
+        if crate::fnf::sniff_format(&magic) != crate::fnf::SstableFormat::Fnf {
+            return Ok(None);
+        }
+        if components.compression_info.is_some() {
+            return Err(ferrosa_common::Error::InvalidFormat(
+                "an fnf Data.db cannot have a CompressionInfo.db".into(),
+            ));
+        }
+        let opened = crate::fnf::directory::Directory::open_sized(&components.data, physical_len)?;
+        // A published file always ends in a directory and a footer. One that
+        // does not was cut or damaged: it is refused here, so the engine
+        // excludes it and re-fetches it, as it does a cut BTI file. Walking
+        // the frames (`Directory::rebuild`) is for a salvage tool, not for
+        // serving reads.
+        if opened.state != crate::fnf::scan::FileState::Complete {
+            return Err(ferrosa_common::Error::InvalidFormat(format!(
+                "fnf Data.db has no valid footer and slot directory ({:?}): the file was cut or damaged",
+                opened.state
+            )));
+        }
+        let codec =
+            crate::fnf::pack::FrameCodec::from_flags(opened.header.flags).ok_or_else(|| {
+                ferrosa_common::Error::InvalidFormat("fnf header names an unknown codec".into())
+            })?;
+        Ok(Some(fnf_source::FnfFile {
+            directory: opened.directory,
+            codec,
+            physical_len,
+        }))
+    }
+
+    /// Whether Data.db is an `fnf` file.
+    pub fn is_fnf(&self) -> bool {
+        self.fnf.is_some()
     }
 
     /// What this file's writer recorded about the write times it stored: an
@@ -1357,6 +1421,11 @@ impl<R: ReadAt> SSTableReader<R> {
     /// Errors if the table is compressed (no `CRC.db` should exist) or if
     /// the parsed chunk table doesn't match Data.db's length.
     pub fn load_crc_table(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.fnf.is_some() {
+            // Every fnf frame carries its own CRC32C, checked on each read.
+            // CRC.db covers the stored file in fixed chunks and is not used.
+            return Ok(());
+        }
         if self.compression_info.is_some() {
             return Err(ferrosa_common::Error::InvalidData(
                 "CRC.db does not apply to a compressed SSTable".into(),
@@ -1472,11 +1541,22 @@ impl<R: ReadAt> SSTableReader<R> {
             ReadSource::Raw(_) | ReadSource::Scan(_) | ReadSource::Compaction(_) => {
                 WarmReport::skipped(WarmOutcome::NotCacheable)
             }
+            // An `fnf` slot is cached as a chunk is.
+            ReadSource::Fnf(_) => match (&self.fnf, &self.decompressed_chunks.resident) {
+                (Some(file), Some(cache)) => cache.warm(
+                    &fnf_source::FnfSlots {
+                        data: &self.data,
+                        file,
+                    },
+                    config,
+                ),
+                _ => WarmReport::skipped(WarmOutcome::NotCacheable),
+            },
         }
     }
 
     fn resident_handle(&self) -> Option<&crate::resident_cache::chunks::CacheHandle> {
-        if self.compression_info.is_some() {
+        if self.compression_info.is_some() || self.fnf.is_some() {
             self.decompressed_chunks.resident.as_ref()
         } else if self.crc_table.is_some() {
             self.verified_uncompressed_chunks.resident.as_ref()
@@ -1486,6 +1566,9 @@ impl<R: ReadAt> SSTableReader<R> {
     }
 
     fn data_chunk_count(&self) -> usize {
+        if let Some(file) = &self.fnf {
+            return file.directory.slots();
+        }
         if let Some(ci) = &self.compression_info {
             ci.chunk_offsets.len()
         } else if let Some(table) = &self.crc_table {
@@ -1525,6 +1608,13 @@ impl<R: ReadAt> SSTableReader<R> {
         data: &'a T,
         pin_first_chunk: bool,
     ) -> Result<ReadSource<'a, T>> {
+        if let Some(file) = &self.fnf {
+            return Ok(ReadSource::Fnf(fnf_source::FnfData::new(
+                data,
+                file,
+                Some(&self.decompressed_chunks),
+            )));
+        }
         if let Some(ref ci) = self.compression_info {
             Ok(ReadSource::Compressed(
                 ChunkedCompressedData::with_length(
@@ -2141,6 +2231,15 @@ impl<R: ReadAt> SSTableReader<R> {
     /// Sequential, task-owned scan buffers bypass the shared chunk caches.
     /// The cursor is deliberately not Sync; each worker owns its decode state.
     pub fn scan_iter(&self) -> Result<PartitionIter<'_, R>> {
+        if let Some(file) = &self.fnf {
+            return Ok(PartitionIter {
+                sst: self,
+                pos: 0,
+                resorted: None,
+                stored_order: false,
+                source: ReadSource::Fnf(fnf_source::FnfData::new(&self.data, file, None)),
+            });
+        }
         let file_len = self.data_len;
         if let Some(crc) = &self.crc_table {
             if crc.expected_chunk_count(file_len) != crc.crcs.len() as u64 {
@@ -3212,6 +3311,7 @@ mod tests {
                 chunk_size,
                 verify_output: false,
                 bloom_fp_chance: 0.01,
+                format: Default::default(),
             },
             test_header(),
         );
@@ -4187,6 +4287,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 512,
                 verify_output: false,
+                format: Default::default(),
             },
             test_header(),
         );
@@ -4240,6 +4341,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 65_536,
                 verify_output: false,
+                format: Default::default(),
             },
             test_header(),
         );
@@ -4460,6 +4562,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 512,
                 verify_output: false,
+                format: Default::default(),
             },
             test_header(),
         );
@@ -4857,6 +4960,7 @@ mod tests {
                     bloom_fp_chance: 0.01,
                     chunk_size: 512,
                     verify_output: false,
+                    format: Default::default(),
                 },
                 header,
             );
@@ -4958,6 +5062,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 65_536,
                 verify_output: true,
+                format: Default::default(),
             },
             header,
         );
@@ -5043,6 +5148,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 512,
                 verify_output: false,
+                format: Default::default(),
             },
             header,
         );
@@ -5124,6 +5230,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 65_536,
                 verify_output: true,
+                format: Default::default(),
             },
             header,
         );
@@ -6056,6 +6163,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 65_536,
                 verify_output: true,
+                format: Default::default(),
             },
             test_header(),
         );
@@ -6205,6 +6313,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size,
                 verify_output: true,
+                format: Default::default(),
             },
             header,
         );
@@ -6349,6 +6458,7 @@ mod tests {
                 bloom_fp_chance: 0.01,
                 chunk_size: 4096,
                 verify_output: true,
+                format: Default::default(),
             },
             header,
         );

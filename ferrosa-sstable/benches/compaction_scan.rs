@@ -58,6 +58,7 @@ fn bench(c: &mut Criterion) {
             chunk_size: 16 * 1024,
             bloom_fp_chance: 0.01,
             verify_output: true,
+            format: Default::default(),
         },
         header,
     );

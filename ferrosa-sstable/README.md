@@ -33,6 +33,10 @@ resolution beyond the serialization header, or cluster routing.
   resident chunks reads only that chunk. `compaction_scan_iter_counted` adds
   what the cursor read to a `CompactionInputCounters`: stored bytes taken from
   memory, stored bytes loaded cold, and the cold source's fetches by cause.
+  An `fnf` input goes through the same cursor with its directory's slots as
+  the units (before 2026-12-13 it fell back to `scan_iter`, which re-read
+  resident slots and bypassed the read-ahead window); each cold slot is
+  verified frame by frame, chain included, as it decodes.
 
 - **Stored-checksum verifier** (`stored_checksums`) — `StoredChecksumVerifier`
   checks a `Data.db`'s chunk CRC32s and `Digest.crc32` as its bytes stream
@@ -899,3 +903,91 @@ are logical chunk observations, not physical device reads or compressed bytes.
 ## Index buffer and mapping ceilings
 
 `FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES` (default 16 MiB; TOML `[storage] index_buffer_max_bytes`) is the largest index component loaded once into a shared heap buffer. `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES` (default half of effective memory; TOML `[storage] index_mmap_max_bytes`) is the largest served from a whole-file map. A value that is set but not a whole number of bytes is an error naming the variable: `io::validate_index_env` reports it at startup and an index open returns it as `InvalidData`. It is never replaced by the default.
+
+## `fnf` data files (2026-12-12)
+
+`src/fnf/` is version 1 of the Ferrosa native format proposed in ADR-022
+(`specs/decisions/022-ferrosa-native-sstable-format.md`). **It is a preview.**
+`SSTableWriter` writes it when `WriteOptions.format` is `SstableFormat::Fnf`,
+and `SSTableReader::open` reads it, telling the two formats apart by the first
+eight bytes of `Data.db`. BTI is the default; nothing changes for a table that
+does not select `fnf`.
+
+How version 1 works:
+
+- A frame body holds the bytes of a partition **in the BTI encoding**. The
+  frames of a file, with their heads removed, are exactly the bytes an
+  uncompressed BTI `Data.db` would hold. So `Partitions.db`, `Rows.db`,
+  `Filter.db` and `Statistics.db` are byte-identical to those of an
+  uncompressed BTI table, and every position in them means the same thing.
+- A partition is a chain of frames of at most 32 KiB of body each. Each frame
+  carries a CRC32C, checked on every read.
+- A slot directory after the last frame maps a position in the partition
+  stream to a frame: one 16-byte entry per slot, a slot being at least 32 KiB
+  of stream starting at a frame boundary. A point read fetches and verifies
+  one slot.
+- A file whose footer or directory is missing or damaged is **refused by the
+  reader**, so the engine excludes it and re-fetches it as it does a cut BTI
+  file. `Directory::open` and `Directory::rebuild` can still walk its frames
+  and report the whole partitions before the first frame that does not
+  verify; that is for a salvage tool, which is not built.
+
+What it shares with BTI, so a table can be swapped between the two:
+
+- **Compression.** The table's codec (LZ4, Zstd, none) is applied to each
+  frame body (`fnf::pack`). The header names the codec; a frame that does not
+  shrink is stored as written. There is no `CompressionInfo.db`.
+- **Caching.** A decoded slot is cached as a decompressed BTI chunk is: in the
+  process-wide resident cache, warmed before the file serves reads, so a warm
+  point read completes on the storage engine's inline path.
+- **Every read path.** Point reads, partition iteration, scans, the
+  compaction scan, digest and integrity verification.
+
+Limits of version 1:
+
+- **`CRC.db` is written but not used** for reads; the frames' own CRC32C is.
+  `Digest.crc32` covers the stored file as for BTI.
+- **`verify_integrity` reads the file twice** (digest pass, decode pass).
+- A damaged frame fails the reads of its own slot only; a scan stops there.
+- An `fnf` file is not byte-reproducible: its header carries a random file id.
+- The record body of ADR-022, the in-file index, ranged-read chunk
+  directory, encryption and integrity evidence are not built.
+
+What exists:
+
+| Module | What it does |
+|---|---|
+| `fnf::header` | 48-byte file header: magic, version, generation, partition-count hint, random 16-byte file id, CRC32C. |
+| `fnf::footer` | 64-byte file footer: partition count, token range, data and index checksums, index location, CRC32C. |
+| `fnf::frame` | One frame: sync word, length, CRC32C, kind, flags, chain position, back-pointer to the chain's head, opaque body. |
+| `fnf::chain` | `ChainWriter` frames a partition as a chain of bounded frames; `reassemble` refuses a chain with a gap, no last frame, or no head. `ChainState::advance` is the same check one frame at a time, for a reader that starts mid-file. |
+| `fnf::scan` | `Scanner` walks a data region with no index and yields whole partitions, damaged regions and an unfinished tail; `state_of` decides `Complete`, `Recoverable` or `Torn`. |
+| `fnf::sniff_format` | Tells `fnf` from BTI by the header magic. |
+| `fnf::framer` | `Framer` turns the partition stream into frames, then writes the slot directory and the footer. Full bodies wait in a batch of `FERROSA_SSTABLE_COMPRESSION_BATCH_CHUNKS` (the BTI chunk batch size); a full batch is compressed in parallel on the shared SSTable compression pool, then framed in the order written, so the file is byte for byte what one frame at a time produces. Memory is bounded by the batch. |
+| `fnf::pack` | `FrameCodec` (the codec a header names) and `Packer`: compresses a frame body into a buffer of its own (`pack_owned`, callable from many threads), decompresses one into a bounded buffer. |
+| `fnf::directory` | `Directory` maps stream positions to frames, reads and verifies one slot, opens a file (`Complete`) or rebuilds from its frames (`Recoverable`). Each entry (format `FRSSTD02`, 28 bytes) records the chain state at its slot's first frame; a slot is served only if its frames walk the chain from that state to the next slot's, so a frame with a valid CRC32C but a wrong position, back-pointer or LAST flag is refused, inside a slot and across a slot boundary. A rebuild stops at the first broken chain, and costs the same per partition however large the file is: it records where the last whole partition ended and cuts the directory back once at the end. |
+| `reader::fnf_source` | Presents an `fnf` file to the BTI decoder as the partition stream. |
+
+Rules the code holds:
+
+- No frame, header or footer is returned before its CRC32C passes.
+- A frame's length is bounded by a limit the reader supplies, before any byte
+  past the 12-byte prefix is read. A length from the file never sizes a read.
+- After a frame that does not verify, the scan resumes only where two
+  consecutive frames verify. A lone frame after damage, including the last
+  frame of a file, is not trusted.
+- A partition with a frame missing is reported as damage. It is never returned
+  as a shorter partition.
+
+All integers are little-endian. The format version is 1 and may change.
+
+Tests: `tests/fnf_framing.rs` (33 tests, two of them properties) for the
+framing layer; each names the ADR-022 property or the Lean theorem it checks
+(`specs/lean4/Ferrosa/Storage/Format.lean`, `ObjectFormat.lean`).
+`tests/fnf_table.rs` (19 tests, three of them properties) for whole tables:
+the oracle is the BTI writer with compression off, which must produce the
+same index components and the same partitions for any generated table, in
+memory and file-backed; plus damage, missing-footer and cut-file cases.
+
+New dependency: `crc32c` (CRC32C, Castagnoli). BTI keeps CRC32 through
+`crc32fast`, which is what Cassandra writes.

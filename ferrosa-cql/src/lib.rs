@@ -26,6 +26,7 @@ pub mod connection;
 pub mod duration;
 pub mod error;
 pub mod event;
+pub mod fnf_gate;
 pub mod frame;
 mod hex;
 pub mod lexer;

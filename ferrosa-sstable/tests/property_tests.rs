@@ -137,6 +137,7 @@ mod cell_roundtrip {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         }
     }
 
@@ -445,6 +446,7 @@ mod reader_fuzz {
                 bloom_fp_chance: 0.01,
                 chunk_size: 65536,
                 verify_output: true,
+                format: Default::default(),
             };
 
             let partition = Partition {
@@ -507,6 +509,7 @@ mod reader_fuzz {
                 bloom_fp_chance: 0.01,
                 chunk_size: 65536,
                 verify_output: true,
+                format: Default::default(),
             };
 
             let partition = Partition {

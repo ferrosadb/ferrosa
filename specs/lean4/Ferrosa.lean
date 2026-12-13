@@ -51,6 +51,7 @@ import Ferrosa.Cql.RequestAccounting
 import Ferrosa.Storage.Recovery
 import Ferrosa.Storage.Tombstone
 import Ferrosa.Storage.Format
+import Ferrosa.Storage.ObjectFormat
 import Ferrosa.Storage.EvictionMarker
 import Ferrosa.Sql.Semantics
 import Ferrosa.Sql.Expr

@@ -12993,12 +12993,72 @@ async fn route_drop_keyspace(
 
 // ── DDL: Table ───────────────────────────────────────────────────────────
 
+/// Why `peers` do not all read `fnf` files, or `None` when they do. Each peer
+/// is its host id and the capability bits it last advertised (`None` when no
+/// handshake with it has been seen). Unknown is not "reads `fnf`".
+fn fnf_unreadable_by(peers: &[(uuid::Uuid, Option<u32>)]) -> Option<String> {
+    let missing: Vec<String> = peers
+        .iter()
+        .filter(|(_, caps)| !caps.is_some_and(|c| c & ferrosa_net::handshake::CAP_FNF_READ != 0))
+        .map(|(host_id, caps)| match caps {
+            Some(_) => format!("{host_id} (its build does not read fnf)"),
+            None => format!("{host_id} (not connected, so its build is unknown)"),
+        })
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "sstable_format = 'fnf' needs every node of the cluster to run a build that reads fnf \
+         files; these do not: {}",
+        missing.join(", ")
+    ))
+}
+
+/// The cluster feature gate of ADR-022: a table takes `sstable_format = 'fnf'`
+/// only when every other node advertises `CAP_FNF_READ`. BTI needs no gate.
+/// A node with no peers (standalone) passes.
+async fn require_every_node_reads(
+    state: &SharedState,
+    format: ferrosa_sstable::fnf::SstableFormat,
+) -> Result<(), CqlError> {
+    if format != ferrosa_sstable::fnf::SstableFormat::Fnf {
+        return Ok(());
+    }
+    match fnf_unreadable_nodes(state).await {
+        None => Ok(()),
+        Some(why) => Err(CqlError::Invalid(why)),
+    }
+}
+
+/// Why the other nodes of this node's cluster do not all read `fnf` files, or
+/// `None` when they do. A node with no peers (standalone) has none to wait
+/// for.
+pub async fn fnf_unreadable_nodes(state: &SharedState) -> Option<String> {
+    use ferrosa_schema::system::peers::ClusterState as _;
+    let peers = state.cluster_state.load().peers();
+    let mut seen = Vec::with_capacity(peers.len());
+    for peer in &peers {
+        let caps = match &state.peer_manager {
+            Some(manager) => manager.peer_capabilities(peer.host_id).await,
+            None => None,
+        };
+        seen.push((peer.host_id, caps));
+    }
+    fnf_unreadable_by(&seen)
+}
+
 async fn route_create_table(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: CreateTableStatement,
 ) -> Result<BytesMut, CqlError> {
     let ks = resolve_keyspace(&s.keyspace, ctx.current_keyspace)?;
+    // Parsed before anything is built, so a bad value changes nothing.
+    let sstable_format = crate::table_options::sstable_format_option(&s.table_options)?;
+    if let Some(format) = sstable_format {
+        require_every_node_reads(state, format).await?;
+    }
 
     // Permission check (M8)
     state.schema.check_permission(
@@ -13081,11 +13141,22 @@ async fn route_create_table(
             .collect(),
         params: parse_table_params(&s.table_options),
         flags: HashSet::new(),
-        extensions: s
-            .extensions
-            .as_ref()
-            .map(|pairs| pairs.iter().cloned().collect())
-            .unwrap_or_default(),
+        extensions: {
+            let mut extensions: HashMap<String, String> = s
+                .extensions
+                .as_ref()
+                .map(|pairs| pairs.iter().cloned().collect())
+                .unwrap_or_default();
+            // `WITH sstable_format = 'fnf'` is stored as a table extension,
+            // where the storage engine reads it (ADR-022).
+            if let Some(format) = sstable_format {
+                extensions.insert(
+                    ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
+                    format.name().to_string(),
+                );
+            }
+            extensions
+        },
         is_system: false,
     };
 
@@ -13508,10 +13579,18 @@ async fn route_alter_table(
     // must carry the CURRENT params with the patch merged on.
     let option_patch = crate::table_options::TableOptionPatch::parse(&s.table_options)?;
 
-    let extensions: Option<HashMap<String, String>> =
+    let mut extensions: Option<HashMap<String, String>> =
         s.extensions.map(|pairs| pairs.into_iter().collect());
     if let Some(extensions) = &extensions {
         refuse_server_only_extensions(extensions)?;
+    }
+    // `WITH sstable_format = '...'` is stored as a table extension.
+    if let Some(format) = option_patch.sstable_format() {
+        require_every_node_reads(state, format).await?;
+        extensions.get_or_insert_with(HashMap::new).insert(
+            ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
+            format.name().to_string(),
+        );
     }
 
     let mut updates = TableUpdates {
@@ -25129,6 +25208,192 @@ mod tests {
         let ctx = alter_options_ctx(&auth);
         let stmt = crate::parser::parse(cql)?;
         route(state, &ctx, stmt).await.map(|_| ())
+    }
+
+    /// The `sstable_format` extension of `ks.<table>` as the schema registry
+    /// and the storage engine each hold it.
+    fn sstable_format_of(state: &SharedState, table: &str) -> (Option<String>, Option<String>) {
+        let key = ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION;
+        let registry = state
+            .schema
+            .snapshot()
+            .tables
+            .get(&("ks".to_string(), table.to_string()))
+            .expect("table exists")
+            .extensions
+            .get(key)
+            .cloned();
+        let engine = state
+            .engine
+            .table_schema(&ferrosa_storage::TableId::new("ks", table))
+            .expect("table registered with the engine")
+            .extensions
+            .get(key)
+            .cloned();
+        (registry, engine)
+    }
+
+    /// `CREATE TABLE ... WITH sstable_format` and `ALTER TABLE ... WITH
+    /// sstable_format` reach the storage engine, which is what picks the
+    /// format of the next data file; a table that names none carries none.
+    #[tokio::test]
+    async fn sstable_format_is_set_by_create_and_alter_and_reaches_the_engine() {
+        let (state, _dir) = alter_options_fixture().await;
+        assert_eq!(
+            sstable_format_of(&state, "t"),
+            (None, None),
+            "a table that names no format carries none: BTI stays the default"
+        );
+
+        run_alter(
+            &state,
+            "CREATE TABLE ks.native (k int PRIMARY KEY, v text) WITH sstable_format = 'fnf'",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sstable_format_of(&state, "native"),
+            (Some("fnf".to_string()), Some("fnf".to_string()))
+        );
+
+        let before = alter_options_params(&state);
+        run_alter(&state, "ALTER TABLE ks.t WITH sstable_format = 'fnf'")
+            .await
+            .unwrap();
+        assert_eq!(
+            sstable_format_of(&state, "t"),
+            (Some("fnf".to_string()), Some("fnf".to_string()))
+        );
+        assert_eq!(
+            params_json(&alter_options_params(&state)),
+            params_json(&before),
+            "no other option changes"
+        );
+        run_alter(&state, "ALTER TABLE ks.t WITH sstable_format = 'bti'")
+            .await
+            .unwrap();
+        assert_eq!(
+            sstable_format_of(&state, "t"),
+            (Some("bti".to_string()), Some("bti".to_string()))
+        );
+
+        for refused in [
+            "ALTER TABLE ks.t WITH sstable_format = 'parquet'",
+            "CREATE TABLE ks.bad (k int PRIMARY KEY, v text) WITH sstable_format = 'parquet'",
+        ] {
+            let err = run_alter(&state, refused).await.unwrap_err();
+            assert!(
+                matches!(err.kind(), crate::error::CqlErrorKind::Invalid(msg) if msg.contains("sstable_format")),
+                "{refused}: {err:?}"
+            );
+        }
+        assert_eq!(
+            sstable_format_of(&state, "t").0,
+            Some("bti".to_string()),
+            "a refused ALTER changes nothing"
+        );
+        assert!(
+            !state
+                .schema
+                .snapshot()
+                .tables
+                .contains_key(&("ks".to_string(), "bad".to_string())),
+            "a refused CREATE creates nothing"
+        );
+    }
+
+    /// Every `Data.db` under `dir` whose path names `table`.
+    fn data_files_of(dir: &std::path::Path, table: &str) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        // Bounded by the directory tree of one test's temp dir.
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(&next).expect("read_dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.to_string_lossy().ends_with("Data.db")
+                    && path.to_string_lossy().contains(table)
+                {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    /// The cluster feature gate: `fnf` is refused while any other node has not
+    /// advertised that it reads `fnf`, and a node nobody has heard from counts
+    /// as one that does not.
+    #[test]
+    fn fnf_is_refused_until_every_other_node_advertises_it() {
+        use ferrosa_net::handshake::{CAP_FNF_READ, LOCAL_CAPABILITIES};
+        let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        assert_eq!(fnf_unreadable_by(&[]), None, "a node with no peers");
+        assert_eq!(
+            fnf_unreadable_by(&[(a, Some(LOCAL_CAPABILITIES)), (b, Some(CAP_FNF_READ))]),
+            None
+        );
+        let old_build = LOCAL_CAPABILITIES & !CAP_FNF_READ;
+        let why = fnf_unreadable_by(&[(a, Some(LOCAL_CAPABILITIES)), (b, Some(old_build))])
+            .expect("a node on an older build refuses the option");
+        assert!(
+            why.contains(&b.to_string()) && !why.contains(&a.to_string()),
+            "{why}"
+        );
+        let why = fnf_unreadable_by(&[(a, None)]).expect("an unknown node refuses the option");
+        assert!(why.contains("unknown"), "{why}");
+        assert_ne!(
+            LOCAL_CAPABILITIES & CAP_FNF_READ,
+            0,
+            "this build advertises it"
+        );
+    }
+
+    /// From CQL down to the bytes on disk: a table created with
+    /// `sstable_format = 'fnf'` flushes an fnf data file, and a SELECT reads
+    /// the row back out of it.
+    #[tokio::test]
+    async fn a_table_created_as_fnf_writes_fnf_files_and_selects_from_them() {
+        let (state, dir) = alter_options_fixture().await;
+        run_alter(
+            &state,
+            "CREATE TABLE ks.native (k int PRIMARY KEY, v text) WITH sstable_format = 'fnf'",
+        )
+        .await
+        .unwrap();
+        for i in 0..50 {
+            run_alter(
+                &state,
+                &format!("INSERT INTO ks.native (k, v) VALUES ({i}, 'value-{i}-end')"),
+            )
+            .await
+            .unwrap();
+        }
+        let tid = ferrosa_storage::TableId::new("ks", "native");
+        state.engine.flush(&tid).unwrap();
+
+        let files = data_files_of(dir.path(), "native");
+        assert!(!files.is_empty(), "the flush wrote a data file");
+        for file in &files {
+            let bytes = std::fs::read(file).unwrap();
+            assert_eq!(
+                ferrosa_sstable::fnf::sniff_format(&bytes),
+                ferrosa_sstable::fnf::SstableFormat::Fnf,
+                "{} is not an fnf file",
+                file.display()
+            );
+        }
+
+        let auth = dev_auth();
+        let ctx = alter_options_ctx(&auth);
+        let stmt = crate::parser::parse("SELECT v FROM ks.native WHERE k = 7").unwrap();
+        let RouteResult::Result(body) = route(&state, &ctx, stmt).await.unwrap() else {
+            panic!("a SELECT returns a result frame");
+        };
+        let contains = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(b"value-7-end"), "the row for k = 7 is returned");
+        assert!(!contains(b"value-8-end"), "and no other row");
     }
 
     /// The red at the real entry point: ALTER, then read the options back from
