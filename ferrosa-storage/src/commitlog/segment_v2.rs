@@ -187,15 +187,17 @@ pub(crate) fn section_seal_failures_total() -> u64 {
 /// of `u32::MAX` (a segment holds less than 4 GiB of entries).
 const POISONED_SLOT: u64 = u64::MAX;
 
-/// Slot indices kept in a [`SlotWaitFailure`] for the log line.
-const LISTED_SLOTS: usize = 32;
+/// Length of the slot list in one [`SlotWaitFailure`]: how many of the
+/// empty or poisoned slots its ERROR line names. It bounds one field of one
+/// diagnostic value, not a query result; the full number is in `count`.
+const FAILED_SLOT_LIST_LEN: usize = 32;
 
 /// Why a section's slots could not all be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlotWaitFailure {
     /// A writer died between its allocation and its publish.
     pub poisoned: bool,
-    /// Up to [`LISTED_SLOTS`] of the slots that are empty or poisoned.
+    /// Up to [`FAILED_SLOT_LIST_LEN`] of the slots that are empty or poisoned.
     pub slots: Vec<u32>,
     /// How many there are in all.
     pub count: usize,
@@ -270,7 +272,11 @@ impl SlotTable {
         };
         Box::new(SlotWaitFailure {
             poisoned,
-            slots: range.clone().filter(bad).take(LISTED_SLOTS).collect(),
+            slots: range
+                .clone()
+                .filter(bad)
+                .take(FAILED_SLOT_LIST_LEN)
+                .collect(),
             count: range.filter(bad).count(),
             waited: started.elapsed(),
         })
