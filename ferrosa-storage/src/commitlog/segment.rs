@@ -627,10 +627,92 @@ pub struct SyncFaults {
     default_delay_micros: AtomicU64,
     script: Mutex<std::collections::VecDeque<SyncFault>>,
     synced: Mutex<Vec<(u64, u64, u64)>>,
+    hold: Mutex<Option<Arc<SyncHold>>>,
+    /// Device syncs that have started (their write is done).
+    entered: Mutex<u64>,
+    entered_changed: parking_lot::Condvar,
+}
+
+/// A device sync held open by a test: the sync that takes it blocks after
+/// its write until [`release`](Self::release), so a test can order other
+/// work against a sync that is known to be in flight.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+pub struct SyncHold {
+    /// `(entered, released)`.
+    state: Mutex<(bool, bool)>,
+    changed: parking_lot::Condvar,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SyncHold {
+    /// Whether a sync took the hold within `timeout`.
+    pub fn wait_entered(&self, timeout: Duration) -> bool {
+        let mut state = self.state.lock();
+        let deadline = Instant::now() + timeout;
+        // Each wait ends at the deadline at the latest.
+        while !state.0 {
+            if self.changed.wait_until(&mut state, deadline).timed_out() {
+                return state.0;
+            }
+        }
+        true
+    }
+
+    /// Lets the held sync finish. Idempotent.
+    pub fn release(&self) {
+        self.state.lock().1 = true;
+        self.changed.notify_all();
+    }
+
+    fn block(&self) {
+        let mut state = self.state.lock();
+        state.0 = true;
+        self.changed.notify_all();
+        // Bounded by the test, which always releases (see its guard).
+        while !state.1 {
+            self.changed.wait(&mut state);
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl SyncFaults {
+    /// Holds the next flush's device sync open until the returned hold is
+    /// released.
+    pub fn hold_next(&self) -> Arc<SyncHold> {
+        let hold = Arc::new(SyncHold::default());
+        *self.hold.lock() = Some(Arc::clone(&hold));
+        hold
+    }
+
+    fn take_hold(&self) -> Option<Arc<SyncHold>> {
+        self.hold.lock().take()
+    }
+
+    fn note_sync_entered(&self) {
+        *self.entered.lock() += 1;
+        self.entered_changed.notify_all();
+    }
+
+    /// Waits until `n` device syncs have started, for at most `timeout`, and
+    /// returns how many have.
+    pub fn wait_syncs_entered(&self, n: u64, timeout: Duration) -> u64 {
+        let mut entered = self.entered.lock();
+        let deadline = Instant::now() + timeout;
+        // Each wait ends at the deadline at the latest.
+        while *entered < n {
+            if self
+                .entered_changed
+                .wait_until(&mut entered, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+        *entered
+    }
+
     /// Delay every unscripted sync by `delay`.
     pub fn set_delay(&self, delay: Duration) {
         self.default_delay_micros
@@ -1833,7 +1915,7 @@ impl Segment {
             (start, flight.epoch)
         };
         #[cfg(any(test, feature = "test-support"))]
-        let fault = self.sync_faults.next();
+        let (fault, hold) = (self.sync_faults.next(), self.sync_faults.take_hold());
         // The WRITE stays under the flush lock, in claim order, so the file is
         // always a contiguous prefix of the buffer: a reader tailing the open
         // segment, or replay after a crash, never finds a later section on
@@ -1861,6 +1943,10 @@ impl Segment {
             sync_file(&file, self.sync_mode)?;
             #[cfg(any(test, feature = "test-support"))]
             {
+                self.sync_faults.note_sync_entered();
+                if let Some(hold) = &hold {
+                    hold.block();
+                }
                 std::thread::sleep(fault.delay);
                 if fault.fail {
                     return Err(std::io::Error::other("injected commit-log sync failure").into());

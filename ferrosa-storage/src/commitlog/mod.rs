@@ -3683,57 +3683,71 @@ mod tests {
     ///
     /// Measured 2026-12-10: a pair write spent 30-450 ms queued on the
     /// segment's flush lock behind another writer's sync before paying its own
-    /// 25-134 ms sync, so a slow disk doubled every acknowledgment (build host:
-    /// probe p50 30 ms, p99 616 ms against a 300 ms bound). Every sync here takes
-    /// `SYNC` = 200 ms; a background writer keeps a sync in flight at all
-    /// times, and each probe must still be durable within the 300 ms bound.
+    /// 25-134 ms sync, so a slow disk doubled every acknowledgment.
+    ///
+    /// Stated as an ordering, not a latency (t_53fa3ed4: a 300 ms wall-clock
+    /// bound failed on a loaded machine). The background writer's device
+    /// sync is held open, and the probe's own device sync must START while it
+    /// is held. A probe queued behind the in-flight sync could not start its
+    /// own until the release, so the overlap is what keeps an acknowledgment
+    /// at one sync rather than two in series. The probe is acknowledged only
+    /// after the release: acknowledgment follows claim order, so an earlier
+    /// range is durable first. The timeout only detects a deadlock.
     #[test]
     fn a_durable_write_does_not_queue_behind_an_in_flight_sync() {
-        const SYNC: Duration = Duration::from_millis(200);
-        const BOUND: Duration = Duration::from_millis(300);
-        const PROBES: usize = 10;
+        const DEADLOCK: Duration = Duration::from_secs(20);
         let dir = tempfile::tempdir().unwrap();
         let config = CommitLogConfig {
             segment_size: 1024 * 1024,
             ..CommitLogConfig::test_config(dir.path())
         };
         let cl = Arc::new(CommitLog::new(config).unwrap());
-        cl.sync_faults_for_test().set_delay(SYNC);
+        let faults = cl.sync_faults_for_test();
+        let hold = faults.hold_next();
+        // Releases the held sync however the test ends, so no thread is left
+        // blocked in it.
+        struct Release(Arc<segment::SyncHold>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let release = Release(Arc::clone(&hold));
 
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let background = {
-            let (cl, stop) = (Arc::clone(&cl), Arc::clone(&stop));
+            let cl = Arc::clone(&cl);
             std::thread::spawn(move || {
-                let mut writes = 0u64;
-                while !stop.load(Ordering::Acquire) {
-                    cl.append_for_explicit_sync(&simple_mutation()).unwrap();
-                    cl.force_sync().unwrap();
-                    writes += 1;
-                }
-                writes
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                cl.force_sync()
             })
         };
-        std::thread::sleep(SYNC / 2);
-        let mut latencies = Vec::with_capacity(PROBES);
-        for probe in 0..PROBES {
-            // Land each probe at a different point of the in-flight sync.
-            std::thread::sleep(Duration::from_millis(37 * probe as u64 % 190));
-            let started = Instant::now();
-            cl.append_for_explicit_sync(&simple_mutation()).unwrap();
-            cl.force_sync_through(cl.sync_target()).unwrap();
-            latencies.push(started.elapsed());
-        }
-        stop.store(true, Ordering::Release);
-        let writes = background.join().unwrap();
-        latencies.sort();
-        let p50 = latencies[PROBES / 2];
-        let p99 = latencies[PROBES * 99 / 100];
-        eprintln!("probe p50 {p50:?} p99 {p99:?} (sync {SYNC:?}, background writes {writes})");
         assert!(
-            p99 < BOUND,
-            "probe p99 {p99:?} (p50 {p50:?}) exceeds {BOUND:?} with {SYNC:?} syncs: a durable \
-             write waited for another writer's in-flight sync before starting its own"
+            hold.wait_entered(DEADLOCK),
+            "the background writer's sync never started"
         );
+
+        assert_eq!(faults.wait_syncs_entered(1, DEADLOCK), 1);
+
+        let probe = {
+            let cl = Arc::clone(&cl);
+            std::thread::spawn(move || {
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                cl.force_sync_through(cl.sync_target())
+            })
+        };
+        let entered = faults.wait_syncs_entered(2, DEADLOCK);
+        assert!(
+            !background.is_finished(),
+            "the held background sync finished before its release"
+        );
+        assert_eq!(
+            entered, 2,
+            "the probe's device sync did not start while another writer's sync was in \
+             flight: it queued behind that sync instead of overlapping it"
+        );
+        drop(release);
+        background.join().unwrap().unwrap();
+        probe.join().unwrap().unwrap();
         cl.shutdown().unwrap();
     }
 
