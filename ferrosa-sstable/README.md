@@ -956,12 +956,12 @@ What exists:
 | `fnf::header` | 48-byte file header: magic, version, generation, partition-count hint, random 16-byte file id, CRC32C. |
 | `fnf::footer` | 64-byte file footer: partition count, token range, data and index checksums, index location, CRC32C. |
 | `fnf::frame` | One frame: sync word, length, CRC32C, kind, flags, chain position, back-pointer to the chain's head, opaque body. |
-| `fnf::chain` | `ChainWriter` frames a partition as a chain of bounded frames; `reassemble` refuses a chain with a gap, no last frame, or no head. |
+| `fnf::chain` | `ChainWriter` frames a partition as a chain of bounded frames; `reassemble` refuses a chain with a gap, no last frame, or no head. `ChainState::advance` is the same check one frame at a time, for a reader that starts mid-file. |
 | `fnf::scan` | `Scanner` walks a data region with no index and yields whole partitions, damaged regions and an unfinished tail; `state_of` decides `Complete`, `Recoverable` or `Torn`. |
 | `fnf::sniff_format` | Tells `fnf` from BTI by the header magic. |
 | `fnf::framer` | `Framer` turns the partition stream into frames, then writes the slot directory and the footer. Holds one frame body at a time. |
 | `fnf::pack` | `FrameCodec` (the codec a header names) and `Packer`: compresses a frame body, decompresses one into a bounded buffer. |
-| `fnf::directory` | `Directory` maps stream positions to frames, reads and verifies one slot, opens a file (`Complete`) or rebuilds from its frames (`Recoverable`). |
+| `fnf::directory` | `Directory` maps stream positions to frames, reads and verifies one slot, opens a file (`Complete`) or rebuilds from its frames (`Recoverable`). Each entry (format `FRSSTD02`, 28 bytes) records the chain state at its slot's first frame; a slot is served only if its frames walk the chain from that state to the next slot's, so a frame with a valid CRC32C but a wrong position, back-pointer or LAST flag is refused, inside a slot and across a slot boundary. A rebuild stops at the first broken chain. |
 | `reader::fnf_source` | Presents an `fnf` file to the BTI decoder as the partition stream. |
 
 Rules the code holds:

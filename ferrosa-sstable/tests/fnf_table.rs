@@ -17,7 +17,7 @@ use proptest::prelude::*;
 
 use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
 use ferrosa_sstable::compression::Compression;
-use ferrosa_sstable::fnf::directory::Directory;
+use ferrosa_sstable::fnf::directory::{Directory, DIRECTORY_ENTRY_LEN, DIRECTORY_HEAD_LEN};
 use ferrosa_sstable::fnf::footer::FOOTER_LEN;
 use ferrosa_sstable::fnf::framer::{Framer, FramerConfig};
 use ferrosa_sstable::fnf::header::{Header, HEADER_LEN};
@@ -557,7 +557,8 @@ fn a_damaged_stored_directory_is_not_trusted() {
     // Move the file offset in the second entry by one byte. The entry stays
     // in order, so only the directory's checksum can tell.
     let mut damaged = clone_components(&whole);
-    let entry_file_off = opened.directory.frames_end() as usize + 40 + 16 + 8;
+    let entry_file_off =
+        opened.directory.frames_end() as usize + DIRECTORY_HEAD_LEN + DIRECTORY_ENTRY_LEN + 8;
     damaged.data[entry_file_off] = damaged.data[entry_file_off].wrapping_add(1);
     let reopened = Directory::open(&damaged.data).unwrap();
     assert_eq!(
@@ -728,11 +729,12 @@ fn a_directory_that_does_not_describe_a_file_is_refused() {
     assert!(Directory::decode(&wrong_magic).is_err());
     // Swap the second and third entries: the first stays valid, the order does not.
     let mut unordered = good.clone();
-    let (a, b) = (56, 72);
-    let first: Vec<u8> = unordered[a..a + 16].to_vec();
-    let second: Vec<u8> = unordered[b..b + 16].to_vec();
-    unordered[a..a + 16].copy_from_slice(&second);
-    unordered[b..b + 16].copy_from_slice(&first);
+    let e = DIRECTORY_ENTRY_LEN;
+    let (a, b) = (DIRECTORY_HEAD_LEN + e, DIRECTORY_HEAD_LEN + 2 * e);
+    let first: Vec<u8> = unordered[a..a + e].to_vec();
+    let second: Vec<u8> = unordered[b..b + e].to_vec();
+    unordered[a..a + e].copy_from_slice(&second);
+    unordered[b..b + e].copy_from_slice(&first);
     assert!(Directory::decode(&unordered).is_err());
     assert!(Directory::decode(&good[..good.len() - 1]).is_err());
     assert!(Directory::decode(&good[..10]).is_err());
@@ -750,10 +752,11 @@ fn a_slot_pointing_at_the_wrong_frame_is_refused() {
     // Move the start of slot 2 by one stream byte: slot 1 then claims nine
     // bytes and holds eight, slot 2 claims seven and holds eight.
     let mut bytes = opened.directory.encode();
-    let logical_of_slot_2 = bytes[40 + 32..40 + 40].to_vec();
+    let at = DIRECTORY_HEAD_LEN + 2 * DIRECTORY_ENTRY_LEN;
+    let logical_of_slot_2 = bytes[at..at + 8].to_vec();
     let mut bumped = u64::from_le_bytes(logical_of_slot_2.try_into().unwrap());
     bumped += 1;
-    bytes[40 + 32..40 + 40].copy_from_slice(&bumped.to_le_bytes());
+    bytes[at..at + 8].copy_from_slice(&bumped.to_le_bytes());
     let forged = Directory::decode(&bytes).unwrap();
     let (mut raw, mut out) = (Vec::new(), Vec::new());
     assert!(forged.read_slot(&file, 0, &mut raw, &mut out).is_ok());
@@ -853,4 +856,155 @@ proptest! {
 fn slot_len(directory: &Directory, slot: usize) -> usize {
     let (start, end) = directory.slot_range(slot);
     (end - start) as usize
+}
+
+// ---------------------------------------------------------------------------
+// Chain validation across a slot (review finding P1, 2026-12-13): every frame
+// below passes its own CRC32C, so only a check of the chain's transitions can
+// refuse it. Each forged frame keeps its length, so no byte count catches it.
+// ---------------------------------------------------------------------------
+
+use ferrosa_sstable::fnf::frame::{decode_frame, encode_frame, FrameHead, FrameKind};
+
+/// File offsets of every frame between the header and the directory.
+fn frame_offsets(file: &[u8]) -> Vec<u64> {
+    let frames_end = Directory::open(&file.to_vec())
+        .unwrap()
+        .directory
+        .frames_end();
+    let mut offs = Vec::new();
+    let mut off = HEADER_LEN as u64;
+    while off < frames_end {
+        let frame = decode_frame(&file[off as usize..], off, u32::MAX).unwrap();
+        offs.push(off);
+        off += frame.total_len as u64;
+    }
+    offs
+}
+
+/// Re-encodes the frame at `off` with `edit` applied to its head. The body is
+/// kept, so the frame keeps its length and its new CRC32C verifies.
+fn forge(file: &mut [u8], off: u64, edit: impl FnOnce(&mut FrameHead)) {
+    let frame = decode_frame(&file[off as usize..], off, u32::MAX).unwrap();
+    let (mut head, body, len) = (frame.head, frame.body.to_vec(), frame.total_len);
+    edit(&mut head);
+    let mut out = Vec::new();
+    encode_frame(&head, &body, u32::MAX, &mut out).unwrap();
+    assert_eq!(out.len(), len, "a forged frame keeps its length");
+    file[off as usize..off as usize + len].copy_from_slice(&out);
+}
+
+/// Whether each slot of `file` reads, through its stored directory.
+fn read_every_slot(file: &Vec<u8>) -> Vec<bool> {
+    let opened = Directory::open(file).unwrap();
+    assert_eq!(
+        opened.state,
+        FileState::Complete,
+        "the stored directory is used"
+    );
+    let (mut raw, mut out) = (Vec::new(), Vec::new());
+    (0..opened.directory.slots())
+        .map(|i| {
+            opened
+                .directory
+                .read_slot(file, i, &mut raw, &mut out)
+                .is_ok()
+        })
+        .collect()
+}
+
+fn one_slot() -> FramerConfig {
+    FramerConfig {
+        frame_body: 8,
+        stride: 1 << 20,
+    }
+}
+
+fn slot_per_frame() -> FramerConfig {
+    FramerConfig {
+        frame_body: 8,
+        stride: 8,
+    }
+}
+
+#[test]
+fn unforged_files_read_in_every_slot() {
+    // Positive control for every forgery below: the same shapes, untouched.
+    for config in [one_slot(), slot_per_frame()] {
+        let (file, _) = frame(&[vec![1; 24], vec![2; 16], vec![3; 8]], config, 8);
+        assert!(read_every_slot(&file).iter().all(|ok| *ok));
+    }
+}
+
+#[test]
+fn a_sequence_gap_inside_a_slot_is_refused() {
+    let (mut file, _) = frame(&[vec![1; 24]], one_slot(), 8);
+    let offs = frame_offsets(&file);
+    assert_eq!(offs.len(), 3);
+    forge(&mut file, offs[1], |h| h.seq = 2);
+    assert_eq!(read_every_slot(&file), vec![false]);
+}
+
+#[test]
+fn a_back_pointer_to_another_partition_inside_a_slot_is_refused() {
+    let (mut file, _) = frame(&[vec![1; 16], vec![2; 16]], one_slot(), 8);
+    let offs = frame_offsets(&file);
+    assert_eq!(offs.len(), 4);
+    // The second partition's continuation claims the first partition's head.
+    forge(&mut file, offs[3], |h| h.head_off = offs[0]);
+    assert_eq!(read_every_slot(&file), vec![false]);
+}
+
+#[test]
+fn a_head_frame_inside_an_open_chain_is_refused() {
+    let (mut file, _) = frame(&[vec![1; 16], vec![2; 8]], one_slot(), 8);
+    let offs = frame_offsets(&file);
+    // The first partition's last frame loses its LAST flag, so the second
+    // partition's head arrives while the first chain is still open.
+    forge(&mut file, offs[1], |h| h.last = false);
+    assert_eq!(read_every_slot(&file), vec![false]);
+}
+
+#[test]
+fn a_sequence_gap_at_a_slot_boundary_is_refused() {
+    let (mut file, _) = frame(&[vec![1; 24]], slot_per_frame(), 8);
+    let offs = frame_offsets(&file);
+    assert_eq!(Directory::open(&file).unwrap().directory.slots(), 3);
+    // Slot 1 is one continuation frame; read alone, its seq is the only clue.
+    forge(&mut file, offs[1], |h| h.seq = 2);
+    assert!(!read_every_slot(&file)[1]);
+}
+
+#[test]
+fn a_chain_left_open_at_a_slot_boundary_is_refused() {
+    let (mut file, _) = frame(&[vec![1; 16], vec![2; 8]], slot_per_frame(), 8);
+    let offs = frame_offsets(&file);
+    // Slot 1 ends the first partition; drop its LAST flag. Read alone, slot 1
+    // then ends inside a chain that slot 2 (a new head) never continues.
+    forge(&mut file, offs[1], |h| h.last = false);
+    assert!(!read_every_slot(&file)[1]);
+}
+
+#[test]
+fn a_continuation_opening_a_slot_after_a_closed_chain_is_refused() {
+    let (mut file, _) = frame(&[vec![1; 8], vec![2; 16]], slot_per_frame(), 8);
+    let offs = frame_offsets(&file);
+    // Slot 1 starts the second partition. Recast its head as a continuation
+    // of the first partition, whose chain already ended in slot 0.
+    forge(&mut file, offs[1], |h| {
+        h.kind = FrameKind::Cont;
+        h.seq = 1;
+        h.head_off = offs[0];
+    });
+    assert!(!read_every_slot(&file)[1]);
+}
+
+#[test]
+fn rebuilding_a_directory_stops_at_a_broken_chain() {
+    let (mut file, _) = frame(&[vec![1; 8], vec![2; 24]], one_slot(), 8);
+    let offs = frame_offsets(&file);
+    let frames_end = Directory::open(&file).unwrap().directory.frames_end();
+    forge(&mut file, offs[2], |h| h.seq = 5);
+    let (_, partitions) = Directory::rebuild(&file, frames_end).unwrap();
+    assert_eq!(partitions, 1, "only the partition before the break is kept");
 }

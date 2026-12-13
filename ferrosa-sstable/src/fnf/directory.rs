@@ -1,7 +1,7 @@
 //! Module: The `fnf` slot directory: where each run of frames starts, in the file and in the partition stream.
-//! Correctness: A slot's bytes are returned only after every frame in it passes its CRC32C and the slot's length matches the directory.
-//! Last revised: 2026-12-12
-//! Last changed: First version.
+//! Correctness: A slot's bytes are returned only after every frame in it passes its CRC32C, every frame continues the partition chain the directory says the slot starts in, the slot ends in the chain state the next slot starts in, and the slot's length matches the directory.
+//! Last revised: 2026-12-13
+//! Last changed: Each entry records the chain state at its slot's first frame, and a slot is refused unless its frames are one unbroken chain walk from that state to the next slot's.
 //!
 //! The frames of a file, with their heads stripped, form one byte stream: the
 //! partitions back to back. The partition index and the row index hold
@@ -12,12 +12,21 @@
 //! An entry is written for the first frame and then for the next frame that
 //! starts at least `stride` stream bytes after the previous entry. A slot is
 //! therefore at most `stride` plus one frame body long, and the directory
-//! costs 16 bytes per slot.
+//! costs [`DIRECTORY_ENTRY_LEN`] bytes per slot.
+//!
+//! A frame's CRC32C proves the frame is intact, not that it belongs where it
+//! sits: a verified frame with the wrong chain position, a back-pointer into
+//! another partition, or a missing LAST flag would otherwise be served. So
+//! each entry also records the [`ChainState`] at its slot's first frame, and
+//! reading a slot walks its frames from that state and must end in the state
+//! the next slot starts in (or between partitions, for the last slot). A slot
+//! read on its own is thereby checked across both of its boundaries.
 //!
 //! The directory is stored after the last frame and is covered by a CRC32C in
 //! the footer. A file whose footer or directory is missing or damaged can
 //! have its directory rebuilt by walking the frames ([`Directory::rebuild`]).
 
+use super::chain::ChainState;
 use super::footer::{Footer, FOOTER_LEN};
 use super::frame::{decode_frame, FRAME_HEAD_LEN, FRAME_PREFIX_LEN, SYNC};
 use super::header::{Header, HEADER_LEN};
@@ -27,12 +36,16 @@ use super::{le_u32, le_u64, FnfError};
 use crate::io::ReadAt;
 use ferrosa_common::Result;
 
-/// First eight bytes of an encoded directory.
-pub const DIRECTORY_MAGIC: [u8; 8] = *b"FRSSTD01";
+/// First eight bytes of an encoded directory. Version 02 adds the chain state
+/// to each entry; a version 01 directory is refused, and the file's directory
+/// is rebuilt from its frames.
+pub const DIRECTORY_MAGIC: [u8; 8] = *b"FRSSTD02";
 /// Bytes before the first entry of an encoded directory.
-const DIRECTORY_HEAD_LEN: usize = 40;
-/// Bytes per directory entry.
-const ENTRY_LEN: usize = 16;
+pub const DIRECTORY_HEAD_LEN: usize = 40;
+/// Bytes per directory entry: stream position, file offset, and the chain
+/// state at the slot's first frame (head offset, next position).
+pub const DIRECTORY_ENTRY_LEN: usize = 28;
+const ENTRY_LEN: usize = DIRECTORY_ENTRY_LEN;
 /// Largest frame body a writer may produce.
 pub const MAX_FRAME_BODY: u32 = 16 * 1024 * 1024;
 /// Largest frame length field a reader accepts.
@@ -53,6 +66,8 @@ pub struct Entry {
     pub logical: u64,
     /// File offset of the slot's first frame.
     pub file: u64,
+    /// Where the partition chains stand just before the slot's first frame.
+    pub chain: ChainState,
 }
 
 /// Maps partition stream positions to frames.
@@ -63,6 +78,9 @@ pub struct Directory {
     frames_end: u64,
     max_frame_len: u32,
     stride: u32,
+    /// Chain state after the last frame noted. Not stored: a finished file
+    /// always ends between partitions.
+    chain: ChainState,
 }
 
 /// What opening an `fnf` data file found.
@@ -91,6 +109,7 @@ impl Directory {
             frames_end: HEADER_LEN as u64,
             max_frame_len,
             stride,
+            chain: ChainState::Closed,
         }
     }
 
@@ -114,10 +133,25 @@ impl Directory {
         self.max_frame_len
     }
 
-    /// Records a frame the writer has appended: `body_len` stream bytes at
-    /// file offset `file`, ending at `file_end`.
-    pub fn note_frame(&mut self, file: u64, file_end: u64, body_len: u64) {
-        debug_assert_eq!(file, self.frames_end, "frames are appended back to back");
+    /// Records a frame that has been appended: `body_len` stream bytes at
+    /// file offset `file`, ending at `file_end`, with frame head `head`.
+    ///
+    /// Refused, with the directory unchanged, when the frame does not
+    /// continue the chain the frames before it left open, or does not start
+    /// where the last one ended.
+    pub fn note_frame(
+        &mut self,
+        file: u64,
+        file_end: u64,
+        body_len: u64,
+        head: &super::frame::FrameHead,
+    ) -> std::result::Result<(), FnfError> {
+        if file != self.frames_end || file_end <= file {
+            return Err(refuse(
+                "a frame does not start where the previous one ended",
+            ));
+        }
+        let after = self.chain.advance(file, head)?;
         let starts_slot = self
             .entries
             .last()
@@ -126,10 +160,13 @@ impl Directory {
             self.entries.push(Entry {
                 logical: self.logical_len,
                 file,
+                chain: self.chain,
             });
         }
         self.logical_len += body_len;
         self.frames_end = file_end;
+        self.chain = after;
+        Ok(())
     }
 
     /// Encodes the directory for storage after the last frame.
@@ -144,6 +181,13 @@ impl Directory {
         for e in &self.entries {
             out.extend_from_slice(&e.logical.to_le_bytes());
             out.extend_from_slice(&e.file.to_le_bytes());
+            // `Closed` is stored as position 0, which no open chain expects.
+            let (head_off, next_seq) = match e.chain {
+                ChainState::Closed => (0, 0),
+                ChainState::Open { head_off, next_seq } => (head_off, next_seq),
+            };
+            out.extend_from_slice(&head_off.to_le_bytes());
+            out.extend_from_slice(&next_seq.to_le_bytes());
         }
         out
     }
@@ -172,6 +216,13 @@ impl Directory {
             .map(|e| Entry {
                 logical: le_u64(e, 0),
                 file: le_u64(e, 8),
+                chain: match le_u32(e, 24) {
+                    0 => ChainState::Closed,
+                    next_seq => ChainState::Open {
+                        head_off: le_u64(e, 16),
+                        next_seq,
+                    },
+                },
             })
             .collect();
         let directory = Self {
@@ -180,6 +231,7 @@ impl Directory {
             frames_end: le_u64(head, 24),
             max_frame_len: le_u32(head, 32),
             stride: le_u32(head, 36),
+            chain: ChainState::Closed,
         };
         directory.check()?;
         Ok(directory)
@@ -207,7 +259,27 @@ impl Directory {
         if !ordered || last.logical >= self.logical_len || last.file >= self.frames_end {
             return Err(refuse("slots are not in increasing order inside the file"));
         }
+        if first.chain != ChainState::Closed {
+            return Err(refuse("first slot does not start between partitions"));
+        }
+        let chains_possible = self.entries.iter().all(|e| match e.chain {
+            ChainState::Closed => true,
+            ChainState::Open { head_off, .. } => head_off >= HEADER_LEN as u64 && head_off < e.file,
+        });
+        if !chains_possible {
+            return Err(refuse(
+                "a slot starts inside a chain whose head is not before it",
+            ));
+        }
         Ok(())
+    }
+
+    /// The chain state slot `slot` must end in: the state the next slot
+    /// starts in, or between partitions after the last slot.
+    fn chain_after(&self, slot: usize) -> ChainState {
+        self.entries
+            .get(slot + 1)
+            .map_or(ChainState::Closed, |e| e.chain)
     }
 
     /// The slot holding stream position `logical`, which must be below
@@ -259,8 +331,10 @@ impl Directory {
 
     /// Decodes the frames of slot `slot`, given as its file bytes `raw`, into
     /// `out`, which must be [`Self::slot_len`] bytes. Every frame is
-    /// verified; packed frames are decompressed with `codec`. Returns the
-    /// bytes written, which is always `out.len()`.
+    /// verified, and every frame must continue the partition chain from the
+    /// state the directory records for the slot, ending in the state the next
+    /// slot starts in; packed frames are decompressed with `codec`. Returns
+    /// the bytes written, which is always `out.len()`.
     pub fn decode_slot(
         &self,
         codec: FrameCodec,
@@ -274,9 +348,11 @@ impl Directory {
         }
         let limit = self.max_frame_len as usize - FRAME_HEAD_LEN;
         let (mut pos, mut done) = (0usize, 0usize);
+        let mut chain = self.entries[slot].chain;
         // Each pass consumes a whole frame of `raw`.
         while pos < raw.len() {
             let frame = decode_frame(&raw[pos..], file + pos as u64, self.max_frame_len)?;
+            chain = chain.advance(frame.offset, &frame.head)?;
             if frame.head.packed {
                 done += codec.unpack(frame.body, frame.offset, limit, &mut out[done..])?;
             } else {
@@ -290,6 +366,11 @@ impl Directory {
         }
         if done != out.len() {
             return Err(refuse("slot does not hold the bytes the directory says it does").into());
+        }
+        if chain != self.chain_after(slot) {
+            return Err(
+                refuse("slot does not end in the chain state the next slot starts in").into(),
+            );
         }
         Ok(done)
     }
@@ -413,7 +494,8 @@ impl Directory {
 
     /// Rebuilds a directory by walking frames from the header up to `end`,
     /// one frame in memory at a time. Stops at the first frame that does not
-    /// verify and keeps only whole partitions. Returns the directory and the
+    /// verify or does not continue the chain before it, and keeps only whole
+    /// partitions. Returns the directory and the
     /// number of partitions it covers.
     pub fn rebuild<R: ReadAt>(data: &R, end: u64) -> Result<(Self, u64)> {
         let mut built = Self::new(MAX_FRAME_LEN, super::framer::DEFAULT_STRIDE);
@@ -444,7 +526,12 @@ impl Directory {
             } else {
                 decoded.body.len()
             };
-            built.note_frame(off, off + total, body_len as u64);
+            if let Err(error) = built.note_frame(off, off + total, body_len as u64, &decoded.head) {
+                // The caller logs the rebuild with the verified end; this
+                // names why the walk stopped where it did.
+                tracing::warn!(%error, offset = off, "fnf rebuild stopped at a broken frame chain");
+                break;
+            }
             off += total;
             if decoded.head.last {
                 partitions += 1;

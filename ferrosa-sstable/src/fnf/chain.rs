@@ -1,7 +1,7 @@
 //! Module: A partition as a chain of bounded `fnf` frames: the writer and the reader's check.
 //! Correctness: A chain with a missing frame or no last frame is refused, never read as shorter.
-//! Last revised: 2026-12-11
-//! Last changed: First version.
+//! Last revised: 2026-12-13
+//! Last changed: `ChainState` checks the chain one frame at a time, for readers that start mid-file.
 //!
 //! A partition is one or more frames written back to back. The writer holds one
 //! frame at a time, so its memory does not grow with the partition. The reader
@@ -19,6 +19,82 @@ use super::FnfError;
 struct OpenChain {
     head_off: u64,
     next_seq: u32,
+}
+
+/// Where a reader stands in the partition chains at a frame boundary.
+///
+/// A reader that walks frames one at a time, possibly starting in the middle
+/// of a file, carries this from frame to frame with [`ChainState::advance`].
+/// The directory stores it at each slot's first frame, so a slot read on its
+/// own is checked against the slots on either side of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainState {
+    /// Between partitions: the next frame must be a head.
+    Closed,
+    /// Inside the partition whose head frame is at `head_off`: the next frame
+    /// must be its continuation at position `next_seq`.
+    Open {
+        /// File offset of the partition's head frame.
+        head_off: u64,
+        /// Chain position the next frame must carry.
+        next_seq: u32,
+    },
+}
+
+impl ChainState {
+    /// The head the next frame written from this state carries.
+    pub fn next_head(self, last: bool, packed: bool) -> FrameHead {
+        match self {
+            Self::Closed => FrameHead {
+                kind: FrameKind::Head,
+                last,
+                packed,
+                seq: 0,
+                head_off: 0,
+            },
+            Self::Open { head_off, next_seq } => FrameHead {
+                kind: FrameKind::Cont,
+                last,
+                packed,
+                seq: next_seq,
+                head_off,
+            },
+        }
+    }
+
+    /// The state after the frame at file offset `offset` with head `head`,
+    /// or the reason that frame cannot come next.
+    pub fn advance(self, offset: u64, head: &FrameHead) -> Result<Self, FnfError> {
+        let (head_off, seq) = match (self, head.kind) {
+            (Self::Closed, FrameKind::Head) => (offset, 0),
+            (Self::Closed, FrameKind::Cont) => return Err(FnfError::ChainNotAtHead),
+            // A new head before the last frame: the chain was cut.
+            (Self::Open { .. }, FrameKind::Head) => return Err(FnfError::ChainNoLast),
+            (Self::Open { head_off, next_seq }, FrameKind::Cont) => {
+                if head.seq != next_seq {
+                    return Err(FnfError::ChainGap {
+                        expected: next_seq,
+                        found: head.seq,
+                    });
+                }
+                if head.head_off != head_off {
+                    return Err(FnfError::FrameShape {
+                        offset,
+                        why: "a continuation frame belongs to another partition",
+                    });
+                }
+                (head_off, next_seq)
+            }
+        };
+        if head.last {
+            return Ok(Self::Closed);
+        }
+        let next_seq = seq.checked_add(1).ok_or(FnfError::FrameShape {
+            offset,
+            why: "a partition has more frames than a u32 position can number",
+        })?;
+        Ok(Self::Open { head_off, next_seq })
+    }
 }
 
 /// Frames partitions into a data region, tracking offsets and chain positions.
@@ -57,6 +133,17 @@ impl ChainWriter {
         self.open.is_some()
     }
 
+    /// Where the chains stand after the frames written so far.
+    pub fn state(&self) -> ChainState {
+        match self.open {
+            None => ChainState::Closed,
+            Some(chain) => ChainState::Open {
+                head_off: chain.head_off,
+                next_seq: chain.next_seq,
+            },
+        }
+    }
+
     /// Appends the next frame of the current partition to `out`, starting a new
     /// partition if none is open. `last` ends the partition.
     ///
@@ -76,22 +163,7 @@ impl ChainWriter {
         out: &mut Vec<u8>,
     ) -> Result<u64, FnfError> {
         let frame_off = self.offset;
-        let head = match self.open {
-            None => FrameHead {
-                kind: FrameKind::Head,
-                last,
-                packed,
-                seq: 0,
-                head_off: 0,
-            },
-            Some(chain) => FrameHead {
-                kind: FrameKind::Cont,
-                last,
-                packed,
-                seq: chain.next_seq,
-                head_off: chain.head_off,
-            },
-        };
+        let head = self.state().next_head(last, packed);
         let next_seq = head.seq.checked_add(1).ok_or(FnfError::ChainMisuse {
             why: "a partition has more frames than a u32 position can number",
         })?;

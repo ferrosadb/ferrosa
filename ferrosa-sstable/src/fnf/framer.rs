@@ -1,13 +1,13 @@
 //! Module: The `fnf` data file writer: turns the partition stream into frames, a directory and a footer.
 //! Correctness: Every partition ends in a frame marked last, and the footer is written only after all of them.
-//! Last revised: 2026-12-12
-//! Last changed: Frame bodies are compressed with the file's codec.
+//! Last revised: 2026-12-13
+//! Last changed: The directory records each slot's starting chain state.
 //!
 //! The caller feeds the bytes of each partition with [`Framer::write`] and
 //! marks its end with [`Framer::end_partition`]. The framer holds one frame
 //! body at a time and hands encoded bytes back through [`Framer::pending`],
 //! so its memory does not grow with the partition or the file, apart from the
-//! directory (16 bytes per slot).
+//! directory (`DIRECTORY_ENTRY_LEN` bytes per slot).
 //!
 //! File layout: header, frames, directory, footer.
 
@@ -142,15 +142,22 @@ impl Framer {
     /// Encodes the held body as one frame.
     fn emit(&mut self, last: bool) -> Result<(), FnfError> {
         let before = self.out.len();
-        let file = match self.packer.pack(&self.body)? {
-            Some(packed) => self
-                .chain
-                .append_stored(packed, true, last, &mut self.out)?,
-            None => self.chain.append(&self.body, last, &mut self.out)?,
+        let state = self.chain.state();
+        let (file, packed) = match self.packer.pack(&self.body)? {
+            Some(packed) => (
+                self.chain
+                    .append_stored(packed, true, last, &mut self.out)?,
+                true,
+            ),
+            None => (self.chain.append(&self.body, last, &mut self.out)?, false),
         };
         self.data_crc = crc32c::crc32c_append(self.data_crc, &self.out[before..]);
-        self.directory
-            .note_frame(file, self.chain.offset(), self.body.len() as u64);
+        self.directory.note_frame(
+            file,
+            self.chain.offset(),
+            self.body.len() as u64,
+            &state.next_head(last, packed),
+        )?;
         self.body.clear();
         Ok(())
     }
