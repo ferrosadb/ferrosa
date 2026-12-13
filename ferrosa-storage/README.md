@@ -185,7 +185,9 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
     reserves trailer and next prefix in one CAS, so a table registered later
     lands in a later section. Each immutable registry snapshot serializes
     its trailer once, on the first close that needs it; later closes reuse
-    the bytes (6.8 ns a close at any table count);
+    the bytes (6.8 ns a close at any table count). Registering a table is
+    O(1) amortized: names go into an append-only log and a snapshot is that
+    log plus a length (4096 tables in 0.93 ms);
   - the decoder's table dictionary (`v2_codec::TableDict`) is indexed by
     table index, so duplicate detection and entry resolution are constant
     time per table and per entry (indices past 4x the table count, which

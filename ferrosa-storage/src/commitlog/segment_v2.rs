@@ -21,10 +21,9 @@
 //!   section.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -374,11 +373,123 @@ pub(crate) fn trailer_builds() -> u64 {
     TRAILER_BUILDS.with(|b| b.get())
 }
 
-/// An immutable view of the tables a segment has registered.
+#[cfg(test)]
+thread_local! {
+    /// Registry entries (names and lookup entries) copied by registrations
+    /// on this thread, for the registration-cost test.
+    static REGISTRY_ENTRY_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Registry entries copied on this thread since it started.
+#[cfg(test)]
+pub(crate) fn registry_entry_copies() -> u64 {
+    REGISTRY_ENTRY_COPIES.with(|c| c.get())
+}
+
+/// Buckets of [`NameLog`]: bucket `b` holds `2^b` names, so 32 cover u32.
+const NAME_BUCKETS: usize = 32;
+
+/// The append-only list of a segment's table names. A name never moves once
+/// written, so a snapshot is this list plus a length: registering a table
+/// writes one slot and copies nothing. Written only under the registry's
+/// insert mutex; read lock-free below a published snapshot's length.
+struct NameLog {
+    buckets: [OnceLock<Box<[OnceLock<TableName>]>>; NAME_BUCKETS],
+}
+
+impl Default for NameLog {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+}
+
+impl NameLog {
+    /// `(bucket, offset)` of name `index`.
+    fn place(index: u32) -> (usize, usize) {
+        let n = u64::from(index) + 1;
+        let bucket = 63 - n.leading_zeros() as usize;
+        (bucket, (n - (1u64 << bucket)) as usize)
+    }
+
+    fn get(&self, index: u32) -> Option<&TableName> {
+        let (bucket, offset) = Self::place(index);
+        self.buckets[bucket].get()?.get(offset)?.get()
+    }
+
+    /// Writes name `index`. Each index is written once, in order.
+    fn put(&self, index: u32, name: TableName) {
+        let (bucket, offset) = Self::place(index);
+        let slots = self.buckets[bucket]
+            .get_or_init(|| (0..1usize << bucket).map(|_| OnceLock::new()).collect());
+        assert!(
+            slots[offset].set(name).is_ok(),
+            "registry name {index} written twice"
+        );
+    }
+}
+
+/// Open-addressing lookup from name hash to `index + 1` (0 is empty). It
+/// doubles before it is half full, so its rebuilds copy O(1) entries per
+/// registration, amortized.
+struct NameIndex {
+    slots: Box<[AtomicU32]>,
+}
+
+impl NameIndex {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            slots: (0..capacity.next_power_of_two().max(16))
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+        }
+    }
+
+    /// Indices on the probe chain of `hash`, up to the first empty slot.
+    fn probe(&self, hash: u64) -> impl Iterator<Item = u32> + '_ {
+        let mask = self.slots.len() - 1;
+        let start = hash as usize & mask;
+        (0..self.slots.len())
+            .map(move |step| self.slots[(start + step) & mask].load(Ordering::Acquire))
+            .take_while(|v| *v != 0)
+            .map(|v| v - 1)
+    }
+
+    /// Adds `index` under `hash`. The caller keeps the load under half, so
+    /// a free slot exists.
+    fn insert(&self, hash: u64, index: u32) {
+        let mask = self.slots.len() - 1;
+        let start = hash as usize & mask;
+        let free = (0..self.slots.len())
+            .map(|step| (start + step) & mask)
+            .find(|at| self.slots[*at].load(Ordering::Relaxed) == 0)
+            .expect("the name index is kept under half full");
+        self.slots[free].store(index + 1, Ordering::Release);
+    }
+}
+
+/// What every snapshot of one registry shares.
+struct RegistryShared {
+    names: NameLog,
+    index: ArcSwap<NameIndex>,
+}
+
+impl Default for RegistryShared {
+    fn default() -> Self {
+        Self {
+            names: NameLog::default(),
+            index: ArcSwap::from_pointee(NameIndex::with_capacity(16)),
+        }
+    }
+}
+
+/// An immutable view of the tables a segment has registered: the first
+/// `len` names of the shared, append-only log.
 #[derive(Default)]
 pub(crate) struct RegistrySnapshot {
-    names: Vec<TableName>,
-    by_hash: HashMap<u64, Vec<u32>>,
+    shared: Arc<RegistryShared>,
+    len: u32,
     /// Bytes of the per-table records (the count varint is not included).
     records_len: usize,
     /// The serialized trailer, built by the first close that needs it. The
@@ -388,6 +499,10 @@ pub(crate) struct RegistrySnapshot {
 }
 
 fn name_hash(keyspace: &str, table: &str) -> u64 {
+    name_hash_bytes(keyspace.as_bytes(), table.as_bytes())
+}
+
+fn name_hash_bytes(keyspace: &[u8], table: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     keyspace.hash(&mut h);
     table.hash(&mut h);
@@ -404,19 +519,33 @@ fn record_len(index: u32, keyspace: &[u8], table: &[u8]) -> usize {
 
 impl RegistrySnapshot {
     fn find(&self, keyspace: &str, table: &str) -> Option<u32> {
-        self.by_hash
-            .get(&name_hash(keyspace, table))?
-            .iter()
-            .copied()
+        let index = self.shared.index.load();
+        // A name registered after this snapshot is not in it: indices at or
+        // past `len` are skipped.
+        let found = index
+            .probe(name_hash(keyspace, table))
+            .filter(|i| *i < self.len)
             .find(|i| {
-                let (k, t) = &self.names[*i as usize];
-                **k == *keyspace.as_bytes() && **t == *table.as_bytes()
-            })
+                self.shared
+                    .names
+                    .get(*i)
+                    .is_some_and(|(k, t)| **k == *keyspace.as_bytes() && **t == *table.as_bytes())
+            });
+        found
+    }
+
+    fn names(&self) -> impl Iterator<Item = &TableName> {
+        (0..self.len).map(|i| {
+            self.shared
+                .names
+                .get(i)
+                .expect("every name below a published length is written")
+        })
     }
 
     /// Tables registered.
     pub(crate) fn len(&self) -> usize {
-        self.names.len()
+        self.len as usize
     }
 
     /// The trailer bytes listing every registered table, serialized once per
@@ -428,8 +557,7 @@ impl RegistrySnapshot {
 
     fn build_trailer(&self) -> Vec<u8> {
         let tables: Vec<(u32, &[u8], &[u8])> = self
-            .names
-            .iter()
+            .names()
             .enumerate()
             .map(|(i, (k, t))| (i as u32, &k[..], &t[..]))
             .collect();
@@ -442,24 +570,47 @@ impl RegistrySnapshot {
 
     /// The length of [`trailer`](Self::trailer).
     pub(crate) fn trailer_len(&self) -> usize {
-        varint_len(self.names.len() as u64) + self.records_len
+        varint_len(u64::from(self.len)) + self.records_len
     }
 
+    /// The trailer length once `keyspace.table` is registered.
+    fn trailer_len_with(&self, keyspace: &str, table: &str) -> usize {
+        varint_len(u64::from(self.len) + 1)
+            + self.records_len
+            + record_len(self.len, keyspace.as_bytes(), table.as_bytes())
+    }
+
+    /// Registers `keyspace.table` as index `len` and returns the snapshot
+    /// that includes it. Call only under the registry's insert mutex, on its
+    /// current snapshot, and only once the trailer is known to fit: the name
+    /// enters the shared log for good.
     fn with(&self, keyspace: &str, table: &str) -> (Self, u32) {
-        let index = self.names.len() as u32;
-        let mut names = self.names.clone();
-        names.push((keyspace.as_bytes().into(), table.as_bytes().into()));
-        let mut by_hash = self.by_hash.clone();
-        by_hash
-            .entry(name_hash(keyspace, table))
-            .or_default()
-            .push(index);
+        let index = self.len;
+        let hash = name_hash(keyspace, table);
+        self.shared
+            .names
+            .put(index, (keyspace.as_bytes().into(), table.as_bytes().into()));
+        let current = self.shared.index.load_full();
+        if (index as usize + 1) * 2 > current.slots.len() {
+            // Double and re-insert every earlier name: O(T) once per
+            // doubling, so O(1) per registration, amortized.
+            #[cfg(test)]
+            REGISTRY_ENTRY_COPIES.with(|c| c.set(c.get() + u64::from(index)));
+            let grown = NameIndex::with_capacity(current.slots.len() * 2);
+            for (i, (k, t)) in self.names().enumerate() {
+                grown.insert(name_hash_bytes(k, t), i as u32);
+            }
+            grown.insert(hash, index);
+            self.shared.index.store(Arc::new(grown));
+        } else {
+            current.insert(hash, index);
+        }
         let records_len =
             self.records_len + record_len(index, keyspace.as_bytes(), table.as_bytes());
         (
             Self {
-                names,
-                by_hash,
+                shared: Arc::clone(&self.shared),
+                len: index + 1,
                 records_len,
                 trailer: OnceLock::new(),
             },
@@ -494,8 +645,9 @@ impl TableRegistry {
         if let Some(i) = current.find(keyspace, table) {
             return Lookup::Index(i);
         }
-        let (next, index) = current.with(keyspace, table);
-        if next.trailer_len() > self.trailer_limit {
+        // Sized before `with`: a registration that does not fit must not
+        // enter the shared name log.
+        if current.trailer_len_with(keyspace, table) > self.trailer_limit {
             REGISTRY_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 segment_id,
@@ -506,6 +658,8 @@ impl TableRegistry {
             );
             return Lookup::Full;
         }
+        let (next, index) = current.with(keyspace, table);
+        debug_assert!(next.trailer_len() <= self.trailer_limit);
         self.snapshot.store(Arc::new(next));
         Lookup::Index(index)
     }
@@ -519,11 +673,7 @@ impl TableRegistry {
 
     /// Whether a lone table of this name could ever be listed.
     pub(crate) fn fits_alone(&self, keyspace: &str, table: &str) -> bool {
-        RegistrySnapshot::default()
-            .with(keyspace, table)
-            .0
-            .trailer_len()
-            <= self.trailer_limit
+        RegistrySnapshot::default().trailer_len_with(keyspace, table) <= self.trailer_limit
     }
 }
 
@@ -615,6 +765,92 @@ mod tests {
             trailer,
             encode_trailer(&[(0, b"ks", b"a"), (1, b"ks", b"b")])
         );
+    }
+
+    /// t_e65eec83: registering T tables copies O(T) registry entries in all
+    /// (amortized O(1) each), not the whole snapshot per registration.
+    #[test]
+    fn registering_tables_copies_amortized_constant_entries_each() {
+        for t in [64u32, 1024, 4096] {
+            let reg = TableRegistry::new(usize::MAX);
+            let before = registry_entry_copies();
+            for i in 0..t {
+                assert_eq!(reg.index_of(1, "ks", &format!("t{i}")), Lookup::Index(i));
+            }
+            let copies = registry_entry_copies() - before;
+            let bound = 8 * u64::from(t);
+            assert!(
+                copies <= bound,
+                "registering {t} tables copied {copies} registry entries; amortized O(1) \
+                 copies at most {bound}"
+            );
+        }
+    }
+
+    /// Threads registering overlapping names, through index doublings, agree
+    /// on one index per name, and the indices are 0..n with no gap.
+    #[test]
+    fn concurrent_registrations_agree_on_one_index_per_name() {
+        let reg = Arc::new(TableRegistry::new(usize::MAX));
+        let threads: Vec<_> = (0..8u32)
+            .map(|th| {
+                let reg = Arc::clone(&reg);
+                std::thread::spawn(move || {
+                    (0..2000u32)
+                        .map(|i| {
+                            let n = (i * 7 + th * 13) % 3000;
+                            let Lookup::Index(got) = reg.index_of(1, "ks", &format!("t{n}")) else {
+                                panic!("an unbounded registry refused t{n}");
+                            };
+                            (n, got)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut seen = std::collections::HashMap::new();
+        for t in threads {
+            for (n, got) in t.join().unwrap() {
+                assert_eq!(*seen.entry(n).or_insert(got), got, "t{n} got two indices");
+            }
+        }
+        let (_g, snap) = reg.freeze();
+        let mut indices: Vec<u32> = seen.values().copied().collect();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..snap.len() as u32).collect::<Vec<_>>());
+        for (n, i) in &seen {
+            assert_eq!(snap.find("ks", &format!("t{n}")), Some(*i));
+        }
+    }
+
+    /// Every snapshot sees exactly the tables registered before it, at the
+    /// indices they got, and finds none registered after it.
+    #[test]
+    fn an_older_snapshot_keeps_its_view_while_registration_continues() {
+        let reg = TableRegistry::new(usize::MAX);
+        for i in 0..100u32 {
+            assert_eq!(reg.index_of(1, "ks", &format!("t{i}")), Lookup::Index(i));
+        }
+        let (guard, old) = reg.freeze();
+        drop(guard);
+        for i in 100..5000u32 {
+            assert_eq!(reg.index_of(1, "ks", &format!("t{i}")), Lookup::Index(i));
+        }
+        assert_eq!(old.len(), 100);
+        assert_eq!(old.find("ks", "t42"), Some(42));
+        assert_eq!(old.find("ks", "t4000"), None);
+        let tables: Vec<(u32, Vec<u8>)> = (0..100u32)
+            .map(|i| (i, format!("t{i}").into_bytes()))
+            .collect();
+        let listed: Vec<(u32, &[u8], &[u8])> = tables
+            .iter()
+            .map(|(i, n)| (*i, &b"ks"[..], &n[..]))
+            .collect();
+        assert_eq!(old.trailer(), encode_trailer(&listed));
+        let (_guard, new) = reg.freeze();
+        assert_eq!(new.len(), 5000);
+        assert_eq!(new.find("ks", "t4999"), Some(4999));
+        assert_eq!(reg.index_of(1, "ks", "t17"), Lookup::Index(17));
     }
 
     #[test]

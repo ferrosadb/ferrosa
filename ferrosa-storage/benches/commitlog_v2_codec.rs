@@ -16,6 +16,8 @@
 //! - `close_trailer/cached_T` vs `rebuild_T`: the dictionary work of one
 //!   section close, against serializing the dictionary on every close
 //!   (review finding 6).
+//! - `registry_register/tables_{256,4096}`: register T tables into one
+//!   segment's registry (t_e65eec83).
 //!
 //! Microbenchmarks only: no I/O, no concurrency.
 use std::hint::black_box;
@@ -213,11 +215,25 @@ fn bench_close_trailer(c: &mut Criterion) {
     group.finish();
 }
 
+/// t_e65eec83: registering T tables into one segment's registry, from
+/// empty. Per table it should stay flat as T grows.
+fn bench_register(c: &mut Criterion) {
+    let mut group = c.benchmark_group("registry_register");
+    for t in [256u32, 4096] {
+        group.throughput(Throughput::Elements(u64::from(t)));
+        group.bench_function(format!("tables_{t}"), |b| {
+            b.iter(|| black_box(Registry::with_tables(black_box(t))))
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_section_crc,
     bench_encode,
     bench_dictionary,
-    bench_close_trailer
+    bench_close_trailer,
+    bench_register
 );
 criterion_main!(benches);
