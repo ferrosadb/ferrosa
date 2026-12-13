@@ -283,7 +283,7 @@ mod tests {
     use super::super::entry_size_tests::{
         lab_keyvalue_mutation, LAB_TS, LEGACY_KEYVALUE_ENTRY_BYTES,
     };
-    use super::super::v2_codec::{encode_section, scan, Piece};
+    use super::super::v2_codec::{encode_section, scan, varint_len, Piece};
     use super::*;
 
     /// The section a single mutation round-trips through, as replay reads it.
@@ -358,6 +358,82 @@ mod tests {
             LEGACY_KEYVALUE_ENTRY_BYTES,
             saving * 100.0
         );
+    }
+
+    /// The v2 entry, field by field, for a single-row, single-cell write with
+    /// no clustering, a non-zero id and a cell at the entry's timestamp: the
+    /// lab KeyValue shape. `(field, bytes)`.
+    fn v2_ledger(key: usize, value: usize, ts_delta_bytes: usize) -> Vec<(&'static str, usize)> {
+        let body: usize = 1
+            + 1
+            + 16
+            + varint_len(key as u64)
+            + key
+            + ts_delta_bytes
+            + 1
+            + 1
+            + 1
+            + 1
+            + varint_len(value as u64)
+            + value;
+        vec![
+            ("entry.len varint", varint_len(body as u64)),
+            ("entry.check (CRC32C low byte)", 1),
+            ("entry.flags", 1),
+            ("entry.table index varint", 1),
+            ("entry.mutation_id", 16),
+            ("entry.key length varint", varint_len(key as u64)),
+            ("entry.key", key),
+            ("entry.ts delta varint", ts_delta_bytes),
+            ("row.clustering length (empty)", 1),
+            ("row.cell_count varint", 1),
+            ("cell.column varint", 1),
+            ("cell.flags", 1),
+            ("cell.value length varint", varint_len(value as u64)),
+            ("cell.value", value),
+        ]
+    }
+
+    /// Lab-mean size pins (t_8edb3821, option c). The P0 fixture is a 10 B
+    /// key and 100 B value; the lab row averages a 9 B key and a 150 B value,
+    /// and a value of 128 B or more needs a two-byte length varint.
+    const V2_LAB_MEAN_ENTRY_BYTES: usize = 190;
+    /// The same at a segment older than 1.05 s: the timestamp delta is from
+    /// the segment's base, and zigzag past 2^21 takes a fourth byte.
+    const V2_LAB_MEAN_ENTRY_BYTES_OLD_SEGMENT: usize = 191;
+
+    #[test]
+    fn the_v2_byte_ledger_matches_the_encoder_at_the_fixture_and_the_lab_mean() {
+        use super::super::entry_size_tests::{
+            lab_mean_keyvalue_mutation, LAB_MEAN_VALUE_LEN, LEGACY_LAB_MEAN_ENTRY_BYTES,
+        };
+        let sum = |l: &[(&str, usize)]| l.iter().map(|(_, b)| b).sum::<usize>();
+        // 1 s after the segment base: zigzag(1e6) needs 3 bytes.
+        let fixture = encoded_size(&lab_keyvalue_mutation(), 0, LAB_TS - 1_000_000).unwrap();
+        assert_eq!(sum(&v2_ledger(10, 100, 3)), fixture.total);
+        assert_eq!(fixture.total, V2_KEYVALUE_ENTRY_BYTES);
+
+        let mean = lab_mean_keyvalue_mutation();
+        let at_1s = encoded_size(&mean, 0, LAB_TS - 1_000_000).unwrap();
+        assert_eq!(sum(&v2_ledger(9, LAB_MEAN_VALUE_LEN, 3)), at_1s.total);
+        assert_eq!(at_1s.total, V2_LAB_MEAN_ENTRY_BYTES);
+        let at_10s = encoded_size(&mean, 0, LAB_TS - 10_000_000).unwrap();
+        assert_eq!(sum(&v2_ledger(9, LAB_MEAN_VALUE_LEN, 4)), at_10s.total);
+        assert_eq!(at_10s.total, V2_LAB_MEAN_ENTRY_BYTES_OLD_SEGMENT);
+
+        assert_eq!(varint_len(127), 1);
+        assert_eq!(
+            varint_len(128),
+            2,
+            "a value of 128 B or more takes a 2-byte length"
+        );
+        // Framing and field overhead, excluding the id and the key and value
+        // bytes: what a candidate can save without touching information.
+        let overhead = V2_LAB_MEAN_ENTRY_BYTES - 16 - 9 - LAB_MEAN_VALUE_LEN;
+        assert_eq!(overhead, 15);
+        assert_eq!(LEGACY_LAB_MEAN_ENTRY_BYTES, 282);
+        let cut = 1.0 - at_1s.total as f64 / LEGACY_LAB_MEAN_ENTRY_BYTES as f64;
+        assert!((0.32..0.33).contains(&cut), "lab-mean cut {cut}");
     }
 
     #[test]

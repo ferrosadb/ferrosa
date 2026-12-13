@@ -146,6 +146,75 @@ fn legacy_keyvalue_entry_encoding_is_pinned_byte_for_byte() {
     );
 }
 
+/// Partition key of the lab-mean row: 9 bytes. The lab writes `"test"` plus a
+/// decimal id, 8.82 B on average.
+pub(crate) const LAB_MEAN_KEY: &[u8; 9] = b"test12345";
+/// Value length of the lab-mean row. The lab writes A-Z of uniform length
+/// 100..=199, 149.5 B on average. At 128 B and above the v2 length varint
+/// takes two bytes.
+pub(crate) const LAB_MEAN_VALUE_LEN: usize = 150;
+
+/// The lab-mean value: A-Z, [`LAB_MEAN_VALUE_LEN`] bytes.
+pub(crate) fn lab_mean_value() -> Vec<u8> {
+    (0..LAB_MEAN_VALUE_LEN as u8)
+        .map(|i| b'A' + i % 26)
+        .collect()
+}
+
+/// One lab KeyValue write at the lab's mean key and value sizes (159 B of
+/// payload against the P0 fixture's 110 B).
+pub(crate) fn lab_mean_keyvalue_mutation() -> Mutation {
+    let value = lab_mean_value();
+    let mut m = lab_keyvalue_mutation();
+    m.key = DecoratedKey::new(PartitionKey::new(LAB_MEAN_KEY.to_vec()));
+    m.rows = vec![Arc::new(Row {
+        clustering: vec![],
+        cells: vec![(0, CellValue::live(value, LAB_TS))],
+        deletion: DeletionTime::LIVE,
+        primary_key_liveness: LivenessInfo::with_timestamp(LAB_TS),
+    })];
+    m
+}
+
+/// Measured legacy size of the lab-mean entry: the P0 fixture's 233 B, one
+/// key byte fewer and 50 value bytes more.
+pub(crate) const LEGACY_LAB_MEAN_ENTRY_BYTES: usize = 282;
+
+#[test]
+fn legacy_entry_size_at_the_lab_mean_row_is_pinned() {
+    let m = lab_mean_keyvalue_mutation();
+    assert_eq!(Segment::entry_total_size(&m), LEGACY_LAB_MEAN_ENTRY_BYTES);
+    assert_eq!(
+        Segment::entry_total_size_single_row(&m.keyspace, &m.table, &m.key, &m.rows[0]),
+        LEGACY_LAB_MEAN_ENTRY_BYTES,
+        "the single-row write path must size the entry the same way"
+    );
+    assert_eq!(
+        legacy_entry_by_hand_with(&m, &lab_mean_value()).len(),
+        LEGACY_LAB_MEAN_ENTRY_BYTES,
+        "the documented layout disagrees with the encoder"
+    );
+}
+
+/// [`legacy_entry_by_hand`] for any single-cell row.
+fn legacy_entry_by_hand_with(m: &Mutation, value: &[u8]) -> Vec<u8> {
+    let fixture = legacy_entry_by_hand(m);
+    // Everything but the 100 B fixture value and its trailing CRC is the
+    // same layout; swap the value and recompute both CRCs.
+    let payload_end = fixture.len() - 4;
+    let mut payload = fixture[8..payload_end - lab_value().len()].to_vec();
+    let len_at = payload.len() - 4;
+    payload[len_at..].copy_from_slice(&(value.len() as i32).to_be_bytes());
+    payload.extend_from_slice(value);
+    let size = (payload.len() as u32).to_be_bytes();
+    let mut entry = Vec::new();
+    entry.extend_from_slice(&size);
+    entry.extend_from_slice(&crc32fast::hash(&size).to_be_bytes());
+    entry.extend_from_slice(&payload);
+    entry.extend_from_slice(&crc32fast::hash(&payload).to_be_bytes());
+    entry
+}
+
 /// The lab row's legacy entry as hex (233 bytes).
 const LEGACY_KEYVALUE_ENTRY_HEX: &str = concat!(
     "000000ddd92671755e1f2a3b4c5d467f8891a2b3c4d5e6f70009626173656c696e657300086b657976616c75",
