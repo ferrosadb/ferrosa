@@ -11,6 +11,12 @@
 //!   varint encoding plus the check byte and the entry CRC32C the writer
 //!   publishes to its slot.
 //!
+//! - `dictionary_decode/tables_{16,256,4096}`: decode a section of T tables
+//!   and T entries and resolve each entry's table (review finding 5).
+//! - `close_trailer/cached_T` vs `rebuild_T`: the dictionary work of one
+//!   section close, against serializing the dictionary on every close
+//!   (review finding 6).
+//!
 //! Microbenchmarks only: no I/O, no concurrency.
 use std::hint::black_box;
 use std::sync::Arc;
@@ -18,7 +24,8 @@ use std::sync::Arc;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
-use ferrosa_storage::commitlog::v2_codec::{EntryCrc, SectionCrc, SectionHead};
+use ferrosa_storage::commitlog::v2_bench_support::Registry;
+use ferrosa_storage::commitlog::v2_codec::{self, EntryCrc, SectionCrc, SectionHead};
 use ferrosa_storage::commitlog::{v2_entry, Mutation};
 
 const ENTRIES_PER_SECTION: usize = 3_000;
@@ -134,5 +141,83 @@ fn bench_encode(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_section_crc, bench_encode);
+/// One section of `t` tables (listed in reverse) and one entry per table.
+fn many_table_section(t: u32) -> Vec<u8> {
+    let names: Vec<(u32, Vec<u8>)> = (0..t)
+        .rev()
+        .map(|i| (i, format!("table{i}").into_bytes()))
+        .collect();
+    let tables: Vec<(u32, &[u8], &[u8])> = names
+        .iter()
+        .map(|(i, n)| (*i, &b"ks"[..], &n[..]))
+        .collect();
+    let base = TS - 1_000_000;
+    let entries: Vec<_> = (0..t)
+        .map(|i| {
+            let m = lab_mutation(i);
+            let size = v2_entry::encoded_size(&m, i, base).expect("encodable");
+            let mut bytes = vec![0u8; size.total];
+            v2_entry::encode_into(&mut bytes, size, &m, i, base);
+            v2_codec::decode_entry(&bytes, base).expect("decodes").0
+        })
+        .collect();
+    v2_codec::encode_section((1, 42, base), &tables, &entries).expect("encodes")
+}
+
+/// Review finding 5: decoding a section and resolving each entry's table,
+/// at several table counts. With a linear dictionary the per-table cost
+/// grows with T; with the indexed one it stays flat.
+fn bench_dictionary(c: &mut Criterion) {
+    let mut group = c.benchmark_group("dictionary_decode");
+    for t in [16u32, 256, 4096] {
+        let bytes = many_table_section(t);
+        group.throughput(Throughput::Elements(u64::from(t)));
+        group.bench_function(format!("tables_{t}"), |b| {
+            b.iter(|| {
+                let (section, _) =
+                    v2_codec::decode_frame(black_box(&bytes), 42, u32::MAX).expect("decodes");
+                let resolved = section
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| section.table(e.table).is_some())
+                    .count();
+                black_box(resolved)
+            })
+        });
+    }
+    group.finish();
+}
+
+/// Review finding 6: the dictionary work of one section close at a fixed
+/// registry size. `cached` is the close path (the snapshot's trailer);
+/// `rebuild` serializes the whole dictionary, what every close did before.
+fn bench_close_trailer(c: &mut Criterion) {
+    let mut group = c.benchmark_group("close_trailer");
+    for t in [16u32, 256, 4096] {
+        let registry = Registry::with_tables(t);
+        let names: Vec<Vec<u8>> = (0..t).map(|i| format!("t{i}").into_bytes()).collect();
+        group.bench_function(format!("cached_{t}"), |b| {
+            b.iter(|| black_box(registry.close_trailer_len()))
+        });
+        group.bench_function(format!("rebuild_{t}"), |b| {
+            b.iter(|| {
+                let tables: Vec<(u32, &[u8], &[u8])> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (i as u32, &b"ks"[..], &n[..]))
+                    .collect();
+                black_box(v2_codec::encode_trailer(&tables).len())
+            })
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_section_crc,
+    bench_encode,
+    bench_dictionary,
+    bench_close_trailer
+);
 criterion_main!(benches);

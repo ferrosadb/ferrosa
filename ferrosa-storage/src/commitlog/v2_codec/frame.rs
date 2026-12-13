@@ -19,6 +19,25 @@ pub const KIND_LOG: u8 = 3;
 /// Checksummed bytes before the entries: frame head, `base_ts`, `entries_len`.
 const CHECKED_HEAD_LEN: usize = SECTION_PREFIX_LEN - FRAME_PREFIX_LEN;
 
+#[cfg(test)]
+thread_local! {
+    /// Table-dictionary probes (one per element looked at) on this thread.
+    static DICT_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one dictionary probe, for the cost tests.
+#[inline]
+fn probe() {
+    #[cfg(test)]
+    DICT_PROBES.with(|p| p.set(p.get() + 1));
+}
+
+/// Dictionary probes on this thread since it started.
+#[cfg(test)]
+pub(crate) fn dict_probes() -> u64 {
+    DICT_PROBES.with(|p| p.get())
+}
+
 /// One table of a section's dictionary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrailerTable {
@@ -40,15 +59,99 @@ pub struct Section {
     /// Timestamp base of the entries.
     pub base_ts: i64,
     /// The table dictionary.
-    pub tables: Vec<TrailerTable>,
+    pub tables: TableDict,
     /// The entries with their offsets from the frame's first byte.
     pub entries: Vec<(u32, Entry)>,
 }
 
 impl Section {
-    /// The dictionary row for `index`.
+    /// The dictionary row for `index`, in constant time.
     pub fn table(&self, index: u32) -> Option<&TrailerTable> {
-        self.tables.iter().find(|t| t.index == index)
+        self.tables.get(index)
+    }
+}
+
+/// A section's table dictionary, in trailer order, with a constant-time
+/// lookup by index. The writer numbers tables densely from zero, so the
+/// lookup is a vector indexed by table index; a trailer with an index past
+/// four times its table count (legal, never written by
+/// this writer) is looked up through a hash map instead. Either is bounded
+/// by the table count, which the trailer's length bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TableDict {
+    tables: Vec<TrailerTable>,
+    /// `dense[index]` is the table's position plus one; zero is absent.
+    dense: Vec<u32>,
+    /// Indices too large for `dense`: index to position.
+    sparse: std::collections::HashMap<u32, u32>,
+}
+
+impl TableDict {
+    /// Dense slots allowed per table before falling back to the hash map.
+    const DENSE_SLACK: usize = 4;
+
+    /// A dictionary with room for `count` tables.
+    fn with_capacity(count: usize) -> Self {
+        Self {
+            tables: Vec::with_capacity(count),
+            dense: Vec::with_capacity(count),
+            sparse: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Appends a table; `false` (and nothing added) if its index is listed.
+    fn insert(&mut self, table: TrailerTable, count: usize) -> bool {
+        probe();
+        let position = self.tables.len() as u32 + 1;
+        let index = table.index as usize;
+        if index < count.saturating_mul(Self::DENSE_SLACK).max(16) {
+            if self.dense.len() <= index {
+                self.dense.resize(index + 1, 0);
+            }
+            if self.dense[index] != 0 {
+                return false;
+            }
+            self.dense[index] = position;
+        } else if self.sparse.insert(table.index, position).is_some() {
+            return false;
+        }
+        self.tables.push(table);
+        true
+    }
+
+    /// A dictionary of `tables`, in order; `None` if an index repeats.
+    pub fn from_tables(tables: Vec<TrailerTable>) -> Option<Self> {
+        let count = tables.len();
+        let mut dict = Self::with_capacity(count);
+        for table in tables {
+            if !dict.insert(table, count) {
+                return None;
+            }
+        }
+        Some(dict)
+    }
+
+    /// The table listed under `index`.
+    pub fn get(&self, index: u32) -> Option<&TrailerTable> {
+        probe();
+        let position = match self.dense.get(index as usize) {
+            Some(&p) if p != 0 => p,
+            _ => *self.sparse.get(&index)?,
+        };
+        self.tables.get(position as usize - 1)
+    }
+
+    /// Whether `index` is listed.
+    pub fn contains(&self, index: u32) -> bool {
+        self.get(index).is_some()
+    }
+}
+
+impl std::ops::Deref for TableDict {
+    type Target = [TrailerTable];
+
+    fn deref(&self) -> &[TrailerTable] {
+        &self.tables
     }
 }
 
@@ -436,7 +539,7 @@ pub fn verify_frame(
         } else {
             (peek_entry_table(entry_body).map_err(body_err)?, None)
         };
-        if !tables.iter().any(|t| t.index == index) {
+        if !tables.contains(index) {
             return Err(FrameError::UnknownTable { index });
         }
         entries.push(LazyEntry {
@@ -462,14 +565,14 @@ pub fn verify_frame(
 fn decode_entries(
     bytes: &[u8],
     base_ts: i64,
-    tables: &[TrailerTable],
+    tables: &TableDict,
 ) -> Result<Vec<(u32, Entry)>, FrameError> {
     let mut entries = Vec::new();
     let mut at = 0usize;
     while at < bytes.len() {
         let (entry, used) =
             decode_entry(&bytes[at..], base_ts).map_err(|e| FrameError::Body(Box::new(e)))?;
-        if !tables.iter().any(|t| t.index == entry.table) {
+        if !tables.contains(entry.table) {
             return Err(FrameError::UnknownTable { index: entry.table });
         }
         let offset = (SECTION_PREFIX_LEN + at) as u32;
@@ -479,25 +582,27 @@ fn decode_entries(
     Ok(entries)
 }
 
-fn decode_trailer(bytes: &[u8]) -> Result<Vec<TrailerTable>, CodecError> {
+fn decode_trailer(bytes: &[u8]) -> Result<TableDict, CodecError> {
     let mut r = Reader::new(bytes);
     let count = r.varint("trailer.count")?;
-    let mut tables = Vec::with_capacity(usize::try_from(count).map_or(0, |c| c.min(bytes.len())));
+    // Each table takes at least three bytes, so the trailer bounds the count.
+    let count = usize::try_from(count).map_or(bytes.len(), |c| c.min(bytes.len()));
+    let mut tables = TableDict::with_capacity(count);
     for _ in 0..count {
         let index = r.varint_u32("trailer.index")?;
         let keyspace = r.lp("trailer.keyspace")?.to_vec();
         let table = r.lp("trailer.table")?.to_vec();
-        if tables.iter().any(|t: &TrailerTable| t.index == index) {
+        let fresh = TrailerTable {
+            index,
+            keyspace,
+            table,
+        };
+        if !tables.insert(fresh, count) {
             return Err(CodecError::out_of_range(
                 "trailer.index (listed twice)",
                 u64::from(index),
             ));
         }
-        tables.push(TrailerTable {
-            index,
-            keyspace,
-            table,
-        });
     }
     if r.remaining() != 0 {
         return Err(CodecError::TrailingBytes {

@@ -66,8 +66,8 @@ pub use entry::{
 pub(crate) use frame::is_torn_frame_head;
 pub use frame::{
     decode_frame, encode_frame_prefix, encode_section, encode_trailer, trailer_len, verify_frame,
-    EntryCrc, FrameError, LazyEntry, Section, SectionCrc, SectionHead, TrailerTable, VerifiedFrame,
-    FRAME_HEAD_LEN, FRAME_PREFIX_LEN, KIND_LOG, SECTION_PREFIX_LEN, SYNC,
+    EntryCrc, FrameError, LazyEntry, Section, SectionCrc, SectionHead, TableDict, TrailerTable,
+    VerifiedFrame, FRAME_HEAD_LEN, FRAME_PREFIX_LEN, KIND_LOG, SECTION_PREFIX_LEN, SYNC,
 };
 pub use scan::{salvage_walk, scan, Piece, SalvagedEntry};
 

@@ -636,6 +636,81 @@ fn one_entry(n: u8) -> Entry {
     }
 }
 
+/// A section of `t` tables (listed in reverse, the worst order for a scan)
+/// and one entry per table.
+fn many_table_section(t: u32) -> Vec<u8> {
+    let names: Vec<(u32, Vec<u8>)> = (0..t)
+        .rev()
+        .map(|i| (i, format!("t{i}").into_bytes()))
+        .collect();
+    let tables: Vec<(u32, &[u8], &[u8])> = names
+        .iter()
+        .map(|(i, n)| (*i, &b"ks"[..], &n[..]))
+        .collect();
+    let entries: Vec<Entry> = (0..t)
+        .map(|i| Entry {
+            table: i,
+            ..one_entry(i as u8)
+        })
+        .collect();
+    encode_section((1, 7, BASE), &tables, &entries).unwrap()
+}
+
+/// Dictionary probes to decode a section of `t` tables and resolve every
+/// entry's table.
+fn probes_to_decode(t: u32) -> u64 {
+    let bytes = many_table_section(t);
+    let before = frame::dict_probes();
+    let (section, _) = decode_frame(&bytes, 7, u32::MAX).unwrap();
+    for (_, entry) in &section.entries {
+        assert!(section.table(entry.table).is_some());
+    }
+    frame::dict_probes() - before
+}
+
+/// Review finding 5: duplicate detection and entry resolution are constant
+/// per table and per entry, not a scan of the dictionary. The probe count
+/// grows linearly with the table count (T tables, T entries).
+#[test]
+fn table_dictionary_cost_is_linear_in_tables_and_entries() {
+    for t in [16u32, 128, 1024] {
+        let probes = probes_to_decode(t);
+        let bound = 4 * u64::from(t);
+        assert!(
+            probes <= bound,
+            "{t} tables and {t} entries took {probes} dictionary probes; a constant-time \
+             lookup takes at most {bound}"
+        );
+    }
+}
+
+/// A trailer that lists one index twice is refused, sparse indices too.
+#[test]
+fn a_trailer_listing_an_index_twice_is_refused_and_sparse_indices_resolve() {
+    let entry = |table| Entry {
+        table,
+        ..one_entry(1)
+    };
+    let twice = encode_section(
+        (1, 7, BASE),
+        &[(5, b"ks", b"a"), (9, b"ks", b"b"), (5, b"ks", b"c")],
+        &[entry(5)],
+    )
+    .unwrap();
+    assert!(decode_frame(&twice, 7, u32::MAX).is_err());
+    let far = u32::MAX - 1;
+    let sparse = encode_section(
+        (1, 7, BASE),
+        &[(far, b"ks", b"far"), (3, b"ks", b"near")],
+        &[entry(far), entry(3)],
+    )
+    .unwrap();
+    let (section, _) = decode_frame(&sparse, 7, u32::MAX).unwrap();
+    assert_eq!(section.table(far).unwrap().table, b"far");
+    assert_eq!(section.table(3).unwrap().table, b"near");
+    assert!(section.table(4).is_none());
+}
+
 /// A damaged trailer quarantines its section; the check bytes still walk
 /// every entry for the quarantine report.
 #[test]

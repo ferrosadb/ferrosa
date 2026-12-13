@@ -362,6 +362,18 @@ pub(crate) enum Lookup {
 /// A registered table: `(keyspace, table)` as bytes.
 type TableName = (Box<[u8]>, Box<[u8]>);
 
+#[cfg(test)]
+thread_local! {
+    /// Trailers serialized on this thread, for the close-cost test.
+    static TRAILER_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Trailers serialized on this thread since it started.
+#[cfg(test)]
+pub(crate) fn trailer_builds() -> u64 {
+    TRAILER_BUILDS.with(|b| b.get())
+}
+
 /// An immutable view of the tables a segment has registered.
 #[derive(Default)]
 pub(crate) struct RegistrySnapshot {
@@ -369,6 +381,10 @@ pub(crate) struct RegistrySnapshot {
     by_hash: HashMap<u64, Vec<u32>>,
     /// Bytes of the per-table records (the count varint is not included).
     records_len: usize,
+    /// The serialized trailer, built by the first close that needs it. The
+    /// snapshot never changes, so neither do these bytes; a registration
+    /// makes a new snapshot with an empty cache.
+    trailer: OnceLock<Box<[u8]>>,
 }
 
 fn name_hash(keyspace: &str, table: &str) -> u64 {
@@ -403,8 +419,14 @@ impl RegistrySnapshot {
         self.names.len()
     }
 
-    /// The trailer bytes listing every registered table.
-    pub(crate) fn trailer(&self) -> Vec<u8> {
+    /// The trailer bytes listing every registered table, serialized once per
+    /// snapshot.
+    pub(crate) fn trailer(&self) -> &[u8] {
+        self.trailer
+            .get_or_init(|| self.build_trailer().into_boxed_slice())
+    }
+
+    fn build_trailer(&self) -> Vec<u8> {
         let tables: Vec<(u32, &[u8], &[u8])> = self
             .names
             .iter()
@@ -412,6 +434,8 @@ impl RegistrySnapshot {
             .map(|(i, (k, t))| (i as u32, &k[..], &t[..]))
             .collect();
         let trailer = encode_trailer(&tables);
+        #[cfg(test)]
+        TRAILER_BUILDS.with(|b| b.set(b.get() + 1));
         debug_assert_eq!(trailer.len(), self.trailer_len());
         trailer
     }
@@ -437,6 +461,7 @@ impl RegistrySnapshot {
                 names,
                 by_hash,
                 records_len,
+                trailer: OnceLock::new(),
             },
             index,
         )

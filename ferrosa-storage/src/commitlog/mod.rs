@@ -40,6 +40,37 @@ pub(crate) mod transaction_record;
 pub mod v2_codec;
 pub mod v2_entry;
 
+/// Hooks for `benches/commitlog_v2_codec.rs`; not an API.
+#[doc(hidden)]
+pub mod v2_bench_support {
+    use super::segment_v2::{Lookup, TableRegistry};
+
+    /// A v2 table registry with `tables` tables registered.
+    pub struct Registry(TableRegistry);
+
+    impl Registry {
+        /// Registers `ks.t0` .. `ks.t{tables - 1}`.
+        pub fn with_tables(tables: u32) -> Self {
+            let registry = TableRegistry::new(usize::MAX);
+            for t in 0..tables {
+                let name = format!("t{t}");
+                assert!(
+                    matches!(registry.index_of(1, "ks", &name), Lookup::Index(i) if i == t),
+                    "table {t} did not register densely"
+                );
+            }
+            Self(registry)
+        }
+
+        /// What one section close does with the dictionary: freeze the
+        /// registry and take its trailer. Returns the trailer's length.
+        pub fn close_trailer_len(&self) -> usize {
+            let (_frozen, tables) = self.0.freeze();
+            tables.trailer().len()
+        }
+    }
+}
+
 pub use config::{
     ArchiveConfig, CommitLogBatchConfig, CommitLogConfig, CommitLogFormat, CommitLogPosition,
     CommitLogSyncMode, SyncStrategyConfig, TableId,
