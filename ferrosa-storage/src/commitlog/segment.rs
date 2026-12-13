@@ -1022,8 +1022,12 @@ impl Segment {
         parts: &MutationParts<'_, R>,
     ) {
         let off = offset as usize;
-        // SAFETY: this writer owns [off, off + size.total): the reservation
-        // came from `allocate_v2`, so no other writer holds an overlapping range.
+        // SAFETY: this writer owns [off, off + size.total) because
+        // `allocate_v2`'s single CAS on the packed `(slot, offset)` word moved
+        // the offset past it for this writer alone, so no other writer and no
+        // close (which reserves only past the offset it CASes) holds an
+        // overlapping range; the bytes are published before the slot, so a
+        // flusher that sees the slot never reads a half-written view.
         let buf = unsafe { self.buffer.range_mut(off, size.total) };
         let crc = parts.encode(buf, size, index, v2.base_ts);
         self.buffer.publish(off + size.total);
