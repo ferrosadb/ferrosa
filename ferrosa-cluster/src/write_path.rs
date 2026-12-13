@@ -428,7 +428,7 @@ fn committed_cdc_event(
         rows: rows.to_vec(),
         timestamp,
         accord_ts: None,
-        mutation_id: uuid::Uuid::new_v4().into_bytes(),
+        mutation_id: ferrosa_common::mutation_id::next_mutation_id(),
     };
     Some((bus, event))
 }

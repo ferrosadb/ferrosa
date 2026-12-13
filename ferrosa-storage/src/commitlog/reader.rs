@@ -97,7 +97,7 @@ impl SegmentReader {
                 descriptor.version
             )));
         }
-        descriptor.check_partitioner()?;
+        descriptor.check_v2()?;
         let v2 = (descriptor.version == FORMAT_VERSION_V2)
             .then(|| Box::new(v2::V2Cursor::new(HEADER_SIZE as u64)));
 

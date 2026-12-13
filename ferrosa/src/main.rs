@@ -309,6 +309,13 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "commitlog_v2_max_section_bytes",
         TunableKind::Count,
     ),
+    // Mutation-id prefixes one v2 segment lists (decision D8), 1..=1024.
+    (
+        "FERROSA_COMMITLOG_V2_MAX_ID_PREFIXES",
+        "storage",
+        "commitlog_v2_max_id_prefixes",
+        TunableKind::Count,
+    ),
     (
         "FERROSA_CACHE_HOT_WINDOW_SECS",
         "storage",
@@ -5640,6 +5647,13 @@ mod tests {
             "33554432",
             "FERROSA_COMMITLOG_V2_MAX_SECTION_BYTES",
             "33554432",
+        ),
+        (
+            "storage",
+            "commitlog_v2_max_id_prefixes",
+            "128",
+            "FERROSA_COMMITLOG_V2_MAX_ID_PREFIXES",
+            "128",
         ),
         (
             "storage",

@@ -104,6 +104,7 @@ prop_compose! {
             kind: if txn { EntryKind::TransactionRecord } else { EntryKind::Mutation },
             non_idempotent,
             mutation_id,
+            id_dict: None,
             table,
             key,
             timestamp,
@@ -125,6 +126,7 @@ prop_compose! {
             kind: EntryKind::Mutation,
             non_idempotent: claimed,
             mutation_id: id,
+            id_dict: None,
             table: 0,
             key,
             timestamp: BASE,
@@ -217,7 +219,7 @@ impl Tables {
 
 fn section_bytes(seg: u64, ord: u32, base: i64, entries: &[Entry]) -> Vec<u8> {
     let tables = Tables::for_entries(entries);
-    encode_section((ord, seg, base), &tables.refs(), entries).expect("encodable")
+    encode_section((ord, seg, base), &tables.refs(), &[], entries).expect("encodable")
 }
 
 fn applied(pieces: &[Piece]) -> Vec<&Section> {
@@ -423,7 +425,7 @@ proptest! {
     ) {
         let mut tables = Tables::for_entries(&entries);
         let dropped = tables.0.remove(0).0;
-        let bytes = encode_section((0, 7, BASE), &tables.refs(), &entries).unwrap();
+        let bytes = encode_section((0, 7, BASE), &tables.refs(), &[], &entries).unwrap();
         prop_assert_eq!(
             decode_frame(&bytes, 7, LIMIT).map(|_| ()),
             Err(FrameError::UnknownTable { index: dropped })
@@ -442,6 +444,7 @@ fn v2_encoder_refuses_counter_without_id() {
         kind: EntryKind::Mutation,
         non_idempotent: true,
         mutation_id: [0u8; 16],
+        id_dict: None,
         table: 0,
         key: b"counter-row".to_vec(),
         timestamp: BASE,
@@ -453,6 +456,7 @@ fn v2_encoder_refuses_counter_without_id() {
     );
     let with_id = Entry {
         mutation_id: [9u8; 16],
+        id_dict: None,
         ..entry
     };
     assert!(entry_size(&with_id.head(), BASE, &with_id.rows).is_ok());
@@ -500,6 +504,7 @@ fn the_encoder_derives_non_idempotent_from_a_rebind_cell_and_refuses_a_zero_id()
         kind: EntryKind::Mutation,
         non_idempotent: false,
         mutation_id: [0u8; 16],
+        id_dict: None,
         table: 0,
         key: b"list-row".to_vec(),
         timestamp: BASE,
@@ -511,6 +516,7 @@ fn the_encoder_derives_non_idempotent_from_a_rebind_cell_and_refuses_a_zero_id()
     );
     let with_id = Entry {
         mutation_id: [7u8; 16],
+        id_dict: None,
         ..entry
     };
     let (bytes, _) = encode(&with_id, BASE);
@@ -529,6 +535,7 @@ fn the_decoder_rejects_a_non_idempotent_flag_that_disagrees_with_the_cells() {
         kind: EntryKind::Mutation,
         non_idempotent: true,
         mutation_id: [7u8; 16],
+        id_dict: None,
         table: 0,
         key: b"list-row".to_vec(),
         timestamp: BASE,
@@ -544,6 +551,7 @@ fn the_decoder_rejects_a_non_idempotent_flag_that_disagrees_with_the_cells() {
     let plain = one_entry(4);
     let plain = Entry {
         mutation_id: [5u8; 16],
+        id_dict: None,
         ..plain
     };
     let (bytes, _) = encode(&plain, BASE);
@@ -563,6 +571,7 @@ fn a_checksum_taken_before_a_writer_finished_rejects_the_section() {
         kind: EntryKind::Mutation,
         non_idempotent: false,
         mutation_id: [0u8; 16],
+        id_dict: None,
         table: 0,
         key: b"k".to_vec(),
         timestamp: BASE,
@@ -579,7 +588,7 @@ fn a_checksum_taken_before_a_writer_finished_rejects_the_section() {
         base_ts: BASE,
         entries_len: crc.len,
     };
-    let trailer = encode_trailer(&[(0, b"ks", b"t")]);
+    let trailer = encode_trailer(&[(0, b"ks", b"t")], &[]);
     let mut section_crc = SectionCrc::new(head);
     section_crc.push(early);
     let mut frame = section_crc.finish(&trailer).unwrap().to_vec();
@@ -616,6 +625,7 @@ fn one_entry(n: u8) -> Entry {
         kind: EntryKind::Mutation,
         non_idempotent: false,
         mutation_id: [0u8; 16],
+        id_dict: None,
         table: 0,
         key: vec![n; 8],
         timestamp: BASE + i64::from(n),
@@ -653,7 +663,7 @@ fn many_table_section(t: u32) -> Vec<u8> {
             ..one_entry(i as u8)
         })
         .collect();
-    encode_section((1, 7, BASE), &tables, &entries).unwrap()
+    encode_section((1, 7, BASE), &tables, &[], &entries).unwrap()
 }
 
 /// Dictionary probes to decode a section of `t` tables and resolve every
@@ -694,6 +704,7 @@ fn a_trailer_listing_an_index_twice_is_refused_and_sparse_indices_resolve() {
     let twice = encode_section(
         (1, 7, BASE),
         &[(5, b"ks", b"a"), (9, b"ks", b"b"), (5, b"ks", b"c")],
+        &[],
         &[entry(5)],
     )
     .unwrap();
@@ -702,6 +713,7 @@ fn a_trailer_listing_an_index_twice_is_refused_and_sparse_indices_resolve() {
     let sparse = encode_section(
         (1, 7, BASE),
         &[(far, b"ks", b"far"), (3, b"ks", b"near")],
+        &[],
         &[entry(far), entry(3)],
     )
     .unwrap();

@@ -107,7 +107,7 @@ use super::descriptor::{SegmentDescriptor, HEADER_SIZE};
 use super::mutation::Mutation;
 use super::segment_v2::{self, Lookup, V2State, V2Tunables, CLOSED_SLOTS, OFFSET_MASK};
 use super::v2_codec::{SectionCrc, SectionHead, SECTION_PREFIX_LEN};
-use super::v2_entry::MutationParts;
+use super::v2_entry::{EntryAt, MutationParts};
 
 /// What [`Segment::allocate_v2`] did.
 enum V2Alloc {
@@ -1142,8 +1142,14 @@ impl Segment {
                 )))
             }
         };
+        // Looked up before the allocation, as the table is: a prefix registered here is in
+        // every trailer frozen after this point, so the section the entry lands in lists it.
+        let at = EntryAt {
+            table: index,
+            id_dict: v2.registry.id_dict(self.id, &parts.mutation_id),
+        };
         let size = parts
-            .size(index, v2.base_ts)
+            .size(at, v2.base_ts)
             .map_err(ferrosa_common::Error::from)?;
         // Saturating: a segment smaller than its trailer reserve has no room
         // at all, and refuses every entry below rather than underflowing.
@@ -1180,7 +1186,7 @@ impl Segment {
         if let Some(hook) = hook {
             hook();
         }
-        self.write_v2_entry(v2, offset, slot, size, index, parts);
+        self.write_v2_entry(v2, offset, slot, size, at, parts);
         guard.armed = false;
         Ok(Some((
             CommitLogPosition {
@@ -1229,7 +1235,7 @@ impl Segment {
         offset: u64,
         slot: u32,
         size: super::v2_codec::EntrySize,
-        index: u32,
+        at: EntryAt,
         parts: &MutationParts<'_, R>,
     ) {
         let off = offset as usize;
@@ -1240,7 +1246,7 @@ impl Segment {
         // overlapping range; the bytes are published before the slot, so a
         // flusher that sees the slot never reads a half-written view.
         let buf = unsafe { self.buffer.range_mut(off, size.total) };
-        let crc = parts.encode(buf, size, index, v2.base_ts);
+        let crc = parts.encode(buf, size, at, v2.base_ts);
         self.buffer.publish(off + size.total);
         let slots = v2.slots.load();
         let slots = slots

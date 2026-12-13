@@ -39,6 +39,7 @@ here so storage and schema share it without a cycle through `ferrosa-sstable`.
 | `schema` (`src/schema.rs`) | 637 | `TableSchema`, `ColumnDefinition`, `PinConfig`; fail-loud `fixed_width_for_marshal_type` / `validate_cell_bytes` / `validate_clustering_shape`; legacy column-order detector |
 | `geometry` (`src/geometry.rs`) | 436 | `Geometry` (Point + single-ring Polygon), WKB `marshal_wkb` / `parse_wkb` |
 | `cql_type` (`src/cql_type.rs`) | 334 | `CqlType` (full type tree + `type_id`), `CqlValue` (runtime value, IEEE-754-total `Ord`), bigint serde |
+| `mutation_id` (`src/mutation_id.rs`) | ~350 | The engine's one mutation-id generator (decision D8): UUIDv8 = 60-bit per-process random prefix + 62-bit counter, one atomic add per id, fresh prefix at counter overflow; `compose`/`decompose`/`is_structured` and the halves the commit log's prefix dictionary stores |
 | `murmur3` (`src/murmur3.rs`) | 283 | Cassandra-bit-compatible `hash3_x64_128` (preserves the tail sign-extension bug) |
 | `key` (`src/key.rs`) | ~330 | `PartitionKey` (shared immutable bytes on a `CellBytes` owner: a clone is a refcount bump, `new(Vec)` adopts the buffer; 8 bytes), `DecoratedKey` (cached token, token-then-bytes order, `filter_hash`; 16 bytes). Goldens pin Hash, Eq/Ord, Debug and the filter hash |
 | `error` (`src/error.rs`) | 168 | `Error` (8-byte boxed `ErrorKind`, so storage `Result`s return in registers) / `Result`; typed `CorruptSstable` repair signal; `is_backpressure` |

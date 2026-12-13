@@ -28,6 +28,7 @@ use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 use ferrosa_storage::commitlog::v2_bench_support::Registry;
 use ferrosa_storage::commitlog::v2_codec::{self, EntryCrc, SectionCrc, SectionHead};
+use ferrosa_storage::commitlog::v2_entry::EntryAt;
 use ferrosa_storage::commitlog::{v2_entry, Mutation};
 
 const ENTRIES_PER_SECTION: usize = 3_000;
@@ -63,14 +64,14 @@ fn section(base: i64) -> (Vec<u8>, Vec<EntryCrc>) {
     let mut crcs = Vec::with_capacity(ENTRIES_PER_SECTION);
     for n in 0..ENTRIES_PER_SECTION as u32 {
         let m = lab_mutation(n);
-        let size = v2_entry::encoded_size(&m, 0, base).expect("encodable");
+        let size = v2_entry::encoded_size(&m, EntryAt::inline(0), base).expect("encodable");
         let start = bytes.len();
         bytes.resize(start + size.total, 0);
         crcs.push(v2_entry::encode_into(
             &mut bytes[start..],
             size,
             &m,
-            0,
+            EntryAt::inline(0),
             base,
         ));
     }
@@ -130,12 +131,12 @@ fn bench_encode(c: &mut Criterion) {
     group.bench_function("v2", |b| {
         b.iter(|| {
             let m = black_box(&m);
-            let size = v2_entry::encoded_size(m, 0, base).expect("encodable");
+            let size = v2_entry::encoded_size(m, EntryAt::inline(0), base).expect("encodable");
             black_box(v2_entry::encode_into(
                 &mut out[..size.total],
                 size,
                 m,
-                0,
+                EntryAt::inline(0),
                 base,
             ))
         })
@@ -157,13 +158,13 @@ fn many_table_section(t: u32) -> Vec<u8> {
     let entries: Vec<_> = (0..t)
         .map(|i| {
             let m = lab_mutation(i);
-            let size = v2_entry::encoded_size(&m, i, base).expect("encodable");
+            let size = v2_entry::encoded_size(&m, EntryAt::inline(i), base).expect("encodable");
             let mut bytes = vec![0u8; size.total];
-            v2_entry::encode_into(&mut bytes, size, &m, i, base);
+            v2_entry::encode_into(&mut bytes, size, &m, EntryAt::inline(i), base);
             v2_codec::decode_entry(&bytes, base).expect("decodes").0
         })
         .collect();
-    v2_codec::encode_section((1, 42, base), &tables, &entries).expect("encodes")
+    v2_codec::encode_section((1, 42, base), &tables, &[], &entries).expect("encodes")
 }
 
 /// Review finding 5: decoding a section and resolving each entry's table,
@@ -208,7 +209,7 @@ fn bench_close_trailer(c: &mut Criterion) {
                     .enumerate()
                     .map(|(i, n)| (i as u32, &b"ks"[..], &n[..]))
                     .collect();
-                black_box(v2_codec::encode_trailer(&tables).len())
+                black_box(v2_codec::encode_trailer(&tables, &[]).len())
             })
         });
     }

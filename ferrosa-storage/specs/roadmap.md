@@ -13,6 +13,16 @@ open work lives in specs and the items below.
 
 ## Done (recent)
 
+- **Structured mutation ids in the v2 commit log (decision D8, 2026-12-13).**
+  One generator (`ferrosa_common::mutation_id`) replaces the four UUIDv4 mint
+  sites; v2 sections list each id prefix once and entries store a prefix index
+  and counter delta. Lab-mean entry 190 B to 176 B at a prefix's first id and
+  178 B about 100k ids later (282 B legacy). Descriptor v2 revision 1; pre-D8
+  v2 segments are refused (FMEA ST-131..ST-134). Lean: `CommitLogFrame`
+  `id_round_trip`, `mkId_injective`. The default stays `legacy`. Open: the lab
+  proof run after lab-clv2; dbaas consume-once restore (t_681c13fa); keyed CDC
+  `event_id` (t_c20dab62); catch-up digest (t_d3487d3e).
+
 - **Commit log v2 on fnf framing, behind `commitlog_format` (2026-12-12).**
   Steps P0, P1 and P3 of `ferrosa-suite/specs/commitlog-fnf/project-plan.md`:
   a pure codec (`commitlog/v2_codec`), descriptor version 2 naming the

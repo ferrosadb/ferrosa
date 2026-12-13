@@ -434,7 +434,7 @@ pub fn encode_single_row_mutation(
     timestamp: i64,
 ) -> Bytes {
     let encoded = Mutation::serialize_borrowed_rows(
-        Uuid::new_v4().into_bytes(),
+        ferrosa_common::mutation_id::next_mutation_id(),
         keyspace,
         table,
         key,

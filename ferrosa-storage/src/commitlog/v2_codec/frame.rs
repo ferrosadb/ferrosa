@@ -2,7 +2,9 @@
 //! the entries, the trailer. Model: `CommitLogFrame.encFrame` / `decFrame`.
 
 use super::crc::CrcAccumulator;
-use super::entry::{decode_entry, encode_entry, entry_size, peek_entry_table, walk_entry, Entry};
+use super::entry::{
+    decode_entry_in, encode_entry, entry_size, peek_entry_table, walk_entry, Entry, IdDict,
+};
 use super::{CodecError, Reader, Sink};
 
 /// fnf's sync word, the first four bytes of every frame (little-endian).
@@ -49,6 +51,84 @@ pub struct TrailerTable {
     pub table: Vec<u8>,
 }
 
+/// One record of a section's id-prefix dictionary (decision D8): a structured id whose high
+/// half is `prefix` and whose low half is `base + delta` is stored as `(index, delta)`.
+/// Lean: `CommitLogFrame.PrefixRec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrailerPrefix {
+    /// The index entries use.
+    pub index: u32,
+    /// The ids' high half (bytes 0..8), version nibble included.
+    pub prefix: u64,
+    /// The low half (bytes 8..16) deltas are taken from.
+    pub base: u64,
+}
+
+/// Bytes of a prefix record past its index: prefix and base.
+const PREFIX_RECORD_FIXED: usize = 16;
+
+impl TrailerPrefix {
+    /// How `id` is stored against this record, or `None` if it must be stored whole: it is
+    /// not structured, has another prefix, or its delta does not fit an `i64`.
+    /// Lean: `CommitLogFrame.encIdRef`.
+    pub fn id_dict(&self, id: &[u8; 16]) -> Option<IdDict> {
+        use ferrosa_common::mutation_id::{high_half, is_structured, low_half};
+        if !is_structured(id) || high_half(id) != self.prefix {
+            return None;
+        }
+        let delta = i64::try_from(i128::from(low_half(id)) - i128::from(self.base)).ok()?;
+        Some(IdDict {
+            index: self.index,
+            delta,
+        })
+    }
+}
+
+/// A section's id-prefix dictionary, with a lookup by index. Bounded by the trailer's length:
+/// each record takes at least 17 bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrefixDict {
+    records: Vec<TrailerPrefix>,
+    by_index: std::collections::HashMap<u32, u32>,
+}
+
+impl PrefixDict {
+    /// A dictionary of `records`, in order; `None` if an index repeats.
+    pub fn from_records(records: Vec<TrailerPrefix>) -> Option<Self> {
+        let mut by_index = std::collections::HashMap::with_capacity(records.len());
+        for (position, r) in records.iter().enumerate() {
+            if by_index.insert(r.index, position as u32).is_some() {
+                return None;
+            }
+        }
+        Some(Self { records, by_index })
+    }
+
+    /// The record listed under `index`.
+    pub fn get(&self, index: u32) -> Option<&TrailerPrefix> {
+        self.records.get(*self.by_index.get(&index)? as usize)
+    }
+
+    /// The whole id a dictionary id stands for. A record the trailer does not list, or a delta
+    /// outside the counter field, is refused, never guessed. Lean: `CommitLogFrame.resolveId`.
+    pub fn resolve(&self, d: IdDict) -> Result<[u8; 16], CodecError> {
+        let record = self
+            .get(d.index)
+            .ok_or(CodecError::UnknownIdPrefix { index: d.index })?;
+        let low = u64::try_from(i128::from(record.base) + i128::from(d.delta))
+            .map_err(|_| CodecError::IdDeltaOutOfRange { index: d.index })?;
+        Ok(ferrosa_common::mutation_id::from_halves(record.prefix, low))
+    }
+}
+
+impl std::ops::Deref for PrefixDict {
+    type Target = [TrailerPrefix];
+
+    fn deref(&self) -> &[TrailerPrefix] {
+        &self.records
+    }
+}
+
 /// A decoded, verified section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
@@ -60,6 +140,8 @@ pub struct Section {
     pub base_ts: i64,
     /// The table dictionary.
     pub tables: TableDict,
+    /// The id-prefix dictionary (decision D8).
+    pub prefixes: PrefixDict,
     /// The entries with their offsets from the frame's first byte.
     pub entries: Vec<(u32, Entry)>,
 }
@@ -267,28 +349,39 @@ pub fn encode_frame_prefix(head: &SectionHead, len: u32, crc: u32) -> [u8; SECTI
     out
 }
 
-/// The trailer naming `tables`: `(index, keyspace, table)`.
-pub fn encode_trailer(tables: &[(u32, &[u8], &[u8])]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(trailer_len(tables));
-    out.varint(tables.len() as u64);
+fn put_trailer<S: Sink>(s: &mut S, tables: &[(u32, &[u8], &[u8])], prefixes: &[TrailerPrefix]) {
+    s.varint(tables.len() as u64);
     for (index, keyspace, table) in tables {
-        out.varint(u64::from(*index));
-        out.lp(keyspace);
-        out.lp(table);
+        s.varint(u64::from(*index));
+        s.lp(keyspace);
+        s.lp(table);
     }
+    s.varint(prefixes.len() as u64);
+    for p in prefixes {
+        s.varint(u64::from(p.index));
+        s.bytes(&p.prefix.to_be_bytes());
+        s.bytes(&p.base.to_be_bytes());
+    }
+}
+
+/// The trailer naming `tables` (`(index, keyspace, table)`), then the id-prefix records
+/// (decision D8: `index varint | prefix u64 | base u64`, big-endian).
+pub fn encode_trailer(tables: &[(u32, &[u8], &[u8])], prefixes: &[TrailerPrefix]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(trailer_len(tables, prefixes));
+    put_trailer(&mut out, tables, prefixes);
     out
 }
 
-/// The bytes [`encode_trailer`] writes for `tables`.
-pub fn trailer_len(tables: &[(u32, &[u8], &[u8])]) -> usize {
+/// The bytes [`encode_trailer`] writes.
+pub fn trailer_len(tables: &[(u32, &[u8], &[u8])], prefixes: &[TrailerPrefix]) -> usize {
     let mut counter = super::Counter::default();
-    counter.varint(tables.len() as u64);
-    for (index, keyspace, table) in tables {
-        counter.varint(u64::from(*index));
-        counter.lp(keyspace);
-        counter.lp(table);
-    }
+    put_trailer(&mut counter, tables, prefixes);
     counter.0
+}
+
+/// Bytes one id-prefix record takes in a trailer.
+pub(crate) fn prefix_record_len(index: u32) -> usize {
+    super::varint_len(u64::from(index)) + PREFIX_RECORD_FIXED
 }
 
 /// Encodes a whole section, for tests and tools. The checksum comes from the
@@ -296,6 +389,7 @@ pub fn trailer_len(tables: &[(u32, &[u8], &[u8])]) -> usize {
 pub fn encode_section(
     head: (u32, u64, i64),
     tables: &[(u32, &[u8], &[u8])],
+    prefixes: &[TrailerPrefix],
     entries: &[Entry],
 ) -> Result<Vec<u8>, CodecError> {
     let (ordinal, segment_id, base_ts) = head;
@@ -325,7 +419,7 @@ pub fn encode_section(
     for c in crcs {
         crc.push(c);
     }
-    let trailer = encode_trailer(tables);
+    let trailer = encode_trailer(tables, prefixes);
     let prefix = crc
         .finish(&trailer)
         .map_err(|_| CodecError::too_long("section", body.len() + trailer.len()))?;
@@ -469,14 +563,15 @@ pub fn decode_frame(
         return Err(FrameError::Shape("entries_len runs past the frame"));
     }
     let (entry_bytes, trailer) = region.split_at(entries_len);
-    let tables = decode_trailer(trailer).map_err(|e| FrameError::Body(Box::new(e)))?;
-    let entries = decode_entries(entry_bytes, base_ts, &tables)?;
+    let (tables, prefixes) = decode_trailer(trailer).map_err(|e| FrameError::Body(Box::new(e)))?;
+    let entries = decode_entries(entry_bytes, base_ts, &tables, &prefixes)?;
     Ok((
         Section {
             ordinal,
             segment_id,
             base_ts,
             tables,
+            prefixes,
             entries,
         },
         FRAME_PREFIX_LEN + body.len(),
@@ -527,14 +622,15 @@ pub fn verify_frame(
     }
     let (entry_bytes, trailer) = region.split_at(entries_len);
     let body_err = |e| FrameError::Body(Box::new(e));
-    let tables = decode_trailer(trailer).map_err(body_err)?;
+    let (tables, prefixes) = decode_trailer(trailer).map_err(body_err)?;
     let mut entries = Vec::new();
     let mut at = 0usize;
     while at < entry_bytes.len() {
         let (header, entry_body) = walk_entry(&entry_bytes[at..]).map_err(body_err)?;
         let len = header + entry_body.len();
         let (index, entry) = if len <= decode_limit {
-            let (entry, _) = decode_entry(&entry_bytes[at..], base_ts).map_err(body_err)?;
+            let (entry, _) =
+                decode_entry_in(&entry_bytes[at..], base_ts, &prefixes).map_err(body_err)?;
             (entry.table, Some(entry))
         } else {
             (peek_entry_table(entry_body).map_err(body_err)?, None)
@@ -555,6 +651,7 @@ pub fn verify_frame(
             segment_id,
             base_ts,
             tables,
+            prefixes,
             entries: Vec::new(),
         },
         len: FRAME_PREFIX_LEN + body.len(),
@@ -566,12 +663,13 @@ fn decode_entries(
     bytes: &[u8],
     base_ts: i64,
     tables: &TableDict,
+    prefixes: &PrefixDict,
 ) -> Result<Vec<(u32, Entry)>, FrameError> {
     let mut entries = Vec::new();
     let mut at = 0usize;
     while at < bytes.len() {
-        let (entry, used) =
-            decode_entry(&bytes[at..], base_ts).map_err(|e| FrameError::Body(Box::new(e)))?;
+        let (entry, used) = decode_entry_in(&bytes[at..], base_ts, prefixes)
+            .map_err(|e| FrameError::Body(Box::new(e)))?;
         if !tables.contains(entry.table) {
             return Err(FrameError::UnknownTable { index: entry.table });
         }
@@ -582,11 +680,52 @@ fn decode_entries(
     Ok(entries)
 }
 
-fn decode_trailer(bytes: &[u8]) -> Result<TableDict, CodecError> {
+fn decode_trailer(bytes: &[u8]) -> Result<(TableDict, PrefixDict), CodecError> {
     let mut r = Reader::new(bytes);
+    let tables = decode_trailer_tables(&mut r, bytes.len())?;
+    let prefixes = decode_trailer_prefixes(&mut r, bytes.len())?;
+    if r.remaining() != 0 {
+        return Err(CodecError::TrailingBytes {
+            extra: r.remaining(),
+        });
+    }
+    Ok((tables, prefixes))
+}
+
+fn decode_trailer_prefixes(r: &mut Reader<'_>, len: usize) -> Result<PrefixDict, CodecError> {
+    let count = r.varint("trailer.prefix_count")?;
+    // Each record takes at least 17 bytes, so the trailer bounds the count.
+    let cap = len / (PREFIX_RECORD_FIXED + 1);
+    let count = usize::try_from(count).map_or(cap, |c| c.min(cap));
+    let mut records = Vec::with_capacity(count);
+    for _ in 0..count {
+        let index = r.varint_u32("trailer.prefix_index")?;
+        let prefix = u64::from_be_bytes(
+            r.bytes(8, "trailer.prefix")?
+                .try_into()
+                .expect("eight bytes"),
+        );
+        let base = u64::from_be_bytes(
+            r.bytes(8, "trailer.prefix_base")?
+                .try_into()
+                .expect("eight bytes"),
+        );
+        records.push(TrailerPrefix {
+            index,
+            prefix,
+            base,
+        });
+    }
+    PrefixDict::from_records(records).ok_or(CodecError::out_of_range(
+        "trailer.prefix_index (listed twice)",
+        0,
+    ))
+}
+
+fn decode_trailer_tables(r: &mut Reader<'_>, len: usize) -> Result<TableDict, CodecError> {
     let count = r.varint("trailer.count")?;
     // Each table takes at least three bytes, so the trailer bounds the count.
-    let count = usize::try_from(count).map_or(bytes.len(), |c| c.min(bytes.len()));
+    let count = usize::try_from(count).map_or(len, |c| c.min(len));
     let mut tables = TableDict::with_capacity(count);
     for _ in 0..count {
         let index = r.varint_u32("trailer.index")?;
@@ -603,11 +742,6 @@ fn decode_trailer(bytes: &[u8]) -> Result<TableDict, CodecError> {
                 u64::from(index),
             ));
         }
-    }
-    if r.remaining() != 0 {
-        return Err(CodecError::TrailingBytes {
-            extra: r.remaining(),
-        });
     }
     Ok(tables)
 }

@@ -12,7 +12,9 @@
 //! * the token: replay recomputes it with the partitioner the segment
 //!   descriptor names (FMEA CF-2), so the encoder refuses a mutation whose
 //!   token is not the Murmur3 token of its key;
-//! * keyspace and table: an index into the section trailer (decision D6).
+//! * keyspace and table: an index into the section trailer (decision D6);
+//! * a structured mutation id's 60-bit prefix: an index into the section's prefix records and
+//!   a counter delta (decision D8). Other ids are stored whole.
 //!
 //! Non-idempotent mutations. The storage cell has no counter kind today, so the
 //! only non-idempotent write that can reach the log is an Accord list append
@@ -28,7 +30,7 @@ use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 use super::mutation::{Mutation, CELL_REBIND_LIST_PATH_FLAG};
 use super::v2_codec::{
     entry_size, CellView, CodecError, Entry, EntryCell, EntryCrc, EntryHead, EntryKind, EntrySize,
-    RowSource, Section,
+    IdDict, RowSource, Section,
 };
 
 /// The keyspace a bounded local transaction's envelope is logged under.
@@ -154,8 +156,8 @@ impl<'a> MutationParts<'a, Arc<Row>> {
 }
 
 impl<R: RowSource> MutationParts<'_, R> {
-    /// The entry head, with `table` the segment registry's index.
-    pub(crate) fn head(&self, table: u32) -> EntryHead<'_> {
+    /// The entry head: `at` is where the segment's registry places the entry.
+    pub(crate) fn head(&self, at: EntryAt) -> EntryHead<'_> {
         EntryHead {
             kind: if self.keyspace == TRANSACTION_KEYSPACE {
                 EntryKind::TransactionRecord
@@ -163,14 +165,15 @@ impl<R: RowSource> MutationParts<'_, R> {
                 EntryKind::Mutation
             },
             mutation_id: self.mutation_id,
-            table,
+            id_dict: at.id_dict,
+            table: at.table,
             key: self.key.key.as_bytes(),
             timestamp: self.timestamp,
         }
     }
 
     /// The v2 entry size, or why the mutation cannot be logged in v2.
-    pub(crate) fn size(&self, table: u32, base_ts: i64) -> Result<EntrySize, V2EncodeError> {
+    pub(crate) fn size(&self, at: EntryAt, base_ts: i64) -> Result<EntrySize, V2EncodeError> {
         let murmur3 = Token::from_key(self.key.key.as_bytes());
         if murmur3 != self.key.token {
             return Err(V2EncodeError::ForeignToken(Box::new(TokenMismatch {
@@ -178,7 +181,7 @@ impl<R: RowSource> MutationParts<'_, R> {
                 murmur3: murmur3.0,
             })));
         }
-        entry_size(&self.head(table), base_ts, self.rows).map_err(V2EncodeError::Codec)
+        entry_size(&self.head(at), base_ts, self.rows).map_err(V2EncodeError::Codec)
     }
 
     /// Encodes into `out`, exactly `size.total` bytes from [`Self::size`].
@@ -186,17 +189,37 @@ impl<R: RowSource> MutationParts<'_, R> {
         &self,
         out: &mut [u8],
         size: EntrySize,
-        table: u32,
+        at: EntryAt,
         base_ts: i64,
     ) -> EntryCrc {
-        super::v2_codec::encode_entry(out, size, &self.head(table), base_ts, self.rows)
+        super::v2_codec::encode_entry(out, size, &self.head(at), base_ts, self.rows)
+    }
+}
+
+/// Where a segment's registry places an entry: its table's index and, for an id whose prefix
+/// the segment lists, the id's dictionary form (decision D8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryAt {
+    /// The table's index in the section trailer.
+    pub table: u32,
+    /// `None`: the id is stored whole.
+    pub id_dict: Option<IdDict>,
+}
+
+impl EntryAt {
+    /// Table `table`, id stored whole.
+    pub fn inline(table: u32) -> Self {
+        Self {
+            table,
+            id_dict: None,
+        }
     }
 }
 
 /// Sizes a whole mutation as a v2 entry, refusing it before anything is
 /// allocated if it cannot be logged. Public for benchmarks.
-pub fn encoded_size(m: &Mutation, table: u32, base_ts: i64) -> Result<EntrySize, V2EncodeError> {
-    MutationParts::of(m).size(table, base_ts)
+pub fn encoded_size(m: &Mutation, at: EntryAt, base_ts: i64) -> Result<EntrySize, V2EncodeError> {
+    MutationParts::of(m).size(at, base_ts)
 }
 
 /// Encodes a whole mutation into `out`, which must be exactly the length
@@ -205,10 +228,10 @@ pub fn encode_into(
     out: &mut [u8],
     size: EntrySize,
     m: &Mutation,
-    table: u32,
+    at: EntryAt,
     base_ts: i64,
 ) -> EntryCrc {
-    MutationParts::of(m).encode(out, size, table, base_ts)
+    MutationParts::of(m).encode(out, size, at, base_ts)
 }
 
 /// Why a verified v2 entry does not map back onto a mutation.
@@ -288,9 +311,9 @@ mod tests {
 
     /// The section a single mutation round-trips through, as replay reads it.
     fn round_trip(m: &Mutation) -> Mutation {
-        let size = encoded_size(m, 0, LAB_TS).expect("encodable");
+        let size = encoded_size(m, EntryAt::inline(0), LAB_TS).expect("encodable");
         let mut bytes = vec![0u8; size.total];
-        encode_into(&mut bytes, size, m, 0, LAB_TS);
+        encode_into(&mut bytes, size, m, EntryAt::inline(0), LAB_TS);
         let (entry, used) = super::super::v2_codec::decode_entry(&bytes, LAB_TS).expect("decodes");
         assert_eq!(used, size.total);
         let section = Section {
@@ -305,6 +328,7 @@ mod tests {
                 },
             ])
             .expect("one table"),
+            prefixes: Default::default(),
             entries: vec![],
         };
         entry_to_mutation(entry, &section).expect("maps back")
@@ -337,7 +361,7 @@ mod tests {
         // The writer's base is the segment's, so the delta is the time since the
         // segment opened; a second is a realistic upper end for a 32 MiB segment.
         let base = LAB_TS - 1_000_000;
-        let size = encoded_size(&m, 0, base).expect("encodable");
+        let size = encoded_size(&m, EntryAt::inline(0), base).expect("encodable");
         assert_eq!(
             size.total, V2_KEYVALUE_ENTRY_BYTES,
             "v2 KeyValue entry size changed"
@@ -347,7 +371,9 @@ mod tests {
             ..m.clone()
         };
         assert_eq!(
-            encoded_size(&no_id, 0, base).expect("encodable").total,
+            encoded_size(&no_id, EntryAt::inline(0), base)
+                .expect("encodable")
+                .total,
             V2_KEYVALUE_ENTRY_BYTES_NO_ID
         );
         let saving = 1.0 - size.total as f64 / LEGACY_KEYVALUE_ENTRY_BYTES as f64;
@@ -361,12 +387,39 @@ mod tests {
     }
 
     /// The v2 entry, field by field, for a single-row, single-cell write with
-    /// no clustering, a non-zero id and a cell at the entry's timestamp: the
-    /// lab KeyValue shape. `(field, bytes)`.
+    /// no clustering, a non-zero id stored whole and a cell at the entry's
+    /// timestamp: the lab KeyValue shape. `(field, bytes)`.
     fn v2_ledger(key: usize, value: usize, ts_delta_bytes: usize) -> Vec<(&'static str, usize)> {
+        v2_ledger_with_id(&[("entry.mutation_id", 16)], key, value, ts_delta_bytes)
+    }
+
+    /// [`v2_ledger`] with the id stored through the section's prefix dictionary
+    /// (decision D8): a prefix index and a zigzag counter delta from the
+    /// record's base.
+    fn v2_ledger_d8(
+        delta: i64,
+        key: usize,
+        value: usize,
+        ts_delta_bytes: usize,
+    ) -> Vec<(&'static str, usize)> {
+        let delta_bytes = varint_len(super::super::v2_codec::zigzag(delta));
+        let id = [
+            ("entry.id prefix index varint", 1),
+            ("entry.id counter delta varint", delta_bytes),
+        ];
+        v2_ledger_with_id(&id, key, value, ts_delta_bytes)
+    }
+
+    fn v2_ledger_with_id(
+        id: &[(&'static str, usize)],
+        key: usize,
+        value: usize,
+        ts_delta_bytes: usize,
+    ) -> Vec<(&'static str, usize)> {
+        let id_bytes: usize = id.iter().map(|(_, b)| b).sum();
         let body: usize = 1
             + 1
-            + 16
+            + id_bytes
             + varint_len(key as u64)
             + key
             + ts_delta_bytes
@@ -376,12 +429,14 @@ mod tests {
             + 1
             + varint_len(value as u64)
             + value;
-        vec![
+        let mut ledger = vec![
             ("entry.len varint", varint_len(body as u64)),
             ("entry.check (CRC32C low byte)", 1),
             ("entry.flags", 1),
             ("entry.table index varint", 1),
-            ("entry.mutation_id", 16),
+        ];
+        ledger.extend_from_slice(id);
+        ledger.extend([
             ("entry.key length varint", varint_len(key as u64)),
             ("entry.key", key),
             ("entry.ts delta varint", ts_delta_bytes),
@@ -391,7 +446,8 @@ mod tests {
             ("cell.flags", 1),
             ("cell.value length varint", varint_len(value as u64)),
             ("cell.value", value),
-        ]
+        ]);
+        ledger
     }
 
     /// Lab-mean size pins (t_8edb3821, option c). The P0 fixture is a 10 B
@@ -409,15 +465,20 @@ mod tests {
         };
         let sum = |l: &[(&str, usize)]| l.iter().map(|(_, b)| b).sum::<usize>();
         // 1 s after the segment base: zigzag(1e6) needs 3 bytes.
-        let fixture = encoded_size(&lab_keyvalue_mutation(), 0, LAB_TS - 1_000_000).unwrap();
+        let fixture = encoded_size(
+            &lab_keyvalue_mutation(),
+            EntryAt::inline(0),
+            LAB_TS - 1_000_000,
+        )
+        .unwrap();
         assert_eq!(sum(&v2_ledger(10, 100, 3)), fixture.total);
         assert_eq!(fixture.total, V2_KEYVALUE_ENTRY_BYTES);
 
         let mean = lab_mean_keyvalue_mutation();
-        let at_1s = encoded_size(&mean, 0, LAB_TS - 1_000_000).unwrap();
+        let at_1s = encoded_size(&mean, EntryAt::inline(0), LAB_TS - 1_000_000).unwrap();
         assert_eq!(sum(&v2_ledger(9, LAB_MEAN_VALUE_LEN, 3)), at_1s.total);
         assert_eq!(at_1s.total, V2_LAB_MEAN_ENTRY_BYTES);
-        let at_10s = encoded_size(&mean, 0, LAB_TS - 10_000_000).unwrap();
+        let at_10s = encoded_size(&mean, EntryAt::inline(0), LAB_TS - 10_000_000).unwrap();
         assert_eq!(sum(&v2_ledger(9, LAB_MEAN_VALUE_LEN, 4)), at_10s.total);
         assert_eq!(at_10s.total, V2_LAB_MEAN_ENTRY_BYTES_OLD_SEGMENT);
 
@@ -436,6 +497,58 @@ mod tests {
         assert!((0.32..0.33).contains(&cut), "lab-mean cut {cut}");
     }
 
+    /// Decision D8 pins: the lab-mean row with a generated id, stored through
+    /// the section's prefix dictionary. At the record's base (the first id of
+    /// its prefix in the segment) the delta is one byte.
+    const V2_LAB_MEAN_ENTRY_BYTES_D8_FIRST: usize = 176;
+    /// About 100k ids after the base, a segment's worth of writes on one
+    /// coordinator: zigzag(100_000) takes three bytes. The figure the lab
+    /// proof run compares against.
+    const V2_LAB_MEAN_ENTRY_BYTES_D8: usize = 178;
+
+    #[test]
+    fn the_d8_byte_ledger_matches_the_encoder_at_the_lab_mean() {
+        use super::super::entry_size_tests::{
+            lab_mean_keyvalue_mutation, LAB_MEAN_VALUE_LEN, LEGACY_LAB_MEAN_ENTRY_BYTES,
+        };
+        use ferrosa_common::mutation_id::{compose, low_half};
+        let sum = |l: &[(&str, usize)]| l.iter().map(|(_, b)| b).sum::<usize>();
+        let base_counter = 1u64 << 40;
+        let base = low_half(&compose(0x00AB_CDEF_0123_4567, base_counter));
+        let mut mean = lab_mean_keyvalue_mutation();
+        for (delta, ledger_total, pin) in [
+            (
+                0i64,
+                sum(&v2_ledger_d8(0, 9, LAB_MEAN_VALUE_LEN, 3)),
+                V2_LAB_MEAN_ENTRY_BYTES_D8_FIRST,
+            ),
+            (
+                100_000,
+                sum(&v2_ledger_d8(100_000, 9, LAB_MEAN_VALUE_LEN, 3)),
+                V2_LAB_MEAN_ENTRY_BYTES_D8,
+            ),
+        ] {
+            mean.mutation_id = compose(0x00AB_CDEF_0123_4567, base_counter + delta as u64);
+            let at = EntryAt {
+                table: 0,
+                id_dict: Some(IdDict { index: 0, delta }),
+            };
+            assert_eq!(
+                low_half(&mean.mutation_id) as i128 - base as i128,
+                delta as i128
+            );
+            let size = encoded_size(&mean, at, LAB_TS - 1_000_000).unwrap();
+            assert_eq!(
+                ledger_total, size.total,
+                "ledger and encoder disagree at delta {delta}"
+            );
+            assert_eq!(size.total, pin, "D8 lab-mean entry at delta {delta}");
+        }
+        assert_eq!(V2_LAB_MEAN_ENTRY_BYTES - V2_LAB_MEAN_ENTRY_BYTES_D8, 12);
+        let cut = 1.0 - V2_LAB_MEAN_ENTRY_BYTES_D8 as f64 / LEGACY_LAB_MEAN_ENTRY_BYTES as f64;
+        assert!((0.36..0.37).contains(&cut), "D8 lab-mean cut {cut}");
+    }
+
     #[test]
     fn the_lab_keyvalue_mutation_round_trips() {
         let m = lab_keyvalue_mutation();
@@ -447,7 +560,7 @@ mod tests {
         let mut m = lab_keyvalue_mutation();
         m.key.token = Token(m.key.token.0.wrapping_add(1));
         assert!(matches!(
-            encoded_size(&m, 0, LAB_TS),
+            encoded_size(&m, EntryAt::inline(0), LAB_TS),
             Err(V2EncodeError::ForeignToken(_))
         ));
     }
@@ -470,12 +583,12 @@ mod tests {
         row.cells[0].1.path = Some(vec![7u8; 16]);
         m.rows = vec![Arc::new(row)];
         assert!(
-            encoded_size(&m, 0, LAB_TS).is_ok(),
+            encoded_size(&m, EntryAt::inline(0), LAB_TS).is_ok(),
             "with an id it is logged"
         );
         m.mutation_id = [0u8; 16];
         assert_eq!(
-            encoded_size(&m, 0, LAB_TS),
+            encoded_size(&m, EntryAt::inline(0), LAB_TS),
             Err(V2EncodeError::Codec(CodecError::NonIdempotentWithoutId))
         );
     }
@@ -484,12 +597,12 @@ mod tests {
     fn a_whole_section_of_mutations_scans_back_to_the_same_mutations() {
         let m = lab_keyvalue_mutation();
         let parts = MutationParts::of(&m);
-        let size = parts.size(4, LAB_TS).unwrap();
+        let size = parts.size(EntryAt::inline(4), LAB_TS).unwrap();
         let mut bytes = vec![0u8; size.total];
-        parts.encode(&mut bytes, size, 4, LAB_TS);
+        parts.encode(&mut bytes, size, EntryAt::inline(4), LAB_TS);
         let (entry, _) = super::super::v2_codec::decode_entry(&bytes, LAB_TS).unwrap();
         let tables: [(u32, &[u8], &[u8]); 1] = [(4, b"baselines", b"keyvalue")];
-        let frame = encode_section((0, 9, LAB_TS), &tables, &[entry.clone(), entry]).unwrap();
+        let frame = encode_section((0, 9, LAB_TS), &tables, &[], &[entry.clone(), entry]).unwrap();
         let pieces = scan(&frame, 9, u32::MAX);
         let [Piece::Frame { section, .. }] = &pieces[..] else {
             panic!("one verified frame expected, got {pieces:?}");

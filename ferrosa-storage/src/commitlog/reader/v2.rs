@@ -29,8 +29,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::super::config::CommitLogPosition;
 use super::super::segment_v2::V2Tunables;
 use super::super::v2_codec::{
-    decode_entry, is_torn_frame_head, salvage_walk, verify_frame, FrameError, LazyEntry, Section,
-    FRAME_PREFIX_LEN, SYNC,
+    decode_entry_in, is_torn_frame_head, salvage_walk, verify_frame, FrameError, LazyEntry,
+    Section, FRAME_PREFIX_LEN, SYNC,
 };
 use super::super::v2_entry::entry_to_mutation;
 use super::{SegmentEntryRead, SegmentReader};
@@ -185,9 +185,10 @@ impl SegmentReader {
             None => {
                 let at = item.offset as usize;
                 cursor.decoded += u64::from(item.len);
-                decode_entry(
+                decode_entry_in(
                     &cursor.buf[at..at + item.len as usize],
                     loaded.section.base_ts,
+                    &loaded.section.prefixes,
                 )
                 .map(|(entry, _)| entry)
                 .map_err(|e| ferrosa_common::Error::InvalidFormat(e.to_string()))

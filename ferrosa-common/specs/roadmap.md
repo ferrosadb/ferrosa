@@ -11,6 +11,13 @@ dependency/usage review. The crate has **no `TODO`/`FIXME`/`unimplemented!`
 markers in source** — the items below come from real gaps found while reading
 the code, not from leftover tags.
 
+## Done (recent)
+
+- **Structured mutation ids (decision D8, 2026-12-13).** `mutation_id`
+  replaces the four UUIDv4 mint sites (storage `Mutation::new` and
+  `append_single_row`, cluster CDC events and `encode_single_row_mutation`),
+  so the v2 commit log stores ids in a few bytes (FMEA FC-12).
+
 ## Now (highest value)
 
 - **Make the HLC clock read fail-safe (FMEA FC-1).** `wall_clock_ns()` calls

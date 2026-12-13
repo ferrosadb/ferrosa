@@ -406,6 +406,18 @@ blame SSTables for read errors must check `refused()` first.
 Allocation-probe unit tests serialize their process-global counter fixtures;
 production allocation recording remains atomic and gains no mutex.
 
+## Mutation ids
+
+`mutation_id::next_mutation_id()` issues every mutation id the engine mints
+(decision D8, `ferrosa-suite/specs/commitlog-fnf/decisions.md`). An id is a
+UUIDv8: a 60-bit prefix drawn from the OS at the process's first id, and a
+62-bit counter starting at a random value below 2^61, advanced by one atomic add.
+At 2^62 the generator draws a new prefix instead of wrapping (warned, counted).
+The commit log (ferrosa-storage) stores an id whose prefix its section lists as
+an index and a counter delta, 2 to 4 bytes instead of 16; `is_structured`
+separates these ids from UUIDv4s written by older builds, which are stored whole.
+Ids are sequential within a process and are not secrets.
+
 ## Tunables
 
 `tunable.rs` is the strict parser every operator tunable uses: `parse_num`,

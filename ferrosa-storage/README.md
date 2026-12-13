@@ -224,7 +224,28 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
     bridged from `[storage] commitlog_v2_slot_bytes`,
     `commitlog_v2_trailer_reserve_bytes`, `commitlog_v2_slot_wait_ms` and
     `commitlog_v2_max_section_bytes`; the max section must leave room for
-    entries past the trailer reserve, or startup is refused.
+    entries past the trailer reserve, or startup is refused;
+  - structured mutation ids (decision D8): every id the engine mints comes
+    from `ferrosa_common::mutation_id::next_mutation_id` (a UUIDv8 of a
+    60-bit per-process prefix and a 62-bit counter). The segment registry
+    lists each id prefix once per segment, under the same insert mutex and
+    snapshot as the tables, and the trailer carries
+    `index | prefix u64 | base u64` per prefix after the table list. An
+    entry stores such an id as a prefix index and a zigzag counter delta
+    (entry flag bit 6), 2 to 4 bytes instead of 16: the lab-mean entry is
+    176 B at a prefix's first id and 178 B about 100k ids later (190 B
+    before D8, 282 B legacy). Foreign ids (UUIDv4 from older builds or
+    other writers) are stored whole. Past
+    `FERROSA_COMMITLOG_V2_MAX_ID_PREFIXES` (`[storage]
+    commitlog_v2_max_id_prefixes`, default 64, 1..=1024, malformed fails
+    startup) or the trailer reserve, new prefixes are stored whole until the
+    segment rotates, counted in
+    `ferrosa_commitlog_v2_id_inline_fallback_total` and logged once per
+    segment. A dictionary id whose record the section does not list, or
+    whose delta leaves the counter field, is refused, never guessed. The
+    descriptor carries the v2 revision in `config_flags` bits 8..15:
+    revision 1 is this trailer; a revision-0 segment (written by a pre-D8
+    build) is refused on replay and kept.
 - **Flush** (`flush.rs`, `store.rs`) — `TableStore` composes active/flushing
   memtables + SSTable descriptors behind a single `ArcSwap<StoreView>`, and
   every view change is a compare-and-swap derived from the current view.

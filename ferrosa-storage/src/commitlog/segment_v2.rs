@@ -21,16 +21,20 @@
 //!   section.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use ferrosa_common::mutation_id::{high_half, is_structured, low_half};
 use parking_lot::{Mutex, MutexGuard};
 
-use super::v2_codec::{encode_trailer, varint_len, EntryCrc};
+use super::v2_codec::{
+    encode_trailer, prefix_record_len, varint_len, EntryCrc, IdDict, TrailerPrefix,
+};
 
 /// The low half of the allocation word: the next byte offset.
 pub(crate) const OFFSET_MASK: u64 = u32::MAX as u64;
@@ -69,6 +73,10 @@ pub(crate) struct V2Tunables {
     /// section before it would grow past this, and the reader buffers at
     /// most one section of this size, whatever the segment size.
     pub max_section: usize,
+    /// The most mutation-id prefixes one segment lists (decision D8). Ids with a prefix past
+    /// it are stored whole (16 bytes), counted in
+    /// `ferrosa_commitlog_v2_id_inline_fallback_total`.
+    pub max_id_prefixes: usize,
 }
 
 impl V2Tunables {
@@ -77,6 +85,12 @@ impl V2Tunables {
         "FERROSA_COMMITLOG_V2_TRAILER_RESERVE_BYTES";
     pub(crate) const SLOT_WAIT_ENV: &'static str = "FERROSA_COMMITLOG_V2_SLOT_WAIT_MS";
     pub(crate) const MAX_SECTION_ENV: &'static str = "FERROSA_COMMITLOG_V2_MAX_SECTION_BYTES";
+    pub(crate) const MAX_ID_PREFIXES_ENV: &'static str = "FERROSA_COMMITLOG_V2_MAX_ID_PREFIXES";
+    /// One prefix per process start of each coordinator whose writes reach this node; 64
+    /// covers a cluster of dozens of nodes with restarts inside one segment's lifetime.
+    pub(crate) const DEFAULT_MAX_ID_PREFIXES: usize = 64;
+    /// 1024 records take at most 19 KiB of a 64 KiB trailer reserve.
+    const MAX_ID_PREFIXES_CEILING: usize = 1024;
     const DEFAULT_SLOT_BYTES: usize = 32;
     const DEFAULT_TRAILER_RESERVE: usize = 64 * 1024;
     /// A writer encodes in well under a millisecond; ten seconds only trips
@@ -133,6 +147,12 @@ impl V2Tunables {
                 1,
                 600_000,
             )?),
+            max_id_prefixes: ferrosa_common::tunable::read_num_in(
+                Self::MAX_ID_PREFIXES_ENV,
+                Self::DEFAULT_MAX_ID_PREFIXES,
+                1,
+                Self::MAX_ID_PREFIXES_CEILING,
+            )?,
         })
     }
 
@@ -161,6 +181,14 @@ pub(crate) fn slot_exhausted_total() -> u64 {
 
 pub(crate) fn registry_full_total() -> u64 {
     REGISTRY_FULL_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Structured mutation ids stored whole because their segment could not list another prefix
+/// (decision D8, FMEA CF-17).
+static ID_INLINE_FALLBACK_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn id_inline_fallback_total() -> u64 {
+    ID_INLINE_FALLBACK_TOTAL.load(Ordering::Relaxed)
 }
 
 pub(crate) fn note_slot_exhausted(segment_id: u64, slots: usize) {
@@ -490,6 +518,46 @@ impl Default for RegistryShared {
     }
 }
 
+/// The id prefixes a segment lists (decision D8). Append-only like the table names; a
+/// registration clones it, which is bounded by `commitlog_v2_max_id_prefixes` (at most 1024).
+#[derive(Default, Clone)]
+struct PrefixSet {
+    /// Record `i` has index `i`.
+    records: Vec<TrailerPrefix>,
+    by_prefix: HashMap<u64, u32>,
+    /// Bytes of the records (the count varint is not included).
+    records_len: usize,
+}
+
+impl PrefixSet {
+    fn get(&self, prefix: u64) -> Option<&TrailerPrefix> {
+        self.records.get(*self.by_prefix.get(&prefix)? as usize)
+    }
+
+    fn trailer_len(&self) -> usize {
+        varint_len(self.records.len() as u64) + self.records_len
+    }
+
+    /// The trailer bytes the prefix list takes once one more record is listed.
+    fn trailer_len_with_one_more(&self) -> usize {
+        let next = self.records.len() as u32;
+        varint_len(u64::from(next) + 1) + self.records_len + prefix_record_len(next)
+    }
+
+    fn with(&self, prefix: u64, base: u64) -> (Self, TrailerPrefix) {
+        let record = TrailerPrefix {
+            index: self.records.len() as u32,
+            prefix,
+            base,
+        };
+        let mut next = self.clone();
+        next.records.push(record);
+        next.by_prefix.insert(prefix, record.index);
+        next.records_len += prefix_record_len(record.index);
+        (next, record)
+    }
+}
+
 /// An immutable view of the tables a segment has registered: the first
 /// `len` names of the shared, append-only log.
 #[derive(Default)]
@@ -498,6 +566,8 @@ pub(crate) struct RegistrySnapshot {
     len: u32,
     /// Bytes of the per-table records (the count varint is not included).
     records_len: usize,
+    /// The id prefixes listed, shared by every snapshot until one registers.
+    prefixes: Arc<PrefixSet>,
     /// The serialized trailer, built by the first close that needs it. The
     /// snapshot never changes, so neither do these bytes; a registration
     /// makes a new snapshot with an empty cache.
@@ -567,7 +637,7 @@ impl RegistrySnapshot {
             .enumerate()
             .map(|(i, (k, t))| (i as u32, &k[..], &t[..]))
             .collect();
-        let trailer = encode_trailer(&tables);
+        let trailer = encode_trailer(&tables, &self.prefixes.records);
         #[cfg(test)]
         TRAILER_BUILDS.with(|b| b.set(b.get() + 1));
         debug_assert_eq!(trailer.len(), self.trailer_len());
@@ -576,7 +646,7 @@ impl RegistrySnapshot {
 
     /// The length of [`trailer`](Self::trailer).
     pub(crate) fn trailer_len(&self) -> usize {
-        varint_len(u64::from(self.len)) + self.records_len
+        varint_len(u64::from(self.len)) + self.records_len + self.prefixes.trailer_len()
     }
 
     /// The trailer length once `keyspace.table` is registered.
@@ -584,6 +654,40 @@ impl RegistrySnapshot {
         varint_len(u64::from(self.len) + 1)
             + self.records_len
             + record_len(self.len, keyspace.as_bytes(), table.as_bytes())
+            + self.prefixes.trailer_len()
+    }
+
+    /// The trailer length once one more id prefix is listed.
+    fn trailer_len_with_prefix(&self) -> usize {
+        varint_len(u64::from(self.len))
+            + self.records_len
+            + self.prefixes.trailer_len_with_one_more()
+    }
+
+    /// Id prefixes listed.
+    pub(crate) fn prefix_count(&self) -> usize {
+        self.prefixes.records.len()
+    }
+
+    /// The id-prefix records the trailer lists, in index order.
+    #[cfg(test)]
+    pub(crate) fn prefix_records(&self) -> &[TrailerPrefix] {
+        &self.prefixes.records
+    }
+
+    /// This snapshot with one more id prefix listed. Same rules as [`with`](Self::with).
+    fn with_prefix(&self, prefix: u64, base: u64) -> (Self, TrailerPrefix) {
+        let (prefixes, record) = self.prefixes.with(prefix, base);
+        (
+            Self {
+                shared: Arc::clone(&self.shared),
+                len: self.len,
+                records_len: self.records_len,
+                prefixes: Arc::new(prefixes),
+                trailer: OnceLock::new(),
+            },
+            record,
+        )
     }
 
     /// Registers `keyspace.table` as index `len` and returns the snapshot
@@ -618,6 +722,7 @@ impl RegistrySnapshot {
                 shared: Arc::clone(&self.shared),
                 len: index + 1,
                 records_len,
+                prefixes: Arc::clone(&self.prefixes),
                 trailer: OnceLock::new(),
             },
             index,
@@ -625,19 +730,82 @@ impl RegistrySnapshot {
     }
 }
 
-/// The tables one segment's entries name.
+/// The tables and id prefixes one segment's entries name.
 pub(crate) struct TableRegistry {
     snapshot: ArcSwap<RegistrySnapshot>,
     insert: Mutex<()>,
     trailer_limit: usize,
+    max_id_prefixes: usize,
+    /// Set when this segment first stores an id whole because it cannot list its prefix:
+    /// later ones skip the insert mutex, and the warning fires once per segment.
+    prefixes_closed: AtomicBool,
 }
 
 impl TableRegistry {
     pub(crate) fn new(trailer_limit: usize) -> Self {
+        Self::with_max_id_prefixes(trailer_limit, V2Tunables::DEFAULT_MAX_ID_PREFIXES)
+    }
+
+    pub(crate) fn with_max_id_prefixes(trailer_limit: usize, max_id_prefixes: usize) -> Self {
+        assert!(
+            max_id_prefixes >= 1,
+            "a segment must be able to list one id prefix"
+        );
         Self {
             snapshot: ArcSwap::from_pointee(RegistrySnapshot::default()),
             insert: Mutex::new(()),
             trailer_limit,
+            max_id_prefixes,
+            prefixes_closed: AtomicBool::new(false),
+        }
+    }
+
+    /// How `id` is stored in this segment, registering its prefix on first use (decision D8).
+    /// `None`: stored whole, because it is not a structured id, or the segment cannot list
+    /// another prefix (the cap or the trailer reserve); the latter is counted and logged.
+    /// Lean: `CommitLogFrame.encIdRef`, `resolve_encode`.
+    pub(crate) fn id_dict(&self, segment_id: u64, id: &[u8; 16]) -> Option<IdDict> {
+        if !is_structured(id) {
+            return None;
+        }
+        let prefix = high_half(id);
+        if let Some(record) = self.snapshot.load().prefixes.get(prefix) {
+            return record.id_dict(id);
+        }
+        if self.prefixes_closed.load(Ordering::Relaxed) {
+            ID_INLINE_FALLBACK_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let _insert = self.insert.lock();
+        let current = self.snapshot.load_full();
+        if let Some(record) = current.prefixes.get(prefix) {
+            return record.id_dict(id);
+        }
+        if current.prefix_count() >= self.max_id_prefixes
+            || current.trailer_len_with_prefix() > self.trailer_limit
+        {
+            self.close_prefixes(segment_id, current.prefix_count());
+            return None;
+        }
+        let (next, record) = current.with_prefix(prefix, low_half(id));
+        debug_assert!(next.trailer_len() <= self.trailer_limit);
+        self.snapshot.store(Arc::new(next));
+        record.id_dict(id)
+    }
+
+    /// Stops listing prefixes in this segment: the edge of the fallback, logged once.
+    fn close_prefixes(&self, segment_id: u64, listed: usize) {
+        ID_INLINE_FALLBACK_TOTAL.fetch_add(1, Ordering::Relaxed);
+        if !self.prefixes_closed.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                segment_id,
+                listed,
+                max = self.max_id_prefixes,
+                trailer_limit = self.trailer_limit,
+                env = V2Tunables::MAX_ID_PREFIXES_ENV,
+                "commitlog v2: segment cannot list another mutation-id prefix; ids with new \
+                 prefixes are stored whole (16 bytes) until the segment rotates"
+            );
         }
     }
 
@@ -718,7 +886,10 @@ impl V2State {
         let slot_count = tunables.slots_for(capacity);
         Self {
             base_ts: now_micros(),
-            registry: TableRegistry::new(tunables.trailer_reserve),
+            registry: TableRegistry::with_max_id_prefixes(
+                tunables.trailer_reserve,
+                tunables.max_id_prefixes,
+            ),
             slots: ArcSwapOption::from_pointee(SlotTable::new(slot_count)),
             slot_count,
             cursor: Mutex::new(SectionCursor::default()),
@@ -769,7 +940,7 @@ mod tests {
         assert_eq!(trailer.len(), snap.trailer_len());
         assert_eq!(
             trailer,
-            encode_trailer(&[(0, b"ks", b"a"), (1, b"ks", b"b")])
+            encode_trailer(&[(0, b"ks", b"a"), (1, b"ks", b"b")], &[])
         );
     }
 
@@ -852,7 +1023,7 @@ mod tests {
             .iter()
             .map(|(i, n)| (*i, &b"ks"[..], &n[..]))
             .collect();
-        assert_eq!(old.trailer(), encode_trailer(&listed));
+        assert_eq!(old.trailer(), encode_trailer(&listed, &[]));
         let (_guard, new) = reg.freeze();
         assert_eq!(new.len(), 5000);
         assert_eq!(new.find("ks", "t4999"), Some(4999));
@@ -947,5 +1118,97 @@ mod tests {
         unsafe { std::env::set_var(V2Tunables::MAX_SECTION_ENV, "big") };
         assert!(V2Tunables::try_from_env().is_err());
         unsafe { std::env::remove_var(V2Tunables::MAX_SECTION_ENV) };
+    }
+
+    /// Decision D8: the id-prefix cap defaults to 64, takes 1..=1024, and a malformed or
+    /// out-of-range value fails loud.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_id_prefix_cap_defaults_to_64_and_refuses_garbage() {
+        unsafe { std::env::remove_var(V2Tunables::MAX_ID_PREFIXES_ENV) };
+        assert_eq!(V2Tunables::try_from_env().unwrap().max_id_prefixes, 64);
+        for bad in ["many", "0", "1025", "-1"] {
+            unsafe { std::env::set_var(V2Tunables::MAX_ID_PREFIXES_ENV, bad) };
+            let err = V2Tunables::try_from_env().unwrap_err();
+            assert!(
+                err.contains(V2Tunables::MAX_ID_PREFIXES_ENV),
+                "{bad}: {err}"
+            );
+        }
+        for good in [1usize, 1024] {
+            unsafe { std::env::set_var(V2Tunables::MAX_ID_PREFIXES_ENV, good.to_string()) };
+            assert_eq!(V2Tunables::try_from_env().unwrap().max_id_prefixes, good);
+        }
+        unsafe { std::env::remove_var(V2Tunables::MAX_ID_PREFIXES_ENV) };
+    }
+
+    fn id(prefix: u64, counter: u64) -> [u8; 16] {
+        ferrosa_common::mutation_id::compose(prefix, counter)
+    }
+
+    /// FMEA CF-17: past the cap a new prefix is stored whole, counted, and the prefixes
+    /// already listed keep their dictionary form.
+    #[test]
+    fn past_the_prefix_cap_ids_are_stored_whole_and_listed_ones_stay_dictionary() {
+        let reg = TableRegistry::with_max_id_prefixes(usize::MAX, 2);
+        let a = reg.id_dict(1, &id(1, 100)).expect("first prefix listed");
+        let b = reg.id_dict(1, &id(2, 7)).expect("second prefix listed");
+        assert_eq!((a.index, a.delta, b.index, b.delta), (0, 0, 1, 0));
+        let before = id_inline_fallback_total();
+        assert_eq!(
+            reg.id_dict(1, &id(3, 0)),
+            None,
+            "a third prefix is past the cap"
+        );
+        assert_eq!(reg.id_dict(1, &id(4, 0)), None);
+        assert!(
+            id_inline_fallback_total() >= before + 2,
+            "each fallback is counted"
+        );
+        assert_eq!(
+            reg.id_dict(1, &id(1, 99)),
+            Some(IdDict {
+                index: 0,
+                delta: -1
+            }),
+            "a listed prefix still resolves, below its base too"
+        );
+        assert_eq!(reg.freeze().1.prefix_count(), 2);
+        // A foreign id is never a dictionary id and never counted as a fallback.
+        assert_eq!(reg.id_dict(1, &uuid::Uuid::new_v4().into_bytes()), None);
+    }
+
+    /// A prefix that would not fit the trailer reserve is stored whole: the trailer the
+    /// registry sizes never exceeds its limit.
+    #[test]
+    fn a_prefix_that_does_not_fit_the_trailer_is_stored_whole() {
+        let one = RegistrySnapshot::default().trailer_len_with_prefix();
+        let reg = TableRegistry::with_max_id_prefixes(one, 64);
+        assert!(reg.id_dict(1, &id(1, 0)).is_some());
+        assert_eq!(reg.id_dict(1, &id(2, 0)), None);
+        let snap = reg.freeze().1;
+        assert!(snap.trailer_len() <= one);
+        assert_eq!(snap.trailer().len(), snap.trailer_len());
+    }
+
+    /// Prefixes and tables share one snapshot: registering either keeps the other, and the
+    /// trailer lists both in the order they were registered.
+    #[test]
+    fn the_trailer_lists_tables_then_prefixes_from_one_snapshot() {
+        let reg = TableRegistry::new(usize::MAX);
+        assert_eq!(reg.index_of(1, "ks", "a"), Lookup::Index(0));
+        let d = reg.id_dict(1, &id(5, 10)).unwrap();
+        assert_eq!(reg.index_of(1, "ks", "b"), Lookup::Index(1));
+        let snap = reg.freeze().1;
+        let expected = encode_trailer(
+            &[(0, b"ks", b"a"), (1, b"ks", b"b")],
+            &[TrailerPrefix {
+                index: d.index,
+                prefix: ferrosa_common::mutation_id::high_half(&id(5, 10)),
+                base: ferrosa_common::mutation_id::low_half(&id(5, 10)),
+            }],
+        );
+        assert_eq!(snap.trailer(), &expected[..]);
+        assert_eq!(snap.trailer_len(), expected.len());
     }
 }

@@ -57,18 +57,20 @@ mod scan;
 mod tests;
 
 pub use crc::crc32c_combine;
-pub use entry::decode_entry;
 pub(crate) use entry::encode_entry;
+pub use entry::{decode_entry, decode_entry_in};
 pub use entry::{
     entry_size, rows_are_non_idempotent, CellView, Entry, EntryCell, EntryHead, EntryKind,
-    EntryRow, EntrySize, RowSource, DEFAULT_LIVENESS_TTL, NO_DELETION, NO_LOCAL_DELETION_TIME,
+    EntryRow, EntrySize, IdDict, RowSource, DEFAULT_LIVENESS_TTL, NO_DELETION,
+    NO_LOCAL_DELETION_TIME,
 };
-pub(crate) use frame::is_torn_frame_head;
 pub use frame::{
     decode_frame, encode_frame_prefix, encode_section, encode_trailer, trailer_len, verify_frame,
-    EntryCrc, FrameError, LazyEntry, Section, SectionCrc, SectionHead, TableDict, TrailerTable,
-    VerifiedFrame, FRAME_HEAD_LEN, FRAME_PREFIX_LEN, KIND_LOG, SECTION_PREFIX_LEN, SYNC,
+    EntryCrc, FrameError, LazyEntry, PrefixDict, Section, SectionCrc, SectionHead, TableDict,
+    TrailerPrefix, TrailerTable, VerifiedFrame, FRAME_HEAD_LEN, FRAME_PREFIX_LEN, KIND_LOG,
+    SECTION_PREFIX_LEN, SYNC,
 };
+pub(crate) use frame::{is_torn_frame_head, prefix_record_len};
 pub use scan::{salvage_walk, scan, Piece, SalvagedEntry};
 
 /// Encodes one entry into `out` (exactly `size.total` bytes from
@@ -133,6 +135,20 @@ pub enum CodecError {
     },
     /// A field is longer than the format can describe; `value` is its length.
     TooLong(Box<FieldValue>),
+    /// An id that is not structured (zero, UUIDv4, a constant) was handed to the encoder as a
+    /// dictionary id; it is stored whole instead (decision D8). Refused, never written.
+    ForeignIdInDictionary,
+    /// A dictionary id names a prefix record the section's trailer does not list (FMEA CF-14).
+    UnknownIdPrefix {
+        /// The record index the entry names.
+        index: u32,
+    },
+    /// A dictionary id's counter delta lands outside the 64-bit counter field: refused, never
+    /// wrapped (FMEA CF-15).
+    IdDeltaOutOfRange {
+        /// The record index the entry names.
+        index: u32,
+    },
 }
 
 /// A field and the number found in it.
@@ -201,6 +217,21 @@ impl std::fmt::Display for CodecError {
                 f,
                 "commit-log v2: {} of {} bytes exceeds the format's limit",
                 fv.field, fv.value
+            ),
+            Self::ForeignIdInDictionary => write!(
+                f,
+                "commit-log v2: only a structured (UUIDv8) mutation id can be stored through the \
+                 prefix dictionary; this one must be stored whole"
+            ),
+            Self::UnknownIdPrefix { index } => write!(
+                f,
+                "commit-log v2: entry names id prefix record {index}, which the section's \
+                 trailer does not list"
+            ),
+            Self::IdDeltaOutOfRange { index } => write!(
+                f,
+                "commit-log v2: entry's counter delta from id prefix record {index} lands \
+                 outside the 64-bit counter field"
             ),
         }
     }

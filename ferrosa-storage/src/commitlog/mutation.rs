@@ -55,14 +55,17 @@ use ferrosa_common::{
 };
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 use std::sync::Arc;
-use uuid::Uuid;
 
 /// A mutation: one or more row writes targeting a single table.
 #[derive(Debug, Clone)]
 pub struct Mutation {
-    /// Globally-unique mutation identifier (UUID v4 stored as 16 raw bytes).
+    /// Globally-unique mutation identifier (16 raw bytes).
     ///
-    /// Generated at write time via [`Mutation::new`].  Used during commit-log
+    /// Generated at write time via [`Mutation::new`] from
+    /// [`ferrosa_common::mutation_id::next_mutation_id`]: a UUIDv8 of a 60-bit per-process
+    /// random prefix and a 62-bit counter (decision D8), so the commit log stores it as a
+    /// prefix index and a counter delta. Ids from older builds are UUIDv4 and stay valid;
+    /// they are stored whole. Used during commit-log
     /// replay to deduplicate mutations that were written more than once (e.g.
     /// because a crash occurred during a previous replay).
     ///
@@ -72,11 +75,11 @@ pub struct Mutation {
     /// non-zero id is in that set (`StorageEngine::open` for the streaming pass,
     /// `StorageEngine::replay_mutations` for the pending one). So mutations of
     /// one statement must each carry a distinct id: sharing one would make replay
-    /// apply the batch's first mutation and silently drop the rest. The cost of a
-    /// v4 per mutation is one OS-entropy call (`getrandom` → `getentropy`) per
-    /// write, which is accepted — a batched, derived or counter-based id is only
-    /// safe if it is still unique per mutation across the whole log, and a
-    /// collision here is silent data loss on replay.
+    /// apply the batch's first mutation and silently drop the rest. A counter-based id is
+    /// safe only if it is unique per mutation across the whole log, and a collision here is
+    /// silent data loss on replay: the generator never wraps its counter (it draws a new
+    /// prefix at 2^62), and a restart draws a new prefix rather than resuming one
+    /// (Lean: `CommitLogFrame.mkId_injective`).
     ///
     /// A zero value (`[0u8; 16]`) is the legacy sentinel for mutations read
     /// from old commit-log segments that pre-date this field.  Zero ids are
@@ -112,7 +115,7 @@ impl Mutation {
         timestamp: i64,
     ) -> Self {
         Self {
-            mutation_id: Uuid::new_v4().into_bytes(),
+            mutation_id: ferrosa_common::mutation_id::next_mutation_id(),
             keyspace,
             table,
             key,

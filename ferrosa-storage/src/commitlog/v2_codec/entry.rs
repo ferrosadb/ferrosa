@@ -2,6 +2,7 @@
 //! body layout. Model: `CommitLogFrame.encEntry` / `decEntry`.
 
 use super::crc::entry_check_and_crc;
+use super::frame::PrefixDict;
 use super::{ts_delta, ts_from_delta, unzigzag, varint_len, zigzag, CodecError, Counter};
 use super::{Reader, Sink, Writer};
 
@@ -21,7 +22,10 @@ const E_HAS_ID: u8 = 1 << 2;
 const E_MULTI_ROW: u8 = 1 << 3;
 const E_ROW_META: u8 = 1 << 4;
 const E_NON_IDEMPOTENT: u8 = 1 << 5;
-const E_RESERVED: u8 = 0b1100_0000;
+/// The id is a prefix index and a counter delta, not 16 bytes (decision D8). Only with
+/// `E_HAS_ID`.
+const E_ID_DICT: u8 = 1 << 6;
+const E_RESERVED: u8 = 0b1000_0000;
 
 const R_DELETION: u8 = 1 << 0;
 const R_LIVENESS_NONE: u8 = 1 << 1;
@@ -64,6 +68,16 @@ impl EntryKind {
     }
 }
 
+/// An id stored through the section's prefix dictionary (decision D8): the trailer record's
+/// index and the id's counter field minus the record's base. Lean: `CommitLogFrame.IdRef.dict`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdDict {
+    /// Index of the trailer's prefix record.
+    pub index: u32,
+    /// The id's low half minus the record's base.
+    pub delta: i64,
+}
+
 /// The fixed fields of an entry being encoded.
 #[derive(Debug, Clone, Copy)]
 pub struct EntryHead<'a> {
@@ -73,6 +87,10 @@ pub struct EntryHead<'a> {
     /// Zero means "no id" and is not written. A non-idempotent entry must
     /// carry one (decision D2).
     pub mutation_id: [u8; 16],
+    /// How the id is stored: `None` writes its 16 bytes; `Some` writes the record index and
+    /// delta, which the section's trailer must resolve back to `mutation_id` (the segment's
+    /// prefix registry builds both). Only for a non-zero, structured id.
+    pub id_dict: Option<IdDict>,
     /// Index into the section trailer's table dictionary.
     pub table: u32,
     /// Partition key bytes. The token is not stored; replay recomputes it.
@@ -124,8 +142,11 @@ pub struct Entry {
     /// cells ([`rows_are_non_idempotent`]); on decode the stored flag must
     /// agree. Ignored when encoding.
     pub non_idempotent: bool,
-    /// Zero when the entry carried no id.
+    /// Zero when the entry carried no id. Always the whole id: a dictionary id is resolved
+    /// against the section's trailer when the entry is decoded.
     pub mutation_id: [u8; 16],
+    /// How the id was stored, so a re-encode writes the same bytes.
+    pub id_dict: Option<IdDict>,
     /// Index into the section trailer.
     pub table: u32,
     /// Partition key bytes.
@@ -207,6 +228,7 @@ impl Entry {
         EntryHead {
             kind: self.kind,
             mutation_id: self.mutation_id,
+            id_dict: self.id_dict,
             table: self.table,
             key: &self.key,
             timestamp: self.timestamp,
@@ -246,6 +268,9 @@ fn entry_flags<R: RowSource>(head: &EntryHead<'_>, rows: &[R]) -> u8 {
     let mut flags = head.kind.bits();
     if head.mutation_id != [0u8; 16] {
         flags |= E_HAS_ID;
+        if head.id_dict.is_some() {
+            flags |= E_ID_DICT;
+        }
     }
     if rows.len() != 1 {
         flags |= E_MULTI_ROW;
@@ -264,6 +289,11 @@ fn entry_flags<R: RowSource>(head: &EntryHead<'_>, rows: &[R]) -> u8 {
 fn validate<R: RowSource>(head: &EntryHead<'_>, rows: &[R]) -> Result<(), CodecError> {
     if head.mutation_id == [0u8; 16] && rows_are_non_idempotent(rows) {
         return Err(CodecError::NonIdempotentWithoutId);
+    }
+    // D8: only an id this generator's shape describes goes through the dictionary; a zero or
+    // foreign id written that way could not be resolved back to itself.
+    if head.id_dict.is_some() && !ferrosa_common::mutation_id::is_structured(&head.mutation_id) {
+        return Err(CodecError::ForeignIdInDictionary);
     }
     for row in rows {
         for cell in row.cells() {
@@ -332,7 +362,13 @@ fn put_body<S: Sink, R: RowSource>(s: &mut S, head: &EntryHead<'_>, base_ts: i64
     s.u8(flags);
     s.varint(u64::from(head.table));
     if flags & E_HAS_ID != 0 {
-        s.bytes(&head.mutation_id);
+        match head.id_dict {
+            Some(d) if flags & E_ID_DICT != 0 => {
+                s.varint(u64::from(d.index));
+                s.varint(zigzag(d.delta));
+            }
+            _ => s.bytes(&head.mutation_id),
+        }
     }
     s.lp(head.key);
     s.varint(ts_delta(head.timestamp, base_ts));
@@ -461,10 +497,23 @@ pub(crate) fn peek_entry_table(body: &[u8]) -> Result<u32, CodecError> {
 
 /// Decodes one entry from the front of `buf`; returns it and the bytes it
 /// took. Model: `CommitLogFrame.decEntry`.
+///
+/// No prefix dictionary: an entry whose id is stored through one is refused
+/// ([`CodecError::UnknownIdPrefix`]). Sections decode with [`decode_entry_in`].
 pub fn decode_entry(buf: &[u8], base_ts: i64) -> Result<(Entry, usize), CodecError> {
+    decode_entry_in(buf, base_ts, &PrefixDict::default())
+}
+
+/// [`decode_entry`], resolving a dictionary id against the section's prefix
+/// records. Lean: `CommitLogFrame.resolve_encode`.
+pub fn decode_entry_in(
+    buf: &[u8],
+    base_ts: i64,
+    prefixes: &PrefixDict,
+) -> Result<(Entry, usize), CodecError> {
     let (header, body) = walk_entry(buf)?;
     let mut r = Reader::new(body);
-    let entry = decode_body(&mut r, base_ts)?;
+    let entry = decode_body(&mut r, base_ts, prefixes)?;
     if r.remaining() != 0 {
         return Err(CodecError::TrailingBytes {
             extra: r.remaining(),
@@ -483,15 +532,42 @@ fn check_reserved(flags: u8, reserved: u8, field: &'static str) -> Result<(), Co
     Ok(())
 }
 
-fn decode_body(r: &mut Reader<'_>, base_ts: i64) -> Result<Entry, CodecError> {
+/// The entry's id and how it was stored. Lean: `CommitLogFrame.decIdField`, `resolveId`.
+fn decode_id(
+    r: &mut Reader<'_>,
+    flags: u8,
+    prefixes: &PrefixDict,
+) -> Result<([u8; 16], Option<IdDict>), CodecError> {
+    match (flags & E_HAS_ID != 0, flags & E_ID_DICT != 0) {
+        (false, false) => Ok(([0u8; 16], None)),
+        (false, true) => Err(CodecError::ReservedBits {
+            field: "entry.flags (dictionary id without an id)",
+            value: flags,
+        }),
+        (true, false) => {
+            let mut id = [0u8; 16];
+            id.copy_from_slice(r.bytes(16, "entry.mutation_id")?);
+            Ok((id, None))
+        }
+        (true, true) => {
+            let index = r.varint_u32("entry.id_prefix")?;
+            let delta = unzigzag(r.varint("entry.id_delta")?);
+            let d = IdDict { index, delta };
+            Ok((prefixes.resolve(d)?, Some(d)))
+        }
+    }
+}
+
+fn decode_body(
+    r: &mut Reader<'_>,
+    base_ts: i64,
+    prefixes: &PrefixDict,
+) -> Result<Entry, CodecError> {
     let flags = r.u8("entry.flags")?;
     check_reserved(flags, E_RESERVED, "entry.flags")?;
     let kind = EntryKind::from_bits(flags & KIND_MASK)?;
     let table = r.varint_u32("entry.table")?;
-    let mut mutation_id = [0u8; 16];
-    if flags & E_HAS_ID != 0 {
-        mutation_id.copy_from_slice(r.bytes(16, "entry.mutation_id")?);
-    }
+    let (mutation_id, id_dict) = decode_id(r, flags, prefixes)?;
     let flagged = flags & E_NON_IDEMPOTENT != 0;
     if flagged && mutation_id == [0u8; 16] {
         return Err(CodecError::NonIdempotentWithoutId);
@@ -522,6 +598,7 @@ fn decode_body(r: &mut Reader<'_>, base_ts: i64) -> Result<Entry, CodecError> {
         kind,
         non_idempotent,
         mutation_id,
+        id_dict,
         table,
         key,
         timestamp,

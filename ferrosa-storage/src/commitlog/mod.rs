@@ -105,7 +105,6 @@ use ferrosa_cdc::{CdcBus, CdcEvent, CdcStream};
 use ferrosa_common::key::DecoratedKey;
 use ferrosa_sstable::types::Row;
 use parking_lot::Mutex;
-use uuid::Uuid;
 
 use checkpoint::CommitLogCheckpoint;
 use config::CommitLogConfig as Config;
@@ -232,6 +231,11 @@ fn write_prometheus(out: &mut String) {
             "ferrosa_commitlog_v2_registry_full_total",
             "Commit-log v2 allocations refused because the segment trailer could not list another table.",
             segment_v2::registry_full_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_id_inline_fallback_total",
+            "Commit-log v2 structured mutation ids stored whole because the segment could not list another id prefix.",
+            segment_v2::id_inline_fallback_total(),
         ),
         (
             "ferrosa_commitlog_v2_section_seal_failures_total",
@@ -1379,7 +1383,7 @@ impl CommitLog {
         timestamp: i64,
         rotation: SegmentRotation,
     ) -> ferrosa_common::Result<Option<CommitLogPosition>> {
-        let mutation_id = Uuid::new_v4().into_bytes();
+        let mutation_id = ferrosa_common::mutation_id::next_mutation_id();
         let entry = EntryRef::SingleRow {
             mutation_id,
             table: table_id,
@@ -1981,6 +1985,8 @@ mod v2_integration_tests;
 mod v2_reader_bound_tests;
 #[cfg(test)]
 mod v2_replay_dedup_tests;
+#[cfg(test)]
+mod v2_structured_id_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2093,6 +2099,9 @@ mod tests {
         "# HELP ferrosa_commitlog_v2_registry_full_total Commit-log v2 allocations refused because the segment trailer could not list another table.",
         "# TYPE ferrosa_commitlog_v2_registry_full_total counter",
         "ferrosa_commitlog_v2_registry_full_total",
+        "# HELP ferrosa_commitlog_v2_id_inline_fallback_total Commit-log v2 structured mutation ids stored whole because the segment could not list another id prefix.",
+        "# TYPE ferrosa_commitlog_v2_id_inline_fallback_total counter",
+        "ferrosa_commitlog_v2_id_inline_fallback_total",
         "# HELP ferrosa_commitlog_v2_section_seal_failures_total Commit-log v2 sections that could not be sealed (a writer missed the slot deadline or died); each fences the commit log.",
         "# TYPE ferrosa_commitlog_v2_section_seal_failures_total counter",
         "ferrosa_commitlog_v2_section_seal_failures_total",

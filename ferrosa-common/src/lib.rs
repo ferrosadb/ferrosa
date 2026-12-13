@@ -35,6 +35,7 @@ pub mod hll;
 pub mod key;
 pub mod mem_probe;
 pub mod murmur3;
+pub mod mutation_id;
 pub mod pooled_sequence;
 pub mod read_scope;
 pub mod reusable;
