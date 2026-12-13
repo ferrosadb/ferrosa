@@ -184,8 +184,20 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   - the trailer is the segment's table registry, frozen while the flusher
     reserves trailer and next prefix in one CAS, so a table registered later
     lands in a later section;
-  - the encoder refuses a non-idempotent mutation (a list append) with a
-    zero id;
+  - a writer that never publishes its slot is fail-stop: the flusher waits
+    at most `FERROSA_COMMITLOG_V2_SLOT_WAIT_MS` (10 s), and a writer that
+    panics after allocating poisons its slot from a drop guard. The section
+    is never acknowledged, an ERROR names the empty slots,
+    `ferrosa_commitlog_v2_section_seal_failures_total` counts it, and the
+    log's fence refuses every later write and sync until restart;
+  - the encoder derives non-idempotence from the cells (a list-rebind cell)
+    and refuses it with a zero id; the decoder derives it again and treats a
+    disagreeing flag as a corrupt section;
+  - replay and CDC read one section at a time, in bounded memory: a frame
+    longer than `FERROSA_COMMITLOG_V2_MAX_SECTION_BYTES` (64 MiB) is refused
+    before it is read, and the writer closes a section before it would grow
+    past that. An entry over the caller's payload limit is not decoded.
+    Damaged runs are scanned and quarantined in 64 KiB windows;
   - replay (`commitlog/reader/v2.rs`) applies only CRC-verified sections.
     Any other non-zero run is copied byte for byte to
     `<segment>.quarantine.<offset>` with a `.report` listing the entries its
@@ -200,8 +212,11 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
     `ferrosa_commitlog_v2_slot_exhausted_total`) and
     `FERROSA_COMMITLOG_V2_TRAILER_RESERVE_BYTES` (64 KiB kept free for the
     last trailer; a segment that cannot list another table rotates,
-    `ferrosa_commitlog_v2_registry_full_total`). Both are bridged from
-    `[storage] commitlog_v2_slot_bytes` / `commitlog_v2_trailer_reserve_bytes`.
+    `ferrosa_commitlog_v2_registry_full_total`). These and the two above are
+    bridged from `[storage] commitlog_v2_slot_bytes`,
+    `commitlog_v2_trailer_reserve_bytes`, `commitlog_v2_slot_wait_ms` and
+    `commitlog_v2_max_section_bytes`; the max section must leave room for
+    entries past the trailer reserve, or startup is refused.
 - **Flush** (`flush.rs`, `store.rs`) — `TableStore` composes active/flushing
   memtables + SSTable descriptors behind a single `ArcSwap<StoreView>`, and
   every view change is a compare-and-swap derived from the current view.

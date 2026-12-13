@@ -2,7 +2,7 @@
 //! the entries, the trailer. Model: `CommitLogFrame.encFrame` / `decFrame`.
 
 use super::crc::CrcAccumulator;
-use super::entry::{decode_entry, encode_entry, entry_size, Entry};
+use super::entry::{decode_entry, encode_entry, entry_size, peek_entry_table, walk_entry, Entry};
 use super::{CodecError, Reader, Sink};
 
 /// fnf's sync word, the first four bytes of every frame (little-endian).
@@ -380,6 +380,85 @@ pub fn decode_frame(
     ))
 }
 
+/// One entry of a [`VerifiedFrame`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LazyEntry {
+    /// Offset from the frame's first byte.
+    pub offset: u32,
+    /// Bytes the entry takes, length and check byte included.
+    pub len: u32,
+    /// Decoded when `len` was within the verifier's decode limit; `None`
+    /// otherwise, and decoded from the frame bytes only if asked for.
+    pub entry: Option<Entry>,
+}
+
+/// A section whose checksum, shape and trailer verified. Its entries' check
+/// bytes and table indices verified too; entries over the decode limit were
+/// not decoded, so their bytes were never copied out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedFrame {
+    /// The section, with `entries` empty.
+    pub section: Section,
+    /// Bytes the frame takes.
+    pub len: usize,
+    /// The entries, in offset order.
+    pub entries: Vec<LazyEntry>,
+}
+
+/// [`decode_frame`] for a bounded reader: the same checks, but an entry
+/// longer than `decode_limit` is walked (length, check byte, table index)
+/// and not decoded.
+pub fn verify_frame(
+    buf: &[u8],
+    segment_id: u64,
+    limit: u32,
+    decode_limit: usize,
+) -> Result<VerifiedFrame, FrameError> {
+    let body = verified_body(buf, segment_id, limit)?;
+    let ordinal = le_u32(body, 2);
+    let base_ts = i64::from_le_bytes(body[14..22].try_into().expect("eight bytes"));
+    let entries_len = le_u32(body, 22) as usize;
+    let region = &body[CHECKED_HEAD_LEN..];
+    if entries_len > region.len() {
+        return Err(FrameError::Shape("entries_len runs past the frame"));
+    }
+    let (entry_bytes, trailer) = region.split_at(entries_len);
+    let body_err = |e| FrameError::Body(Box::new(e));
+    let tables = decode_trailer(trailer).map_err(body_err)?;
+    let mut entries = Vec::new();
+    let mut at = 0usize;
+    while at < entry_bytes.len() {
+        let (header, entry_body) = walk_entry(&entry_bytes[at..]).map_err(body_err)?;
+        let len = header + entry_body.len();
+        let (index, entry) = if len <= decode_limit {
+            let (entry, _) = decode_entry(&entry_bytes[at..], base_ts).map_err(body_err)?;
+            (entry.table, Some(entry))
+        } else {
+            (peek_entry_table(entry_body).map_err(body_err)?, None)
+        };
+        if !tables.iter().any(|t| t.index == index) {
+            return Err(FrameError::UnknownTable { index });
+        }
+        entries.push(LazyEntry {
+            offset: (SECTION_PREFIX_LEN + at) as u32,
+            len: len as u32,
+            entry,
+        });
+        at += len;
+    }
+    Ok(VerifiedFrame {
+        section: Section {
+            ordinal,
+            segment_id,
+            base_ts,
+            tables,
+            entries: Vec::new(),
+        },
+        len: FRAME_PREFIX_LEN + body.len(),
+        entries,
+    })
+}
+
 fn decode_entries(
     bytes: &[u8],
     base_ts: i64,
@@ -432,20 +511,27 @@ fn decode_trailer(bytes: &[u8]) -> Result<Vec<TrailerTable>, CodecError> {
 /// a prefix of the sync word, or a sync word and a plausible length that runs
 /// past the end. A write that tore leaves exactly this shape.
 pub(crate) fn is_torn_frame_start(bytes: &[u8], limit: u32) -> bool {
+    is_torn_frame_head(&bytes[..bytes.len().min(8)], bytes.len() as u64, limit)
+}
+
+/// [`is_torn_frame_start`] from the run's first (up to) eight bytes and its
+/// length, for a reader that does not hold the run.
+pub(crate) fn is_torn_frame_head(head: &[u8], run_len: u64, limit: u32) -> bool {
+    debug_assert!(head.len() as u64 == run_len.min(8));
     let sync = SYNC.to_le_bytes();
-    if bytes.len() < sync.len() {
-        return sync.starts_with(bytes);
+    if head.len() < sync.len() {
+        return sync.starts_with(head);
     }
-    if bytes[..4] != sync {
+    if head[..4] != sync {
         return false;
     }
-    if bytes.len() < 8 {
+    if head.len() < 8 {
         return true;
     }
-    let len = le_u32(bytes, 4);
+    let len = le_u32(head, 4);
     (len as usize) >= CHECKED_HEAD_LEN
         && len <= limit
-        && FRAME_PREFIX_LEN as u64 + u64::from(len) > bytes.len() as u64
+        && FRAME_PREFIX_LEN as u64 + u64::from(len) > run_len
 }
 
 /// The entry-region bounds a damaged frame claims, if its prefix is readable.

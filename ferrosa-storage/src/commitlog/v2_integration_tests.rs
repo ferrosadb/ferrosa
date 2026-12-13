@@ -17,16 +17,16 @@ use super::v2_codec::{scan, Piece};
 use super::{CommitLog, Mutation, CELL_REBIND_LIST_PATH_FLAG};
 
 /// Big enough for the 64 KiB default trailer reserve plus a few sections.
-const SEGMENT: usize = 256 * 1024;
+pub(super) const SEGMENT: usize = 256 * 1024;
 
-fn v2_config(dir: &Path, segment_size: usize) -> CommitLogConfig {
+pub(super) fn v2_config(dir: &Path, segment_size: usize) -> CommitLogConfig {
     let mut config = CommitLogConfig::test_config(dir);
     config.segment_size = segment_size;
     config.batch.format = CommitLogFormat::Fnf;
     config
 }
 
-fn mutation(table: &str, n: u32) -> Mutation {
+pub(super) fn mutation(table: &str, n: u32) -> Mutation {
     let ts = 1_765_500_000_000_000 + i64::from(n);
     Mutation {
         mutation_id: {
@@ -48,14 +48,14 @@ fn mutation(table: &str, n: u32) -> Mutation {
 }
 
 /// Everything replay must hand back, as text: `Mutation` has no `PartialEq`.
-fn fingerprint(m: &Mutation) -> String {
+pub(super) fn fingerprint(m: &Mutation) -> String {
     format!(
         "{:?} {} {} {:?} {} {:?}",
         m.mutation_id, m.keyspace, m.table, m.key, m.timestamp, m.rows
     )
 }
 
-fn segment_files(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn segment_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -453,4 +453,130 @@ fn the_default_format_still_writes_legacy_segments() {
     let bytes = std::fs::read(&segment_files(dir.path())[0]).unwrap();
     let descriptor = SegmentDescriptor::read_from(&bytes[..HEADER_SIZE]).unwrap();
     assert_eq!(descriptor.version, super::descriptor::FORMAT_VERSION);
+}
+
+fn is_not_durable(e: ferrosa_common::Error) -> bool {
+    matches!(
+        e.into_kind(),
+        ferrosa_common::ErrorKind::CommitLogNotDurable { .. }
+    )
+}
+
+/// Finding 1 (fail-stop): a writer parked between its allocation and its
+/// encode past the slot deadline fails the flush of its section, nothing in
+/// that section is acknowledged, and the commit log refuses every later
+/// write instead of acknowledging through a log that cannot seal sections.
+#[test]
+fn v2_a_writer_parked_past_the_deadline_fails_the_flush_and_fences_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = v2_config(dir.path(), SEGMENT);
+    let log = Arc::new(CommitLog::new(config.clone()).unwrap());
+    let segment = log.active.load_full();
+    segment.set_v2_slot_wait_for_test(Duration::from_millis(100));
+    let failures_before = super::segment_v2::section_seal_failures_total();
+
+    let (parked_tx, parked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    segment.set_after_v2_allocate_hook(move || {
+        parked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    let parked = {
+        let log = Arc::clone(&log);
+        std::thread::spawn(move || log.append(&mutation("t", 1)).map(|_| ()))
+    };
+    parked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    {
+        let log = Arc::clone(&log);
+        std::thread::spawn(move || {
+            done_tx
+                .send(log.append(&mutation("t", 2)).map(|_| ()))
+                .unwrap()
+        });
+    }
+    let second = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the flush must give up at its deadline, not wait forever");
+    let err = second.expect_err("a write in an unsealable section was acknowledged");
+    assert!(is_not_durable(err));
+    assert!(super::segment_v2::section_seal_failures_total() > failures_before);
+
+    let third = log
+        .append(&mutation("t", 3))
+        .expect_err("a fenced commit log acknowledged a write");
+    assert!(is_not_durable(third));
+
+    release_tx.send(()).unwrap();
+    let first = parked.join().unwrap();
+    assert!(
+        first.is_err(),
+        "the parked write must not be acknowledged either"
+    );
+    drop(log);
+    drop(segment);
+    let keys: Vec<Vec<u8>> = replay(config)
+        .iter()
+        .map(|m| m.key.key.as_bytes().to_vec())
+        .collect();
+    assert!(
+        keys.is_empty(),
+        "replay applied unacknowledged writes: {keys:?}"
+    );
+}
+
+/// Finding 1: a writer that panics between its allocation and its publish
+/// leaves a poisoned slot, not a silent hole. The flush fails at once (well
+/// inside the deadline), the dead writer does not hold rotation, and no byte
+/// of the section is ever read back as an entry.
+#[test]
+fn v2_a_writer_that_panics_after_allocating_fails_the_flush_without_a_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = Arc::new(Segment::with_format(
+        1,
+        SEGMENT,
+        dir.path(),
+        Default::default(),
+        CommitLogFormat::Fnf,
+    ));
+    segment.set_v2_slot_wait_for_test(Duration::from_secs(600));
+    segment.set_after_v2_allocate_hook(|| panic!("writer dies between allocate and publish"));
+    let died = {
+        let segment = Arc::clone(&segment);
+        std::thread::spawn(move || {
+            let m = mutation("t", 1);
+            let table = TableId::new("ks", "t");
+            segment
+                .append_v2(&table, &super::v2_entry::MutationParts::of(&m))
+                .map(|_| ())
+        })
+        .join()
+    };
+    assert!(died.is_err(), "the hook should have panicked the writer");
+    assert_eq!(
+        segment.writers_in_flight_for_test(),
+        0,
+        "a dead writer must not hold rotation forever"
+    );
+
+    let (tx, rx) = mpsc::channel();
+    {
+        let segment = Arc::clone(&segment);
+        std::thread::spawn(move || tx.send(segment.flush_to_disk()).unwrap());
+    }
+    let flushed = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the flush must see the dead writer's slot at once, not wait");
+    assert!(is_not_durable(flushed.unwrap_err()));
+    assert!(
+        segment.flush_to_disk().is_err(),
+        "a later flush must not frame past the hole"
+    );
+
+    // The file is created by the first successful flush; there was none.
+    match SegmentReader::open(segment.path()) {
+        Ok(mut reader) => assert!(reader.read_all().unwrap().is_empty()),
+        Err(e) => assert!(!segment.path().exists(), "{e}"),
+    }
 }

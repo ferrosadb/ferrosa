@@ -67,8 +67,8 @@ pub struct SegmentReader {
     legacy_ns_reported: bool,
     /// The segment file, for quarantine files beside it.
     path: std::path::PathBuf,
-    /// `Some(next unread offset)` for a v2 segment.
-    v2_next: Option<u64>,
+    /// The walk state and buffers of a v2 segment; `None` for legacy.
+    v2: Option<Box<v2::V2Cursor>>,
     /// The last v2 scan ended in a torn frame. Counts as rejected bytes
     /// until a [`refresh`](Self::refresh) rescans.
     incomplete_tail: bool,
@@ -98,7 +98,8 @@ impl SegmentReader {
             )));
         }
         descriptor.check_partitioner()?;
-        let v2_next = (descriptor.version == FORMAT_VERSION_V2).then_some(HEADER_SIZE as u64);
+        let v2 = (descriptor.version == FORMAT_VERSION_V2)
+            .then(|| Box::new(v2::V2Cursor::new(HEADER_SIZE as u64)));
 
         Ok(Self {
             rejected_records: false,
@@ -114,7 +115,7 @@ impl SegmentReader {
             finished: false,
             legacy_ns_reported: false,
             path: path.to_path_buf(),
-            v2_next,
+            v2,
             incomplete_tail: false,
         })
     }
@@ -132,7 +133,7 @@ impl SegmentReader {
     /// in place to a forward link, and re-reading is correct for both.
     pub(crate) fn refresh(&mut self) -> ferrosa_common::Result<()> {
         self.file_len = self.file.metadata()?.len();
-        if self.v2_next.is_some() {
+        if self.v2.is_some() {
             // A v2 scan resumes at the first byte it did not consume.
             self.incomplete_tail = false;
             self.finished = false;
@@ -197,9 +198,33 @@ impl SegmentReader {
         &self.descriptor
     }
 
+    /// The most file bytes the reader has held at once: zero for legacy
+    /// (it reads one entry at a time), the v2 cursor's buffers otherwise.
     #[cfg(test)]
-    fn buffered_file_bytes(&self) -> usize {
-        0
+    pub(crate) fn buffered_file_bytes(&self) -> usize {
+        self.v2.as_ref().map_or(0, |c| c.peak_bytes())
+    }
+
+    /// Entry bytes the v2 cursor decoded into entries.
+    #[cfg(test)]
+    pub(crate) fn v2_decoded_bytes(&self) -> u64 {
+        self.v2.as_ref().map_or(0, |c| c.decoded_bytes())
+    }
+
+    /// A v2 reader that buffers at most `max_section` bytes of a section.
+    #[cfg(test)]
+    pub(crate) fn open_with_max_section(
+        path: &Path,
+        max_section: usize,
+    ) -> ferrosa_common::Result<Self> {
+        let mut reader = Self::open(path)?;
+        if reader.v2.is_some() {
+            reader.v2 = Some(Box::new(v2::V2Cursor::with_max_section(
+                HEADER_SIZE as u64,
+                max_section,
+            )));
+        }
+        Ok(reader)
     }
 
     /// Yield the next valid entry while retaining no segment-sized buffer.
@@ -234,8 +259,10 @@ impl SegmentReader {
             if self.finished {
                 return Ok(None);
             }
-            if let Some(start) = self.v2_next {
-                self.fill_v2(start)?;
+            if self.v2.is_some() {
+                if let Some(refused) = self.step_v2(maximum_payload_bytes)? {
+                    return Ok(Some(refused));
+                }
                 continue;
             }
             if !self.section_active {

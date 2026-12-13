@@ -451,6 +451,14 @@ pub(crate) fn walk_entry(buf: &[u8]) -> Result<(usize, &[u8]), CodecError> {
     Ok((len_len + 1, body))
 }
 
+/// The table index of an entry body, read without decoding the rest.
+pub(crate) fn peek_entry_table(body: &[u8]) -> Result<u32, CodecError> {
+    let mut r = Reader::new(body);
+    let flags = r.u8("entry.flags")?;
+    check_reserved(flags, E_RESERVED, "entry.flags")?;
+    r.varint_u32("entry.table")
+}
+
 /// Decodes one entry from the front of `buf`; returns it and the bytes it
 /// took. Model: `CommitLogFrame.decEntry`.
 pub fn decode_entry(buf: &[u8], base_ts: i64) -> Result<(Entry, usize), CodecError> {

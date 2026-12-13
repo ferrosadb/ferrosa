@@ -291,6 +291,18 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         TunableKind::Count,
     ),
     (
+        "FERROSA_COMMITLOG_V2_SLOT_WAIT_MS",
+        "storage",
+        "commitlog_v2_slot_wait_ms",
+        TunableKind::Count,
+    ),
+    (
+        "FERROSA_COMMITLOG_V2_MAX_SECTION_BYTES",
+        "storage",
+        "commitlog_v2_max_section_bytes",
+        TunableKind::Count,
+    ),
+    (
         "FERROSA_CACHE_HOT_WINDOW_SECS",
         "storage",
         "cache_hot_window_secs",
@@ -5538,6 +5550,20 @@ mod tests {
             "131072",
             "FERROSA_COMMITLOG_V2_TRAILER_RESERVE_BYTES",
             "131072",
+        ),
+        (
+            "storage",
+            "commitlog_v2_slot_wait_ms",
+            "2500",
+            "FERROSA_COMMITLOG_V2_SLOT_WAIT_MS",
+            "2500",
+        ),
+        (
+            "storage",
+            "commitlog_v2_max_section_bytes",
+            "33554432",
+            "FERROSA_COMMITLOG_V2_MAX_SECTION_BYTES",
+            "33554432",
         ),
         (
             "storage",
