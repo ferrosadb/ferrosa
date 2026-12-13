@@ -29,8 +29,8 @@ use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
 use super::mutation::{Mutation, CELL_REBIND_LIST_PATH_FLAG};
 use super::v2_codec::{
-    entry_size, CellView, CodecError, Entry, EntryCell, EntryCrc, EntryHead, EntryKind, EntrySize,
-    IdDict, RowSource, Section,
+    entry_size, stage_entry, CellView, CodecError, Entry, EntryCell, EntryCrc, EntryHead,
+    EntryKind, EntrySize, IdDict, RowSource, Section, Staged,
 };
 
 /// The keyspace a bounded local transaction's envelope is logged under.
@@ -174,6 +174,13 @@ impl<R: RowSource> MutationParts<'_, R> {
 
     /// The v2 entry size, or why the mutation cannot be logged in v2.
     pub(crate) fn size(&self, at: EntryAt, base_ts: i64) -> Result<EntrySize, V2EncodeError> {
+        self.check_token()?;
+        entry_size(&self.head(at), base_ts, self.rows).map_err(V2EncodeError::Codec)
+    }
+
+    /// FMEA CF-2: replay recomputes the Murmur3 token, so a key carrying any
+    /// other token is refused before anything is allocated.
+    fn check_token(&self) -> Result<(), V2EncodeError> {
         let murmur3 = Token::from_key(self.key.key.as_bytes());
         if murmur3 != self.key.token {
             return Err(V2EncodeError::ForeignToken(Box::new(TokenMismatch {
@@ -181,7 +188,19 @@ impl<R: RowSource> MutationParts<'_, R> {
                 murmur3: murmur3.0,
             })));
         }
-        entry_size(&self.head(at), base_ts, self.rows).map_err(V2EncodeError::Codec)
+        Ok(())
+    }
+
+    /// [`Self::size`] and [`Self::encode`] in one pass, into `stage`; see
+    /// [`stage_entry`](super::v2_codec::stage_entry).
+    pub(crate) fn stage(
+        &self,
+        stage: &mut Vec<u8>,
+        at: EntryAt,
+        base_ts: i64,
+    ) -> Result<Staged, V2EncodeError> {
+        self.check_token()?;
+        stage_entry(stage, &self.head(at), base_ts, self.rows).map_err(V2EncodeError::Codec)
     }
 
     /// Encodes into `out`, exactly `size.total` bytes from [`Self::size`].

@@ -106,8 +106,16 @@ use super::config::{CommitLogFormat, CommitLogPosition, CommitLogSyncMode, Table
 use super::descriptor::{SegmentDescriptor, HEADER_SIZE};
 use super::mutation::Mutation;
 use super::segment_v2::{self, Lookup, V2State, V2Tunables, CLOSED_SLOTS, OFFSET_MASK};
-use super::v2_codec::{SectionCrc, SectionHead, SECTION_PREFIX_LEN};
+use super::v2_codec::{EntryCrc, SectionCrc, SectionHead, Staged, SECTION_PREFIX_LEN};
 use super::v2_entry::{EntryAt, MutationParts};
+
+thread_local! {
+    /// Each writer thread's v2 staging buffer: an entry is encoded here once,
+    /// then copied into its reservation (t_30f20075). It holds at most
+    /// [`STAGE_MAX`](super::v2_codec::STAGE_MAX) bytes of entry, so its
+    /// retained capacity is bounded.
+    static V2_STAGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
 
 /// What [`Segment::allocate_v2`] did.
 enum V2Alloc {
@@ -1107,8 +1115,10 @@ impl Segment {
         }
     }
 
-    /// Appends one v2 entry: registry lookup, size, one CAS, encode in place,
-    /// then publish the bytes and the slot. Returns the entry's position and
+    /// Appends one v2 entry: registry lookup (one snapshot load once the table
+    /// and id prefix are registered), stage the entry (size, encode and
+    /// checksum in one pass), one CAS, copy it in, then publish the bytes and
+    /// the slot. Returns the entry's position and
     /// total size with the writer still counted in flight (the caller marks
     /// dirty tables, then calls [`writer_done`](Self::writer_done)).
     ///
@@ -1126,6 +1136,35 @@ impl Segment {
                 self.id
             )));
         };
+        let at = match v2
+            .registry
+            .placed(&table.keyspace, &table.table, &parts.mutation_id)
+        {
+            Some((table, id_dict)) => EntryAt { table, id_dict },
+            None => match self.register_v2(v2, table, &parts.mutation_id)? {
+                Some(at) => at,
+                None => return Ok(None),
+            },
+        };
+        // Taken, not borrowed: nothing is held across the inline section close
+        // below, and a nested append (there is none) would stage into a fresh
+        // buffer rather than panic.
+        let mut stage = V2_STAGE.take();
+        let placed = self.place_v2(v2, &mut stage, at, parts);
+        if stage.capacity() <= super::v2_codec::STAGE_MAX * 2 {
+            V2_STAGE.set(stage);
+        }
+        placed
+    }
+
+    /// The registry's slow path: registers the table and the id's prefix as
+    /// needed. `Ok(None)`: the trailer cannot list the table; rotate.
+    fn register_v2(
+        &self,
+        v2: &V2State,
+        table: &TableId,
+        mutation_id: &[u8; 16],
+    ) -> ferrosa_common::Result<Option<EntryAt>> {
         let index = match v2.registry.index_of(self.id, &table.keyspace, &table.table) {
             Lookup::Index(index) => index,
             Lookup::Full if v2.registry.fits_alone(&table.keyspace, &table.table) => {
@@ -1144,13 +1183,29 @@ impl Segment {
         };
         // Looked up before the allocation, as the table is: a prefix registered here is in
         // every trailer frozen after this point, so the section the entry lands in lists it.
-        let at = EntryAt {
+        Ok(Some(EntryAt {
             table: index,
-            id_dict: v2.registry.id_dict(self.id, &parts.mutation_id),
-        };
-        let size = parts
-            .size(at, v2.base_ts)
+            id_dict: v2.registry.id_dict(self.id, mutation_id),
+        }))
+    }
+
+    /// The rest of [`append_v2`](Self::append_v2), once the registry has
+    /// placed the entry: stage it (size, encode and checksum in one pass),
+    /// allocate, then copy it into the reservation and publish.
+    fn place_v2<R: super::v2_codec::RowSource>(
+        &self,
+        v2: &V2State,
+        stage: &mut Vec<u8>,
+        at: EntryAt,
+        parts: &MutationParts<'_, R>,
+    ) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
+        let staged = parts
+            .stage(stage, at, v2.base_ts)
             .map_err(ferrosa_common::Error::from)?;
+        let total = match staged {
+            Staged::Entry { crc, .. } => crc.len as usize,
+            Staged::TooLarge(size) => size.total,
+        };
         // Saturating: a segment smaller than its trailer reserve has no room
         // at all, and refuses every entry below rather than underflowing.
         let in_segment = self
@@ -1160,15 +1215,14 @@ impl Segment {
             .max_section()
             .saturating_sub((v2.trailer_reserve + SECTION_PREFIX_LEN) as u64);
         let largest = in_segment.min(in_section);
-        if size.total as u64 > largest {
+        if total as u64 > largest {
             return Err(ferrosa_common::Error::InvalidData(format!(
-                "commit log entry ({} bytes) exceeds the v2 {largest}-byte entry limit; \
+                "commit log entry ({total} bytes) exceeds the v2 {largest}-byte entry limit; \
                  increase segment_size or {}",
-                size.total,
                 V2Tunables::MAX_SECTION_ENV
             )));
         }
-        let (offset, slot) = match self.allocate_v2_closing_full_sections(v2, size.total)? {
+        let (offset, slot) = match self.allocate_v2_closing_full_sections(v2, total)? {
             Some(placed) => placed,
             None => return Ok(None),
         };
@@ -1186,14 +1240,22 @@ impl Segment {
         if let Some(hook) = hook {
             hook();
         }
-        self.write_v2_entry(v2, offset, slot, size, at, parts);
+        match staged {
+            Staged::Entry { start, crc } => self.write_v2_entry(v2, offset, slot, total, |buf| {
+                buf.copy_from_slice(&stage[start..]);
+                crc
+            }),
+            Staged::TooLarge(size) => self.write_v2_entry(v2, offset, slot, total, |buf| {
+                parts.encode(buf, size, at, v2.base_ts)
+            }),
+        }
         guard.armed = false;
         Ok(Some((
             CommitLogPosition {
                 segment_id: self.id,
                 offset,
             },
-            size.total,
+            total,
         )))
     }
 
@@ -1221,33 +1283,37 @@ impl Segment {
         )))
     }
 
-    /// Encodes into the writer's own reservation and publishes it.
+    /// Fills the writer's own reservation (`fill` gets exactly `len` bytes:
+    /// it copies a staged entry in, or encodes one in place) and publishes it.
     ///
     /// # Safety Argument
     ///
     /// As [`write_entry`](Self::write_entry): `allocate_v2`'s CAS returned
-    /// `[offset, offset + size.total)` to this writer alone, so the view
-    /// covers exactly the bytes it owns. The bytes are published, then the
-    /// slot `Release`, so a flusher that sees the slot sees the bytes.
-    fn write_v2_entry<R: super::v2_codec::RowSource>(
+    /// `[offset, offset + len)` to this writer alone, so the view covers
+    /// exactly the bytes it owns. The bytes are published, then the slot
+    /// `Release`, so a flusher that sees the slot sees the bytes.
+    fn write_v2_entry(
         &self,
         v2: &V2State,
         offset: u64,
         slot: u32,
-        size: super::v2_codec::EntrySize,
-        at: EntryAt,
-        parts: &MutationParts<'_, R>,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> EntryCrc,
     ) {
         let off = offset as usize;
-        // SAFETY: this writer owns [off, off + size.total) because
-        // `allocate_v2`'s single CAS on the packed `(slot, offset)` word moved
-        // the offset past it for this writer alone, so no other writer and no
-        // close (which reserves only past the offset it CASes) holds an
-        // overlapping range; the bytes are published before the slot, so a
-        // flusher that sees the slot never reads a half-written view.
-        let buf = unsafe { self.buffer.range_mut(off, size.total) };
-        let crc = parts.encode(buf, size, at, v2.base_ts);
-        self.buffer.publish(off + size.total);
+        // SAFETY: this writer owns [off, off + len) because `allocate_v2`'s
+        // single CAS on the packed `(slot, offset)` word moved the offset past
+        // it for this writer alone, so no other writer and no close (which
+        // reserves only past the offset it CASes) holds an overlapping range;
+        // the bytes are published before the slot, so a flusher that sees the
+        // slot never reads a half-written view.
+        let buf = unsafe { self.buffer.range_mut(off, len) };
+        let crc = fill(buf);
+        assert_eq!(
+            crc.len as usize, len,
+            "a v2 entry must fill its reservation"
+        );
+        self.buffer.publish(off + len);
         let slots = v2.slots.load();
         let slots = slots
             .as_ref()

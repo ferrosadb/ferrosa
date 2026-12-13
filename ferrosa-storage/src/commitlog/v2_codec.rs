@@ -57,8 +57,10 @@ mod scan;
 mod tests;
 
 pub use crc::crc32c_combine;
-pub(crate) use entry::encode_entry;
+#[doc(hidden)]
+pub use crc::entry_crc_variants;
 pub use entry::{decode_entry, decode_entry_in};
+pub(crate) use entry::{encode_entry, stage_entry, Staged, STAGE_MAX};
 pub use entry::{
     entry_size, rows_are_non_idempotent, CellView, Entry, EntryCell, EntryHead, EntryKind,
     EntryRow, EntrySize, IdDict, RowSource, DEFAULT_LIVENESS_TTL, NO_DELETION,
@@ -336,6 +338,57 @@ impl Sink for Writer<'_> {
             v >>= 7;
         }
         self.u8(v as u8);
+    }
+}
+
+/// Appends to a buffer up to a cap and counts every byte. Once a field does
+/// not fit, nothing more is written (fields are sequential, so a later one
+/// would land at the wrong place) and only the count goes on.
+pub(crate) struct Spill<'a> {
+    buf: &'a mut Vec<u8>,
+    cap: usize,
+    len: usize,
+}
+
+impl<'a> Spill<'a> {
+    /// Appends after what `buf` already holds; the cap counts those bytes.
+    pub(crate) fn new(buf: &'a mut Vec<u8>, cap: usize) -> Self {
+        let len = buf.len();
+        Self { buf, cap, len }
+    }
+
+    /// `(bytes counted, whether every one of them was written)`.
+    pub(crate) fn finish(self) -> (usize, bool) {
+        let whole = self.len <= self.cap;
+        debug_assert!(!whole || self.buf.len() == self.len);
+        (self.len, whole)
+    }
+
+    #[inline]
+    fn fits(&self, n: usize) -> bool {
+        self.len + n <= self.cap
+    }
+}
+
+impl Sink for Spill<'_> {
+    fn u8(&mut self, v: u8) {
+        if self.fits(1) {
+            self.buf.push(v);
+        }
+        self.len += 1;
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        if self.fits(v.len()) {
+            self.buf.extend_from_slice(v);
+        }
+        self.len += v.len();
+    }
+    fn varint(&mut self, v: u64) {
+        let n = varint_len(v);
+        if self.fits(n) {
+            Sink::varint(&mut *self.buf, v);
+        }
+        self.len += n;
     }
 }
 

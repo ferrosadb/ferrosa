@@ -245,7 +245,21 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
     whose delta leaves the counter field, is refused, never guessed. The
     descriptor carries the v2 revision in `config_flags` bits 8..15:
     revision 1 is this trailer; a revision-0 segment (written by a pre-D8
-    build) is refused on replay and kept.
+    build) is refused on replay and kept;
+  - the v2 append path (t_30f20075): once a table and id prefix are
+    registered, one registry snapshot load places the entry
+    (`TableRegistry::placed`; the name index lives in the snapshot and hashes
+    names with a multiply-rotate hash, a segment's few id prefixes are
+    scanned). The entry is then sized, encoded and checksummed in one pass
+    into a per-thread staging buffer (`v2_codec::stage_entry`, at most
+    `STAGE_MAX` = 64 KiB; a larger entry is sized, then encoded in place as
+    before) and copied into its reservation, so the checksum is done before
+    the CAS. The entry checksum chains one hardware CRC32C pass over the body
+    from the length varint's checksum, takes the length and check byte
+    through a byte table, and needs one multiply. Bytes on disk are
+    unchanged. `benches/commitlog_append.rs` measures the per-append cost
+    (`append/*`), the id mint (`mint/*`) and the checksum candidates
+    (`entry_crc/*`).
 - **Flush** (`flush.rs`, `store.rs`) — `TableStore` composes active/flushing
   memtables + SSTable descriptors behind a single `ArcSwap<StoreView>`, and
   every view change is a compare-and-swap derived from the current view.

@@ -104,6 +104,42 @@ fn reduce(p: u64) -> u32 {
         ^ REDUCE[3][(hi >> 24) as usize]
 }
 
+/// CRC32C generator in the reflected order the register uses.
+const POLY_REFLECTED: u32 = POLY.reverse_bits();
+
+/// `BYTE_TABLE[b]`: the reflected register after shifting byte `b` through it,
+/// for the few bytes too short to be worth a hardware call.
+const BYTE_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut r = b as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            r = if r & 1 == 1 {
+                (r >> 1) ^ POLY_REFLECTED
+            } else {
+                r >> 1
+            };
+            bit += 1;
+        }
+        table[b] = r;
+        b += 1;
+    }
+    table
+};
+
+/// `crc32c_append(crc, bytes)` by table, for a few bytes (a length varint,
+/// a check byte): no call into the hardware path and its alignment split.
+#[inline]
+fn crc32c_small(crc: u32, bytes: &[u8]) -> u32 {
+    let mut r = !crc;
+    for &b in bytes {
+        r = BYTE_TABLE[((r ^ u32::from(b)) & 0xFF) as usize] ^ (r >> 8);
+    }
+    !r
+}
+
 /// Multiplication by one fixed polynomial, with its nibble products ready.
 #[derive(Clone, Copy)]
 pub(crate) struct Multiplier {
@@ -206,22 +242,140 @@ impl CrcAccumulator {
 /// The CRC32C and check byte of one entry, from one pass over its body.
 ///
 /// `len_bytes` is the entry's length varint, `check` sits between it and the
-/// body. Returns `(check, crc32c(len_bytes ++ [check] ++ body))`. The body is
-/// read once (for `crc32c(body)`); everything else is two multiplies by the
-/// same `x^(8 · len(body))`, by linearity:
+/// body. Returns `(check, crc32c(len_bytes ++ [check] ++ body))`. One hardware
+/// call reads the body, chained from the length's checksum, which gives
+/// `crc(l ++ b)` and so the check byte; the check byte's insertion is one
+/// multiply by `x^(8 · len(body))`, by linearity:
 /// `crc(l ++ c ++ b) = crc(l ++ b) ⊕ (crc(l) ⊕ crc(l ++ c)) · x^(8|b|)`.
+/// The length varint and check byte go through a byte table: a hardware call
+/// for one or two bytes cost more than the table (t_30f20075, `entry_crc`
+/// bench: 22.6 ns to 17.2 ns at a 174-byte body, against 13.5 ns for the bare
+/// hardware pass).
 pub(crate) fn entry_check_and_crc(len_bytes: &[u8], body: &[u8]) -> (u8, u32) {
     let body_len = u32::try_from(body.len()).expect("entry body length is bounded by u32");
     let mul = Multiplier::new(x_pow_8n(body_len));
-    let crc_body = crc32c::crc32c(body);
-    let crc_len = crc32c::crc32c(len_bytes);
-    let crc_len_body = mul.apply(crc_len.reverse_bits()).reverse_bits() ^ crc_body;
+    let crc_len = crc32c_small(0, len_bytes);
+    let crc_len_body = crc32c::crc32c_append(crc_len, body);
     let check = (crc_len_body & 0xFF) as u8;
-    let crc_len_check = crc32c::crc32c_append(crc_len, &[check]);
+    let crc_len_check = crc32c_small(crc_len, &[check]);
     let delta = mul
         .apply((crc_len ^ crc_len_check).reverse_bits())
         .reverse_bits();
     (check, crc_len_body ^ delta)
+}
+
+/// The candidate ways to checksum an entry, side by side for
+/// `benches/commitlog_append.rs` (t_30f20075). Every one returns exactly
+/// [`entry_check_and_crc`]'s `(check, crc)`; a proptest pins that.
+#[doc(hidden)]
+pub mod entry_crc_variants {
+    use super::{x_pow_8n, Multiplier};
+
+    /// The engine's path, [`entry_check_and_crc`](super::entry_check_and_crc):
+    /// table for the head bytes, one chained hardware pass, one multiply.
+    pub fn current(len_bytes: &[u8], body: &[u8]) -> (u8, u32) {
+        super::entry_check_and_crc(len_bytes, body)
+    }
+
+    /// The path before t_30f20075: `crc(body)` and `crc(len)` by separate
+    /// hardware calls, then two multiplies by a multiplier built per call.
+    pub fn combine(len_bytes: &[u8], body: &[u8]) -> (u8, u32) {
+        let mul = Multiplier::new(x_pow_8n(body_len(body)));
+        let crc_body = crc32c::crc32c(body);
+        let crc_len = crc32c::crc32c(len_bytes);
+        let crc_len_body = mul.apply(crc_len.reverse_bits()).reverse_bits() ^ crc_body;
+        let check = (crc_len_body & 0xFF) as u8;
+        let crc_len_check = crc32c::crc32c_append(crc_len, &[check]);
+        let delta = mul
+            .apply((crc_len ^ crc_len_check).reverse_bits())
+            .reverse_bits();
+        (check, crc_len_body ^ delta)
+    }
+
+    /// Two hardware passes over the body, no multiply.
+    pub fn two_pass(len_bytes: &[u8], body: &[u8]) -> (u8, u32) {
+        let crc_len = crc32c::crc32c(len_bytes);
+        let check = (crc32c::crc32c_append(crc_len, body) & 0xFF) as u8;
+        let head = crc32c::crc32c_append(crc_len, &[check]);
+        (check, crc32c::crc32c_append(head, body))
+    }
+
+    /// Option (b): `crc(len ++ body)` by hardware chaining, so only the
+    /// check byte's insertion needs a multiply (one, by a multiplier built
+    /// for this length).
+    pub fn chain(len_bytes: &[u8], body: &[u8]) -> (u8, u32) {
+        chain_with(len_bytes, body, &Multiplier::new(x_pow_8n(body_len(body))))
+    }
+
+    /// Options (a) and (b): as [`chain`], with the multiplier for the length
+    /// cached per thread (32 slots by length, as `CrcAccumulator` does).
+    pub fn chain_cached(len_bytes: &[u8], body: &[u8]) -> (u8, u32) {
+        let n = body_len(body);
+        MULTIPLIERS.with_borrow_mut(|cache| {
+            let slot = &mut cache[n as usize % super::CACHE_SLOTS];
+            if slot.0 != n {
+                *slot = (n, Multiplier::new(x_pow_8n(n)));
+            }
+            chain_with(len_bytes, body, &slot.1)
+        })
+    }
+
+    /// As [`chain`], multiplying by `x^(8n)` without building the nibble
+    /// table: one bit per step, branch-free.
+    pub fn chain_bitwise(len_bytes: &[u8], body: &[u8]) -> (u8, u32) {
+        let crc_len = crc32c::crc32c(len_bytes);
+        let crc_len_body = crc32c::crc32c_append(crc_len, body);
+        let check = (crc_len_body & 0xFF) as u8;
+        let crc_len_check = crc32c::crc32c_append(crc_len, &[check]);
+        let m = x_pow_8n(body_len(body));
+        let a = (crc_len ^ crc_len_check).reverse_bits();
+        let mut product = 0u64;
+        for i in 0..32 {
+            product ^= (u64::from(m) << i) & 0u64.wrapping_sub(u64::from((a >> i) & 1));
+        }
+        (check, crc_len_body ^ super::reduce(product).reverse_bits())
+    }
+
+    /// The engine's path with the multiplier cached per thread as in
+    /// [`chain_cached`].
+    pub fn table_cached(len_bytes: &[u8], body: &[u8]) -> (u8, u32) {
+        let n = body_len(body);
+        MULTIPLIERS.with_borrow_mut(|cache| {
+            let slot = &mut cache[n as usize % super::CACHE_SLOTS];
+            if slot.0 != n {
+                *slot = (n, Multiplier::new(x_pow_8n(n)));
+            }
+            let crc_len = super::crc32c_small(0, len_bytes);
+            let crc_len_body = crc32c::crc32c_append(crc_len, body);
+            let check = (crc_len_body & 0xFF) as u8;
+            let crc_len_check = super::crc32c_small(crc_len, &[check]);
+            let delta = slot
+                .1
+                .apply((crc_len ^ crc_len_check).reverse_bits())
+                .reverse_bits();
+            (check, crc_len_body ^ delta)
+        })
+    }
+
+    thread_local! {
+        static MULTIPLIERS: std::cell::RefCell<[(u32, Multiplier); super::CACHE_SLOTS]> =
+            std::cell::RefCell::new([(0, Multiplier::new(1)); super::CACHE_SLOTS]);
+    }
+
+    fn body_len(body: &[u8]) -> u32 {
+        u32::try_from(body.len()).expect("entry body length is bounded by u32")
+    }
+
+    fn chain_with(len_bytes: &[u8], body: &[u8], mul: &Multiplier) -> (u8, u32) {
+        let crc_len = crc32c::crc32c(len_bytes);
+        let crc_len_body = crc32c::crc32c_append(crc_len, body);
+        let check = (crc_len_body & 0xFF) as u8;
+        let crc_len_check = crc32c::crc32c_append(crc_len, &[check]);
+        let delta = mul
+            .apply((crc_len ^ crc_len_check).reverse_bits())
+            .reverse_bits();
+        (check, crc_len_body ^ delta)
+    }
 }
 
 #[cfg(test)]
@@ -337,6 +491,14 @@ mod tests {
             whole.push(check);
             whole.extend_from_slice(&body);
             prop_assert_eq!(crc, crc32c::crc32c(&whole));
+            use entry_crc_variants as v;
+            let variants = [
+                v::combine, v::two_pass, v::chain, v::chain_cached, v::chain_bitwise,
+                v::table_cached,
+            ];
+            for variant in variants {
+                prop_assert_eq!(variant(&len_bytes, &body), (check, crc));
+            }
         }
     }
 }

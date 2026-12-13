@@ -342,19 +342,77 @@ pub(crate) fn encode_entry<R: RowSource>(
         size.total,
         "entry buffer is not the sized length"
     );
+    let head_len = varint_len(size.body as u64) + 1;
+    let mut w = Writer::new(&mut out[head_len..]);
+    put_body(&mut w, head, base_ts, rows);
+    assert_eq!(w.pos(), size.body, "entry body is not the sized length");
+    seal(out, size)
+}
+
+/// Writes the length varint and check byte in front of a body already at
+/// `out[varint_len(body) + 1..]`, then checksums the entry.
+fn seal(out: &mut [u8], size: EntrySize) -> super::EntryCrc {
+    debug_assert_eq!(out.len(), size.total);
     let len_len = varint_len(size.body as u64);
     let (len_part, rest) = out.split_at_mut(len_len);
     let (check_part, body) = rest.split_at_mut(1);
-    let mut w = Writer::new(body);
-    put_body(&mut w, head, base_ts, rows);
-    assert_eq!(w.pos(), size.body, "entry body is not the sized length");
     Writer::new(len_part).varint(size.body as u64);
     let (check, crc) = entry_check_and_crc(len_part, body);
     check_part[0] = check;
     super::EntryCrc {
         crc,
-        len: u32::try_from(size.total).expect("entry_size bounds the entry by u32"),
+        len: u32::try_from(size.total).expect("entry sizing bounds the entry by u32"),
     }
+}
+
+/// Most bytes [`stage_entry`] stages. A larger entry is only sized, then
+/// encoded in place, so a thread's staging buffer never holds more.
+pub(crate) const STAGE_MAX: usize = 64 * 1024;
+
+/// Room in front of a staged body for the longest length varint (a `u32`
+/// takes at most five bytes) and the check byte.
+const STAGE_HEAD_ROOM: usize = 6;
+
+/// What [`stage_entry`] produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Staged {
+    /// The whole entry is `stage[start..]`, checksummed.
+    Entry { start: usize, crc: super::EntryCrc },
+    /// Larger than [`STAGE_MAX`]: nothing usable was staged; encode it in
+    /// place with [`encode_entry`] at this size.
+    TooLarge(EntrySize),
+}
+
+/// Sizes, encodes and checksums an entry in one pass over its fields, into
+/// `stage` (cleared first; its capacity is reused), so the writer copies it
+/// into its reservation instead of sizing and encoding separately
+/// (t_30f20075). The bytes are exactly [`encode_entry`]'s.
+pub(crate) fn stage_entry<R: RowSource>(
+    stage: &mut Vec<u8>,
+    head: &EntryHead<'_>,
+    base_ts: i64,
+    rows: &[R],
+) -> Result<Staged, CodecError> {
+    validate(head, rows)?;
+    stage.clear();
+    stage.resize(STAGE_HEAD_ROOM, 0);
+    let mut spill = super::Spill::new(stage, STAGE_MAX);
+    put_body(&mut spill, head, base_ts, rows);
+    let (written, whole) = spill.finish();
+    let body = written - STAGE_HEAD_ROOM;
+    if u32::try_from(body).is_err() {
+        return Err(CodecError::too_long("entry", body));
+    }
+    let size = EntrySize {
+        body,
+        total: varint_len(body as u64) + 1 + body,
+    };
+    if !whole {
+        return Ok(Staged::TooLarge(size));
+    }
+    let start = STAGE_HEAD_ROOM - (size.total - body);
+    let crc = seal(&mut stage[start..], size);
+    Ok(Staged::Entry { start, crc })
 }
 
 fn put_body<S: Sink, R: RowSource>(s: &mut S, head: &EntryHead<'_>, base_ts: i64, rows: &[R]) {

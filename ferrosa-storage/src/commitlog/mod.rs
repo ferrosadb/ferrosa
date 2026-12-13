@@ -69,6 +69,85 @@ pub mod v2_bench_support {
             tables.trailer().len()
         }
     }
+
+    /// One segment taking single-row appends through the engine's own
+    /// placement code (`place_entry`'s per-format half, timed by the
+    /// `write_entry` metric), with no sync strategy and no file I/O until a
+    /// segment fills. A full segment is replaced by a fresh one in memory.
+    pub struct SegmentAppender {
+        segment: super::segment::Segment,
+        dir: std::path::PathBuf,
+        format: super::CommitLogFormat,
+        capacity: usize,
+        next_id: u64,
+        table: super::TableId,
+    }
+
+    impl SegmentAppender {
+        /// A `capacity`-byte segment of `format` for `keyspace.table`, whose
+        /// file (never written unless flushed) would live in `dir`.
+        pub fn new(
+            dir: &std::path::Path,
+            format: super::CommitLogFormat,
+            capacity: usize,
+            keyspace: &str,
+            table: &str,
+        ) -> Self {
+            Self {
+                segment: Self::segment(1, dir, format, capacity),
+                dir: dir.to_path_buf(),
+                format,
+                capacity,
+                next_id: 2,
+                table: super::TableId::new(keyspace, table),
+            }
+        }
+
+        fn segment(
+            id: u64,
+            dir: &std::path::Path,
+            format: super::CommitLogFormat,
+            capacity: usize,
+        ) -> super::segment::Segment {
+            super::segment::Segment::with_format(id, capacity, dir, Default::default(), format)
+        }
+
+        /// Appends one row with `mutation_id`; returns the entry's bytes.
+        pub fn append(
+            &mut self,
+            mutation_id: [u8; 16],
+            key: &ferrosa_common::DecoratedKey,
+            row: &std::sync::Arc<ferrosa_sstable::types::Row>,
+            timestamp: i64,
+        ) -> usize {
+            let entry = super::EntryRef::SingleRow {
+                mutation_id,
+                table: &self.table,
+                key,
+                row,
+                timestamp,
+            };
+            for _ in 0..2 {
+                let placed = match self.format {
+                    super::CommitLogFormat::Legacy => {
+                        super::place_legacy_in(&self.segment, &entry, self.capacity)
+                    }
+                    super::CommitLogFormat::Fnf => entry.append_v2(&self.segment),
+                }
+                .expect("a bench append is valid");
+                if let Some((_, total)) = placed {
+                    self.segment.writer_done();
+                    return total;
+                }
+                self.segment = Self::segment(self.next_id, &self.dir, self.format, self.capacity);
+                self.next_id += 1;
+            }
+            panic!(
+                "an entry did not fit a fresh {}-byte segment",
+                self.capacity
+            );
+        }
+    }
 }
 
 pub use config::{
@@ -638,6 +717,43 @@ enum EntryRef<'a> {
         row: &'a Arc<Row>,
         timestamp: i64,
     },
+}
+
+/// One legacy entry into `segment`: one CAS for the bytes (counting the writer
+/// first), then the big-endian entry. `None`: the segment is full.
+fn place_legacy_in(
+    segment: &Segment,
+    entry: &EntryRef<'_>,
+    max_entry_size: usize,
+) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
+    let total_size = entry.legacy_size();
+    if total_size > max_entry_size {
+        return Err(ferrosa_common::Error::InvalidData(format!(
+            "commit log entry ({total_size} bytes) exceeds segment capacity; increase segment_size"
+        )));
+    }
+    let Some(offset) = segment.allocate_and_begin_write(total_size) else {
+        return Ok(None);
+    };
+    let position = match entry {
+        EntryRef::Mutation(mutation) => segment.write_entry(offset, mutation),
+        EntryRef::SingleRow {
+            mutation_id,
+            table,
+            key,
+            row,
+            timestamp,
+        } => segment.write_single_row_entry(
+            offset,
+            *mutation_id,
+            &table.keyspace,
+            &table.table,
+            key,
+            row,
+            *timestamp,
+        ),
+    };
+    Ok(Some((position, total_size)))
 }
 
 impl EntryRef<'_> {
@@ -1306,34 +1422,7 @@ impl CommitLog {
         segment: &Segment,
         entry: &EntryRef<'_>,
     ) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
-        let total_size = entry.legacy_size();
-        if total_size > self.max_entry_size() {
-            return Err(ferrosa_common::Error::InvalidData(format!(
-                "commit log entry ({total_size} bytes) exceeds segment capacity; increase segment_size"
-            )));
-        }
-        let Some(offset) = segment.allocate_and_begin_write(total_size) else {
-            return Ok(None);
-        };
-        let position = match entry {
-            EntryRef::Mutation(mutation) => segment.write_entry(offset, mutation),
-            EntryRef::SingleRow {
-                mutation_id,
-                table,
-                key,
-                row,
-                timestamp,
-            } => segment.write_single_row_entry(
-                offset,
-                *mutation_id,
-                &table.keyspace,
-                &table.table,
-                key,
-                row,
-                *timestamp,
-            ),
-        };
-        Ok(Some((position, total_size)))
+        place_legacy_in(segment, entry, self.max_entry_size())
     }
 
     /// Appends a single-row mutation without cloning the row into an owned
@@ -1979,6 +2068,8 @@ fn parse_segment_id(filename: &str) -> Option<u64> {
 // `write_prometheus` hides it from `prometheus_renderer_does_not_format_per_line`.
 #[cfg(test)]
 mod entry_size_tests;
+#[cfg(test)]
+mod v2_append_stage_tests;
 #[cfg(test)]
 mod v2_integration_tests;
 #[cfg(test)]

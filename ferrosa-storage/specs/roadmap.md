@@ -13,6 +13,16 @@ open work lives in specs and the items below.
 
 ## Done (recent)
 
+- **Commit log v2 append CPU (t_30f20075, 2026-12-13).** Per-append cost on
+  an M-series Mac (`benches/commitlog_append.rs`, lab-mean row 9 B key /
+  150 B value): v2 113.8 ns to about 90 ns, v2 with D8 ids 121.3 ns to about
+  95 ns; legacy 47-49 ns. One-pass staged encode, one snapshot load for the
+  registry, a cheap in-memory name hash, a prefix scan, and a table-chained
+  entry checksum (22.6 ns to 16.9 ns at a 174-byte body). Bytes unchanged.
+  Open: v2 still costs about 2x legacy per append (t_89479eb6); write-path
+  hot spots outside the commit log are t_893c8af8, t_208693b6, t_acb502b6,
+  t_f5e93a59, t_a1c9adff, t_9cfe2be0, t_25e32cfa.
+
 - **Structured mutation ids in the v2 commit log (decision D8, 2026-12-13).**
   One generator (`ferrosa_common::mutation_id`) replaces the four UUIDv4 mint
   sites; v2 sections list each id prefix once and entries store a prefix index

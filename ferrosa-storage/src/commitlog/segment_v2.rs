@@ -20,9 +20,7 @@
 //!   so a table registered after the trailer was sized lands in a later
 //!   section.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -480,16 +478,6 @@ impl NameIndex {
         }
     }
 
-    /// Indices on the probe chain of `hash`, up to the first empty slot.
-    fn probe(&self, hash: u64) -> impl Iterator<Item = u32> + '_ {
-        let mask = self.slots.len() - 1;
-        let start = hash as usize & mask;
-        (0..self.slots.len())
-            .map(move |step| self.slots[(start + step) & mask].load(Ordering::Acquire))
-            .take_while(|v| *v != 0)
-            .map(|v| v - 1)
-    }
-
     /// Adds `index` under `hash`. The caller keeps the load under half, so
     /// a free slot exists.
     fn insert(&self, hash: u64, index: u32) {
@@ -504,19 +492,13 @@ impl NameIndex {
 }
 
 /// What every snapshot of one registry shares.
+#[derive(Default)]
 struct RegistryShared {
     names: NameLog,
-    index: ArcSwap<NameIndex>,
 }
 
-impl Default for RegistryShared {
-    fn default() -> Self {
-        Self {
-            names: NameLog::default(),
-            index: ArcSwap::from_pointee(NameIndex::with_capacity(16)),
-        }
-    }
-}
+/// Prefix counts up to which [`PrefixSet::get`] scans instead of hashing.
+const SCANNED_PREFIX_COUNT: usize = 8;
 
 /// The id prefixes a segment lists (decision D8). Append-only like the table names; a
 /// registration clones it, which is bounded by `commitlog_v2_max_id_prefixes` (at most 1024).
@@ -530,7 +512,13 @@ struct PrefixSet {
 }
 
 impl PrefixSet {
+    /// A segment usually lists one prefix per coordinator that wrote to it, a
+    /// handful: up to [`SCANNED_PREFIX_COUNT`] are scanned, which beats hashing the
+    /// key (SipHash) on every append (t_30f20075).
     fn get(&self, prefix: u64) -> Option<&TrailerPrefix> {
+        if self.records.len() <= SCANNED_PREFIX_COUNT {
+            return self.records.iter().find(|r| r.prefix == prefix);
+        }
         self.records.get(*self.by_prefix.get(&prefix)? as usize)
     }
 
@@ -560,9 +548,12 @@ impl PrefixSet {
 
 /// An immutable view of the tables a segment has registered: the first
 /// `len` names of the shared, append-only log.
-#[derive(Default)]
 pub(crate) struct RegistrySnapshot {
     shared: Arc<RegistryShared>,
+    /// Name hash to index. Shared with later snapshots until one outgrows it
+    /// (they add to it; `find` skips their indices). Held here rather than
+    /// behind its own `ArcSwap`, so a lookup costs one snapshot load.
+    index: Arc<NameIndex>,
     len: u32,
     /// Bytes of the per-table records (the count varint is not included).
     records_len: usize,
@@ -574,15 +565,52 @@ pub(crate) struct RegistrySnapshot {
     trailer: OnceLock<Box<[u8]>>,
 }
 
+impl Default for RegistrySnapshot {
+    fn default() -> Self {
+        Self {
+            shared: Arc::default(),
+            index: Arc::new(NameIndex::with_capacity(16)),
+            len: 0,
+            records_len: 0,
+            prefixes: Arc::default(),
+            trailer: OnceLock::new(),
+        }
+    }
+}
+
 fn name_hash(keyspace: &str, table: &str) -> u64 {
     name_hash_bytes(keyspace.as_bytes(), table.as_bytes())
 }
 
+/// One multiply-rotate step of the name hash (the FxHash step).
+#[inline]
+fn fx_step(h: u64, word: u64) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    (h.rotate_left(5) ^ word).wrapping_mul(K)
+}
+
+/// The name index's hash of `keyspace.table`. In memory only, never stored,
+/// and every hit is confirmed by comparing the names, so it needs only to
+/// spread: one multiply per 8 bytes, where SipHash took about 8% of a v2
+/// append (t_30f20075). Each part's length goes in first, so `("ab", "c")`
+/// and `("a", "bc")` differ.
 fn name_hash_bytes(keyspace: &[u8], table: &[u8]) -> u64 {
-    let mut h = DefaultHasher::new();
-    keyspace.hash(&mut h);
-    table.hash(&mut h);
-    h.finish()
+    let mut h = 0u64;
+    for part in [keyspace, table] {
+        h = fx_step(h, part.len() as u64);
+        let (words, rest) = part.as_chunks::<8>();
+        for word in words {
+            h = fx_step(h, u64::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rest.len()].copy_from_slice(rest);
+            h = fx_step(h, u64::from_le_bytes(tail));
+        }
+    }
+    // The index masks the low bits, which a multiply mixes least: fold the
+    // high half down.
+    h ^ (h >> 32)
 }
 
 fn record_len(index: u32, keyspace: &[u8], table: &[u8]) -> usize {
@@ -595,19 +623,29 @@ fn record_len(index: u32, keyspace: &[u8], table: &[u8]) -> usize {
 
 impl RegistrySnapshot {
     fn find(&self, keyspace: &str, table: &str) -> Option<u32> {
-        let index = self.shared.index.load();
         // A name registered after this snapshot is not in it: indices at or
-        // past `len` are skipped.
-        let found = index
-            .probe(name_hash(keyspace, table))
-            .filter(|i| *i < self.len)
-            .find(|i| {
-                self.shared
+        // past `len` are skipped. A plain loop: the iterator chain did not
+        // inline and cost about 4% of an append (t_30f20075).
+        let slots = &self.index.slots;
+        let mask = slots.len() - 1;
+        let start = name_hash(keyspace, table) as usize & mask;
+        for step in 0..slots.len() {
+            let stored = slots[(start + step) & mask].load(Ordering::Acquire);
+            if stored == 0 {
+                return None;
+            }
+            let i = stored - 1;
+            if i < self.len
+                && self
+                    .shared
                     .names
-                    .get(*i)
+                    .get(i)
                     .is_some_and(|(k, t)| **k == *keyspace.as_bytes() && **t == *table.as_bytes())
-            });
-        found
+            {
+                return Some(i);
+            }
+        }
+        None
     }
 
     fn names(&self) -> impl Iterator<Item = &TableName> {
@@ -681,6 +719,7 @@ impl RegistrySnapshot {
         (
             Self {
                 shared: Arc::clone(&self.shared),
+                index: Arc::clone(&self.index),
                 len: self.len,
                 records_len: self.records_len,
                 prefixes: Arc::new(prefixes),
@@ -700,26 +739,27 @@ impl RegistrySnapshot {
         self.shared
             .names
             .put(index, (keyspace.as_bytes().into(), table.as_bytes().into()));
-        let current = self.shared.index.load_full();
-        if (index as usize + 1) * 2 > current.slots.len() {
+        let name_index = if (index as usize + 1) * 2 > self.index.slots.len() {
             // Double and re-insert every earlier name: O(T) once per
             // doubling, so O(1) per registration, amortized.
             #[cfg(test)]
             REGISTRY_ENTRY_COPIES.with(|c| c.set(c.get() + u64::from(index)));
-            let grown = NameIndex::with_capacity(current.slots.len() * 2);
+            let grown = NameIndex::with_capacity(self.index.slots.len() * 2);
             for (i, (k, t)) in self.names().enumerate() {
                 grown.insert(name_hash_bytes(k, t), i as u32);
             }
             grown.insert(hash, index);
-            self.shared.index.store(Arc::new(grown));
+            Arc::new(grown)
         } else {
-            current.insert(hash, index);
-        }
+            self.index.insert(hash, index);
+            Arc::clone(&self.index)
+        };
         let records_len =
             self.records_len + record_len(index, keyspace.as_bytes(), table.as_bytes());
         (
             Self {
                 shared: Arc::clone(&self.shared),
+                index: name_index,
                 len: index + 1,
                 records_len,
                 prefixes: Arc::clone(&self.prefixes),
@@ -807,6 +847,25 @@ impl TableRegistry {
                  prefixes are stored whole (16 bytes) until the segment rotates"
             );
         }
+    }
+
+    /// [`index_of`](Self::index_of) and [`id_dict`](Self::id_dict) from one
+    /// snapshot load, when both are already registered: the steady state of
+    /// every append (t_30f20075). `None`: something needs registering; call
+    /// the two.
+    pub(crate) fn placed(
+        &self,
+        keyspace: &str,
+        table: &str,
+        id: &[u8; 16],
+    ) -> Option<(u32, Option<IdDict>)> {
+        let snapshot = self.snapshot.load();
+        let index = snapshot.find(keyspace, table)?;
+        if !is_structured(id) {
+            return Some((index, None));
+        }
+        let record = snapshot.prefixes.get(high_half(id))?;
+        Some((index, record.id_dict(id)))
     }
 
     /// The index of `keyspace.table`, registering it on first use.
