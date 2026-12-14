@@ -447,6 +447,14 @@ pub const REDS: &[Red] = &[
         claim_kind: ClaimKind::Design,
     },
     Red {
+        name: "sql_readyzverdict__the_model_s_policyfor_is_the_readiness_loop_s_behaviour",
+        module: "Ferrosa.Sql.ReadyzVerdict",
+        claim: "the model's `policyFor` is the readiness loop's behaviour",
+        why: "the readiness loop is shell, which this corpus does not model; its behaviour is pinned by tests/ci/test_compose_readiness_distinguishes_forming.py, which runs the extracted loop against a stubbed /readyz in both directions",
+        witness: "none (implementation item)",
+        claim_kind: ClaimKind::Design,
+    },
+    Red {
         name: "sql_scanstarvation__the_model_s_starved_is_the_rust_scanadmission_starved_rather_than_wedged",
         module: "Ferrosa.Sql.ScanStarvation",
         claim: "the model's `starved` is the Rust `ScanAdmission::starved_rather_than_wedged`",

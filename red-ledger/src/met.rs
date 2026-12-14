@@ -1221,6 +1221,27 @@ pub const METS: &[Met] = &[
         claim_kind: ClaimKind::Design,
     },
     Met {
+        name: "sql_readyzverdict__a_fault_reported_by_readyz_needs_no_further_poll",
+        module: "Ferrosa.Sql.ReadyzVerdict",
+        claim: "a fault reported by /readyz needs no further poll",
+        proof: "ReadyzVerdict.a_fault_needs_no_further_poll",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
+        name: "sql_readyzverdict__a_forming_node_and_a_broken_node_demand_opposite_readiness_policies",
+        module: "Ferrosa.Sql.ReadyzVerdict",
+        claim: "a forming node and a broken node demand opposite readiness policies",
+        proof: "ReadyzVerdict.the_two_states_demand_opposite_policies",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
+        name: "sql_readyzverdict__every_waiting_for_value_is_classified_as_stage_or_fault_never_both",
+        module: "Ferrosa.Sql.ReadyzVerdict",
+        claim: "every waiting_for value is classified as stage or fault, never both",
+        proof: "ReadyzVerdict.the_classification_is_total_and_disjoint",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
         name: "sql_scanstarvation__a_budget_expiry_names_starvation_or_an_unproductive_source_never_both",
         module: "Ferrosa.Sql.ScanStarvation",
         claim: "a budget expiry names starvation or an unproductive source, never both",
