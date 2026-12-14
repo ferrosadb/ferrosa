@@ -46,14 +46,20 @@ pub struct ConnectionInfo {
 /// are expected to be small, bounded metadata updates at connection lifecycle
 /// boundaries.
 pub struct ConnectionTracker {
-    connections: ArcSwap<HashMap<SocketAddr, ConnectionInfo>>,
+    /// Keyed with `ahash`: `increment_requests` hashes the peer address on
+    /// every request, and the default SipHash showed in the request-path
+    /// profile (t_8cac6a73).
+    connections: ArcSwap<ConnectionMap>,
 }
+
+/// The connection registry's map type.
+type ConnectionMap = HashMap<SocketAddr, ConnectionInfo, ahash::RandomState>;
 
 impl ConnectionTracker {
     /// Create an empty tracker.
     pub fn new() -> Self {
         Self {
-            connections: ArcSwap::new(Arc::new(HashMap::new())),
+            connections: ArcSwap::new(Arc::new(ConnectionMap::default())),
         }
     }
 

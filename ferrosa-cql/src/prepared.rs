@@ -6,12 +6,16 @@
 
 use crate::ast::Statement;
 use crate::types::CqlType;
-use ferrosa_schema::{SchemaSnapshot, TableMetadata};
+use ferrosa_schema::{ColumnKind, SchemaSnapshot, TableMetadata};
 use md5::{Digest, Md5};
 use moka::sync::Cache;
 use std::sync::{Arc, Weak};
 
 /// Immutable table-to-wire mappings. Weak identity avoids retaining old schemas.
+///
+/// Also carries the column types the prepared SELECT fast path needs, resolved
+/// from their schema type names once per prepared statement and schema
+/// version, so an EXECUTE parses no type name (t_8cac6a73).
 #[derive(Debug)]
 pub(crate) struct SelectStorageLayout {
     snapshot: Weak<SchemaSnapshot>,
@@ -21,6 +25,19 @@ pub(crate) struct SelectStorageLayout {
     pub(crate) pk_indices: Vec<usize>,
     pub(crate) ck_indices: Vec<usize>,
     pub(crate) storage_to_table: Vec<usize>,
+    /// Every table column's type, by table column index; `None` where the type
+    /// name does not resolve, so a request needing it reports that error.
+    pub(crate) column_types: Vec<Option<CqlType>>,
+    /// The partition key's types, in key order.
+    pub(crate) pk_types: Vec<CqlType>,
+    /// Each WHERE clause's partition-key position and type, in clause order.
+    pub(crate) where_keys: Vec<(i32, CqlType)>,
+    /// The statement's result column names and types.
+    pub(crate) result_names: Vec<String>,
+    pub(crate) result_types: Vec<CqlType>,
+    /// Table column indices of the projection, when every projected column
+    /// can be emitted from its stored cell; `None` when one cannot.
+    pub(crate) raw_projection: Option<Vec<usize>>,
 }
 
 impl SelectStorageLayout {
@@ -54,6 +71,12 @@ impl SelectStorageLayout {
                 .filter_map(|(name, _)| table.columns.get_index_of(name))
                 .collect(),
             storage_to_table: storage.into_iter().map(|(_, idx)| idx).collect(),
+            column_types: Vec::new(),
+            pk_types: Vec::new(),
+            where_keys: Vec::new(),
+            result_names: Vec::new(),
+            result_types: Vec::new(),
+            raw_projection: None,
         }
     }
 
@@ -65,10 +88,104 @@ impl SelectStorageLayout {
             + self.full_names.iter().map(String::capacity).sum::<usize>()
             + (self.pk_indices.capacity()
                 + self.ck_indices.capacity()
-                + self.storage_to_table.capacity())
-                * std::mem::size_of::<usize>();
+                + self.storage_to_table.capacity()
+                + self.raw_projection.as_ref().map_or(0, Vec::capacity))
+                * std::mem::size_of::<usize>()
+            + self.column_types.capacity() * std::mem::size_of::<Option<CqlType>>()
+            + (self.pk_types.capacity() + self.result_types.capacity())
+                * std::mem::size_of::<CqlType>()
+            + self.where_keys.capacity() * std::mem::size_of::<(i32, CqlType)>()
+            + self.result_names.capacity() * std::mem::size_of::<String>()
+            + self
+                .result_names
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>();
         u32::try_from(bytes).unwrap_or(u32::MAX)
     }
+}
+
+/// One column of a prepared INSERT, as the fast path writes it.
+#[derive(Debug)]
+pub(crate) struct InsertColumn {
+    pub(crate) kind: ColumnKind,
+    /// Position within the partition or clustering key (key columns only).
+    pub(crate) position: i32,
+    /// Storage column index (regular and static columns only).
+    pub(crate) storage_index: Option<u16>,
+    /// Whether the column is a non-frozen collection stored one cell per element.
+    pub(crate) multicell: bool,
+    pub(crate) cql_type: CqlType,
+}
+
+/// What a prepared INSERT's fast path derives from the schema: each column's
+/// kind, key position, storage index and type, resolved once per prepared
+/// statement and schema version instead of on every EXECUTE (t_8cac6a73).
+#[derive(Debug)]
+pub(crate) struct InsertLayout {
+    snapshot: Weak<SchemaSnapshot>,
+    keyspace: String,
+    table: String,
+    /// The statement's columns, in statement order.
+    pub(crate) columns: Vec<InsertColumn>,
+    /// The partition key's types, in key order.
+    pub(crate) pk_types: Vec<CqlType>,
+}
+
+impl InsertLayout {
+    pub(crate) fn new(
+        snapshot: &Arc<SchemaSnapshot>,
+        table: &TableMetadata,
+        columns: Vec<InsertColumn>,
+        pk_types: Vec<CqlType>,
+    ) -> Self {
+        Self {
+            snapshot: Arc::downgrade(snapshot),
+            keyspace: table.keyspace.clone(),
+            table: table.name.clone(),
+            columns,
+            pk_types,
+        }
+    }
+
+    fn weight(&self) -> u32 {
+        let bytes = std::mem::size_of::<Self>()
+            + self.keyspace.capacity()
+            + self.table.capacity()
+            + self.columns.capacity() * std::mem::size_of::<InsertColumn>()
+            + self.pk_types.capacity() * std::mem::size_of::<CqlType>();
+        u32::try_from(bytes).unwrap_or(u32::MAX)
+    }
+}
+
+/// A prepared statement's cached schema-derived layout. One prepared id is
+/// one statement, so it has at most one of these.
+#[derive(Debug, Clone)]
+enum PlanLayout {
+    Select(Arc<SelectStorageLayout>),
+    Insert(Arc<InsertLayout>),
+}
+
+impl PlanLayout {
+    fn weight(&self) -> u32 {
+        match self {
+            PlanLayout::Select(layout) => layout.weight(),
+            PlanLayout::Insert(layout) => layout.weight(),
+        }
+    }
+}
+
+/// The identity a cached layout was built for: the schema snapshot it read,
+/// and the table the request resolves to now.
+fn layout_matches(
+    snapshot: &Weak<SchemaSnapshot>,
+    layout_ks: &str,
+    layout_table: &str,
+    current: &Arc<SchemaSnapshot>,
+    keyspace: &str,
+    table: &str,
+) -> bool {
+    snapshot.ptr_eq(&Arc::downgrade(current)) && layout_ks == keyspace && layout_table == table
 }
 
 /// A cached prepared statement plan.
@@ -90,9 +207,12 @@ pub struct PreparedPlan {
 /// Uses moka's W-TinyLFU (Window Tiny Least Frequently Used) eviction policy
 /// for lock-free reads on the EXECUTE hot path. Weight-based capacity
 /// ensures memory stays bounded regardless of how many statements are cached.
+///
+/// Both caches hash their 16-byte id with `ahash`, as `param_cache` does: the
+/// default SipHash cost a measurable share of every EXECUTE (t_8cac6a73).
 pub struct PreparedCache {
-    cache: Cache<[u8; 16], Arc<PreparedPlan>>,
-    select_layouts: Cache<[u8; 16], Arc<SelectStorageLayout>>,
+    cache: Cache<[u8; 16], Arc<PreparedPlan>, ahash::RandomState>,
+    layouts: Cache<[u8; 16], PlanLayout, ahash::RandomState>,
 }
 
 impl PreparedCache {
@@ -105,15 +225,12 @@ impl PreparedCache {
                 (value.query.len() + std::mem::size_of::<PreparedPlan>() + 128) as u32
             })
             .max_capacity(max_weight - max_weight / 4)
-            .build();
-        let select_layouts = Cache::builder()
-            .weigher(|_: &[u8; 16], layout: &Arc<SelectStorageLayout>| layout.weight())
+            .build_with_hasher(ahash::RandomState::new());
+        let layouts = Cache::builder()
+            .weigher(|_: &[u8; 16], layout: &PlanLayout| layout.weight())
             .max_capacity(max_weight / 4)
-            .build();
-        Self {
-            cache,
-            select_layouts,
-        }
+            .build_with_hasher(ahash::RandomState::new());
+        Self { cache, layouts }
     }
 
     /// Look up a prepared plan by its ID.
@@ -124,7 +241,7 @@ impl PreparedCache {
     /// Insert a prepared plan into the cache.
     pub fn insert(&self, plan: PreparedPlan) {
         let id = plan.id;
-        self.select_layouts.invalidate(&id);
+        self.layouts.invalidate(&id);
         self.cache.insert(id, Arc::new(plan));
     }
 
@@ -135,21 +252,61 @@ impl PreparedCache {
         keyspace: &str,
         table: &str,
     ) -> Option<Arc<SelectStorageLayout>> {
-        self.select_layouts.get(id).filter(|layout| {
-            layout.snapshot.ptr_eq(&Arc::downgrade(snapshot))
-                && layout.keyspace == keyspace
-                && layout.table == table
-        })
+        match self.layouts.get(id)? {
+            PlanLayout::Select(layout)
+                if layout_matches(
+                    &layout.snapshot,
+                    &layout.keyspace,
+                    &layout.table,
+                    snapshot,
+                    keyspace,
+                    table,
+                ) =>
+            {
+                Some(layout)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn cache_select_layout(&self, id: [u8; 16], layout: Arc<SelectStorageLayout>) {
-        self.select_layouts.insert(id, layout);
+        self.layouts.insert(id, PlanLayout::Select(layout));
+    }
+
+    /// The cached INSERT layout for `id`, if it was built for this schema
+    /// snapshot and table.
+    pub(crate) fn insert_layout(
+        &self,
+        id: &[u8; 16],
+        snapshot: &Arc<SchemaSnapshot>,
+        keyspace: &str,
+        table: &str,
+    ) -> Option<Arc<InsertLayout>> {
+        match self.layouts.get(id)? {
+            PlanLayout::Insert(layout)
+                if layout_matches(
+                    &layout.snapshot,
+                    &layout.keyspace,
+                    &layout.table,
+                    snapshot,
+                    keyspace,
+                    table,
+                ) =>
+            {
+                Some(layout)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cache_insert_layout(&self, id: [u8; 16], layout: Arc<InsertLayout>) {
+        self.layouts.insert(id, PlanLayout::Insert(layout));
     }
 
     /// Invalidate all cached plans (e.g., after schema change).
     pub fn invalidate_all(&self) {
         self.cache.invalidate_all();
-        self.select_layouts.invalidate_all();
+        self.layouts.invalidate_all();
     }
 
     /// Compute the MD5 ID for a query string (CQL protocol convention).
@@ -221,6 +378,19 @@ mod tests {
     fn get_missing_returns_none() {
         let cache = PreparedCache::new(10 * 1024 * 1024);
         assert!(cache.get(&[0u8; 16]).is_none());
+    }
+
+    /// Both caches hash ids with `ahash`, not the default SipHash. A type-level
+    /// pin: RED while either cache was built with `std`'s `RandomState`.
+    #[test]
+    fn caches_hash_ids_with_ahash() {
+        fn hasher<K, V, S: 'static>(_: &Cache<K, V, S>) -> std::any::TypeId {
+            std::any::TypeId::of::<S>()
+        }
+        let cache = PreparedCache::new(1024 * 1024);
+        let ahash = std::any::TypeId::of::<ahash::RandomState>();
+        assert_eq!(hasher(&cache.cache), ahash, "plan cache hasher");
+        assert_eq!(hasher(&cache.layouts), ahash, "layout cache hasher");
     }
 
     #[test]
