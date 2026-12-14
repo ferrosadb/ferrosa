@@ -156,7 +156,9 @@ cluster view, the `SharedState` before the CQL/Flight servers). See
   `cql_max_blocking_threads`, `background_max_blocking_threads`,
   `cql_blocking_keep_alive_secs`) or the matching `FERROSA_*` variables (see
   `PROFILE.md`). A zero, negative or non-numeric value aborts startup naming
-  the key; it no longer falls back to the default.
+  the key; it no longer falls back to the default. The CQL and data runtimes
+  default to one worker per host core (a fixed 8 each oversubscribed 4-vCPU
+  hosts); raft stays at 8 and background at 2.
 - **Coordinator write permits** are set in `[cluster]`: `write_concurrency_limit`
   (128 client writes admitted per coordinator) and `post_quorum_drain_limit`
   (4096 answered writes whose remaining replicas are still being driven), or

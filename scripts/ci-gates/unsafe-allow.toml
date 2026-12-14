@@ -207,11 +207,35 @@ since  = "2026-11-04"
 
 [[allow]]
 file   = "ferrosa-sstable/src/io.rs"
-item   = "open_index_with_policy"
+item   = "open_index_with_locking"
 kind   = "mmap"
 reason = "memmap2::Mmap::map is unsafe because touching a page of a file that shrank under the mapping faults; SSTable components are immutable after publication and compaction deletes whole files after readers drop, so no truncate or in-place write can occur while mapped."
 owner  = "sstable"
 since  = "2026-11-04"
+
+[[allow]]
+file   = "ferrosa-sstable/src/index_residency.rs"
+item   = "page_size"
+kind   = "syscall"
+reason = "sysconf(_SC_PAGESIZE) has no safe std equivalent; it takes no pointers, and the result is checked (try_from fails on -1) and asserted to be a power of two before use."
+owner  = "sstable"
+since  = "2026-12-14"
+
+[[allow]]
+file   = "ferrosa-sstable/src/index_residency.rs"
+item   = "lock_reserved"
+kind   = "syscall"
+reason = "mlock has no safe std wrapper; the range is computed from page indices of a live mapping borrowed for the call and clamped to its length, so it lies inside the mapping; mlock only pins pages and the return code is checked (failure leaves the page bits clear)."
+owner  = "sstable"
+since  = "2026-12-14"
+
+[[allow]]
+file   = "ferrosa-sstable/src/index_residency/eviction.rs"
+item   = "unlock_cold"
+kind   = "syscall"
+reason = "munlock has no safe std wrapper; the range is page indices of a mapping whose Arc the evictor holds, clamped to its length; munlock never touches bytes, and it runs only after the page bits were cleared and read_scope::quiesce drained every inline reader that could have seen them. The return code is checked (failure keeps the bytes reserved)."
+owner  = "sstable"
+since  = "2026-12-14"
 
 [[allow]]
 file   = "ferrosa-sstable/src/pump.rs"

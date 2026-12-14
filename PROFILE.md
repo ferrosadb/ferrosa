@@ -279,6 +279,9 @@ default, and a TOML value that is not a whole number aborts startup.
 | `FERROSA_SSTABLE_WARM_MAX_MILLIS` (TOML `[storage] sstable_warm_max_millis`) | Longest one warm may delay publication; past it the SSTable is published partly warm (`ferrosa_sstable_data_cache_warm_incomplete_total`, warn log). `1..=600000` | `10000` |
 | `FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES` (TOML `[storage] index_buffer_max_bytes`) | Largest index component loaded once into a shared heap buffer; bigger ones are mapped. Bytes | `16777216` (16 MiB) |
 | `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES` (TOML `[storage] index_mmap_max_bytes`) | Largest index component served from a whole-file map; bigger ones use positional reads. Bytes | half of effective memory |
+| `FERROSA_SSTABLE_INDEX_BUFFER_BUDGET_BYTES` (TOML `[storage] index_buffer_budget_bytes`) | Budget shared by buffered indexes and locked mapped index pages. Bytes | half of effective memory |
+| `FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT` (TOML `[storage] index_mmap_lock_resident`) | After a blocking read of a mapped index, `mlock` the pages it touched (reserved from the index budget) so later reads of them run inline instead of hopping to a blocking thread. Needs `RLIMIT_MEMLOCK` (systemd `LimitMEMLOCK`) above the locked bytes; refusals are counted in `ferrosa_sstable_index_page_lock_refused_total{reason}`. Bool | `true` |
+| `FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS` (TOML `[storage] index_unlock_drain_timeout_ms`) | When the index budget is full, cold locked pages are unlocked (`ferrosa_sstable_index_page_unlocked_total{reason}`) once every inline reader that might be using them has left its read scope. This bounds that wait; past it the unlock is abandoned, the pages stay locked, and `ferrosa_sstable_index_page_unlock_drain_timeouts_total` counts it. Milliseconds, `1..=60000` | `1000` |
 | `FERROSA_FLUSH_THRESHOLD_BYTES` / `FERROSA_FLUSH_MAX_AGE_SECS` / `FERROSA_FLUSH_PARALLELISM` (TOML `[storage] flush_threshold_bytes`, `flush_max_age_secs`, `flush_parallelism`) | The flush rows above, settable from the file. Bytes, seconds, count (`1..=256`) | as above |
 | `FERROSA_COMPACTION_MIN_THRESHOLD` / `_MAX_THRESHOLD` (TOML `[storage] compaction_min_threshold`, `compaction_max_threshold`) | SSTables per bucket that trigger a compaction, and the most per task. `1..=1024` | `4` / `32` |
 | `FERROSA_COMPACTION_MAX_BYTES` (TOML `[storage] compaction_max_bytes`) | Most input bytes for one compaction task | `536870912` (512 MiB) |
@@ -326,8 +329,8 @@ Every key above follows the bridge rules: the TOML value wins over the environme
 | `FERROSA_COMPACTION_READAHEAD_BYTES` | Read-ahead window for direct compaction scans | SSTable scan default |
 | `FERROSA_INDEX_SIDECAR_TIMEOUT_MS` | Timeout for a remote index-sidecar request | `30000` (30 s) |
 | `FERROSA_RAFT_RUNTIME_THREADS` (TOML `[runtime] raft_worker_threads`) | Raft runtime worker threads. Its blocking pool is deliberately not capped | `8` |
-| `FERROSA_DATA_RUNTIME_THREADS` (TOML `[runtime] data_worker_threads`) | Data runtime worker threads (internode lanes, forwarding, streaming, repair) | `8` |
-| `FERROSA_CQL_RUNTIME_THREADS` (TOML `[runtime] cql_worker_threads`) | CQL runtime worker threads (accept loop, connections, request dispatch) | `8` |
+| `FERROSA_DATA_RUNTIME_THREADS` (TOML `[runtime] data_worker_threads`) | Data runtime worker threads (internode lanes, forwarding, streaming, repair) | Host CPU count |
+| `FERROSA_CQL_RUNTIME_THREADS` (TOML `[runtime] cql_worker_threads`) | CQL runtime worker threads (accept loop, connections, request dispatch) | Host CPU count |
 | `FERROSA_BACKGROUND_RUNTIME_THREADS` (TOML `[runtime] background_worker_threads`) | Background runtime worker threads | `2` |
 | `FERROSA_DATA_MAX_BLOCKING` (TOML `[runtime] data_max_blocking_threads`) | Blocking-task thread cap for the data runtime | `max(cores × 8, 8)` |
 | `FERROSA_CQL_MAX_BLOCKING` (TOML `[runtime] cql_max_blocking_threads`) | Blocking-task thread cap for the CQL runtime (bcrypt logins run here) | `max(cores × 2, 4)` |

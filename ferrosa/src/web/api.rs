@@ -99,6 +99,9 @@ pub async fn get_metrics(
     // means the fs rejected O_DIRECT and Data.db is page-cached (mitigation inert).
     ferrosa_sstable::direct::render_prometheus(&mut body);
     ferrosa_sstable::render_data_cache_metrics(&mut body);
+    // Mapped index pages locked for inline reads (ferrosa_sstable_index_page_lock_*,
+    // _locked_bytes). memlock_limit/permission refusals mean LimitMEMLOCK is too low.
+    ferrosa_sstable::index_residency::render_prometheus(&mut body);
     // Graph adjacency reconcile + first-use heal (ferrosa_graph_adjacency_*).
     // `_entries_repaired_total` > 0 after a deploy is the heal of an index the
     // pre-330a0c29 reconcile damaged; `_heals_failed_total` > 0 means graph

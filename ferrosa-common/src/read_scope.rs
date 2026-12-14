@@ -23,6 +23,9 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod quiesce;
+pub use quiesce::{quiesce, QuiesceTimeout};
+
 /// Why a resident-only read stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReadRefusal {
@@ -363,12 +366,16 @@ thread_local! {
 static VIOLATIONS: AtomicU64 = AtomicU64::new(0);
 static VIOLATION_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// Restores the thread's previous scope on drop, including on a panic.
+/// Restores the thread's previous scope on drop, including on a panic. Leaving the outermost
+/// scope also marks the thread outside for [`quiesce`].
 struct Restore(Option<Scope>);
 
 impl Drop for Restore {
     fn drop(&mut self) {
         SCOPE.with(|scope| scope.set(self.0));
+        if self.0.is_none() {
+            quiesce::mark_left();
+        }
     }
 }
 
@@ -402,6 +409,12 @@ fn enter<T>(
     waits_for_locks: bool,
     read: impl FnOnce() -> T,
 ) -> (T, Option<ReadRefusal>) {
+    let outermost = !active();
+    if outermost {
+        // Before the scope is visible to the read, so every check the read makes comes after
+        // the mark in the total order `quiesce` relies on.
+        quiesce::mark_entered();
+    }
     let previous = SCOPE.with(|scope| {
         scope.replace(Some(Scope {
             budget,
