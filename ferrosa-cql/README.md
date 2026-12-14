@@ -49,6 +49,13 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
 - **Frame codec** (`frame.rs`) — `tokio_util::codec` `Framed` decoder/encoder for
   the 9-byte CQL header + body, opcode table, LZ4/Snappy body compression, and a
   custom `STREAMING_FLAG` (bit 0x10) for SUBSCRIBE response frames.
+  **Compression by protocol version (CQL-36).** v4 compresses each envelope
+  with LZ4 or Snappy. v5 segments define LZ4 only (`native_protocol_v5.spec`
+  §2.3), so a v5 STARTUP asking for Snappy is refused with the reference's
+  protocol error, "Snappy compression is not supported in protocol V5", and
+  commits nothing. A codec configured for v5 + Snappy anyway sends its segments
+  uncompressed and refuses a compressed one by name. A Snappy encode error is
+  returned, never replaced by the uncompressed input.
   **Read buffer refill (2026-12-10, `read_room.rs`).** `Framed` tops its read
   buffer up to one byte of room only, and every decoded frame takes its bytes
   out of that room, so over each 8 KiB a request was split across two reads and

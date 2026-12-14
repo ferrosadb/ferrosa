@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-cql
 status: implemented
-last_updated: 2026-10-03
+last_updated: 2026-12-14
 executive_summary: >
   The CQL native-protocol (v3/v4/v5) server and the largest, most central crate in
   the workspace (~54k LoC). It owns the full client path — TCP accept, frame
@@ -42,7 +42,7 @@ same encode/decode without depending on this large crate.
 | `parser` | ~5.9k | Recursive-descent CQL parser → `Statement` AST |
 | `connection` | ~4.0k | Per-connection state machine, handshake, per-opcode dispatch, PREPARE variable metadata, subscription pump |
 | `bridge` | ~2.7k | `Term`↔`CqlValue`↔storage conversions, server-side fn eval, **row-codec re-export** |
-| `frame` | ~1.4k | CQL header/body codec, opcodes, LZ4/Snappy compression, streaming flag |
+| `frame` | ~1.4k | CQL header/body codec, opcodes, LZ4/Snappy compression (v4; v5 segments are LZ4 only, CQL-36), streaming flag |
 | `lexer` | ~1.4k | Hand-written CQL tokenizer |
 | `accord_router` | ~1.2k | LWT-on-Accord routing decisions + CAS execute-phase logic |
 | `local_lwt` | ~0.3k | Per-partition lock making standalone `IF` read-evaluate-write atomic |

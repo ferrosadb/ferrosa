@@ -1489,7 +1489,13 @@ async fn handle_frame(
 ) -> HandleResult {
     match phase {
         ConnectionPhase::AwaitingStartup => match frame.header.opcode {
-            Opcode::Startup => handle_startup(phase, auth_disabled, &frame.body, negotiated),
+            Opcode::Startup => handle_startup(
+                phase,
+                auth_disabled,
+                frame.header.version,
+                &frame.body,
+                negotiated,
+            ),
             Opcode::Options => handle_options(),
             _ => {
                 let err = CqlError::Protocol(format!(
@@ -1579,6 +1585,7 @@ async fn handle_frame(
 fn handle_startup(
     phase: &mut ConnectionPhase,
     auth_disabled: bool,
+    protocol_version: u8,
     body: &Bytes,
     negotiated: &mut NegotiatedOptions,
 ) -> HandleResult {
@@ -1644,6 +1651,14 @@ fn handle_startup(
     // Validate and store the requested compression algorithm.
     if let Some(name) = compression_name {
         match Compression::from_protocol_name(&name) {
+            // v5 segments define LZ4 only, and the reference refuses Snappy
+            // here (Cassandra `StartupMessage.execute`; native_protocol_v5.spec
+            // §2.3.1). Nothing is committed: the phase stays AwaitingStartup.
+            Some(Compression::Snappy) if protocol_version >= VERSION_REQUEST => {
+                let err =
+                    CqlError::Protocol("Snappy compression is not supported in protocol V5".into());
+                return HandleResult::Reply(Opcode::Error, err.encode_body());
+            }
             Some(algo) => negotiated.pending_compression = Some(algo),
             None => {
                 let err = CqlError::Protocol(format!("unsupported compression algorithm: {name}"));
@@ -4585,7 +4600,13 @@ mod tests {
 
         let mut phase = ConnectionPhase::AwaitingStartup;
         let mut pending = NegotiatedOptions::default();
-        let result = handle_startup(&mut phase, true, &body.freeze(), &mut pending);
+        let result = handle_startup(
+            &mut phase,
+            true,
+            VERSION_REQUEST,
+            &body.freeze(),
+            &mut pending,
+        );
         assert!(matches!(result, HandleResult::Reply(Opcode::Ready, _)));
         assert_eq!(pending.pending_compression, Some(Compression::Lz4));
     }
@@ -4611,9 +4632,54 @@ mod tests {
 
         let mut phase = ConnectionPhase::AwaitingStartup;
         let mut pending = NegotiatedOptions::default();
-        let result = handle_startup(&mut phase, true, &body.freeze(), &mut pending);
+        let result = handle_startup(
+            &mut phase,
+            true,
+            VERSION_REQUEST,
+            &body.freeze(),
+            &mut pending,
+        );
         assert!(matches!(result, HandleResult::Reply(Opcode::Error, _)));
         assert!(pending.pending_compression.is_none());
+    }
+
+    fn startup_body_with_compression(name: &str) -> Bytes {
+        let mut body = BytesMut::new();
+        body.put_u16(2);
+        for (key, val) in [("CQL_VERSION", "3.0.0"), ("COMPRESSION", name)] {
+            body.put_u16(key.len() as u16);
+            body.put_slice(key.as_bytes());
+            body.put_u16(val.len() as u16);
+            body.put_slice(val.as_bytes());
+        }
+        body.freeze()
+    }
+
+    /// A refused v5 Snappy STARTUP commits nothing: no pending compression and
+    /// the connection still awaits STARTUP (CQL-36).
+    #[test]
+    fn v5_snappy_startup_is_refused_and_commits_nothing() {
+        let mut phase = ConnectionPhase::AwaitingStartup;
+        let mut pending = NegotiatedOptions::default();
+        let body = startup_body_with_compression("snappy");
+        let result = handle_startup(&mut phase, true, VERSION_REQUEST, &body, &mut pending);
+        let HandleResult::Reply(Opcode::Error, err) = result else {
+            panic!("expected an ERROR reply");
+        };
+        assert_eq!(&err[..4], &0x000Au32.to_be_bytes(), "protocol error code");
+        assert!(pending.pending_compression.is_none());
+        assert!(matches!(phase, ConnectionPhase::AwaitingStartup));
+    }
+
+    /// v4 keeps per-envelope Snappy.
+    #[test]
+    fn v4_snappy_startup_is_accepted() {
+        let mut phase = ConnectionPhase::AwaitingStartup;
+        let mut pending = NegotiatedOptions::default();
+        let body = startup_body_with_compression("snappy");
+        let result = handle_startup(&mut phase, true, 0x04, &body, &mut pending);
+        assert!(matches!(result, HandleResult::Reply(Opcode::Ready, _)));
+        assert_eq!(pending.pending_compression, Some(Compression::Snappy));
     }
 
     // -----------------------------------------------------------------------
