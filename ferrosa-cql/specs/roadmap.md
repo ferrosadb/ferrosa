@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-cql
 doc: roadmap
-last_updated: 2026-12-11
+last_updated: 2026-12-14
 ---
 
 # ferrosa-cql — Roadmap
@@ -12,6 +12,14 @@ real backlog is structural and security-shaped.
 
 ## Recently addressed
 
+- **Per-request front-end CPU (2026-12-14, t_8cac6a73).** `active_queries`
+  registration allocates nothing per statement (sharded slabs, reused slots);
+  prepared SELECT/INSERT parse no type name per EXECUTE (layouts cached beside
+  the plan); v5 LZ4 segments compress into the write buffer and decompress into
+  a reused buffer; `PreparedCache` and the connection map hash with `ahash`.
+  Counted at the wire by `tests/front_end_per_request.rs`. Follow-ups are on
+  the board: per-request `TableAccessTracker` Strings and SipHash, the v4 LZ4
+  and Snappy copies, the per-request `peer.to_string()`.
 - **Smaller errors on the request path (2026-12-11).** `CqlError` 104 → 32
   bytes (large payloads boxed), `SchemaError` 104 → 56, `RowDecodeError`
   104 → 8; wire codes/messages pinned by `tests/error_wire_golden.rs`, sizes
