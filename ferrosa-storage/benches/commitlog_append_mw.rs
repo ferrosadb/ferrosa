@@ -22,9 +22,11 @@
 //!   segments rotate as they do under load.
 //!
 //! Per run it prints the mean per-writer ns per append, aggregate appends/s,
-//! the `write_entry` metric per append as the node reports it (whole
-//! microseconds per append, summed, so it counts only appends of 1 us or
-//! more), and the contention counters' deltas. Each cell is the median of
+//! the `write_entry` and `alloc` metrics per append as the node reports them
+//! (exact nanoseconds since t_52de2122; `alloc` spans reserve, entry write and
+//! any inline rotation), the timed path (`alloc` + `mark_dirty` +
+//! `sync_notify`; the id mint, CDC and the timers themselves are outside it),
+//! and the contention counters' deltas. Each cell is the median of
 //! `REPS` runs with min and max. Microbenchmark: keep it to a laptop-sized
 //! number of appends (`FERROSA_BENCH_MW_APPENDS`, default 200 000 per run).
 use std::sync::{Arc, Barrier};
@@ -142,6 +144,9 @@ struct Run {
     ns_per_append: f64,
     appends_per_sec: f64,
     metric_ns: f64,
+    alloc_metric_ns: f64,
+    /// `alloc` + `mark_dirty` + `sync_notify`: the timed append path.
+    path_metric_ns: f64,
     counters: ContentionCounters,
 }
 
@@ -152,7 +157,10 @@ fn delta(after: ContentionCounters, before: ContentionCounters) -> ContentionCou
         v2_slot_waits: after.v2_slot_waits - before.v2_slot_waits,
         rotations: after.rotations - before.rotations,
         appends: after.appends - before.appends,
-        write_entry_micros: after.write_entry_micros - before.write_entry_micros,
+        write_entry_nanos: after.write_entry_nanos - before.write_entry_nanos,
+        alloc_nanos: after.alloc_nanos - before.alloc_nanos,
+        mark_dirty_nanos: after.mark_dirty_nanos - before.mark_dirty_nanos,
+        sync_notify_nanos: after.sync_notify_nanos - before.sync_notify_nanos,
     }
 }
 
@@ -202,10 +210,15 @@ fn run(mode: Mode, sync: Sync, writers: usize, total: usize) -> Run {
     let counters = delta(contention_counters(), before);
     log.shutdown().expect("shutdown");
     let appends = (per * writers) as f64;
+    let per_append = |nanos: u64| nanos as f64 / counters.appends.max(1) as f64;
     Run {
         ns_per_append: thread_ns.iter().sum::<f64>() / appends,
         appends_per_sec: appends / wall,
-        metric_ns: counters.write_entry_micros as f64 * 1000.0 / counters.appends.max(1) as f64,
+        metric_ns: per_append(counters.write_entry_nanos),
+        alloc_metric_ns: per_append(counters.alloc_nanos),
+        path_metric_ns: per_append(
+            counters.alloc_nanos + counters.mark_dirty_nanos + counters.sync_notify_nanos,
+        ),
         counters,
     }
 }
@@ -227,7 +240,7 @@ fn main() {
         .unwrap_or(200_000);
     println!(
         "sync,mode,writers,ns_per_append_med,ns_min,ns_max,appends_per_s_med,aps_min,aps_max,\
-         metric_ns_med,cas_retries,inline_closes,slot_waits,rotations"
+         metric_ns_med,alloc_metric_ns_med,path_metric_ns_med,cas_retries,inline_closes,slot_waits,rotations"
     );
     for sync in [Sync::None, Sync::Periodic] {
         for mode in [Mode::Legacy, Mode::V2, Mode::V2Keyed, Mode::V2KeyPerAppend] {
@@ -241,12 +254,14 @@ fn main() {
                 let (aps, aps_lo, aps_hi) =
                     spread(runs.iter().map(|r| r.appends_per_sec).collect());
                 let (metric, _, _) = spread(runs.iter().map(|r| r.metric_ns).collect());
+                let (alloc_metric, _, _) = spread(runs.iter().map(|r| r.alloc_metric_ns).collect());
+                let (path_metric, _, _) = spread(runs.iter().map(|r| r.path_metric_ns).collect());
                 let median = |f: fn(&ContentionCounters) -> u64| {
                     spread(runs.iter().map(|r| f(&r.counters) as f64).collect()).0
                 };
                 println!(
                     "{},{},{writers},{ns:.0},{ns_lo:.0},{ns_hi:.0},{aps:.0},{aps_lo:.0},{aps_hi:.0},\
-                     {metric:.0},{},{},{},{}",
+                     {metric:.0},{alloc_metric:.0},{path_metric:.0},{},{},{},{}",
                     sync.name(),
                     mode.name(),
                     median(|c| c.alloc_cas_retries),

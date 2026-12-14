@@ -353,20 +353,21 @@ pub use sync::{StallCause, SyncHealthSnapshot};
 
 static COMMITLOG_APPENDS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static COMMITLOG_APPEND_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_ALLOC_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_ALLOC_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_ALLOC_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_ALLOC_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
 static COMMITLOG_APPEND_ROTATIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_ROTATE_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_ROTATE_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_MARK_DIRTY_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_MARK_DIRTY_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_ROTATE_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_ROTATE_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_WRITE_ENTRY_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_WRITE_ENTRY_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_MARK_DIRTY_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
 
-fn duration_micros(duration: Duration) -> u64 {
-    duration.as_micros().min(u64::MAX as u128) as u64
+/// Whole nanoseconds, saturating at `u64::MAX` (~584 years).
+fn duration_nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn update_max_u64(target: &AtomicU64, value: u64) {
@@ -379,10 +380,16 @@ fn update_max_u64(target: &AtomicU64, value: u64) {
     }
 }
 
+/// Adds one append-path observation to an exact nanosecond sum and max
+/// (t_52de2122). Appends take 100-400 ns, so whole microseconds would add 0
+/// for nearly every one and the sum would count only stalls.
+///
+/// Overflow: a u64 of nanoseconds holds ~584 years of summed append time,
+/// which a process cannot reach, so `fetch_add` needs no saturation.
 fn observe_duration(total: &AtomicU64, max: &AtomicU64, duration: Duration) {
-    let micros = duration_micros(duration);
-    total.fetch_add(micros, Ordering::Relaxed);
-    update_max_u64(max, micros);
+    let nanos = duration_nanos(duration);
+    total.fetch_add(nanos, Ordering::Relaxed);
+    update_max_u64(max, nanos);
 }
 
 /// Process-wide counter of zero-byte commit-log segment files skipped during
@@ -420,9 +427,15 @@ pub struct ContentionCounters {
     pub rotations: u64,
     /// Appends, all paths.
     pub appends: u64,
-    /// The `write_entry` metric's sum, in whole microseconds per append
-    /// (sub-microsecond appends add 0).
-    pub write_entry_micros: u64,
+    /// The `write_entry` metric's sum, in exact nanoseconds.
+    pub write_entry_nanos: u64,
+    /// The `alloc` metric's sum (reserve, write the entry, rotate if
+    /// full), in exact nanoseconds.
+    pub alloc_nanos: u64,
+    /// The `mark_dirty` metric's sum, in exact nanoseconds.
+    pub mark_dirty_nanos: u64,
+    /// The `sync_notify` metric's sum, in exact nanoseconds.
+    pub sync_notify_nanos: u64,
 }
 
 /// Reads [`ContentionCounters`].
@@ -433,7 +446,10 @@ pub fn contention_counters() -> ContentionCounters {
         v2_slot_waits: segment_v2::slot_waits_total(),
         rotations: COMMITLOG_APPEND_ROTATIONS_TOTAL.load(Ordering::Relaxed),
         appends: COMMITLOG_APPENDS_TOTAL.load(Ordering::Relaxed),
-        write_entry_micros: COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL.load(Ordering::Relaxed),
+        write_entry_nanos: COMMITLOG_APPEND_WRITE_ENTRY_NANOS_TOTAL.load(Ordering::Relaxed),
+        alloc_nanos: COMMITLOG_APPEND_ALLOC_NANOS_TOTAL.load(Ordering::Relaxed),
+        mark_dirty_nanos: COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL.load(Ordering::Relaxed),
+        sync_notify_nanos: COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_TOTAL.load(Ordering::Relaxed),
     }
 }
 
@@ -557,14 +573,14 @@ fn write_prometheus(out: &mut String) {
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_alloc_seconds_total {:.9}",
-        COMMITLOG_APPEND_ALLOC_MICROS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_ALLOC_NANOS_TOTAL.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_alloc_seconds_max Maximum wall time spent allocating commit-log entry space.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_alloc_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_alloc_seconds_max {:.9}",
-        COMMITLOG_APPEND_ALLOC_MICROS_MAX.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_ALLOC_NANOS_MAX.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_rotations_total Commit-log appends that had to rotate the active segment inline.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_rotations_total counter\n");
@@ -578,56 +594,56 @@ fn write_prometheus(out: &mut String) {
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_rotate_seconds_total {:.9}",
-        COMMITLOG_APPEND_ROTATE_MICROS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_ROTATE_NANOS_TOTAL.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_rotate_seconds_max Maximum wall time an append spent rotating the active segment inline.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_rotate_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_rotate_seconds_max {:.9}",
-        COMMITLOG_APPEND_ROTATE_MICROS_MAX.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_ROTATE_NANOS_MAX.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_write_entry_seconds_total Total wall time spent serializing commit-log entries into memory.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_write_entry_seconds_total counter\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_write_entry_seconds_total {:.9}",
-        COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_WRITE_ENTRY_NANOS_TOTAL.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_write_entry_seconds_max Maximum wall time spent serializing one commit-log entry into memory.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_write_entry_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_write_entry_seconds_max {:.9}",
-        COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_WRITE_ENTRY_NANOS_MAX.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_mark_dirty_seconds_total Total wall time spent updating commit-log dirty-table tracking.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_mark_dirty_seconds_total counter\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_mark_dirty_seconds_total {:.9}",
-        COMMITLOG_APPEND_MARK_DIRTY_MICROS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_mark_dirty_seconds_max Maximum wall time spent updating commit-log dirty-table tracking.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_mark_dirty_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_mark_dirty_seconds_max {:.9}",
-        COMMITLOG_APPEND_MARK_DIRTY_MICROS_MAX.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_MARK_DIRTY_NANOS_MAX.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_sync_notify_seconds_total Total wall time append callers spent in the configured sync strategy notification.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_sync_notify_seconds_total counter\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_sync_notify_seconds_total {:.9}",
-        COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_TOTAL.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_sync_notify_seconds_max Maximum wall time an append caller spent in sync strategy notification.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_sync_notify_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_sync_notify_seconds_max {:.9}",
-        COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_MAX.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_MAX.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_flushes_total Incremental commit-log flushes.\n");
     out.push_str("# TYPE ferrosa_commitlog_flushes_total counter\n");
@@ -679,28 +695,28 @@ fn write_prometheus(out: &mut String) {
     let _ = writeln!(
         out,
         "ferrosa_commitlog_sync_wait_writers_seconds_total {:.9}",
-        flush.sync_wait_writers_micros_total as f64 / 1_000_000.0
+        flush.sync_wait_writers_nanos_total as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_sync_wait_writers_seconds_max Maximum observed wait-for-writers time before commit-log sync.\n");
     out.push_str("# TYPE ferrosa_commitlog_sync_wait_writers_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_sync_wait_writers_seconds_max {:.9}",
-        flush.sync_wait_writers_micros_max as f64 / 1_000_000.0
+        flush.sync_wait_writers_nanos_max as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_sync_file_lock_wait_seconds_total Total wall time commit-log sync spent waiting for the segment file mutex.\n");
     out.push_str("# TYPE ferrosa_commitlog_sync_file_lock_wait_seconds_total counter\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_sync_file_lock_wait_seconds_total {:.9}",
-        flush.sync_file_lock_wait_micros_total as f64 / 1_000_000.0
+        flush.sync_file_lock_wait_nanos_total as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_sync_file_lock_wait_seconds_max Maximum wait for the segment file mutex during commit-log sync.\n");
     out.push_str("# TYPE ferrosa_commitlog_sync_file_lock_wait_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_sync_file_lock_wait_seconds_max {:.9}",
-        flush.sync_file_lock_wait_micros_max as f64 / 1_000_000.0
+        flush.sync_file_lock_wait_nanos_max as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_sync_write_seconds_total Total wall time spent writing commit-log bytes to the file before sync.\n");
     out.push_str("# TYPE ferrosa_commitlog_sync_write_seconds_total counter\n");
@@ -1564,8 +1580,8 @@ impl CommitLog {
             segment.mark_table_dirty(&table_id, position);
         }
         observe_duration(
-            &COMMITLOG_APPEND_MARK_DIRTY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_MARK_DIRTY_MICROS_MAX,
+            &COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL,
+            &COMMITLOG_APPEND_MARK_DIRTY_NANOS_MAX,
             mark_dirty_start.elapsed(),
         );
         // Rotation drains this fence before publishing a closed segment to GC.
@@ -1580,8 +1596,8 @@ impl CommitLog {
             .sync_strategy
             .on_write(&segment, offset, total_size as u64, ack);
         observe_duration(
-            &COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_MAX,
+            &COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_TOTAL,
+            &COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_MAX,
             sync_notify_start.elapsed(),
         );
         synced?;
@@ -1627,8 +1643,8 @@ impl CommitLog {
             };
             if let Some((position, total)) = attempt {
                 observe_duration(
-                    &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL,
-                    &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX,
+                    &COMMITLOG_APPEND_WRITE_ENTRY_NANOS_TOTAL,
+                    &COMMITLOG_APPEND_WRITE_ENTRY_NANOS_MAX,
                     write_start.elapsed(),
                 );
                 break (segment, position, total);
@@ -1641,14 +1657,14 @@ impl CommitLog {
             self.force_rotate()?;
             COMMITLOG_APPEND_ROTATIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
             observe_duration(
-                &COMMITLOG_APPEND_ROTATE_MICROS_TOTAL,
-                &COMMITLOG_APPEND_ROTATE_MICROS_MAX,
+                &COMMITLOG_APPEND_ROTATE_NANOS_TOTAL,
+                &COMMITLOG_APPEND_ROTATE_NANOS_MAX,
                 rotate_start.elapsed(),
             );
         };
         observe_duration(
-            &COMMITLOG_APPEND_ALLOC_MICROS_TOTAL,
-            &COMMITLOG_APPEND_ALLOC_MICROS_MAX,
+            &COMMITLOG_APPEND_ALLOC_NANOS_TOTAL,
+            &COMMITLOG_APPEND_ALLOC_NANOS_MAX,
             alloc_start.elapsed(),
         );
         COMMITLOG_APPENDS_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -1762,8 +1778,8 @@ impl CommitLog {
         let mark_dirty_start = Instant::now();
         segment.mark_table_dirty(table_id, position);
         observe_duration(
-            &COMMITLOG_APPEND_MARK_DIRTY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_MARK_DIRTY_MICROS_MAX,
+            &COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL,
+            &COMMITLOG_APPEND_MARK_DIRTY_NANOS_MAX,
             mark_dirty_start.elapsed(),
         );
         // Rotation drains this fence before publishing a closed segment to GC.
@@ -1775,8 +1791,8 @@ impl CommitLog {
             self.sync_strategy
                 .on_write(&segment, offset, total_size as u64, AckPolicy::Durable);
         observe_duration(
-            &COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_MAX,
+            &COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_TOTAL,
+            &COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_MAX,
             sync_notify_start.elapsed(),
         );
         synced?;

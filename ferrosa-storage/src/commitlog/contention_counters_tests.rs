@@ -87,6 +87,43 @@ fn a_flusher_waiting_on_an_unpublished_slot_is_counted() {
     assert!(waits >= 1, "the flusher waited on a slot; counted {waits}");
 }
 
+/// t_52de2122: an append-path observation shorter than a microsecond still
+/// counts. The sum and max are exact nanoseconds, so 1000 observations of
+/// 300 ns sum to 300 us, not to 0.
+#[test]
+fn sub_microsecond_append_durations_sum_exactly() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (total, max) = (AtomicU64::new(0), AtomicU64::new(0));
+    for _ in 0..1000 {
+        super::observe_duration(&total, &max, Duration::from_nanos(300));
+    }
+    super::observe_duration(&total, &max, Duration::from_nanos(999));
+    assert_eq!(total.load(Ordering::Relaxed), 300_999);
+    assert_eq!(max.load(Ordering::Relaxed), 999);
+}
+
+/// t_52de2122: a run of real appends records a nonzero `write_entry` time
+/// even when every append takes well under a microsecond.
+#[test]
+fn appends_record_a_nonzero_write_entry_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let log =
+        super::CommitLog::new(super::config::CommitLogConfig::test_config(dir.path())).unwrap();
+    let before = contention_counters();
+    for n in 0..1000 {
+        log.append(&mutation("t", n)).unwrap();
+    }
+    let after = contention_counters();
+    let appends = after.appends - before.appends;
+    let nanos = after.write_entry_nanos - before.write_entry_nanos;
+    log.shutdown().unwrap();
+    assert!(appends >= 1000, "1000 appends counted as {appends}");
+    assert!(
+        nanos > 0,
+        "1000 appends recorded {nanos} ns of write_entry time"
+    );
+}
+
 #[test]
 fn the_contention_counters_are_rendered() {
     let text = render_prometheus();

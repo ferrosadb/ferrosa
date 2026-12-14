@@ -34,12 +34,20 @@ open work lives in specs and the items below.
   per run and one rotation per 32 MiB; the engine caches its `TableKey`, so
   the `table_key` mutex is off the hot path. Both formats hit the same
   shared-path ceiling (2-3.7M appends/s; 8 writers: legacy 2497 ns, v2 2615-
-  2682 ns per append, periodic). The `write_entry` metric sums whole
-  microseconds per append, so it counts only stalls of 1 us or more; at 16
-  writers it reads v2 about 2x legacy (1258 vs 667 ns) while wall time
-  differs by under 5%, the lab's ratio. Follow-ups: ns-resolution metrics
-  (t_52de2122), slot false sharing (t_a813ac44), the shared ceiling
-  (t_8757844c).
+  2682 ns per append, periodic). The `write_entry` metric summed whole
+  microseconds per append, so it counted only stalls of 1 us or more; at 16
+  writers it read v2 about 2x legacy (1258 vs 667 ns) while wall time
+  differed by under 5%, the lab's ratio. Done (t_52de2122): the append-path
+  time metrics and the sync wait-writers and file-lock phases sum exact
+  nanoseconds (names and units unchanged). Periodic, median of 5, timed path
+  (`alloc` + `mark_dirty` + `sync_notify`) against wall ns per append,
+  legacy / v2 keyed: 1 writer 218/307, 296/393; 8 writers 1621/2496,
+  1874/2770; 16 writers 3507/4487, 2983/4041. The timed path is 65-78% of
+  wall in both formats (the id mint, CDC and the timers are outside it), and
+  its v2/legacy ratio (1.36, 1.16, 0.85) tracks wall's (1.28, 1.11, 0.90).
+  `write_entry` alone reads v2/legacy 1.66, 1.43, 1.30: v2 encodes and
+  checksums inside it. Follow-ups: slot false sharing (t_a813ac44), the
+  shared ceiling (t_8757844c).
   Open: v2 still costs about 2x legacy per append (t_89479eb6); write-path
   hot spots outside the commit log are t_893c8af8, t_208693b6, t_acb502b6,
   t_f5e93a59, t_a1c9adff, t_9cfe2be0, t_25e32cfa.

@@ -203,10 +203,10 @@ static FULL_FLUSH_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SYNCS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SYNC_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SYNC_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
-static SYNC_WAIT_WRITERS_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static SYNC_WAIT_WRITERS_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
-static SYNC_FILE_LOCK_WAIT_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static SYNC_FILE_LOCK_WAIT_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
+static SYNC_WAIT_WRITERS_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SYNC_WAIT_WRITERS_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
+static SYNC_FILE_LOCK_WAIT_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SYNC_FILE_LOCK_WAIT_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
 static SYNC_WRITE_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SYNC_WRITE_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
 static SYNC_DATA_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -222,10 +222,10 @@ pub(crate) struct CommitLogFlushMetrics {
     pub syncs: u64,
     pub sync_micros_total: u64,
     pub sync_micros_max: u64,
-    pub sync_wait_writers_micros_total: u64,
-    pub sync_wait_writers_micros_max: u64,
-    pub sync_file_lock_wait_micros_total: u64,
-    pub sync_file_lock_wait_micros_max: u64,
+    pub sync_wait_writers_nanos_total: u64,
+    pub sync_wait_writers_nanos_max: u64,
+    pub sync_file_lock_wait_nanos_total: u64,
+    pub sync_file_lock_wait_nanos_max: u64,
     pub sync_write_micros_total: u64,
     pub sync_write_micros_max: u64,
     pub sync_data_micros_total: u64,
@@ -244,10 +244,10 @@ pub(crate) fn flush_metrics() -> CommitLogFlushMetrics {
         syncs: SYNCS_TOTAL.load(Ordering::Relaxed),
         sync_micros_total: SYNC_MICROS_TOTAL.load(Ordering::Relaxed),
         sync_micros_max: SYNC_MICROS_MAX.load(Ordering::Relaxed),
-        sync_wait_writers_micros_total: SYNC_WAIT_WRITERS_MICROS_TOTAL.load(Ordering::Relaxed),
-        sync_wait_writers_micros_max: SYNC_WAIT_WRITERS_MICROS_MAX.load(Ordering::Relaxed),
-        sync_file_lock_wait_micros_total: SYNC_FILE_LOCK_WAIT_MICROS_TOTAL.load(Ordering::Relaxed),
-        sync_file_lock_wait_micros_max: SYNC_FILE_LOCK_WAIT_MICROS_MAX.load(Ordering::Relaxed),
+        sync_wait_writers_nanos_total: SYNC_WAIT_WRITERS_NANOS_TOTAL.load(Ordering::Relaxed),
+        sync_wait_writers_nanos_max: SYNC_WAIT_WRITERS_NANOS_MAX.load(Ordering::Relaxed),
+        sync_file_lock_wait_nanos_total: SYNC_FILE_LOCK_WAIT_NANOS_TOTAL.load(Ordering::Relaxed),
+        sync_file_lock_wait_nanos_max: SYNC_FILE_LOCK_WAIT_NANOS_MAX.load(Ordering::Relaxed),
         sync_write_micros_total: SYNC_WRITE_MICROS_TOTAL.load(Ordering::Relaxed),
         sync_write_micros_max: SYNC_WRITE_MICROS_MAX.load(Ordering::Relaxed),
         sync_data_micros_total: SYNC_DATA_MICROS_TOTAL.load(Ordering::Relaxed),
@@ -278,10 +278,29 @@ fn observe_sync(duration: Duration) {
     update_max_u64(&SYNC_MICROS_MAX, micros);
 }
 
+/// Whole nanoseconds, saturating at `u64::MAX` (~584 years).
+fn duration_nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The two sync phases that are usually sub-microsecond (no writer in
+/// flight; an uncontended file lock) sum exact nanoseconds (t_52de2122):
+/// whole microseconds would add 0 for most syncs. A u64 of nanoseconds
+/// holds ~584 years, so the sum cannot overflow. The fsync, write and
+/// parent-directory phases are system calls of microseconds to
+/// milliseconds and stay in microseconds.
+fn observe_phase_nanos(total: &AtomicU64, max: &AtomicU64, duration: Duration) {
+    let nanos = duration_nanos(duration);
+    total.fetch_add(nanos, Ordering::Relaxed);
+    update_max_u64(max, nanos);
+}
+
 fn observe_wait_writers(duration: Duration) {
-    let micros = duration_micros(duration);
-    SYNC_WAIT_WRITERS_MICROS_TOTAL.fetch_add(micros, Ordering::Relaxed);
-    update_max_u64(&SYNC_WAIT_WRITERS_MICROS_MAX, micros);
+    observe_phase_nanos(
+        &SYNC_WAIT_WRITERS_NANOS_TOTAL,
+        &SYNC_WAIT_WRITERS_NANOS_MAX,
+        duration,
+    );
 }
 
 fn observe_phase(total: &AtomicU64, max: &AtomicU64, duration: Duration) {
@@ -1966,9 +1985,9 @@ impl Segment {
             ..SyncPhaseDurations::default()
         };
         observe_wait_writers(phases.wait_writers);
-        observe_phase(
-            &SYNC_FILE_LOCK_WAIT_MICROS_TOTAL,
-            &SYNC_FILE_LOCK_WAIT_MICROS_MAX,
+        observe_phase_nanos(
+            &SYNC_FILE_LOCK_WAIT_NANOS_TOTAL,
+            &SYNC_FILE_LOCK_WAIT_NANOS_MAX,
             phases.file_lock_wait,
         );
         // Publish only bytes that exist. `end` comes from the allocation, and a

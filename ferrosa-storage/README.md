@@ -262,11 +262,16 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
     (`entry_crc/*`) and each piece of the append alone (`pieces/*`).
     `benches/commitlog_append_mw.rs` runs 1-16 writers on one `CommitLog`
     per format, with no sync or with the periodic defaults, and prints ns per
-    append, appends/s, the `write_entry` metric per append and the
-    contention counters (`contention_counters()`, also exported:
+    append, appends/s, the `write_entry` and `alloc` metrics per append and
+    the contention counters (`contention_counters()`, also exported:
     `ferrosa_commitlog_append_cas_retries_total`,
     `ferrosa_commitlog_v2_inline_section_closes_total`,
-    `ferrosa_commitlog_v2_slot_waits_total`). The
+    `ferrosa_commitlog_v2_slot_waits_total`). The append-path time metrics
+    (`ferrosa_commitlog_append_{alloc,rotate,write_entry,mark_dirty,sync_notify}_seconds_{total,max}`)
+    and `ferrosa_commitlog_sync_{wait_writers,file_lock_wait}_seconds_*`
+    sum exact nanoseconds, so a 200 ns append adds 200 ns (they summed whole
+    microseconds until t_52de2122, which counted only stalls). The fsync,
+    sync write and parent-dir sync phases stay in microseconds. The
     engine's single-row write passes the table's dense `TableKey`
     (`CommitLog::table_key`, taken once per table and kept on its
     `TableState`); a segment binds it to the table's trailer index on first
