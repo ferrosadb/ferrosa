@@ -7086,7 +7086,11 @@ pub(super) fn expr_to_column_name(expr: &Expr) -> String {
     match expr {
         Expr::Property { var, name } => format!("{var}.{name}"),
         Expr::Var(v) => v.clone(),
-        Expr::Distinct(inner) => expr_to_column_name(inner),
+        // `DISTINCT` is part of the name, as Neo4j reports it (t_682cddd9): a client
+        // reads a record BY KEY, so `count(DISTINCT p)` must be addressable under
+        // that key. Unwrapping the modifier here made the column `count(p)` and the
+        // row unreachable by the name the query wrote.
+        Expr::Distinct(inner) => format!("DISTINCT {}", expr_to_column_name(inner)),
         Expr::Function { name, args } => {
             let arg_str = if args.is_empty() {
                 "*".to_string()
@@ -11485,6 +11489,49 @@ mod tests {
             detach_snapshot(&refusing.inner, src, dst).await,
             before,
             "a failed commit must leave every row as it was"
+        );
+    }
+}
+
+#[cfg(test)]
+mod distinct_column_name_tests {
+    use super::*;
+
+    /// t_682cddd9 — `count(DISTINCT p)` names its column `count(DISTINCT p)`.
+    ///
+    /// `expr_to_column_name` unwrapped `Expr::Distinct` before naming, so the column
+    /// came out `count(p)`. Neo4j keeps the keyword in the name, and a driver reads a
+    /// record BY KEY: a client asking for `count(DISTINCT p)` got nothing.
+    ///
+    /// RED as written: the first assertion holds only once `DISTINCT` survives naming.
+    #[test]
+    fn a_distinct_aggregate_keeps_the_keyword_in_its_column_name() {
+        use crate::parser::ast::Statement;
+        use crate::parser::parse;
+
+        let named = |q: &str| -> String {
+            let Statement::Match { return_clause, .. } = parse(q).expect("parse") else {
+                panic!("expected a MATCH");
+            };
+            let item = &return_clause.items[0];
+            column_name_for_item(item)
+        };
+
+        assert_eq!(
+            named("MATCH (p:Person)-[:ACTED_IN]->() RETURN count(DISTINCT p)"),
+            "count(DISTINCT p)",
+            "the keyword is part of the name, as Neo4j reports it"
+        );
+        // The non-distinct form is unchanged.
+        assert_eq!(
+            named("MATCH (p:Person) RETURN count(p)"),
+            "count(p)",
+            "a plain count keeps its plain name"
+        );
+        // An alias still wins over both.
+        assert_eq!(
+            named("MATCH (p:Person) RETURN count(DISTINCT p) AS actors"),
+            "actors"
         );
     }
 }

@@ -273,11 +273,14 @@ async fn count_property_nulls_filters_and_distinct_keep_their_semantics() {
         ("MATCH (n:BenchRow) RETURN count(DISTINCT n.pk)", 2),
         ("MATCH (n:BenchRow) WHERE n.pk = 7 RETURN count(n)", 2),
     ] {
-        assert_eq!(
-            f.query(query).await.rows,
-            vec![vec![json!(count)]],
-            "{query}"
-        );
+        let result = f.query(query).await;
+        assert_eq!(result.rows, vec![vec![json!(count)]], "{query}");
+        // t_682cddd9: the VALUE being right is not enough. A driver reads a record
+        // BY KEY, so the column must carry the name the query wrote — including
+        // DISTINCT. This assertion was missing, which is how the naming bug
+        // survived a test that already exercised `count(DISTINCT ...)`.
+        let expected_name = query.split("RETURN ").nth(1).expect("a RETURN clause");
+        assert_eq!(result.columns, vec![expected_name.to_string()], "{query}");
     }
 }
 

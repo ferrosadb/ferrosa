@@ -8,6 +8,8 @@
 //! executor with an I/O wrapper that counts edge-table scans and staged
 //! commits, and can fail commits.
 
+#![allow(clippy::result_large_err)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
