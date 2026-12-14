@@ -341,7 +341,9 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
 - **Topology** (`topology.rs`) — public-vs-internal address policy for
   `system.local` / `system.peers_v2`.
 - **Client** (`client.rs`) — a thin CQL client reusing `CqlCodec`, used by
-  `ferrosa-ctl`.
+  `ferrosa-ctl`. A `QueryResult` carries raw cell bytes plus each column's
+  top-level type id (`column_types`), so a caller renders a cell by its type
+  rather than guessing from its bytes (t_175539d6).
 
 ## CQL Accord transaction bounds
 
