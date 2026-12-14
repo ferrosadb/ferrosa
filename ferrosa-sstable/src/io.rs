@@ -714,7 +714,7 @@ impl FileReadAt {
         Self::open_index_with_locking(path, max_bytes, buffer_max_bytes, locking)
     }
 
-    fn open_index_with_locking(
+    pub(crate) fn open_index_with_locking(
         path: &Path,
         max_bytes: u64,
         buffer_max_bytes: u64,

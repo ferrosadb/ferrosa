@@ -932,6 +932,13 @@ edges only (started failing, reason changed, recovered). A `memlock_limit` or
 The pages stay locked until the mapping is dropped; unmapping unlocks them, and
 the reservation is released after that.
 
+The `memlock_limit` and `permission` refusals are tested against the real
+kernel: `index_residency::memlock_tests` re-runs the test binary as a child
+that lowers its own `RLIMIT_MEMLOCK`. A limit below the range gives `ENOMEM`
+(Linux) or `EAGAIN` (macOS), both `memlock_limit`; a limit of zero gives
+`EPERM` (`permission`) on Linux and `EAGAIN` on macOS, which has no
+"not permitted" errno for `mlock`.
+
 `cargo bench -p ferrosa-sstable --bench mapped_index_inline` compares one 4 KiB
 locked mapped read on a tokio worker inline against a `spawn_blocking` round
 trip.

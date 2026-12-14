@@ -3,7 +3,8 @@
 //!   the index budget, and it is never cleared while the mapping lives, so a set bit means the
 //!   page cannot fault. The reservation is released only after the mapping is unmapped.
 //! Last revised: 2026-12-14
-//! Last changed: New. Lock-on-mark resident-page bitmap for demand-paged index mappings.
+//! Last changed: The memlock_limit/permission refusals are tested in a child process with a
+//!   lowered RLIMIT_MEMLOCK (`memlock_tests`).
 //!
 //! An index component over the buffer limit (`FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES`) is a
 //! demand-paged file mapping, and a read of it can page-fault to the device. A resident-only
@@ -356,6 +357,9 @@ impl Drop for ResidentPages {
         // The reservation itself is released when `ledger` drops, after this.
     }
 }
+
+#[cfg(test)]
+mod memlock_tests;
 
 /// A demand-paged index mapping with its resident-page bitmap.
 ///
