@@ -471,6 +471,16 @@ skipped when busy), the victims' bits are cleared (`SeqCst`), then
 (`FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS`, default 1000) the bits are
 set again and nothing is unlocked. The lock is then tried once more.
 
+Refusal causes and lock-ahead (t_bdad08a4): `ResidentPages` also keeps an
+`ever_locked` and a `refused` bit per page, a per-mapping `lock_failed` code and
+an `any_locked` flag that `ReadAt::opened` clears once the reader has finished
+opening the component. `MappedIndex::admit` names the cause of a read's first
+refusal (`refusal_cause`, loads only, refusal path only) and counts it in
+`ferrosa_sstable_index_mapped_refusals_total{cause}`. `ReadAt::lock_ahead`
+(a mapped `FileReadAt` only) reserves the whole mapping's missing pages from
+free budget, never evicting, and locks them with access bits clear;
+`SSTableReader::lock_index_ahead` applies it to `Partitions.db` and `Rows.db`.
+
 ## Point-read ownership
 
 Trie traversal uses validated borrowed node views, including packed 12-bit

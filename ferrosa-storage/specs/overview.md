@@ -930,3 +930,12 @@ readers), `compaction_input_cached` for the buffered mode. The cold source's
 fetches are added to `ferrosa_storage_compaction_scan_fetch_bytes_total`, and
 a cold already-open input is fetched about once per byte through the
 read-ahead window (FMEA ST-119).
+
+## Pre-publication index lock (2026-12-14)
+
+`TableStore::seed_new_reader` runs for flush and compaction outputs before
+the view install. Behind the warm switches it first calls
+`SSTableReader::lock_index_ahead` (ferrosa-sstable): a demand-paged
+`Partitions.db`/`Rows.db` is `mlock`ed whole from free index budget, nothing
+evicted, so the generation's first resident-only reads pass the mapped-index
+gate. Then it warms the data chunks, then seeds the reader pool.

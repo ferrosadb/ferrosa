@@ -183,6 +183,11 @@ impl<R: ReadAt> PartitionIndex<R> {
         self.file_len
     }
 
+    /// The reader over `Partitions.db`.
+    pub(crate) fn reader(&self) -> &R {
+        &self.reader
+    }
+
     /// Returns the smallest key in the index (raw bytes, short-length-prefixed value).
     pub fn smallest_key(&self) -> &[u8] {
         &self.smallest_key

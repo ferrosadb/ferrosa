@@ -171,6 +171,15 @@ lab run, read `ferrosa_sstable_index_page_unlocked_total{reason="budget"}`
 and `..._unlock_drain_timeouts_total` (should stay 0), and measure the
 scope-entry `SeqCst` store against the inline microbench on x86.
 
+Implemented (2026-12-14, t_bdad08a4): `index_mapped` refusals counted by cause,
+and the index of a generation this node just wrote locked ahead of publication
+from free budget (FMEA ST-27). Measured locally: 5,000 first inline reads of a
+just-flushed SSTable went from 4,887 hand-offs to 0. Next: in the next lab run,
+read `ferrosa_sstable_index_mapped_refusals_total{cause}` and
+`ferrosa_sstable_index_lock_ahead_total{outcome}`; the residual
+`index_mapped` share should fall below the old ~2%, with `budget`
+lock-aheads explaining any `cold_mapping` left.
+
 ## Point-read optimization validation
 
 Borrowed trie traversal and reusable immutable cache headers are implemented.

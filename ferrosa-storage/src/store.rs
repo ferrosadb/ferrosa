@@ -4254,7 +4254,8 @@ impl<F: FlushTarget> TableStore<F> {
 
     /// [`Self::seed_reader`] for a generation this node just wrote (flush or
     /// compaction), first warming its data chunks into the resident cache
-    /// (t_2aa63e9e step 4). It runs before the caller's view install, so the
+    /// (t_2aa63e9e step 4), and locking its demand-paged index components from
+    /// free index budget (t_bdad08a4). It runs before the caller's view install, so the
     /// generation is warm before any read can reach it: its files were
     /// written with O_DIRECT and are in no cache. Rate-capped, pausing for
     /// foreground misses, skipped when the file does not fit
@@ -4268,6 +4269,14 @@ impl<F: FlushTarget> TableStore<F> {
             .sstable_warm_enabled
             .load(std::sync::atomic::Ordering::Acquire);
         if config.enabled && table_on {
+            // Index pages first: a lookup precedes every data chunk, and a mapped index
+            // nobody has locked hands every inline read of this generation to a blocking
+            // thread (`index_mapped`, cause `cold_mapping`) until reads lock it page by page.
+            // Free index budget only; outcomes are counted in
+            // ferrosa_sstable_index_lock_ahead_total.
+            for outcome in reader.lock_index_ahead().into_iter().flatten() {
+                tracing::debug!(gen = %desc.gen, outcome = outcome.name(), "new SSTable index locked ahead");
+            }
             let report = reader.warm_resident_cache(&config);
             match &report.outcome {
                 WarmOutcome::Complete => tracing::debug!(
