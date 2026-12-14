@@ -4,8 +4,8 @@
 //! starve another.  The main runtime is supervisor-only.
 //! Correctness: a consensus panic is recorded before unwinding continues; the
 //! process remains alive and client-facing gates fail closed.
-//! Last revised: 2026-08-27
-//! Last changed: Replaced process abort with bounded consensus supervision.
+//! Last revised: 2026-12-14
+//! Last changed: CQL and data runtimes default to one worker per core instead of 8.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,9 +44,9 @@ fn resolve_positive_usize(
 pub struct RuntimeConfig {
     /// `FERROSA_RAFT_RUNTIME_THREADS`, default 8.
     pub raft_threads: usize,
-    /// `FERROSA_DATA_RUNTIME_THREADS`, default 8.
+    /// `FERROSA_DATA_RUNTIME_THREADS`, default one per detected core.
     pub data_threads: usize,
-    /// `FERROSA_CQL_RUNTIME_THREADS`, default 8.
+    /// `FERROSA_CQL_RUNTIME_THREADS`, default one per detected core.
     pub cql_threads: usize,
     /// `FERROSA_BACKGROUND_RUNTIME_THREADS`, default 2.
     pub background_threads: usize,
@@ -62,7 +62,8 @@ pub struct RuntimeConfig {
 
 impl RuntimeConfig {
     /// Resolve every runtime tunable through `lookup` (an env reader in
-    /// production, a map in tests). `cores` sizes the blocking-pool defaults.
+    /// production, a map in tests). `cores` sizes the CQL and data worker
+    /// defaults and the blocking-pool defaults.
     pub fn resolve(lookup: impl Fn(&str) -> Option<String>, cores: usize) -> Result<Self, String> {
         assert!(cores > 0, "detected core count must be at least one");
         let get = |key: &str, default: usize| resolve_positive_usize(key, lookup(key), default);
@@ -79,10 +80,16 @@ impl RuntimeConfig {
         // CPU) to this pool via `connection.rs::authenticate_off_runtime`, so
         // a burst of concurrent logins would otherwise admit up to 512
         // CPU-bound threads that starve the very workers serving them.
+        //
+        // The request-path runtimes (CQL and data) default to one worker per
+        // core, tokio's own default. A fixed 8 each oversubscribed small hosts:
+        // on 4 vCPUs the lab profile spent 13.8% of CPU switching and waking
+        // those workers (t_a3a1bea4). Raft stays fixed; it is isolation, not
+        // throughput.
         Ok(Self {
             raft_threads: get("FERROSA_RAFT_RUNTIME_THREADS", 8)?,
-            data_threads: get("FERROSA_DATA_RUNTIME_THREADS", 8)?,
-            cql_threads: get("FERROSA_CQL_RUNTIME_THREADS", 8)?,
+            data_threads: get("FERROSA_DATA_RUNTIME_THREADS", cores)?,
+            cql_threads: get("FERROSA_CQL_RUNTIME_THREADS", cores)?,
             background_threads: get("FERROSA_BACKGROUND_RUNTIME_THREADS", 2)?,
             data_max_blocking: get("FERROSA_DATA_MAX_BLOCKING", (cores * 8).max(8))?,
             cql_max_blocking: get("FERROSA_CQL_MAX_BLOCKING", (cores * 2).max(4))?,
@@ -526,16 +533,16 @@ mod tests {
         }
     }
 
-    /// Unset variables keep today's defaults; this change sets none.
+    /// The defaults on a 4-core node, the lab's DB host shape.
     #[test]
-    fn runtime_config_defaults_are_unchanged() {
+    fn runtime_config_defaults_on_four_cores() {
         let config = RuntimeConfig::resolve(|_| None, 4).unwrap();
         assert_eq!(
             config,
             RuntimeConfig {
                 raft_threads: 8,
-                data_threads: 8,
-                cql_threads: 8,
+                data_threads: 4,
+                cql_threads: 4,
                 background_threads: 2,
                 data_max_blocking: 32,
                 cql_max_blocking: 8,
@@ -543,6 +550,37 @@ mod tests {
                 cql_blocking_keep_alive: Duration::from_secs(10),
             }
         );
+    }
+
+    /// The request-path runtimes (CQL and data) default to one worker per
+    /// detected core, tokio's own default. A fixed 8 each put 16 request-path
+    /// workers on a 4-vCPU host, and the lab profile (lab-3way-20261213,
+    /// t_a3a1bea4) spent 13.8% of CPU in context switches and wakeups on those
+    /// two runtimes. An explicit `FERROSA_{CQL,DATA}_RUNTIME_THREADS` still wins.
+    #[test]
+    fn request_path_runtimes_default_to_one_worker_per_core() {
+        for cores in [1usize, 2, 4, 8, 16, 64] {
+            let config = RuntimeConfig::resolve(|_| None, cores).unwrap();
+            assert_eq!(
+                (config.cql_threads, config.data_threads),
+                (cores, cores),
+                "cores={cores}"
+            );
+            // Raft stays fixed: consensus is isolated, not sized to load.
+            assert_eq!(config.raft_threads, 8, "cores={cores}");
+        }
+        let pinned = RuntimeConfig::resolve(
+            |k| {
+                matches!(
+                    k,
+                    "FERROSA_CQL_RUNTIME_THREADS" | "FERROSA_DATA_RUNTIME_THREADS"
+                )
+                .then(|| "8".to_string())
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!((pinned.cql_threads, pinned.data_threads), (8, 8));
     }
 
     /// The data/background blocking ceilings scale with cores and never collapse
