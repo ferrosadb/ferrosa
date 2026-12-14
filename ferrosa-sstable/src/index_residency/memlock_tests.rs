@@ -134,6 +134,7 @@ fn refused_then_recovers(limit_pages: libc::rlim_t, expected: PageLockRefusal) {
     let locking = PageLocking {
         enabled: true,
         budget: Arc::clone(&budget),
+        drain_timeout: std::time::Duration::from_secs(5),
     };
     let reader =
         FileReadAt::open_index_with_locking(&path, u64::MAX, 0, locking).expect("open mapping");
