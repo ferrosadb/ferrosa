@@ -2395,7 +2395,8 @@ async fn handle_execute(
     let has_unset = bound_terms
         .as_ref()
         .is_some_and(|terms| terms.contains(&Term::Unset));
-    if let (Some(bound_terms), false, false) = (bound_terms.as_mut(), conn_txn.active(), has_unset) {
+    if let (Some(bound_terms), false, false) = (bound_terms.as_mut(), conn_txn.active(), has_unset)
+    {
         let fast_result = match &plan.statement {
             Statement::Select(select) => {
                 crate::router::route_prepared_select_fast_cached_taking(
