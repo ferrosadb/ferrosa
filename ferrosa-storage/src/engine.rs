@@ -11455,6 +11455,31 @@ impl StorageEngine {
 
     /// Projection-aware intra-partition streaming variant of
     /// [`Self::range_iter_projected`].
+    /// [`Self::range_iter_projected_fragmented`], returning the producer's scan
+    /// admission record alongside the stream so a consumer can tell a scan that
+    /// is still QUEUED from one whose walk is wedged (t_4b7d9c72).
+    pub fn range_iter_projected_fragmented_with_admission(
+        &self,
+        table_id: &TableId,
+        wanted: Vec<u16>,
+        start: Option<&DecoratedKey>,
+        end: Option<&DecoratedKey>,
+    ) -> (
+        crate::store::LocalScanStream,
+        Option<crate::store::ScanAdmission>,
+    ) {
+        match self.table_state(table_id) {
+            Some(state) => {
+                state.note_foreground_read();
+                let (stream, admission) = state
+                    .store
+                    .range_iter_projected_fragmented_with_admission(wanted, start, end);
+                (stream, Some(admission))
+            }
+            None => (Self::missing_table_scan(table_id), None),
+        }
+    }
+
     pub fn range_iter_projected_fragmented(
         &self,
         table_id: &TableId,

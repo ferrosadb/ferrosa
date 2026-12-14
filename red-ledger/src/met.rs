@@ -1221,6 +1221,27 @@ pub const METS: &[Met] = &[
         claim_kind: ClaimKind::Design,
     },
     Met {
+        name: "sql_scanstarvation__a_budget_expiry_names_starvation_or_an_unproductive_source_never_both",
+        module: "Ferrosa.Sql.ScanStarvation",
+        claim: "a budget expiry names starvation or an unproductive source, never both",
+        proof: "ScanStarvation.starved_excludes_an_unproductive_walk",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
+        name: "sql_scanstarvation__a_producer_that_was_never_scheduled_is_never_reported_as_unproductive",
+        module: "Ferrosa.Sql.ScanStarvation",
+        claim: "a producer that was never scheduled is never reported as unproductive",
+        proof: "ScanStarvation.a_never_scheduled_producer_is_starved",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
+        name: "sql_scanstarvation__widening_the_budget_cannot_distinguish_the_two_only_the_subject_can",
+        module: "Ferrosa.Sql.ScanStarvation",
+        claim: "widening the budget cannot distinguish the two; only the subject can",
+        proof: "ScanStarvation.a_widened_budget_only_moves_the_threshold",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
         name: "sql_semantics__a_single_statement_is_atomic",
         module: "Ferrosa.Sql.Semantics",
         claim: "a single statement is atomic",

@@ -447,6 +447,14 @@ pub const REDS: &[Red] = &[
         claim_kind: ClaimKind::Design,
     },
     Red {
+        name: "sql_scanstarvation__the_model_s_starved_is_the_rust_scanadmission_starved_rather_than_wedged",
+        module: "Ferrosa.Sql.ScanStarvation",
+        claim: "the model's `starved` is the Rust `ScanAdmission::starved_rather_than_wedged`",
+        why: "the Rust predicate is pinned by `a_source_starved_before_it_was_polled_is_not_reported_as_wedged`, not by a refinement proof; the model would stay green if the threshold drifted from the code",
+        witness: "none (implementation item)",
+        claim_kind: ClaimKind::Design,
+    },
+    Red {
         name: "sql_semantics__a_multi_statement_transaction_is_atomic",
         module: "Ferrosa.Sql.Semantics",
         claim: "a multi-statement transaction is atomic",
