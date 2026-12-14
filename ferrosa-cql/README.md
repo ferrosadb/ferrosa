@@ -484,6 +484,16 @@ and do not retry a write timeout for a non-idempotent statement, and a DDL that
 was never confirmed must be retried, never treated as done. The statement stays
 out of the success path — an unconfirmed DDL is always an error.
 
+### A peer that refused as not ready
+
+A forwarded request the peer refused with `RemoteFailureKind::NotReady` (no Raft
+leader known during an election, or Raft not started) ran nothing, so it maps to
+`UNAVAILABLE` (`0x1000`) as `CqlError::PeerNotReady`, with the same exact
+`[consistency][required][alive]` trailer (`QUORUM`, 1, 0) and the peer's reason
+in the message. Drivers retry it on another node. A peer handler that ran and
+failed, or panicked, stays a server error (`0x0000`): its side effects are
+unknown (t_f2e3905a).
+
 ### A DDL sent while the node is forming
 
 Every DDL site reads the DDL path through `settled_ddl_path`, which waits up to
