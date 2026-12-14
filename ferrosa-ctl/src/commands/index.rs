@@ -465,6 +465,7 @@ mod tests {
         // renders as "reads complete" for an index that cannot answer in full.
         let result = QueryResult {
             column_names: vec![],
+            column_types: Vec::new(),
             rows: vec![wire_row("stale", 7)],
             paging_state: None,
         };
@@ -485,6 +486,7 @@ mod tests {
         row.columns[col::PENDING] = Some(vec![0u8; 3]);
         let result = QueryResult {
             column_names: vec![],
+            column_types: Vec::new(),
             rows: vec![row],
             paging_state: None,
         };
@@ -500,6 +502,7 @@ mod tests {
         // A short row means this tool and the node disagree about the table.
         // Skipping it would render as "that index is fine".
         let result = QueryResult {
+            column_types: Vec::new(),
             column_names: vec!["keyspace_name".into()],
             rows: vec![ResultRow {
                 columns: vec![Some(b"agent_memory".to_vec())],

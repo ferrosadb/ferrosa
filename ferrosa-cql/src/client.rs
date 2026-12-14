@@ -24,6 +24,11 @@ pub struct ResultRow {
 pub struct QueryResult {
     pub rows: Vec<ResultRow>,
     pub column_names: Vec<String>,
+    /// Each column's top-level CQL type id (`0x0002` bigint, `0x000C` uuid,
+    /// `0x0010` inet, ...), parallel to `column_names`, so a caller can render
+    /// a cell by its type instead of guessing from its bytes (t_175539d6).
+    /// Empty when the result carried no column metadata.
+    pub column_types: Vec<u16>,
     /// The continuation the server returned (`Has_more_pages`), if any.
     pub paging_state: Option<Vec<u8>>,
 }
@@ -449,6 +454,7 @@ fn parse_result(body: &[u8]) -> Result<QueryResult, CqlError> {
         return Ok(QueryResult {
             rows: vec![],
             column_names: vec![],
+            column_types: Vec::new(),
             paging_state: None,
         });
     }
@@ -460,6 +466,7 @@ fn parse_result(body: &[u8]) -> Result<QueryResult, CqlError> {
         1 => Ok(QueryResult {
             rows: vec![],
             column_names: vec![],
+            column_types: Vec::new(),
             paging_state: None,
         }),
         // ROWS
@@ -468,6 +475,7 @@ fn parse_result(body: &[u8]) -> Result<QueryResult, CqlError> {
         _ => Ok(QueryResult {
             rows: vec![],
             column_names: vec![],
+            column_types: Vec::new(),
             paging_state: None,
         }),
     }
@@ -479,6 +487,7 @@ fn parse_rows(mut cursor: &[u8]) -> Result<QueryResult, CqlError> {
         return Ok(QueryResult {
             rows: vec![],
             column_names: vec![],
+            column_types: Vec::new(),
             paging_state: None,
         });
     }
@@ -520,6 +529,7 @@ fn parse_rows(mut cursor: &[u8]) -> Result<QueryResult, CqlError> {
 
     // Read column specs.
     let mut column_names = Vec::with_capacity(col_count);
+    let mut column_types = Vec::with_capacity(col_count);
     for _ in 0..col_count {
         if !has_global_table_spec {
             // Per-column keyspace + table names.
@@ -530,6 +540,10 @@ fn parse_rows(mut cursor: &[u8]) -> Result<QueryResult, CqlError> {
         let name = read_short_string(&mut cursor)?;
         column_names.push(name);
         // Type option: [short id] possibly followed by sub-types.
+        if cursor.len() < 2 {
+            return Err(CqlError::Protocol("truncated type option".into()));
+        }
+        column_types.push(u16::from_be_bytes([cursor[0], cursor[1]]));
         skip_type_option(&mut cursor)?;
     }
 
@@ -538,6 +552,7 @@ fn parse_rows(mut cursor: &[u8]) -> Result<QueryResult, CqlError> {
         return Ok(QueryResult {
             rows: vec![],
             column_names,
+            column_types,
             paging_state,
         });
     }
@@ -569,6 +584,7 @@ fn parse_rows(mut cursor: &[u8]) -> Result<QueryResult, CqlError> {
     Ok(QueryResult {
         rows,
         column_names,
+        column_types,
         paging_state,
     })
 }
@@ -680,6 +696,7 @@ mod tests {
         let result = QueryResult {
             rows: vec![],
             column_names: vec!["id".to_string()],
+            column_types: Vec::new(),
             paging_state: None,
         };
         assert!(result.rows.is_empty());

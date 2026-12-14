@@ -2689,6 +2689,7 @@ mod tests {
         let int = |n: i32| Some(n.to_be_bytes().to_vec());
         // Rows deliberately out of position order; regular column included.
         let res = QueryResult {
+            column_types: Vec::new(),
             column_names: vec!["column_name".into(), "kind".into(), "position".into()],
             rows: vec![
                 ResultRow {
@@ -2719,6 +2720,7 @@ mod tests {
     fn parse_layout_from_result_errors_without_partition_key() {
         use ferrosa_cql::client::{QueryResult, ResultRow};
         let res = QueryResult {
+            column_types: Vec::new(),
             column_names: vec!["column_name".into(), "kind".into(), "position".into()],
             rows: vec![ResultRow {
                 columns: vec![
