@@ -5013,10 +5013,9 @@ pub async fn route(
     // operation tag -- formatting the full substituted AST would allocate and
     // copy bound values on the hot path.
     let _guard = if state.query_tracker.enabled() {
-        let query_desc = statement_query_label(&stmt, opcode);
         let keyspace = ctx.current_keyspace.as_deref().unwrap_or("");
         state.query_tracker.begin_guarded(
-            &query_desc,
+            format_args!("{}", StatementLabel(&stmt, opcode)),
             keyspace,
             &ctx.client_address,
             &ctx.auth.role,
@@ -5377,40 +5376,71 @@ async fn route_schema_statement(
     }
 }
 
-fn statement_query_label(stmt: &Statement, opcode: CqlOpcode) -> String {
-    match stmt {
-        Statement::Select(s) => {
-            format!("SELECT {}.{}", s.keyspace.as_deref().unwrap_or(""), s.table)
+/// The `system_observability.active_queries` label of a routed statement: a
+/// compact operation tag such as `INSERT ks.t`. Formatted straight into the
+/// tracker's reused slot, so a tracked statement builds no `String` for it.
+struct StatementLabel<'a>(&'a Statement, CqlOpcode);
+
+impl std::fmt::Display for StatementLabel<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let StatementLabel(stmt, opcode) = self;
+        match stmt {
+            Statement::Select(s) => {
+                write!(
+                    f,
+                    "SELECT {}.{}",
+                    s.keyspace.as_deref().unwrap_or(""),
+                    s.table
+                )
+            }
+            Statement::Insert(s) => {
+                write!(
+                    f,
+                    "INSERT {}.{}",
+                    s.keyspace.as_deref().unwrap_or(""),
+                    s.table
+                )
+            }
+            Statement::Update(s) => {
+                write!(
+                    f,
+                    "UPDATE {}.{}",
+                    s.keyspace.as_deref().unwrap_or(""),
+                    s.table
+                )
+            }
+            Statement::Delete(s) => {
+                write!(
+                    f,
+                    "DELETE {}.{}",
+                    s.keyspace.as_deref().unwrap_or(""),
+                    s.table
+                )
+            }
+            Statement::Batch(b) => write!(f, "BATCH {}", b.statements.len()),
+            Statement::CreateKeyspace(s) => write!(f, "CREATE KEYSPACE {}", s.name),
+            Statement::AlterKeyspace(s) => write!(f, "ALTER KEYSPACE {}", s.name),
+            Statement::DropKeyspace(s) => write!(f, "DROP KEYSPACE {}", s.name),
+            Statement::CreateTable(s) => write!(
+                f,
+                "CREATE TABLE {}.{}",
+                s.keyspace.as_deref().unwrap_or(""),
+                s.name
+            ),
+            Statement::AlterTable(s) => write!(
+                f,
+                "ALTER TABLE {}.{}",
+                s.keyspace.as_deref().unwrap_or(""),
+                s.table
+            ),
+            Statement::DropTable(s) => write!(
+                f,
+                "DROP TABLE {}.{}",
+                s.keyspace.as_deref().unwrap_or(""),
+                s.table
+            ),
+            _ => write!(f, "{:?}", opcode),
         }
-        Statement::Insert(s) => {
-            format!("INSERT {}.{}", s.keyspace.as_deref().unwrap_or(""), s.table)
-        }
-        Statement::Update(s) => {
-            format!("UPDATE {}.{}", s.keyspace.as_deref().unwrap_or(""), s.table)
-        }
-        Statement::Delete(s) => {
-            format!("DELETE {}.{}", s.keyspace.as_deref().unwrap_or(""), s.table)
-        }
-        Statement::Batch(b) => format!("BATCH {}", b.statements.len()),
-        Statement::CreateKeyspace(s) => format!("CREATE KEYSPACE {}", s.name),
-        Statement::AlterKeyspace(s) => format!("ALTER KEYSPACE {}", s.name),
-        Statement::DropKeyspace(s) => format!("DROP KEYSPACE {}", s.name),
-        Statement::CreateTable(s) => format!(
-            "CREATE TABLE {}.{}",
-            s.keyspace.as_deref().unwrap_or(""),
-            s.name
-        ),
-        Statement::AlterTable(s) => format!(
-            "ALTER TABLE {}.{}",
-            s.keyspace.as_deref().unwrap_or(""),
-            s.table
-        ),
-        Statement::DropTable(s) => format!(
-            "DROP TABLE {}.{}",
-            s.keyspace.as_deref().unwrap_or(""),
-            s.table
-        ),
-        _ => format!("{:?}", opcode),
     }
 }
 
@@ -6681,10 +6711,9 @@ async fn route_prepared_select_fast_inner(
 
     let opcode = CqlOpcode::Select;
     let _guard = if state.query_tracker.enabled() {
-        let query_desc = format!("SELECT {}.{}", s.keyspace.as_deref().unwrap_or(""), s.table);
         let keyspace = ctx.current_keyspace.as_deref().unwrap_or("");
         state.query_tracker.begin_guarded(
-            &query_desc,
+            format_args!("SELECT {}.{}", s.keyspace.as_deref().unwrap_or(""), s.table),
             keyspace,
             &ctx.client_address,
             &ctx.auth.role,
@@ -6702,35 +6731,38 @@ async fn route_prepared_select_fast_inner(
 
         // Reuse only schema-derived mappings. Visibility, authorization, bound
         // values, and the partition itself are still evaluated for every request.
-        let layout = prepared_id
+        // Types and mappings come from the layout, resolved once per prepared
+        // statement and schema version: an EXECUTE parses no type name.
+        let layout = match prepared_id
             .and_then(|id| state.prepared_cache.select_layout(id, &snap, ks, &s.table))
-            .unwrap_or_else(|| {
-                let layout = Arc::new(crate::prepared::SelectStorageLayout::new(&snap, table_meta));
+        {
+            Some(layout) => layout,
+            None => {
+                let layout = Arc::new(build_select_layout(
+                    &snap,
+                    table_meta,
+                    s,
+                    ks,
+                    &state.schema,
+                )?);
                 if let Some(id) = prepared_id {
                     state
                         .prepared_cache
                         .cache_select_layout(*id, Arc::clone(&layout));
                 }
                 layout
-            });
+            }
+        };
 
         let mut bind_idx = 0usize;
         let mut pk_values_by_position: Vec<(i32, CqlValue)> =
             Vec::with_capacity(table_meta.partition_key.len());
-        for wc in &s.where_clauses {
-            let col_meta = table_meta
-                .columns
-                .get(&wc.column)
-                .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", wc.column)))?;
+        for (wc, (position, cql_type)) in s.where_clauses.iter().zip(&layout.where_keys) {
             let term =
                 take_prepared_term(&wc.value, bound_terms, &mut bind_idx).ok_or_else(|| {
                     CqlError::Invalid("unsupported prepared SELECT bind shape".into())
                 })?;
-            let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
-            pk_values_by_position.push((
-                col_meta.position,
-                bridge::term_into_cql_value(term, &cql_type)?,
-            ));
+            pk_values_by_position.push((*position, bridge::term_into_cql_value(term, cql_type)?));
         }
         let limit =
             prepared_select_limit(&s.limit, bound_terms, &mut bind_idx).ok_or_else(|| {
@@ -6749,12 +6781,7 @@ async fn route_prepared_select_fast_inner(
             .into_iter()
             .map(|(_, value)| value)
             .collect();
-        let pk_types: Vec<CqlType> = table_meta
-            .partition_key
-            .iter()
-            .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, &state.schema))
-            .collect::<Result<Vec<_>, _>>()?;
-        let decorated_key = bridge::build_decorated_key_owned(pk_values, &pk_types)?;
+        let decorated_key = bridge::build_decorated_key_owned(pk_values, &layout.pk_types)?;
         let table_id = TableId::new(&table_meta.keyspace, &table_meta.name);
         let read_strategy = keyspace_strategy(&state.schema, ks);
         let row_limit = limit.unwrap_or(0).max(0) as usize;
@@ -6776,10 +6803,10 @@ async fn route_prepared_select_fast_inner(
             &s.table,
             crate::virtual_tables::table_access::TableReadKind::Point,
         );
-        let (col_names, col_types) = build_column_info(table_meta, &s.columns, ks, &state.schema)?;
+        let (col_names, col_types) = (&layout.result_names, &layout.result_types);
         if matches!(s.columns.as_slice(), [SelectColumn::Star]) {
             let body =
-                result::encode_rows_raw_with_writer(&col_names, &col_types, ks, &s.table, |emit| {
+                result::encode_rows_raw_with_writer(col_names, col_types, ks, &s.table, |emit| {
                     if let Some(partition) = partition.as_ref() {
                         let pk_indices = &layout.pk_indices;
                         let ck_indices = &layout.ck_indices;
@@ -6804,36 +6831,18 @@ async fn route_prepared_select_fast_inner(
         // Function calls (`writetime`, `ttl`, `count`, …) and assembled
         // (collection/UDT/vector) columns are projection barriers — those queries
         // fall through to the decoding path below rather than mix encodings.
-        if let Some(partition) = partition.as_ref() {
+        if let (Some(partition), Some(projected)) =
+            (partition.as_ref(), layout.raw_projection.as_ref())
+        {
             let full_names = &layout.full_names;
-            let projection = bridge::column_projection(full_names, &col_names);
-            let mut projected: Vec<usize> = Vec::with_capacity(projection.len());
-            let mut all_raw = true;
-            for slot in &projection {
-                let Some(idx) = *slot else {
-                    all_raw = false;
-                    break;
-                };
-                let Some((_, col)) = table_meta.columns.get_index(idx) else {
-                    all_raw = false;
-                    break;
-                };
-                let ty = resolve_col_type(&col.column_type, ks, &state.schema)?;
-                if !bridge::projected_column_raw_encodable(&ty) {
-                    all_raw = false;
-                    break;
-                }
-                projected.push(idx);
-            }
-
-            if all_raw {
+            {
                 let take = limit.unwrap_or(i32::MAX).max(0) as usize;
                 let pk_indices = &layout.pk_indices;
                 let ck_indices = &layout.ck_indices;
                 let storage_to_table = &layout.storage_to_table;
                 let body = result::encode_rows_raw_with_writer(
-                    &col_names,
-                    &col_types,
+                    col_names,
+                    col_types,
                     ks,
                     &s.table,
                     |emit| {
@@ -6844,7 +6853,7 @@ async fn route_prepared_select_fast_inner(
                             pk_indices,
                             ck_indices,
                             storage_to_table,
-                            &projected,
+                            projected,
                             |row| {
                                 if emitted < take {
                                     emitted += 1;
@@ -6862,10 +6871,10 @@ async fn route_prepared_select_fast_inner(
 
         let rows = if let Some(partition) = partition {
             let all_col_names = &layout.full_names;
-            let all_col_types: Vec<CqlType> = table_meta
-                .columns
-                .values()
-                .map(|c| resolve_col_type(&c.column_type, ks, &state.schema))
+            let all_col_types: Vec<CqlType> = (0..layout.column_types.len())
+                .map(|idx| {
+                    layout_column_type(&layout.column_types, table_meta, idx, ks, &state.schema)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let pk_indices = &layout.pk_indices;
             let ck_indices = &layout.ck_indices;
@@ -6878,7 +6887,7 @@ async fn route_prepared_select_fast_inner(
                 ck_indices,
                 storage_to_table,
             )?;
-            let selected = select_columns(&rows, all_col_names, &col_names);
+            let selected = select_columns(&rows, all_col_names, col_names);
             if let Some(limit) = limit {
                 selected.into_iter().take(limit.max(0) as usize).collect()
             } else {
@@ -6890,8 +6899,8 @@ async fn route_prepared_select_fast_inner(
 
         Ok(RouteResult::Result(
             SelectRawResult {
-                column_names: col_names,
-                column_types: col_types,
+                column_names: col_names.clone(),
+                column_types: col_types.clone(),
                 rows,
                 keyspace: ks.to_string(),
                 table: s.table.clone(),
@@ -10471,17 +10480,22 @@ pub async fn route_prepared_insert_fast(
     s: &InsertStatement,
     bound_terms: &[Term],
 ) -> Option<Result<RouteResult, CqlError>> {
-    route_prepared_insert_fast_taking(state, ctx, s, &mut bound_terms.to_vec()).await
+    route_prepared_insert_fast_taking(state, ctx, s, &mut bound_terms.to_vec(), None).await
 }
 
 /// [`route_prepared_insert_fast`] that takes its bind values instead of
 /// copying them: the EXECUTE handler's entry point. A `None` return leaves
 /// `bound_terms` untouched for the general path.
+///
+/// With a `prepared_id`, the statement's schema-derived insert layout
+/// (column kinds, key positions, storage indices and types) is cached under
+/// it, so an EXECUTE resolves no type name.
 pub async fn route_prepared_insert_fast_taking(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &InsertStatement,
     bound_terms: &mut [Term],
+    prepared_id: Option<&[u8; 16]>,
 ) -> Option<Result<RouteResult, CqlError>> {
     if let Some(error) = replica_write_error(state) {
         return Some(Err(error));
@@ -10513,10 +10527,9 @@ pub async fn route_prepared_insert_fast_taking(
 
     let opcode = CqlOpcode::Insert;
     let _guard = if state.query_tracker.enabled() {
-        let query_desc = format!("INSERT {}.{}", s.keyspace.as_deref().unwrap_or(""), s.table);
         let keyspace = ctx.current_keyspace.as_deref().unwrap_or("");
         state.query_tracker.begin_guarded(
-            &query_desc,
+            format_args!("INSERT {}.{}", s.keyspace.as_deref().unwrap_or(""), s.table),
             keyspace,
             &ctx.client_address,
             &ctx.auth.role,
@@ -10547,41 +10560,58 @@ pub async fn route_prepared_insert_fast_taking(
         // Whole-value collection literals are held here and expanded once the
         // timestamp and TTL binds are known (they are consumed after the column
         // binds, so the paths cannot be minted inside this loop). D-15.
-        let mut pending_collections: Vec<(u16, CqlType, CqlValue)> = Vec::new();
+        let mut pending_collections: Vec<(u16, &CqlType, CqlValue)> = Vec::new();
         let mut bind_idx = 0usize;
 
-        for (i, col_name) in s.columns.iter().enumerate() {
+        // Kinds, positions, storage indices and types come from the layout,
+        // resolved once per prepared statement and schema version.
+        let layout = match prepared_id
+            .and_then(|id| state.prepared_cache.insert_layout(id, &snap, ks, &s.table))
+        {
+            Some(layout) => layout,
+            None => {
+                let layout = Arc::new(build_insert_layout(
+                    &snap,
+                    table_meta,
+                    s,
+                    ks,
+                    &state.schema,
+                )?);
+                if let Some(id) = prepared_id {
+                    state
+                        .prepared_cache
+                        .cache_insert_layout(*id, Arc::clone(&layout));
+                }
+                layout
+            }
+        };
+
+        for (value_term, col) in s.values.iter().zip(&layout.columns) {
             let term =
-                take_prepared_term(&s.values[i], bound_terms, &mut bind_idx).ok_or_else(|| {
+                take_prepared_term(value_term, bound_terms, &mut bind_idx).ok_or_else(|| {
                     CqlError::Invalid("unsupported prepared INSERT bind shape".into())
                 })?;
-            let col_meta = table_meta
-                .columns
-                .get(col_name)
-                .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", col_name)))?;
-            let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
-            let value = bridge::term_into_cql_value(term, &cql_type)?;
+            let value = bridge::term_into_cql_value(term, &col.cql_type)?;
 
-            match col_meta.kind {
-                ColumnKind::PartitionKey => pk_vals.push((col_meta.position, value)),
-                ColumnKind::Clustering => ck_vals.push((col_meta.position, value)),
-                ColumnKind::Regular | ColumnKind::Static => {
-                    let col_idx = table_meta.storage_column_index(col_name).ok_or_else(|| {
-                        CqlError::Invalid(format!(
-                            "column '{}' not found in storage schema",
-                            col_name
-                        ))
-                    })?;
-                    if storage_column_is_multicell(table_meta, col_name)
+            match (col.kind, col.storage_index) {
+                (ColumnKind::PartitionKey, _) => pk_vals.push((col.position, value)),
+                (ColumnKind::Clustering, _) => ck_vals.push((col.position, value)),
+                (ColumnKind::Regular | ColumnKind::Static, Some(col_idx)) => {
+                    if col.multicell
                         && matches!(
                             value,
                             CqlValue::List(_) | CqlValue::Set(_) | CqlValue::Map(_)
                         )
                     {
-                        pending_collections.push((col_idx, cql_type, value));
+                        pending_collections.push((col_idx, &col.cql_type, value));
                     } else {
                         regular_cells.push((col_idx, value));
                     }
+                }
+                (ColumnKind::Regular | ColumnKind::Static, None) => {
+                    return Err(CqlError::ServerError(
+                        "internal: prepared INSERT layout lacks a storage index".into(),
+                    ));
                 }
             }
         }
@@ -10617,7 +10647,7 @@ pub async fn route_prepared_insert_fast_taking(
         // whole-value collection literals into per-element cells (D-15).
         let mut collection_cells: Vec<(u16, ferrosa_common::CellValue)> = Vec::new();
         for (col_idx, cql_type, value) in pending_collections {
-            if let Some(cells) = collection_insert_cells(true, &cql_type, &value, timestamp, ttl)? {
+            if let Some(cells) = collection_insert_cells(true, cql_type, &value, timestamp, ttl)? {
                 collection_cells.extend(cells.into_iter().map(|cell| (col_idx, cell)));
             }
         }
@@ -10626,13 +10656,8 @@ pub async fn route_prepared_insert_fast_taking(
         ck_vals.sort_by_key(|(pos, _)| *pos);
         let pk_values: Vec<CqlValue> = pk_vals.into_iter().map(|(_, v)| v).collect();
         let ck_values: Vec<CqlValue> = ck_vals.into_iter().map(|(_, v)| v).collect();
-        let pk_types: Vec<CqlType> = table_meta
-            .partition_key
-            .iter()
-            .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, &state.schema))
-            .collect::<Result<Vec<_>, _>>()?;
 
-        let decorated_key = bridge::build_decorated_key_owned(pk_values, &pk_types)?;
+        let decorated_key = bridge::build_decorated_key_owned(pk_values, &layout.pk_types)?;
         let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
         if !collection_cells.is_empty() {
             row.cells.extend(collection_cells);
@@ -10664,6 +10689,51 @@ pub async fn route_prepared_insert_fast_taking(
         state.cql_metrics.inc_error();
     }
     Some(result)
+}
+
+/// The prepared INSERT fast path's layout for `s`: each column's kind, key
+/// position, storage index and type, resolved from the schema here, once,
+/// rather than on every EXECUTE (t_8cac6a73). Fails with the error the
+/// per-request resolution reported (unknown column, unresolvable type, no
+/// storage column).
+fn build_insert_layout(
+    snap: &Arc<ferrosa_schema::SchemaSnapshot>,
+    table_meta: &TableMetadata,
+    s: &InsertStatement,
+    ks: &str,
+    schema: &Schema,
+) -> Result<crate::prepared::InsertLayout, CqlError> {
+    let mut columns = Vec::with_capacity(s.columns.len());
+    for col_name in &s.columns {
+        let col_meta = table_meta
+            .columns
+            .get(col_name)
+            .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", col_name)))?;
+        let cql_type = resolve_col_type(&col_meta.column_type, ks, schema)?;
+        let storage_index = match col_meta.kind {
+            ColumnKind::PartitionKey | ColumnKind::Clustering => None,
+            ColumnKind::Regular | ColumnKind::Static => {
+                Some(table_meta.storage_column_index(col_name).ok_or_else(|| {
+                    CqlError::Invalid(format!("column '{}' not found in storage schema", col_name))
+                })?)
+            }
+        };
+        columns.push(crate::prepared::InsertColumn {
+            kind: col_meta.kind,
+            position: col_meta.position,
+            storage_index,
+            multicell: storage_column_is_multicell(table_meta, col_name),
+            cql_type,
+        });
+    }
+    let pk_types = table_meta
+        .partition_key
+        .iter()
+        .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(crate::prepared::InsertLayout::new(
+        snap, table_meta, columns, pk_types,
+    ))
 }
 
 /// True when `column` uses the per-element **complex** cell layout on disk — a
@@ -15676,6 +15746,102 @@ fn keyspace_rf(schema: &Schema, ks: &str) -> usize {
 }
 
 /// Build column names and types for a SELECT result.
+/// Table column `idx`'s type from a layout's resolved `types`, or, where it
+/// did not resolve, the error resolving it gives.
+fn layout_column_type(
+    types: &[Option<CqlType>],
+    table_meta: &TableMetadata,
+    idx: usize,
+    ks: &str,
+    schema: &Schema,
+) -> Result<CqlType, CqlError> {
+    if let Some(Some(cql_type)) = types.get(idx) {
+        return Ok(cql_type.clone());
+    }
+    let (_, col) = table_meta
+        .columns
+        .get_index(idx)
+        .ok_or_else(|| CqlError::ServerError(format!("internal: no column at index {idx}")))?;
+    resolve_col_type(&col.column_type, ks, schema)
+}
+
+/// The prepared SELECT fast path's layout for `s`: the storage mappings plus
+/// every type the path reads, each resolved from its schema type name here,
+/// once, rather than on every EXECUTE (t_8cac6a73). Fails with the error the
+/// per-request resolution reported (unknown column, unresolvable type).
+fn build_select_layout(
+    snap: &Arc<ferrosa_schema::SchemaSnapshot>,
+    table_meta: &TableMetadata,
+    s: &SelectStatement,
+    ks: &str,
+    schema: &Schema,
+) -> Result<crate::prepared::SelectStorageLayout, CqlError> {
+    let mut layout = crate::prepared::SelectStorageLayout::new(snap, table_meta);
+    layout.column_types = table_meta
+        .columns
+        .values()
+        .map(|c| resolve_col_type(&c.column_type, ks, schema).ok())
+        .collect();
+    let typed = |idx: usize| layout_column_type(&layout.column_types, table_meta, idx, ks, schema);
+    let mut where_keys = Vec::with_capacity(s.where_clauses.len());
+    for wc in &s.where_clauses {
+        let (idx, _, col) = table_meta
+            .columns
+            .get_full(&wc.column)
+            .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", wc.column)))?;
+        where_keys.push((col.position, typed(idx)?));
+    }
+    let mut pk_types = Vec::with_capacity(table_meta.partition_key.len());
+    for name in &table_meta.partition_key {
+        let idx = table_meta.columns.get_index_of(name).ok_or_else(|| {
+            CqlError::ServerError(format!(
+                "internal: partition key column {name} not in table"
+            ))
+        })?;
+        pk_types.push(typed(idx)?);
+    }
+    let (result_names, result_types) = build_column_info(table_meta, &s.columns, ks, schema)?;
+    let raw_projection = if matches!(s.columns.as_slice(), [SelectColumn::Star]) {
+        None
+    } else {
+        raw_projection(&layout, table_meta, &result_names, ks, schema)?
+    };
+    layout.where_keys = where_keys;
+    layout.pk_types = pk_types;
+    layout.result_names = result_names;
+    layout.result_types = result_types;
+    layout.raw_projection = raw_projection;
+    Ok(layout)
+}
+
+/// Table column indices of `result_names` when every one is a plain stored
+/// column whose cell already is its wire encoding; `None` when any is not
+/// (a function call, an assembled collection/UDT/vector column).
+fn raw_projection(
+    layout: &crate::prepared::SelectStorageLayout,
+    table_meta: &TableMetadata,
+    result_names: &[String],
+    ks: &str,
+    schema: &Schema,
+) -> Result<Option<Vec<usize>>, CqlError> {
+    let projection = bridge::column_projection(&layout.full_names, result_names);
+    let mut projected = Vec::with_capacity(projection.len());
+    for slot in projection {
+        let Some(idx) = slot else {
+            return Ok(None);
+        };
+        if idx >= table_meta.columns.len() {
+            return Ok(None);
+        }
+        let ty = layout_column_type(&layout.column_types, table_meta, idx, ks, schema)?;
+        if !bridge::projected_column_raw_encodable(&ty) {
+            return Ok(None);
+        }
+        projected.push(idx);
+    }
+    Ok(Some(projected))
+}
+
 fn build_column_info(
     table_meta: &TableMetadata,
     select_columns: &[SelectColumn],

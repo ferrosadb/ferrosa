@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-cql
 status: implemented
-last_updated: 2026-10-03
+last_updated: 2026-12-14
 executive_summary: >
   The CQL native-protocol (v3/v4/v5) server and the largest, most central crate in
   the workspace (~54k LoC). It owns the full client path — TCP accept, frame
@@ -71,7 +71,13 @@ decoded; the read buffer of one connection is at most `4 * F + 2 * READ_CHUNK`
 bytes, `F` being the largest frame the limits admit on the wire. Reading ahead
 admits nothing: a frame is decoded only when the connection polls for one.
 Hot paths are lock-free: schema reads via `ArcSwap::load()`, prepared-statement
-lookups via `moka` (W-TinyLFU), storage via `Arc<StorageEngine>`. `SharedState`
+lookups via `moka` (W-TinyLFU, `ahash`-keyed), storage via `Arc<StorageEngine>`.
+A prepared SELECT or INSERT reads its column types, key positions and result
+metadata from a per-statement layout cached beside the plan, so EXECUTE parses
+no schema type name. `active_queries` registration takes an uncontended mutex
+on the calling thread's own shard and reuses a slot's buffers, allocating
+nothing per statement. On a v5 LZ4 connection segments are compressed into the
+write buffer and decompressed into a reused body buffer. `SharedState`
 holds the shared engine state (`Arc<SessionCore>` via `Deref`) plus the trackers,
 metrics, event broadcast channel, and prepared cache. A per-connection in-flight
 semaphore (default 128, positive values required) pauses socket decoding at
