@@ -82,10 +82,19 @@ open work lives in specs and the items below.
   partition read probed the reserved table-tombstone key in each memtable, a
   full skiplist search (0.3% of node CPU in the lab profile). The skiplist
   memtable now answers it from a flag until a truncate writes the key.
-  Open: a write to a key new to the memtable still searches twice (`get` miss,
-  then `get_or_insert_with`), because the insert needs an owned key and
-  `StorageEngine::write_row` passes a borrowed one. Passing the owned key down
-  removes one search per new-key write.
+  A write to a key new to the memtable searched twice (`get` miss, then
+  `get_or_insert_with`). Done 2026-12-14 (t_29273513): `put` calls
+  `get_or_insert_with` once; the owned key it needs is a reference-count bump
+  since keys share their bytes (t_7a1e2cc3).
+
+- **Skiplist walk cost per write (open, needs a design decision).** After the
+  one-walk change a write to an existing partition still costs about 1 us at
+  200k partitions against about 0.18 us when the partition is cache-resident
+  (`benches/memtable_put.rs`, shapes `existing` and `hot`): the cost is cache
+  misses along the skiplist walk and into the partition, not retries or
+  contention. Lowering it needs a different index shape (a hash index beside
+  the skiplist for point writes and reads, token-range shards, or the B-tree
+  memtable as default). Not started.
 
 - **Narrow-partition fragment allocation.** `RangeMerger` grows the output row
   vector on demand rather than reserving the full fragment bound per partition.

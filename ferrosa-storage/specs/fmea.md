@@ -354,6 +354,21 @@ sees it clear is ordered before that write. Detection:
 `the_table_tombstone_probe_does_not_search_a_memtable_without_one` (counts
 searches; red when the short-circuit is removed).
 
+Skiplist memtable write walk (2026-12-14, t_29273513): `SkipListMemtable::put`
+takes its index entry with one `get_or_insert_with` instead of a `get` that
+missed followed by `get_or_insert_with`, so a write that creates a partition
+walks the skiplist once, not twice. Failure modes: (1) a concurrent first insert
+of the same key creates two partitions or counts the partition twice:
+`get_or_insert_with` links at most one node per key and runs its closure only
+for the winner, which is the only place `created` is set; covered by
+`concurrent_puts_no_data_loss` and the accounting tests. (2) The owned key the
+insert needs adds an allocation per write: a key clone shares its bytes, and
+`tests/memtable_write_alloc_bound.rs` still passes. Detection:
+`memtable::skiplist::tests::a_put_walks_the_skiplist_once` counts searches per
+put (red at (2, 1) with the `get`-first path restored). The epoch-pin retry loop
+(`try_pin_loop`) cannot spin in this memtable: it retries only when a node is
+being removed, and the memtable never removes entries.
+
 ## Seeded maintenance dispersion
 
 Server startup attaches a host-ID-derived immutable policy after new/replay/

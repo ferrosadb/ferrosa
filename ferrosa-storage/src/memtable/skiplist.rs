@@ -144,37 +144,30 @@ impl Memtable for SkipListMemtable {
         self.min_ts
             .fetch_min(super::row_min_timestamp(&row), Ordering::SeqCst);
 
-        // Take the index entry. A write to a partition already in the table
-        // looks the key up BY REFERENCE: `SkipMap`'s insert path needs an owned
-        // key, so calling `get_or_insert_with` unconditionally would clone the
-        // key, and `DecoratedKey`'s clone is a heap allocation (its key bytes
-        // are a `Vec`). That was the last allocation on the hot path. Only the
-        // first write to a key pays for the owned key the insert requires;
-        // `get_or_insert_with` still resolves a concurrent first-insert race
-        // atomically (its closure runs at most once per key). No side effects in
-        // the closure.
         // Raise the table-tombstone flag before the key can become visible, so
         // a reader that sees the entry has also seen the flag (see `get`).
         if crate::table_tombstone::is_table_tombstone_key(key) {
             self.table_tombstone_written.store(true, Ordering::Release);
         }
+        // Take the index entry in ONE walk: `get_or_insert_with` finds the
+        // partition or links a new one at the position its search found, and
+        // resolves a concurrent first-insert race atomically (its closure runs
+        // at most once per key, and only for the winner). A separate `get`
+        // first made every write that created a partition walk twice
+        // (t_29273513). The owned key it needs is a reference-count bump: a
+        // key's bytes are shared, never copied (t_7a1e2cc3). The closure has no
+        // side effect beyond `created`, which only the winning insert sets.
         self.note_search();
         let mut created = false;
-        let entry = match self.map.get(key) {
-            Some(existing) => existing,
-            None => {
-                self.note_search();
-                self.map.get_or_insert_with(key.clone(), || {
-                    created = true;
-                    RwLock::new(Arc::new(Partition {
-                        key: key.clone(),
-                        deletion: DeletionTime::LIVE,
-                        static_row: None,
-                        rows: vec![],
-                    }))
-                })
-            }
-        };
+        let entry = self.map.get_or_insert_with(key.clone(), || {
+            created = true;
+            RwLock::new(Arc::new(Partition {
+                key: key.clone(),
+                deletion: DeletionTime::LIVE,
+                static_row: None,
+                rows: vec![],
+            }))
+        });
 
         // Merge the row IN PLACE under the per-partition write lock. `Arc::make_mut`
         // reuses the partition's buffer when this memtable holds the only `Arc`
@@ -524,6 +517,49 @@ mod tests {
         let before = mem.searches.load(Ordering::Relaxed);
         assert!(mem.get(&make_key("k7")).unwrap().is_some());
         assert_eq!(mem.searches.load(Ordering::Relaxed) - before, 1);
+    }
+
+    /// t_29273513: a write walks the skiplist once, whether it lands on an
+    /// existing partition or creates one. The lab profile of 2026-12-14 put the
+    /// skiplist walk (`try_pin_loop`, `insert_internal`) at 3.3% of node CPU under
+    /// `put`; a write that created a partition paid a lookup that missed and then
+    /// a second walk to insert.
+    #[test]
+    fn a_put_walks_the_skiplist_once() {
+        let mem = SkipListMemtable::new();
+        let schema = test_schema();
+        for i in 0..1000 {
+            mem.put(
+                &make_key(&format!("k{i}")),
+                Arc::new(make_row(0, b"v", 1)),
+                &schema,
+            )
+            .unwrap();
+        }
+
+        let before = mem.searches.load(Ordering::Relaxed);
+        mem.put(&make_key("new"), Arc::new(make_row(0, b"v", 2)), &schema)
+            .unwrap();
+        let created = mem.searches.load(Ordering::Relaxed) - before;
+
+        let before = mem.searches.load(Ordering::Relaxed);
+        mem.put(&make_key("k7"), Arc::new(make_row(0, b"w", 2)), &schema)
+            .unwrap();
+        let existing = mem.searches.load(Ordering::Relaxed) - before;
+
+        assert_eq!(
+            (created, existing),
+            (1, 1),
+            "skiplist walks per put (creating a partition, existing partition): \
+             ({created}, {existing}); each write must walk once"
+        );
+        // Both writes landed.
+        assert_eq!(mem.partition_count(), 1001);
+        let k7 = mem.get(&make_key("k7")).unwrap().unwrap();
+        assert_eq!(
+            k7.rows[0].cells[0].1.value.as_deref(),
+            Some(b"w".as_slice())
+        );
     }
 
     /// Once a truncate writes the table tombstone, the probe finds it, in this
