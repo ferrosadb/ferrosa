@@ -72,8 +72,11 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   `SkipListMemtable::get` answers the per-read table-tombstone probe from a
   flag, without a skiplist search, until a truncate writes the reserved key
   into that memtable. `SkipListMemtable::put` walks the skiplist once per
-  write, new partition or existing (`get_or_insert_with`, t_29273513);
-  `benches/memtable_put.rs` measures put cost at 1, 2 and 4 writer threads.
+  write that creates a partition (`get_or_insert_with`, t_29273513); a
+  token-keyed hash index beside the skiplist (`memtable/point_index.rs`,
+  t_dc47a388) answers point puts and gets on existing partitions, and gets of
+  absent keys, without a walk. `benches/memtable_put.rs` measures put, point
+  get, scan and bytes per partition at 1, 2 and 4 threads.
   Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
   size accounting comes from the rows the merge touched, never a walk of the
   whole partition, so a write costs the same at any partition size

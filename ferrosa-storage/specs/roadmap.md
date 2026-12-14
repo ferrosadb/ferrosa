@@ -94,7 +94,14 @@ open work lives in specs and the items below.
   misses along the skiplist walk and into the partition, not retries or
   contention. Lowering it needs a different index shape (a hash index beside
   the skiplist for point writes and reads, token-range shards, or the B-tree
-  memtable as default). Not started.
+  memtable as default). Prototyped 2026-12-14 (t_dc47a388, branch
+  `perf/memtable-hash-index`, not merged): a token-keyed sharded hash index
+  beside the skiplist sharing an `Arc` slot with each node. Medians of three
+  interleaved runs: existing-partition writes -30 to -42%, hot -11 to -49%,
+  point get hits -45 to -57%, get misses -75 to -91%; but new-partition writes
+  +19 to +60%, full scans +42 to +51% (the slot is one more dependent load per
+  partition), and 554 -> 611 bytes per one-cell partition. Held back on the
+  new-partition and scan regressions; the decision is open.
 
 - **Narrow-partition fragment allocation.** `RangeMerger` grows the output row
   vector on demand rather than reserving the full fragment bound per partition.

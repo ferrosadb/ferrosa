@@ -364,10 +364,32 @@ for the winner, which is the only place `created` is set; covered by
 `concurrent_puts_no_data_loss` and the accounting tests. (2) The owned key the
 insert needs adds an allocation per write: a key clone shares its bytes, and
 `tests/memtable_write_alloc_bound.rs` still passes. Detection:
-`memtable::skiplist::tests::a_put_walks_the_skiplist_once` counts searches per
-put (red at (2, 1) with the `get`-first path restored). The epoch-pin retry loop
-(`try_pin_loop`) cannot spin in this memtable: it retries only when a node is
-being removed, and the memtable never removes entries.
+`memtable::skiplist::tests::a_put_that_creates_a_partition_walks_the_skiplist_once`
+counts searches per put (red at (2, 1) with the `get`-first path restored). The
+epoch-pin retry loop (`try_pin_loop`) cannot spin in this memtable: it retries
+only when a node is being removed, and the memtable never removes entries.
+
+Skiplist memtable point index (2026-12-14, t_dc47a388, prototype branch
+`perf/memtable-hash-index`): a token-keyed sharded hash index
+(`memtable/point_index.rs`) maps each partition to the `Arc` slot its skiplist
+node holds, so a point `put` or `get` on an existing partition, and a `get` of
+an absent key, never walks the skiplist. Failure modes: (1) a point read misses
+a partition whose put returned, because a second writer reached the node before
+its creator published it: every writer that came through the skiplist
+publishes before merging (I-H2); detection
+`a_writer_that_finds_an_unpublished_partition_publishes_it` (red when only the
+creator publishes). (2) Two handles for one key: only the skiplist node's slot
+is ever published and an entry is never replaced (I-H3); detection
+`racing_creators_and_point_reads_never_lose_or_split_a_partition` (red when a
+copy is published). (3) Two keys with one token read each other's partition:
+the entry carries the key and a mismatch falls back to the skiplist; detection
+`keys_sharing_a_token_are_both_found` and the proptest
+`point_index_agrees_with_the_skiplist_only_memtable` (red when a token match is
+taken as a hit). (4) The index's table is not charged, so flush triggers late:
+`PointIndex::publish` returns the exact table growth; detection
+`tests/memtable_accounting_tracks_resident_bytes.rs` (red when it is dropped).
+(5) Hash flooding by chosen keys: the token is mixed with a random per-index
+seed before it reaches the table.
 
 ## Seeded maintenance dispersion
 
