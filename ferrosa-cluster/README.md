@@ -617,7 +617,18 @@ build; the codec's own cost is its delta against `none`.
   participant sets instead of replicating every key to every connected peer.
 - `coordinator/write.rs` — replica fan-out with `cl.block_for(rf)` ack threshold,
   NTS / `LOCAL_QUORUM` / `EACH_QUORUM` per-DC variants, hinted handoff for failed
-  replicas, post-quorum hint drain, lazy mutation encoding.
+  replicas, post-quorum straggler hints, lazy mutation encoding.
+- `coordinator/post_quorum_drainer.rs` — long-lived drainer shards (one per
+  core, at most 16) that poll the replica writes still pending after a write's
+  client was answered, and hint the ones that fail. A write spawns no task for
+  them (t_893c8af8). Shard queues share the `post_quorum_drain_limit` budget;
+  a full or ended queue falls back to a task for that write, counted in
+  `ferrosa_coordinator_post_quorum_drainer_overflow_total` with WARN/INFO
+  edges. A panic in a drain job is caught, counted in
+  `ferrosa_coordinator_replica_write_lost_total`, and the shard keeps running.
+  A coordinator future dropped with replica writes pending hands them to the
+  drainer too, so their failures are hinted. Bench:
+  `cargo bench -p ferrosa-cluster --bench post_quorum_fanout`.
 - `coordinator/read.rs` — two-phase digest reads over the purged view (CL-80),
   inline read repair on digest mismatch (fail-loud `ReadTimeout` rather than serve
   stale) that sends each target only what it cannot drop itself, judged by the

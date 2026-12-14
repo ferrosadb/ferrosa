@@ -440,3 +440,98 @@ async fn simple_straggler_ack_after_quorum_holds_drain_permit_and_is_not_hinted(
 async fn nts_straggler_ack_after_quorum_holds_drain_permit_and_is_not_hinted() {
     straggler_ack_after_quorum_holds_drain_permit_and_is_not_hinted(EntryPoint::Nts).await;
 }
+
+/// Tasks alive on the coordinator's runtime above the idle baseline while one
+/// gated request to the slow replica is outstanding: first for a bare
+/// `PeerManager::send` in one spawned task (the reference: that task plus
+/// whatever the net layer keeps per in-flight request), then for a write
+/// whose straggler is that replica. Returns `(reference, write)`.
+///
+/// The baseline is taken after a warm-up write that itself left a straggler,
+/// so long-lived machinery (lanes, the post-quorum drainer) already exists.
+fn tasks_per_outstanding_straggler(entry: EntryPoint) -> (usize, usize) {
+    let server_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let client_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    // Servers (and their per-request handler tasks) live on their own runtime
+    // so only coordinator-side tasks are counted.
+    let fx = server_rt.block_on(fixture(Reply::Ack, Duration::from_secs(10)));
+    let counts = client_rt.block_on(async {
+        let permits = fx.coordinator.write_semaphore.available_permits();
+        let drain = fx.coordinator.post_quorum_drain_limit;
+        fx.write(entry).await.expect("warm-up write");
+        fx.release_straggler();
+        fx.wait_for_permits(permits).await;
+        fx.wait_for_drain_permits(drain).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline = metrics.num_alive_tasks();
+
+        let pm = fx.coordinator.peer_manager.clone();
+        let slow_host = fx.slow_host;
+        let bare = tokio::spawn(async move {
+            pm.send(
+                slow_host,
+                Message::MutationForward(Bytes::from_static(b"x")),
+                ferrosa_net::codec::Lane::Data,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let reference = metrics.num_alive_tasks().saturating_sub(baseline);
+        fx.release_straggler();
+        let reply = bare.await.expect("bare send task");
+        assert!(
+            matches!(reply, Ok(Message::MutationAck(_))),
+            "bare send: {reply:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(metrics.num_alive_tasks(), baseline, "baseline restored");
+
+        fx.write(entry)
+            .await
+            .expect("local + fast replica make quorum");
+        // Let the local and fast-replica work finish; the straggler stays.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let write = metrics.num_alive_tasks().saturating_sub(baseline);
+
+        fx.release_straggler();
+        fx.wait_for_drain_permits(drain).await;
+        (reference, write)
+    });
+    server_rt.block_on(fx.shutdown());
+    counts
+}
+
+/// The reference counts one spawned task for the bare send; a write's
+/// replica sends are futures, not tasks, so an outstanding straggler should
+/// cost one task fewer than the reference: no task of its own.
+fn assert_no_task_per_write(entry: EntryPoint) {
+    let (reference, write) = tasks_per_outstanding_straggler(entry);
+    assert!(reference >= 1, "the bare send is a task: {reference}");
+    assert_eq!(
+        write,
+        reference - 1,
+        "{entry:?}: a write with one outstanding straggler keeps {write} task(s) alive; \
+         a bare spawned send keeps {reference}, one of which is the send's own task. \
+         Anything above {} is a task per write.",
+        reference - 1
+    );
+}
+
+#[test]
+fn simple_outstanding_straggler_costs_no_task_of_its_own() {
+    assert_no_task_per_write(EntryPoint::Simple);
+}
+
+#[test]
+fn nts_outstanding_straggler_costs_no_task_of_its_own() {
+    assert_no_task_per_write(EntryPoint::Nts);
+}

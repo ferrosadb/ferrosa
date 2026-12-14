@@ -24,6 +24,7 @@ use crate::error::ClusterError;
 use crate::pair::coordinator::encode_single_row_mutation;
 
 use super::metrics;
+use super::post_quorum_drainer::PostQuorumDrainer;
 use super::ClusterCoordinator;
 
 type ReplicaWriteTarget = (u64, Option<(uuid::Uuid, String)>, String);
@@ -46,13 +47,24 @@ type ReplicaWriteFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 ///   `JoinHandle`'s were; each write still logs and counts its own failure.
 /// - **A panic stays in its write.** [`isolate_panic`] turns a panic in one
 ///   replica's future into "no acknowledgment" for that replica.
-struct ReplicaFanOut<T: Send + 'static> {
+///
+/// A fan-out with remote replicas carries its [`StragglerHint`]: dropped with
+/// writes pending, it hands them to the post-quorum drainer, which hints the
+/// ones that fail, exactly as after a quorum (t_893c8af8).
+struct ReplicaFanOut<T: ReplicaOutcome> {
     pending: FuturesUnordered<ReplicaWriteFuture<T>>,
+    abandon: Option<StragglerHint>,
 }
 
-impl<T: Send + 'static> ReplicaFanOut<T> {
+impl<T: ReplicaOutcome> ReplicaFanOut<T> {
     fn is_empty(&self) -> bool {
         self.pending.is_empty()
+    }
+
+    /// Hint the writes still pending if this fan-out is dropped before
+    /// they finish.
+    fn hint_if_abandoned(&mut self, hint: StragglerHint) {
+        self.abandon = Some(hint);
     }
 
     /// The next write to finish, or `None` when none are left.
@@ -61,21 +73,31 @@ impl<T: Send + 'static> ReplicaFanOut<T> {
     }
 }
 
-impl<T: Send + 'static> FromIterator<ReplicaWriteFuture<T>> for ReplicaFanOut<T> {
+impl<T: ReplicaOutcome> FromIterator<ReplicaWriteFuture<T>> for ReplicaFanOut<T> {
     fn from_iter<I: IntoIterator<Item = ReplicaWriteFuture<T>>>(iter: I) -> Self {
         Self {
             pending: iter.into_iter().collect(),
+            abandon: None,
         }
     }
 }
 
-impl<T: Send + 'static> Drop for ReplicaFanOut<T> {
+impl<T: ReplicaOutcome> Drop for ReplicaFanOut<T> {
     fn drop(&mut self) {
         if self.pending.is_empty() {
             return;
         }
         let mut pending = std::mem::take(&mut self.pending);
         let abandoned = pending.len();
+        if let Some(hint) = self.abandon.take() {
+            tracing::debug!(
+                abandoned,
+                "coordinator dropped with replica writes pending; draining and hinting them"
+            );
+            let drainer = Arc::clone(&hint.drainer);
+            drainer.submit(Box::pin(drain_post_quorum(pending, hint)));
+            return;
+        }
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 tracing::debug!(
@@ -109,6 +131,7 @@ where
         match AssertUnwindSafe(write).catch_unwind().await {
             Ok(result) => result,
             Err(_panic) => {
+                metrics::inc_replica_write_lost();
                 tracing::error!(what, "replica write panicked; counted as not acknowledged");
                 on_panic
             }
@@ -329,6 +352,36 @@ enum ReplicaResult {
     },
 }
 
+/// What a fan-out member yields, reduced to the replica's result.
+trait ReplicaOutcome: Send + 'static {
+    fn replica_result(&self) -> &ReplicaResult;
+}
+
+impl ReplicaOutcome for ReplicaResult {
+    fn replica_result(&self) -> &ReplicaResult {
+        self
+    }
+}
+
+/// The NTS fan-out also yields the replica's datacenter.
+impl ReplicaOutcome for (ReplicaResult, String) {
+    fn replica_result(&self) -> &ReplicaResult {
+        &self.0
+    }
+}
+
+/// What the replica writes still pending after the coordinator stops waiting
+/// need in order to be hinted, and the drainer that will poll them.
+struct StragglerHint {
+    drainer: Arc<PostQuorumDrainer>,
+    hint_store: Option<Arc<crate::hints::HintStore>>,
+    table_id: TableId,
+    key: DecoratedKey,
+    body: Bytes,
+    timestamp: i64,
+    reason: &'static str,
+}
+
 fn should_refresh_peer_pool(err: &str) -> bool {
     err.contains("unknown peer")
         || err.contains("no connection pool")
@@ -433,58 +486,53 @@ impl ClusterCoordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_post_quorum_hint_drain(
+    /// The hint context for a write with remote replicas.
+    fn straggler_hint(
         &self,
-        fan_out: ReplicaFanOut<ReplicaResult>,
-        hint_store: Option<Arc<crate::hints::HintStore>>,
-        table_id: TableId,
-        key: DecoratedKey,
-        body: Bytes,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        body: &Bytes,
         timestamp: i64,
         reason: &'static str,
-        write_permit: TrackedWritePermit,
-    ) {
-        if fan_out.is_empty() {
-            return;
+    ) -> StragglerHint {
+        StragglerHint {
+            drainer: Arc::clone(&self.post_quorum_drainer),
+            hint_store: self.hint_store.clone(),
+            table_id: table_id.clone(),
+            key: key.clone(),
+            body: body.clone(),
+            timestamp,
+            reason,
         }
-        let drain_permit = self.post_quorum_drain_permit(write_permit);
-        ferrosa_net::task_pool::TaskPool::current("coordinator-post-quorum-write").spawn(
-            async move {
-                let _drain_permit = drain_permit;
-                drain_post_quorum_replica_writes(
-                    fan_out, hint_store, table_id, key, body, timestamp, reason,
-                )
-                .await;
-            },
-        );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_post_quorum_hint_drain_nts(
+    /// Hand the replica writes still pending at the client's answer to the
+    /// post-quorum drainer, under a drain permit (or the client permit when
+    /// the drain budget is full). No task is spawned per write.
+    fn submit_post_quorum_drain<T: ReplicaOutcome>(
         &self,
-        fan_out: ReplicaFanOut<(ReplicaResult, String)>,
-        hint_store: Option<Arc<crate::hints::HintStore>>,
-        table_id: TableId,
-        key: DecoratedKey,
-        body: Bytes,
-        timestamp: i64,
-        reason: &'static str,
+        mut fan_out: ReplicaFanOut<T>,
         write_permit: TrackedWritePermit,
     ) {
         if fan_out.is_empty() {
             return;
         }
+        let Some(hint) = fan_out.abandon.take() else {
+            // Only a fan-out without remote replicas lacks a hint context, and
+            // its local write cannot still be pending once the level is met.
+            tracing::error!(
+                pending = fan_out.pending.len(),
+                "internal: post-quorum replica writes with no hint context; \
+                 finishing them without hints"
+            );
+            return;
+        };
+        let pending = std::mem::take(&mut fan_out.pending);
         let drain_permit = self.post_quorum_drain_permit(write_permit);
-        ferrosa_net::task_pool::TaskPool::current("coordinator-post-quorum-write").spawn(
-            async move {
-                let _drain_permit = drain_permit;
-                drain_post_quorum_nts_replica_writes(
-                    fan_out, hint_store, table_id, key, body, timestamp, reason,
-                )
-                .await;
-            },
-        );
+        self.post_quorum_drainer.submit(Box::pin(async move {
+            let _drain_permit = drain_permit;
+            drain_post_quorum(pending, hint).await;
+        }));
     }
 
     /// Trade a write's client admission permit for a drain permit once its
@@ -771,25 +819,21 @@ impl ClusterCoordinator {
                 ))
             })
             .collect();
+        if let Some(body) = &body {
+            fan_out.hint_if_abandoned(self.straggler_hint(
+                table_id,
+                key,
+                body,
+                timestamp,
+                "replica write failed after the coordinator stopped waiting",
+            ));
+        }
 
         // Drain results until CL is met, collecting only actual failed replica
         // host_ids. Pending remote writes are left running after quorum and are
         // drained by a detached task that hints only real post-quorum failures.
         if acks >= required {
-            if let Some(body) = body {
-                self.spawn_post_quorum_hint_drain(
-                    fan_out,
-                    self.hint_store.clone(),
-                    table_id.clone(),
-                    key.clone(),
-                    body,
-                    timestamp,
-                    "replica write failed after quorum was satisfied",
-                    permit,
-                );
-            } else {
-                debug_assert!(fan_out.is_empty());
-            }
+            self.submit_post_quorum_drain(fan_out, permit);
             return Ok(());
         }
 
@@ -823,20 +867,7 @@ impl ClusterCoordinator {
                         );
                     }
                 }
-                if let Some(body) = body {
-                    self.spawn_post_quorum_hint_drain(
-                        fan_out,
-                        self.hint_store.clone(),
-                        table_id.clone(),
-                        key.clone(),
-                        body,
-                        timestamp,
-                        "replica write failed after quorum was satisfied",
-                        permit,
-                    );
-                } else {
-                    debug_assert!(fan_out.is_empty());
-                }
+                self.submit_post_quorum_drain(fan_out, permit);
                 return Ok(());
             }
         }
@@ -1277,21 +1308,19 @@ impl ClusterCoordinator {
                     ))
                 })
                 .collect();
+        fan_out.hint_if_abandoned(self.straggler_hint(
+            table_id,
+            key,
+            &body,
+            timestamp,
+            "NTS replica write failed after the coordinator stopped waiting",
+        ));
 
         // Drain results, track per-DC if EACH_QUORUM.
         let progress = quorum(total_acks, &dc_acks);
         let satisfied = progress.satisfied();
         if satisfied {
-            self.spawn_post_quorum_hint_drain_nts(
-                fan_out,
-                self.hint_store.clone(),
-                table_id.clone(),
-                key.clone(),
-                body,
-                timestamp,
-                "NTS replica write failed after quorum was satisfied",
-                permit,
-            );
+            self.submit_post_quorum_drain(fan_out, permit);
             return Ok(());
         }
 
@@ -1320,16 +1349,7 @@ impl ClusterCoordinator {
                         "NTS replica write failed before quorum was satisfied",
                     )?;
                 }
-                self.spawn_post_quorum_hint_drain_nts(
-                    fan_out,
-                    self.hint_store.clone(),
-                    table_id.clone(),
-                    key.clone(),
-                    body,
-                    timestamp,
-                    "NTS replica write failed after quorum was satisfied",
-                    permit,
-                );
+                self.submit_post_quorum_drain(fan_out, permit);
                 return Ok(());
             }
         }
@@ -1366,25 +1386,23 @@ impl ClusterCoordinator {
     }
 }
 
-async fn drain_post_quorum_replica_writes(
-    mut fan_out: ReplicaFanOut<ReplicaResult>,
-    hint_store: Option<Arc<crate::hints::HintStore>>,
-    table_id: TableId,
-    key: DecoratedKey,
-    body: Bytes,
-    timestamp: i64,
-    reason: &'static str,
+/// Drive the replica writes still pending after the coordinator stopped
+/// waiting, and hint the remote ones that fail (including a data-lane
+/// timeout). Runs on a [`PostQuorumDrainer`] shard.
+async fn drain_post_quorum<T: ReplicaOutcome>(
+    mut pending: FuturesUnordered<ReplicaWriteFuture<T>>,
+    hint: StragglerHint,
 ) {
     let mut failed_replicas = Vec::new();
-    while let Some(result) = fan_out.next().await {
-        match result {
+    while let Some(outcome) = pending.next().await {
+        match outcome.replica_result() {
             ReplicaResult::Ack { host_id: Some(_) } => {
                 metrics::inc_post_quorum_remote_ack();
             }
             ReplicaResult::Ack { host_id: None } => {}
             ReplicaResult::Failure { host_id: Some(hid) } => {
                 metrics::inc_post_quorum_remote_failure();
-                failed_replicas.push(hid);
+                failed_replicas.push(*hid);
             }
             ReplicaResult::Failure { host_id: None } => {}
         }
@@ -1393,55 +1411,15 @@ async fn drain_post_quorum_replica_writes(
     if !failed_replicas.is_empty() {
         let failed_count = failed_replicas.len();
         if let Err(e) = ClusterCoordinator::store_hints_with_store(
-            hint_store.as_ref(),
-            &table_id,
-            &key,
-            &body,
-            timestamp,
+            hint.hint_store.as_ref(),
+            &hint.table_id,
+            &hint.key,
+            &hint.body,
+            hint.timestamp,
             failed_replicas,
-            reason,
+            hint.reason,
         ) {
-            tracing::error!(%e, failed_count, reason, "post-quorum hint store failed");
-        }
-    }
-}
-
-async fn drain_post_quorum_nts_replica_writes(
-    mut fan_out: ReplicaFanOut<(ReplicaResult, String)>,
-    hint_store: Option<Arc<crate::hints::HintStore>>,
-    table_id: TableId,
-    key: DecoratedKey,
-    body: Bytes,
-    timestamp: i64,
-    reason: &'static str,
-) {
-    let mut failed_replicas = Vec::new();
-    while let Some((result, _dc)) = fan_out.next().await {
-        match result {
-            ReplicaResult::Ack { host_id: Some(_) } => {
-                metrics::inc_post_quorum_remote_ack();
-            }
-            ReplicaResult::Ack { host_id: None } => {}
-            ReplicaResult::Failure { host_id: Some(hid) } => {
-                metrics::inc_post_quorum_remote_failure();
-                failed_replicas.push(hid);
-            }
-            ReplicaResult::Failure { host_id: None } => {}
-        }
-    }
-
-    if !failed_replicas.is_empty() {
-        let failed_count = failed_replicas.len();
-        if let Err(e) = ClusterCoordinator::store_hints_with_store(
-            hint_store.as_ref(),
-            &table_id,
-            &key,
-            &body,
-            timestamp,
-            failed_replicas,
-            reason,
-        ) {
-            tracing::error!(%e, failed_count, reason, "post-quorum NTS hint store failed");
+            tracing::error!(%e, failed_count, reason = hint.reason, "post-quorum hint store failed");
         }
     }
 }
@@ -3005,36 +2983,45 @@ mod tests {
     }
 
     /// The local replica acknowledges on the calling task, which satisfies
-    /// CL=ONE. The two remote writes are then still outstanding; they must
-    /// cost one task (the post-acknowledgment drain that polls both), not a
-    /// task each plus the drain. On this single-threaded runtime nothing
-    /// spawned by the write can finish before the count is read.
+    /// CL=ONE. The two remote writes are then still outstanding; they go to
+    /// the coordinator's long-lived post-quorum drainer and cost no task of
+    /// their own (t_893c8af8; before it, one drain task per write). The first
+    /// write starts the drainer's shards, so the count is taken on the
+    /// second. On this single-threaded runtime nothing spawned by the write
+    /// can finish before the count is read.
     #[tokio::test]
-    async fn write_acknowledged_locally_leaves_one_task_for_the_remote_replicas() {
+    async fn write_acknowledged_locally_leaves_no_task_for_the_remote_replicas() {
         let dir = tempfile::tempdir().unwrap();
         let (coordinator, hint_store, remotes) =
             local_plus_two_unreachable_replicas(dir.path()).await;
         let table_id = TableId::new("test_ks", "test_tbl");
 
-        let before = alive_tasks();
         coordinator
             .coordinate_write(&table_id, &test_key(), Arc::new(test_row()), 1000)
             .await
             .unwrap();
+        wait_for_pending_hint_count(&hint_store, remotes[0], 1).await;
+        wait_for_pending_hint_count(&hint_store, remotes[1], 1).await;
+
+        let before = alive_tasks();
+        coordinator
+            .coordinate_write(&table_id, &test_key(), Arc::new(test_row()), 1001)
+            .await
+            .unwrap();
         assert_eq!(
             alive_tasks() - before,
-            1,
-            "two outstanding remote writes share the one drain task"
+            0,
+            "outstanding remote writes go to the drainer, not a task per write"
         );
 
         // The remaining replicas are still driven to completion after the
         // acknowledgment, and their failures still become hints.
-        wait_for_pending_hint_count(&hint_store, remotes[0], 1).await;
-        wait_for_pending_hint_count(&hint_store, remotes[1], 1).await;
+        wait_for_pending_hint_count(&hint_store, remotes[0], 2).await;
+        wait_for_pending_hint_count(&hint_store, remotes[1], 2).await;
     }
 
     #[tokio::test]
-    async fn nts_write_acknowledged_locally_leaves_one_task_for_the_remote_replicas() {
+    async fn nts_write_acknowledged_locally_leaves_no_task_for_the_remote_replicas() {
         let dir = tempfile::tempdir().unwrap();
         let (coordinator, hint_store, remotes) =
             local_plus_two_unreachable_replicas(dir.path()).await;
@@ -3043,26 +3030,32 @@ mod tests {
             dc_rf: std::collections::HashMap::from([("datacenter1".to_string(), 3usize)]),
         };
 
-        let before = alive_tasks();
-        coordinator
-            .coordinate_write_nts(
+        let key = test_key();
+        let write = |ts: i64| {
+            coordinator.coordinate_write_nts(
                 &table_id,
-                &test_key(),
+                &key,
                 Arc::new(test_row()),
-                1000,
+                ts,
                 ConsistencyLevel::One,
                 &strategy,
             )
-            .await
-            .unwrap();
-        assert_eq!(
-            alive_tasks() - before,
-            1,
-            "two outstanding remote writes share the one drain task"
-        );
-
+        };
+        // The first write starts the drainer's shards.
+        write(1000).await.unwrap();
         wait_for_pending_hint_count(&hint_store, remotes[0], 1).await;
         wait_for_pending_hint_count(&hint_store, remotes[1], 1).await;
+
+        let before = alive_tasks();
+        write(1001).await.unwrap();
+        assert_eq!(
+            alive_tasks() - before,
+            0,
+            "outstanding remote writes go to the drainer, not a task per write"
+        );
+
+        wait_for_pending_hint_count(&hint_store, remotes[0], 2).await;
+        wait_for_pending_hint_count(&hint_store, remotes[1], 2).await;
     }
 
     /// Acknowledges a forwarded mutation and counts it.

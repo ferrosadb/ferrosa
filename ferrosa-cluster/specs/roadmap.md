@@ -11,6 +11,20 @@ reference/decision specs, and the dependency/usage review. Ordered by value.
 
 ## Recently addressed
 
+- **No task per write for post-quorum stragglers (2026-12-14, t_893c8af8,
+  CL-98).** The replica writes still pending when a client is answered were
+  drained by one spawned task per write (3.6% of node CPU in a lab flame
+  graph). They now go to long-lived drainer shards (`post_quorum_drainer.rs`)
+  under the same CL-96 drain budget and permits; overflow falls back to a task,
+  counted and logged. A cancelled coordinator's pending writes are now hinted
+  too. Tests: `coordinator::write::straggler_tests::*` (timeout, failure and
+  ack stragglers through both write entry points; a write keeps no task of its
+  own, red before), `post_quorum_drainer::tests::*`,
+  `write_acknowledged_locally_leaves_no_task_for_the_remote_replicas`. Bench:
+  `benches/post_quorum_fanout.rs`. Open: lab triage run to measure the CPU
+  saving (t_ebdc3828 tracks the Mac bench's wall-time question on the #741
+  design).
+
 - **Write admission held through the post-quorum drain (2026-12-12,
   t_7f337dc6, CL-96).** A write's admission permit now goes back when its
   client is answered; the replicas still outstanding run under a separate

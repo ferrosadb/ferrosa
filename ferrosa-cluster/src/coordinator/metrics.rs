@@ -15,6 +15,8 @@ static LOCAL_WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static REMOTE_WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static POST_QUORUM_REMOTE_ACKS: AtomicU64 = AtomicU64::new(0);
 static POST_QUORUM_REMOTE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static POST_QUORUM_DRAINER_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static REPLICA_WRITE_LOST: AtomicU64 = AtomicU64::new(0);
 static HINTS_STORED: AtomicU64 = AtomicU64::new(0);
 static HINTS_REJECTED: AtomicU64 = AtomicU64::new(0);
 static INBOUND_MUTATION_FORWARDS: AtomicU64 = AtomicU64::new(0);
@@ -105,6 +107,23 @@ pub fn inc_post_quorum_remote_ack() {
 
 pub fn inc_post_quorum_remote_failure() {
     POST_QUORUM_REMOTE_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A post-quorum drain job could not be queued to a drainer shard (queue full
+/// or shard ended) and ran on a task of its own instead.
+pub fn inc_post_quorum_drainer_overflow() {
+    POST_QUORUM_DRAINER_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Process-wide count of post-quorum drain jobs that overflowed to a task.
+pub fn post_quorum_drainer_overflow_total() -> u64 {
+    POST_QUORUM_DRAINER_OVERFLOW.load(Ordering::Relaxed)
+}
+
+/// A replica write (or a post-quorum drain job) panicked or could not be
+/// driven, so its outcome is unknown and no hint can be decided for it.
+pub fn inc_replica_write_lost() {
+    REPLICA_WRITE_LOST.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn inc_hint_stored(count: usize) {
@@ -285,6 +304,12 @@ fn render_replica_write_counters() -> String {
          # HELP ferrosa_coordinator_post_quorum_remote_failures_total Remote write failures observed after client-visible quorum was satisfied.\n\
          # TYPE ferrosa_coordinator_post_quorum_remote_failures_total counter\n\
          ferrosa_coordinator_post_quorum_remote_failures_total {}\n\
+         # HELP ferrosa_coordinator_post_quorum_drainer_overflow_total Post-quorum drain jobs that ran on a task of their own because the drainer queue was full or its shard had ended.\n\
+         # TYPE ferrosa_coordinator_post_quorum_drainer_overflow_total counter\n\
+         ferrosa_coordinator_post_quorum_drainer_overflow_total {}\n\
+         # HELP ferrosa_coordinator_replica_write_lost_total Replica writes whose outcome is unknown (panic, or no runtime to drive them); no hint is possible.\n\
+         # TYPE ferrosa_coordinator_replica_write_lost_total counter\n\
+         ferrosa_coordinator_replica_write_lost_total {}\n\
          # HELP ferrosa_coordinator_hints_stored_total Hints successfully written by coordinators.\n\
          # TYPE ferrosa_coordinator_hints_stored_total counter\n\
          ferrosa_coordinator_hints_stored_total {}\n\
@@ -326,6 +351,8 @@ fn render_replica_write_counters() -> String {
         REMOTE_WRITE_FAILURES.load(Ordering::Relaxed),
         POST_QUORUM_REMOTE_ACKS.load(Ordering::Relaxed),
         POST_QUORUM_REMOTE_FAILURES.load(Ordering::Relaxed),
+        POST_QUORUM_DRAINER_OVERFLOW.load(Ordering::Relaxed),
+        REPLICA_WRITE_LOST.load(Ordering::Relaxed),
         HINTS_STORED.load(Ordering::Relaxed),
         HINTS_REJECTED.load(Ordering::Relaxed),
         INBOUND_MUTATION_FORWARDS.load(Ordering::Relaxed),

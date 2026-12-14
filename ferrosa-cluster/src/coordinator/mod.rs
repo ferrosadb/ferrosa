@@ -7,6 +7,7 @@ mod dc_quorum;
 pub mod fulltext_coverage;
 pub mod fulltext_stream;
 pub mod metrics;
+mod post_quorum_drainer;
 pub mod range_read_stream;
 pub mod read;
 pub mod stream_consumer;
@@ -142,6 +143,9 @@ pub struct ClusterCoordinator {
     /// Capacity of `post_quorum_drain_semaphore`, so a caller can wait for
     /// every drain to finish.
     pub(crate) post_quorum_drain_limit: usize,
+    /// Long-lived tasks that drive post-quorum drains, so a write with
+    /// replicas still outstanding spawns no task of its own (t_893c8af8).
+    pub(crate) post_quorum_drainer: Arc<post_quorum_drainer::PostQuorumDrainer>,
     /// ADR-020 streaming range-read dispatch table. Shared with the
     /// `StreamFrameRouter` registered in `HandlerRegistry` — the
     /// router decodes the leading `request_id` of every inbound
@@ -265,6 +269,9 @@ impl ClusterCoordinator {
                 post_quorum_drain_limit,
             )),
             post_quorum_drain_limit,
+            post_quorum_drainer: Arc::new(post_quorum_drainer::PostQuorumDrainer::new(
+                post_quorum_drain_limit,
+            )),
             stream_router: Arc::new(StreamRouter::new()),
             next_request_id: Arc::new(AtomicU32::new(fresh_stream_request_id_seed(local_node_id))),
             streaming_range_reads,
