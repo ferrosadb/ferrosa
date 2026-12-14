@@ -449,6 +449,13 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "index_mmap_lock_resident",
         TunableKind::Flag,
     ),
+    // How long unlocking cold mapped index pages waits for inline readers to drain.
+    (
+        "FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS",
+        "storage",
+        "index_unlock_drain_timeout_ms",
+        TunableKind::Count,
+    ),
     // Flush and compaction (ferrosa-storage).
     (
         "FERROSA_FLUSH_THRESHOLD_BYTES",
@@ -5801,6 +5808,13 @@ mod tests {
             "false",
             "FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT",
             "false",
+        ),
+        (
+            "storage",
+            "index_unlock_drain_timeout_ms",
+            "250",
+            "FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS",
+            "250",
         ),
         (
             "storage",

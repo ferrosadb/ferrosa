@@ -929,8 +929,21 @@ refusal is counted in `ferrosa_sstable_index_page_lock_refused_total{reason}`
 are the gauge `ferrosa_sstable_index_locked_bytes`, and a WARN is logged on the
 edges only (started failing, reason changed, recovered). A `memlock_limit` or
 `permission` WARN names the fix: raise `LimitMEMLOCK` (systemd) or `ulimit -l`.
-The pages stay locked until the mapping is dropped; unmapping unlocks them, and
-the reservation is released after that.
+Pages stay locked until the mapping is dropped (unmapping unlocks them, and
+the reservation is released after that), or until the budget needs room. When
+a lock is refused for budget, the coldest locked pages on that budget are
+unlocked and the lock is retried once. Coldness is CLOCK over an access bit per
+page, which an inline read sets with a relaxed store. Unlocking clears the
+page's bit, waits with `read_scope::quiesce` until every inline reader that
+could have seen the bit set has left its scope, then calls `munlock` and
+releases the bytes. An inline read therefore never touches an unlocked page.
+An unlocked page hops on its next read and is locked again. Unlocks are counted
+in `ferrosa_sstable_index_page_unlocked_total{reason}`. The drain is bounded
+by `FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS` (TOML `[storage]
+index_unlock_drain_timeout_ms`, default 1000). Past it, the unlock is abandoned
+with the pages still locked, and
+`ferrosa_sstable_index_page_unlock_drain_timeouts_total` counts it, with a WARN
+on the edges.
 
 The `memlock_limit` and `permission` refusals are tested against the real
 kernel: `index_residency::memlock_tests` re-runs the test binary as a child

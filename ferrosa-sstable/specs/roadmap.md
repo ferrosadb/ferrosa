@@ -163,8 +163,13 @@ Implemented: lock-on-mark resident-page bitmap so a mapped index read whose
 pages a blocking read locked runs inline (README "Resident mapped index pages
 read inline"). Next: a lab run with `LimitMEMLOCK` raised, comparing
 `ferrosa_coordinator_local_read_handoffs_total{reason="index_mapped"}` and the
-context-switch share against lab-735c-20261214; an unlock-on-cold policy if
-locked index bytes ever approach the budget.
+context-switch share against lab-735c-20261214.
+
+Implemented (2026-12-14): unlock-on-cold under budget pressure (CLOCK over an
+access bitmap, drained with `read_scope::quiesce`; FMEA ST-26). Next: in that
+lab run, read `ferrosa_sstable_index_page_unlocked_total{reason="budget"}`
+and `..._unlock_drain_timeouts_total` (should stay 0), and measure the
+scope-entry `SeqCst` store against the inline microbench on x86.
 
 ## Point-read optimization validation
 

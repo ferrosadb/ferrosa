@@ -458,6 +458,19 @@ Field order drops the mapping (unlocking it) before the reservation is
 released. Switch: `FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT` (TOML `[storage]
 index_mmap_lock_resident`, default on), validated by `io::validate_index_env`.
 
+Unlock under budget pressure (`index_residency::eviction`): every
+`MappedIndex` registers a `Weak` with the evictor. When a lock is refused for
+budget, the blocking reader releases its ledger and evicts from the live
+mappings on the same budget, one evictor at a time, starting at a moving
+hand. A locked page whose access bit is set (the inline gate sets it with a
+relaxed store) loses the bit and is spared; one whose bit is clear is a
+victim; two passes at most. Under the victim mapping's ledger (`try_lock`,
+skipped when busy), the victims' bits are cleared (`SeqCst`), then
+`read_scope::quiesce` waits for every inline reader in a scope, then
+`munlock` runs and the reservation is released in part. On a drain timeout
+(`FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS`, default 1000) the bits are
+set again and nothing is unlocked. The lock is then tried once more.
+
 ## Point-read ownership
 
 Trie traversal uses validated borrowed node views, including packed 12-bit

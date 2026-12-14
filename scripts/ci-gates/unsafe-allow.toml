@@ -223,9 +223,17 @@ since  = "2026-12-14"
 
 [[allow]]
 file   = "ferrosa-sstable/src/index_residency.rs"
-item   = "lock_after_read"
+item   = "lock_reserved"
 kind   = "syscall"
 reason = "mlock has no safe std wrapper; the range is computed from page indices of a live mapping borrowed for the call and clamped to its length, so it lies inside the mapping; mlock only pins pages and the return code is checked (failure leaves the page bits clear)."
+owner  = "sstable"
+since  = "2026-12-14"
+
+[[allow]]
+file   = "ferrosa-sstable/src/index_residency/eviction.rs"
+item   = "unlock_cold"
+kind   = "syscall"
+reason = "munlock has no safe std wrapper; the range is page indices of a mapping whose Arc the evictor holds, clamped to its length; munlock never touches bytes, and it runs only after the page bits were cleared and read_scope::quiesce drained every inline reader that could have seen them. The return code is checked (failure keeps the bytes reserved)."
 owner  = "sstable"
 since  = "2026-12-14"
 

@@ -191,6 +191,20 @@ impl IndexBufferReservation {
         self.bytes += other.bytes;
         other.bytes = 0;
     }
+
+    /// Give `bytes` of this reservation back to the budget now, keeping the rest.
+    ///
+    /// # Panics
+    /// When `bytes` is more than the reservation holds: the caller's accounting is wrong.
+    pub(super) fn release(&mut self, bytes: u64) {
+        assert!(
+            bytes <= self.bytes,
+            "released {bytes} bytes from an index reservation holding {}",
+            self.bytes
+        );
+        self.bytes -= bytes;
+        self.budget.used.fetch_sub(bytes, Ordering::Release);
+    }
 }
 
 impl Drop for IndexBufferReservation {

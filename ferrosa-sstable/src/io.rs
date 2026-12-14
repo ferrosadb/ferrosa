@@ -617,6 +617,7 @@ pub fn validate_index_env() -> std::result::Result<(), String> {
     index_buffer_limit_from_value(buffer.as_deref())?;
     crate::index_memory::buffer_budget_from_env()?;
     crate::index_residency::lock_resident_from_env()?;
+    crate::index_residency::drain_timeout_from_env()?;
     Ok(())
 }
 
@@ -706,12 +707,20 @@ impl FileReadAt {
     }
 
     fn open_index_with_policy(path: &Path, max_bytes: u64, buffer_max_bytes: u64) -> Result<Self> {
-        let locking = crate::index_residency::PageLocking {
-            enabled: crate::index_residency::lock_resident_from_env()
-                .map_err(ferrosa_common::Error::InvalidData)?,
-            budget: std::sync::Arc::clone(crate::index_memory::buffer_budget()),
-        };
+        let locking = crate::index_residency::PageLocking::from_env()
+            .map_err(ferrosa_common::Error::InvalidData)?;
         Self::open_index_with_locking(path, max_bytes, buffer_max_bytes, locking)
+    }
+
+    /// The mapped index behind this reader, if it is one.
+    #[cfg(test)]
+    pub(crate) fn mapped_index(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::index_residency::MappedIndex>> {
+        match &self.inner {
+            FileReadAtInner::Mmap { mapped, .. } => Some(mapped),
+            _ => None,
+        }
     }
 
     pub(crate) fn open_index_with_locking(
@@ -759,9 +768,7 @@ impl FileReadAt {
         };
         Ok(Self {
             inner: FileReadAtInner::Mmap {
-                mapped: std::sync::Arc::new(crate::index_residency::MappedIndex::new(
-                    mmap, locking,
-                )),
+                mapped: crate::index_residency::MappedIndex::open(mmap, locking),
                 len,
             },
         })
@@ -1672,6 +1679,7 @@ mod tests {
         let locking = crate::index_residency::PageLocking {
             enabled,
             budget: Arc::clone(&budget),
+            drain_timeout: std::time::Duration::from_secs(5),
         };
         let reader = FileReadAt::open_index_with_locking(&path, u64::MAX, 0, locking).unwrap();
         assert!(matches!(reader.inner, FileReadAtInner::Mmap { .. }));
@@ -1784,6 +1792,30 @@ mod tests {
             );
         }
         assert!(out.contains("ferrosa_sstable_index_locked_bytes "));
+        assert!(out.contains("ferrosa_sstable_index_page_unlocked_total{reason=\"budget\"} "));
+        assert!(out.contains("ferrosa_sstable_index_page_unlock_drain_timeouts_total "));
+    }
+
+    #[test]
+    fn the_unlock_drain_timeout_takes_milliseconds_in_range_and_refuses_typos() {
+        use crate::index_residency::{drain_timeout_from, INDEX_UNLOCK_DRAIN_TIMEOUT_MS_ENV};
+        use std::time::Duration;
+        assert_eq!(drain_timeout_from(None), Ok(Duration::from_millis(1_000)));
+        assert_eq!(
+            drain_timeout_from(Some(" ")),
+            Ok(Duration::from_millis(1_000))
+        );
+        assert_eq!(
+            drain_timeout_from(Some("250")),
+            Ok(Duration::from_millis(250))
+        );
+        for bad in ["0", "60001", "soon", "-5"] {
+            let err = drain_timeout_from(Some(bad)).unwrap_err();
+            assert!(
+                err.contains(INDEX_UNLOCK_DRAIN_TIMEOUT_MS_ENV),
+                "{bad}: {err}"
+            );
+        }
     }
 
     /// The mapping's SAFETY claim is that a component is never truncated or rewritten in place:
