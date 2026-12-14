@@ -9,16 +9,22 @@
 //! binary and counts the calling thread), so they include the client side of
 //! the pipe, which is written to reuse its buffers. Not production jemalloc.
 //!
-//! Last revised: 2026-12-11
+//! The `cql_v5_lz4_codec` group prices the codec alone on an LZ4 v5
+//! connection: encoding one compressible response segment, and decoding one
+//! compressed request segment (t_8cac6a73).
+//!
+//! Last revised: 2026-12-14
 //! Correctness: the measured loop only times successful RESULT responses.
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use ferrosa_cql::frame::{Compression, CqlCodec, CqlFrame, FrameHeader, Opcode};
 use ferrosa_cql::test_util::{serve_connection, standalone_for_test_with_flush_threshold};
 use ferrosa_net::task_pool::TaskPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio_util::codec::{Decoder, Encoder};
 
 const OP_STARTUP: u8 = 0x01;
 const OP_QUERY: u8 = 0x07;
@@ -229,6 +235,66 @@ fn benchmarks(c: &mut Criterion) {
             let started = Instant::now();
             run(&mut fx, false, 0, iters);
             black_box(started.elapsed())
+        })
+    });
+    group.finish();
+    lz4_codec_benchmarks(c);
+}
+
+/// A v5 codec with LZ4 negotiated, as the server holds one per connection.
+fn lz4_codec() -> CqlCodec {
+    let mut codec = CqlCodec::new(1 << 26);
+    codec.set_compression(Compression::Lz4);
+    codec.enable_v5_framing();
+    codec
+}
+
+/// A frame whose body LZ4 shrinks: a 40-byte header-like prefix and a
+/// repeated 100-byte value, the shape of a one-row ROWS response.
+fn compressible_frame(opcode: Opcode) -> CqlFrame {
+    let mut body = vec![0u8; 40];
+    body.extend_from_slice(&[0xAB; VALUE_BYTES]);
+    CqlFrame {
+        header: FrameHeader {
+            version: 5,
+            flags: 0,
+            stream_id: 1,
+            opcode,
+            length: body.len() as u32,
+        },
+        body: body.into(),
+    }
+}
+
+fn lz4_codec_benchmarks(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cql_v5_lz4_codec");
+    group.throughput(Throughput::Elements(1));
+    let mut encoder = lz4_codec();
+    let response = compressible_frame(Opcode::Result);
+    let mut dst = BytesMut::with_capacity(1 << 16);
+    group.bench_function("encode_response", |b| {
+        b.iter(|| {
+            dst.clear();
+            encoder
+                .encode(black_box(response.clone()), &mut dst)
+                .expect("encode response");
+            black_box(dst.len())
+        })
+    });
+    let mut wire = BytesMut::new();
+    lz4_codec()
+        .encode(compressible_frame(Opcode::Execute), &mut wire)
+        .expect("encode request");
+    let mut decoder = lz4_codec();
+    let mut src = BytesMut::with_capacity(1 << 16);
+    group.bench_function("decode_request", |b| {
+        b.iter(|| {
+            src.extend_from_slice(&wire);
+            let frame = decoder
+                .decode(&mut src)
+                .expect("decode request")
+                .expect("a whole request");
+            black_box(frame.body.len())
         })
     });
     group.finish();

@@ -94,6 +94,10 @@ pub struct StandaloneOptions {
     /// refusal would look like an unrelated failure. A test that opts in with a
     /// small value is asserting the upward overload signal reaches the client.
     pub memtable_backpressure_bytes: u64,
+    /// Whether `system_observability.active_queries` registration runs per
+    /// statement (`true`, the production default). A test that prices the
+    /// registration compares a node with it on against one with it off.
+    pub active_query_tracking: bool,
 }
 
 impl Default for StandaloneOptions {
@@ -104,6 +108,7 @@ impl Default for StandaloneOptions {
             peer_manager: None,
             cursor_config: crate::result_cursor::ResultCursorConfig::default(),
             memtable_backpressure_bytes: u64::MAX,
+            active_query_tracking: true,
         }
     }
 }
@@ -118,6 +123,7 @@ pub fn standalone_for_test_with(data_dir: &Path, options: StandaloneOptions) -> 
         peer_manager,
         cursor_config,
         memtable_backpressure_bytes,
+        active_query_tracking,
     } = options;
     let host_id = host_id.unwrap_or_else(uuid::Uuid::new_v4);
     let commit_log = CommitLogConfig {
@@ -209,7 +215,7 @@ pub fn standalone_for_test_with(data_dir: &Path, options: StandaloneOptions) -> 
         prepared_cache: Arc::new(PreparedCache::new(10 * 1024 * 1024)),
         param_cache: None,
         connection_tracker: Arc::new(ConnectionTracker::new()),
-        query_tracker: Arc::new(QueryTracker::new()),
+        query_tracker: Arc::new(QueryTracker::new_gated(active_query_tracking)),
         full_scan_tracker: Arc::new(FullScanTracker::new()),
         index_usage_tracker: Arc::new(IndexUsageTracker::new()),
         table_access_tracker: std::sync::Arc::new(crate::virtual_tables::TableAccessTracker::new()),

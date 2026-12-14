@@ -212,6 +212,13 @@ pub struct CqlCodec {
     /// self-contained frame payload. We parse them all and queue them
     /// here so the Decoder returns one at a time.
     pending_envelopes: std::collections::VecDeque<CqlFrame>,
+    /// Reused envelope buffer for compressed v5 encode: the compressor needs
+    /// the 9-byte envelope header and the body contiguous. Keeping it here
+    /// spares every response an allocation.
+    v5_envelope_scratch: BytesMut,
+    /// Reused buffer that LZ4-compressed v5 segments decompress into. Each
+    /// body is split off it, so it reclaims its storage once that body drops.
+    v5_decompress_buf: BytesMut,
 }
 
 impl CqlCodec {
@@ -222,6 +229,8 @@ impl CqlCodec {
             v5_framed: false,
             v5_segment_buf: BytesMut::new(),
             pending_envelopes: std::collections::VecDeque::new(),
+            v5_envelope_scratch: BytesMut::new(),
+            v5_decompress_buf: BytesMut::new(),
         }
     }
 
@@ -378,7 +387,25 @@ impl CqlCodec {
             let wire_payload = src.split_to(payload_len).freeze();
             src.advance(V5_CRC32_SIZE); // skip CRC32
 
-            let payload = if uncompressed_len > 0 {
+            let payload = if uncompressed_len > 0 && self.compression == Some(Compression::Lz4) {
+                // Decompress straight into the codec's reused body buffer, as
+                // the read buffer serves an uncompressed body: no copy of the
+                // compressed block behind a length prefix, and no allocation
+                // once the previous body has been dropped (t_8cac6a73).
+                let plain = &mut self.v5_decompress_buf;
+                plain.clear();
+                plain.reserve(uncompressed_len);
+                plain.resize(uncompressed_len, 0);
+                let written = lz4_flex::block::decompress_into(&wire_payload, &mut plain[..])
+                    .map_err(|e| CqlError::Protocol(format!("v5 frame LZ4: {e}")))?;
+                if written != uncompressed_len {
+                    return Err(CqlError::Protocol(format!(
+                        "v5 frame decompressed to {written} bytes, header declared \
+                         {uncompressed_len}"
+                    )));
+                }
+                plain.split().freeze()
+            } else if uncompressed_len > 0 {
                 let compression = self
                     .compression
                     .expect("uncompressed_len implies negotiation");
@@ -596,7 +623,7 @@ impl Encoder<CqlFrame> for CqlCodec {
                 },
                 error_info.as_ref(),
             );
-            encode_v5_message_compressed(
+            encode_v5_message_compressed_with(
                 &header,
                 &item.body,
                 if compress_this {
@@ -604,6 +631,7 @@ impl Encoder<CqlFrame> for CqlCodec {
                 } else {
                     None
                 },
+                &mut self.v5_envelope_scratch,
                 dst,
             );
             return Ok(());
@@ -968,34 +996,106 @@ pub fn encode_v5_message_compressed(
     compression: Option<Compression>,
     dst: &mut BytesMut,
 ) {
-    let mut envelope = BytesMut::with_capacity(HEADER_SIZE + body.len());
-    envelope_header.encode(&mut envelope);
-    envelope.put_slice(body);
+    let mut scratch = BytesMut::new();
+    encode_v5_message_compressed_with(envelope_header, body, compression, &mut scratch, dst);
+}
 
-    let segment_count = envelope.len().div_ceil(V5_MAX_PAYLOAD).max(1);
+/// [`encode_v5_message_compressed`] with a caller-owned envelope buffer, which
+/// the codec reuses across responses.
+///
+/// A segment is compressed straight into `dst`. The previous form compressed
+/// into one vector, copied it behind a 4-byte length prefix into a second, and
+/// then copied that into `dst`: three allocations and two extra copies per
+/// response, on top of a freshly allocated envelope (t_8cac6a73).
+fn encode_v5_message_compressed_with(
+    envelope_header: &FrameHeader,
+    body: &[u8],
+    compression: Option<Compression>,
+    scratch: &mut BytesMut,
+    dst: &mut BytesMut,
+) {
+    scratch.clear();
+    scratch.reserve(HEADER_SIZE + body.len());
+    envelope_header.encode(scratch);
+    scratch.put_slice(body);
+
+    let segment_count = scratch.len().div_ceil(V5_MAX_PAYLOAD).max(1);
     // Only a message that fits in one segment is self-contained; a split message
     // ends by the envelope's own length field, not by a terminator.
     let self_contained = segment_count == 1;
 
-    for chunk in envelope.chunks(V5_MAX_PAYLOAD) {
-        let Some(compression) = compression else {
-            put_v5_frame_with_uncompressed_len(chunk, 0, self_contained, dst);
-            continue;
-        };
-        let compressed = match compression {
-            Compression::Lz4 => compress_lz4(chunk),
-            Compression::Snappy => compress_snappy(chunk),
-        };
-        // Strip the 4-byte big-endian length prefix the v4 helpers prepend; the
-        // v5 header carries that length instead.
-        let block = &compressed[4..];
-        if block.len() < chunk.len() {
-            put_v5_frame_with_uncompressed_len(block, chunk.len(), self_contained, dst);
-        } else {
-            // Not worth compressing: still a wide header, uncompressed length 0.
-            put_v5_frame_with_uncompressed_len(chunk, 0, self_contained, dst);
+    for chunk in scratch.chunks(V5_MAX_PAYLOAD) {
+        match compression {
+            None => put_v5_frame_with_uncompressed_len(chunk, 0, self_contained, dst),
+            Some(Compression::Lz4) => put_v5_lz4_segment(chunk, self_contained, dst),
+            Some(Compression::Snappy) => {
+                let compressed = compress_snappy(chunk);
+                // Strip the 4-byte big-endian length prefix the v4 helpers
+                // prepend; the v5 header carries that length instead.
+                let block = &compressed[4..];
+                if block.len() < chunk.len() {
+                    put_v5_frame_with_uncompressed_len(block, chunk.len(), self_contained, dst);
+                } else {
+                    put_v5_frame_with_uncompressed_len(chunk, 0, self_contained, dst);
+                }
+            }
         }
     }
+}
+
+/// Append one LZ4 v5 segment for `chunk`, compressing straight into `dst`.
+///
+/// Reserves the wide header, the CRC24, LZ4's worst-case output and the CRC32,
+/// compresses into that space, then fills the header and trailer by index. A
+/// chunk that does not shrink is written raw with uncompressed length 0, as
+/// the reference driver does.
+fn put_v5_lz4_segment(chunk: &[u8], self_contained: bool, dst: &mut BytesMut) {
+    debug_assert!(chunk.len() <= V5_MAX_PAYLOAD);
+    let frame_start = dst.len();
+    let payload_start = frame_start + V5_COMPRESSED_HEADER_SIZE + V5_CRC24_SIZE;
+    let max_out = lz4_flex::block::get_maximum_output_size(chunk.len());
+    dst.resize(payload_start + max_out, 0);
+    let compressed_len = match lz4_flex::block::compress_into(chunk, &mut dst[payload_start..]) {
+        Ok(n) => n,
+        Err(error) => {
+            // The output space is LZ4's own worst case, so this means the
+            // library broke its contract. Send the chunk raw rather than drop
+            // the response, and say so.
+            tracing::warn!(%error, "v5 LZ4 compress_into refused its worst-case buffer; sending raw");
+            usize::MAX
+        }
+    };
+    if compressed_len >= chunk.len() {
+        dst.truncate(frame_start);
+        put_v5_frame_with_uncompressed_len(chunk, 0, self_contained, dst);
+        return;
+    }
+    dst.truncate(payload_start + compressed_len);
+    let header = v5_wide_header(compressed_len, chunk.len(), self_contained);
+    dst[frame_start..payload_start].copy_from_slice(&header);
+    let crc32 = crc32_ieee_v5(&dst[payload_start..]);
+    dst.put_u32_le(crc32);
+}
+
+/// The FIVE-byte compressed-connection segment header followed by its CRC24.
+fn v5_wide_header(
+    payload_len: usize,
+    uncompressed_len: usize,
+    self_contained: bool,
+) -> [u8; V5_COMPRESSED_HEADER_SIZE + V5_CRC24_SIZE] {
+    debug_assert!(payload_len <= V5_MAX_PAYLOAD);
+    debug_assert!(uncompressed_len <= V5_MAX_PAYLOAD);
+    let mut header_bits: u64 = payload_len as u64;
+    header_bits |= (uncompressed_len as u64) << 17;
+    if self_contained {
+        header_bits |= 1 << 34;
+    }
+    let h_bytes = header_bits.to_le_bytes();
+    let crc24_bytes = crc24(&h_bytes[..V5_COMPRESSED_HEADER_SIZE]).to_le_bytes();
+    let mut out = [0u8; V5_COMPRESSED_HEADER_SIZE + V5_CRC24_SIZE];
+    out[..V5_COMPRESSED_HEADER_SIZE].copy_from_slice(&h_bytes[..V5_COMPRESSED_HEADER_SIZE]);
+    out[V5_COMPRESSED_HEADER_SIZE..].copy_from_slice(&crc24_bytes[..V5_CRC24_SIZE]);
+    out
 }
 
 /// Append one v5 frame using the FIVE-byte (compressed-connection) header,
@@ -1006,20 +1106,9 @@ fn put_v5_frame_with_uncompressed_len(
     self_contained: bool,
     dst: &mut BytesMut,
 ) {
-    debug_assert!(payload.len() <= V5_MAX_PAYLOAD);
-    debug_assert!(uncompressed_len <= V5_MAX_PAYLOAD);
-
-    let mut header_bits: u64 = payload.len() as u64;
-    header_bits |= (uncompressed_len as u64) << 17;
-    if self_contained {
-        header_bits |= 1 << 34;
-    }
-    let h_bytes = header_bits.to_le_bytes();
-    let crc24_bytes = crc24(&h_bytes[..V5_COMPRESSED_HEADER_SIZE]).to_le_bytes();
-
-    dst.reserve(V5_COMPRESSED_HEADER_SIZE + V5_CRC24_SIZE + payload.len() + V5_CRC32_SIZE);
-    dst.put_slice(&h_bytes[..V5_COMPRESSED_HEADER_SIZE]);
-    dst.put_slice(&crc24_bytes[..V5_CRC24_SIZE]);
+    let header = v5_wide_header(payload.len(), uncompressed_len, self_contained);
+    dst.reserve(header.len() + payload.len() + V5_CRC32_SIZE);
+    dst.put_slice(&header);
     dst.put_slice(payload);
     dst.put_u32_le(crc32_ieee_v5(payload));
 }

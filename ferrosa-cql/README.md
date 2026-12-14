@@ -62,6 +62,18 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   decoded a frame holds a 32 KiB read buffer where it held 8 KiB.
   On a v5 connection the envelope is additionally wrapped in the modern frame
   format (3-byte length/flag header + CRC24, payload, CRC32).
+  **LZ4 v5 segments are compressed and decompressed in place (2026-12-14,
+  t_8cac6a73).** A response is compressed straight into the write buffer
+  (`put_v5_lz4_segment`) from an envelope buffer the codec reuses, and a
+  compressed request is decompressed straight into a reused body buffer. Before,
+  each response was copied into a fresh envelope, compressed into one vector and
+  copied behind a length prefix into a second, and each compressed request was
+  copied behind a prefix and decompressed into a vector that allocated again
+  when sliced. Per prepared EXECUTE, against an uncompressed v5 connection:
+  SELECT response 5.02 -> 1.02 extra allocations, compressed INSERT request
+  7.97 -> 0.99 (`tests/front_end_per_request.rs`). The one left is `lz4_flex`'s
+  own 8 KiB match table, which `compress_into` builds per call and its API
+  cannot reuse. Snappy and v4 compression keep the old copying form.
   Auth-enabled connections switch at the `AUTHENTICATE` response boundary, so
   `AUTH_RESPONSE` and `AUTH_SUCCESS` use checksummed v5 frames as clients expect.
   A payload is capped at `V5_MAX_PAYLOAD` (2^17−1 = 128 KiB) by the 17-bit
@@ -87,7 +99,15 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   a `Statement`, tracks it for observability, checks permissions (M8), and
   delegates to `route_select`/`route_insert`/`route_update`/`route_delete`/
   `route_batch` and the DDL/role handlers. Fast paths exist for prepared
-  SELECT/INSERT. ORDER BY classification picks an inline vs. spillable temp-sort
+  SELECT/INSERT. **They parse no schema type name per EXECUTE (2026-12-14,
+  t_8cac6a73):** each column's type, key position and storage index, the
+  partition key's types, and the result metadata are resolved once per prepared
+  statement and schema snapshot into a `SelectStorageLayout` / `InsertLayout`
+  held in `PreparedCache` beside the plan, keyed by prepared id and checked
+  against the snapshot and table on every hit. Type-name parses per EXECUTE:
+  INSERT 3 -> 0, SELECT 0 after the change (`tests/front_end_per_request.rs`).
+  `PreparedCache` hashes its 16-byte ids with `ahash` instead of SipHash, as
+  `param_cache` does. ORDER BY classification picks an inline vs. spillable temp-sort
   plan. Carries the security mitigations (M8 permissions, M12 batch cap).
   Standalone role create/alter/drop handlers also write the authoritative
   `system_auth.roles` row before acknowledging success, matching the
@@ -327,6 +347,19 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   introspection tables (active_queries, connections, billing, index_usage,
   full_scan_reasons, materialization queues, alerts, query_fingerprints, …) plus
   the Cassandra-compatible `system.peers_v2` topology table.
+  **`active_queries` costs a statement no allocation (2026-12-14,
+  t_8cac6a73).** `QueryTracker` is a set of shards (twice the cores, a power of
+  two, at most 256), each a mutex over a slab of reused slots; a thread always
+  registers in its own shard, so the mutex is uncontended in practice. A slot
+  keeps its strings when freed, and the label is formatted straight into it
+  (`format_args!`), so registration copies bytes into buffers that already have
+  the room: no map, no hashing, no shared atomic, one clock read. The table is
+  unchanged: it still lists every statement in flight with its label, keyspace,
+  client, role and state. `start_time` is now derived when the table is read
+  (`now - elapsed`) instead of sampled at the start. Per prepared EXECUTE,
+  tracked minus untracked: INSERT 4.04 -> 0 allocations
+  (`tests/front_end_per_request.rs`). A shard keeps as many slots as it ever
+  had statements in flight at once.
 - **Observability** (`observability.rs`, `prometheus.rs`) — per-opcode CQL
   metrics and a Prometheus text renderer.
 - **Request metrics** (`request_metrics.rs`) — client load on `/metrics`:
