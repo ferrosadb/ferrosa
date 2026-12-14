@@ -96,8 +96,9 @@ repair or prove legacy/mixed-version peer receipts.
 The coordinator acquires a `write_semaphore` permit (cap 128, backpressure),
 resolves replicas from the `TokenRing`, computes the ack threshold
 `cl.block_for(rf)`, writes locally and fans out to remotes, and returns once the
-threshold is met. Failed replicas get hints; post-quorum stragglers are drained in
-a detached task. See [data-flow.md](data-flow.md).
+threshold is met. Failed replicas get hints; a post-quorum straggler hints its own
+failure from its own replica task (`coordinator/write_fanout.rs`), with no
+per-write drain task. See [data-flow.md](data-flow.md).
 
 **Tunable-CL read.** `coordinate_read*` issues one full read + (block_for − 1)
 digest reads, then resolves. Every digest (`raft::handlers::read_digest`) is taken

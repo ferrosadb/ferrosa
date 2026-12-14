@@ -9,7 +9,7 @@ use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 use ferrosa_sstable::types::Row;
-use ferrosa_storage::TableId;
+use ferrosa_storage::{StorageEngine, TableId};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
@@ -20,9 +20,12 @@ use crate::pair::coordinator::encode_single_row_mutation;
 use super::metrics;
 use super::ClusterCoordinator;
 
+#[path = "write_fanout.rs"]
+mod fanout;
+use fanout::{FanOutCollector, Reported, StragglerHint};
+
 type ReplicaWriteTarget = (u64, Option<(uuid::Uuid, String)>, String);
 type ReplicaWriteJoin = JoinHandle<ReplicaResult>;
-type NtsReplicaWriteJoin = JoinHandle<(ReplicaResult, String)>;
 
 /// Admits `work` against the `coordinator-local-write` blocking-pool capacity,
 /// then spawns it. Awaiting yields the job's handle; a full pool makes the
@@ -54,22 +57,6 @@ impl Drop for TrackedWritePermit {
     }
 }
 
-enum ReplicaWriteWork {
-    Remote {
-        replica_id: u64,
-        remote: Option<(uuid::Uuid, String)>,
-        body: Option<Bytes>,
-    },
-}
-
-enum NtsReplicaWriteWork {
-    Remote {
-        remote: Option<(uuid::Uuid, String)>,
-        body: Bytes,
-        dc: String,
-    },
-}
-
 /// Result of a single replica write attempt.
 enum ReplicaResult {
     Ack {
@@ -87,6 +74,81 @@ fn should_refresh_peer_pool(err: &str) -> bool {
         || err.contains("no connection pool")
         || err.contains("lane is reconnecting")
         || err.contains("lane actor shut down")
+}
+
+/// Apply the local replica's copy on the `coordinator-local-write` blocking
+/// pool, so a storage or commit-log wait never holds an async worker.
+async fn local_replica_write(
+    storage: Arc<StorageEngine>,
+    table_id: TableId,
+    key: DecoratedKey,
+    row: Arc<Row>,
+    timestamp: i64,
+) -> ReplicaResult {
+    match spawn_storage_blocking(move || storage.write(&table_id, &key, row, timestamp))
+        .await
+        .await
+    {
+        Ok(Ok(())) => {
+            metrics::inc_replica_write_ack(true);
+            ReplicaResult::Ack { host_id: None }
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(%e, "local write failed");
+            metrics::inc_replica_write_failure(true);
+            ReplicaResult::Failure { host_id: None }
+        }
+        Err(e) => {
+            tracing::warn!(%e, "local storage worker failed");
+            metrics::inc_replica_write_failure(true);
+            ReplicaResult::Failure { host_id: None }
+        }
+    }
+}
+
+/// Send one `MutationForward` to a remote replica and classify the answer.
+/// A send that outlives the data-lane timeout comes back as an error, so the
+/// replica is reported as a failure (and hinted) rather than waited on.
+async fn remote_replica_write(
+    peer_manager: Arc<PeerManager>,
+    replica_id: u64,
+    remote: Option<(uuid::Uuid, String)>,
+    body: Option<Bytes>,
+) -> ReplicaResult {
+    metrics::inc_replica_write_attempt(false);
+    let Some((hid, addr)) = remote else {
+        tracing::warn!(replica_id, "no host_id for replica — dropping write");
+        metrics::inc_replica_write_failure(false);
+        return ReplicaResult::Failure { host_id: None };
+    };
+    let Some(body) = body else {
+        tracing::error!(replica_id, "internal: missing body for remote replica");
+        metrics::inc_replica_write_failure(false);
+        return ReplicaResult::Failure { host_id: Some(hid) };
+    };
+    match ClusterCoordinator::send_remote_write_with_reconnect(
+        peer_manager,
+        hid,
+        &addr,
+        Message::MutationForward(body),
+    )
+    .await
+    {
+        Ok(Message::MutationAck(_)) => {
+            metrics::inc_replica_write_ack(false);
+            ReplicaResult::Ack { host_id: Some(hid) }
+        }
+        Ok(other) => {
+            tracing::warn!(?other, %hid, "unexpected response from replica");
+            metrics::inc_replica_write_failure(false);
+            ReplicaResult::Failure { host_id: Some(hid) }
+        }
+        Err(e) => {
+            tracing::warn!(%e, %hid, "MutationForward failed");
+            metrics::inc_replica_write_failure(false);
+            ReplicaResult::Failure { host_id: Some(hid) }
+        }
+    }
 }
 
 impl ClusterCoordinator {
@@ -186,54 +248,63 @@ impl ClusterCoordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_post_quorum_hint_drain(
-        fan_out: FuturesUnordered<ReplicaWriteJoin>,
-        hint_store: Option<Arc<crate::hints::HintStore>>,
-        table_id: TableId,
-        key: DecoratedKey,
-        body: Bytes,
+    /// The post-quorum hint context for a write. `None` when the write has no
+    /// encoded body, i.e. no remote replica that could need a hint.
+    fn straggler_hint(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        body: Option<&Bytes>,
         timestamp: i64,
         reason: &'static str,
-        write_permit: TrackedWritePermit,
-    ) {
-        if fan_out.is_empty() {
-            return;
-        }
-        ferrosa_net::task_pool::TaskPool::current("coordinator-post-quorum-write").spawn(
-            async move {
-                let _write_permit = write_permit;
-                drain_post_quorum_replica_writes(
-                    fan_out, hint_store, table_id, key, body, timestamp, reason,
-                )
-                .await;
-            },
-        );
+    ) -> Option<StragglerHint> {
+        body.map(|body| StragglerHint {
+            hint_store: self.hint_store.clone(),
+            table_id: table_id.clone(),
+            key: key.clone(),
+            body: body.clone(),
+            timestamp,
+            reason,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_post_quorum_hint_drain_nts(
-        fan_out: FuturesUnordered<NtsReplicaWriteJoin>,
-        hint_store: Option<Arc<crate::hints::HintStore>>,
-        table_id: TableId,
-        key: DecoratedKey,
-        body: Bytes,
+    /// Spawn the local replica write; it reports to `fan_out` when done.
+    fn spawn_local_replica_write(
+        &self,
+        fan_out: &mut FanOutCollector,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        row: Arc<Row>,
         timestamp: i64,
-        reason: &'static str,
-        write_permit: TrackedWritePermit,
+        dc: String,
     ) {
-        if fan_out.is_empty() {
-            return;
-        }
-        ferrosa_net::task_pool::TaskPool::current("coordinator-post-quorum-write").spawn(
-            async move {
-                let _write_permit = write_permit;
-                drain_post_quorum_nts_replica_writes(
-                    fan_out, hint_store, table_id, key, body, timestamp, reason,
-                )
-                .await;
-            },
+        metrics::inc_replica_write_attempt(true);
+        let reporter = fan_out.reporter();
+        let write = local_replica_write(
+            Arc::clone(&self.storage),
+            table_id.clone(),
+            key.clone(),
+            row,
+            timestamp,
         );
+        tokio::spawn(async move { reporter.report(write.await, dc) });
+    }
+
+    /// Spawn one remote replica write; it reports to `fan_out` when done.
+    /// The task outlives the coordinator's return, so a straggler still
+    /// reaches its replica (or is hinted).
+    fn spawn_remote_replica_write(
+        &self,
+        fan_out: &mut FanOutCollector,
+        replica_id: u64,
+        remote: Option<(uuid::Uuid, String)>,
+        body: Option<Bytes>,
+        dc: String,
+    ) {
+        let reporter = fan_out.reporter();
+        let write = remote_replica_write(self.peer_manager.clone(), replica_id, remote, body);
+        ferrosa_net::task_pool::TaskPool::current("coordinator-remote-write")
+            .spawn(async move { reporter.report(write.await, dc) });
     }
 
     /// Coordinate a write to the appropriate replicas.
@@ -358,197 +429,70 @@ impl ClusterCoordinator {
         } else {
             None
         };
-        // Build concurrent remote writes. StorageEngine::write is synchronous,
-        // so the local replica runs on Tokio's blocking pool instead of holding
-        // a CQL runtime worker during storage or commit-log waits. Remote writes
-        // remain task-backed so post-quorum sends survive coordinator return.
+        // Fan out. Every replica write runs in its own task and reports to
+        // `fan_out`; see `write_fanout.rs` for how stragglers are hinted after
+        // this function returns without a task per write.
+        let mut fan_out = FanOutCollector::new(
+            replica_targets.len(),
+            self.straggler_hint(
+                table_id,
+                key,
+                body.as_ref(),
+                timestamp,
+                "replica write failed after quorum was satisfied",
+            ),
+            permit,
+        );
         let mut local_row = Some(row);
-        let mut acks = 0usize;
-        let mut failed_replicas: Vec<uuid::Uuid> = Vec::new();
-        let mut fan_out: FuturesUnordered<ReplicaWriteJoin> = replica_targets
-            .into_iter()
-            .filter_map(|(replica_id, remote)| {
-                if replica_id == self.local_node_id {
-                    let Some(row) = local_row.take() else {
-                        tracing::error!(replica_id, "token ring returned local replica twice");
-                        return None;
-                    };
-                    metrics::inc_replica_write_attempt(true);
-                    let storage = Arc::clone(&self.storage);
-                    let table_id = table_id.clone();
-                    let key = key.clone();
-                    return Some(tokio::spawn(async move {
-                        match spawn_storage_blocking(move || {
-                            storage.write(&table_id, &key, row, timestamp)
-                        })
-                        .await
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                metrics::inc_replica_write_ack(true);
-                                ReplicaResult::Ack { host_id: None }
-                            }
-                            Ok(Err(e)) => {
-                                tracing::warn!(%e, "local write failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                            Err(e) => {
-                                tracing::warn!(%e, "local storage worker failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                        }
-                    }));
-                }
-
-                let work = ReplicaWriteWork::Remote {
+        for (replica_id, remote) in replica_targets {
+            if replica_id != self.local_node_id {
+                self.spawn_remote_replica_write(
+                    &mut fan_out,
                     replica_id,
                     remote,
-                    body: body.clone(),
-                };
-                let peer_manager = self.peer_manager.clone();
-
-                Some(ferrosa_net::task_pool::TaskPool::current(
-                    "coordinator-remote-write",
-                )
-                .spawn(async move {
-                    match work {
-                        ReplicaWriteWork::Remote {
-                            replica_id,
-                            remote,
-                            body,
-                        } => {
-                            metrics::inc_replica_write_attempt(false);
-                            match remote {
-                                None => {
-                                    tracing::warn!(
-                                        replica_id,
-                                        "no host_id for replica — dropping write"
-                                    );
-                                    ReplicaResult::Failure { host_id: None }
-                                }
-                                Some((hid, addr)) => {
-                                    // `body` is `Some` here because at least one
-                                    // replica was non-local (we set it above when
-                                    // `has_remote` was true).
-                                    let forward_body = match body {
-                                        Some(b) => b,
-                                        None => {
-                                            tracing::error!(
-                                                replica_id,
-                                                "internal: missing body for remote replica"
-                                            );
-                                            return ReplicaResult::Failure { host_id: Some(hid) };
-                                        }
-                                    };
-                                    match ClusterCoordinator::send_remote_write_with_reconnect(
-                                        peer_manager,
-                                        hid,
-                                        &addr,
-                                        Message::MutationForward(forward_body),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Message::MutationAck(_)) => {
-                                            metrics::inc_replica_write_ack(false);
-                                            ReplicaResult::Ack { host_id: Some(hid) }
-                                        }
-                                        Ok(other) => {
-                                            tracing::warn!(
-                                                ?other,
-                                                "unexpected response from replica"
-                                            );
-                                            metrics::inc_replica_write_failure(false);
-                                            ReplicaResult::Failure { host_id: Some(hid) }
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(%e, %hid, "MutationForward failed");
-                                            metrics::inc_replica_write_failure(false);
-                                            ReplicaResult::Failure { host_id: Some(hid) }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }))
-            })
-            .collect();
-
-        // Drain results until CL is met, collecting only actual failed replica
-        // host_ids. Pending remote writes are left running after quorum and are
-        // drained by a detached task that hints only real post-quorum failures.
-        if acks >= required {
-            if let Some(body) = body {
-                Self::spawn_post_quorum_hint_drain(
-                    fan_out,
-                    self.hint_store.clone(),
-                    table_id.clone(),
-                    key.clone(),
-                    body,
-                    timestamp,
-                    "replica write failed after quorum was satisfied",
-                    permit,
+                    body.clone(),
+                    String::new(),
                 );
-            } else {
-                debug_assert!(fan_out.is_empty());
+                continue;
             }
-            return Ok(());
+            let Some(row) = local_row.take() else {
+                tracing::error!(replica_id, "token ring returned local replica twice");
+                continue;
+            };
+            self.spawn_local_replica_write(
+                &mut fan_out,
+                table_id,
+                key,
+                row,
+                timestamp,
+                String::new(),
+            );
         }
 
-        while let Some(joined) = fan_out.next().await {
-            let result = match joined {
-                Ok(result) => result,
-                Err(e) => {
-                    tracing::warn!(%e, "replica write task failed");
-                    continue;
-                }
+        // Collect results until CL is met. Returning drops `fan_out`, which
+        // hands every still-outstanding replica write to the straggler path.
+        let mut acks = 0usize;
+        let mut failed_replicas: Vec<uuid::Uuid> = Vec::new();
+        while acks < required {
+            let Some(reported) = fan_out.next().await else {
+                break;
             };
-            match result {
-                ReplicaResult::Ack { .. } => {
-                    acks += 1;
+            match reported {
+                Reported::Done {
+                    result: ReplicaResult::Ack { .. },
+                    ..
+                } => acks += 1,
+                Reported::Done {
+                    result: ReplicaResult::Failure { host_id: Some(hid) },
+                    ..
+                } => failed_replicas.push(hid),
+                Reported::Done {
+                    result: ReplicaResult::Failure { host_id: None },
+                    ..
+                } => {}
+                Reported::Lost => {
+                    tracing::warn!("replica write task ended without a result");
                 }
-                ReplicaResult::Failure { host_id: Some(hid) } => {
-                    failed_replicas.push(hid);
-                }
-                ReplicaResult::Failure { host_id: None } => {}
-            }
-
-            if acks >= required {
-                if !failed_replicas.is_empty() {
-                    if let Some(ref body) = body {
-                        self.store_hints_for_replicas(
-                            table_id,
-                            key,
-                            body,
-                            timestamp,
-                            failed_replicas,
-                            "replica write failed before quorum was satisfied",
-                        )?;
-                    } else {
-                        tracing::error!(
-                            failed_count = failed_replicas.len(),
-                            "internal: failed remote replicas with no encoded body — \
-                             divergent replicas will require anti-entropy repair"
-                        );
-                    }
-                }
-                if let Some(body) = body {
-                    Self::spawn_post_quorum_hint_drain(
-                        fan_out,
-                        self.hint_store.clone(),
-                        table_id.clone(),
-                        key.clone(),
-                        body,
-                        timestamp,
-                        "replica write failed after quorum was satisfied",
-                        permit,
-                    );
-                } else {
-                    debug_assert!(fan_out.is_empty());
-                }
-                return Ok(());
             }
         }
 
@@ -558,10 +502,6 @@ impl ClusterCoordinator {
         // Hints ensure replay can fix the divergence without waiting for
         // anti-entropy repair. When zero replicas ACK'd the mutation is
         // still recorded as a hint so it can be replayed when nodes recover.
-        //
-        // Hint store failures are logged as errors (not warnings) so they
-        // are visible in monitoring. The write still proceeds — hint loss
-        // means anti-entropy repair must eventually fix divergence.
         if !failed_replicas.is_empty() {
             if let Some(ref body) = body {
                 self.store_hints_for_replicas(
@@ -874,171 +814,75 @@ impl ClusterCoordinator {
             .collect();
         drop(ring);
 
-        // Keep local storage off the async worker: a filesystem or commit-log
-        // wait must not consume a CQL runtime thread. Remote writes are
-        // task-backed so post-quorum sends survive coordinator return.
+        // Fan out; every replica write reports to `fan_out` (see
+        // `write_fanout.rs`). Local storage stays off the async worker.
+        let mut fan_out = FanOutCollector::new(
+            replica_targets.len(),
+            self.straggler_hint(
+                table_id,
+                key,
+                Some(&body),
+                timestamp,
+                "NTS replica write failed after quorum was satisfied",
+            ),
+            permit,
+        );
         let mut local_row = Some(row);
+        for (replica_id, remote, dc) in replica_targets {
+            let is_local = replica_id == self.local_node_id
+                || remote
+                    .as_ref()
+                    .is_some_and(|(host, _)| *host == local_host_id);
+            if !is_local {
+                self.spawn_remote_replica_write(
+                    &mut fan_out,
+                    replica_id,
+                    remote,
+                    Some(body.clone()),
+                    dc,
+                );
+                continue;
+            }
+            let Some(row) = local_row.take() else {
+                tracing::error!(replica_id, "token ring returned local replica twice");
+                continue;
+            };
+            self.spawn_local_replica_write(&mut fan_out, table_id, key, row, timestamp, dc);
+        }
+
+        // Collect results until the DC-aware level is met. Returning drops
+        // `fan_out`, which hands outstanding writes to the straggler path.
         let mut total_acks = 0usize;
         let mut dc_acks: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         let mut failed_replicas: Vec<uuid::Uuid> = Vec::new();
-        let mut fan_out: FuturesUnordered<NtsReplicaWriteJoin> = replica_targets
-            .into_iter()
-            .filter_map(|(replica_id, remote, dc)| {
-                let work = if replica_id == self.local_node_id
-                    || remote
-                        .as_ref()
-                        .is_some_and(|(host, _)| *host == local_host_id)
-                {
-                    let Some(row) = local_row.take() else {
-                        tracing::error!(replica_id, "token ring returned local replica twice");
-                        return None;
-                    };
-                    metrics::inc_replica_write_attempt(true);
-                    let storage = Arc::clone(&self.storage);
-                    let table_id = table_id.clone();
-                    let key = key.clone();
-                    return Some(tokio::spawn(async move {
-                        let result = match spawn_storage_blocking(move || {
-                            storage.write(&table_id, &key, row, timestamp)
-                        })
-                        .await
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                metrics::inc_replica_write_ack(true);
-                                ReplicaResult::Ack { host_id: None }
-                            }
-                            Ok(Err(e)) => {
-                                tracing::warn!(%e, "local NTS write failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                            Err(e) => {
-                                tracing::warn!(%e, "local NTS storage worker failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                        };
-                        (result, dc)
-                    }));
-                } else {
-                    NtsReplicaWriteWork::Remote {
-                        remote,
-                        body: body.clone(),
-                        dc,
-                    }
-                };
-                let peer_manager = self.peer_manager.clone();
-
-                Some(
-                    ferrosa_net::task_pool::TaskPool::current("coordinator-remote-write").spawn(
-                        async move {
-                            match work {
-                                NtsReplicaWriteWork::Remote { remote, body, dc } => {
-                                    metrics::inc_replica_write_attempt(false);
-                                    let result = match remote {
-                                None => ReplicaResult::Failure { host_id: None },
-                                Some((hid, addr)) => {
-                                    match ClusterCoordinator::send_remote_write_with_reconnect(
-                                        peer_manager,
-                                        hid,
-                                        &addr,
-                                        Message::MutationForward(body),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Message::MutationAck(_)) => {
-                                            metrics::inc_replica_write_ack(false);
-                                            ReplicaResult::Ack { host_id: Some(hid) }
-                                        }
-                                        Ok(_) => {
-                                            metrics::inc_replica_write_failure(false);
-                                            ReplicaResult::Failure { host_id: Some(hid) }
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(%e, %hid, "NTS MutationForward failed");
-                                            metrics::inc_replica_write_failure(false);
-                                            ReplicaResult::Failure { host_id: Some(hid) }
-                                        }
-                                    }
-                                }
-                            };
-                                    (result, dc)
-                                }
-                            }
-                        },
-                    ),
-                )
-            })
-            .collect();
-
-        // Drain results, track per-DC if EACH_QUORUM.
-        let progress = quorum(total_acks, &dc_acks);
-        let satisfied = progress.satisfied();
-        if satisfied {
-            Self::spawn_post_quorum_hint_drain_nts(
-                fan_out,
-                self.hint_store.clone(),
-                table_id.clone(),
-                key.clone(),
-                body,
-                timestamp,
-                "NTS replica write failed after quorum was satisfied",
-                permit,
-            );
-            return Ok(());
-        }
-
-        while let Some(joined) = fan_out.next().await {
-            let (result, dc) = match joined {
-                Ok(result) => result,
-                Err(e) => {
-                    tracing::warn!(%e, "NTS replica write task failed");
-                    continue;
-                }
+        let mut progress = quorum(total_acks, &dc_acks);
+        while !progress.satisfied() {
+            let Some(reported) = fan_out.next().await else {
+                break;
             };
-            match result {
-                ReplicaResult::Ack { .. } => {
+            match reported {
+                Reported::Done {
+                    result: ReplicaResult::Ack { .. },
+                    dc,
+                } => {
                     total_acks += 1;
                     *dc_acks.entry(dc).or_insert(0) += 1;
                 }
-                ReplicaResult::Failure { host_id: Some(hid) } => {
-                    failed_replicas.push(hid);
+                Reported::Done {
+                    result: ReplicaResult::Failure { host_id: Some(hid) },
+                    ..
+                } => failed_replicas.push(hid),
+                Reported::Done {
+                    result: ReplicaResult::Failure { host_id: None },
+                    ..
+                } => {}
+                Reported::Lost => {
+                    tracing::warn!("NTS replica write task ended without a result");
                 }
-                ReplicaResult::Failure { host_id: None } => {}
             }
-
-            let progress = quorum(total_acks, &dc_acks);
-            let satisfied = progress.satisfied();
-            if satisfied {
-                if !failed_replicas.is_empty() {
-                    self.store_hints_for_replicas(
-                        table_id,
-                        key,
-                        &body,
-                        timestamp,
-                        failed_replicas,
-                        "NTS replica write failed before quorum was satisfied",
-                    )?;
-                }
-                Self::spawn_post_quorum_hint_drain_nts(
-                    fan_out,
-                    self.hint_store.clone(),
-                    table_id.clone(),
-                    key.clone(),
-                    body,
-                    timestamp,
-                    "NTS replica write failed after quorum was satisfied",
-                    permit,
-                );
-                return Ok(());
-            }
+            progress = quorum(total_acks, &dc_acks);
         }
-
-        // Check satisfaction.
-        let progress = quorum(total_acks, &dc_acks);
-        let satisfied = progress.satisfied();
 
         // Store hints for ALL failed replicas regardless of quorum outcome.
         // Even when the write fails (below quorum), hints record the mutation
@@ -1054,7 +898,7 @@ impl ClusterCoordinator {
             )?;
         }
 
-        if satisfied {
+        if progress.satisfied() {
             Ok(())
         } else {
             Err(ClusterError::WriteTimeout {
@@ -1062,92 +906,6 @@ impl ClusterCoordinator {
                 received: progress.received,
                 required: progress.required,
             })
-        }
-    }
-}
-
-async fn drain_post_quorum_replica_writes(
-    mut fan_out: FuturesUnordered<ReplicaWriteJoin>,
-    hint_store: Option<Arc<crate::hints::HintStore>>,
-    table_id: TableId,
-    key: DecoratedKey,
-    body: Bytes,
-    timestamp: i64,
-    reason: &'static str,
-) {
-    let mut failed_replicas = Vec::new();
-    while let Some(joined) = fan_out.next().await {
-        match joined {
-            Ok(ReplicaResult::Ack { host_id: Some(_) }) => {
-                metrics::inc_post_quorum_remote_ack();
-            }
-            Ok(ReplicaResult::Ack { host_id: None }) => {}
-            Ok(ReplicaResult::Failure { host_id: Some(hid) }) => {
-                metrics::inc_post_quorum_remote_failure();
-                failed_replicas.push(hid);
-            }
-            Ok(ReplicaResult::Failure { host_id: None }) => {}
-            Err(e) => {
-                tracing::warn!(%e, "post-quorum replica write task failed");
-            }
-        }
-    }
-
-    if !failed_replicas.is_empty() {
-        let failed_count = failed_replicas.len();
-        if let Err(e) = ClusterCoordinator::store_hints_with_store(
-            hint_store.as_ref(),
-            &table_id,
-            &key,
-            &body,
-            timestamp,
-            failed_replicas,
-            reason,
-        ) {
-            tracing::error!(%e, failed_count, reason, "post-quorum hint store failed");
-        }
-    }
-}
-
-async fn drain_post_quorum_nts_replica_writes(
-    mut fan_out: FuturesUnordered<NtsReplicaWriteJoin>,
-    hint_store: Option<Arc<crate::hints::HintStore>>,
-    table_id: TableId,
-    key: DecoratedKey,
-    body: Bytes,
-    timestamp: i64,
-    reason: &'static str,
-) {
-    let mut failed_replicas = Vec::new();
-    while let Some(joined) = fan_out.next().await {
-        match joined {
-            Ok((ReplicaResult::Ack { host_id: Some(_) }, _)) => {
-                metrics::inc_post_quorum_remote_ack();
-            }
-            Ok((ReplicaResult::Ack { host_id: None }, _)) => {}
-            Ok((ReplicaResult::Failure { host_id: Some(hid) }, _)) => {
-                metrics::inc_post_quorum_remote_failure();
-                failed_replicas.push(hid);
-            }
-            Ok((ReplicaResult::Failure { host_id: None }, _)) => {}
-            Err(e) => {
-                tracing::warn!(%e, "post-quorum NTS replica write task failed");
-            }
-        }
-    }
-
-    if !failed_replicas.is_empty() {
-        let failed_count = failed_replicas.len();
-        if let Err(e) = ClusterCoordinator::store_hints_with_store(
-            hint_store.as_ref(),
-            &table_id,
-            &key,
-            &body,
-            timestamp,
-            failed_replicas,
-            reason,
-        ) {
-            tracing::error!(%e, failed_count, reason, "post-quorum NTS hint store failed");
         }
     }
 }
@@ -2750,6 +2508,10 @@ mod tests {
         // nonexistent table, but depends on coordinator error handling).
     }
 }
+
+#[cfg(test)]
+#[path = "write_straggler_tests.rs"]
+mod straggler_tests;
 
 #[cfg(test)]
 mod blocking_storage_tests {

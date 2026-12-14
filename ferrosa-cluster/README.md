@@ -537,7 +537,16 @@ build; the codec's own cost is its delta against `none`.
   participant sets instead of replicating every key to every connected peer.
 - `coordinator/write.rs` — replica fan-out with `cl.block_for(rf)` ack threshold,
   NTS / `LOCAL_QUORUM` / `EACH_QUORUM` per-DC variants, hinted handoff for failed
-  replicas, post-quorum hint drain, lazy mutation encoding.
+  replicas, post-quorum straggler hints, lazy mutation encoding.
+- `coordinator/write_fanout.rs` — collects one write's replica results without a
+  task per write. Each replica task reports into a per-write slot sized to the
+  replica count; once the coordinator returns, a straggler hints its own failure
+  from its own task (no drain task, no shared queue, nothing to overflow). A
+  replica task that ends without a result is counted in
+  `ferrosa_coordinator_post_quorum_lost_total` and logged at WARN. The write's
+  admission permit is released when the last straggler reports. Bench:
+  `cargo bench -p ferrosa-cluster --bench post_quorum_fanout` (3 remote replicas,
+  QUORUM, third replica slow).
 - `coordinator/read.rs` — two-phase digest reads over the purged view (CL-80),
   inline read repair on digest mismatch (fail-loud `ReadTimeout` rather than serve
   stale) that sends each target only what it cannot drop itself, judged by the

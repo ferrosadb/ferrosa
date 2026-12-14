@@ -11,6 +11,21 @@ reference/decision specs, and the dependency/usage review. Ordered by value.
 
 ## Recently addressed
 
+- **No task per write for post-quorum stragglers (t_893c8af8).** The write
+  coordinator spawned one drain task per write to poll the replica writes still
+  outstanding after quorum (3.6% of CPU in a lab flame graph). Each replica task
+  now reports into a per-write slot and, after the coordinator returns, settles
+  its own result: hint on failure or timeout, post-quorum metrics, permit release
+  with the last report. Same hints, same data-lane timeout, same permit bound.
+  Tests: `coordinator::write::straggler_tests::*` (timeout, failure and ack
+  stragglers through both write entry points; task count per outstanding
+  straggler, red before), `coordinator::write::fanout::tests::*`. Bench:
+  `benches/post_quorum_fanout.rs`. Open: on a Mac the bench shows wall time per
+  batch ~7% slower than before in both run orders, and coordinator busy time
+  that moves with run order (not yet a measured saving); the cause of the wall
+  difference is not yet found. Needs that explained and a lab triage run before
+  merge.
+
 - **A caller that stopped waiting stranded its Accord transaction (CL-93,
   t_7f4b2649).** `run_transaction` now runs the protocol on its own task, so a
   dropped caller future (timeout, closed connection, advisory-lock renewal at its

@@ -8,6 +8,7 @@ static LOCAL_WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static REMOTE_WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static POST_QUORUM_REMOTE_ACKS: AtomicU64 = AtomicU64::new(0);
 static POST_QUORUM_REMOTE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static POST_QUORUM_LOST: AtomicU64 = AtomicU64::new(0);
 static HINTS_STORED: AtomicU64 = AtomicU64::new(0);
 static HINTS_REJECTED: AtomicU64 = AtomicU64::new(0);
 static INBOUND_MUTATION_FORWARDS: AtomicU64 = AtomicU64::new(0);
@@ -57,6 +58,12 @@ pub fn inc_post_quorum_remote_ack() {
 
 pub fn inc_post_quorum_remote_failure() {
     POST_QUORUM_REMOTE_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A replica task ended (panic or cancellation) after quorum without
+/// reporting a result, so no hint could be decided for it.
+pub fn inc_post_quorum_lost() {
+    POST_QUORUM_LOST.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn inc_hint_stored(count: usize) {
@@ -119,6 +126,9 @@ pub fn render_prometheus() -> String {
          # HELP ferrosa_coordinator_post_quorum_remote_failures_total Remote write failures observed after client-visible quorum was satisfied.\n\
          # TYPE ferrosa_coordinator_post_quorum_remote_failures_total counter\n\
          ferrosa_coordinator_post_quorum_remote_failures_total {}\n\
+         # HELP ferrosa_coordinator_post_quorum_lost_total Replica write tasks that ended without a result after client-visible quorum was satisfied (panic or cancellation; no hint possible).\n\
+         # TYPE ferrosa_coordinator_post_quorum_lost_total counter\n\
+         ferrosa_coordinator_post_quorum_lost_total {}\n\
          # HELP ferrosa_coordinator_hints_stored_total Hints successfully written by coordinators.\n\
          # TYPE ferrosa_coordinator_hints_stored_total counter\n\
          ferrosa_coordinator_hints_stored_total {}\n\
@@ -134,7 +144,7 @@ pub fn render_prometheus() -> String {
          # HELP ferrosa_coordinator_inbound_mutation_failures_total MutationForward writes that failed on this node.\n\
          # TYPE ferrosa_coordinator_inbound_mutation_failures_total counter\n\
          ferrosa_coordinator_inbound_mutation_failures_total {}\n\
-         # HELP ferrosa_coordinator_write_admission_in_flight Client-visible writes holding coordinator admission permits, including post-quorum replica drain.\n\
+         # HELP ferrosa_coordinator_write_admission_in_flight Client-visible writes holding coordinator admission permits, including writes whose post-quorum replica sends are still outstanding.\n\
          # TYPE ferrosa_coordinator_write_admission_in_flight gauge\n\
          ferrosa_coordinator_write_admission_in_flight {}\n\
          # HELP ferrosa_coordinator_write_admission_in_flight_max Maximum writes holding coordinator admission permits since process start.\n\
@@ -151,6 +161,7 @@ pub fn render_prometheus() -> String {
         REMOTE_WRITE_FAILURES.load(Ordering::Relaxed),
         POST_QUORUM_REMOTE_ACKS.load(Ordering::Relaxed),
         POST_QUORUM_REMOTE_FAILURES.load(Ordering::Relaxed),
+        POST_QUORUM_LOST.load(Ordering::Relaxed),
         HINTS_STORED.load(Ordering::Relaxed),
         HINTS_REJECTED.load(Ordering::Relaxed),
         INBOUND_MUTATION_FORWARDS.load(Ordering::Relaxed),

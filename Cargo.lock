@@ -2332,6 +2332,7 @@ dependencies = [
  "bytes",
  "capnp",
  "crc32fast",
+ "criterion",
  "dashmap",
  "ferrosa-cdc",
  "ferrosa-common",

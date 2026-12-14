@@ -39,6 +39,7 @@ tracing-subscriber = { version = "0.3", features = ["registry"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [dev-dependencies]
+criterion = "0.5"
 object_store = "0.11"
 # `test-support` exposes `compaction::cancel_harness`, used to hold a compaction
 # in flight deterministically (ddl_path drop-during-compaction test).
@@ -116,3 +117,12 @@ required-features = ["perf-tests"]
 [[test]]
 name = "pg_commit_path_key_attribution"
 required-features = ["alloc-probe"]
+
+# ── benches ─────────────────────────────────────────────────────────────
+# `benches/post_quorum_fanout.rs`: write fan-out to 3 remote replicas at
+# QUORUM (2) with the third replica slow, so every write leaves a post-quorum
+# straggler. Microbenchmark over loopback; run with
+# `cargo bench -p ferrosa-cluster --bench post_quorum_fanout`.
+[[bench]]
+name = "post_quorum_fanout"
+harness = false

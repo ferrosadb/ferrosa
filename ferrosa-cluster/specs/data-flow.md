@@ -61,14 +61,19 @@ flowchart TD
     COLLECT --> MET{"acks gte block_for rf ?"}
     MET -->|no, timed out| WT["return WriteTimeout"]
     MET -->|yes| HINT["store hints for failed replicas<br/>(HintStore, byte-budget capped)"]
-    HINT --> DRAIN["spawn post-quorum hint drain<br/>(detached, holds permit)"]
-    DRAIN --> OK["return Ok to front-end"]
+    HINT --> DETACH["drop FanOutCollector: detach<br/>(stragglers settle themselves)"]
+    DETACH --> OK["return Ok to front-end"]
 
     HINT -.->|no hint store| WARN["log ERROR: divergent replicas<br/>need anti-entropy repair"]
 ```
 
-Key points: the permit is held by the post-quorum drain task so stragglers are
-captured as hints without blocking the client. NTS / `LOCAL_QUORUM` /
+Key points: every replica write runs in its own task and reports to the write's
+`FanOutCollector` (`coordinator/write_fanout.rs`). When the coordinator returns,
+the collector detaches; a straggler that fails or times out after that stores
+its own hint from its own task, so stragglers are captured as hints without
+blocking the client and without a drain task per write. The write's permit
+lives in the shared fan-out state and is released when the last straggler
+reports. NTS / `LOCAL_QUORUM` /
 `EACH_QUORUM` variants compute per-DC ack thresholds via `block_for_dc`. The
 symmetric read path issues one full read plus `block_for - 1` digest reads, then
 on digest mismatch fail-loud re-fetches the newest copy and repairs stale
