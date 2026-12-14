@@ -326,8 +326,8 @@ Every key above follows the bridge rules: the TOML value wins over the environme
 | `FERROSA_COMPACTION_READAHEAD_BYTES` | Read-ahead window for direct compaction scans | SSTable scan default |
 | `FERROSA_INDEX_SIDECAR_TIMEOUT_MS` | Timeout for a remote index-sidecar request | `30000` (30 s) |
 | `FERROSA_RAFT_RUNTIME_THREADS` (TOML `[runtime] raft_worker_threads`) | Raft runtime worker threads. Its blocking pool is deliberately not capped | `8` |
-| `FERROSA_DATA_RUNTIME_THREADS` (TOML `[runtime] data_worker_threads`) | Data runtime worker threads (internode lanes, forwarding, streaming, repair) | `8` |
-| `FERROSA_CQL_RUNTIME_THREADS` (TOML `[runtime] cql_worker_threads`) | CQL runtime worker threads (accept loop, connections, request dispatch) | `8` |
+| `FERROSA_DATA_RUNTIME_THREADS` (TOML `[runtime] data_worker_threads`) | Data runtime worker threads (internode lanes, forwarding, streaming, repair) | Host CPU count |
+| `FERROSA_CQL_RUNTIME_THREADS` (TOML `[runtime] cql_worker_threads`) | CQL runtime worker threads (accept loop, connections, request dispatch) | Host CPU count |
 | `FERROSA_BACKGROUND_RUNTIME_THREADS` (TOML `[runtime] background_worker_threads`) | Background runtime worker threads | `2` |
 | `FERROSA_DATA_MAX_BLOCKING` (TOML `[runtime] data_max_blocking_threads`) | Blocking-task thread cap for the data runtime | `max(cores × 8, 8)` |
 | `FERROSA_CQL_MAX_BLOCKING` (TOML `[runtime] cql_max_blocking_threads`) | Blocking-task thread cap for the CQL runtime (bcrypt logins run here) | `max(cores × 2, 4)` |
