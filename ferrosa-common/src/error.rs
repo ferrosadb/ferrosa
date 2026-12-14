@@ -104,6 +104,16 @@ pub enum ErrorKind {
         /// The table as `keyspace.table`, for the message and that mapping.
         table: String,
     },
+    /// The object store did not deliver an object it holds: the request
+    /// failed (network, timeout, throttling, credentials), as opposed to the
+    /// object being absent or its bytes failing to parse.
+    ///
+    /// Typed, never string-matched, so the read path can tell a store outage
+    /// from a corrupt SSTable: an outage fails the read loud but must not
+    /// quarantine the generation, which is healthy and readable again once the
+    /// store answers (t_bbf28115, R2 outage on the Mac memory cluster
+    /// 2026-12-13).
+    ObjectStoreUnavailable(String),
 }
 
 impl Error {
@@ -139,6 +149,13 @@ impl Error {
             min_token,
             max_token,
         })
+    }
+
+    /// Whether the object store failed to deliver an object it holds
+    /// ([`ErrorKind::ObjectStoreUnavailable`]): an outage, not a statement
+    /// about the object's bytes.
+    pub fn is_object_store_unavailable(&self) -> bool {
+        matches!(self.kind(), ErrorKind::ObjectStoreUnavailable(_))
     }
 
     /// When this error is a [`ErrorKind::CorruptSstable`], return the corrupt
@@ -177,6 +194,9 @@ impl Error {
     }
     pub fn UnsupportedCompression(codec: String) -> Self {
         ErrorKind::UnsupportedCompression(codec).into()
+    }
+    pub fn ObjectStoreUnavailable(msg: String) -> Self {
+        ErrorKind::ObjectStoreUnavailable(msg).into()
     }
 }
 
@@ -261,6 +281,7 @@ impl fmt::Display for ErrorKind {
             // Same wording as the engine's `require_table` refusal, so a log
             // line reads the same whichever helper raised it.
             ErrorKind::NoSuchTable { table } => write!(f, "table not registered: {table}"),
+            ErrorKind::ObjectStoreUnavailable(msg) => write!(f, "object store unavailable: {msg}"),
         }
     }
 }

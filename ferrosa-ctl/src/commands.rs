@@ -37,9 +37,8 @@ pub mod sstable;
 
 /// Render a `QueryResult` as a plain table and print it to stdout.
 ///
-/// The header row comes from `result.column_names`. Each data row uses
-/// column bytes decoded as UTF-8 (falling back to `"<binary>"` on error,
-/// and `"NULL"` for SQL null).
+/// The header row comes from `result.column_names`. Each cell is rendered
+/// by its column's CQL type ([`table_cells`]); `"NULL"` for SQL null.
 pub fn print_table(result: &QueryResult) {
     let mut builder = Builder::default();
 
@@ -47,23 +46,77 @@ pub fn print_table(result: &QueryResult) {
     builder.push_record(result.column_names.clone());
 
     // Data rows
-    for row in &result.rows {
-        let cells: Vec<String> = row
-            .columns
-            .iter()
-            .map(|cell| match cell {
-                None => "NULL".to_string(),
-                Some(bytes) => std::str::from_utf8(bytes)
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|_| "<binary>".to_string()),
-            })
-            .collect();
+    for cells in table_cells(result) {
         builder.push_record(cells);
     }
 
     let mut table = builder.build();
     table.with(Style::sharp());
     println!("{table}");
+}
+
+/// The text [`print_table`] shows for each cell, row by row, rendered by the
+/// column's CQL type. Every cell used to be decoded as UTF-8, so a bigint
+/// printed as control characters or `<binary>` and a uuid or inet as glyphs
+/// (t_175539d6).
+pub fn table_cells(result: &QueryResult) -> Vec<Vec<String>> {
+    result
+        .rows
+        .iter()
+        .map(|row| {
+            row.columns
+                .iter()
+                .enumerate()
+                .map(|(i, cell)| match cell {
+                    None => "NULL".to_string(),
+                    Some(bytes) => render_cell(result.column_types.get(i).copied(), bytes),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// One cell's text for CQL type id `type_id`. A value whose length does not
+/// fit its type, or a type with no text form here (collections, UDTs), prints
+/// as `0x`-hex rather than as guessed text.
+pub(crate) fn render_cell(type_id: Option<u16>, bytes: &[u8]) -> String {
+    fn fixed<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+        bytes.try_into().ok()
+    }
+    let text = match type_id {
+        // bigint, counter, timestamp (ms since the epoch)
+        Some(0x0002 | 0x0005 | 0x000B) => {
+            fixed::<8>(bytes).map(|b| i64::from_be_bytes(b).to_string())
+        }
+        Some(0x0009) => fixed::<4>(bytes).map(|b| i32::from_be_bytes(b).to_string()),
+        Some(0x0013) => fixed::<2>(bytes).map(|b| i16::from_be_bytes(b).to_string()),
+        Some(0x0014) => fixed::<1>(bytes).map(|b| i8::from_be_bytes(b).to_string()),
+        Some(0x0004) => fixed::<1>(bytes).map(|b| (b[0] != 0).to_string()),
+        Some(0x0007) => fixed::<8>(bytes).map(|b| f64::from_be_bytes(b).to_string()),
+        Some(0x0008) => fixed::<4>(bytes).map(|b| f32::from_be_bytes(b).to_string()),
+        // uuid, timeuuid
+        Some(0x000C | 0x000F) => uuid::Uuid::from_slice(bytes).ok().map(|u| u.to_string()),
+        Some(0x0010) => match bytes.len() {
+            4 => fixed::<4>(bytes).map(|b| std::net::Ipv4Addr::from(b).to_string()),
+            16 => fixed::<16>(bytes).map(|b| std::net::Ipv6Addr::from(b).to_string()),
+            _ => None,
+        },
+        // ascii, varchar/text, and results with no type metadata
+        Some(0x0001 | 0x000D) | None => std::str::from_utf8(bytes).ok().map(str::to_string),
+        Some(_) => None,
+    };
+    text.unwrap_or_else(|| hex_cell(bytes))
+}
+
+fn hex_cell(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("0x");
+    for b in bytes {
+        // Writing into a String cannot fail.
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Print a one-line summary when the result set is empty.
@@ -1486,6 +1539,7 @@ mod tests {
 
     fn make_result(col_names: &[&str], rows: Vec<Vec<Option<&'static [u8]>>>) -> QueryResult {
         QueryResult {
+            column_types: Vec::new(),
             column_names: col_names.iter().map(|s| s.to_string()).collect(),
             rows: rows
                 .into_iter()

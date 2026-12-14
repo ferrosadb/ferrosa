@@ -444,6 +444,61 @@ async fn active_queries_has_all_expected_columns() {
 }
 
 // ---------------------------------------------------------------------------
+// Tests — the printed table shows typed values (t_175539d6)
+// ---------------------------------------------------------------------------
+
+/// `ferrosa-ctl storage` printed bigint columns as `<binary>` or control
+/// characters and `peers` printed blank peer ids, because every cell was
+/// decoded as UTF-8 whatever its column type (seen 2026-12-14 against the Mac
+/// memory cluster). Through the real server and client, a bigint must print as
+/// its decimal value, a uuid in canonical form, and an inet as an address.
+#[tokio::test]
+async fn printed_cells_show_bigint_uuid_and_inet_values() {
+    let (mut client, _state, _dir) = boot_and_connect().await;
+
+    // `SELECT *` and columns by name, as ferrosa-ctl itself queries. A
+    // single-column projection of this virtual table returns every column
+    // (t_ac4b3740, filed separately), so it cannot be the fixture.
+    let conns = client
+        .query("SELECT * FROM system_observability.connections")
+        .await
+        .expect("SELECT connections failed");
+    let served = column_index(&conns, "requests_served").expect("requests_served column");
+    let raw = conns.rows[0].columns[served]
+        .clone()
+        .expect("requests_served set");
+    let expected = i64::from_be_bytes(raw.as_slice().try_into().expect("8-byte bigint"));
+    assert_eq!(
+        ferrosa_ctl::commands::table_cells(&conns)[0][served],
+        expected.to_string(),
+        "a bigint cell prints as its decimal value"
+    );
+
+    let local = client
+        .query("SELECT * FROM system.local")
+        .await
+        .expect("SELECT system.local failed");
+    let host_idx = column_index(&local, "host_id").expect("host_id column");
+    let rpc_idx = column_index(&local, "rpc_address").expect("rpc_address column");
+    let host_id = local.rows[0].columns[host_idx]
+        .clone()
+        .expect("host_id set");
+    let cells = &ferrosa_ctl::commands::table_cells(&local)[0];
+    assert_eq!(
+        cells[host_idx],
+        uuid::Uuid::from_slice(&host_id)
+            .expect("16-byte uuid")
+            .to_string(),
+        "a uuid cell prints in canonical form"
+    );
+    assert!(
+        cells[rpc_idx].parse::<std::net::IpAddr>().is_ok(),
+        "an inet cell prints as an address, got {:?}",
+        cells[rpc_idx]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Tests — peer_address is populated correctly
 // ---------------------------------------------------------------------------
 

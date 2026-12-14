@@ -3369,6 +3369,14 @@ impl MissingSstableCache {
             Err(e) => {
                 self.open_failures
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // An object store that did not answer says nothing about
+                // whether the generation exists: remembering it as missing
+                // would answer every read for the next `ttl` with a
+                // not-found error the range read then reports as corruption
+                // (t_bbf28115). Fail this open only.
+                if e.is_object_store_unavailable() {
+                    return Err(e);
+                }
                 if self.record_at(gen, Instant::now()) {
                     tracing::warn!(
                         gen,
@@ -4894,6 +4902,27 @@ impl<F: FlushTarget> TableStore<F> {
         if let Some(reason) = ferrosa_common::read_scope::refused() {
             return ferrosa_common::read_scope::refuse(reason);
         }
+        // The object store did not answer: an outage says nothing about the
+        // SSTable. Fail the read loud with the store's error, never as
+        // `CorruptSstable`, so the scan neither re-tries fresh views (they
+        // read the same store) nor quarantines a healthy generation
+        // (t_bbf28115). The next read after the store recovers serves it.
+        if cause.is_object_store_unavailable() {
+            self.sstable_read_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                op,
+                stage,
+                gen = %desc.gen,
+                %cause,
+                "SSTable in the read's view could not be fetched: the object store is \
+                 unavailable; failing the read without quarantining the generation"
+            );
+            return ferrosa_common::Error::ObjectStoreUnavailable(format!(
+                "gen {}: {cause}",
+                desc.gen
+            ));
+        }
         tracing::warn!(
             op,
             stage,
@@ -5199,6 +5228,9 @@ impl<F: FlushTarget> TableStore<F> {
             });
             match deletion {
                 Ok(deletion) => best = crate::table_tombstone::newest_deletion(best, deletion),
+                // Already logged by `unreadable_sstable`; an outage fails the
+                // read rather than marking the generation corrupt (t_bbf28115).
+                Err(e) if e.is_object_store_unavailable() => return Err(e),
                 Err(_) => {
                     corrupt.get_or_insert_with(|| CorruptSstableId::from_descriptor(desc));
                 }
@@ -5405,6 +5437,11 @@ impl<F: FlushTarget> TableStore<F> {
             let sstable = match self.open_reader(desc) {
                 Ok(r) => r,
                 Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
+                // The object store did not answer: fail this read loud, never
+                // mark the generation corrupt (t_bbf28115).
+                Err(e) if e.is_object_store_unavailable() => {
+                    return Err(self.unreadable_sstable("point_read", "open", desc, &e));
+                }
                 Err(e) => {
                     tracing::error!(%e, gen = %desc.gen, "point read: failed to open SSTable reader");
                     self.sstable_read_errors
@@ -5441,6 +5478,11 @@ impl<F: FlushTarget> TableStore<F> {
                 // Not an SSTable failure: the resident-only read stopped
                 // before I/O. No error count, no log, no retry.
                 Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
+                // A page fetch the object store did not answer: an outage,
+                // not this SSTable's fault (t_bbf28115).
+                Err(e) if e.is_object_store_unavailable() => {
+                    return Err(self.unreadable_sstable("point_read", "read", desc, &e));
+                }
                 Err(e) => {
                     // A mid-read error after a SUCCESSFUL open is the residual
                     // read-vs-compaction window: the descriptor came from a view
@@ -5631,6 +5673,9 @@ impl<F: FlushTarget> TableStore<F> {
             let sstable = match self.open_reader(desc) {
                 Ok(r) => r,
                 Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
+                Err(e) if e.is_object_store_unavailable() => {
+                    return Err(self.unreadable_sstable("clustering_read", "open", desc, &e));
+                }
                 Err(e) => {
                     tracing::error!(%e, gen = %desc.gen, "clustering read: failed to open SSTable reader");
                     self.sstable_read_errors
@@ -5650,6 +5695,9 @@ impl<F: FlushTarget> TableStore<F> {
                 }
                 Ok(None) => {}
                 Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
+                Err(e) if e.is_object_store_unavailable() => {
+                    return Err(self.unreadable_sstable("clustering_read", "read", desc, &e));
+                }
                 Err(e) => {
                     // Mid-read error after a successful open: same residual
                     // read-vs-compaction window as the partition-read path —
