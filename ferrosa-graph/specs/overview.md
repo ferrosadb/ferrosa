@@ -267,3 +267,11 @@ change is refused before DDL or storage rotation, and failure/RESET discards
 staged rows and releases writer ownership. Existing scalar columns retain the
 shared automatic-index setup; index readiness never bypasses the transaction's
 read-your-writes overlay.
+
+### Graph HTTP login
+
+The middleware passes each request's credentials to the schema registry
+on a blocking worker. A failed worker or rejected login returns HTTP 401.
+The handler receives the current authentication context and authorizes
+the requested operation. Neither a persistent connection nor a previous
+request grants the next request access.
