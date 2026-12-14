@@ -152,3 +152,18 @@ System-schema metadata uses the immutable shared text/blob variants of the commo
 ### Canonical permission JSON
 
 System-table grant projection sorts permission names before JSON encoding. The array representation remains compatible with older rows, while its bytes depend on the permission set rather than hash iteration order. This canonical encoding does not replace projection ordering or conflict resolution.
+
+### Graph password verification lifetime
+
+The graph-only entry point uses a lazy, per-registry table of 1,024 slots.
+Each slot holds a keyed digest of length-delimited credentials, a weak
+reference to the verified schema snapshot and the time of verification.
+A slot hit requires the same digest and snapshot and expires after 60
+seconds even under continuous traffic. A collision can replace an entry
+only after successful verification. Concurrent misses share a slot lock.
+
+Schema publication invalidates old proofs. A snapshot change during
+verification sends the request through ordinary authentication. If the
+random key cannot be initialized, the registry uses normal verification.
+Rate limits, audit events, login eligibility and authorization still apply
+on each request. The table stores no passwords or role grants.

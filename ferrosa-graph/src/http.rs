@@ -1,8 +1,8 @@
 //! Module: Serve authenticated bounded HTTP/JSON graph and durable CDC requests.
 //! Correctness: Correct when authentication and authorization precede storage I/O,
 //! request/page bounds are enforced, and storage failures return sanitized typed responses.
-//! Last revised: 2026-08-29
-//! Last changed: Added authenticated durable cursor-page admission and replay.
+//! Last revised: 2026-12-14
+//! Last changed: Offload verification and reuse successful graph password checks.
 //!
 //! Provides a REST API for executing Cypher queries, explaining query plans,
 //! inspecting graph schema, and health checks. Includes Basic auth middleware (T2),
@@ -288,12 +288,22 @@ async fn auth_middleware(
             .into_response();
     };
 
-    match state.schema.authenticate(username, password) {
-        Ok(auth_ctx) => {
+    let username = username.to_owned();
+    let password = password.to_owned();
+    // The first request still performs a full password hash. Keep it and
+    // concurrent waiters off the async workers handling graph queries.
+    match tokio::task::spawn_blocking(move || {
+        state
+            .schema
+            .authenticate_graph_request(&username, &password)
+    })
+    .await
+    {
+        Ok(Ok(auth_ctx)) => {
             req.extensions_mut().insert(auth_ctx);
             next.run(req).await
         }
-        Err(_) => (
+        Ok(Err(_)) | Err(_) => (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
                 error: "authentication failed".to_string(),

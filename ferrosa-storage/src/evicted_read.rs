@@ -51,6 +51,22 @@ const MAX_RUN_PAGES: usize = 8;
 /// Object-info entries kept per store before the table is rebuilt from scratch.
 const MAX_OBJECT_INFOS: usize = 4096;
 
+/// The error for a store request that failed for `context`.
+///
+/// `NotFound` keeps its old meaning (the object is gone, which a caller
+/// reports as missing or unreadable); every other `object_store` error means
+/// the store did not deliver an object it may well hold (network, timeout,
+/// throttling, credentials), so it is [`Error::ObjectStoreUnavailable`] — an
+/// outage, not a statement about the SSTable's bytes. Reporting it as
+/// `InvalidFormat` let a range read quarantine a healthy generation during an
+/// R2 outage (t_bbf28115).
+fn store_request_failed(context: String, e: object_store::Error) -> Error {
+    match e {
+        object_store::Error::NotFound { .. } => Error::InvalidFormat(format!("{context}: {e}")),
+        e => Error::ObjectStoreUnavailable(format!("{context}: {e}")),
+    }
+}
+
 /// Every component the engine uploads, as named in the object store.
 const SSTABLE_COMPONENTS: &[&str] = &[
     "Data.db",
@@ -441,10 +457,10 @@ impl EvictedReadStore {
             Ok(meta) => meta.size as u64,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(e) => {
-                return Err(Error::InvalidFormat(format!(
-                    "failed SSTable component head {}: {e}",
-                    loc.key
-                )));
+                return Err(store_request_failed(
+                    format!("failed SSTable component head {}", loc.key),
+                    e,
+                ));
             }
         };
         let info = Arc::new(ObjectInfo {
@@ -661,9 +677,10 @@ impl EvictedReadStore {
                 async move { store.get_range(&get_key, range).await },
             )
             .map_err(|e| {
-                Error::InvalidFormat(format!(
-                    "failed ranged SSTable read {key} [{start}, {end}): {e}"
-                ))
+                store_request_failed(
+                    format!("failed ranged SSTable read {key} [{start}, {end})"),
+                    e,
+                )
             })?;
         let expected = (end - start) as usize;
         if bytes.len() != expected {
@@ -835,9 +852,10 @@ impl EvictedReadStore {
         match self.store.head(key).await {
             Ok(meta) => Ok(Some(meta.size as u64)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(Error::InvalidFormat(format!(
-                "failed SSTable component head {key}: {e}"
-            ))),
+            Err(e) => Err(store_request_failed(
+                format!("failed SSTable component head {key}"),
+                e,
+            )),
         }
     }
 
@@ -867,9 +885,10 @@ impl EvictedReadStore {
             Ok(bytes) => bytes,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(e) => {
-                return Err(Error::InvalidFormat(format!(
-                    "failed to fetch SSTable component {key}: {e}"
-                )));
+                return Err(store_request_failed(
+                    format!("failed to fetch SSTable component {key}"),
+                    e,
+                ));
             }
         };
         let tmp = local.with_extension(format!(

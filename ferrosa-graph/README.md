@@ -38,6 +38,13 @@ matching environment variables, then supplies these config objects to the HTTP
 and Bolt servers. Bolt uses the resolved Graph HTTP host with its separately
 resolved port.
 
+## Repeated HTTP requests
+
+The graph client keeps sending HTTP Basic credentials on each request.
+The server runs verification on the blocking pool and asks the schema
+registry to reuse recent successful password checks. Connections carry
+no login state. This also applies to HTTP subscriptions and cursor pages.
+
 ## Current performance
 
 Bolt initializes scalar property indexes on first access to each permission-checked

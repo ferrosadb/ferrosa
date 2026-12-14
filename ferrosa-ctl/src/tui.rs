@@ -34,12 +34,14 @@ use ferrosa_cql::client::{CqlClient, QueryResult, ResultRow};
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
-/// Extract a cell value as a string from a `ResultRow`.
+/// Extract a cell value as a string from a `ResultRow`, rendered by its
+/// column's CQL type (`types`, parallel to the columns; empty when unknown),
+/// exactly as `ferrosa-ctl`'s printed tables render it (t_175539d6).
 ///
 /// Returns `"NULL"` for missing or out-of-bounds columns.
-fn cell_str(row: &ResultRow, idx: usize) -> String {
+fn cell_str(row: &ResultRow, idx: usize, types: &[u16]) -> String {
     match row.columns.get(idx) {
-        Some(Some(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+        Some(Some(bytes)) => crate::commands::render_cell(types.get(idx).copied(), bytes),
         _ => "NULL".to_string(),
     }
 }
@@ -103,16 +105,19 @@ impl AppState {
             active_panel: initial_panel,
             connections: QueryResult {
                 column_names: vec![],
+                column_types: Vec::new(),
                 rows: vec![],
                 paging_state: None,
             },
             queries: QueryResult {
                 column_names: vec![],
+                column_types: Vec::new(),
                 rows: vec![],
                 paging_state: None,
             },
             storage: QueryResult {
                 column_names: vec![],
+                column_types: Vec::new(),
                 rows: vec![],
                 paging_state: None,
             },
@@ -164,6 +169,8 @@ impl AppState {
 fn error_result(msg: &str) -> QueryResult {
     QueryResult {
         column_names: vec!["error".into()],
+        // varchar: the message is text.
+        column_types: vec![0x000D],
         rows: vec![ResultRow {
             columns: vec![Some(msg.as_bytes().to_vec())],
         }],
@@ -288,7 +295,7 @@ pub fn render_table(frame: &mut Frame, area: Rect, title: &str, result: &QueryRe
         .skip(scroll as usize)
         .map(|row| {
             let cells: Vec<Cell> = (0..result.column_names.len())
-                .map(|i| Cell::from(cell_str(row, i)))
+                .map(|i| Cell::from(cell_str(row, i, &result.column_types)))
                 .collect();
             Row::new(cells).height(1)
         })
@@ -413,6 +420,7 @@ mod tests {
 
     fn make_result(columns: &[&str], rows: &[&[&str]]) -> QueryResult {
         QueryResult {
+            column_types: Vec::new(),
             column_names: columns.iter().map(|s| s.to_string()).collect(),
             rows: rows
                 .iter()
@@ -486,13 +494,13 @@ mod tests {
         let row = ResultRow {
             columns: vec![None],
         };
-        assert_eq!(cell_str(&row, 0), "NULL");
+        assert_eq!(cell_str(&row, 0, &[]), "NULL");
     }
 
     #[test]
     fn cell_str_returns_null_for_out_of_bounds() {
         let row = ResultRow { columns: vec![] };
-        assert_eq!(cell_str(&row, 5), "NULL");
+        assert_eq!(cell_str(&row, 5, &[]), "NULL");
     }
 
     #[test]
@@ -500,7 +508,7 @@ mod tests {
         let row = ResultRow {
             columns: vec![Some(b"hello".to_vec())],
         };
-        assert_eq!(cell_str(&row, 0), "hello");
+        assert_eq!(cell_str(&row, 0, &[]), "hello");
     }
 
     // ── error_result ─────────────────────────────────────────────────────
@@ -510,7 +518,7 @@ mod tests {
         let r = error_result("something went wrong");
         assert_eq!(r.column_names, vec!["error"]);
         assert_eq!(r.rows.len(), 1);
-        assert_eq!(cell_str(&r.rows[0], 0), "something went wrong");
+        assert_eq!(cell_str(&r.rows[0], 0, &[]), "something went wrong");
     }
 
     // ── make_result helper ───────────────────────────────────────────────
@@ -520,7 +528,7 @@ mod tests {
         let r = make_result(&["a", "b"], &[&["x", "y"], &["1", "2"]]);
         assert_eq!(r.column_names, vec!["a", "b"]);
         assert_eq!(r.rows.len(), 2);
-        assert_eq!(cell_str(&r.rows[0], 0), "x");
-        assert_eq!(cell_str(&r.rows[1], 1), "2");
+        assert_eq!(cell_str(&r.rows[0], 0, &[]), "x");
+        assert_eq!(cell_str(&r.rows[1], 1, &[]), "2");
     }
 }

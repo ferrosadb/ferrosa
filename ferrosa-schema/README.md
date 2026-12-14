@@ -22,6 +22,13 @@ SSTable rows for `system_schema.*` / `system_auth.*` are written by
 `ferrosa-storage` from the column-index contract this crate publishes in
 `system::persistence`.
 
+## Password verification on graph requests
+
+Graph HTTP uses `Schema::authenticate_graph_request` on a blocking thread.
+It shares the login rate limiter, audit events and role checks with
+`Schema::authenticate`. Only a successful password check can be reused.
+Other callers of `authenticate` still verify every login.
+
 ## What's implemented
 
 - **Metadata model** ([`metadata/`](src/metadata)) — `KeyspaceMetadata`,
