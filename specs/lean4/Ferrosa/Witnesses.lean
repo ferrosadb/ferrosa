@@ -123,6 +123,7 @@ import Ferrosa.Storage.CommitLogFrame
 #check Ferrosa.Storage.CommitLogFrame.id_round_trip
 #check Ferrosa.Storage.CommitLogFrame.mkId_injective
 #check Ferrosa.Storage.CommitLogFrame.mkId_structured
+#check Ferrosa.Storage.CommitLogFrame.the_engine_quarantines_a_failed_section_instead_of_stopping
 #check Ferrosa.Topology.DcQuorum.dc_quorum_writes_share_a_replica
 #check Ferrosa.Topology.DcQuorum.no_partition_admits_two_dc_quorum_writes
 #check Ferrosa.Topology.DcQuorum.node_gate_forces_a_shared_replica

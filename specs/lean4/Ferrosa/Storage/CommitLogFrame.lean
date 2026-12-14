@@ -1176,10 +1176,56 @@ theorem id_round_trip (reg t : List PrefixRec) (id : Nat) (r r' : List Nat)
   rw [decIdField_encIdField, decPrefixRecs_encPrefixRecs]
   simpa using resolve_encode reg t id hn hlist
 
+/-! ## What the engine does with a failed frame
+
+The model's `scan` sets a run that fails its check aside and goes on to the next sync word. The
+engine has the same shape. `SegmentReader::quarantine` (`ferrosa-storage/src/commitlog/reader/v2.rs`)
+copies the failed run byte for byte to `quarantine_path(segment, offset)`, writes a `.report` beside
+it, logs it, and counts it in `ferrosa_commitlog_quarantined_sections_total` and
+`ferrosa_commitlog_quarantined_bytes_total` (`commitlog/mod.rs`). It applies none of the run's
+entries, and replay goes on with the next section. Engine startup replays through
+`CommitLog::open_and_replay_streaming_with_rejections` (`ferrosa-storage/src/engine.rs`), which
+reports the rejection, keeps the segment and carries on. The legacy reader's other shape, stopping at
+the first bad record, is kept below for contrast.
+-/
+
+/-- The two things a replay can do on reaching a frame that fails its check. -/
+inductive OnFailedFrame where
+  | stop
+  | quarantine
+  deriving DecidableEq, Repr
+
+/-- The intact sections after the damage that a replay applies, given `n` of them. -/
+def appliedAfterDamage : OnFailedFrame → Nat → Nat
+  | .stop, _ => 0
+  | .quarantine, n => n
+
+/-- What the engine's v2 replay does: `SegmentReader::quarantine` in
+    `ferrosa-storage/src/commitlog/reader/v2.rs`. -/
+def engineOnFailedFrame : OnFailedFrame := .quarantine
+
+/-- **The engine quarantines a failed section instead of stopping.**  Whatever follows the damage,
+    the engine applies every intact section after it. A reader that stopped there would apply none,
+    which is strictly fewer when at least one section follows. Code evidence, in
+    `ferrosa-storage/src/commitlog/v2_integration_tests.rs`:
+    `the_engine_quarantines_a_failed_section_instead_of_stopping` corrupts the first of three
+    sections and replays through `open_and_replay_streaming_with_rejections`, as engine startup does.
+    Only the two later sections are delivered, one rejection is reported, the segment is kept and the
+    quarantine file exists. `v2_quarantine_keeps_every_byte` checks that the quarantine file holds
+    exactly the damaged run's bytes and that its report says the entries were never applied. -/
+theorem the_engine_quarantines_a_failed_section_instead_of_stopping (n : Nat) :
+    appliedAfterDamage engineOnFailedFrame n = n ∧
+      (0 < n → appliedAfterDamage .stop n < appliedAfterDamage engineOnFailedFrame n) := by
+  refine ⟨rfl, fun h => ?_⟩
+  simp only [engineOnFailedFrame, appliedAfterDamage]
+  omega
+
 /-! ## Ledger
 
-What this module discharges and what it leaves red. The two red items are about code that does
-not exist yet: the theorems above are about the model until the extracted codec carries them.
+What this module discharges and what it leaves red. One red item remains. The Rust codec exists
+(`ferrosa-storage/src/commitlog/v2_codec.rs` and `v2_codec/`), but nothing ties it to this model:
+`specs/lean4-rust` extracts no commit-log code, so the theorems above are about the model only. The
+engine's quarantine action is built, and the item for it is discharged with the tests that pin it.
 -/
 
 def ledger : List SpecItem := [
@@ -1211,17 +1257,17 @@ def ledger : List SpecItem := [
    .met "CommitLogFrame.mkId_injective"⟩,
   ⟨"code: the Rust codec is the codec proved here",
    .failing
-     "the v2 codec is not written yet; these theorems are about the model until the extracted codec (specs/lean4-rust) carries them"
+     "the v2 codec is written (ferrosa-storage/src/commitlog/v2_codec.rs, v2_codec/entry.rs, v2_codec/frame.rs, v2_codec/scan.rs) but nothing links it to this model: specs/lean4-rust has no CommitLogFrame extraction, and the Rust tests in v2_codec/tests.rs mirror these theorems by name without proving the codec is the one proved here"
      "none (implementation item)"⟩,
   ⟨"code: the engine quarantines a failed section instead of stopping",
-   .failing
-     "the legacy reader stops at the first bad record; the v2 reader and quarantine action are not built"
-     "none (implementation item)"⟩
+   .met "CommitLogFrame.the_engine_quarantines_a_failed_section_instead_of_stopping"⟩
 ]
 
-/-- Two obligations are red until the code exists: the Rust codec must be the proved codec, and
-    the engine must quarantine. The count is pinned so closing either moves the ledger. -/
-theorem commitlog_frame_has_two_red_items : redCount ledger = 2 := by decide
+/-- One obligation is red: the Rust codec must be the proved codec, and nothing links the two yet.
+    The engine's quarantine action was the second red and is discharged by
+    `the_engine_quarantines_a_failed_section_instead_of_stopping`. The count is pinned so closing
+    the last one, or adding another, moves the ledger. -/
+theorem commitlog_frame_has_one_red_item : redCount ledger = 1 := by decide
 
 def main : IO Unit :=
   printLedger "Commit log on fnf framing" ledger

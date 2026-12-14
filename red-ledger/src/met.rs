@@ -1305,6 +1305,13 @@ pub const METS: &[Met] = &[
         claim_kind: ClaimKind::Design,
     },
     Met {
+        name: "storage_commitlogframe__code_the_engine_quarantines_a_failed_section_instead_of_stopping",
+        module: "Ferrosa.Storage.CommitLogFrame",
+        claim: "code: the engine quarantines a failed section instead of stopping",
+        proof: "CommitLogFrame.the_engine_quarantines_a_failed_section_instead_of_stopping",
+        claim_kind: ClaimKind::Code,
+    },
+    Met {
         name: "storage_commitlogframe__damage_holding_no_sync_word_is_skipped_exactly_and_later_sections_replay",
         module: "Ferrosa.Storage.CommitLogFrame",
         claim: "damage holding no sync word is skipped exactly and later sections replay",
