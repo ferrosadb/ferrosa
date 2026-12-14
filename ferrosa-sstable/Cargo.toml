@@ -69,6 +69,8 @@ ferrosa-common = { path = "../ferrosa-common", features = ["test-generators"] }
 proptest = "1"
 sha2 = "0.10"
 tempfile = "3"
+# Only the mapped_index_inline bench: a spawn_blocking round trip from a tokio worker.
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [[bench]]
 name = "positional_reads"
@@ -82,6 +84,10 @@ harness = false
 name = "chunk_cache"
 harness = false
 required-features = ["test-support"]
+
+[[bench]]
+name = "mapped_index_inline"
+harness = false
 
 [[bench]]
 name = "compaction_scan"

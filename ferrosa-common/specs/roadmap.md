@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-common
 doc: roadmap
-last_updated: 2026-11-04
+last_updated: 2026-12-14
 ---
 
 # ferrosa-common — Roadmap
@@ -17,6 +17,12 @@ the code, not from leftover tags.
   replaces the four UUIDv4 mint sites (storage `Mutation::new` and
   `append_single_row`, cluster CDC events and `encode_single_row_mutation`),
   so the v2 commit log stores ids in a few bytes (FMEA FC-12).
+- **Read-scope quiescence (2026-12-14).** `read_scope::quiesce` waits out
+  every inline reader that might have seen state a writer just unpublished
+  (per-thread slot, one store at scope entry and exit). ferrosa-sstable uses it
+  to unlock cold mapped index pages without an inline read faulting (FMEA
+  FC-13). Next: measure the scope-entry cost on the lab hosts (x86 `xchg`)
+  against the inline-read microbench.
 
 ## Now (highest value)
 

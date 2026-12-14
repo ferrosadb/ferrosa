@@ -403,6 +403,22 @@ at blocking primitives: reached inside a scope it counts
 it means a gate is missing. A refusal is not an SSTable fault; callers that
 blame SSTables for read errors must check `refused()` first.
 
+`read_scope::quiesce(timeout)` (2026-12-14) is quiescent-state-based
+reclamation over the scope. Each thread owns a padded slot holding a sequence
+number: the outermost scope entry stores it odd (`SeqCst`), the exit stores it
+even (`Release`), both uncontended stores to the thread's own cache line. A
+writer that wants to take something away from inline readers first unpublishes
+it with a `SeqCst` read-modify-write, then calls `quiesce`. `quiesce` snapshots
+the odd slots and waits until each has moved on. Every reader that entered
+before the unpublish is waited for; every reader that enters after it sees the
+unpublished state (all four operations are `SeqCst`, so one of the two orders
+holds). Scopes entered after the call are not waited for. The wait is bounded:
+past `timeout` it returns `QuiesceTimeout { stragglers, waited }` and the
+caller must keep what it unpublished. Calling it inside a scope panics,
+because the caller would wait for itself. A panicking read still marks its slot
+outside (the exit is in `Restore::drop`). The first user is ferrosa-sstable's
+eviction of cold locked index pages.
+
 Allocation-probe unit tests serialize their process-global counter fixtures;
 production allocation recording remains atomic and gains no mutex.
 

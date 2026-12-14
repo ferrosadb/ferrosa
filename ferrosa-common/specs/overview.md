@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-common
 status: implemented
-last_updated: 2026-10-24
+last_updated: 2026-12-14
 executive_summary: >
   The leaf crate at the bottom of the Ferrosa dependency graph. It owns the
   shared low-level type vocabulary — Token/DecoratedKey, CellValue, the full
@@ -109,6 +109,11 @@ flowchart TD
    downstream matches are exhaustive and the compiler flags every site when a
    variant is added. `CqlValue::cmp` and its storage/schema callers have no
    wildcard arms either.
+7. **`read_scope::quiesce` waits for every reader that could have seen
+   unpublished state.** A thread's slot is odd while it is inside its outermost
+   resident-only scope. The entry, the writer's unpublish, the reader's check
+   and the slot snapshot are all `SeqCst`, and the wait is bounded with a typed
+   timeout (FMEA FC-13).
 
 ## Position in the dependency graph
 

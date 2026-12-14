@@ -214,7 +214,11 @@ def test_only_files(root: Path, sources: list[Path]) -> set[str]:
             if armed and declaration:
                 armed = False
                 name = declaration.group(1)
-                for candidate in (path.parent / f"{name}.rs", path.parent / name / "mod.rs"):
+                candidates = [path.parent / f"{name}.rs", path.parent / name / "mod.rs"]
+                if path.name not in ("mod.rs", "lib.rs", "main.rs"):
+                    # Rust 2018 layout: `foo.rs` declares its children in `foo/`.
+                    candidates.append(path.with_suffix("") / f"{name}.rs")
+                for candidate in candidates:
                     if candidate.is_file():
                         resolved.add(candidate.relative_to(root).as_posix())
                         pending.append(candidate)

@@ -902,7 +902,59 @@ are logical chunk observations, not physical device reads or compressed bytes.
 
 ## Index buffer and mapping ceilings
 
-`FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES` (default 16 MiB; TOML `[storage] index_buffer_max_bytes`) is the largest index component loaded once into a shared heap buffer. `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES` (default half of effective memory; TOML `[storage] index_mmap_max_bytes`) is the largest served from a whole-file map. A value that is set but not a whole number of bytes is an error naming the variable: `io::validate_index_env` reports it at startup and an index open returns it as `InvalidData`. It is never replaced by the default.
+`FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES` (default 16 MiB; TOML `[storage] index_buffer_max_bytes`) is the largest index component loaded once into a shared heap buffer. `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES` (default half of effective memory; TOML `[storage] index_mmap_max_bytes`) is the largest served from a whole-file map. `FERROSA_SSTABLE_INDEX_BUFFER_BUDGET_BYTES` (default half of effective memory; TOML `[storage] index_buffer_budget_bytes`) is the budget shared by buffered indexes and locked mapped index pages. `FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT` (default on; TOML `[storage] index_mmap_lock_resident`) is the page-lock switch below. A value that is set but malformed is an error naming the variable: `io::validate_index_env` reports it at startup and an index open returns it as `InvalidData`. It is never replaced by the default. (Before 2026-12-14 a malformed budget value silently fell back to the default.)
+
+## Resident mapped index pages read inline (2026-12-14)
+
+A resident-only read (`ferrosa_common::read_scope`) used to refuse every read of a
+mapped index with `ReadRefusal::IndexMapped`, because a demand-paged mapping can
+fault to the device. The coordinator then handed the read to a blocking thread.
+In lab run lab-735c-20261214 that was about 39% of all local reads, while
+data-cache misses were under 0.1%: the pages were resident, and the hop guarded
+against a fault that almost never happened.
+
+`index_residency` makes residency a guarantee instead of a guess. Each mapping
+carries a bitmap with one atomic bit per OS page. When a read on the blocking
+path (outside any read scope) has touched a range, the pages it spans are
+`mlock`ed, their bytes are reserved from the shared index budget, and only then
+are their bits set. A locked page cannot be evicted, so a resident-only read
+whose whole range has its bits set is served from the mapping inline with no
+syscall; any other mapped read is refused as before. A `mincore` probe was not
+used: it races with eviction.
+
+When the lock cannot be taken (budget exhausted, `RLIMIT_MEMLOCK`, `EPERM`) or
+the switch is off, the bits stay clear and the behaviour is the old hop. Each
+refusal is counted in `ferrosa_sstable_index_page_lock_refused_total{reason}`
+(`disabled`, `budget`, `memlock_limit`, `permission`, `other`), the locked bytes
+are the gauge `ferrosa_sstable_index_locked_bytes`, and a WARN is logged on the
+edges only (started failing, reason changed, recovered). A `memlock_limit` or
+`permission` WARN names the fix: raise `LimitMEMLOCK` (systemd) or `ulimit -l`.
+Pages stay locked until the mapping is dropped (unmapping unlocks them, and
+the reservation is released after that), or until the budget needs room. When
+a lock is refused for budget, the coldest locked pages on that budget are
+unlocked and the lock is retried once. Coldness is CLOCK over an access bit per
+page, which an inline read sets with a relaxed store. Unlocking clears the
+page's bit, waits with `read_scope::quiesce` until every inline reader that
+could have seen the bit set has left its scope, then calls `munlock` and
+releases the bytes. An inline read therefore never touches an unlocked page.
+An unlocked page hops on its next read and is locked again. Unlocks are counted
+in `ferrosa_sstable_index_page_unlocked_total{reason}`. The drain is bounded
+by `FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS` (TOML `[storage]
+index_unlock_drain_timeout_ms`, default 1000). Past it, the unlock is abandoned
+with the pages still locked, and
+`ferrosa_sstable_index_page_unlock_drain_timeouts_total` counts it, with a WARN
+on the edges.
+
+The `memlock_limit` and `permission` refusals are tested against the real
+kernel: `index_residency::memlock_tests` re-runs the test binary as a child
+that lowers its own `RLIMIT_MEMLOCK`. A limit below the range gives `ENOMEM`
+(Linux) or `EAGAIN` (macOS), both `memlock_limit`; a limit of zero gives
+`EPERM` (`permission`) on Linux and `EAGAIN` on macOS, which has no
+"not permitted" errno for `mlock`.
+
+`cargo bench -p ferrosa-sstable --bench mapped_index_inline` compares one 4 KiB
+locked mapped read on a tokio worker inline against a `spawn_blocking` round
+trip.
 
 ## `fnf` data files (2026-12-12)
 
