@@ -615,8 +615,9 @@ impl AccordStateMachine {
     }
 
     /// Diagnostic detail for a transaction's resolved dependency list: for each
-    /// dep, `(t0, node, phase)` where phase is `"absent"` when THIS replica never
-    /// registered it.
+    /// dep, `(t0, node, phase)` where phase is `"applied-pruned"` when THIS replica
+    /// applied it and the maintenance prune has since dropped its state, and
+    /// `"absent"` when this replica never registered it.
     ///
     /// Names the apply-side poison. `DepWaitApplier` gates on
     /// `DepWaitGraph::is_applied`, which only knows transactions this replica
@@ -643,6 +644,12 @@ impl AccordStateMachine {
                                 TxnPhase::Applied => "Applied",
                             },
                         ),
+                        // Applied here and then pruned: not a missing message.
+                        // Printing "absent" for it sent the 2026-12-14 node2
+                        // investigation after a delivery fault (t_e87f6ac0).
+                        None if self.finalized.was_applied(dep) => {
+                            (dep.0.time, dep.0.node, "applied-pruned")
+                        }
                         None => (dep.0.time, dep.0.node, "absent"),
                     })
                     .collect()
@@ -1203,8 +1210,18 @@ impl AccordStateMachine {
     /// clone of any state, and the existing allocation is reused.
     fn ordered_deps(&self, deps: Vec<TxnId>, t: &Timestamp) -> Vec<TxnId> {
         deps.into_iter()
-            .filter(|dep| !self.executes_after(dep, t) && self.txn_states.contains_key(dep))
+            .filter(|dep| self.waits_for(dep, t))
             .collect()
+    }
+
+    /// Whether a transaction executing at `t` must wait for `dep` to apply on
+    /// this replica: `dep` executes before it AND this replica still holds live
+    /// state for `dep`, so something can still mark it applied here (see
+    /// [`Self::ordered_deps`]). The one predicate both the up-front filter and the
+    /// lock-free re-check ([`Self::release_parked_from_deps_ordered_after`]) use,
+    /// so a dependency the filter would drop can never stay parked on.
+    fn waits_for(&self, dep: &TxnId, t: &Timestamp) -> bool {
+        !self.executes_after(dep, t) && self.txn_states.contains_key(dep)
     }
 
     /// Apply a **multi-key** transaction from BORROWED payloads.
@@ -1386,7 +1403,8 @@ impl AccordStateMachine {
     }
 
     /// Re-check, under the state lock, the dependencies a lock-free apply parked
-    /// `waiter` on, and waive every one that has since committed AFTER it.
+    /// `waiter` on, and waive every one it no longer waits for ([`Self::waits_for`]):
+    /// one that has since committed AFTER it, or one whose live state is gone.
     ///
     /// [`Self::begin_apply_owned`] filters the dependency set under the state
     /// lock, but the park happens later, without it. A dependency that commits
@@ -1397,6 +1415,15 @@ impl AccordStateMachine {
     /// `waiter` — the two wait on each other until the barrier abstains. A
     /// dependency committing after this check finds `waiter` parked and releases
     /// it itself, so together the two checks leave no window.
+    ///
+    /// The maintenance prune can run in the same window. It drops an `Applied`
+    /// dependency's `TxnState` and the dep-wait graph's record that it applied
+    /// (`forget_graph_applied`), so the durable step parks `waiter` on a
+    /// transaction nothing will ever mark applied again. `waiter` then stayed
+    /// `Committed` for the life of the process and every later conflicting
+    /// transaction parked behind it (t_e87f6ac0). A prune after this check finds
+    /// nothing to break: `waiter` is parked only on dependencies with live,
+    /// unapplied state, and those wake it when they apply.
     fn release_parked_from_deps_ordered_after(&mut self, waiter: TxnId) {
         let Some(t) = self
             .txn_states
@@ -1411,7 +1438,7 @@ impl AccordStateMachine {
             // The engine's park/cascade is single-writer under the apply gate.
             let _gate = self.apply_gate.lock();
             for dep in self.apply_engine.parked_deps_of(&waiter) {
-                if self.executes_after(&dep, &t) {
+                if !self.waits_for(&dep, &t) {
                     released.extend(self.apply_engine.waive_dependency(waiter, dep));
                 }
             }
@@ -2851,6 +2878,65 @@ mod tests {
         assert_eq!(
             capturing.captured(),
             [(waiting, b"write".to_vec(), ts(1002))]
+        );
+    }
+
+    /// The same lock-free window, with the maintenance prune in it. Phase 1 keeps
+    /// a dependency that is live and already `Applied`; the prune then drops its
+    /// `TxnState` AND the dep-wait graph's applied record (`forget_graph_applied`)
+    /// before the durable step registers its waits. The graph no longer knows the
+    /// dependency applied, so the waiter parked on a transaction that will never
+    /// be marked applied again: it stayed `Committed` forever, every later
+    /// conflicting transaction parked behind it, and each Apply refused after the
+    /// 10 s bound. Seen live 2026-12-14 on node2 of the Mac memory cluster: one
+    /// root txn whose 14 dependencies were all "absent" (pruned), then 1,000+
+    /// refusals chained behind it until restart (t_e87f6ac0).
+    #[test]
+    fn a_dependency_pruned_during_a_lock_free_apply_does_not_park_it() {
+        let capturing = Arc::new(CapturingApplier::new());
+        let mut sm =
+            AccordStateMachine::with_applier(1, Arc::new(MockSyncWriter::new()), capturing.clone());
+        let (waiting, dep) = (txn(1, 1001), txn(2, 1000));
+        sm.handle_preaccept(dep, ts(1000), b"key", BallotNumber(0), 0);
+        sm.handle_commit(dep, ts(1000), ts(1000), vec![]);
+        sm.handle_apply_writeset(dep, vec![b"dep".to_vec()]);
+        assert_eq!(
+            sm.get_state(&dep).unwrap().phase,
+            TxnPhase::Applied,
+            "setup"
+        );
+        sm.handle_preaccept(waiting, ts(1001), b"key", BallotNumber(0), 0);
+        sm.handle_commit(waiting, ts(1001), ts(1002), vec![dep]);
+
+        // Phase 1 under the state lock: `dep` is live, so it stays in the set.
+        let work = match sm.begin_apply_owned(waiting, vec![b"write".to_vec()]) {
+            ApplyStep::Durable(work) => work,
+            ApplyStep::Done(response) => panic!("setup: expected durable work, got {response:?}"),
+        };
+        // The state lock is free while the durable step waits for the blocking
+        // pool: the maintenance prune runs in that window.
+        assert!(sm.prune_applied() > 0, "setup: the prune must drop `dep`");
+        assert_eq!(
+            sm.dep_detail(&waiting),
+            [(1000, dep.0.node, "applied-pruned")],
+            "the Apply-timeout diagnostic must not report a pruned dependency as \
+             one this replica never saw"
+        );
+        let outcome = execute_apply_durability(*work);
+        sm.finish_apply(waiting, outcome);
+
+        assert_eq!(
+            sm.get_state(&waiting).unwrap().phase,
+            TxnPhase::Applied,
+            "a dependency that applied and was pruned while this apply was outside \
+             the state lock must not hold it parked"
+        );
+        assert_eq!(
+            capturing.captured(),
+            [
+                (dep, b"dep".to_vec(), ts(1000)),
+                (waiting, b"write".to_vec(), ts(1002))
+            ]
         );
     }
 

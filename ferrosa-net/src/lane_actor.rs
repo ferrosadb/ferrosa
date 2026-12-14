@@ -1063,16 +1063,7 @@ async fn lane_actor_loop(
                     }
                 });
             }
-            LaneCommand::ProbeSucceeded => {
-                if health.is_probing() {
-                    health.record_success(Instant::now());
-                    tracing::info!(
-                        ?lane,
-                        peer = %ctx.peer_host,
-                        "lane probe succeeded; keeping the connection — the peer is slow, not gone"
-                    );
-                }
-            }
+            LaneCommand::ProbeSucceeded => note_probe_succeeded(&mut health, lane, &ctx.peer_host),
             LaneCommand::ProbeFailed => {
                 if health.probe_failed() == LaneAction::Reconnect {
                     tracing::warn!(
@@ -1269,8 +1260,11 @@ fn schedule_dispatch_retry(ctx: &ActorReconnectContext) {
 
 /// Feed one RPC outcome into the lane's health.
 ///
-/// Logs on the condemning edge only — one line per wedged connection, never one
-/// per failing request.
+/// Logs the edges of a failing episode only: a WARN at its first probe and one
+/// INFO when a real round trip ends it, with the counts in between. A slow peer
+/// that answers every probe while its RPCs time out is probed again after each
+/// run of failures, and logging each cycle wrote ~134 lines a second
+/// (t_d0727b01).
 fn note_lane_outcome<T>(
     health: &mut LaneHealth,
     result: &Result<T>,
@@ -1278,11 +1272,22 @@ fn note_lane_outcome<T>(
     peer: &str,
 ) -> LaneAction {
     if result.is_ok() {
-        health.record_success(Instant::now());
+        if let Some(episode) = health.record_success(Instant::now()) {
+            tracing::info!(
+                ?lane,
+                peer = %peer,
+                failures = episode.failures,
+                probes = episode.probes,
+                "lane recovered: a round trip succeeded after a failing episode"
+            );
+        }
         return LaneAction::None;
     }
     let action = health.record_failure(Instant::now());
-    if action == LaneAction::Probe {
+    let first_probe = health.episode().is_some_and(|e| e.probes == 1);
+    if action == LaneAction::Probe && !first_probe {
+        tracing::debug!(?lane, peer = %peer, "lane still failing; probing again");
+    } else if action == LaneAction::Probe {
         tracing::warn!(
             ?lane,
             peer = %peer,
@@ -1292,6 +1297,18 @@ fn note_lane_outcome<T>(
         );
     }
     action
+}
+
+/// Feed a successful health probe into the lane's health.
+/// Reports the episode's first probe success only.
+fn note_probe_succeeded(health: &mut LaneHealth, lane: Lane, peer: &str) {
+    if health.probe_succeeded() {
+        tracing::info!(
+            ?lane,
+            peer = %peer,
+            "lane probe succeeded; keeping the connection — the peer is slow, not gone"
+        );
+    }
 }
 
 /// Probe a suspected lane on its existing connection.
@@ -1419,6 +1436,99 @@ fn fail_pending_streams_reconnecting(
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    /// Every `ferrosa_net` event at INFO or above, as "LEVEL message fields".
+    #[derive(Clone, Default)]
+    struct LaneLog(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LaneLog {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    use std::fmt::Write as _;
+                    // Writing into a String cannot fail.
+                    let _ = write!(self.0, "{}={:?} ", f.name(), v);
+                }
+            }
+            let meta = event.metadata();
+            if *meta.level() > tracing::Level::INFO || !meta.target().starts_with("ferrosa_net") {
+                return;
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0
+                .lock()
+                .expect("log capture lock")
+                .push(format!("{} {}", meta.level(), text.0));
+        }
+    }
+
+    impl LaneLog {
+        fn count(&self, needle: &str) -> usize {
+            let lines = self.0.lock().expect("log capture lock");
+            lines.iter().filter(|l| l.contains(needle)).count()
+        }
+    }
+
+    /// t_d0727b01. A peer that answers the health ping while its data RPCs
+    /// keep timing out is probed again after every run of failures, which is
+    /// right: detection must stay armed. But each cycle logged a WARN and an
+    /// INFO, so one slow episode wrote ~134 WARN lines per second (node3,
+    /// 2026-12-14) and 125,854 in 12.7 h (node2), and rotation then discarded
+    /// the onset. Report the EDGES: one WARN when the episode starts, one line
+    /// when a real round trip ends it, with the counts in between.
+    #[test]
+    fn a_slow_peers_probe_cycles_are_reported_once_per_episode() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let log = LaneLog::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
+        let mut health = LaneHealth::new(3, Duration::ZERO);
+        let timeout: Result<()> = Err(NetError::Timeout("data lane rpc timeout".into()));
+        let ok: Result<()> = Ok(());
+
+        let mut probes = 0;
+        for _cycle in 0..40 {
+            for _ in 0..3 {
+                if note_lane_outcome(&mut health, &timeout, Lane::Data, "127.0.0.1:17001")
+                    == LaneAction::Probe
+                {
+                    probes += 1;
+                }
+            }
+            note_probe_succeeded(&mut health, Lane::Data, "127.0.0.1:17001");
+        }
+        assert_eq!(probes, 40, "every run of failures must still be probed");
+        assert_eq!(
+            log.count("lane failing repeatedly"),
+            1,
+            "one WARN per episode, not one per probe cycle"
+        );
+        assert!(
+            log.count("lane probe succeeded") <= 1,
+            "the probe-success INFO must not repeat per cycle"
+        );
+
+        note_lane_outcome(&mut health, &ok, Lane::Data, "127.0.0.1:17001");
+        assert_eq!(log.count("lane recovered"), 1, "a real round trip ends it");
+        assert_eq!(
+            log.count("failures=120"),
+            1,
+            "the end-of-episode line carries the failure count"
+        );
+        assert_eq!(log.count("probes=40"), 1, "and the probe count");
+
+        // Not a latch: the next episode is reported again.
+        for _ in 0..3 {
+            note_lane_outcome(&mut health, &timeout, Lane::Data, "127.0.0.1:17001");
+        }
+        assert_eq!(log.count("lane failing repeatedly"), 2);
+    }
 
     #[test]
     fn lane_handle_is_clone() {
