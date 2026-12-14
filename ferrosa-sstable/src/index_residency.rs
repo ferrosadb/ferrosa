@@ -14,7 +14,7 @@
 //! access races with eviction. So residency is made a guarantee instead of measured: when a read
 //! on the blocking path (outside any read scope) has touched a range, the pages it spans are
 //! `mlock`ed, their bytes are reserved from the shared index budget
-//! ([`crate::index_memory::IndexBufferBudget`]), and only then are their bits set. A locked page
+//! (`index_memory::IndexBufferBudget`), and only then are their bits set. A locked page
 //! cannot be evicted, so the inline gate can trust a set bit with no syscall.
 //!
 //! When the lock cannot be taken (budget exhausted, `RLIMIT_MEMLOCK`, `EPERM`), the bits stay
@@ -52,7 +52,8 @@ pub fn lock_resident_from_env() -> Result<bool, String> {
 pub(crate) fn page_size() -> usize {
     static PAGE: OnceLock<usize> = OnceLock::new();
     *PAGE.get_or_init(|| {
-        // SAFETY: sysconf has no preconditions.
+        // SAFETY: sound because sysconf takes no pointers, so it cannot touch our memory;
+        // the result is checked (a -1 failure is rejected by the try_from below).
         let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page = usize::try_from(raw).expect("sysconf(_SC_PAGESIZE) failed");
         assert!(
