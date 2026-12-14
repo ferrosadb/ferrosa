@@ -1777,3 +1777,89 @@ async fn inserting_an_existing_primary_key_is_a_unique_violation() {
         [Some("3".to_string())]
     );
 }
+
+/// t_f18876d4 — a `numeric` column compares with an integer, bigint, float or
+/// another numeric BY VALUE.
+///
+/// PostgreSQL has one numeric comparison domain, so `WHERE n = 1` matches a row
+/// whose `numeric` holds `1`, and `WHERE n > 2` excludes `1.99`. Ferrosa's
+/// `Value::sql_cmp` had no `Numeric`/`Int` or `Numeric`/`Float` arm, so both were
+/// UNKNOWN, the predicate was false, and the query returned NO ROWS — a silent
+/// wrong answer rather than an error.
+///
+/// RED as written: every `assert_eq!(rows, …)` below holds only once the two arms
+/// exist. It fails on the VALUES the caller reads back, at the wire, not on a
+/// missing symbol.
+#[tokio::test]
+async fn a_numeric_column_compares_with_an_integer_by_value() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE nn (id int PRIMARY KEY, n numeric)")
+        .await
+        .expect("CREATE TABLE nn executes");
+    fx.client
+        .batch_execute("INSERT INTO nn (id, n) VALUES (1, 1.00), (2, 1.99), (3, 2.00), (4, 500.25)")
+        .await
+        .expect("seed nn");
+
+    let ids = |rows: Vec<tokio_postgres::Row>| -> Vec<i32> {
+        let mut v: Vec<i32> = rows.iter().map(|r| r.get::<_, i32>(0)).collect();
+        v.sort_unstable();
+        v
+    };
+
+    // Equality against an integer literal.
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n = 1", &[])
+        .await
+        .expect("n = 1");
+    assert_eq!(ids(rows), vec![1], "numeric 1.00 equals the integer 1");
+
+    // Ordering against an integer literal.
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n > 2", &[])
+        .await
+        .expect("n > 2");
+    // 2.00 is NOT greater than 2: a numeric with the same value compares Equal,
+    // so only 500.25 matches. (This expectation was wrong on the first write, and
+    // the code was right.)
+    assert_eq!(ids(rows), vec![4], "only 500.25 exceeds 2");
+
+    // Ordering against a float literal: 1.99 < 2.0, and the float must not be
+    // rounded into equality with it.
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n < 2.0", &[])
+        .await
+        .expect("n < 2.0");
+    assert_eq!(ids(rows), vec![1, 2]);
+
+    // Against a negative float, and against a bigint beyond f64's exact range.
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n > -0.5", &[])
+        .await
+        .expect("n > -0.5");
+    assert_eq!(ids(rows), vec![1, 2, 3, 4]);
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n < 9007199254740993", &[])
+        .await
+        .expect("n < 2^53+1");
+    assert_eq!(
+        ids(rows),
+        vec![1, 2, 3, 4],
+        "a bigint beyond 2^53 must not be rounded down into the rows' range"
+    );
+
+    // A numeric compared with a numeric still works, and the column's own
+    // declared scale does not change the comparison.
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n = 2.00", &[])
+        .await
+        .expect("n = 2.00");
+    assert_eq!(ids(rows), vec![3]);
+}

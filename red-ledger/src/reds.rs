@@ -447,6 +447,14 @@ pub const REDS: &[Red] = &[
         claim_kind: ClaimKind::Design,
     },
     Red {
+        name: "sql_numericcompare__the_model_s_cmpoperand_is_the_rust_value_sql_cmp",
+        module: "Ferrosa.Sql.NumericCompare",
+        claim: "the model's `cmpOperand` is the Rust `Value::sql_cmp`",
+        why: "the Rust float arm decomposes an f64 into `mantissa * 2^exp` and compares that against `unscaled * 10^-scale`; this model carries no float representation, so it would stay green if that decomposition drifted",
+        witness: "none (implementation item)",
+        claim_kind: ClaimKind::Design,
+    },
+    Red {
         name: "sql_readyzverdict__the_model_s_policyfor_is_the_readiness_loop_s_behaviour",
         module: "Ferrosa.Sql.ReadyzVerdict",
         claim: "the model's `policyFor` is the readiness loop's behaviour",

@@ -41,6 +41,7 @@ import Ferrosa.Sql.Txn
 import Ferrosa.Sql.AutocommitRetry
 import Ferrosa.Sql.ScanStarvation
 import Ferrosa.Sql.ReadyzVerdict
+import Ferrosa.Sql.NumericCompare
 import Ferrosa.Storage.Mvcc
 import Ferrosa.Storage.Streaming
 import Ferrosa.Ownership.Obligations
@@ -106,6 +107,8 @@ def areas : List Area := [
     Ferrosa.Sql.ScanStarvation.main⟩,
   ⟨"Ferrosa.Sql.ReadyzVerdict", Ferrosa.Sql.ReadyzVerdict.ledger,
     Ferrosa.Sql.ReadyzVerdict.main⟩,
+  ⟨"Ferrosa.Sql.NumericCompare", Ferrosa.Sql.NumericCompare.ledger,
+    Ferrosa.Sql.NumericCompare.main⟩,
   ⟨"Ferrosa.Storage.Mvcc", Ferrosa.Storage.Mvcc.ledger, Ferrosa.Storage.Mvcc.main⟩,
   ⟨"Ferrosa.Storage.Streaming", Ferrosa.Storage.Streaming.ledger, Ferrosa.Storage.Streaming.main⟩,
   ⟨"Ferrosa.Ownership.Obligations", Ferrosa.Ownership.ledger, Ferrosa.Ownership.main⟩,
@@ -155,11 +158,11 @@ theorem area_keys_are_distinct : (areas.map (·.key)).Nodup := by decide
 
 /-- Pinned so that dropping a ledger with no reds — which the total cannot see — is still a build
     failure rather than a quietly smaller registry. -/
-theorem registered_ledger_count : areas.length = 32 := by decide
+theorem registered_ledger_count : areas.length = 33 := by decide
 
 /-! ## The total, derived
 
-`ledgerTotal` is the sum of the registered ledgers' red counts and contains no literal term, so there is nothing for it to fall out of step with and `ledgerTotal_is_the_registry_sum` records only its definition. The pin at one hundred and thirty guards the opposite failure: dropping a whole ledger from `areas` shrinks the total without changing any local count. `ledgerTotal_pinned` makes that a build failure rather than a quieter number.
+`ledgerTotal` is the sum of the registered ledgers' red counts and contains no literal term, so there is nothing for it to fall out of step with and `ledgerTotal_is_the_registry_sum` records only its definition. The pin at one hundred and thirty-one guards the opposite failure: dropping a whole ledger from `areas` shrinks the total without changing any local count. `ledgerTotal_pinned` makes that a build failure rather than a quieter number.
 -/
 
 /-- The number of red items across the corpus: the sum of the registered ledgers' `redCount`.
@@ -180,7 +183,7 @@ theorem ledgerTotal_is_the_registry_sum :
     SSTable reader's vector-returning scan closed one, and the v2 commit-log design added two (its
     codec and its quarantine action). The engine's quarantine action is built and pinned by tests,
     which closed one of those two. -/
-theorem ledgerTotal_pinned : ledgerTotal = 130 := by decide
+theorem ledgerTotal_pinned : ledgerTotal = 131 := by decide
 
 /-- Print every registered ledger, with the header its area module prints. -/
 def printAllLedgers : IO Unit := do
@@ -349,6 +352,9 @@ def nonDefects : List Other := [
   ⟨"Scan starvation", "the model's `starved` is the Rust `ScanAdmission::starved_rather_than_wedged`",
    "refinement: the Rust threshold is pinned by its own test, not by a proof against this model",
    "Ferrosa.Sql.ScanStarvation", "the model's `starved` is the Rust `ScanAdmission::starved_rather_than_wedged`"⟩,
+  ⟨"Numeric compare", "the model's `cmpOperand` is the Rust `Value::sql_cmp`",
+   "refinement: the Rust float arm decomposes an f64 into mantissa * 2^exp, a representation this model does not carry",
+   "Ferrosa.Sql.NumericCompare", "the model's `cmpOperand` is the Rust `Value::sql_cmp`"⟩,
   ⟨"Readyz verdict", "the model's `policyFor` is the readiness loop's behaviour",
    "refinement: the readiness loop is shell, pinned by a python test that runs it against a stubbed /readyz",
    "Ferrosa.Sql.ReadyzVerdict", "the model's `policyFor` is the readiness loop's behaviour"⟩,
@@ -470,7 +476,7 @@ theorem every_red_is_classified_exactly_once (a : Area) (ha : a ∈ areas) :
     (a.ledger.filter isRed).all (fun i => rows.count (a.key, i.name) == 1) = true := by
   obtain ⟨k, l, p⟩ := a
   simp only [areas, List.mem_cons, List.not_mem_nil, or_false] at ha
-  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
   all_goals decide
 
 /-- **(c)** Each area's rows number exactly that area's reds. -/
@@ -478,7 +484,7 @@ theorem per_area_counts (a : Area) (ha : a ∈ areas) :
     (rows.filter fun r => r.1 == a.key).length = redCount a.ledger := by
   obtain ⟨k, l, p⟩ := a
   simp only [areas, List.mem_cons, List.not_mem_nil, or_false] at ha
-  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
   all_goals decide
 
 /-- The pairs the discharged rows name: not part of the classification, but still checked. -/
@@ -531,7 +537,7 @@ theorem unimplemented_has_the_right_length : unimplemented.length = 56 := by nat
     row records the refuted constant-probe claim in the MVCC ledger, one records the staging
     requirement the staged apply does not meet, and one records that the autocommit retry
     budget's growth rule is pinned by tests rather than by a refinement proof. -/
-theorem twelve_are_not_defects : nonDefects.length = 12 := by native_decide
+theorem thirteen_are_not_defects : nonDefects.length = 13 := by native_decide
 
 /-- **Live defects now outnumber everything else.**  Sixty-two reds against nine requirements,
     proofs, measurements, inherited protocol behaviour and closures. This theorem had the opposite

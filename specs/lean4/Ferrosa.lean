@@ -73,6 +73,7 @@ import Ferrosa.Sql.Txn
 import Ferrosa.Sql.AutocommitRetry
 import Ferrosa.Sql.ScanStarvation
 import Ferrosa.Sql.ReadyzVerdict
+import Ferrosa.Sql.NumericCompare
 import Ferrosa.Sql.Ddl
 import Ferrosa.Sql.Enum
 import Ferrosa.Sql.Serial

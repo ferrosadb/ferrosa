@@ -6,6 +6,8 @@
 //! to be folded to "equal", which is not an order: the result then depended on
 //! the order the rows arrived in.
 
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 
 use ferrosa_sql::exec::{hash_aggregate, sort, AggFunc, AggSpec, SortDir, SortKey, TryRowStream};

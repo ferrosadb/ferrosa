@@ -236,7 +236,14 @@ in-memory table in tests and by Ferrosa storage in production.
 `Time(i64 µs)`, `Inet(IpAddr)`, `Numeric { unscaled: BigInt, scale }` (normalized,
 arbitrary precision). `Value::sql_cmp` implements three-valued comparison (NULL or
 type-mismatch or NaN ⇒ UNKNOWN), with Int↔Float promotion and value-aligned
-numeric compare.
+numeric compare. A `Numeric` also compares with `Int` and `Float` by value
+(t_f18876d4): PostgreSQL has one numeric comparison domain, so `WHERE n = 1`
+matches a `numeric` holding `1`. Without those two arms the comparison was
+UNKNOWN, the predicate false, and the query returned no rows — a silent wrong
+answer. Both are exact: an `Int` is widened to the numeric it is rather than
+through `f64`, and a `Float` is compared through its exact binary value
+(`mantissa * 2^exp`), so `0.1::numeric` is not equal to the `f64` nearest 0.1 and
+a value beyond 2^53 is not rounded into equality with its neighbour.
 
 **Operators** (`exec`): `seq_scan`, `filter`, `project`, `hash_join` (inner
 equi-join; NULL keys never match), `sort` (stable, multi-key, Postgres NULL

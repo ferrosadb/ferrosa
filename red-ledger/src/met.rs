@@ -1221,6 +1221,27 @@ pub const METS: &[Met] = &[
         claim_kind: ClaimKind::Design,
     },
     Met {
+        name: "sql_numericcompare__code_a_numeric_compares_with_an_integer_and_a_float_by_value_not_unknown",
+        module: "Ferrosa.Sql.NumericCompare",
+        claim: "code: a numeric compares with an integer and a float by value, not UNKNOWN",
+        proof: "NumericCompare.a_numeric_equals_the_integer_it_holds",
+        claim_kind: ClaimKind::Code,
+    },
+    Met {
+        name: "sql_numericcompare__the_numeric_comparison_does_not_round_an_integer_beyond_2_53_into_equality",
+        module: "Ferrosa.Sql.NumericCompare",
+        claim: "the numeric comparison does not round an integer beyond 2^53 into equality",
+        proof: "NumericCompare.beyond_the_exact_range_is_not_rounded_into_equality",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
+        name: "sql_numericcompare__two_representations_of_one_numeric_value_compare_equal",
+        module: "Ferrosa.Sql.NumericCompare",
+        claim: "two representations of one numeric value compare equal",
+        proof: "NumericCompare.representations_of_one_value_compare_equal",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
         name: "sql_readyzverdict__a_fault_reported_by_readyz_needs_no_further_poll",
         module: "Ferrosa.Sql.ReadyzVerdict",
         claim: "a fault reported by /readyz needs no further poll",
