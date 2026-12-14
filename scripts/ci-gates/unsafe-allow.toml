@@ -41,19 +41,51 @@ since  = "2026-11-04"
 
 [[allow]]
 file   = "ferrosa/src/jemalloc_tuning.rs"
+item   = "mallctl_read"
+kind   = "ffi"
+reason = "jemalloc's mallctl read wrapper, generic over the option's C type; the contract requires T to be that type."
+owner  = "storage"
+since  = "2026-12-11"
+
+[[allow]]
+file   = "ferrosa/src/jemalloc_tuning.rs"
+item   = "mallctl_read"
+kind   = "ffi"
+reason = "mallctl writes the option through oldp; value and len are live locals sized for T, and len is checked by jemalloc before it writes."
+owner  = "storage"
+since  = "2026-12-11"
+
+[[allow]]
+file   = "ferrosa/src/jemalloc_tuning.rs"
 item   = "mallctl_read_ssize"
 kind   = "ffi"
-reason = "mallctl writes an ssize_t through oldp; value and len are live locals sized for exactly that, and len is checked by jemalloc before it writes."
+reason = "calls mallctl_read::<i64>; only called with ssize_t decay option names."
 owner  = "storage"
 since  = "2026-11-04"
 
 [[allow]]
 file   = "ferrosa/src/jemalloc_tuning.rs"
-item   = "set_decay"
+item   = "write_and_verify"
 kind   = "ffi"
-reason = "calls the mallctl wrapper above; the unsafe is only the call to an unsafe fn whose contract bounds it to ssize_t options, which every name passed here is."
+reason = "calls the mallctl write wrapper above; the unsafe is only the call to an unsafe fn whose contract bounds it to ssize_t options, which every name passed here is."
 owner  = "storage"
 since  = "2026-11-04"
+
+[[allow]]
+file   = "ferrosa/src/jemalloc_tuning.rs"
+item   = "set_decay_everywhere"
+kind   = "ffi"
+reason = "reads arenas.narenas (unsigned) through mallctl_read::<u32>."
+owner  = "storage"
+since  = "2026-12-11"
+
+[[allow]]
+file   = "ferrosa/src/jemalloc_tuning.rs"
+item   = "set_decay_everywhere"
+kind   = "ffi"
+reason = "reads arena.<i>.initialized (bool) through mallctl_read::<bool>."
+owner  = "storage"
+since  = "2026-12-11"
 
 [[allow]]
 file   = "ferrosa/src/main.rs"
@@ -175,11 +207,35 @@ since  = "2026-11-04"
 
 [[allow]]
 file   = "ferrosa-sstable/src/io.rs"
-item   = "open_index_with_policy"
+item   = "open_index_with_locking"
 kind   = "mmap"
 reason = "memmap2::Mmap::map is unsafe because touching a page of a file that shrank under the mapping faults; SSTable components are immutable after publication and compaction deletes whole files after readers drop, so no truncate or in-place write can occur while mapped."
 owner  = "sstable"
 since  = "2026-11-04"
+
+[[allow]]
+file   = "ferrosa-sstable/src/index_residency.rs"
+item   = "page_size"
+kind   = "syscall"
+reason = "sysconf(_SC_PAGESIZE) has no safe std equivalent; it takes no pointers, and the result is checked (try_from fails on -1) and asserted to be a power of two before use."
+owner  = "sstable"
+since  = "2026-12-14"
+
+[[allow]]
+file   = "ferrosa-sstable/src/index_residency.rs"
+item   = "lock_reserved"
+kind   = "syscall"
+reason = "mlock has no safe std wrapper; the range is computed from page indices of a live mapping borrowed for the call and clamped to its length, so it lies inside the mapping; mlock only pins pages and the return code is checked (failure leaves the page bits clear)."
+owner  = "sstable"
+since  = "2026-12-14"
+
+[[allow]]
+file   = "ferrosa-sstable/src/index_residency/eviction.rs"
+item   = "unlock_cold"
+kind   = "syscall"
+reason = "munlock has no safe std wrapper; the range is page indices of a mapping whose Arc the evictor holds, clamped to its length; munlock never touches bytes, and it runs only after the page bits were cleared and read_scope::quiesce drained every inline reader that could have seen them. The return code is checked (failure keeps the bytes reserved)."
+owner  = "sstable"
+since  = "2026-12-14"
 
 [[allow]]
 file   = "ferrosa-sstable/src/pump.rs"
@@ -413,11 +469,35 @@ since  = "2026-11-06"
 
 [[allow]]
 file   = "ferrosa-storage/src/commitlog/segment.rs"
-item   = "write_through"
+item   = "flush_claimed"
 kind   = "sync-primitive"
-reason = "Reads the published prefix below `end` under file_handle after wait_for_writers drained the append path; `prefix` asserts the bytes were published, so the view cannot cover a reservation whose writer has not written it yet."
+reason = "Reads the published prefix below `end` after wait_for_writers drained the append path; `prefix` asserts the bytes were published, so the view cannot cover a reservation whose writer has not written it yet. The view outlives the flush lock: no writer reaches below `position`, and release_buffer waits for every claimed range before freeing the allocation."
 owner  = "storage"
 since  = "2026-11-06"
+
+[[allow]]
+file   = "ferrosa-storage/src/commitlog/segment.rs"
+item   = "write_v2_entry"
+kind   = "sync-primitive"
+reason = "The v2 writer's view over its own reservation, as write_entry: allocate_v2's single CAS returned [off, off+len) and its slot to this writer alone, the bytes are published Release before the slot is, so a flusher that sees the slot sees the bytes."
+owner  = "storage"
+since  = "2026-12-12"
+
+[[allow]]
+file   = "ferrosa-storage/src/commitlog/segment.rs"
+item   = "write_v2_frame_ends"
+kind   = "sync-primitive"
+reason = "Writes a closed v2 section's 38-byte prefix, reserved by the previous close's CAS and handed to no writer, under marker_link, after checking the end against the allocated length."
+owner  = "storage"
+since  = "2026-12-12"
+
+[[allow]]
+file   = "ferrosa-storage/src/commitlog/segment.rs"
+item   = "write_v2_frame_ends"
+kind   = "sync-primitive"
+reason = "The second site in that function: the section trailer, reserved by this close's own CAS (no slot, so no writer owns it) and disjoint from the prefix, written under the same marker_link."
+owner  = "storage"
+since  = "2026-12-12"
 
 # ── findings ────────────────────────────────────────────────────────────────────────────────────────
 # These are not permitted. Each one is a `perf` or `unknown` site with the safe alternative that

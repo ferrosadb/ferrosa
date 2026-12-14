@@ -1160,9 +1160,22 @@ what made this failure invisible"
         raft.initialize(std::collections::BTreeMap::from([(1, Default::default())]))
             .await
             .unwrap();
+        // `initialize` already elects node 1. The election triggered below runs
+        // at a higher term and deposes that leader; its candidate names no
+        // leader until its own vote is durable (openraft saves votes off the
+        // core loop, CL-95), which takes a whole vote fsync. `trigger().elect()`
+        // returns before the core takes the trigger, so `current_leader(1)`
+        // could return the deposed leader and the checks below would race the
+        // new candidacy. Wait for the leader of the triggered term: a node
+        // names itself leader of a term only once that term's vote is
+        // committed, i.e. once it has won it.
+        let term_before = raft.metrics().borrow().current_term;
         raft.trigger().elect().await.unwrap();
         raft.wait(Some(std::time::Duration::from_secs(10)))
-            .current_leader(1, "single voter elects itself")
+            .metrics(
+                |m| m.current_term > term_before && m.current_leader == Some(1),
+                "single voter leads the term it triggered",
+            )
             .await
             .unwrap();
         mc.set_raft_for_dc("default", raft.clone());

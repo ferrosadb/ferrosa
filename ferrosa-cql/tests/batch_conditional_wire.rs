@@ -3,7 +3,7 @@
 //! `specs/reference/cql.md:275-282` documents Batch CAS and says a conditional
 //! statement in a BATCH is routed through Accord. It is not implemented, and the
 //! documented refusal covers only the TEXT form: `route_batch` rejects a batch
-//! carrying a condition with `CqlError::ConditionalUnsupported`, but the protocol
+//! carrying a condition with `ferrosa_cql::error::CqlErrorKind::ConditionalUnsupported`, but the protocol
 //! opcode path (`connection::handle_batch`) never reaches `route_batch` — it
 //! routes each member through `router::route` individually and answers void.
 //!

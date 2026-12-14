@@ -104,11 +104,16 @@ pub fn query_audit_log(
     auth: &AuthContext,
 ) -> crate::Result<Vec<AuditLogEntry>> {
     if !auth.is_superuser {
-        return Err(SchemaError::PermissionDenied {
-            role: auth.role.clone(),
-            permission: Permission::Select,
-            resource: Resource::Table("system_auth".to_string(), "audit_log".to_string()),
-        });
+        return Err(SchemaError::from(
+            crate::error::SchemaErrorKind::PermissionDenied {
+                role: auth.role.clone(),
+                permission: Permission::Select,
+                resource: Box::new(Resource::Table(
+                    "system_auth".to_string(),
+                    "audit_log".to_string(),
+                )),
+            },
+        ));
     }
     Ok(sink.query())
 }
@@ -216,7 +221,10 @@ mod tests {
             must_change_password: false,
         };
         let result = query_audit_log(&sink, &non_super);
-        assert!(matches!(result, Err(SchemaError::PermissionDenied { .. })));
+        assert!(matches!(
+            result.as_ref().map_err(SchemaError::kind),
+            Err(crate::error::SchemaErrorKind::PermissionDenied { .. })
+        ));
     }
 
     #[test]

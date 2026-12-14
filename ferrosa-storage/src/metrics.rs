@@ -315,6 +315,97 @@ const PUBLICATION_REFUSED_REASONS: [PublicationRefusedReason; 4] = [
     PublicationRefusedReason::ReadbackFailed,
 ];
 
+/// Why a whole `Data.db` was read from start to end by flush or compaction.
+///
+/// Every byte an SSTable holds is written once and then read in full by each
+/// of these passes, so their sum against the bytes written is the engine's
+/// background read amplification. Point and range reads are not passes and
+/// are not counted here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SstableReadPass {
+    /// The pre-promotion verification of a flushed SSTable.
+    FlushVerify,
+    /// The pre-promotion verification of a compaction output.
+    CompactionVerify,
+    /// Compaction input read with direct I/O: always read from the device.
+    /// For an input whose reader was already open this is the part of it that
+    /// was not in memory.
+    CompactionInputDirect,
+    /// A compaction input scanned through the page cache.
+    CompactionInputCached,
+    /// Compaction input taken from verified chunks already in memory: no
+    /// disk read at all.
+    CompactionInputResident,
+}
+
+impl SstableReadPass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FlushVerify => "flush_verify",
+            Self::CompactionVerify => "compaction_verify",
+            Self::CompactionInputDirect => "compaction_input_direct",
+            Self::CompactionInputCached => "compaction_input_cached",
+            Self::CompactionInputResident => "compaction_input_resident",
+        }
+    }
+
+    fn idx(self) -> usize {
+        match self {
+            Self::FlushVerify => 0,
+            Self::CompactionVerify => 1,
+            Self::CompactionInputDirect => 2,
+            Self::CompactionInputCached => 3,
+            Self::CompactionInputResident => 4,
+        }
+    }
+}
+
+const SSTABLE_READ_PASSES: [SstableReadPass; 5] = [
+    SstableReadPass::FlushVerify,
+    SstableReadPass::CompactionVerify,
+    SstableReadPass::CompactionInputDirect,
+    SstableReadPass::CompactionInputCached,
+    SstableReadPass::CompactionInputResident,
+];
+
+static SSTABLE_READ_PASS_BYTES_TOTAL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static SSTABLE_READ_PASSES_TOTAL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Record one completed full read of a `Data.db` of `bytes` stored bytes.
+pub fn observe_sstable_read_pass(purpose: SstableReadPass, bytes: u64) {
+    SSTABLE_READ_PASS_BYTES_TOTAL[purpose.idx()].fetch_add(bytes, Ordering::Relaxed);
+    SSTABLE_READ_PASSES_TOTAL[purpose.idx()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Process-wide stored bytes read by full `Data.db` passes for `purpose`.
+pub fn sstable_read_pass_bytes_total(purpose: SstableReadPass) -> u64 {
+    SSTABLE_READ_PASS_BYTES_TOTAL[purpose.idx()].load(Ordering::Relaxed)
+}
+
+/// Process-wide count of full `Data.db` passes for `purpose`.
+pub fn sstable_read_passes_total(purpose: SstableReadPass) -> u64 {
+    SSTABLE_READ_PASSES_TOTAL[purpose.idx()].load(Ordering::Relaxed)
+}
+
+/// Device bytes the direct compaction input scan fetched: whole windows,
+/// reads around the window, and prefetched windows it threw away.
+static COMPACTION_SCAN_FETCH_BYTES_TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const COMPACTION_SCAN_FETCH_CAUSES: [&str; 3] = ["window", "sparse", "discarded_prefetch"];
+
+/// Record what one compaction's direct scan readers fetched from the device.
+pub fn observe_compaction_scan_fetch(stats: ferrosa_sstable::scan::ScanReadStats) {
+    for (slot, bytes) in [
+        stats.window_bytes,
+        stats.sparse_bytes,
+        stats.discarded_prefetch_bytes,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        COMPACTION_SCAN_FETCH_BYTES_TOTAL[slot].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 static FLUSH_PHASE_MICROS_TOTAL: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static FLUSH_PHASE_COUNT_TOTAL: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static FLUSHES_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -575,6 +666,9 @@ static READ_LIMITED_ROWS_SSTABLE_PRUNED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static READ_LIMITED_ROWS_SSTABLE_PROBES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static READ_LIMITED_ROWS_SSTABLE_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static READ_LIMITED_ROWS_SSTABLE_ERRORS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static READ_LIMITED_ROWS_SSTABLE_SKIPPED_BY_TIMESTAMP_TOTAL: AtomicU64 = AtomicU64::new(0);
+static READ_LIMITED_ROWS_SSTABLE_UNBOUNDED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static READ_LIMITED_ROWS_EARLY_EXIT_INELIGIBLE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static READ_SSTABLE_FANOUT_MAX: AtomicU64 = AtomicU64::new(0);
 static READ_SSTABLE_HIGH_FANOUT_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SSTABLE_REHYDRATION_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -1255,6 +1349,24 @@ pub fn observe_read_limited_rows(
     READ_LIMITED_ROWS_SSTABLE_ERRORS_TOTAL.fetch_add(sstable_errors, Ordering::Relaxed);
 }
 
+/// Record what the point-read early exit did on one read attempt
+/// (`specs/point-read-early-exit.md`): SSTables skipped because the sources
+/// already read dominated their write-time bounds, SSTables an eligible read
+/// had to consider because they carry no usable bounds, and whether the read
+/// was not eligible at all.
+pub fn observe_read_early_exit(skipped_by_timestamp: u64, unbounded: u64, ineligible: bool) {
+    if skipped_by_timestamp > 0 {
+        READ_LIMITED_ROWS_SSTABLE_SKIPPED_BY_TIMESTAMP_TOTAL
+            .fetch_add(skipped_by_timestamp, Ordering::Relaxed);
+    }
+    if unbounded > 0 {
+        READ_LIMITED_ROWS_SSTABLE_UNBOUNDED_TOTAL.fetch_add(unbounded, Ordering::Relaxed);
+    }
+    if ineligible {
+        READ_LIMITED_ROWS_EARLY_EXIT_INELIGIBLE_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Record the number of immutable SSTable descriptors examined by one read
 /// attempt. The caller classifies the configured operational threshold so this
 /// hot path remains allocation-free and independent of table identity.
@@ -1329,6 +1441,32 @@ pub fn render_prometheus() -> String {
             "ferrosa_storage_sstable_publication_refused_total{{reason=\"{}\"}} {}\n",
             reason.label(),
             SSTABLE_PUBLICATION_REFUSED_TOTAL[reason.idx()].load(Ordering::Relaxed)
+        ));
+    }
+    out.push_str("# HELP ferrosa_storage_sstable_read_pass_bytes_total Stored Data.db bytes read by whole-file passes of flush and compaction, by purpose. compaction_input_direct always reaches the device; compaction_input_resident is input taken from chunks already in memory and reads no disk; the others go through the page cache.\n");
+    out.push_str("# TYPE ferrosa_storage_sstable_read_pass_bytes_total counter\n");
+    for purpose in SSTABLE_READ_PASSES {
+        out.push_str(&format!(
+            "ferrosa_storage_sstable_read_pass_bytes_total{{purpose=\"{}\"}} {}\n",
+            purpose.label(),
+            SSTABLE_READ_PASS_BYTES_TOTAL[purpose.idx()].load(Ordering::Relaxed)
+        ));
+    }
+    out.push_str("# HELP ferrosa_storage_sstable_read_passes_total Whole-file Data.db read passes completed by flush and compaction, by purpose.\n");
+    out.push_str("# TYPE ferrosa_storage_sstable_read_passes_total counter\n");
+    for purpose in SSTABLE_READ_PASSES {
+        out.push_str(&format!(
+            "ferrosa_storage_sstable_read_passes_total{{purpose=\"{}\"}} {}\n",
+            purpose.label(),
+            SSTABLE_READ_PASSES_TOTAL[purpose.idx()].load(Ordering::Relaxed)
+        ));
+    }
+    out.push_str("# HELP ferrosa_storage_compaction_scan_fetch_bytes_total Device bytes fetched by direct compaction input scans, by cause. window is whole read-ahead windows, sparse is reads around the window, discarded_prefetch is the part of window that was fetched and not used. window plus sparse above compaction_input_direct bytes is input read more than once.\n");
+    out.push_str("# TYPE ferrosa_storage_compaction_scan_fetch_bytes_total counter\n");
+    for (slot, cause) in COMPACTION_SCAN_FETCH_CAUSES.iter().enumerate() {
+        out.push_str(&format!(
+            "ferrosa_storage_compaction_scan_fetch_bytes_total{{cause=\"{cause}\"}} {}\n",
+            COMPACTION_SCAN_FETCH_BYTES_TOTAL[slot].load(Ordering::Relaxed)
         ));
     }
     for (name, kind, help, value) in [
@@ -2084,6 +2222,26 @@ queues (sum over registered observers); depth / capacity is the saturation ratio
         "ferrosa_storage_read_limited_rows_sstable_errors_total {}\n",
         READ_LIMITED_ROWS_SSTABLE_ERRORS_TOTAL.load(Ordering::Relaxed)
     ));
+    out.push_str("# HELP ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total SSTables read_limited_rows did not open because the sources already read were newer than everything in them.\n");
+    out.push_str(
+        "# TYPE ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total counter\n",
+    );
+    out.push_str(&format!(
+        "ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total {}\n",
+        READ_LIMITED_ROWS_SSTABLE_SKIPPED_BY_TIMESTAMP_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP ferrosa_storage_read_limited_rows_sstable_unbounded_total SSTables an early-exit-eligible read_limited_rows had to consider because they carry no usable write-time bounds.\n");
+    out.push_str("# TYPE ferrosa_storage_read_limited_rows_sstable_unbounded_total counter\n");
+    out.push_str(&format!(
+        "ferrosa_storage_read_limited_rows_sstable_unbounded_total {}\n",
+        READ_LIMITED_ROWS_SSTABLE_UNBOUNDED_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP ferrosa_storage_read_limited_rows_early_exit_ineligible_total read_limited_rows calls over at least one SSTable for which the early exit was not attempted (table shape, read shape, or switched off).\n");
+    out.push_str("# TYPE ferrosa_storage_read_limited_rows_early_exit_ineligible_total counter\n");
+    out.push_str(&format!(
+        "ferrosa_storage_read_limited_rows_early_exit_ineligible_total {}\n",
+        READ_LIMITED_ROWS_EARLY_EXIT_INELIGIBLE_TOTAL.load(Ordering::Relaxed)
+    ));
     out.push_str("# HELP ferrosa_storage_read_sstable_fanout_max Maximum SSTable descriptor fanout observed for one partition-read attempt.\n");
     out.push_str("# TYPE ferrosa_storage_read_sstable_fanout_max gauge\n");
     out.push_str(&format!(
@@ -2150,8 +2308,54 @@ queues (sum over registered observers); depth / capacity is the saturation ratio
         "ferrosa_storage_sstable_rehydration_in_flight_max {}\n",
         SSTABLE_REHYDRATION_IN_FLIGHT_MAX.load(Ordering::Relaxed)
     ));
+    out.push_str("# HELP ferrosa_storage_upload_verified_sstables_total SSTables whose stored bytes matched their checksums while being read for upload.\n");
+    out.push_str("# TYPE ferrosa_storage_upload_verified_sstables_total counter\n");
+    out.push_str(&format!(
+        "ferrosa_storage_upload_verified_sstables_total {}\n",
+        UPLOAD_VERIFIED_SSTABLES_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP ferrosa_storage_upload_verified_bytes_total Stored Data.db bytes checked against their checksums while being read for upload.\n");
+    out.push_str("# TYPE ferrosa_storage_upload_verified_bytes_total counter\n");
+    out.push_str(&format!(
+        "ferrosa_storage_upload_verified_bytes_total {}\n",
+        UPLOAD_VERIFIED_BYTES_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP ferrosa_storage_upload_refused_corrupt_total Uploads refused because the SSTable's stored bytes failed a checksum.\n");
+    out.push_str("# TYPE ferrosa_storage_upload_refused_corrupt_total counter\n");
+    out.push_str(&format!(
+        "ferrosa_storage_upload_refused_corrupt_total {}\n",
+        UPLOAD_REFUSED_CORRUPT_TOTAL.load(Ordering::Relaxed)
+    ));
+    out.push_str(&crate::scrub::render_prometheus());
+    out.push_str(&crate::engine::render_durability_prometheus());
 
     out
+}
+
+static UPLOAD_VERIFIED_SSTABLES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_VERIFIED_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_REFUSED_CORRUPT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Record the outcome of checking one `Data.db` against its stored checksums
+/// while it was read for upload: `verified` with the bytes checked, or a
+/// refusal.
+pub fn observe_upload_verification(verified: bool, bytes: u64) {
+    if verified {
+        UPLOAD_VERIFIED_SSTABLES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        UPLOAD_VERIFIED_BYTES_TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        UPLOAD_REFUSED_CORRUPT_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// SSTables whose stored bytes matched their checksums at upload so far.
+pub fn upload_verified_sstables_total() -> u64 {
+    UPLOAD_VERIFIED_SSTABLES_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Uploads refused so far because stored bytes failed a checksum.
+pub fn upload_refused_corrupt_total() -> u64 {
+    UPLOAD_REFUSED_CORRUPT_TOTAL.load(Ordering::Relaxed)
 }
 
 /// Prometheus-compatible metrics for compaction S3 operations.

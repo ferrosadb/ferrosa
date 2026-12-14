@@ -7,6 +7,7 @@ mod dc_quorum;
 pub mod fulltext_coverage;
 pub mod fulltext_stream;
 pub mod metrics;
+mod post_quorum_drainer;
 pub mod range_read_stream;
 pub mod read;
 pub mod stream_consumer;
@@ -47,18 +48,68 @@ use crate::ring::TokenRing;
 /// capacity (see the capacity-aware follow-up).
 const DEFAULT_WRITE_CONCURRENCY_LIMIT: usize = 128;
 
-/// Resolve the write-concurrency limit from an already-read env value, falling
-/// back to [`DEFAULT_WRITE_CONCURRENCY_LIMIT`]. Pure (takes the env value as an
-/// argument) so it is unit-testable without mutating the process environment.
-pub(crate) fn parse_write_concurrency_limit(env_val: Option<String>) -> usize {
-    env_val
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(DEFAULT_WRITE_CONCURRENCY_LIMIT)
+/// Environment variable (bridged from `[cluster] write_concurrency_limit`) for
+/// the client-write admission permits per coordinator.
+pub const WRITE_CONCURRENCY_LIMIT_ENV: &str = "FERROSA_WRITE_CONCURRENCY_LIMIT";
+
+/// Environment variable (bridged from `[cluster] post_quorum_drain_limit`) for
+/// the drain permits per coordinator.
+pub const POST_QUORUM_DRAIN_LIMIT_ENV: &str = "FERROSA_POST_QUORUM_DRAIN_LIMIT";
+
+/// Default maximum writes per coordinator whose client was already answered
+/// but whose remaining replicas are still being driven (t_7f337dc6). Each one
+/// holds its encoded mutation and the pending replica futures, so this bounds
+/// that memory; it is separate from client admission so a slow replica no
+/// longer holds a client permit after the consistency level is met. When it
+/// is full a drain keeps its client permit instead, which is the old,
+/// backpressured behaviour, and `ferrosa_coordinator_post_quorum_drain_budget_exhausted_total`
+/// counts it.
+const DEFAULT_POST_QUORUM_DRAIN_LIMIT: usize = 4096;
+
+/// Parse one positive permit count from an already-read env value. Absent is
+/// the default; present but not a whole number of at least one is an error,
+/// so a typo cannot leave a limit silently at its default. Pure, so it is
+/// unit-testable without mutating the process environment.
+pub(crate) fn parse_permit_limit(
+    env_key: &str,
+    env_val: Option<&str>,
+    default: usize,
+) -> Result<usize, String> {
+    let Some(raw) = env_val else {
+        return Ok(default);
+    };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!(
+            "{env_key} = {raw:?} is not a whole number of at least one"
+        )),
+    }
 }
 
-fn write_concurrency_limit() -> usize {
-    parse_write_concurrency_limit(std::env::var("FERROSA_WRITE_CONCURRENCY_LIMIT").ok())
+fn env_permit_limit(env_key: &str, default: usize) -> Result<usize, String> {
+    match std::env::var(env_key) {
+        Ok(raw) => parse_permit_limit(env_key, Some(&raw), default),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(raw)) => {
+            Err(format!("{env_key} = {raw:?} is not valid UTF-8"))
+        }
+    }
+}
+
+/// Check the coordinator's permit tunables in the environment. The node calls
+/// this at startup, before any coordinator exists, and refuses to start on an
+/// error.
+pub fn validate_tunable_env() -> Result<(), String> {
+    env_permit_limit(WRITE_CONCURRENCY_LIMIT_ENV, DEFAULT_WRITE_CONCURRENCY_LIMIT)?;
+    env_permit_limit(POST_QUORUM_DRAIN_LIMIT_ENV, DEFAULT_POST_QUORUM_DRAIN_LIMIT)?;
+    Ok(())
+}
+
+/// A malformed value is refused at startup by [`validate_tunable_env`]; one
+/// set after that (an embedding test) fails loud here rather than running
+/// with a limit nobody chose.
+fn permit_limit_or_panic(env_key: &str, default: usize) -> usize {
+    env_permit_limit(env_key, default).unwrap_or_else(|e| panic!("{e}"))
 }
 const STREAM_REQUEST_ID_EPOCH_BIT: u32 = 1 << 31;
 const STREAM_REQUEST_ID_RANDOM_MASK: u32 = (1 << 30) - 1;
@@ -87,6 +138,14 @@ pub struct ClusterCoordinator {
     /// Bounded semaphore limiting concurrent in-flight writes. Prevents bulk
     /// CQL inserts from saturating the tokio runtime and starving Raft.
     pub(crate) write_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Permits for post-quorum drains (see [`DEFAULT_POST_QUORUM_DRAIN_LIMIT`]).
+    pub(crate) post_quorum_drain_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Capacity of `post_quorum_drain_semaphore`, so a caller can wait for
+    /// every drain to finish.
+    pub(crate) post_quorum_drain_limit: usize,
+    /// Long-lived tasks that drive post-quorum drains, so a write with
+    /// replicas still outstanding spawns no task of its own (t_893c8af8).
+    pub(crate) post_quorum_drainer: Arc<post_quorum_drainer::PostQuorumDrainer>,
     /// ADR-020 streaming range-read dispatch table. Shared with the
     /// `StreamFrameRouter` registered in `HandlerRegistry` — the
     /// router decodes the leading `request_id` of every inbound
@@ -187,6 +246,8 @@ impl ClusterCoordinator {
                 "coordinator: legacy capped range reads enabled via FERROSA_BULK_STREAMING_RANGE_READ=0; uncapped full scans will fail rather than return partial results"
             );
         }
+        let post_quorum_drain_limit =
+            permit_limit_or_panic(POST_QUORUM_DRAIN_LIMIT_ENV, DEFAULT_POST_QUORUM_DRAIN_LIMIT);
         Self {
             ring,
             peer_manager,
@@ -200,7 +261,17 @@ impl ClusterCoordinator {
                 crate::coordinator::read::AntiEntropyRepairQueue::default(),
             ),
             raft_state: None,
-            write_semaphore: Arc::new(tokio::sync::Semaphore::new(write_concurrency_limit())),
+            write_semaphore: Arc::new(tokio::sync::Semaphore::new(permit_limit_or_panic(
+                WRITE_CONCURRENCY_LIMIT_ENV,
+                DEFAULT_WRITE_CONCURRENCY_LIMIT,
+            ))),
+            post_quorum_drain_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                post_quorum_drain_limit,
+            )),
+            post_quorum_drain_limit,
+            post_quorum_drainer: Arc::new(post_quorum_drainer::PostQuorumDrainer::new(
+                post_quorum_drain_limit,
+            )),
             stream_router: Arc::new(StreamRouter::new()),
             next_request_id: Arc::new(AtomicU32::new(fresh_stream_request_id_seed(local_node_id))),
             streaming_range_reads,
@@ -325,7 +396,20 @@ impl RpcHandler for MutationForwardHandler {
             Message::MutationForward(b) => b,
             _ => return None,
         };
-        let mutation = decode_mutation(&body).ok()?;
+        let mutation = match decode_mutation(&body) {
+            Ok(mutation) => mutation,
+            Err(e) => {
+                // No ACK: the coordinator counts this replica as failed and
+                // hints it. The decode error used to be discarded.
+                metrics::inc_inbound_mutation_failure();
+                tracing::warn!(
+                    %e,
+                    bytes = body.len(),
+                    "MutationForward body did not decode — not sending ACK"
+                );
+                return None;
+            }
+        };
         let row_count = mutation.rows.len();
         metrics::inc_inbound_mutation_forward(row_count);
         let table_id = TableId::new(&mutation.keyspace, &mutation.table);
@@ -491,29 +575,21 @@ impl RpcHandler for RepairWriteHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ClusterError;
     use crate::pair::coordinator::encode_mutation;
 
+    /// Absent is the default; a set value is used. A malformed or zero value
+    /// is refused: this used to fall back to the default silently, so a typo
+    /// ran the node with a limit nobody chose (t_7f337dc6).
     #[test]
-    fn write_concurrency_limit_parses_override_else_defaults() {
-        assert_eq!(parse_write_concurrency_limit(Some("512".to_string())), 512);
-        assert_eq!(
-            parse_write_concurrency_limit(Some("  4096 ".to_string())),
-            4096
-        );
-        // invalid / sub-1 / absent -> default
-        assert_eq!(
-            parse_write_concurrency_limit(None),
-            DEFAULT_WRITE_CONCURRENCY_LIMIT
-        );
-        assert_eq!(
-            parse_write_concurrency_limit(Some("0".to_string())),
-            DEFAULT_WRITE_CONCURRENCY_LIMIT
-        );
-        assert_eq!(
-            parse_write_concurrency_limit(Some("garbage".to_string())),
-            DEFAULT_WRITE_CONCURRENCY_LIMIT
-        );
+    fn permit_limits_parse_override_default_when_absent_and_refuse_malformed() {
+        let parse = |v| parse_permit_limit(WRITE_CONCURRENCY_LIMIT_ENV, v, 128);
+        assert_eq!(parse(Some("512")), Ok(512));
+        assert_eq!(parse(Some("  4096 ")), Ok(4096));
+        assert_eq!(parse(None), Ok(128));
+        for bad in ["0", "garbage", "-1", ""] {
+            let err = parse(Some(bad)).expect_err(bad);
+            assert!(err.contains(WRITE_CONCURRENCY_LIMIT_ENV), "{bad}: {err}");
+        }
     }
     use crate::raft::{NodeInfo, NodeState};
     use crate::ring::TokenRing;
@@ -805,8 +881,8 @@ mod tests {
             .coordinate_write(&table_id, &key, Arc::new(row), 1000)
             .await;
         assert!(result.is_err());
-        match result.unwrap_err() {
-            ClusterError::Unavailable {
+        match result.unwrap_err().into_kind() {
+            crate::error::ClusterErrorKind::Unavailable {
                 required, alive, ..
             } => {
                 assert_eq!(required, 2); // QUORUM of 3 = 2
@@ -1307,6 +1383,111 @@ mod tests {
             recorded.iter().any(|n| n == "cluster.read"),
             "expected 'cluster.read' span, got: {:?}",
             *recorded
+        );
+    }
+
+    /// Sizes in bytes of the futures a CQL request awaits on the cluster path
+    /// (t_7cba4b23). Each is a field of the spawned per-request task's state
+    /// machine, so its size is copied and faulted in at every spawn.
+    fn cluster_request_future_sizes() -> Vec<(&'static str, usize)> {
+        use std::mem::size_of_val;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(dir.path());
+        let coordinator = Arc::new(ClusterCoordinator::new(
+            Arc::new(ArcSwap::from_pointee(TokenRing::new())),
+            Arc::new(PeerManager::new(
+                Arc::new(ferrosa_net::config::NetConfig::default()),
+                Uuid::new_v4(),
+                Arc::new(NoopListener),
+            )),
+            1,
+            storage.clone(),
+            1,
+            ConsistencyLevel::One,
+        ));
+        let path = crate::write_path::WritePath::Cluster(coordinator.clone());
+        let table_id = TableId::new("test_ks", "test_tbl");
+        let key = test_key();
+        let row = Arc::new(test_row());
+        let strategy = crate::ring::strategy::ReplicationStrategy::Simple {
+            replication_factor: 3,
+        };
+        let cl = ConsistencyLevel::One;
+        let mut sizes = vec![
+            (
+                "WritePath::write",
+                size_of_val(&path.write(&table_id, &key, row.clone(), 1, cl, &strategy)),
+            ),
+            (
+                "coordinate_write_with",
+                size_of_val(&coordinator.coordinate_write_with(
+                    &table_id,
+                    &key,
+                    row.clone(),
+                    1,
+                    cl,
+                    3,
+                )),
+            ),
+            (
+                "coordinate_write_nts",
+                size_of_val(&coordinator.coordinate_write_nts(
+                    &table_id,
+                    &key,
+                    row.clone(),
+                    1,
+                    cl,
+                    &strategy,
+                )),
+            ),
+            (
+                "WritePath::pk_read_limited_rows",
+                size_of_val(&path.pk_read_limited_rows(&table_id, &key, cl, &strategy, 0)),
+            ),
+            (
+                "coordinate_read_with_limited_rows",
+                size_of_val(
+                    &coordinator.coordinate_read_with_limited_rows(&table_id, &key, cl, 3, 0),
+                ),
+            ),
+            (
+                "coordinate_read_nts_limited_rows",
+                size_of_val(
+                    &coordinator
+                        .coordinate_read_nts_limited_rows(&table_id, &key, cl, &strategy, 0),
+                ),
+            ),
+        ];
+        sizes.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        sizes
+    }
+
+    /// Upper bound, in bytes, on each future in
+    /// [`cluster_request_future_sizes`]. See the test below for the measured
+    /// numbers this is calibrated from.
+    const CLUSTER_REQUEST_FUTURE_MAX_BYTES: usize = 4096;
+
+    /// t_7cba4b23: the write and read futures every CQL request awaits stay
+    /// small. Before: `WritePath::write` 6352 B (the pair arm inline), the
+    /// coordinator reads 7072-7248 B (peer dials and read repair inline).
+    /// After boxing those cold paths: `WritePath::write` 688 B, reads
+    /// 3800-3976 B. The bound is one page; it fails if a several-KiB cold
+    /// path is inlined again. The reads are near it: shrinking them further
+    /// is follow-up work (the CL=ONE and quorum gather paths share one future).
+    #[tokio::test]
+    async fn cluster_request_futures_stay_small() {
+        let sizes = cluster_request_future_sizes();
+        for (name, size) in &sizes {
+            eprintln!("future size: {name:<36} {size:>7} bytes");
+        }
+        let oversized: Vec<_> = sizes
+            .iter()
+            .filter(|(_, size)| *size > CLUSTER_REQUEST_FUTURE_MAX_BYTES)
+            .collect();
+        assert!(
+            oversized.is_empty(),
+            "futures over {CLUSTER_REQUEST_FUTURE_MAX_BYTES} bytes: {oversized:?}; \
+             box the cold path that sized them"
         );
     }
 }

@@ -21,7 +21,7 @@ use openraft::{BasicNode, RaftNetwork, RaftNetworkFactory};
 use uuid::Uuid;
 
 use ferrosa_net::codec::Lane;
-use ferrosa_net::error::NetError;
+use ferrosa_net::error::{NetError, NetErrorKind};
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 
@@ -32,7 +32,7 @@ use super::FerrosRaftConfig;
 /// `Unreachable`.
 ///
 /// OpenRaft's replication core enters `backoff_drain_events` after an
-/// `Unreachable` error. Returning Ferrosa's local `NetError::Reconnecting`
+/// `Unreachable` error. Returning Ferrosa's local `NetErrorKind::Reconnecting`
 /// immediately can turn a transient lane reconnect into a hot event-drain loop
 /// on one runtime worker. Sleeping here makes the Raft network future itself
 /// carry the reconnect backoff instead of fast-failing into OpenRaft.
@@ -242,7 +242,7 @@ fn net_error_to_unreachable_snapshot(
 }
 
 async fn backoff_transient_raft_reconnect(e: &NetError) {
-    if matches!(e, NetError::Reconnecting) {
+    if matches!(e.kind(), NetErrorKind::Reconnecting) {
         tokio::time::sleep(RAFT_RECONNECTING_ERROR_BACKOFF).await;
     }
 }
@@ -560,7 +560,7 @@ mod tests {
     #[tokio::test]
     async fn transient_reconnecting_error_is_backed_off_before_openraft_error() {
         let start = tokio::time::Instant::now();
-        backoff_transient_raft_reconnect(&ferrosa_net::error::NetError::Reconnecting).await;
+        backoff_transient_raft_reconnect(&ferrosa_net::error::NetError::reconnecting()).await;
         assert!(
             start.elapsed() >= RAFT_RECONNECTING_ERROR_BACKOFF,
             "Reconnecting lanes must be delayed before returning Unreachable to OpenRaft"

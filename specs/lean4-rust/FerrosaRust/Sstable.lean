@@ -169,40 +169,28 @@ def Box.Insts.CoreConvertFromShared0Str : core.convert.From (Dyn (fun _dyn =>
 def alloc.fmt.format : core.fmt.Arguments → Result String := sorry
 
 /-- [ferrosa_common::error::Error]
-    Source: 'ferrosa-common/src/error.rs', lines 19:0-19:14
+    Source: 'ferrosa-common/src/error.rs', lines 21:0-21:16
     Name pattern: [ferrosa_common::error::Error]
     Visibility: public -/
-@[discriminant isize, rust_type "ferrosa_common::error::Error"]
-inductive ferrosa_common.error.Error where
-| Io : core.io.error.Error → ferrosa_common.error.Error
-| InvalidData : String → ferrosa_common.error.Error
-| Overloaded : String → String → ferrosa_common.error.Error
-| InvalidFormat : String → ferrosa_common.error.Error
-| ChecksumMismatch : Std.U32 → Std.U32 → ferrosa_common.error.Error
-| UnsupportedVersion : String → ferrosa_common.error.Error
-| UnsupportedCompression : String → ferrosa_common.error.Error
-| CorruptSstable :
-  String →
-  Std.I64 →
-  Std.I64 →
-  ferrosa_common.error.Error
-| CommitLogNotDurable : String → ferrosa_common.error.Error
-| ReadTimeout :
-  String →
-  Std.Usize →
-  Std.Usize →
-  Bool →
-  ferrosa_common.error.Error
-| WriteTimeout :
-  String →
-  Std.Usize →
-  Std.Usize →
-  ferrosa_common.error.Error
-| Unavailable :
-  String →
-  Std.Usize →
-  Std.Usize →
-  ferrosa_common.error.Error
+@[rust_type "ferrosa_common::error::Error"]
+def ferrosa_common.error.Error : Type := sorry
+
+/-- [ferrosa_common::error::{ferrosa_common::error::Error}::Io]:
+    Source: 'ferrosa-common/src/error.rs', lines 166:4-166:42
+    Name pattern: [ferrosa_common::error::{ferrosa_common::error::Error}::Io]
+    Visibility: public -/
+@[rust_fun "ferrosa_common::error::{ferrosa_common::error::Error}::Io"]
+def ferrosa_common.error.Error.Io
+  : core.io.error.Error → Result ferrosa_common.error.Error := sorry
+
+/-- [ferrosa_common::error::{ferrosa_common::error::Error}::InvalidFormat]:
+    Source: 'ferrosa-common/src/error.rs', lines 172:4-172:45
+    Name pattern: [ferrosa_common::error::{ferrosa_common::error::Error}::InvalidFormat]
+    Visibility: public -/
+@[rust_fun
+  "ferrosa_common::error::{ferrosa_common::error::Error}::InvalidFormat"]
+def ferrosa_common.error.Error.InvalidFormat
+  : String → Result ferrosa_common.error.Error := sorry
 
 /-- [lz4_flex::block::hashtable::HashTable4K]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lz4_flex-0.14.0/src/block/hashtable.rs', lines 110:0-110:22
@@ -556,7 +544,7 @@ def
         ]) (Array.make 1#usize [ a ])
   let s ← alloc.fmt.format a1
   let s1 ← core.hint.must_use s
-  ok (ferrosa_common.error.Error.InvalidFormat s1)
+  ferrosa_common.error.Error.InvalidFormat s1
 
 /-- Trait implementation: [ferrosa_sstable::compression::take_bytes::{impl core::ops::function::FnOnce<(), ferrosa_common::error::Error> for ferrosa_sstable::compression::take_bytes::{closure#1}<'_0, '_1>}]
     Source: 'ferrosa-sstable/src/compression.rs', lines 498:20-498:73 -/
@@ -592,7 +580,7 @@ def
         ]) (Array.make 1#usize [ a ])
   let s ← alloc.fmt.format a1
   let s1 ← core.hint.must_use s
-  ok (ferrosa_common.error.Error.InvalidFormat s1)
+  ferrosa_common.error.Error.InvalidFormat s1
 
 /-- Trait implementation: [ferrosa_sstable::compression::take_bytes::{impl core::ops::function::FnOnce<(), ferrosa_common::error::Error> for ferrosa_sstable::compression::take_bytes::{closure}<'_0, '_1>}]
     Source: 'ferrosa-sstable/src/compression.rs', lines 495:20-495:85 -/
@@ -667,7 +655,7 @@ def
         ]) (Array.make 1#usize [ a ])
   let s ← alloc.fmt.format a1
   let s1 ← core.hint.must_use s
-  ok (ferrosa_common.error.Error.InvalidFormat s1)
+  ferrosa_common.error.Error.InvalidFormat s1
 
 /-- Trait implementation: [ferrosa_sstable::compression::take_array::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), ferrosa_common::error::Error> for ferrosa_sstable::compression::take_array::{closure}<'_0, '_1, N>}]
     Source: 'ferrosa-sstable/src/compression.rs', lines 506:17-506:71 -/

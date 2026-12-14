@@ -7,7 +7,7 @@ catch), the measurement stays off the every-push path, and the gate runs `check`
 
 Correctness: execute checkout/bootstrap contracts against disposable tools and Git sources.
 Last revised: 2026-12-09
-Last changed: The ratchet runs nightly and no longer gates pull requests.
+Last changed: The scheduled-failure alert job reports a nightly failure; the ratchet's own filer is gone.
 """
 from __future__ import annotations
 
@@ -53,10 +53,17 @@ class RatchetWorkflowTest(unittest.TestCase):
         self.assertNotIn("pull_request", self.job["if"])
 
     def test_a_nightly_failure_is_reported(self):
-        steps = [s for s in self.job["steps"] if s.get("name") == "Report a nightly failure"]
-        self.assertEqual(len(steps), 1, "a nightly red with no reader is a silent failure")
-        self.assertIn("failure()", steps[0]["if"])
-        self.assertEqual(self.job["permissions"]["issues"], "write")
+        # One mechanism for every scheduled workflow: the `alert` job files or comments on
+        # the workflow's `scheduled-failure` issue. A second, ratchet-only filer would
+        # open a second issue for the same red run.
+        alert = self.doc["jobs"]["alert"]
+        self.assertIn("ratchet", alert["needs"], "a nightly red with no reader is a silent failure")
+        self.assertEqual(alert["uses"], "./.github/workflows/scheduled-failure-alert.yml")
+        self.assertIn("failure()", alert["if"])
+        self.assertFalse(any(s.get("name") == "Report a nightly failure" for s in self.job["steps"]))
+        self.assertNotIn("gh issue", "\n".join(s.get("run", "") for s in self.job["steps"]))
+        self.assertNotIn("issues", self.job["permissions"],
+                         "the ratchet no longer files issues, so it needs no issues: write")
 
     def test_the_ratchet_never_runs_on_push(self):
         # `push` here is the corpus build; the measurement is too expensive for every push.

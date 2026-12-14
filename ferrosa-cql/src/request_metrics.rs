@@ -4,9 +4,9 @@
 //!   it finishes), the latency histogram is cumulative with a `+Inf` bucket equal to
 //!   the count, the in-flight gauge returns to zero however a request ends, and every
 //!   series is rendered even before its first sample so dashboards see stable names.
-//! Last revised: 2026-09-26
-//! Last changed: New module — `/metrics` had no request-rate or request-latency
-//!   series, so a dashboard could not show client load or tail latency.
+//! Last revised: 2026-12-11
+//! Last changed: Count response batch flushes, the responses in them and the steps
+//!   aside taken, so a lab run can read responses per socket write.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -106,6 +106,12 @@ impl KindStats {
 /// Request counters and a latency histogram per [`RequestKind`].
 pub struct RequestMetrics {
     kinds: [KindStats; 4],
+    /// Response batches flushed by connection loops (one flush each).
+    response_flushes: AtomicU64,
+    /// Responses written in those batches.
+    responses_flushed: AtomicU64,
+    /// Times a batch stepped aside for its worker's queued tasks.
+    response_steps_aside: AtomicU64,
 }
 
 impl RequestMetrics {
@@ -117,7 +123,21 @@ impl RequestMetrics {
                 KindStats::new(),
                 KindStats::new(),
             ],
+            response_flushes: AtomicU64::new(0),
+            responses_flushed: AtomicU64::new(0),
+            response_steps_aside: AtomicU64::new(0),
         }
+    }
+
+    /// Record one response batch flush: `responses` encoded into it after
+    /// `steps_aside` steps aside. `responses / flushes` is the responses per
+    /// socket write the coalescing achieved.
+    pub fn record_response_flush(&self, responses: usize, steps_aside: usize) {
+        self.response_flushes.fetch_add(1, Ordering::Relaxed);
+        self.responses_flushed
+            .fetch_add(responses as u64, Ordering::Relaxed);
+        self.response_steps_aside
+            .fetch_add(steps_aside as u64, Ordering::Relaxed);
     }
 
     /// Begin timing a request. Call [`RequestTimer::finish`] when it ends; dropping the
@@ -232,6 +252,29 @@ impl RequestMetrics {
                 self.kinds[kind.index()].in_flight.load(Ordering::Relaxed)
             );
         }
+        for (name, help, value) in [
+            (
+                "ferrosa_cql_response_flushes_total",
+                "Response batches flushed to client sockets.",
+                &self.response_flushes,
+            ),
+            (
+                "ferrosa_cql_responses_flushed_total",
+                "Responses written in those batches; divided by the flushes, the responses per socket write.",
+                &self.responses_flushed,
+            ),
+            (
+                "ferrosa_cql_response_steps_aside_total",
+                "Times a response batch let its worker's queued tasks run before flushing.",
+                &self.response_steps_aside,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}",
+                value.load(Ordering::Relaxed)
+            );
+        }
     }
 }
 
@@ -278,6 +321,11 @@ pub fn start(kind: RequestKind) -> RequestTimer<'static> {
 /// Record a request refused at admission in the process-wide metrics.
 pub fn record_rejection(kind: RequestKind) {
     GLOBAL.record_rejection(kind);
+}
+
+/// Record a response batch flush in the process-wide metrics.
+pub fn record_response_flush(responses: usize, steps_aside: usize) {
+    GLOBAL.record_response_flush(responses, steps_aside);
 }
 
 /// Append the process-wide request metrics to `out`.
@@ -349,6 +397,35 @@ mod tests {
             let count = format!("ferrosa_cql_request_duration_seconds_count{{kind=\"{kind}\"}}");
             assert_eq!(sample(&text, &count), Some(0.0), "{count}");
         }
+    }
+
+    #[test]
+    fn response_flushes_count_batches_responses_and_steps() {
+        let m = RequestMetrics::new();
+        let text = render(&m);
+        for series in [
+            "ferrosa_cql_response_flushes_total",
+            "ferrosa_cql_responses_flushed_total",
+            "ferrosa_cql_response_steps_aside_total",
+        ] {
+            assert!(text.contains(&format!("# TYPE {series} counter")), "{text}");
+            assert_eq!(sample(&text, series), Some(0.0), "{series}");
+        }
+        m.record_response_flush(1, 0);
+        m.record_response_flush(16, 1);
+        let text = render(&m);
+        assert_eq!(
+            sample(&text, "ferrosa_cql_response_flushes_total"),
+            Some(2.0)
+        );
+        assert_eq!(
+            sample(&text, "ferrosa_cql_responses_flushed_total"),
+            Some(17.0)
+        );
+        assert_eq!(
+            sample(&text, "ferrosa_cql_response_steps_aside_total"),
+            Some(1.0)
+        );
     }
 
     #[test]

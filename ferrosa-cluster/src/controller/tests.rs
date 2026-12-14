@@ -1,3 +1,5 @@
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
 use super::cluster::{
     build_recovered_topology_refresh_plan, build_recovered_topology_token_repair_plan,
     drain_ddl_queue, keyspace_needs_cluster_replay, peer_topology, resolve_missing_voters,
@@ -1910,7 +1912,7 @@ async fn unapproved_node_rejected() {
         .handle_join_request(peer_host_id, peer_node_id, None)
         .await;
     assert!(
-        matches!(result, Err(ClusterError::NotApproved(id)) if id == peer_host_id),
+        matches!(result.as_ref().map_err(ClusterError::kind), Err(crate::error::ClusterErrorKind::NotApproved(id)) if *id == peer_host_id),
         "unapproved node must be rejected"
     );
 }
@@ -1943,7 +1945,10 @@ async fn approved_node_passes_approval_check() {
         .handle_join_request(peer_host_id, peer_node_id, None)
         .await;
     assert!(
-        matches!(result, Err(ClusterError::Internal(_))),
+        matches!(
+            result.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::Internal(_))
+        ),
         "approved node should pass approval check but fail on raft: got {result:?}"
     );
 }
@@ -1973,7 +1978,10 @@ async fn auto_join_bypasses_approval() {
         .await;
     // Should NOT be NotApproved — should be Internal (raft not initialized)
     assert!(
-        matches!(result, Err(ClusterError::Internal(_))),
+        matches!(
+            result.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::Internal(_))
+        ),
         "auto_join should bypass approval check: got {result:?}"
     );
 }
@@ -2588,7 +2596,10 @@ async fn decommission_requires_raft() {
     // Without raft initialized, decommission should fail
     let result = controller.initiate_decommission(Uuid::new_v4()).await;
     assert!(
-        matches!(result, Err(ClusterError::Internal(_))),
+        matches!(
+            result.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::Internal(_))
+        ),
         "decommission without raft must fail: got {result:?}"
     );
 }
@@ -5755,7 +5766,10 @@ async fn force_promote_is_refused_while_the_primary_is_still_connected() {
     let result = controller.force_promote();
 
     assert!(
-        matches!(result, Err(ClusterError::ModeTransitionRejected(_))),
+        matches!(
+            result.as_ref().map_err(ClusterError::kind),
+            Err(crate::error::ClusterErrorKind::ModeTransitionRejected(_))
+        ),
         "a promotion over a connected primary must be refused: {result:?}"
     );
     assert_eq!(
@@ -7821,16 +7835,69 @@ mod raft_leader_liveness_after_restart {
         let members: std::collections::BTreeMap<u64, openraft::BasicNode> =
             [(1, openraft::BasicNode::default())].into_iter().collect();
         raft.initialize(members).await.expect("initialize {1}");
+        // `initialize` may already elect node 1. The election triggered below
+        // then runs at a higher term, and its candidate names no leader until
+        // its own vote is durable (openraft saves votes off the core loop). So
+        // wait for the leader of THAT term, not for any leader at all: an
+        // earlier term's leader would satisfy `current_leader(1)` and leave
+        // the check below racing the new candidacy.
+        let term_before = raft.metrics().borrow().current_term;
         raft.trigger().elect().await.expect("trigger election");
         raft.wait(Some(std::time::Duration::from_secs(10)))
-            .current_leader(1, "single voter elects itself")
+            .metrics(
+                |m| {
+                    m.current_term > term_before
+                        && m.state == openraft::ServerState::Leader
+                        && m.current_leader == Some(1)
+                },
+                "single voter leads the term it triggered",
+            )
             .await
-            .expect("node 1 becomes leader");
+            .expect("node 1 becomes leader of the triggered term");
         let controller = ModeController::standalone_for_test(
             test_schema(),
             test_storage(&dir.path().join("data")),
         );
         assert_eq!(controller.raft_leader_liveness(&raft), LeaderLiveness::Live);
+        raft.shutdown().await.expect("clean shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_voter_leader_stays_live_while_idle() {
+        // A one-voter leader over the real store (votes and appends reported
+        // durable from the `raft-log-flush` thread, CL-95) must stay live with
+        // nothing to do: its own ack is its quorum, and openraft republishes
+        // it every heartbeat tick. Sampled across many heartbeat intervals.
+        let dir = tempfile::tempdir().unwrap();
+        let raft = raft_over(&dir.path().join("raft")).await;
+        let members: std::collections::BTreeMap<u64, openraft::BasicNode> =
+            [(1, openraft::BasicNode::default())].into_iter().collect();
+        raft.initialize(members).await.expect("initialize {1}");
+        let term = raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .metrics(
+                |m| m.state == openraft::ServerState::Leader && m.current_leader == Some(1),
+                "single voter elects itself",
+            )
+            .await
+            .expect("node 1 becomes leader")
+            .current_term;
+        let controller = ModeController::standalone_for_test(
+            test_schema(),
+            test_storage(&dir.path().join("data")),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1_500);
+        let mut samples = 0u32;
+        while tokio::time::Instant::now() < deadline {
+            samples += 1;
+            let m = raft.metrics().borrow().clone();
+            assert_eq!(
+                (controller.raft_leader_liveness(&raft), m.current_term),
+                (LeaderLiveness::Live, term),
+                "sample {samples}: the idle single voter stopped being a live leader: {m}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         raft.shutdown().await.expect("clean shutdown");
     }
 }

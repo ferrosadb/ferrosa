@@ -86,26 +86,26 @@ pub fn after_round(
 /// Whether a replay failure can succeed when re-sent once a leader is
 /// elected and its lane is up. Encoding failures and refusals cannot.
 pub fn is_retryable_forward_error(error: &ClusterError) -> bool {
-    match error {
-        ClusterError::Net(_)
-        | ClusterError::NotLeader { .. }
-        | ClusterError::Overloaded(_)
-        | ClusterError::RaftError(_)
-        | ClusterError::Internal(_)
-        | ClusterError::Unavailable { .. }
-        | ClusterError::WriteTimeout { .. }
-        | ClusterError::ReadTimeout { .. }
-        | ClusterError::ReplicationFailed(_)
-        | ClusterError::CatchUpRequired
-        | ClusterError::DdlProposalNotAgreed { .. }
-        | ClusterError::DdlFormationInProgress { .. } => true,
-        ClusterError::Storage(_)
-        | ClusterError::PairWriteUnavailable
-        | ClusterError::NotPrimary
-        | ClusterError::ModeTransitionRejected(_)
-        | ClusterError::NotApproved(_)
-        | ClusterError::NotImplemented { .. }
-        | ClusterError::DataMovementUnverified(_) => false,
+    match error.kind() {
+        crate::error::ClusterErrorKind::Net(_)
+        | crate::error::ClusterErrorKind::NotLeader { .. }
+        | crate::error::ClusterErrorKind::Overloaded(_)
+        | crate::error::ClusterErrorKind::RaftError(_)
+        | crate::error::ClusterErrorKind::Internal(_)
+        | crate::error::ClusterErrorKind::Unavailable { .. }
+        | crate::error::ClusterErrorKind::WriteTimeout { .. }
+        | crate::error::ClusterErrorKind::ReadTimeout { .. }
+        | crate::error::ClusterErrorKind::ReplicationFailed(_)
+        | crate::error::ClusterErrorKind::CatchUpRequired
+        | crate::error::ClusterErrorKind::DdlProposalNotAgreed { .. }
+        | crate::error::ClusterErrorKind::DdlFormationInProgress { .. } => true,
+        crate::error::ClusterErrorKind::Storage(_)
+        | crate::error::ClusterErrorKind::PairWriteUnavailable
+        | crate::error::ClusterErrorKind::NotPrimary
+        | crate::error::ClusterErrorKind::ModeTransitionRejected(_)
+        | crate::error::ClusterErrorKind::NotApproved(_)
+        | crate::error::ClusterErrorKind::NotImplemented { .. }
+        | crate::error::ClusterErrorKind::DataMovementUnverified(_) => false,
     }
 }
 
@@ -161,7 +161,9 @@ pub async fn replay_round(target: &ReplayTarget<'_>, ops: Vec<LabeledDdl>) -> Ro
     });
     for ddl in ops {
         let result = match (leader, leader_uuid) {
-            (None, _) => Err(ClusterError::NotLeader { leader_id: None }),
+            (None, _) => Err(ClusterError::from(
+                crate::error::ClusterErrorKind::NotLeader { leader_id: None },
+            )),
             (Some(lid), _) if lid == target.local_node_id => {
                 crate::ddl_path::execute_via_raft(target.raft, &ddl.op)
                     .await
@@ -405,26 +407,26 @@ mod tests {
             "lane is reconnecting; retry later".into(),
         ));
         assert!(is_retryable_forward_error(&reconnecting));
-        assert!(is_retryable_forward_error(&ClusterError::NotLeader {
-            leader_id: None
-        }));
-        assert!(is_retryable_forward_error(&ClusterError::NotLeader {
-            leader_id: Some(2)
-        }));
+        assert!(is_retryable_forward_error(&ClusterError::from(
+            crate::error::ClusterErrorKind::NotLeader { leader_id: None }
+        )));
+        assert!(is_retryable_forward_error(&ClusterError::from(
+            crate::error::ClusterErrorKind::NotLeader { leader_id: Some(2) }
+        )));
         assert!(!is_retryable_forward_error(&ClusterError::Storage(
             ferrosa_common::Error::InvalidFormat("bad op".into())
         )));
         // A DDL whose proposal could not be agreed is unconfirmed: a later round
         // (once a leader can commit) may succeed, so it must be replayed.
-        assert!(is_retryable_forward_error(
-            &ClusterError::DdlProposalNotAgreed {
+        assert!(is_retryable_forward_error(&ClusterError::from(
+            crate::error::ClusterErrorKind::DdlProposalNotAgreed {
                 operation: "DropTable ks.tbl".into(),
                 required: 2,
                 alive: 1,
                 timeout_ms: 5000,
                 elapsed_ms: 5002,
             }
-        ));
+        )));
     }
 
     /// Edges, not events: a round that converges returns nothing to resend;
@@ -439,7 +441,10 @@ mod tests {
             },
         };
         let failures = RoundFailures {
-            retryable: vec![(ddl("a"), ClusterError::NotLeader { leader_id: None })],
+            retryable: vec![(
+                ddl("a"),
+                ClusterError::from(crate::error::ClusterErrorKind::NotLeader { leader_id: None }),
+            )],
             permanent: vec![(
                 ddl("b"),
                 ClusterError::Storage(ferrosa_common::Error::InvalidFormat("x".into())),

@@ -51,8 +51,8 @@ without changing the process environment. Digest verification is unconditional.
 |--------|----------------|
 | `engine` (`src/engine.rs`, ~18.8k LoC) | `StorageEngine` + `StorageEngineConfig`: composition root; write/read/range/batch API, registration, snapshot/PITR orchestration, maintenance |
 | `store` (`src/store.rs`, ~9.2k LoC) | `TableStore`: lock-free `ArcSwap<StoreView>` per table; flush serialization; reader-pool wiring; index/FTI sidecar flush; callback/async streaming global secondary-index reads; fail-loud bounded partition-keyed and geo index consults; secondary indexes on regular cells AND clustering-key components (`add_clustering_index`), live index removal (`remove_index`), incl. the partition-keyed consult `read_by_index_in_partition` (t_430c4188) |
-| `memtable/` | `Memtable` trait; `SkipListMemtable` (default), `ShardedBTreeMemtable`; eager-index + vector-index hooks |
-| `commitlog/` | Segmented WAL: `segment` (CAS alloc), `sync` (Batch/Periodic/Group), `reader` (replay), `archiver` (S3/PITR), `cdc`, `checkpoint`, `manifest` |
+| `memtable/` | `Memtable` trait; `SkipListMemtable` (default; answers the table-tombstone probe from a flag until a truncate lands), `ShardedBTreeMemtable`; eager-index + vector-index hooks |
+| `commitlog/` | Segmented WAL: `segment` (CAS alloc), `segment_v2` (v2 slot table, table registry, packed `(slot, offset)` word), `v2_codec` (pure fnf-framed section and entry codec), `v2_entry` (`Mutation` ↔ v2 entry), `sync` (Batch/Periodic/Group), `reader` (replay of v1 and v2; `reader/v2` quarantines failed v2 sections), `archiver` (S3/PITR), `cdc`, `checkpoint`, `manifest`. `[storage] commitlog_format` = `legacy` (default) / `fnf` picks the format new segments are written in |
 | `flush` | `FlushTarget` trait + `FileFlushTarget`/`InMemoryFlushTarget`; serialization-header construction |
 | `merge`, `range_merger` | Read-path cell-level LWW merge; streaming range/token-range merge |
 | `compaction/` | `CompactionExecutor`, STCS + UCS strategies, `CompactionGate`, validator (oracle + differential) |
@@ -116,6 +116,31 @@ Point reads publish maximum and above-threshold descriptor fanout. Above 32
 SSTables the engine emits a rate-limited ERROR but continues through the fixed
 reader-pool capacity, making degraded tables visible without multiplying log
 volume or changing query results.
+
+A point read on a table with no clustering and no static columns stops reading
+SSTables once the sources already read prove that no older SSTable can change
+the answer (2026-12-10, [point-read-early-exit.md](point-read-early-exit.md)).
+SSTables that carry writer-recorded write-time bounds are visited newest-first
+by their recorded maximum timestamp; one is skipped, unopened, when the newest
+primary-key liveness and a simple cell for every column already read are
+strictly newer than everything in it, and it holds no row or partition
+deletion that the sources read do not already supersede. SSTables without
+bounds (written before the bounds existed, or imported) are always read, and a
+quarantined generation over the key still fails the read. A key overwritten in
+N SSTables is then decoded from one. Counters:
+`ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total`,
+`..._sstable_unbounded_total`, `..._early_exit_ineligible_total`.
+`FERROSA_POINT_READ_EARLY_EXIT=0` turns it off.
+
+Every other point read still probes every in-range SSTable in the view, so the
+cost of one probe is kept small (2026-12-10). A reader-pool hit allocates nothing: the pool
+is looked up with a borrowed `(table key, generation)` and the owned key and
+component directory are built only when a reader has to be opened. The
+known-missing negative cache reads the clock only while it holds an entry.
+The key is hashed and byte-comparable-encoded at most once per read
+(`ferrosa_sstable::reader::PointKey`), and each admitted SSTable is asked its
+bloom filter once.
+Results, quarantine handling, fast-fail counters and pool recency are unchanged.
 
 ## Key invariants
 
@@ -206,11 +231,13 @@ volume or changing query results.
     existing backlog and maintenance behavior. See the flush and
     compaction runtime tuning table in `README.md`; settings reject values
     outside their documented practical ranges and fall back to defaults.
-12. **A generation is verified before it can be discovered.** `flush_files`
+12. **A generation is checked before it can be discovered.** `flush_files`
     (shared by flush and compaction promotion) never promotes staged `.tmp`
-    output to a live name until length checks, an fsync of the `.tmp`
-    components, and a throwaway-reader readback walk over those same `.tmp`
-    paths all pass. Any failure moves the `.tmp` set to `quarantine/` instead
+    output to a live name until length checks and an fsync of the `.tmp`
+    components pass, plus, only with `[storage] publish_readback = true`, a
+    digest re-read and a throwaway-reader walk over those same `.tmp` paths
+    (off by default since 2026-12-12; the verified upload and the scrub check
+    stored bytes instead). Any failure moves the `.tmp` set to `quarantine/` instead
     of leaving it under a name the next startup's `*-Data.db` generation scan
     would load (ST-27). Startup also sweeps stale `.tmp` sets and abandoned
     flush staging (`.sstable-staging/`, `.merge-spill/`) before that scan
@@ -282,8 +309,8 @@ File-backed sharded flushes stream each shard through the aligned pump into an o
 Shard workers collect moved component manifests directly into the fallible output vector; there is no intermediate vector of per-shard results.
 
 T-041 tests exercise actual engine flush/compaction stalls and scoped digest
-readback checkpoints. Publication, WAL discard and compaction input retirement
-wait for readback; a released flush completes with compaction still gated.
+readback checkpoints (the tests turn `publish_readback` on). Publication, WAL
+discard and compaction input retirement wait for readback there; a released flush completes with compaction still gated.
 Admission bounds the active memtable; the separately retained flushing memtable
 must be included in total memory accounting. These counters do not prove flat
 process RSS. The isolated pump benchmark reports its own heap/RSS/throughput;
@@ -615,9 +642,24 @@ A segment is a chain of sections, each opened by an 8-byte head marker
 `HEADER_SIZE` is the first head. `Segment::flush_to_disk` is the only path to
 disk, and every call closes the current section under `marker_link`: it
 reserves the next head slot `S` (counted as an in-flight writer), writes the
-current head with `next = S`, then writes `[last_flushed, min(S, written))` at
-its own offset and syncs. `last_flushed` becomes that end. A flush with nothing
-allocated since the head reserves nothing.
+current head with `next = S`, then claims `[planned, min(S, written))`, writes
+it at its own offset and syncs. A flush with nothing allocated since the head
+reserves nothing.
+
+Flushes overlap (FMEA ST-115). The flush lock (`file_handle`) covers choosing
+the range, draining the append path and the page-cache write, in claim order,
+so the file is always a contiguous prefix of the buffer. The device sync runs
+after the lock is released, so a writer that appends during another writer's
+sync starts its own sync at once and waits for one device flush, not two.
+`last_flushed` is raised to a range's end only under `flight` and only once it
+equals that range's start, so durability is published in order even when a
+later sync finishes first. A caller whose target already lies in a claimed
+range (`planned`) joins it and issues no sync. A failed write or sync bumps
+the flight epoch: every unpublished range and every joined caller fails,
+`planned` rolls back to `last_flushed`, and the next flush rewrites the same
+bytes (they were never durable, so the no-rewrite invariant holds).
+`release_buffer` waits until no claimed range is in flight. Tests inject sync
+delays and failures through `SyncFaults` (`test-support`).
 
 `min` with the published length is what keeps a flush from publishing a range a
 writer has reserved but not yet filled: `allocate`'s CAS names the bytes, and
@@ -681,17 +723,113 @@ bounded token rather than spinning while callbacks finish.
 ## Overlap-aware size-tier planning (2026-12-04)
 
 Ordinary size-tier planning sorts references within each size bucket into
-connected, inclusive token-overlap runs. A run must meet `min_threshold` before
-it produces work. Disjoint shards from one flush are retained independently;
-subsequent overlapping versions remain eligible. Nested token ranges retain
-the complete connected run, shared boundary tokens count as overlap, and
-invalid/wrapped bounds are conservatively treated as the full ring.
+connected, inclusive token-overlap runs. A run produces work when some token
+in it is covered by `min_threshold` SSTables (2026-12-10: its overlap depth,
+`max_overlap_depth`), not when it merely holds that many files. Disjoint
+shards from one flush are retained independently; subsequent overlapping
+versions remain eligible. Nested token ranges retain the complete connected
+run, shared boundary tokens count as overlap, and invalid/wrapped bounds are
+conservatively treated as the full ring.
+
+Why depth and not length: a flush splits by partition count, so the shards of
+two flushes of one token space have different boundaries and chain into a
+single connected run. Two flushes of four shards are eight files and two
+versions of any token; counting files compacted a sharded table on every
+second flush. A table whose flushes are not sharded behaves as before, since
+each of its files spans the flushed range and depth equals file count.
 
 Existing input-count/byte bounds, legacy rewrites and the engine's bounded
 backlog fallback remain in force. The fallback can still consolidate disjoint
-files when protecting the backlog bound. More physical files can remain live
-under the ordinary policy; foreground reads prune their cached token bounds.
-The change introduces no row materialization or new synchronization on reads.
+files when protecting the backlog bound: it takes the smallest files once a
+table holds more than `max_threshold` (32) of them, whatever their ranges, so
+a host with more than eight flush shards reaches it before four versions
+overlap. More physical files can remain live under the ordinary policy;
+foreground reads prune their cached token bounds. The change introduces no
+row materialization or new synchronization on reads.
+
+## Publication without a read-back, verified upload, scrub (2026-12-12)
+
+An SSTable is published on the checksums its writer computed in memory (a
+CRC32 per stored chunk and a whole-file digest), the component-length check
+and an fsync of every component. Nothing is read back before promotion;
+`[storage] publish_readback = true` restores the read-back, which is also the
+pass the optional compaction output decode runs in. What is given up is the
+independent decode of the staged file before promotion.
+
+The stored bytes are compared with those checksums by the first later pass
+that reads the whole file:
+
+| Node | Verifying pass | Commit-log position released | Compaction inputs retired |
+|---|---|---|---|
+| No object store | background scrub | at the flush | at the swap |
+| Healthy object store | the upload's own read | when the manifest lists every generation the flush waits on | when the output's upload is confirmed |
+| Object store degraded | background scrub | at the flush; what was held is released on entering | at the swap; what was held is retired on entering |
+
+`upload_release::ReleaseLedger` (no I/O) records what each flush waits on and
+the object store's health; `engine/durability.rs` acts on it. Degraded means
+`object_store_down_after_failures` consecutive failed sync passes (default 3)
+or an SSTable waiting longer than `upload_retention_cap_secs` (default 1800).
+The mode is edge-logged at WARN and exported as
+`ferrosa_storage_object_store_degraded`; the node leaves it when uploads have
+caught up.
+
+A checksum mismatch, wherever found, quarantines the generation and asks the
+registered `self_heal::RepairTrigger` for `[min_token, max_token + 1)`. An
+upload mismatch also keeps the commit log (a restart replays it) and uploads
+nothing of the generation. `scrub.rs` reads through `DirectReadFile`, paced to
+`scrub_rate_bytes_per_sec`, one pass per `scrub_interval_secs`; with a healthy
+object store it is off unless `scrub_with_object_store` is set. The README
+section of the same name lists the metrics and the limits.
+
+## Whole-file read passes are counted (2026-12-10)
+
+Before 2026-12-12 every `Data.db` was read whole three times in its life: to
+verify it before a flush promoted it, as compaction input, and as the
+verification of the compaction output it was merged into. The two verification
+passes are gone by default (section above): `flush_verify` and
+`compaction_verify` stay at 0 unless `publish_readback` is on. Compaction
+input is read with direct I/O by default. The storage metrics text reports
+each pass:
+
+- `ferrosa_storage_sstable_read_pass_bytes_total{purpose}`: stored bytes read.
+- `ferrosa_storage_sstable_read_passes_total{purpose}`: passes completed.
+
+`purpose` is `flush_verify`, `compaction_verify`, `compaction_input_direct`
+(always a device read) or `compaction_input_cached`. Only completed passes
+count: a refused publication or a cancelled merge adds nothing, so the totals
+never overstate. `FileFlushTarget::verify_read_passes`/`verify_read_bytes` and
+`ExecutedCompaction::read_passes` give the same figures for one target or one
+task, for callers and tests that share the process with other work.
+
+`ferrosa_storage_compaction_scan_fetch_bytes_total{cause}` (`window`,
+`sparse`, `discarded_prefetch`) reports what a direct compaction scan fetched
+from the device; `window` plus `sparse` above the direct input bytes is input
+fetched more than once. The scan cursor keeps the previous verified chunk
+beside the current one, so the merge's step back from a row's metadata to its
+value (2026-12-12) costs neither a second fetch nor a second decompression.
+
+## Memtable size is resident bytes (2026-12-12)
+
+`Memtable::size_bytes`, which the flush threshold and the backpressure limit
+are compared with, charges what the memtable holds: per row the `Arc<Row>`
+allocation, clustering bytes, cell buffer and value backing at reserved
+capacity; per partition its allocation, the key once (bytes and shared
+owner: the map's key and the partition's share them since t_7a1e2cc3), the
+`rows` buffer and the map entry. It previously omitted every per-partition
+cost and the `Arc` headers: a key-value row (12-byte key, 150-byte value) was
+accounted at 350 bytes while holding 662. The estimate is within 0.5% of a
+counting allocator on both backends and is held to 3% by
+`tests/memtable_accounting_tracks_resident_bytes.rs`. A table flushes when it
+holds the configured bytes, which for small rows is about half as many rows per
+configured byte as before. Allocator size-class rounding is not included.
+
+The defaults follow from that: flush at 128 MiB
+(`DEFAULT_FLUSH_THRESHOLD_BYTES`), refuse writes at
+`max(4 × flush threshold, 64 MiB)`, 512 MiB at the default. The previous 64 MiB
+and 256 MiB, counted the old way, held about 121 MiB and 484 MiB. Both are
+`[storage]` keys in `ferrosa.toml` (`flush_threshold_bytes`,
+`memtable_backpressure_bytes`); `resolve_memtable_limits` rejects a malformed
+value by name at startup.
 
 ## Immutable table-deletion probes
 
@@ -752,3 +890,43 @@ regression guard exercises the production smoke-test entry point.
 doc-key tie-break. `fulltext_search` remains as the key-only compatibility
 wrapper. Cross-source hits are deduplicated by doc key with the maximum score
 before ordering/truncation. The key-only wrapper preserves the new order.
+
+## Publication verification ownership
+
+Since 2026-12-12 the data-verification gate described here runs only with
+`[storage] publish_readback = true`. By default publication is staged-length
+checks, component sync, the partition-count check against the opened index,
+promotion and directory sync (see "Publication without a read-back").
+
+With read-back on, file-output publication follows staged-length checks, component sync, a combined independent data-verification gate, component identity recheck, promotion and directory sync. Private verification receipts identify the reader that performed the checks; the publisher also validates deferred writer counts before assigning live names. Immutable parsed metadata is moved across the same-object rename rather than loaded by a second reader.
+
+Optional compaction full decoding is integrated into this pre-promotion gate. It preserves clustered-row/partition tally checks and cancellation boundaries while retaining mandatory digest/framing validation when disabled. Corruption or incomplete validation cannot produce a usable publication receipt. Cancellation may still drain raw bytes to preserve digest-first error precedence. Component identity checks assume the staging generation namespace remains exclusively owned; they are not a security boundary against unrelated external filesystem writers.
+
+### Late observer completion on inline writes
+
+Inline eligibility is optimistic. If an observer appears before the shared
+write path selects dispatch, the WAL and memtable application are retained and
+a non-Clone completion owns the originating engine, mutation and watermark
+admission. Completion runs on the coordinator blocking pool before local ack;
+it dispatches observers once and never replays the source write. Sync derivation
+and async full/closed-queue fallback both use that completion. A dropped local
+join handle detaches the work; a worker panic produces failure rather than ack.
+
+## Resident-first compaction input
+
+**Resident-first direct compaction inputs** — direct compaction reuses an
+  existing generation reader from the engine reader pool after strict component
+  checks. Its private cursor borrows resident verified chunks and opens a bounded
+  direct source only on a miss, without admitting scan data or promoting cache
+  eviction age. Inputs absent from the pool keep private direct scan readers;
+  those readers are never installed into the foreground pool. Output verification,
+  publication, purge and durability rules remain unchanged. Explicit buffered
+  compaction mode retains its existing scan behavior.
+
+Input bytes are counted by source (2026-12-12): `compaction_input_resident`
+for chunks taken from memory, `compaction_input_direct` for chunks read from
+the device (private scan readers and the cold sources of already-open
+readers), `compaction_input_cached` for the buffered mode. The cold source's
+fetches are added to `ferrosa_storage_compaction_scan_fetch_bytes_total`, and
+a cold already-open input is fetched about once per byte through the
+read-ahead window (FMEA ST-119).

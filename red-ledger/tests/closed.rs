@@ -7,8 +7,12 @@
 
 use red_ledger::REDS;
 
-/// Names of reds whose closing test has landed in the owning crate. Empty: every red is still red.
-const CLOSED: &[&str] = &[];
+/// Names of reds whose closing test has landed in the owning crate.
+const CLOSED: &[&str] = &[
+    // ferrosa-storage/src/commitlog/v2_integration_tests.rs:
+    // `the_engine_quarantines_a_failed_section_instead_of_stopping`, `v2_quarantine_keeps_every_byte`.
+    "storage_commitlogframe__code_the_engine_quarantines_a_failed_section_instead_of_stopping",
+];
 
 #[test]
 fn a_closed_red_is_no_longer_listed_as_red() {

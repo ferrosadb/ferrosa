@@ -1,5 +1,8 @@
 //! Property-based tests for ferrosa-sstable leaf components.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use ferrosa_common::{DecoratedKey, PartitionKey, Token};
 use ferrosa_sstable::{bloom::BloomFilter, byte_comparable, compression::Compression, varint};
 use proptest::prelude::*;
@@ -134,6 +137,7 @@ mod cell_roundtrip {
             bloom_fp_chance: 0.01,
             chunk_size: 65536,
             verify_output: true,
+            format: Default::default(),
         }
     }
 
@@ -442,6 +446,7 @@ mod reader_fuzz {
                 bloom_fp_chance: 0.01,
                 chunk_size: 65536,
                 verify_output: true,
+                format: Default::default(),
             };
 
             let partition = Partition {
@@ -504,6 +509,7 @@ mod reader_fuzz {
                 bloom_fp_chance: 0.01,
                 chunk_size: 65536,
                 verify_output: true,
+                format: Default::default(),
             };
 
             let partition = Partition {

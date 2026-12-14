@@ -16,6 +16,9 @@
 //! If a transaction waits longer than 10 seconds for a dependency, it is
 //! aborted with a timeout error.
 
+// these calls block waiting on other transactions; the wait dominates any return cost.
+#![allow(clippy::result_large_err)]
+
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 

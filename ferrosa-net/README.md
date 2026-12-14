@@ -202,6 +202,79 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
 - **Metrics** (`metrics`) — lane queue depth, in-flight RPCs, timeouts, dormant
   peer counts, bandwidth, inbound handler panics and unanswerable requests.
 
+### Coalesced socket writes (2026-12-10)
+
+`rpc/write_batch.rs`. The client write loop and the server response writer
+used to flush every frame on its own: one `write` system call per request and
+per response. They now encode every frame that is already queued and flush
+once. A frame never waits for a later one (the batch ends when the queue is
+empty; no timer), and a batch is bounded at 64 frames and 64 KiB. Bytes and
+order on the wire are unchanged. A failed request write now closes the client
+connection and logs at WARN, so requests pending on it fail at once.
+
+Measured through the lane actor (2026-12-11) with
+`benches/lane_write_packing.rs`: the real data-lane actor and RPC client over
+an in-memory socket that counts writes, 250-byte `MutationForward` frames,
+N closed-loop senders on a 4-worker runtime. Socket writes per frame:
+
+| Senders | Packed (default) | `FERROSA_NET_WRITE_BATCH_MAX_FRAMES=1` |
+|---|---|---|
+| 1 | 1.000 | 1.000 |
+| 8 | 0.245 (~4 frames/write) | 1.000 |
+| 64 | 0.164 (~6 frames/write) | 1.000 |
+
+Bytes per frame are 250 either way: packing changes write boundaries, not the
+wire. Run it with
+`cargo bench -p ferrosa-net --features bench-support --bench lane_write_packing`.
+The `bench-support` feature exposes `bench_support::CountedLane` to the bench
+and is never on in a production build. Lane-actor tests pin the behaviour:
+`data_lane_requests_queued_together_share_a_socket_write` (16 queued requests,
+fewer than 16 writes, bodies intact and in order) and
+`a_lone_data_lane_request_is_written_at_once` (one write, zero elapsed time on
+a paused clock).
+
+### Lane requests polled by the actor (2026-12-10)
+
+`lane_actor.rs`. The actor used to spawn a task per dispatched request, and
+the task reported back through the actor's mailbox. The actor now polls each
+dispatched request itself (`StreamWindow.rpcs`), which removes two task
+hand-offs per request. Window, cap, queue-budget, health and reconnect
+behaviour are unchanged. Cost to know about: a lane's request encoding and
+the response re-encode used for byte accounting now run on the actor task,
+one lane at a time, where they used to run on per-request tasks.
+
+### Read buffer refill (2026-12-10)
+
+`codec.rs` (`reserve_read_room`). `Framed` reads into the room its buffer has
+left and tops that room up to one byte only, while every decoded frame takes
+its bytes out of it. The room therefore shrank towards zero over each 8 KiB:
+a frame was split across two reads about once per 8 KiB, a read that filled
+its room was followed by one that found the socket empty, and a burst was
+taken 8 KiB at a time. The decoder now refills the room to 64 KiB
+(`READ_CHUNK`) whenever it needs more bytes and less than 16 KiB
+(`MIN_READ_ROOM`) is left.
+
+A frame that arrives alone always cost one read (there was never a header
+read and a body read); it now costs exactly one. Measured on loopback, reads
+that returned bytes, before and after: 64 x 1 KiB written at once 10 -> 2;
+the same one at a time 73 -> 64; 512 x 24 B one at a time 516 -> 512; 512
+replies to the client written at once 5 -> 1
+(`rpc/read_buffering_tests.rs`).
+
+Nothing about what is decoded changes: the frames, limits, errors and
+end-of-stream behaviour are those of the decoder without the refill, at any
+split of the bytes (`codec_read_tests.rs` decodes every stream both ways).
+The refill runs only when no complete frame is buffered, so it never delays
+one, and there is no timer. A connection's read buffer never exceeds
+`4 * (HEADER_SIZE + max_frame_body_size) + 2 * READ_CHUNK`; an idle
+connection that has decoded a frame holds 64 KiB where it held 8 KiB.
+
+## Result sizes (t_6e068600)
+
+`result_size_ratchets.rs` pins `Result<(), NetError>` at 8 B and
+`Result<Message, NetError>` at the size of `Message` (the oversized Ok, at most
+192 B), so the boxed `NetError` never widens a send or receive result.
+
 ## Public API (key entry points)
 
 | Area | Types / functions |
@@ -211,8 +284,16 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
 | Cap'n Proto envelope | `CapnpEnvelope`, `encode_message_envelope`, `decode_message_envelope`, `negotiate_capnp_capabilities`; Accord family: `AccordControlMessage`, `encode_accord_envelope`, `decode_accord_envelope`; PG MVCC row-version family (`PgMvccRowChanges`/`PgMvccRowChange`/`PgMvccRow`/`PgMvccValue`) consumed by `ferrosa-postgres`'s `row_change_codec`. `PgMvccValue.intervalValue @16` (`PgMvccInterval`) was appended for `Value::Interval`; an older peer decoding it gets a not-in-schema error, never a guessed value |
 | Handshake | `initiate_handshake`, `accept_handshake`, `compute_auth_token`, `verify_auth_token`, `HandshakePeer` |
 | Pool / lanes | `PriorityPool`, `LaneHandle`, `LaneOutcome`, `LaneStatusReport`, `spawn_lane_actor` |
-| RPC | `RpcServer`, `RpcClient`, `HandlerRegistry`, `RpcHandler`, `PeerId`, `InboundPeerCallback`, `RpcErrorReply`, `RemoteFailureKind`, `NetError::RemoteHandlerFailed` |
-| Config / errors | `NetConfig` (`from_lookup` → config + `ConfigIssue`s, `from_env`, `from_env_checked`), `NetError`, `bind_failure_diagnostic` |
+| RPC | `RpcServer`, `RpcClient`, `HandlerRegistry`, `RpcHandler`, `PeerId`, `InboundPeerCallback`, `RpcErrorReply`, `RemoteFailureKind`, `NetErrorKind::RemoteHandlerFailed` |
+| Config / errors | `NetConfig` (`from_lookup` → config + `ConfigIssue`s, `from_env`, `from_env_checked`), `NetError`, `NetErrorKind`, `bind_failure_diagnostic` |
+
+`NetError` is one pointer (8 bytes): a boxed `NetErrorKind`. `Result<(), NetError>`
+is 8 bytes and a `Result` with a register-sized `Ok` is at most 16, so it returns in
+registers. Match with `err.kind()` (`NetErrorKind::Timeout(_)`); build with the
+variant-named constructors (`NetError::Timeout(msg)`), `NetError::reconnecting()` /
+`lane_shutdown()` / `overloaded()`, or `NetErrorKind::X { .. }.into()`. Display and
+`{:?}` output are unchanged (pinned by `error::tests::display_golden`); the size is
+pinned by `error::tests::net_error_is_small`.
 
 `NetConfig` no longer drops a bad `FERROSA_*` value silently. Every rejected value is
 a `ConfigIssue`: a typo (unparseable bind, non-numeric or zero timeout, a
@@ -264,6 +345,11 @@ TEST-NET-2 addresses (198.51.100.0/24) in memory: `RpcClient` dials them over a
 slow-retry lane tests use it; the `peer.rs` outage tests still use loopback
 with a real `RpcServer` (t_cfdc0f61).
 
+`send_future_stays_small` (`peer.rs`) bounds the size of the
+`PeerManager::send` and `ensure_peer` futures (2048 B and 512 B). Every replica
+read and write holds one, so a dial or pool replacement inlined into them
+again (5032 B and 3384 B before they were boxed, t_7cba4b23) fails the test.
+
 ## Specs
 
 - [Architecture overview](specs/overview.md) — module map, invariants, position
@@ -291,3 +377,26 @@ not observe the new capability fails handoff before withdrawing its writer.
 response carries `(doc_key, BM25 score)` pairs. Senders must check the peer
 capability before using the new types, because an unknown message type byte
 drops the internode connection.
+
+`CAP_FNF_READ` (bit 13) advertises that the node reads `fnf` data files
+(ADR-022). The CQL layer refuses `sstable_format = 'fnf'` in `CREATE TABLE`
+and `ALTER TABLE` unless every other node advertises it, and a node default
+of `fnf` is in force only while every other node does.
+
+## Socket tunables
+
+`tunables.rs` resolves the socket numbers once from the environment. The
+server TOML sets them under `[internode]`, and a value that is set but
+malformed aborts startup naming the variable (`tunables::validate_env`). A
+blank value counts as unset.
+
+| TOML key | Environment variable | Default | Controls |
+|---|---|---|---|
+| `write_batch_max_frames` | `FERROSA_NET_WRITE_BATCH_MAX_FRAMES` | 64 | frames per socket write (`1..=4096`) |
+| `write_batch_max_bytes` | `FERROSA_NET_WRITE_BATCH_MAX_BYTES` | 65536 | bytes buffered before a write (`1024..=67108864`) |
+| `read_chunk_bytes` | `FERROSA_NET_READ_CHUNK_BYTES` | 65536 | room a read buffer is refilled to (`1024..=16777216`) |
+| `min_read_room_bytes` | `FERROSA_NET_MIN_READ_ROOM_BYTES` | a quarter of the chunk | least room offered to a read (at most the chunk) |
+| `keepalive_idle_secs` | `FERROSA_NET_KEEPALIVE_IDLE_SECS` | 30 | idle time before the first probe |
+| `keepalive_interval_secs` | `FERROSA_NET_KEEPALIVE_INTERVAL_SECS` | 10 | gap between probes |
+| `keepalive_probes` | `FERROSA_NET_KEEPALIVE_PROBES` | 3 | unanswered probes before close |
+| `unacked_send_deadline_secs` | `FERROSA_NET_UNACKED_SEND_DEADLINE_SECS` | 30 | unacknowledged-send deadline (Linux `TCP_USER_TIMEOUT`) |

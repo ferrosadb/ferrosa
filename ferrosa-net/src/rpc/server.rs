@@ -22,6 +22,7 @@ use crate::message::Message;
 use crate::metrics;
 use crate::rpc::error_reply::{RemoteFailureKind, RpcErrorReply};
 use crate::rpc::handler::{HandlerOutcome, HandlerRegistry, PeerId};
+use crate::rpc::write_batch::{split_coalescing, write_ready_frames};
 use crate::task_pool::TaskPool;
 
 /// Callback invoked when the server accepts an inbound peer connection.
@@ -337,6 +338,17 @@ impl RpcServer {
             if let Err(error) = stream.set_nodelay(true) {
                 tracing::debug!(%peer_addr, %error, "could not set TCP_NODELAY on RPC socket");
             }
+            // The accepting side has no health probe of its own: without these
+            // timers a peer that vanishes without closing leaks this socket
+            // and its tasks (see `liveness`).
+            if let Err(error) = super::liveness::arm_dead_peer_detection(&stream) {
+                tracing::warn!(
+                    %peer_addr,
+                    %error,
+                    "could not arm dead-peer detection on the accepted internode socket; \
+                     if this peer vanishes without closing, the connection is never reclaimed"
+                );
+            }
             if current >= self.config.max_connections {
                 tracing::warn!(%peer_addr, "rejecting: max connections reached");
                 let config = self.config.clone();
@@ -450,7 +462,7 @@ impl RpcServer {
 
         // Concurrent frame handling: split read/write, dispatch handlers
         // to the Data runtime so they don't block frame reading.
-        let (sink, mut stream) = framed.split();
+        let (sink, mut stream) = split_coalescing(framed);
         let registry = self.registry.clone();
         let bandwidth = self.bandwidth.clone();
 
@@ -535,7 +547,7 @@ impl RpcServer {
 }
 
 /// Drain one connection's response frames onto its socket.
-async fn write_responses<S>(
+pub(super) async fn write_responses<S>(
     mut sink: SplitSink<Framed<S, InternodeCodec>, Frame>,
     mut resp_rx: mpsc::Receiver<Frame>,
     bandwidth: Arc<super::client::BandwidthMetrics>,
@@ -543,11 +555,16 @@ async fn write_responses<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    while let Some(frame) = resp_rx.recv().await {
-        bandwidth
-            .bytes_sent
-            .fetch_add(frame.body.len() as u64, Ordering::Relaxed);
-        if let Err(e) = sink.send(frame).await {
+    // Responses that are ready together share one socket write; a response
+    // never waits for one that is not queued yet (see `write_batch`).
+    while let Some(first) = resp_rx.recv().await {
+        let written = write_ready_frames(&mut sink, &mut resp_rx, first, |frame| {
+            bandwidth
+                .bytes_sent
+                .fetch_add(frame.body.len() as u64, Ordering::Relaxed);
+        })
+        .await;
+        if let Err(e) = written {
             // Handlers still running for this connection see their send fail
             // and log it; the requester sees the connection close.
             tracing::warn!(?peer_id, %e, "internode response write failed; closing the writer");
@@ -709,6 +726,7 @@ mod tests {
     use super::*;
     use crate::codec::{Lane, MsgType};
     use crate::config::NetConfig;
+    use crate::error::NetErrorKind;
     use crate::handshake::initiate_handshake;
     use crate::message::Message;
     use crate::rpc::handler::{HandlerRegistry, PeerId, RpcHandler};
@@ -716,6 +734,36 @@ mod tests {
     use std::sync::Arc;
     use tokio::net::TcpStream;
     use tokio_util::codec::Framed;
+
+    /// t_7cba4b23: the task spawned per inbound internode request is
+    /// `run_handler`'s future; report its size next to the CQL-side probes.
+    #[tokio::test]
+    async fn report_inbound_rpc_task_size() {
+        let (resp_tx, _resp_rx) = tokio::sync::mpsc::channel(1);
+        let route = ReplyRoute {
+            peer_id: (uuid::Uuid::nil(), "127.0.0.1:7000".parse().unwrap()),
+            msg_type: MsgType::Ping,
+            lane: Lane::Data,
+            stream_id: 1,
+            fire_and_forget: false,
+            error_replies: true,
+            max_frame_body_size: 1024,
+            resp_tx,
+        };
+        let task = run_handler(
+            Arc::new(HandlerRegistry::new()),
+            route,
+            Message::Ping {
+                nonce: 1,
+                sent_at: 0,
+            },
+        );
+        eprintln!(
+            "future size: {:<36} {:>7} bytes",
+            "run_handler (spawned)",
+            std::mem::size_of_val(&task)
+        );
+    }
 
     struct EchoPingHandler;
 
@@ -777,7 +825,9 @@ mod tests {
         let stream2 = TcpStream::connect(addr).await.unwrap();
         let mut framed2 = Framed::new(stream2, InternodeCodec::new(config.max_frame_body_size));
         let result = initiate_handshake(&mut framed2, &config, uuid::Uuid::new_v4()).await;
-        assert!(matches!(result, Err(NetError::HandshakeFailed(_))));
+        assert!(
+            matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::HandshakeFailed(_)))
+        );
     }
 
     #[tokio::test]
@@ -1062,7 +1112,7 @@ mod tests {
         );
     }
 
-    /// P0-07: bind on an unavailable port returns NetError::StartupFailed,
+    /// P0-07: bind on an unavailable port returns NetErrorKind::StartupFailed,
     /// not a hang or a Protocol error. The synchronous start branch
     /// (no data_runtime) surfaces the I/O error directly via `?`.
     #[tokio::test]
@@ -1083,9 +1133,9 @@ mod tests {
             res.is_err(),
             "binding to an in-use port should fail, got: {res:?}"
         );
-        // Sync path: I/O error from TcpListener::bind propagates as NetError::Io.
-        match res {
-            Err(NetError::Io(_)) | Err(NetError::StartupFailed(_)) => {}
+        // Sync path: I/O error from TcpListener::bind propagates as NetErrorKind::Io.
+        match res.as_ref().map_err(NetError::kind) {
+            Err(NetErrorKind::Io(_)) | Err(NetErrorKind::StartupFailed(_)) => {}
             other => panic!("expected Io or StartupFailed, got {other:?}"),
         }
         drop(blocker);
@@ -1414,8 +1464,8 @@ mod tests {
             want_type: MsgType,
             want_kind: RemoteFailureKind,
         ) -> String {
-            match result {
-                Err(NetError::RemoteHandlerFailed {
+            match result.as_ref().map_err(NetError::kind) {
+                Err(NetErrorKind::RemoteHandlerFailed {
                     msg_type,
                     kind,
                     detail,
@@ -1553,7 +1603,7 @@ mod tests {
             let result = lane.send(ping(3), None).await;
 
             assert!(
-                matches!(result, Err(NetError::Timeout(_))),
+                matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))),
                 "got {result:?}"
             );
             let waited = started.elapsed();
@@ -1810,7 +1860,7 @@ mod tests {
                 .send_with_timeout(ping(0), Lane::Data, Lane::Data.timeout())
                 .await;
             assert!(
-                matches!(failed, Err(NetError::Timeout(_))),
+                matches!(failed, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))),
                 "got {failed:?}"
             );
             assert_eq!(started.elapsed(), Lane::Data.timeout());
@@ -1858,8 +1908,8 @@ mod tests {
 
             for result in [results.0, results.1, results.2] {
                 assert!(
-                    matches!(&result, Err(NetError::Timeout(_)))
-                        || matches!(&result, Err(NetError::Protocol(m)) if m.contains("connection closed")),
+                    matches!(&result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_)))
+                        || matches!(&result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Protocol(m) if m.contains("connection closed"))),
                     "got {result:?}"
                 );
             }
@@ -1872,7 +1922,7 @@ mod tests {
                 .send_with_timeout(ping(4), Lane::Data, Lane::Data.timeout())
                 .await;
             assert!(
-                matches!(&after, Err(NetError::Protocol(m)) if m.contains("connection closed")),
+                matches!(&after, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Protocol(m) if m.contains("connection closed"))),
                 "got {after:?}"
             );
             assert_eq!(client.pending_len(), 0);
@@ -1912,7 +1962,7 @@ mod tests {
                 .await;
 
             assert!(
-                matches!(&result, Err(NetError::Protocol(m)) if m.contains("connection closed")),
+                matches!(&result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Protocol(m) if m.contains("connection closed"))),
                 "got {result:?}"
             );
             assert!(started.elapsed() < Lane::Data.timeout());
@@ -2062,7 +2112,10 @@ mod tests {
                 peer.gate.add_permits(1);
                 holder.await.unwrap().unwrap();
                 let (result, total) = queued.await.unwrap();
-                assert!(matches!(result, Err(NetError::Timeout(_))), "{result:?}");
+                assert!(
+                    matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))),
+                    "{result:?}"
+                );
                 assert!(
                     total <= budget + Duration::from_millis(5),
                     "a 200 ms request took {total:?} end to end: its deadline restarted at \
@@ -2089,7 +2142,10 @@ mod tests {
                 peer.gate.add_permits(1);
                 holder.await.unwrap().unwrap();
                 let (result, total) = expired.await.unwrap();
-                assert!(matches!(result, Err(NetError::Timeout(_))), "{result:?}");
+                assert!(
+                    matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))),
+                    "{result:?}"
+                );
                 assert!(
                     total < Duration::from_millis(260),
                     "an exhausted request must be answered at dispatch, took {total:?}"
@@ -2252,7 +2308,7 @@ mod tests {
             );
             for (nonce, result) in (1..=FLOOD).zip(&results) {
                 assert!(
-                    matches!(result, Err(NetError::Timeout(_))),
+                    matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Timeout(_))),
                     "nonce {nonce}: expected a timeout, got {result:?}"
                 );
             }
@@ -2329,3 +2385,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "read_buffering_tests.rs"]
+pub(crate) mod read_buffering_tests;

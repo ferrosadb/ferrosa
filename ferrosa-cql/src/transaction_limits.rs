@@ -181,7 +181,7 @@ mod tests {
         // 17th must fail with Overloaded.
         let err = tracker.begin_transaction().unwrap_err();
         assert!(
-            matches!(err, CqlError::Overloaded(_)),
+            matches!(err.kind(), crate::error::CqlErrorKind::Overloaded(_)),
             "expected Overloaded error, got: {err:?}"
         );
 
@@ -215,7 +215,7 @@ mod tests {
         // Now the timeout check should fail.
         let err = txn.check_timeout().unwrap_err();
         assert!(
-            matches!(err, CqlError::Invalid(ref msg) if msg.contains("timed out")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(ref msg) if msg.contains("timed out")),
             "expected timeout error, got: {err:?}"
         );
     }
@@ -237,7 +237,7 @@ mod tests {
         // Recording even 1 more key should fail.
         let err = txn.record_keys(1).unwrap_err();
         assert!(
-            matches!(err, CqlError::Invalid(ref msg) if msg.contains("exceeding limit")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(ref msg) if msg.contains("exceeding limit")),
             "expected key limit error, got: {err:?}"
         );
     }
@@ -258,7 +258,7 @@ mod tests {
         // 11th key should fail.
         let err = txn.record_keys(1).unwrap_err();
         assert!(
-            matches!(err, CqlError::Invalid(ref msg) if msg.contains("exceeding limit of 10")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(ref msg) if msg.contains("exceeding limit of 10")),
             "expected key limit error with limit=10, got: {err:?}"
         );
 
@@ -278,7 +278,7 @@ mod tests {
         // 257th key should fail.
         let err = txn_large.record_keys(1).unwrap_err();
         assert!(
-            matches!(err, CqlError::Invalid(ref msg) if msg.contains("exceeding limit of 256")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(ref msg) if msg.contains("exceeding limit of 256")),
             "expected key limit error with limit=256, got: {err:?}"
         );
     }
@@ -306,7 +306,7 @@ mod tests {
 
         let err = txn.record_keys(1).unwrap_err();
         assert!(
-            matches!(err, CqlError::Invalid(ref msg) if msg.contains("timed out")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(ref msg) if msg.contains("timed out")),
             "expected timeout error from record_keys, got: {err:?}"
         );
     }

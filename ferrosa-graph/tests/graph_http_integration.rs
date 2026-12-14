@@ -130,9 +130,9 @@ fn basic_auth_header() -> String {
     format!("Basic {encoded}")
 }
 
-/// Register graph tables with the storage engine so that write operations
-/// (CREATE, MERGE) can locate the memtable. Must be called after
-/// `create_social_graph_schema` for any test that writes to storage.
+/// Register graph tables with storage before reads or writes, matching DDL.
+/// Must be called after
+/// `create_social_graph_schema` for tests that read or write storage.
 fn register_social_tables_with_storage(storage: &StorageEngine) {
     storage
         .register_table(TableSchema {

@@ -1,5 +1,12 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use ferrosa_common::read_scope::ReadRefusal;
+use ferrosa_storage::InlineWriteRefusal;
+
+static LOCAL_WRITES_INLINE: AtomicU64 = AtomicU64::new(0);
+static LOCAL_WRITE_HANDOFFS_SYNC: AtomicU64 = AtomicU64::new(0);
+static LOCAL_WRITE_HANDOFFS_OBSERVERS: AtomicU64 = AtomicU64::new(0);
+static LOCAL_WRITE_HANDOFFS_SEGMENT_FULL: AtomicU64 = AtomicU64::new(0);
 static LOCAL_WRITE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static REMOTE_WRITE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static LOCAL_WRITE_ACKS: AtomicU64 = AtomicU64::new(0);
@@ -8,6 +15,8 @@ static LOCAL_WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static REMOTE_WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static POST_QUORUM_REMOTE_ACKS: AtomicU64 = AtomicU64::new(0);
 static POST_QUORUM_REMOTE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static POST_QUORUM_DRAINER_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static REPLICA_WRITE_LOST: AtomicU64 = AtomicU64::new(0);
 static HINTS_STORED: AtomicU64 = AtomicU64::new(0);
 static HINTS_REJECTED: AtomicU64 = AtomicU64::new(0);
 static INBOUND_MUTATION_FORWARDS: AtomicU64 = AtomicU64::new(0);
@@ -15,6 +24,9 @@ static INBOUND_MUTATION_ROWS: AtomicU64 = AtomicU64::new(0);
 static INBOUND_MUTATION_FAILURES: AtomicU64 = AtomicU64::new(0);
 static WRITE_ADMISSION_IN_FLIGHT: AtomicI64 = AtomicI64::new(0);
 static WRITE_ADMISSION_IN_FLIGHT_MAX: AtomicI64 = AtomicI64::new(0);
+static POST_QUORUM_DRAINS_IN_FLIGHT: AtomicI64 = AtomicI64::new(0);
+static POST_QUORUM_DRAINS_IN_FLIGHT_MAX: AtomicI64 = AtomicI64::new(0);
+static POST_QUORUM_DRAIN_BUDGET_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
 static ANTI_ENTROPY_REPAIRS_REQUESTED: AtomicU64 = AtomicU64::new(0);
 
 fn update_max_i64(target: &AtomicI64, value: i64) {
@@ -51,12 +63,67 @@ pub fn inc_replica_write_failure(local: bool) {
     }
 }
 
+/// The coordinator's own replica write ran inline on the async task.
+pub fn inc_local_write_inline() {
+    LOCAL_WRITES_INLINE.fetch_add(1, Ordering::Relaxed);
+}
+
+fn local_write_handoff_counter(reason: InlineWriteRefusal) -> &'static AtomicU64 {
+    match reason {
+        InlineWriteRefusal::SyncWaitsForFsync => &LOCAL_WRITE_HANDOFFS_SYNC,
+        InlineWriteRefusal::TableHasObservers => &LOCAL_WRITE_HANDOFFS_OBSERVERS,
+        InlineWriteRefusal::CommitLogSegmentFull => &LOCAL_WRITE_HANDOFFS_SEGMENT_FULL,
+    }
+}
+
+/// The coordinator's own replica write was handed to a blocking thread
+/// because finishing it inline could wait on the disk.
+pub fn inc_local_write_handoff(reason: InlineWriteRefusal) {
+    local_write_handoff_counter(reason).fetch_add(1, Ordering::Relaxed);
+}
+
+fn render_local_write_paths() -> String {
+    let mut out = format!(
+        "# HELP ferrosa_coordinator_local_write_inline_total Local replica writes run inline on the coordinator task.\n\
+         # TYPE ferrosa_coordinator_local_write_inline_total counter\n\
+         ferrosa_coordinator_local_write_inline_total {}\n\
+         # HELP ferrosa_coordinator_local_write_handoffs_total Local replica writes handed to a blocking thread, by reason.\n\
+         # TYPE ferrosa_coordinator_local_write_handoffs_total counter\n",
+        LOCAL_WRITES_INLINE.load(Ordering::Relaxed),
+    );
+    for reason in InlineWriteRefusal::ALL {
+        out.push_str(&format!(
+            "ferrosa_coordinator_local_write_handoffs_total{{reason=\"{}\"}} {}\n",
+            reason.name(),
+            local_write_handoff_counter(reason).load(Ordering::Relaxed),
+        ));
+    }
+    out
+}
+
 pub fn inc_post_quorum_remote_ack() {
     POST_QUORUM_REMOTE_ACKS.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn inc_post_quorum_remote_failure() {
     POST_QUORUM_REMOTE_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A post-quorum drain job could not be queued to a drainer shard (queue full
+/// or shard ended) and ran on a task of its own instead.
+pub fn inc_post_quorum_drainer_overflow() {
+    POST_QUORUM_DRAINER_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Process-wide count of post-quorum drain jobs that overflowed to a task.
+pub fn post_quorum_drainer_overflow_total() -> u64 {
+    POST_QUORUM_DRAINER_OVERFLOW.load(Ordering::Relaxed)
+}
+
+/// A replica write (or a post-quorum drain job) panicked or could not be
+/// driven, so its outcome is unknown and no hint can be decided for it.
+pub fn inc_replica_write_lost() {
+    REPLICA_WRITE_LOST.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn inc_hint_stored(count: usize) {
@@ -85,6 +152,22 @@ pub fn dec_write_admission_in_flight() {
     WRITE_ADMISSION_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
 }
 
+pub fn inc_post_quorum_drains_in_flight() {
+    let current = POST_QUORUM_DRAINS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
+    update_max_i64(&POST_QUORUM_DRAINS_IN_FLIGHT_MAX, current);
+}
+
+pub fn dec_post_quorum_drains_in_flight() {
+    POST_QUORUM_DRAINS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// A post-quorum drain found its own budget full and kept the client's
+/// admission permit instead, so admission backpressure covers it. Returns the
+/// new process-wide total.
+pub fn inc_post_quorum_drain_budget_exhausted() -> u64 {
+    POST_QUORUM_DRAIN_BUDGET_EXHAUSTED.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// Record that the read coordinator requested one async anti-entropy repair
 /// after serving a read from a healthy replica because a local SSTable was
 /// corrupt. Returns the new total (process-wide). Non-zero in CI steady state
@@ -99,7 +182,109 @@ pub fn anti_entropy_repairs_requested_total() -> u64 {
     ANTI_ENTROPY_REPAIRS_REQUESTED.load(Ordering::Relaxed)
 }
 
+static LOCAL_READS_INLINE: AtomicU64 = AtomicU64::new(0);
+/// One counter per [`ReadRefusal`], in the order of [`ReadRefusal::ALL`].
+static LOCAL_READ_HANDOFFS: [AtomicU64; ReadRefusal::ALL.len()] =
+    [const { AtomicU64::new(0) }; ReadRefusal::ALL.len()];
+
+/// The coordinator's own replica read ran inline on the async task: every
+/// block it needed was already in memory.
+pub fn inc_local_read_inline() {
+    LOCAL_READS_INLINE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Local replica reads that ran inline so far.
+pub fn local_reads_inline_total() -> u64 {
+    LOCAL_READS_INLINE.load(Ordering::Relaxed)
+}
+
+fn local_read_handoff_counter(reason: ReadRefusal) -> &'static AtomicU64 {
+    let index = ReadRefusal::ALL
+        .iter()
+        .position(|candidate| *candidate == reason)
+        .expect("ReadRefusal::ALL lists every reason");
+    &LOCAL_READ_HANDOFFS[index]
+}
+
+/// The coordinator's own replica read was handed to a blocking thread because
+/// finishing it inline could wait (on the disk, a lock or object storage), or
+/// would exceed the inline work budget.
+pub fn inc_local_read_handoff(reason: ReadRefusal) {
+    local_read_handoff_counter(reason).fetch_add(1, Ordering::Relaxed);
+}
+
+/// Local replica reads handed to a blocking thread for `reason` so far.
+pub fn local_read_handoffs_total(reason: ReadRefusal) -> u64 {
+    local_read_handoff_counter(reason).load(Ordering::Relaxed)
+}
+
+/// One counter per [`ReadRefusal`]: CPU-pool reads that then needed I/O.
+static LOCAL_READ_CPU_TO_IO: [AtomicU64; ReadRefusal::ALL.len()] =
+    [const { AtomicU64::new(0) }; ReadRefusal::ALL.len()];
+
+/// A read handed to the CPU pool refused again for `reason` (an I/O reason)
+/// and moved to the I/O pool.
+pub fn inc_local_read_cpu_to_io(reason: ReadRefusal) {
+    let index = ReadRefusal::ALL
+        .iter()
+        .position(|candidate| *candidate == reason)
+        .expect("ReadRefusal::ALL lists every reason");
+    LOCAL_READ_CPU_TO_IO[index].fetch_add(1, Ordering::Relaxed);
+}
+
+/// CPU-pool reads moved to the I/O pool for `reason` so far.
+pub fn local_read_cpu_to_io_total(reason: ReadRefusal) -> u64 {
+    let index = ReadRefusal::ALL
+        .iter()
+        .position(|candidate| *candidate == reason)
+        .expect("ReadRefusal::ALL lists every reason");
+    LOCAL_READ_CPU_TO_IO[index].load(Ordering::Relaxed)
+}
+
+fn render_local_read_paths() -> String {
+    let mut out = format!(
+        "# HELP ferrosa_coordinator_local_read_inline_total Local replica point reads run inline on the coordinator task.\n\
+         # TYPE ferrosa_coordinator_local_read_inline_total counter\n\
+         ferrosa_coordinator_local_read_inline_total {}\n\
+         # HELP ferrosa_coordinator_local_read_handoffs_total Local replica point reads handed to a blocking thread, by reason.\n\
+         # TYPE ferrosa_coordinator_local_read_handoffs_total counter\n",
+        local_reads_inline_total(),
+    );
+    for reason in ReadRefusal::ALL {
+        out.push_str(&format!(
+            "ferrosa_coordinator_local_read_handoffs_total{{reason=\"{}\"}} {}\n",
+            reason.name(),
+            local_read_handoffs_total(reason),
+        ));
+    }
+    out.push_str(
+        "# HELP ferrosa_coordinator_local_read_cpu_to_io_total Reads handed to the CPU pool that then needed I/O and moved to the I/O pool, by reason.\n\
+         # TYPE ferrosa_coordinator_local_read_cpu_to_io_total counter\n",
+    );
+    for reason in ReadRefusal::ALL.into_iter().filter(|r| r.needs_io()) {
+        out.push_str(&format!(
+            "ferrosa_coordinator_local_read_cpu_to_io_total{{reason=\"{}\"}} {}\n",
+            reason.name(),
+            local_read_cpu_to_io_total(reason),
+        ));
+    }
+    out.push_str(&format!(
+        "# HELP ferrosa_read_scope_violations_total Blocking work reached inside a resident-only read; non-zero means a runtime worker waited.\n\
+         # TYPE ferrosa_read_scope_violations_total counter\n\
+         ferrosa_read_scope_violations_total {}\n",
+        ferrosa_common::read_scope::violations_total(),
+    ));
+    out
+}
+
 pub fn render_prometheus() -> String {
+    let mut out = render_replica_write_counters();
+    out.push_str(&render_local_write_paths());
+    out.push_str(&render_local_read_paths());
+    out
+}
+
+fn render_replica_write_counters() -> String {
     format!(
         "# HELP ferrosa_coordinator_replica_write_attempts_total Replica write attempts by this coordinator.\n\
          # TYPE ferrosa_coordinator_replica_write_attempts_total counter\n\
@@ -119,6 +304,12 @@ pub fn render_prometheus() -> String {
          # HELP ferrosa_coordinator_post_quorum_remote_failures_total Remote write failures observed after client-visible quorum was satisfied.\n\
          # TYPE ferrosa_coordinator_post_quorum_remote_failures_total counter\n\
          ferrosa_coordinator_post_quorum_remote_failures_total {}\n\
+         # HELP ferrosa_coordinator_post_quorum_drainer_overflow_total Post-quorum drain jobs that ran on a task of their own because the drainer queue was full or its shard had ended.\n\
+         # TYPE ferrosa_coordinator_post_quorum_drainer_overflow_total counter\n\
+         ferrosa_coordinator_post_quorum_drainer_overflow_total {}\n\
+         # HELP ferrosa_coordinator_replica_write_lost_total Replica writes whose outcome is unknown (panic, or no runtime to drive them); no hint is possible.\n\
+         # TYPE ferrosa_coordinator_replica_write_lost_total counter\n\
+         ferrosa_coordinator_replica_write_lost_total {}\n\
          # HELP ferrosa_coordinator_hints_stored_total Hints successfully written by coordinators.\n\
          # TYPE ferrosa_coordinator_hints_stored_total counter\n\
          ferrosa_coordinator_hints_stored_total {}\n\
@@ -134,12 +325,21 @@ pub fn render_prometheus() -> String {
          # HELP ferrosa_coordinator_inbound_mutation_failures_total MutationForward writes that failed on this node.\n\
          # TYPE ferrosa_coordinator_inbound_mutation_failures_total counter\n\
          ferrosa_coordinator_inbound_mutation_failures_total {}\n\
-         # HELP ferrosa_coordinator_write_admission_in_flight Client-visible writes holding coordinator admission permits, including post-quorum replica drain.\n\
+         # HELP ferrosa_coordinator_write_admission_in_flight Client-visible writes holding coordinator admission permits; a post-quorum drain holds one only when the drain budget is full.\n\
          # TYPE ferrosa_coordinator_write_admission_in_flight gauge\n\
          ferrosa_coordinator_write_admission_in_flight {}\n\
          # HELP ferrosa_coordinator_write_admission_in_flight_max Maximum writes holding coordinator admission permits since process start.\n\
          # TYPE ferrosa_coordinator_write_admission_in_flight_max gauge\n\
          ferrosa_coordinator_write_admission_in_flight_max {}\n\
+         # HELP ferrosa_coordinator_post_quorum_drains_in_flight Writes whose client was answered and whose remaining replicas are still being driven, holding a drain permit.\n\
+         # TYPE ferrosa_coordinator_post_quorum_drains_in_flight gauge\n\
+         ferrosa_coordinator_post_quorum_drains_in_flight {}\n\
+         # HELP ferrosa_coordinator_post_quorum_drains_in_flight_max Maximum post-quorum drains holding a drain permit since process start.\n\
+         # TYPE ferrosa_coordinator_post_quorum_drains_in_flight_max gauge\n\
+         ferrosa_coordinator_post_quorum_drains_in_flight_max {}\n\
+         # HELP ferrosa_coordinator_post_quorum_drain_budget_exhausted_total Post-quorum drains that found the drain budget full and kept the client admission permit.\n\
+         # TYPE ferrosa_coordinator_post_quorum_drain_budget_exhausted_total counter\n\
+         ferrosa_coordinator_post_quorum_drain_budget_exhausted_total {}\n\
          # HELP ferrosa_coordinator_anti_entropy_repairs_requested_total Async anti-entropy repairs requested after serving a read around a corrupt local SSTable.\n\
          # TYPE ferrosa_coordinator_anti_entropy_repairs_requested_total counter\n\
          ferrosa_coordinator_anti_entropy_repairs_requested_total {}\n",
@@ -151,6 +351,8 @@ pub fn render_prometheus() -> String {
         REMOTE_WRITE_FAILURES.load(Ordering::Relaxed),
         POST_QUORUM_REMOTE_ACKS.load(Ordering::Relaxed),
         POST_QUORUM_REMOTE_FAILURES.load(Ordering::Relaxed),
+        POST_QUORUM_DRAINER_OVERFLOW.load(Ordering::Relaxed),
+        REPLICA_WRITE_LOST.load(Ordering::Relaxed),
         HINTS_STORED.load(Ordering::Relaxed),
         HINTS_REJECTED.load(Ordering::Relaxed),
         INBOUND_MUTATION_FORWARDS.load(Ordering::Relaxed),
@@ -158,6 +360,9 @@ pub fn render_prometheus() -> String {
         INBOUND_MUTATION_FAILURES.load(Ordering::Relaxed),
         WRITE_ADMISSION_IN_FLIGHT.load(Ordering::Relaxed),
         WRITE_ADMISSION_IN_FLIGHT_MAX.load(Ordering::Relaxed),
+        POST_QUORUM_DRAINS_IN_FLIGHT.load(Ordering::Relaxed),
+        POST_QUORUM_DRAINS_IN_FLIGHT_MAX.load(Ordering::Relaxed),
+        POST_QUORUM_DRAIN_BUDGET_EXHAUSTED.load(Ordering::Relaxed),
         ANTI_ENTROPY_REPAIRS_REQUESTED.load(Ordering::Relaxed),
     )
 }

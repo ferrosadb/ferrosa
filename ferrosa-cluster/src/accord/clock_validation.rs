@@ -22,6 +22,8 @@ pub const DEFAULT_MAX_CLOCK_DRIFT_NS: u64 = 500_000_000;
 ///
 /// Returns [`ClockDriftRejection`] if `proposed_t0.time` exceeds
 /// `local_time_ns + max_drift_ns`.
+// ClockDriftRejection has no production caller (tests only).
+#[allow(clippy::result_large_err)]
 pub fn validate_timestamp_drift(
     proposed_t0: &Timestamp,
     local_time_ns: u64,

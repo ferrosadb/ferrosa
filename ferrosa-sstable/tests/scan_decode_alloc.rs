@@ -160,6 +160,7 @@ fn build(chunk_size: usize, partitions: usize, rows_per_partition: usize) -> Fix
         bloom_fp_chance: 0.01,
         chunk_size,
         verify_output: false,
+        format: Default::default(),
     };
 
     let mut writer = SSTableWriter::new(options, header());

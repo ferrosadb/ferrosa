@@ -31,6 +31,8 @@
 //! iterator, bulk-lane multi-message integration into the lane
 //! actor) must preserve.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
 #![cfg(test)]
 
 use std::sync::Arc;

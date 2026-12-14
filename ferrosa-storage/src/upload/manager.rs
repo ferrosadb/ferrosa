@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use ferrosa_sstable::stored_checksums::StoredChecksumVerifier;
 use futures::FutureExt;
 use object_store::path::Path as ObjectPath;
 use object_store::ObjectStore;
@@ -538,6 +539,13 @@ impl UploadManager {
                 // and avoids the 3,500 PUT/s per-prefix limit.
                 let hex_prefix = hex_prefix_for(&sstable_id);
                 let mut upload_err: Option<String> = None;
+                // Data.db goes first: it is the component whose stored bytes
+                // are checked against the writer's checksums as they are read
+                // for the upload, and a refusal must come before any other
+                // component of the generation reaches the store.
+                let data_name = format!("{sstable_id}-Data.db");
+                let mut files = files;
+                files.sort_by_key(|file| file.name != data_name);
                 for file in files {
                     // `name` is already in `{sstable_id}-{component}` form
                     // (e.g. "1-Data.db"). Strip the id prefix to get the bare
@@ -549,8 +557,25 @@ impl UploadManager {
                         .unwrap_or(&file.name);
                     let path =
                         sstable_object_key(&prefix, &hex_prefix, &table_id, &sstable_id, component);
-                    match Self::put_file_with_retry(store.as_ref(), &path, &file.path, 5).await {
+                    let verify_as = (file.name == data_name).then_some(sstable_id.as_str());
+                    match Self::put_file_with_retry(store.as_ref(), &path, &file.path, verify_as, 5)
+                        .await
+                    {
                         Ok(()) => {}
+                        Err(UploadFileError::Corrupt(detail)) => {
+                            // Stored bytes disagree with the checksums the
+                            // writer computed. Nothing of this generation is
+                            // uploaded: the caller quarantines it and keeps
+                            // the commit log that can rebuild it.
+                            let msg = format!(
+                                "{UPLOAD_CORRUPT_PREFIX} {}: {detail}",
+                                file.path.display()
+                            );
+                            tracing_or_eprintln(msg.clone());
+                            crate::metrics::observe_upload_verification(false, 0);
+                            upload_err = Some(msg);
+                            break;
+                        }
                         Err(UploadFileError::Missing) => {
                             // The SSTable was compacted away (or
                             // explicitly deleted) between the scan that
@@ -796,16 +821,22 @@ impl UploadManager {
     /// Large components use multipart upload. Small components intentionally use
     /// a normal PUT because S3 rejects multipart uploads whose only part is
     /// smaller than the 5 MiB minimum (`EntityTooSmall`).
+    ///
+    /// `verify_as` names the SSTable generation when `file_path` is its
+    /// `Data.db`: the bytes read for the upload are then checked against the
+    /// generation's stored checksums, and the object is not created (a
+    /// multipart upload is aborted) if they disagree.
     async fn put_file_with_retry(
         store: &dyn ObjectStore,
         path: &ObjectPath,
         file_path: &std::path::Path,
+        verify_as: Option<&str>,
         max_retries: u32,
     ) -> Result<(), UploadFileError> {
         let mut delay = Duration::from_millis(100);
 
         for attempt in 0..=max_retries {
-            match Self::put_file_once(store, path, file_path).await {
+            match Self::put_file_once(store, path, file_path, verify_as).await {
                 Ok(()) => return Ok(()),
                 Err(UploadFileError::Store(e)) if attempt < max_retries && is_transient(&e) => {
                     tokio::time::sleep(delay).await;
@@ -818,10 +849,27 @@ impl UploadManager {
         unreachable!()
     }
 
+    /// The verifier for `Data.db` at `file_path` of generation `sstable_id`.
+    fn data_verifier(
+        file_path: &std::path::Path,
+        sstable_id: &str,
+        data_len: u64,
+    ) -> Result<StoredChecksumVerifier, UploadFileError> {
+        let dir = file_path.parent().unwrap_or(std::path::Path::new("."));
+        StoredChecksumVerifier::for_generation(dir, sstable_id, data_len).map_err(|e| {
+            // A checksum component that exists but cannot be read or parsed:
+            // the upload fails rather than going out unverified.
+            UploadFileError::Read(std::io::Error::other(format!(
+                "cannot load the stored checksums of generation {sstable_id}: {e}"
+            )))
+        })
+    }
+
     async fn put_file_once(
         store: &dyn ObjectStore,
         path: &ObjectPath,
         file_path: &std::path::Path,
+        verify_as: Option<&str>,
     ) -> Result<(), UploadFileError> {
         let metadata = tokio::fs::metadata(file_path)
             .await
@@ -836,29 +884,74 @@ impl UploadManager {
                 _ => UploadFileError::Read(e),
             })?;
 
+        let mut verifier = match verify_as {
+            Some(sstable_id) => Some(Self::data_verifier(file_path, sstable_id, metadata.len())?),
+            None => None,
+        };
+
         let upload_start = Instant::now();
         let result = if metadata.len() < S3_UPLOAD_PART_BYTES as u64 {
             let mut data = Vec::with_capacity(metadata.len() as usize);
             file.read_to_end(&mut data)
                 .await
                 .map_err(UploadFileError::Read)?;
+            // Checked before the PUT: a mismatch creates no object.
+            if let Some(mut verifier) = verifier.take() {
+                verifier
+                    .update(&data)
+                    .map_err(|e| UploadFileError::Corrupt(e.to_string()))?;
+                Self::finish_verification(verifier, file_path)?;
+            }
             store
                 .put(path, Bytes::from(data).into())
                 .await
                 .map(|_| ())
                 .map_err(UploadFileError::Store)
         } else {
-            Self::put_reader_multipart_once(store, path, &mut file).await
+            Self::put_reader_multipart_once(store, path, &mut file, verifier.take(), file_path)
+                .await
         };
 
         crate::metrics::observe_upload_file(metadata.len(), upload_start.elapsed());
         result
     }
 
+    /// Close a verification pass: every chunk matched, now the digest.
+    fn finish_verification(
+        verifier: StoredChecksumVerifier,
+        file_path: &std::path::Path,
+    ) -> Result<(), UploadFileError> {
+        let report = verifier
+            .finish()
+            .map_err(|e| UploadFileError::Corrupt(e.to_string()))?;
+        crate::metrics::observe_upload_verification(true, report.bytes);
+        if !report.verified_anything() {
+            tracing::warn!(
+                path = %file_path.display(),
+                "s3 upload: this SSTable carries no chunk checksums and no digest; it is \
+                 uploaded UNVERIFIED"
+            );
+        }
+        Ok(())
+    }
+
+    /// Abort a multipart upload that must not complete.
+    async fn abort_multipart(upload: &mut dyn object_store::MultipartUpload, path: &ObjectPath) {
+        if let Err(abort_err) = upload.abort().await {
+            tracing::warn!(
+                path = %path,
+                error = %abort_err,
+                "could not abort a failed multipart upload"
+            );
+        }
+    }
+
     async fn put_reader_multipart_once<R>(
         store: &dyn ObjectStore,
         path: &ObjectPath,
         reader: &mut R,
+        mut verifier: Option<StoredChecksumVerifier>,
+        file_path: &std::path::Path,
     ) -> Result<(), UploadFileError>
     where
         R: tokio::io::AsyncRead + Unpin,
@@ -885,19 +978,31 @@ impl UploadManager {
                 break;
             }
 
-            if let Err(e) = upload.put_part(Bytes::from(part).into()).await {
-                if let Err(abort_err) = upload.abort().await {
-                    tracing::warn!(
-                        path = %path,
-                        error = %abort_err,
-                        "could not abort a failed multipart upload"
-                    );
+            // Each part is checked before it is sent, so a refused chunk
+            // never reaches the store.
+            if let Some(verifier) = verifier.as_mut() {
+                if let Err(e) = verifier.update(&part) {
+                    Self::abort_multipart(upload.as_mut(), path).await;
+                    return Err(UploadFileError::Corrupt(e.to_string()));
                 }
+            }
+
+            if let Err(e) = upload.put_part(Bytes::from(part).into()).await {
+                Self::abort_multipart(upload.as_mut(), path).await;
                 return Err(UploadFileError::Store(e));
             }
 
             if filled < S3_UPLOAD_PART_BYTES {
                 break;
+            }
+        }
+
+        // The whole-file digest is compared before the upload is completed:
+        // an object exists only for bytes that passed every check.
+        if let Some(verifier) = verifier {
+            if let Err(e) = Self::finish_verification(verifier, file_path) {
+                Self::abort_multipart(upload.as_mut(), path).await;
+                return Err(e);
             }
         }
 
@@ -909,17 +1014,31 @@ impl UploadManager {
     }
 }
 
+/// First words of the completion error for an SSTable whose stored bytes
+/// failed a checksum while being read for upload. The completion channel
+/// carries a string, so callers recognise the case with
+/// [`is_corrupt_upload_error`].
+pub const UPLOAD_CORRUPT_PREFIX: &str = "corrupt local SSTable, not uploaded:";
+
+/// Whether an upload completion error says the local SSTable is corrupt.
+pub fn is_corrupt_upload_error(message: &str) -> bool {
+    message.starts_with(UPLOAD_CORRUPT_PREFIX)
+}
+
 #[derive(Debug)]
 enum UploadFileError {
     Missing,
     Read(std::io::Error),
     Store(object_store::Error),
+    /// Stored bytes disagree with the SSTable's own checksums.
+    Corrupt(String),
 }
 
 impl std::fmt::Display for UploadFileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Missing => write!(f, "source file disappeared before upload"),
+            Self::Corrupt(detail) => write!(f, "{detail}"),
             Self::Read(e) => write!(f, "{e}"),
             Self::Store(e) => write!(f, "{e}"),
         }
@@ -1414,15 +1533,211 @@ mod tests {
             let total_len = S3_UPLOAD_PART_BYTES + 21_527;
             let mut reader = ShortRead::new(total_len, 128 * 1024);
 
-            UploadManager::put_reader_multipart_once(&store, &path, &mut reader)
-                .await
-                .unwrap();
+            UploadManager::put_reader_multipart_once(
+                &store,
+                &path,
+                &mut reader,
+                None,
+                std::path::Path::new("large-Data.db"),
+            )
+            .await
+            .unwrap();
 
             let sizes = part_sizes.lock().unwrap().clone();
             assert_eq!(
                 sizes,
                 vec![S3_UPLOAD_PART_BYTES, 21_527],
                 "short file reads must be coalesced so only the final multipart part is below the chunk size"
+            );
+        });
+    }
+
+    /// An uncompressed generation `gen` of `len` bytes in `dir`, with the
+    /// `CRC.db` and `Digest.crc32` a writer would have left beside it.
+    fn write_checksummed_generation(
+        dir: &std::path::Path,
+        gen: &str,
+        len: usize,
+    ) -> Vec<SstableComponentFile> {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let data: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let components: [(&str, Vec<u8>); 3] = [
+            (
+                "CRC.db",
+                ferrosa_sstable::checksum::compute_chunk_crc(&data, 64 * 1024),
+            ),
+            (
+                "Digest.crc32",
+                ferrosa_sstable::checksum::format_digest(ferrosa_sstable::checksum::digest_bytes(
+                    &data,
+                )),
+            ),
+            ("Data.db", data),
+        ];
+        // Data.db is listed last on purpose: the upload must still take it first.
+        components
+            .into_iter()
+            .map(|(component, bytes)| {
+                let name = format!("{gen}-{component}");
+                let path = dir.join(&name);
+                std::fs::write(&path, bytes).unwrap();
+                SstableComponentFile::new(name, path)
+            })
+            .collect()
+    }
+
+    fn flip_byte(path: &std::path::Path, at: u64) {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut byte = [0_u8];
+        file.read_exact_at(&mut byte, at).unwrap();
+        byte[0] ^= 0x04;
+        file.write_all_at(&byte, at).unwrap();
+    }
+
+    async fn upload_generation(
+        store: Arc<dyn ObjectStore>,
+        gen: &str,
+        files: Vec<SstableComponentFile>,
+    ) -> Result<(), String> {
+        let manager =
+            UploadManager::new(store, "pfx".into(), 16, &tokio::runtime::Handle::current());
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        manager
+            .submit(UploadTask::SSTable {
+                table_id: "ks.t".into(),
+                sstable_id: gen.into(),
+                files,
+                on_complete: Some(tx),
+            })
+            .await
+            .unwrap();
+        let outcome = rx.await.unwrap();
+        manager.shutdown().await;
+        outcome
+    }
+
+    async fn uploaded_objects(store: &InMemory) -> Vec<String> {
+        use futures::TryStreamExt;
+        let mut names: Vec<String> = store
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        names.sort();
+        names
+    }
+
+    /// Positive control for the two refusal tests: the same generation,
+    /// untouched, uploads whole and its bytes are counted as verified.
+    #[test]
+    fn a_clean_generation_is_verified_as_it_is_read_and_uploaded() {
+        let rt = make_runtime();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let len = S3_UPLOAD_PART_BYTES + 300_000;
+            let files = write_checksummed_generation(dir.path(), "7", len);
+            let store = Arc::new(InMemory::new());
+
+            upload_generation(Arc::clone(&store) as Arc<dyn ObjectStore>, "7", files)
+                .await
+                .expect("a clean generation uploads");
+
+            let objects = uploaded_objects(&store).await;
+            assert_eq!(objects.len(), 3, "all three components: {objects:?}");
+            let hex = hex_prefix_for("7");
+            let path = sstable_object_key("pfx", &hex, "ks.t", "7", "Data.db");
+            let stored = store.get(&path).await.unwrap().bytes().await.unwrap();
+            assert_eq!(stored.len(), len);
+        });
+    }
+
+    /// A byte flipped on disk after the writer finished is caught by the
+    /// upload's own read. Nothing of the generation reaches the store.
+    #[test]
+    fn a_flipped_byte_is_caught_by_the_upload_read_and_nothing_is_uploaded() {
+        let rt = make_runtime();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let files = write_checksummed_generation(dir.path(), "8", 400_000);
+            flip_byte(&dir.path().join("8-Data.db"), 200_000);
+            let store = Arc::new(InMemory::new());
+            let refused_before = crate::metrics::upload_refused_corrupt_total();
+
+            let error = upload_generation(Arc::clone(&store) as Arc<dyn ObjectStore>, "8", files)
+                .await
+                .expect_err("a corrupt generation must not upload");
+
+            assert!(is_corrupt_upload_error(&error), "{error}");
+            assert!(
+                error.contains("chunk 3"),
+                "byte 200000 is in the fourth 64 KiB chunk: {error}"
+            );
+            assert_eq!(uploaded_objects(&store).await, Vec::<String>::new());
+            assert!(crate::metrics::upload_refused_corrupt_total() > refused_before);
+        });
+    }
+
+    /// The same for a file large enough to go out in parts: the part holding
+    /// the bad chunk is never sent and the multipart upload is aborted, so
+    /// no object is created even though an earlier part was accepted.
+    #[test]
+    fn a_flipped_byte_in_a_later_part_aborts_the_multipart_upload() {
+        let rt = make_runtime();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let len = S3_UPLOAD_PART_BYTES + 300_000;
+            let files = write_checksummed_generation(dir.path(), "9", len);
+            flip_byte(
+                &dir.path().join("9-Data.db"),
+                S3_UPLOAD_PART_BYTES as u64 + 100_000,
+            );
+            let store = Arc::new(InMemory::new());
+
+            let error = upload_generation(Arc::clone(&store) as Arc<dyn ObjectStore>, "9", files)
+                .await
+                .expect_err("a corrupt generation must not upload");
+
+            assert!(is_corrupt_upload_error(&error), "{error}");
+            assert_eq!(uploaded_objects(&store).await, Vec::<String>::new());
+        });
+    }
+
+    /// A checksum file that exists but cannot be parsed fails the upload. It
+    /// is neither treated as "no checksums" nor reported as corruption of
+    /// the data.
+    #[test]
+    fn an_unparseable_checksum_file_fails_the_upload_without_calling_the_data_corrupt() {
+        let rt = make_runtime();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let files = write_checksummed_generation(dir.path(), "10", 100_000);
+            std::fs::write(dir.path().join("10-Digest.crc32"), b"not-a-number").unwrap();
+            let store = Arc::new(InMemory::new());
+
+            let error = upload_generation(Arc::clone(&store) as Arc<dyn ObjectStore>, "10", files)
+                .await
+                .expect_err("an unverifiable upload must fail");
+
+            assert!(!is_corrupt_upload_error(&error), "{error}");
+            assert!(error.contains("stored checksums"), "{error}");
+            let hex = hex_prefix_for("10");
+            let data = sstable_object_key("pfx", &hex, "ks.t", "10", "Data.db");
+            assert!(
+                store.get(&data).await.is_err(),
+                "Data.db must not be uploaded unverified"
             );
         });
     }

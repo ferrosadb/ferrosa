@@ -27,10 +27,13 @@ use ferrosa_common::{CqlType, CqlValue};
 pub type DecodedRows = (Vec<String>, BatchRows);
 
 /// Error converting a CQL result set to an Arrow record batch.
+///
+/// The type payloads are boxed: inline, a `CqlType` made every conversion
+/// `Result` larger than the workspace `large-error-threshold`.
 #[derive(Debug)]
 pub enum ConvertError {
     /// The CQL type has no Arrow mapping yet (rich/rare types).
-    Unsupported(CqlType),
+    Unsupported(Box<CqlType>),
     /// A cell's value did not match its column's declared CQL type.
     TypeMismatch {
         column: usize,
@@ -39,7 +42,7 @@ pub enum ConvertError {
     /// Arrow rejected the assembled batch (e.g. column length mismatch).
     Arrow(arrow::error::ArrowError),
     /// An Arrow `DataType` has no CQL mapping (reverse / `DoPut` path).
-    UnsupportedArrow(DataType),
+    UnsupportedArrow(Box<DataType>),
     /// A decoded column did not hold one cell per batch row (reverse path).
     RowCountMismatch {
         column: usize,
@@ -177,7 +180,8 @@ pub fn rows_to_record_batch(
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(column_types.len());
 
     for (c, ct) in column_types.iter().enumerate() {
-        let dt = cql_type_to_arrow(ct).ok_or_else(|| ConvertError::Unsupported(ct.clone()))?;
+        let dt =
+            cql_type_to_arrow(ct).ok_or_else(|| ConvertError::Unsupported(Box::new(ct.clone())))?;
         arrays.push(build_array(ct, rows, c)?);
         let name = column_names
             .get(c)
@@ -271,7 +275,7 @@ fn decode_column(arr: &ArrayRef, dt: &DataType) -> Result<Vec<Option<CqlValue>>,
             let a = arr
                 .as_any()
                 .downcast_ref::<$arrty>()
-                .ok_or_else(|| ConvertError::UnsupportedArrow(dt.clone()))?;
+                .ok_or_else(|| ConvertError::UnsupportedArrow(Box::new(dt.clone())))?;
             (0..a.len())
                 .map(|i| {
                     if a.is_null(i) {
@@ -296,7 +300,7 @@ fn decode_column(arr: &ArrayRef, dt: &DataType) -> Result<Vec<Option<CqlValue>>,
         DataType::Timestamp(TimeUnit::Millisecond, _) => {
             scalar!(TimestampMillisecondArray, CqlValue::Timestamp)
         }
-        other => return Err(ConvertError::UnsupportedArrow(other.clone())),
+        other => return Err(ConvertError::UnsupportedArrow(Box::new(other.clone()))),
     })
 }
 
@@ -410,7 +414,7 @@ fn build_values(
             string_col!("varint", CqlValue::Varint(v) => v.to_string())
         }
         // Typed refusal until the Arrow Variant export lands (T-150).
-        CqlType::Jsonb => return Err(ConvertError::Unsupported(CqlType::Jsonb)),
+        CqlType::Jsonb => return Err(ConvertError::Unsupported(Box::new(CqlType::Jsonb))),
         CqlType::Blob => {
             let refs: Vec<Option<&[u8]>> = {
                 let mut out = Vec::with_capacity(values.len());

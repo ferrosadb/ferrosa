@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sstable
 status: implemented
-last_updated: 2026-11-15
+last_updated: 2026-12-14
 executive_summary: >
   The Cassandra-compatible BTI (Big Trie-Indexed) SSTable reader and writer —
   the engine's on-disk data layer. Reads and writes the 8-component BTI format
@@ -132,6 +132,19 @@ re-read — via `ChecksummedDataDbWriter`/`checksum::ChunkCrc`; for the
 uncompressed file-backed rename path the accumulator lives on `DataBuffer`
 itself, since that path never touches `ChecksummedDataDbWriter`.
 
+**Write-time bounds.** The writer records what it encoded
+(`statistics::WriteTimeBounds`): the largest timestamp of any cell,
+primary-key liveness, row deletion or partition deletion, and whether it wrote
+any partition deletion, row deletion or static row. It is observed in
+`serialize_row` and where a partition deletion is encoded, so it describes the
+file whatever header the caller passed, and is stored as a 14-byte trailer of
+the SerializationHeader component (`FWTB`, version, flags, `i64` maximum) after
+the `max_timestamp` and `complex_collections` extensions. A file with a
+trailer always writes both of those. `SSTableReader::write_time_bounds()`
+returns it, or `None` for a file without a well-formed trailer of a known
+version (older ferrosa files, Cassandra files) or with legacy nanosecond
+timestamps. `ferrosa-storage` uses it to skip SSTables on point reads.
+
 **Read path** (disk → engine): `SSTableReader::open` parses the bloom filter,
 compression info, and statistics header, and opens the partition trie.
 `get_partition` checks the bloom filter, walks the trie to a Data.db offset, and
@@ -176,6 +189,26 @@ skips the opt-in) keeps working.
    trailers for a compressed table, raw bytes for an uncompressed one —
    matching Cassandra's contract. `CRC.db`'s chunk size is the table's
    `WriteOptions.chunk_size`, independent of any compression chunking.
+7. **One device read per chunk at a time (t_2aa63e9e).** A resident-cache
+   miss joins the reader's flight table (`resident_cache/flight.rs`): the
+   first caller leads the load, the rest wait and get its bytes or its error.
+   A leader that unwinds abandons the flight and one follower takes over. No
+   lock spans the device read. Optional merging of adjacent misses
+   (`read_coalesce_max_span_bytes`, `_max_gap_bytes`, `_window_micros`) and
+   read-ahead (`read_ahead_chunks`) read one span and decode and publish each
+   chunk on its own; both are off by default (see the README for the
+   measurement). Waiters per load are capped (`read_coalesce_max_waiters`);
+   overflow reads uncached and is counted.
+8. **A new SSTable is warm before it serves (t_2aa63e9e step 4).**
+   `SSTableReader::warm_resident_cache` loads every data chunk into the
+   resident cache in 1 MiB reads through the same flight table, published
+   speculative. It is rate-capped (`FERROSA_SSTABLE_WARM_RATE_MB_S`), waits
+   while any foreground miss is loading, skips a file larger than
+   `FERROSA_SSTABLE_WARM_MAX_BYTES` or than the cache's free room (never
+   evicts to warm), and stops at `FERROSA_SSTABLE_WARM_MAX_MILLIS`, a refused
+   admission or a failed read. Every skip and stop is returned and counted;
+   `ferrosa-storage` calls it before the view install of a flushed or
+   compacted generation.
 
 ## Compression into caller-owned buffers (T-036)
 
@@ -399,14 +432,44 @@ the final buffer owner drops; concurrent opens cannot exceed that byte budget.
 
 Larger indexes use normal read-only, demand-paged mappings up to
 `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES`, also defaulting to half effective
-memory. The kernel can reclaim file-backed pages; the mapping does not lock
-them into physical RAM. An explicit zero disables the corresponding path.
+memory. The kernel can reclaim file-backed pages it has not been asked to
+lock (see "Locked resident mapped index pages" below). An explicit zero
+disables the corresponding path.
 Exhausted buffer reservations fall back to mapping; files above the mapping
 limit, or mapping failures, use bounded positional I/O. Data.db remains on its
 existing I/O path. Memory discovery is memoized; lookup does not query the OS.
 Linux honors cgroup v1/v2 membership and ancestor limits, bounded by physical
 memory; macOS reads total memory once. If discovery is unavailable, automatic
 memory limits resolve to zero and explicit byte overrides remain available.
+
+## Locked resident mapped index pages (2026-12-14)
+
+`index_residency::MappedIndex` pairs a mapping with `ResidentPages`, one atomic
+bit per OS page. `FileReadAt`'s mapped arms call `admit` before touching a range
+(inside a read scope: refuse with `IndexMapped` unless every page bit is set;
+outside: pass) and `touched` after (outside a scope only: `mlock` the pages the
+read spanned, reserve their bytes from the shared index budget, then set the
+bits). Lock-then-mark makes a set bit a guarantee that the page cannot fault;
+the inline check is atomic loads only. The blocking path serialises marking on
+a per-mapping mutex so a page is reserved once. Refusals (`disabled`, `budget`,
+`memlock_limit`, `permission`, `other`) leave the bits clear, are counted in
+`ferrosa_sstable_index_page_lock_refused_total{reason}` and WARNed on edges.
+Field order drops the mapping (unlocking it) before the reservation is
+released. Switch: `FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT` (TOML `[storage]
+index_mmap_lock_resident`, default on), validated by `io::validate_index_env`.
+
+Unlock under budget pressure (`index_residency::eviction`): every
+`MappedIndex` registers a `Weak` with the evictor. When a lock is refused for
+budget, the blocking reader releases its ledger and evicts from the live
+mappings on the same budget, one evictor at a time, starting at a moving
+hand. A locked page whose access bit is set (the inline gate sets it with a
+relaxed store) loses the bit and is spared; one whose bit is clear is a
+victim; two passes at most. Under the victim mapping's ledger (`try_lock`,
+skipped when busy), the victims' bits are cleared (`SeqCst`), then
+`read_scope::quiesce` waits for every inline reader in a scope, then
+`munlock` runs and the reservation is released in part. On a drain timeout
+(`FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS`, default 1000) the bits are
+set again and nothing is unlocked. The lock is then tried once more.
 
 ## Point-read ownership
 
@@ -417,6 +480,44 @@ preallocate slots and reuse an evicted header only when `Arc::get_mut` proves
 exclusive ownership. Payloads remain shared immutable Arcs; no whole-map clone
 or cache-writer mutex participates in admission. Direct mapping changes collision
 behavior relative to LRU; measure workload hit rates before throughput claims.
+
+## Point-read probe cost (2026-12-10)
+
+Data.db and Partitions.db extents are captured when the immutable reader opens.
+Point reads, scans and clustering reads reuse those extents; mapping a reader
+preserves them. Every chunk extent remains bounds-checked. Truncated backing
+reads still fail even when the cached extent is larger than the current file.
+Restoring the original bytes lets a fresh read succeed without another metadata
+probe. Mutating a published generation in place is not a supported update path.
+
+End of file is judged against the captured extent, so a Data.db cut short after
+open fails a scan, an iterator or a clustering read instead of ending it early,
+including a cut that falls on a partition boundary. The partition-offsets walk
+(`partition_offsets`, used by `skip_to_next_partition` in the range merger)
+stops at the first read error; the reader then marks the list incomplete and
+logs one error line. A skip past the last walked partition decodes forward
+instead of jumping to end of file, so the read error reaches the caller and no
+later partition is dropped. The token-summary walk logs the same condition; a
+seek already decodes forward from an earlier sample.
+
+A read that probes several SSTables prepares its key once as a
+`reader::PointKey`. The key's Murmur3 filter hash and its byte-comparable
+encoding depend only on the key, so each is computed at most once per read, on
+first use, and shared by every SSTable: `may_contain_point_key` (bloom filter,
+then key bounds) and `read_admitted_partition` /
+`read_admitted_partition_from` (partition index walk and hash-byte check, with
+no second bloom probe). `may_contain_key`, `get_partition*` and
+`PartitionIndex::lookup` keep their behaviour and are now thin wrappers. The
+bloom filter only prunes, so skipping the second probe cannot change a result.
+
+The data decoder reads a partition as many small `read_exact_at` calls (lengths,
+flags, varints). A point read's data source now resolves the first chunk it
+touches once and holds it until the read returns, the same operation-scoped
+hold `read_exact_slice` already used; later small reads inside that chunk borrow
+it with no cache lookup and no extra reference count. A partition that spills
+into further chunks resolves those per read, as before. Scans and iterators do
+not hold a chunk. The hold lasts for one `get_partition*` call, so it does not
+change what the caches admit or evict beyond that call.
 
 ## Native data cache (2026-12-05)
 
@@ -447,3 +548,106 @@ change or forced 2 MiB point-read/decompression is introduced. Metrics expose
 used_bytes and metadata_bytes alongside mapped_bytes. Local Criterion measures
 directory hits; database throughput and Linux huge-page realization require live
 validation of this candidate.
+
+## Resident-first compaction input
+
+**Resident-first compaction cursor** — `compaction_scan_iter` borrows verified
+  native-arena or legacy shared chunks without copying their payload or changing
+  their eviction age. A miss lazily opens the same generation's bounded direct
+  source, validates/decompresses into reusable cursor-owned buffers, and does not
+  admit scan data into the shared cache. Deferred value spans use this cursor too.
+  Requested decoder/writer spans still copy through the existing `ReadAt` API.
+
+An `fnf` input (2026-12-13) uses the same cursor, with the slots of its
+directory as the units in place of fixed chunks: a resident slot is borrowed,
+and a cold one is read through the task's read-ahead source and verified by
+`Directory::decode_slot`.
+
+The cursor holds two chunks, current and previous (2026-12-12): the compaction
+merge reads row metadata ahead of values and steps back one chunk at each
+boundary, which used to fetch that chunk from the direct source again. Cold
+chunks that follow one another are read through the read-ahead window; the
+first cold chunk after a run of resident ones is read alone, so the window
+does not prefetch bytes already in memory. `CompactionInputCounters` reports
+stored bytes taken from memory, stored bytes loaded cold, and what the cold
+source fetched.
+
+## Checking stored checksums in a stream
+
+`stored_checksums::StoredChecksumVerifier` (2026-12-12) is fed a `Data.db`'s
+bytes in file order and compares every chunk with its CRC32 (the big-endian
+trailer of a compressed chunk, or the `CRC.db` entry of an uncompressed one)
+and the whole file with `Digest.crc32`. It exists so that a pass which
+already reads the file (the upload to the object store, the background scrub)
+verifies it with no second read. It holds one chunk's running hash, never the
+chunk; an error is sticky, and an I/O failure cannot be confused with a
+mismatch because the verifier does no I/O. The writer computes these
+checksums from the bytes in memory before they reach the file, so a pass that
+matches proves the stored bytes are the bytes the writer produced. It proves
+nothing about the writer's own logic (row framing, partition count): that is
+what `verify_integrity` reads back for.
+
+## Immutable generation extent and verification contracts
+
+Data and partition-index extents are established when opening a sealed SSTable and reused by lookup adapters. File descriptor acquisition and remote rehydration remain the backing reader's responsibility. Growing raw files use the existing dynamic `FileReadAt` contract.
+
+Independent integrity verification uses a forward physical stream and task-private decoding state. Digest calculation covers every raw byte once, including skipped payloads and the final tail; chunk CRC and enabled framing/full-decoding checks operate on the same stream. Bounded logical replay handles legacy parser probes without a physical reread. Digest failures retain precedence over parse or cancellation failures, so a failed parse still drains the raw tail for the digest check.
+
+A successful receipt has private fields, borrows the exact reader and reports verified counts. A publisher must match its owner and discharge any writer-delegated partition count. Full decoding counts clustered rows; framing counts static and clustered rows according to the existing parser. Scratch is per attempt and reused across chunks, never a whole-file materialization or a shared mutable row payload.
+
+The receipt also reports `raw_bytes()`, the stored bytes the forward stream read from the backing file, which equals the file length for a completed pass. The storage engine exports it as read I/O per purpose.
+
+Compaction cache peeks export separate relaxed-atomic hit/miss counters and
+logical resident bytes. They do not inflate foreground cache-hit totals. These
+are logical chunk observations, not physical device reads or compressed bytes.
+
+The sequential scan cursor keeps the previous verified chunk beside the current one (2026-12-12), so a one-chunk step back is a buffer swap. `ScanReadStats` reports what a `ReadAheadReader` fetched from its file by cause (whole windows, reads around the window, discarded prefetches); a one-pass scan fetches each stored byte about once.
+
+## `fnf` framing layer (2026-12-11)
+
+`src/fnf/` holds version 1 of the data file of the format in ADR-022. The
+writer and the reader above use it when a table selects it (2026-12-12):
+
+- **Write.** `SSTableWriter` sends its partition stream through
+  `fnf::framer::Framer` when `WriteOptions.format` is `Fnf`. The framer wraps
+  the stream in frames, ends each partition's chain where the writer ends the
+  partition, and finishes the file with the slot directory and the footer.
+  The table's compression codec is applied to each frame body.
+- **Read.** `SSTableReader::open` sniffs the first eight bytes of `Data.db`.
+  For an `fnf` file it loads the slot directory (a file whose footer or
+  directory does not verify is refused) and serves every read through `reader::fnf_source::FnfData`, which
+  presents the frames as the partition stream the BTI decoder already reads.
+  Point reads, partition iteration, scans, the compaction scan and
+  `verify_integrity` all go through it.
+- **Positions.** The partition index and the row index hold positions in the
+  partition stream, as for BTI. They are byte-identical to those of an
+  uncompressed BTI table holding the same data.
+
+```text
+fnf data file
+  header (48 B)   magic | version | flags | generation | count hint | file id | crc32c
+  data region     partition*
+    partition     frame+                      a chain, written back to back
+    frame         sync | len | crc32c | kind | flags | seq | head_off | body
+  ...index, not yet built...
+  footer (64 B)   magic | count | min/max token | data crc | index off/len/crc | crc32c
+```
+
+Invariants:
+
+- **Verified before use.** `decode_frame`, `Header::decode` and `Footer::decode`
+  return bytes only after the CRC32C over them matches.
+- **Bounded by the reader.** `decode_frame` takes the reader's frame limit and
+  refuses a larger declared length before touching the body.
+- **A chain is whole or refused.** `reassemble` and `Scanner` accept a partition
+  only if its frames run from position 0 with no gap, all point at the same
+  head, and end with a frame marked last.
+- **Damage is reported.** `Scanner` yields `Damaged` for every byte that is not
+  part of a whole partition. It resumes after damage only at two consecutive
+  verified frames.
+- **Three states.** `state_of` returns `Torn` for a bad header, `Complete` only
+  when a valid footer's count equals what the scan verified, and `Recoverable`
+  otherwise.
+
+The scan works on an in-memory region. A scan over `ReadAt` in bounded windows
+is the next step before any file of real size is read.

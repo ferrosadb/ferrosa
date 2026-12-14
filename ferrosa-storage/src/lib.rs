@@ -32,6 +32,7 @@ pub(crate) mod eviction_plan;
 pub mod external_sort;
 pub mod flush;
 pub(crate) mod flush_executor;
+pub mod fnf_gate;
 pub mod fulltext_observability;
 pub mod fulltext_scratch;
 pub(crate) mod generation_guard;
@@ -53,15 +54,21 @@ pub mod pin_config;
 pub mod quantized_range_cache;
 pub mod quarantine;
 pub mod range_merger;
+#[cfg(test)]
+mod read_span_level_tests;
 pub mod reader_pool;
 #[cfg(test)]
 mod replay_dedup_tests;
 pub mod replay_set_aside;
 pub mod restore;
+#[cfg(test)]
+mod result_size_ratchets;
 pub mod row_watermark;
 pub mod rrd;
 pub(crate) mod runtime_tuning;
+pub use runtime_tuning::validate_env as validate_tunable_env;
 pub mod schema_snapshot;
+pub mod scrub;
 pub mod self_heal;
 pub mod size_units;
 pub mod snapshot;
@@ -80,6 +87,7 @@ pub mod table_tombstone;
 pub mod test_support;
 pub mod timeseries;
 pub mod upload;
+pub mod upload_release;
 pub mod virtual_tables;
 pub mod write_set_spill;
 pub mod write_set_stage;
@@ -96,8 +104,9 @@ pub use compaction::{
 };
 pub use data_store::{DataStore, LocalDataStore};
 pub use engine::{
-    BatchOp, BatchTxn, IncrementalCompactionSchedule, IndexReloadOutcome, PersistedIndexRow,
-    StorageEngine, StorageEngineConfig, TempSortTableReservation, TimeSeriesWasmAggregateExecutor,
+    BatchOp, BatchTxn, IncrementalCompactionSchedule, IndexReloadOutcome, InlineRead, InlineWrite,
+    InlineWriteRefusal, PendingObserverDispatch, PersistedIndexRow, PointRead, StorageEngine,
+    StorageEngineConfig, TempSortTableReservation, TimeSeriesWasmAggregateExecutor,
     TimeSeriesWasmAggregateInvocation, FILTER_PREDICATE_OPTION_KEY,
 };
 pub use external_sort::{ExternalSorter, RowOrder, SortedRows};

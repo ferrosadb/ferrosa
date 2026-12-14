@@ -73,7 +73,15 @@ exclude = ["ferrosa-jsonb-conformance"]
 # write waited for its own fsync in turn, so a DDL burst queued behind serial
 # fsyncs until its 5 s budget ran out. The message that ends a batch is handled
 # on the next turn, after the batch's commands ran, as it was before batching.
-openraft = { git = "https://github.com/ferrosadb/openraft.git", rev = "f2ede905" }
+#
+# `3466893c` (branch `fix/sync-off-core-loop`) is `f2ede905` with log flushes,
+# heartbeats and vote saves taken off the Raft core loop. The core used to
+# await every log fsync and vote save, so a slow disk stopped it from handling
+# ticks, heartbeats and replies: a healthy leader stepped down on CheckQuorum
+# and elections queued behind vote saves. Flushes and saves now complete as
+# events, replies wait aside until what they claim is durable, and heartbeats
+# have their own per-target worker (ferrosa-cluster FMEA CL-95).
+openraft = { git = "https://github.com/ferrosadb/openraft.git", rev = "3466893c" }
 
 # chrono and humantime are unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0542)
 # and every object_store release requires both. The ferrosadb/arrow-rs fork's

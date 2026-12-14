@@ -6,7 +6,7 @@
 //! `Internal server error ... server error: storage error: invalid data:
 //! cluster: read timeout: CL=LOCAL_QUORUM, received=1, required=2, ...`.
 //! `WritePath` flattened the coordinator's typed `ClusterError` into
-//! `ferrosa_common::Error::InvalidData(String)`, and the CQL layer could only
+//! `ferrosa_common::ErrorKind::InvalidData(String)`, and the CQL layer could only
 //! send that as ServerError (0x0000). A driver's retry policy, and
 //! ferrosa-memory's startup retry classifier (which treats
 //! `DbError::ReadTimeout` / `DbError::Unavailable` as transient), never saw a

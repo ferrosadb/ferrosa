@@ -4,6 +4,9 @@
 //! Unlike the scalar MemtableIndex (persistent/functional), HNSW mutation
 //! is inherently in-place, so we use locking instead of path-copying.
 
+// IndexError (32 B) from the vector index, which only vector-indexed tables use; typed-error work is on the board under t_6e068600.
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 
 use parking_lot::RwLock;

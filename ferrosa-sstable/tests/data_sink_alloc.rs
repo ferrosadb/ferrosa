@@ -124,7 +124,8 @@ fn data_sink_alloc_re5_64mib_row_through_1mib_pump_no_row_sized_allocation() {
         compression: None,
         bloom_fp_chance: 0.01,
         chunk_size: 65536,
-        verify_output: false, // the readback verify itself allocates; RE5 is about the write path
+        verify_output: false, // the readback verify itself allocates; RE5 is about the write path,
+        format: Default::default(),
     };
     let mut writer = SSTableWriter::new_file_backed(
         options,
@@ -175,6 +176,7 @@ fn data_sink_alloc_zero_after_open_uncompressed_10x_chunk_estimate() {
         bloom_fp_chance: 0.01,
         chunk_size: 4096,
         verify_output: false,
+        format: Default::default(),
     };
     let mut writer = SSTableWriter::new_file_backed(
         options,
@@ -224,6 +226,7 @@ fn assert_zero_after_open_compressed(compression: Compression) {
         bloom_fp_chance: 0.01,
         chunk_size: 4096,
         verify_output: false,
+        format: Default::default(),
     };
     let mut writer = SSTableWriter::new_file_backed(
         options,

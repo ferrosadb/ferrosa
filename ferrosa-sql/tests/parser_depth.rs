@@ -5,6 +5,9 @@
 //! an unrelated reason) and come back as a parse error at a hostile depth, on
 //! a thread no larger than a tokio worker's (2 MiB).
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 const DEPTH: usize = 100_000;
 const MODEST: usize = 16;
 const WORKER_STACK: usize = 2 * 1024 * 1024;

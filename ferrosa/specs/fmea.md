@@ -51,6 +51,16 @@ own their own internal FMEAs.
    refuse to start without an explicit auth decision, since the same flag also
    opens the admin REST surface.
 
+## Allocator decay knobs (2026-12-11)
+
+Failure mode: a decay knob is written to `arenas.<knob>` only, which seeds
+arenas created later, so the arenas the runtimes already use keep the old
+value and the setting silently does nothing. Detection:
+`jemalloc_tuning::tests::a_decay_knob_reaches_arenas_that_already_exist`
+reads `arena.0.<knob>` back (red at 10000 against 4321 before the per-arena
+write). A malformed value refuses startup by name (`validate_env`, the
+`DecayMillis` bridge kind); a write that does not read back refuses startup.
+
 ## Detection assets
 
 - In-crate unit tests for every config resolver (env→TOML→default), `host_id`

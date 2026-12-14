@@ -558,6 +558,7 @@ fn arb_write_options() -> impl Strategy<Value = WriteOptions> {
             bloom_fp_chance: 0.01,
             chunk_size,
             verify_output: true,
+            format: Default::default(),
         })
 }
 

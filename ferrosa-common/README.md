@@ -36,6 +36,12 @@ here — it lives in `ferrosa-cql` / `ferrosa-row-bridge`.
   including the deliberate tail sign-extension bug).
 - **Keys** — `PartitionKey` (raw bytes) and `DecoratedKey` (key + cached token,
   ordered by token then key bytes, with `filter_hash` for Bloom double-hashing).
+  The key bytes are immutable and shared on a `CellBytes` owner, so cloning a
+  key (memtable index and partition, read results, replica fan-out) bumps a
+  reference count and never copies; `PartitionKey::new(Vec)` adopts the
+  vector's buffer and `From<&[u8]>` copies once, inline for keys up to 32
+  bytes. Hash, Eq/Ord and Debug are byte-identical to the former `Vec<u8>`
+  form, pinned by goldens (t_7a1e2cc3).
 - **Storage cell** — `CellValue` with live / expiring / tombstone constructors
   and `is_live`/`is_tombstone`/`is_expiring`; sentinels `NO_TIMESTAMP`,
   `NO_TTL`, `NO_DELETION_TIME`.
@@ -47,10 +53,18 @@ here — it lives in `ferrosa-cql` / `ferrosa-row-bridge`.
   and Cassandra marshal class, plus `kind_name` / `display_name` stringifiers.
   Every front-end resolves through it (T-022, FM-20); a new scalar is added in
   one place (the exhaustive `entry` match plus `SCALAR_TYPES`).
-- **Errors** — `Error` (`#[non_exhaustive]`) + `Result`; notable typed variant
-  `Error::CorruptSstable { gen, min_token, max_token }` with `corrupt_sstable()`
-  / `corrupt_sstable_range()` for failover + targeted repair, and
-  `is_backpressure()` for overload classification.
+- **Errors** — `Error` + `Result`. `Error` is one pointer (8 bytes), a boxed
+  `ErrorKind` (`#[non_exhaustive]`), so `Result<()>` is 8 bytes and a `Result`
+  with a register-sized `Ok` is at most 16 and returns in registers
+  (`error::tests::error_is_small`). Match with `err.kind()`
+  (`ferrosa_common::ErrorKind::X`; name it by path outside this crate, it
+  shares a name with `std::io::ErrorKind`). Build with the variant-named
+  constructors (`Error::InvalidData(msg)`, `.map_err(Error::Io)`) or
+  `ErrorKind::X { .. }.into()`. Display and `{:?}` are unchanged
+  (`error::tests::display_golden`). Notable typed variant
+  `ErrorKind::CorruptSstable { gen, min_token, max_token }` with
+  `corrupt_sstable()` / `corrupt_sstable_range()` for failover + targeted
+  repair, and `is_backpressure()` for overload classification.
 - **Accord primitives** — `Timestamp`, `TxnId`, `BallotNumber` /
   `AcceptedBallot` / `PromisedBallot` (type-safe role separation),
   `HybridLogicalClock` (coherent time/sequence locking, drift-rejecting `merge`), `BallotGenerator`,
@@ -188,7 +202,7 @@ back:
 | Keys | `PartitionKey`, `DecoratedKey`, `DecoratedKey::filter_hash` |
 | Cells | `CellValue::{live,expiring,tombstone,is_live,is_tombstone,is_expiring}` |
 | Types | `DataType`, `CqlType::type_id`, `CqlValue` |
-| Errors | `Error`, `Result`, `Error::{corrupt_sstable,corrupt_sstable_range,is_backpressure}` |
+| Errors | `Error`, `ErrorKind`, `Result`, `Error::{kind,into_kind,corrupt_sstable,corrupt_sstable_range,is_backpressure}` |
 | Accord | `Timestamp`, `TxnId`, `BallotNumber`/`AcceptedBallot`/`PromisedBallot`, `HybridLogicalClock`, `BallotGenerator`, `TxnPhase`, `TxnState` |
 | Schema | `TableSchema`, `ColumnDefinition`, `PinConfig`, `fixed_width_for_marshal_type`, `validate_cell_bytes`, `validate_clustering_shape` |
 | Geometry | `Geometry`, `marshal_wkb`, `parse_wkb` |
@@ -375,5 +389,72 @@ bound. Exhaustion returns an error without changing the original sequence. Its
 zero-allocation guarantee requires payload handles whose Clone does not allocate.
 This is a memtable prerequisite, not an integrated memtable replacement.
 
+`read_scope` marks a read that must not wait. `resident_only(budget, read)`
+runs a synchronous read on the calling thread with a thread-local scope set.
+Code that would open a file, read a device, wait on a held lock or fetch from
+object storage calls `gate(reason)` (or `refuse(reason)`) first: inside a scope
+that records the first `ReadRefusal` and returns a `WouldBlock` I/O error that
+unwinds the read; outside a scope it is a no-op. `charge_chunk`,
+`charge_sstable` and `check_memtable_rows` bound the work (`ReadBudget`,
+default 8 chunks, 32 SSTables, 1,024 memtable rows). The caller decides from
+the scope's refusal, not from the returned error. `assert_may_block(site)` sits
+at blocking primitives: reached inside a scope it counts
+(`violations_total()`), logs once, and panics in debug and test builds, because
+it means a gate is missing. A refusal is not an SSTable fault; callers that
+blame SSTables for read errors must check `refused()` first.
+
+`read_scope::quiesce(timeout)` (2026-12-14) is quiescent-state-based
+reclamation over the scope. Each thread owns a padded slot holding a sequence
+number: the outermost scope entry stores it odd (`SeqCst`), the exit stores it
+even (`Release`), both uncontended stores to the thread's own cache line. A
+writer that wants to take something away from inline readers first unpublishes
+it with a `SeqCst` read-modify-write, then calls `quiesce`. `quiesce` snapshots
+the odd slots and waits until each has moved on. Every reader that entered
+before the unpublish is waited for; every reader that enters after it sees the
+unpublished state (all four operations are `SeqCst`, so one of the two orders
+holds). Scopes entered after the call are not waited for. The wait is bounded:
+past `timeout` it returns `QuiesceTimeout { stragglers, waited }` and the
+caller must keep what it unpublished. Calling it inside a scope panics,
+because the caller would wait for itself. A panicking read still marks its slot
+outside (the exit is in `Restore::drop`). The first user is ferrosa-sstable's
+eviction of cold locked index pages.
+
 Allocation-probe unit tests serialize their process-global counter fixtures;
 production allocation recording remains atomic and gains no mutex.
+
+## Mutation ids
+
+`mutation_id::next_mutation_id()` issues every mutation id the engine mints
+(decision D8, `ferrosa-suite/specs/commitlog-fnf/decisions.md`). An id is a
+UUIDv8: a 60-bit prefix drawn from the OS at the process's first id, and a
+62-bit counter starting at a random value below 2^61, advanced by one atomic add.
+At 2^62 the generator draws a new prefix instead of wrapping (warned, counted).
+The commit log (ferrosa-storage) stores an id whose prefix its section lists as
+an index and a counter delta, 2 to 4 bytes instead of 16; `is_structured`
+separates these ids from UUIDv4s written by older builds, which are stored whole.
+Ids are sequential within a process and are not secrets.
+
+## Tunables
+
+`tunable.rs` is the strict parser every operator tunable uses: `parse_num`,
+`parse_num_in`, `parse_bool`, the pure `resolve_*` forms and the `read_*` forms
+that read the environment. Unset or blank takes the default; a value that is
+set but malformed or out of range is an `Err` naming the variable, and `or_die`
+turns it into a panic for code with no `Result`. `ReadBudget::configured()`
+reads the inline-read budget once (`FERROSA_READ_INLINE_MAX_CHUNKS`,
+`_MAX_SSTABLES`, `_MAX_MEMTABLE_ROWS`; TOML `[storage] inline_read_max_chunks`,
+`inline_read_max_sstables`, `inline_read_max_memtable_rows`; defaults 8, 32,
+1024) and `read_scope::validate_env` checks them with `FERROSA_READ_INLINE`
+(TOML `[storage] inline_read_enabled`, default true) at startup.
+
+`ReadRefusal::needs_io()` splits refusals into I/O (chunk not resident, file
+not open, index not mapped, ...) and CPU (`MemtableBusy`, `BudgetExceeded`)
+so the coordinator can hand them to separate pools. `ReadPools::configured()`
+reads their sizes (`FERROSA_READ_IO_POOL_THREADS`, default 32;
+`FERROSA_READ_CPU_POOL_THREADS`, default cores and at least 2; `1..=1024`;
+TOML `[storage] read_io_pool_threads`, `read_cpu_pool_threads`), checked by
+`validate_env`. `resident_only_off_worker()` is the scope a CPU-pool read runs
+under: still resident-only, but with no budget and allowed to wait for
+memtable locks (`waits_for_locks()`). `TaskPool` blocking stats now include
+`wait_nanos_total` and `wait_nanos_max` (cancelled waits included), exported as
+`ferrosa_blocking_pool_wait_seconds_total` / `_max`.

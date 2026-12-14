@@ -35,13 +35,16 @@ pub mod hll;
 pub mod key;
 pub mod mem_probe;
 pub mod murmur3;
+pub mod mutation_id;
 pub mod pooled_sequence;
+pub mod read_scope;
 pub mod reusable;
 pub mod schema;
 pub mod task_pool;
 pub mod temporal;
 pub mod timeuuid;
 pub mod token;
+pub mod tunable;
 
 #[cfg(feature = "test-generators")]
 pub mod test_generators;
@@ -62,7 +65,7 @@ pub use complex_cell::{
 };
 pub use cql_type::{jsonb_canonical_text, CqlType, CqlValue};
 pub use data_type::DataType;
-pub use error::{Error, Result};
+pub use error::{Error, ErrorKind, Result};
 pub use ferrosa_jsonb::JsonbValue;
 pub use geometry::{marshal_wkb, parse_wkb, Geometry};
 pub use key::{DecoratedKey, PartitionKey};

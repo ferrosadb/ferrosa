@@ -1347,8 +1347,8 @@ mod tests {
     fn lex_unterminated_string_error() {
         let mut lexer = Lexer::new("'hello").unwrap();
         let err = lexer.next_token().unwrap_err();
-        match err {
-            CqlError::SyntaxError(msg) => assert!(msg.contains("unterminated")),
+        match err.into_kind() {
+            crate::error::CqlErrorKind::SyntaxError(msg) => assert!(msg.contains("unterminated")),
             other => panic!("expected SyntaxError, got {:?}", other),
         }
     }
@@ -1364,8 +1364,8 @@ mod tests {
     fn lex_query_too_long() {
         let long_input = "a".repeat(MAX_QUERY_LENGTH + 1);
         let err = Lexer::new(&long_input).unwrap_err();
-        match err {
-            CqlError::Invalid(msg) => assert!(msg.contains("query too long")),
+        match err.into_kind() {
+            crate::error::CqlErrorKind::Invalid(msg) => assert!(msg.contains("query too long")),
             other => panic!("expected Invalid, got {:?}", other),
         }
     }

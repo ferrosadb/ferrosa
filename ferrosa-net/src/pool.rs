@@ -38,8 +38,8 @@ pub enum LaneOutcome {
 ///
 /// If a lane's TCP connection drops, the actor's alive watcher triggers a
 /// background reconnect task.  While reconnecting, `send`/`fire` return
-/// [`crate::error::NetError::Reconnecting`].  After all attempts are exhausted the lane
-/// goes `Dormant`; only a retired pool answers [`crate::error::NetError::LaneShutdown`].
+/// [`crate::error::NetErrorKind::Reconnecting`].  After all attempts are exhausted the lane
+/// goes `Dormant`; only a retired pool answers [`crate::error::NetErrorKind::LaneShutdown`].
 pub struct PriorityPool {
     peer_host_id: Uuid,
     /// Resolved socket address from the initial connection.
@@ -300,8 +300,8 @@ impl PriorityPool {
 
     /// Send a request/response message on the given lane.
     ///
-    /// Returns `Err(NetError::Reconnecting)` while the lane is reconnecting,
-    /// or `Err(NetError::LaneShutdown)` if this pool's actors have exited (the pool
+    /// Returns `Err(NetErrorKind::Reconnecting)` while the lane is reconnecting,
+    /// or `Err(NetErrorKind::LaneShutdown)` if this pool's actors have exited (the pool
     /// was retired; resolve the peer's current pool again).
     pub async fn send(&self, msg: Message, lane: Lane) -> Result<Message> {
         self.handle(lane).send(msg, None).await
@@ -397,7 +397,7 @@ mod tests {
     use super::*;
     use crate::codec::{Lane, MsgType};
     use crate::config::NetConfig;
-    use crate::error::NetError;
+    use crate::error::NetErrorKind;
     use crate::lane_actor::{spawn_lane_actor, ActorReconnectContext};
     use crate::message::Message;
     use crate::reconnect::LaneState;
@@ -560,7 +560,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(result, Err(NetError::Reconnecting)),
+            matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Reconnecting)),
             "new Raft work must fail transiently while reconnecting, got {result:?}"
         );
 
@@ -760,7 +760,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(result, Err(NetError::Reconnecting)),
+            matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Reconnecting)),
             "expected Reconnecting, got {result:?}"
         );
 
@@ -780,7 +780,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(result, Err(NetError::Reconnecting)),
+            matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Reconnecting)),
             "expected Reconnecting after mark_failed (auto-recovery), got {result:?}"
         );
 

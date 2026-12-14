@@ -100,6 +100,12 @@ pub const CAP_RAFT_REPAIR_SNAPSHOT: u32 = 1 << 11;
 /// this bit must not be sent `FulltextSearchScoredRequest`.
 pub const CAP_FULLTEXT_SCORED: u32 = 1 << 12;
 
+/// The node reads `fnf` data files (ADR-022). A table is created as or
+/// altered to `sstable_format = 'fnf'` only when every other node of the
+/// cluster advertises this bit: a build without it reads an `fnf` file as
+/// BTI and fails.
+pub const CAP_FNF_READ: u32 = 1 << 13;
+
 /// Every capability this build understands, advertised in its Handshake and
 /// HandshakeAck.
 pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
@@ -113,7 +119,8 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_ACCORD_APPLY_REGION
     | CAP_ACCORD_APPLY_REGION_COMPRESSED
     | CAP_RAFT_SCHEMA_CAPNP
-    | CAP_FULLTEXT_SCORED;
+    | CAP_FULLTEXT_SCORED
+    | CAP_FNF_READ;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,6 +401,7 @@ async fn send_handshake_ack<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Un
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::NetErrorKind;
     use tokio::io::duplex;
     use tokio_util::codec::Framed;
 
@@ -447,7 +455,9 @@ mod tests {
         let server_fut = accept_handshake(&mut server_framed, &server_config, Uuid::new_v4());
 
         let (client_res, _server_res) = tokio::join!(client_fut, server_fut);
-        assert!(matches!(client_res, Err(NetError::HandshakeFailed(_))));
+        assert!(
+            matches!(client_res, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::HandshakeFailed(_)))
+        );
     }
 
     #[tokio::test]
@@ -469,7 +479,9 @@ mod tests {
         let server_fut = accept_handshake(&mut server_framed, &server_config, Uuid::new_v4());
 
         let (client_res, _server_res) = tokio::join!(client_fut, server_fut);
-        assert!(matches!(client_res, Err(NetError::HandshakeFailed(_))));
+        assert!(
+            matches!(client_res, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::HandshakeFailed(_)))
+        );
     }
 
     #[tokio::test]
@@ -658,7 +670,7 @@ mod tests {
         let server_fut = accept_handshake(&mut server_framed, &config, Uuid::new_v4());
         assert!(matches!(
             server_fut.await,
-            Err(NetError::HandshakeFailed(_))
+            Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::HandshakeFailed(_))
         ));
     }
 

@@ -6,7 +6,7 @@
 //! Correctness: a write is acknowledged only while the sync machinery keeps up.
 //!   A dead sync thread, a failing fsync, or an fsync that has fallen behind
 //!   `sync_stall_deadline` makes the write path return
-//!   [`Error::CommitLogNotDurable`](ferrosa_common::Error::CommitLogNotDurable)
+//!   [`ferrosa_common::ErrorKind::CommitLogNotDurable`](ferrosa_common::ErrorKind::CommitLogNotDurable)
 //!   instead of an acknowledgement. No locks were added: durability state is
 //!   atomics ([`SyncHealth`]); the condvar mutexes predate this change.
 //! Last revised: 2026-10-08
@@ -102,6 +102,14 @@ pub trait SyncStrategy: Send + Sync {
         bytes: u64,
         ack: AckPolicy,
     ) -> ferrosa_common::Result<()>;
+
+    /// True when [`on_write`](SyncStrategy::on_write) under
+    /// [`AckPolicy::Durable`] does not return until an fsync covers the write:
+    /// its own (batch) or the sync thread's (group). A caller on an async
+    /// runtime worker must hand such an append to a blocking thread. False
+    /// when `on_write` only records the write and wakes the sync thread
+    /// (periodic).
+    fn ack_waits_for_fsync(&self) -> bool;
 
     /// Start background sync work (if any).
     fn start(&self) -> ferrosa_common::Result<()>;
@@ -451,7 +459,7 @@ impl SyncHealth {
 
     fn refuse(&self, reason: String) -> ferrosa_common::Error {
         REFUSED_WRITES_TOTAL.fetch_add(1, Ordering::Relaxed);
-        ferrosa_common::Error::CommitLogNotDurable { reason }
+        ferrosa_common::Error::from(ferrosa_common::ErrorKind::CommitLogNotDurable { reason })
     }
 
     /// May a write that is acknowledged on return be acknowledged now?
@@ -684,6 +692,11 @@ impl SyncStrategy for BatchSync {
                 Err(self.health.refuse(format!("fsync failed: {e}")))
             }
         }
+    }
+
+    fn ack_waits_for_fsync(&self) -> bool {
+        // `on_write` fsyncs the segment itself.
+        true
     }
 
     fn start(&self) -> ferrosa_common::Result<()> {
@@ -1032,6 +1045,11 @@ impl SyncStrategy for PeriodicSync {
             AckPolicy::Durable => shared.health.admit(now),
             AckPolicy::CallerSyncs => Ok(()),
         }
+    }
+
+    fn ack_waits_for_fsync(&self) -> bool {
+        // `on_write` bumps counters and wakes the sync thread; it never waits.
+        false
     }
 
     fn start(&self) -> ferrosa_common::Result<()> {
@@ -1388,6 +1406,11 @@ impl SyncStrategy for GroupSync {
             // A timeout re-checks the deadline above.
             let _ = cvar.wait_for(&mut guard, deadline - waited);
         }
+    }
+
+    fn ack_waits_for_fsync(&self) -> bool {
+        // `on_write` parks on a condvar until the flush thread's fsync covers it.
+        true
     }
 
     fn start(&self) -> ferrosa_common::Result<()> {

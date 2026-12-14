@@ -263,19 +263,23 @@ fn check_column(
     })?;
     if let Some(position) = key_position {
         if node_contains_jsonb(&node, &table.keyspace, types) {
-            return Err(SchemaError::JsonbInKey {
-                keyspace: table.keyspace.clone(),
-                table: table.name.clone(),
-                column: col.name.clone(),
-                position,
-            });
+            return Err(SchemaError::JsonbInKey(Box::new(
+                crate::error::JsonbInKeyInfo {
+                    keyspace: table.keyspace.clone(),
+                    table: table.name.clone(),
+                    column: col.name.clone(),
+                    position,
+                },
+            )));
         }
     }
-    node_nesting(&node, &table.keyspace, types).map_err(|rule| SchemaError::JsonbNesting {
-        keyspace: table.keyspace.clone(),
-        table: table.name.clone(),
-        column: col.name.clone(),
-        rule,
+    node_nesting(&node, &table.keyspace, types).map_err(|rule| {
+        SchemaError::JsonbNesting(Box::new(crate::error::JsonbNestingInfo {
+            keyspace: table.keyspace.clone(),
+            table: table.name.clone(),
+            column: col.name.clone(),
+            rule,
+        }))
     })
 }
 

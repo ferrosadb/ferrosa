@@ -33,7 +33,7 @@ The rule itself, and the definition of evidence, is `docs/unsafe-policy.md`.
 
 | Scope | Sites |
 | --- | --- |
-| Production code (`src/`, outside `#[cfg(test)]`) | **71** |
+| Production code (`src/`, outside `#[cfg(test)]`) | **81** |
 | `#[cfg(test)]` modules inside `src/` | 65 |
 | `tests/` and `examples/` | 299 |
 | WASM example bindings (`examples/**/src/`) | 58 |
@@ -42,12 +42,12 @@ Production sites by crate:
 
 | File | Sites | Category | Invariant this site relies on | Status |
 | --- | --- | --- | --- | --- |
-| `ferrosa-storage/src/commitlog/segment.rs` | 14 | `SegmentBuffer`: reservation-scoped slices, manual `Send`/`Sync` | writer w owns `[off, off+len)` because `allocate`'s CAS returned that offset to w alone, so no two writers' views overlap; the length is published `Release` and read `Acquire`; each section's head slot is reserved by allocation and written only under `marker_link`, so no marker is ever patched backwards and the flusher reads a published prefix formed under `file_handle` | audited |
+| `ferrosa-storage/src/commitlog/segment.rs` | 17 | `SegmentBuffer`: reservation-scoped slices, manual `Send`/`Sync` | writer w owns `[off, off+len)` because `allocate`'s CAS returned that offset to w alone, so no two writers' views overlap; the length is published `Release` and read `Acquire`; each section's head slot is reserved by allocation and written only under `marker_link`, so no marker is ever patched backwards and the flusher reads a published prefix formed under `file_handle`. Commit log v2 adds three views: `write_v2_entry` (the entry's range came from `allocate_v2`'s one CAS on the packed `(slot, offset)` word, to that writer alone; its bytes are published before its slot), and two in `write_v2_frame_ends` (a section's 38-byte prefix and its trailer, each reserved by a close's CAS with no slot, so no writer holds either, written under `marker_link`, disjoint from each other) | audited (v1); v2 views mechanism-reviewed, tests `v2_concurrent_flush_never_quarantines_acked_writes`, `v2_concurrent_writers_with_background_syncs_replay_every_append` |
 | `ferrosa-udf/src/asc.rs` | 10 | FFI to the JS engine (`rquickjs`) | `CtxPtr`/`SendActive` outlive every use; raw handles come from a live context | queued |
 | `ferrosa-sstable/src/direct.rs` | 3 | `F_NOCACHE`, `posix_fadvise`, one `ioctl` | the fd is open for the duration of the call; each call is a hint the kernel may ignore | audited |
 | `ferrosa-sstable/src/pump.rs` | 5 | `preadv`/`pwritev` scatter-gather, raw slice | `iov_base`/`iov_len` describe the same allocation for the whole call | queued |
 | `ferrosa/src/main.rs` | 5 | `GlobalAlloc` implementation over jemalloc | every method forwards the layout unchanged; no double free | queued |
-| `ferrosa/src/jemalloc_tuning.rs` | 4 | `mallctl` FFI | the `name` is NUL-terminated and the out-param matches the type jemalloc expects | queued |
+| `ferrosa/src/jemalloc_tuning.rs` | 8 | `mallctl` FFI | the `name` is NUL-terminated and the out-param matches the type jemalloc expects | queued |
 | `ferrosa-storage/src/store.rs` | 4 | `&'static` lifetime laundering from `Arc::as_ptr` | the `Arc` guard outlives every reference derived from it | queued |
 | `ferrosa-cql/src/prometheus.rs` | 3 | `libc::getrlimit`/`sysconf` | the return code is checked before the out-param is read | queued |
 | `ferrosa-storage/src/range_merger.rs` | 3 | self-referential borrow across an await | the owner is pinned and outlives the stream | queued |
@@ -58,6 +58,8 @@ Production sites by crate:
 | `ferrosa-sstable/src/resident_cache/aligned.rs` | 5 | Anonymous mmap, aligned range ownership, munmap/madvise | prefix/suffix trimming advances the owned descriptor only after success; Drop owns every remaining range; native-page validation and arena Arc leases preserve lifetime | mechanism reviewed; native alignment/overflow tests; Miri exercises substitute backing, not syscalls |
 | `ferrosa-sstable/src/resident_cache/arena.rs` | 5 | Native arena allocator, disjoint write leases and immutable read pins | non-Clone write/free tokens own disjoint slots; freeze publishes a read pin; only the final reader recycles, and every lease retains the mapping Arc | mechanism reviewed; disjointness/reuse/retirement tests and Miri |
 | `ferrosa-sstable/src/io.rs` | 1 | `memmap2::Mmap` | the file is never truncated or written while mapped | audited |
+| `ferrosa-sstable/src/index_residency.rs` | 2 | `sysconf(_SC_PAGESIZE)`, `mlock` | sysconf takes no pointers and its result is checked; the `mlock` range is page indices of a live mapping borrowed for the call, clamped to its length, and the return code is checked before any page bit is set | mechanism reviewed; tests `a_range_read_on_the_blocking_path_is_served_inline_afterwards`, `locked_page_bytes_are_reserved_once_and_released_when_the_mapping_drops` |
+| `ferrosa-sstable/src/index_residency/eviction.rs` | 1 | `munlock` | the range is page indices of a mapping whose `Arc` the evictor holds, clamped to its length; it runs only after the page bits were cleared and `read_scope::quiesce` drained every inline reader that could have seen them set; the return code is checked | mechanism reviewed; tests `eviction_waits_for_an_inline_reader_that_saw_the_page_before_unlocking_it` (red under munlock-before-clear and no-drain mutations), `inline_readers_racing_eviction_always_read_correct_bytes` |
 | `ferrosa-storage/src/index/sidecar.rs` | 1 | `memmap2::Mmap` | same | audited |
 | `ferrosa-storage/src/write_set_stage.rs` | 1 | `memmap2::Mmap` | same | audited |
 

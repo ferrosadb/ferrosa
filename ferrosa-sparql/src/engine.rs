@@ -427,11 +427,11 @@ impl SparqlEngine {
             &*write_path,
             WritePath::Unavailable | WritePath::DegradedPair(_)
         ) {
-            return Err(ferrosa_cluster::error::ClusterError::NotPrimary.into());
+            return Err(ferrosa_cluster::error::ClusterError::not_primary().into());
         }
         if let WritePath::Pair(coordinator) = &*write_path {
             if coordinator.role() != ferrosa_cluster::pair::PairRole::Primary {
-                return Err(ferrosa_cluster::error::ClusterError::NotPrimary.into());
+                return Err(ferrosa_cluster::error::ClusterError::not_primary().into());
             }
         }
         self.ensure_table_registered(ks)?;

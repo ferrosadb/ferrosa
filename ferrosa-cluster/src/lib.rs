@@ -27,6 +27,8 @@ pub mod raft_forward;
 pub mod raft_forward_codec;
 pub mod rebalance;
 pub mod repair;
+#[cfg(test)]
+mod result_size_ratchets;
 pub mod ring;
 pub mod state;
 pub mod streaming;

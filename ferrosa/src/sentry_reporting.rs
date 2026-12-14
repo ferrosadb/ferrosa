@@ -74,16 +74,44 @@ pub fn start() -> Option<sentry::ClientInitGuard> {
     Some(guard)
 }
 
-/// The layer that turns `tracing::error!` into a Sentry event.
-pub fn layer<S>() -> sentry_tracing::SentryLayer<S>
+/// The layer that turns `tracing::error!` into a Sentry event, installed only
+/// when [`start`] found a DSN (`configured`); `None` otherwise, which tracing
+/// treats as no layer at all.
+///
+/// Spans never become Sentry spans. sentry-tracing's default span filter
+/// takes every INFO span and starts a transaction for it, formatting its
+/// fields on the way; the storage engine opens one per read, so that cost
+/// landed on every request whether or not a DSN was configured. This node
+/// does no performance tracing through Sentry, so the filter refuses all.
+pub fn layer<S>(configured: bool) -> Option<SentryOnErrorPaths<S>>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    sentry_tracing::layer().event_filter(|meta| match *meta.level() {
-        tracing::Level::ERROR => sentry_tracing::EventFilter::Event,
-        tracing::Level::WARN => sentry_tracing::EventFilter::Breadcrumb,
-        _ => sentry_tracing::EventFilter::Ignore,
-    })
+    use tracing_subscriber::Layer;
+    configured.then(|| sentry_layer().with_filter(tracing_subscriber::filter::LevelFilter::WARN))
+}
+
+/// The Sentry layer behind a WARN level filter of its own. A per-layer filter,
+/// not a check inside the layer: tracing disables an INFO or DEBUG callsite for
+/// this layer outright, so a request path never calls into Sentry, never
+/// builds a span for it and never formats a field for it.
+pub type SentryOnErrorPaths<S> = tracing_subscriber::filter::Filtered<
+    sentry_tracing::SentryLayer<S>,
+    tracing_subscriber::filter::LevelFilter,
+    S,
+>;
+
+fn sentry_layer<S>() -> sentry_tracing::SentryLayer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    sentry_tracing::layer()
+        .event_filter(|meta| match *meta.level() {
+            tracing::Level::ERROR => sentry_tracing::EventFilter::Event,
+            tracing::Level::WARN => sentry_tracing::EventFilter::Breadcrumb,
+            _ => sentry_tracing::EventFilter::Ignore,
+        })
+        .span_filter(|_| false)
 }
 
 #[cfg(test)]
@@ -131,6 +159,60 @@ mod tests {
             usable_dsn(Some("  https://k@o1.ingest.us.sentry.io/2 ")),
             Some("https://k@o1.ingest.us.sentry.io/2")
         );
+    }
+
+    /// The storage engine opens an INFO span on every read. sentry-tracing's
+    /// default span filter takes INFO spans, so each one used to start a
+    /// Sentry transaction, format its fields and put it on the hub's scope:
+    /// 4.5% of node CPU at saturation in the 2026-12-12 lab profile, DSN or
+    /// not. This module reports errors only, so a span must reach Sentry
+    /// never. Observed through the hub's scope, the place the layer puts the
+    /// span it created on enter.
+    #[test]
+    fn a_request_span_never_becomes_a_sentry_span() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let subscriber = tracing_subscriber::registry().with(layer(true));
+        tracing::subscriber::with_default(subscriber, || {
+            for level_span in [
+                tracing::error_span!("failing.op"),
+                tracing::warn_span!("slow.op"),
+                tracing::info_span!("storage.read", table = "ks.t"),
+            ] {
+                let _entered = level_span.entered();
+                let on_scope = sentry::Hub::current().configure_scope(|scope| scope.get_span());
+                assert!(
+                    on_scope.is_none(),
+                    "a tracing span became a Sentry span: {:?}",
+                    on_scope.map(|span| span.get_trace_context().op)
+                );
+            }
+        });
+    }
+
+    /// With Sentry configured, nothing below WARN reaches its layer: an INFO or
+    /// DEBUG callsite is disabled outright, so the request path pays nothing
+    /// for it. WARN (breadcrumb) and ERROR (event) still arrive.
+    #[test]
+    fn a_configured_sentry_layer_sees_only_warnings_and_errors() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let subscriber = tracing_subscriber::registry().with(layer(true));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::info_span!("storage.read").is_disabled());
+            assert!(tracing::debug_span!("storage.read").is_disabled());
+            assert!(!tracing::enabled!(tracing::Level::INFO));
+            assert!(tracing::enabled!(tracing::Level::WARN));
+            assert!(tracing::enabled!(tracing::Level::ERROR));
+        });
+    }
+
+    /// No DSN, no layer: a node that does not report to Sentry runs none of
+    /// its code, on any path.
+    #[test]
+    fn an_unconfigured_sentry_installs_no_layer() {
+        assert!(layer::<tracing_subscriber::Registry>(false).is_none());
+        assert!(layer::<tracing_subscriber::Registry>(true).is_some());
     }
 
     /// A build.rs that silently stopped running fails here, not in a report

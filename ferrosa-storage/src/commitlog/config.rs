@@ -191,6 +191,59 @@ impl CommitLogSyncMode {
     }
 }
 
+/// The on-disk format new commit-log segments are written in.
+///
+/// Replay reads both formats whatever this says: it chooses only what the
+/// writer produces. `Legacy` is descriptor version 1 (big-endian entries,
+/// 8-byte section heads); `Fnf` is version 2, sections framed as fnf frames
+/// with varint entries (`ferrosa-suite/specs/commitlog-fnf/`). Selected at
+/// startup by `[storage] commitlog_format` in `ferrosa.toml` or
+/// `FERROSA_COMMITLOG_FORMAT`; an unknown value refuses startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitLogFormat {
+    /// Descriptor version 1. The default until v2 has run in the lab.
+    #[default]
+    Legacy,
+    /// Descriptor version 2: fnf-framed sections.
+    Fnf,
+}
+
+impl CommitLogFormat {
+    /// The environment variable that selects the format.
+    pub const ENV: &'static str = "FERROSA_COMMITLOG_FORMAT";
+
+    const ALL: [Self; 2] = [Self::Legacy, Self::Fnf];
+
+    /// The name accepted by [`parse`](Self::parse).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Fnf => "fnf",
+        }
+    }
+
+    /// Parses a format name, ignoring case and surrounding whitespace.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let wanted = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|format| format.name().eq_ignore_ascii_case(wanted))
+            .ok_or_else(|| {
+                format!("unknown commit-log format {raw:?}; expected one of legacy, fnf")
+            })
+    }
+
+    /// Reads [`ENV`](Self::ENV). Unset means `Legacy`; a set but unknown
+    /// value is an error, never the default.
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var(Self::ENV) {
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", Self::ENV)),
+            Ok(raw) => Self::parse(&raw).map_err(|e| format!("{}: {e}", Self::ENV)),
+        }
+    }
+}
+
 /// Adaptive commit-log sync batching tunables.
 ///
 /// The sync strategy opens a batch when the first dirty write arrives. Under
@@ -208,6 +261,10 @@ pub struct CommitLogBatchConfig {
     pub sync_stall_deadline: Duration,
     /// The system call each sync issues. See [`CommitLogSyncMode`].
     pub sync_mode: CommitLogSyncMode,
+    /// The format new segments are written in. See [`CommitLogFormat`]. It
+    /// lives here, beside `sync_mode`, because both are per-segment write
+    /// choices read once at startup.
+    pub format: CommitLogFormat,
 }
 
 impl CommitLogBatchConfig {
@@ -224,6 +281,7 @@ impl CommitLogBatchConfig {
             max_delay,
             sync_stall_deadline: Self::DEFAULT_SYNC_STALL_DEADLINE,
             sync_mode: CommitLogSyncMode::default(),
+            format: CommitLogFormat::default(),
         }
     }
 
@@ -249,6 +307,7 @@ impl CommitLogBatchConfig {
             max_delay,
             sync_stall_deadline,
             sync_mode: default.sync_mode,
+            format: default.format,
         }
     }
 }
@@ -568,6 +627,25 @@ mod tests {
         assert!(err.contains("FERROSA_COMMITLOG_SYNC_MODE"), "{err}");
 
         unsafe { std::env::remove_var("FERROSA_COMMITLOG_SYNC_MODE") };
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_commitlog_format_defaults_to_legacy_and_refuses_garbage() {
+        assert_eq!(CommitLogFormat::default(), CommitLogFormat::Legacy);
+        unsafe { std::env::remove_var(CommitLogFormat::ENV) };
+        assert_eq!(CommitLogFormat::from_env(), Ok(CommitLogFormat::Legacy));
+
+        unsafe { std::env::set_var(CommitLogFormat::ENV, " FNF ") };
+        assert_eq!(CommitLogFormat::from_env(), Ok(CommitLogFormat::Fnf));
+
+        unsafe { std::env::set_var(CommitLogFormat::ENV, "v2") };
+        let err = CommitLogFormat::from_env().unwrap_err();
+        for needle in ["FERROSA_COMMITLOG_FORMAT", "v2", "legacy", "fnf"] {
+            assert!(err.contains(needle), "{needle} missing from {err}");
+        }
+
+        unsafe { std::env::remove_var(CommitLogFormat::ENV) };
     }
 
     #[test]

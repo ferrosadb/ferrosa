@@ -217,9 +217,12 @@ pub fn write_row_with(
     let ts = 1000 + i as i64;
     let mut refusals = Vec::new();
     for attempt in 1..=WRITE_ATTEMPTS {
-        match engine.write(&tid, &key, Arc::new(seeded_row(i, ts)), ts) {
+        match engine
+            .write(&tid, &key, Arc::new(seeded_row(i, ts)), ts)
+            .map_err(ferrosa_common::Error::into_kind)
+        {
             Ok(_) => return refusals,
-            Err(ferrosa_common::Error::CommitLogNotDurable { reason }) => {
+            Err(ferrosa_common::ErrorKind::CommitLogNotDurable { reason }) => {
                 eprintln!("write row {i}: refused (attempt {attempt}): {reason}");
                 refusals.push(reason);
                 on_refused(engine);

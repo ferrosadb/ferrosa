@@ -14,6 +14,9 @@
 //! behind by a dead node never blocks the next start. The file's contents are
 //! only a diagnostic — the holder's pid, so a refused start can name it.
 
+// data-directory lock taken at startup.
+#![allow(clippy::result_large_err)]
+
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};

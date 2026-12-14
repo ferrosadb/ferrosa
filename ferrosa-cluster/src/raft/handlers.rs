@@ -3345,6 +3345,10 @@ mod tests {
             primary_key_liveness: LivenessInfo::with_timestamp(1000),
         };
         let dk = DecoratedKey::new(PartitionKey::new(pk.to_vec()));
+        // Keep the flushed generation out of the resident cache: a warm
+        // cache would serve the bytes as written without reading the
+        // damaged file.
+        storage.set_sstable_warm_enabled(&table_id, false).unwrap();
         storage.write(&table_id, &dk, Arc::new(row), 1000).unwrap();
         storage.flush(&table_id).unwrap();
         let mut damaged = 0usize;

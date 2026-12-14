@@ -1210,13 +1210,12 @@ fn refuse_jsonb_primary_key(
 /// Map a refusal from `Schema::check_create_table_jsonb` (the propose-side
 /// jsonb PLACEMENT check, T-154a) to its SQLSTATE (t_57fa8a9e).
 fn schema_refusal(error: &ferrosa_schema::SchemaError) -> BackendMessage {
-    use ferrosa_schema::SchemaError;
-    let code = match error {
-        SchemaError::JsonbInKey { .. } => "42P16",
+    let code = match error.kind() {
+        ferrosa_schema::error::SchemaErrorKind::JsonbInKey { .. } => "42P16",
         // A jsonb nesting that is never allowed: unsupported here.
-        SchemaError::JsonbNesting { .. } => "0A000",
+        ferrosa_schema::error::SchemaErrorKind::JsonbNesting { .. } => "0A000",
         // A column type string we generated ourselves failed to parse.
-        SchemaError::InvalidSchema(_) => "XX000",
+        ferrosa_schema::error::SchemaErrorKind::InvalidSchema(_) => "XX000",
         // `SchemaError` is `#[non_exhaustive]`, so a wildcard is mandatory here
         // and a new variant cannot be caught at compile time. Nothing else is
         // produced by `check_create_table_jsonb`; reaching this arm is an

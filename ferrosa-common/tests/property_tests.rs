@@ -1,5 +1,8 @@
 //! Property-based tests for ferrosa-common types.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 use ferrosa_common::murmur3::hash3_x64_128;
 use ferrosa_common::{DecoratedKey, PartitionKey, Token};
 use proptest::prelude::*;

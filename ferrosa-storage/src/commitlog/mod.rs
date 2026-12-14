@@ -34,18 +34,292 @@ pub(crate) mod mutation;
 pub(crate) mod reader;
 pub mod replay_progress;
 pub(crate) mod segment;
+pub(crate) mod segment_v2;
 pub(crate) mod sync;
 pub(crate) mod transaction_record;
+pub mod v2_codec;
+pub mod v2_entry;
+
+/// Hooks for `benches/commitlog_v2_codec.rs`; not an API.
+#[doc(hidden)]
+pub mod v2_bench_support {
+    use super::segment_v2::{Lookup, TableRegistry};
+
+    /// A v2 table registry with `tables` tables registered.
+    pub struct Registry(TableRegistry);
+
+    impl Registry {
+        /// Registers `ks.t0` .. `ks.t{tables - 1}`.
+        pub fn with_tables(tables: u32) -> Self {
+            let registry = TableRegistry::new(usize::MAX);
+            for t in 0..tables {
+                let name = format!("t{t}");
+                assert!(
+                    matches!(registry.index_of(1, "ks", &name), Lookup::Index(i) if i == t),
+                    "table {t} did not register densely"
+                );
+            }
+            Self(registry)
+        }
+
+        /// What one section close does with the dictionary: freeze the
+        /// registry and take its trailer. Returns the trailer's length.
+        pub fn close_trailer_len(&self) -> usize {
+            let (_frozen, tables) = self.0.freeze();
+            tables.trailer().len()
+        }
+    }
+
+    /// One segment taking single-row appends through the engine's own
+    /// placement code (`place_entry`'s per-format half, timed by the
+    /// `write_entry` metric), with no sync strategy and no file I/O until a
+    /// segment fills. A full segment is replaced by a fresh one in memory.
+    pub struct SegmentAppender {
+        segment: super::segment::Segment,
+        dir: std::path::PathBuf,
+        format: super::CommitLogFormat,
+        capacity: usize,
+        next_id: u64,
+        table: super::TableId,
+        table_key: Option<super::TableKey>,
+    }
+
+    impl SegmentAppender {
+        /// Appends carry a [`TableKey`](super::TableKey), as the engine's do.
+        pub fn with_table_key(mut self) -> Self {
+            self.table_key = Some(super::TableKey(0));
+            self
+        }
+
+        /// A `capacity`-byte segment of `format` for `keyspace.table`, whose
+        /// file (never written unless flushed) would live in `dir`.
+        pub fn new(
+            dir: &std::path::Path,
+            format: super::CommitLogFormat,
+            capacity: usize,
+            keyspace: &str,
+            table: &str,
+        ) -> Self {
+            Self {
+                segment: Self::segment(1, dir, format, capacity),
+                dir: dir.to_path_buf(),
+                format,
+                capacity,
+                next_id: 2,
+                table: super::TableId::new(keyspace, table),
+                table_key: None,
+            }
+        }
+
+        fn segment(
+            id: u64,
+            dir: &std::path::Path,
+            format: super::CommitLogFormat,
+            capacity: usize,
+        ) -> super::segment::Segment {
+            super::segment::Segment::with_format(id, capacity, dir, Default::default(), format)
+        }
+
+        /// Appends one row with `mutation_id`; returns the entry's bytes.
+        pub fn append(
+            &mut self,
+            mutation_id: [u8; 16],
+            key: &ferrosa_common::DecoratedKey,
+            row: &std::sync::Arc<ferrosa_sstable::types::Row>,
+            timestamp: i64,
+        ) -> usize {
+            let entry = super::EntryRef::SingleRow {
+                mutation_id,
+                table: &self.table,
+                table_key: self.table_key,
+                key,
+                row,
+                timestamp,
+            };
+            for _ in 0..2 {
+                let placed = match self.format {
+                    super::CommitLogFormat::Legacy => {
+                        super::place_legacy_in(&self.segment, &entry, self.capacity)
+                    }
+                    super::CommitLogFormat::Fnf => entry.append_v2(&self.segment),
+                }
+                .expect("a bench append is valid");
+                if let Some((_, total)) = placed {
+                    self.segment.writer_done();
+                    return total;
+                }
+                self.segment = Self::segment(self.next_id, &self.dir, self.format, self.capacity);
+                self.next_id += 1;
+            }
+            panic!(
+                "an entry did not fit a fresh {}-byte segment",
+                self.capacity
+            );
+        }
+    }
+
+    /// The v2 append taken apart, one piece per method, for attributing its
+    /// cost (t_30f20075). Each runs the code the append runs for that piece,
+    /// on one registered table and one listed id prefix.
+    pub struct AppendPieces {
+        registry: super::segment_v2::TableRegistry,
+        keyspace: String,
+        table: String,
+        at: super::v2_entry::EntryAt,
+        stage: Vec<u8>,
+        out: Vec<u8>,
+    }
+
+    /// The bench row: what the append encodes.
+    pub struct PiecesRow<'a> {
+        pub mutation_id: [u8; 16],
+        pub key: &'a ferrosa_common::DecoratedKey,
+        pub row: &'a std::sync::Arc<ferrosa_sstable::types::Row>,
+        pub timestamp: i64,
+    }
+
+    type IdDict = super::v2_codec::IdDict;
+
+    impl PiecesRow<'_> {
+        /// A section base one second before the row, as in a live segment:
+        /// the timestamp delta takes the varint width it takes there.
+        fn base_ts(&self) -> i64 {
+            self.timestamp - 1_000_000
+        }
+
+        fn parts(
+            &self,
+        ) -> super::v2_entry::MutationParts<'_, std::sync::Arc<ferrosa_sstable::types::Row>>
+        {
+            super::v2_entry::MutationParts {
+                mutation_id: self.mutation_id,
+                keyspace: "baselines",
+                key: self.key,
+                rows: std::slice::from_ref(self.row),
+                timestamp: self.timestamp,
+            }
+        }
+    }
+
+    impl AppendPieces {
+        /// `keyspace.table` registered and bound to key 0, and `prefix_id`'s
+        /// prefix listed.
+        pub fn new(keyspace: &str, table: &str, prefix_id: &[u8; 16]) -> Self {
+            let registry = super::segment_v2::TableRegistry::new(64 * 1024);
+            let index = match registry.index_of(1, keyspace, table) {
+                super::segment_v2::Lookup::Index(index) => index,
+                super::segment_v2::Lookup::Full => panic!("one table fits the trailer"),
+            };
+            registry.bind_key(0, index);
+            let id_dict = registry.id_dict(1, prefix_id);
+            assert!(id_dict.is_some(), "the bench id is a structured id");
+            Self {
+                registry,
+                keyspace: keyspace.into(),
+                table: table.into(),
+                at: super::v2_entry::EntryAt {
+                    table: index,
+                    id_dict,
+                },
+                stage: Vec::with_capacity(super::v2_codec::STAGE_MAX),
+                out: Vec::with_capacity(super::v2_codec::STAGE_MAX),
+            }
+        }
+
+        /// The steady-state registry step today: table by name, then prefix.
+        pub fn placed_by_name(&self, id: &[u8; 16]) -> Option<(u32, Option<IdDict>)> {
+            self.registry.placed(&self.keyspace, &self.table, id)
+        }
+
+        /// The same through the dense table key.
+        pub fn placed_by_key(&self, id: &[u8; 16]) -> Option<(u32, Option<IdDict>)> {
+            self.registry.placed_by_key(0, id)
+        }
+
+        /// The CF-2 token check (Murmur3 of the key).
+        pub fn token_check(&self, row: &PiecesRow<'_>) -> ferrosa_common::Token {
+            ferrosa_common::Token::from_key(row.key.key.as_bytes())
+        }
+
+        /// `stage_entry` whole: validate, body, length varint, check byte, CRC.
+        pub fn stage(&mut self, row: &PiecesRow<'_>) -> usize {
+            let parts = row.parts();
+            match super::v2_codec::stage_entry(
+                &mut self.stage,
+                &parts.head(self.at),
+                row.base_ts(),
+                parts.rows,
+            )
+            .expect("a bench entry is valid")
+            {
+                super::v2_codec::Staged::Entry { start, .. } => self.stage.len() - start,
+                super::v2_codec::Staged::TooLarge(_) => panic!("a bench entry stages"),
+            }
+        }
+
+        /// The body alone through the staging sink (varints as written).
+        pub fn body_varint(&mut self, row: &PiecesRow<'_>) -> usize {
+            let parts = row.parts();
+            super::v2_codec::stage_variants::body_varint(
+                &mut self.stage,
+                &parts.head(self.at),
+                row.base_ts(),
+                parts.rows,
+            )
+        }
+
+        /// The body with fixed 8-byte integers in place of varints.
+        pub fn body_fixed(&mut self, row: &PiecesRow<'_>) -> usize {
+            let parts = row.parts();
+            super::v2_codec::stage_variants::body_fixed(
+                &mut self.stage,
+                &parts.head(self.at),
+                row.base_ts(),
+                parts.rows,
+            )
+        }
+
+        /// Size with a counter, then encode straight into the destination.
+        pub fn in_place(&mut self, row: &PiecesRow<'_>) -> u32 {
+            let parts = row.parts();
+            super::v2_codec::stage_variants::in_place(
+                &mut self.out,
+                &parts.head(self.at),
+                row.base_ts(),
+                parts.rows,
+            )
+        }
+
+        /// Stage, then copy the staged entry into the destination.
+        pub fn stage_and_copy(&mut self, row: &PiecesRow<'_>) -> usize {
+            let n = self.stage(row);
+            let start = self.stage.len() - n;
+            self.out.clear();
+            self.out.extend_from_slice(&self.stage[start..]);
+            n
+        }
+
+        /// The copy alone: `n` staged bytes into the destination.
+        pub fn copy(&mut self, n: usize) -> usize {
+            self.stage.resize(n.max(self.stage.len()), 0);
+            self.out.clear();
+            self.out.extend_from_slice(&self.stage[..n]);
+            self.out.len()
+        }
+    }
+}
 
 pub use config::{
-    ArchiveConfig, CommitLogBatchConfig, CommitLogConfig, CommitLogPosition, CommitLogSyncMode,
-    SyncStrategyConfig, TableId,
+    ArchiveConfig, CommitLogBatchConfig, CommitLogConfig, CommitLogFormat, CommitLogPosition,
+    CommitLogSyncMode, SyncStrategyConfig, TableId,
 };
 pub use mutation::{Mutation, MutationError, CELL_REBIND_LIST_PATH_FLAG};
 pub use replay_progress::{
     LogReplayProgress, ReplayProgress, ReplayProgressReport, REPLAY_PROGRESS_INTERVAL,
 };
 use replay_progress::{ReplayTally, SegmentRetirer};
+#[cfg(any(test, feature = "test-support"))]
+pub use segment::{SyncFault, SyncFaults};
 
 /// Retain at most this many segment-equivalents of dirty closed WAL data
 /// before asking the table that pins the oldest segment to flush.
@@ -69,7 +343,6 @@ use ferrosa_cdc::{CdcBus, CdcEvent, CdcStream};
 use ferrosa_common::key::DecoratedKey;
 use ferrosa_sstable::types::Row;
 use parking_lot::Mutex;
-use uuid::Uuid;
 
 use checkpoint::CommitLogCheckpoint;
 use config::CommitLogConfig as Config;
@@ -80,20 +353,21 @@ pub use sync::{StallCause, SyncHealthSnapshot};
 
 static COMMITLOG_APPENDS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static COMMITLOG_APPEND_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_ALLOC_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_ALLOC_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_ALLOC_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_ALLOC_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
 static COMMITLOG_APPEND_ROTATIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_ROTATE_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_ROTATE_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_MARK_DIRTY_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_MARK_DIRTY_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_ROTATE_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_ROTATE_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_WRITE_ENTRY_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_WRITE_ENTRY_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_MARK_DIRTY_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
 
-fn duration_micros(duration: Duration) -> u64 {
-    duration.as_micros().min(u64::MAX as u128) as u64
+/// Whole nanoseconds, saturating at `u64::MAX` (~584 years).
+fn duration_nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn update_max_u64(target: &AtomicU64, value: u64) {
@@ -106,10 +380,16 @@ fn update_max_u64(target: &AtomicU64, value: u64) {
     }
 }
 
+/// Adds one append-path observation to an exact nanosecond sum and max
+/// (t_52de2122). Appends take 100-400 ns, so whole microseconds would add 0
+/// for nearly every one and the sum would count only stalls.
+///
+/// Overflow: a u64 of nanoseconds holds ~584 years of summed append time,
+/// which a process cannot reach, so `fetch_add` needs no saturation.
 fn observe_duration(total: &AtomicU64, max: &AtomicU64, duration: Duration) {
-    let micros = duration_micros(duration);
-    total.fetch_add(micros, Ordering::Relaxed);
-    update_max_u64(max, micros);
+    let nanos = duration_nanos(duration);
+    total.fetch_add(nanos, Ordering::Relaxed);
+    update_max_u64(max, nanos);
 }
 
 /// Process-wide counter of zero-byte commit-log segment files skipped during
@@ -131,6 +411,46 @@ pub fn archive_notify_dropped_total() -> u64 {
 /// Reads the `EMPTY_SEGMENT_SKIPPED_TOTAL` counter.
 pub fn empty_segment_skipped_total() -> u64 {
     EMPTY_SEGMENT_SKIPPED_TOTAL.load(Ordering::Relaxed)
+}
+
+/// The process-wide counters that attribute multi-writer append cost
+/// (t_89479eb6), read together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContentionCounters {
+    /// Allocation CASes lost to another writer or a section close.
+    pub alloc_cas_retries: u64,
+    /// v2 sections a writer closed itself (a flush on the append path).
+    pub v2_inline_section_closes: u64,
+    /// v2 slots a section close found unpublished and waited for.
+    pub v2_slot_waits: u64,
+    /// Appends that rotated the active segment inline.
+    pub rotations: u64,
+    /// Appends, all paths.
+    pub appends: u64,
+    /// The `write_entry` metric's sum, in exact nanoseconds.
+    pub write_entry_nanos: u64,
+    /// The `alloc` metric's sum (reserve, write the entry, rotate if
+    /// full), in exact nanoseconds.
+    pub alloc_nanos: u64,
+    /// The `mark_dirty` metric's sum, in exact nanoseconds.
+    pub mark_dirty_nanos: u64,
+    /// The `sync_notify` metric's sum, in exact nanoseconds.
+    pub sync_notify_nanos: u64,
+}
+
+/// Reads [`ContentionCounters`].
+pub fn contention_counters() -> ContentionCounters {
+    ContentionCounters {
+        alloc_cas_retries: segment_v2::alloc_cas_retries_total(),
+        v2_inline_section_closes: segment_v2::inline_section_closes_total(),
+        v2_slot_waits: segment_v2::slot_waits_total(),
+        rotations: COMMITLOG_APPEND_ROTATIONS_TOTAL.load(Ordering::Relaxed),
+        appends: COMMITLOG_APPENDS_TOTAL.load(Ordering::Relaxed),
+        write_entry_nanos: COMMITLOG_APPEND_WRITE_ENTRY_NANOS_TOTAL.load(Ordering::Relaxed),
+        alloc_nanos: COMMITLOG_APPEND_ALLOC_NANOS_TOTAL.load(Ordering::Relaxed),
+        mark_dirty_nanos: COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL.load(Ordering::Relaxed),
+        sync_notify_nanos: COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_TOTAL.load(Ordering::Relaxed),
+    }
 }
 
 /// Renders commit-log counters in Prometheus exposition format.
@@ -171,6 +491,62 @@ fn write_prometheus(out: &mut String) {
         "ferrosa_commitlog_appends_total {}",
         COMMITLOG_APPENDS_TOTAL.load(Ordering::Relaxed)
     );
+    for (name, help, value) in [
+        (
+            "ferrosa_commitlog_quarantined_sections_total",
+            "Damaged commit-log v2 runs copied to a quarantine file on replay and not applied.",
+            reader::quarantined_sections_total(),
+        ),
+        (
+            "ferrosa_commitlog_quarantined_bytes_total",
+            "Bytes in the quarantined commit-log v2 runs.",
+            reader::quarantined_bytes_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_incomplete_tails_total",
+            "Commit-log v2 segments that ended in a torn, never-acknowledged frame.",
+            reader::incomplete_tails_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_slot_exhausted_total",
+            "Commit-log v2 allocations refused because the segment ran out of entry slots first.",
+            segment_v2::slot_exhausted_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_registry_full_total",
+            "Commit-log v2 allocations refused because the segment trailer could not list another table.",
+            segment_v2::registry_full_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_id_inline_fallback_total",
+            "Commit-log v2 structured mutation ids stored whole because the segment could not list another id prefix.",
+            segment_v2::id_inline_fallback_total(),
+        ),
+        (
+            "ferrosa_commitlog_append_cas_retries_total",
+            "Commit-log allocation CASes lost to another writer or a section close (both formats).",
+            segment_v2::alloc_cas_retries_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_inline_section_closes_total",
+            "Commit-log v2 sections closed by a writer whose entry did not fit (a flush on the append path).",
+            segment_v2::inline_section_closes_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_slot_waits_total",
+            "Commit-log v2 slots a section close found unpublished and waited for.",
+            segment_v2::slot_waits_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_section_seal_failures_total",
+            "Commit-log v2 sections that could not be sealed (a writer missed the slot deadline or died); each fences the commit log.",
+            segment_v2::section_seal_failures_total(),
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
     out.push_str("# HELP ferrosa_commitlog_replay_set_aside_mutations_total Mutations set aside on disk at startup because no schema was available to replay them.\n");
     out.push_str("# TYPE ferrosa_commitlog_replay_set_aside_mutations_total counter\n");
     let _ = writeln!(
@@ -197,14 +573,14 @@ fn write_prometheus(out: &mut String) {
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_alloc_seconds_total {:.9}",
-        COMMITLOG_APPEND_ALLOC_MICROS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_ALLOC_NANOS_TOTAL.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_alloc_seconds_max Maximum wall time spent allocating commit-log entry space.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_alloc_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_alloc_seconds_max {:.9}",
-        COMMITLOG_APPEND_ALLOC_MICROS_MAX.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_ALLOC_NANOS_MAX.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_rotations_total Commit-log appends that had to rotate the active segment inline.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_rotations_total counter\n");
@@ -218,56 +594,56 @@ fn write_prometheus(out: &mut String) {
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_rotate_seconds_total {:.9}",
-        COMMITLOG_APPEND_ROTATE_MICROS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_ROTATE_NANOS_TOTAL.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_rotate_seconds_max Maximum wall time an append spent rotating the active segment inline.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_rotate_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_rotate_seconds_max {:.9}",
-        COMMITLOG_APPEND_ROTATE_MICROS_MAX.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_ROTATE_NANOS_MAX.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_write_entry_seconds_total Total wall time spent serializing commit-log entries into memory.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_write_entry_seconds_total counter\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_write_entry_seconds_total {:.9}",
-        COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_WRITE_ENTRY_NANOS_TOTAL.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_write_entry_seconds_max Maximum wall time spent serializing one commit-log entry into memory.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_write_entry_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_write_entry_seconds_max {:.9}",
-        COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_WRITE_ENTRY_NANOS_MAX.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_mark_dirty_seconds_total Total wall time spent updating commit-log dirty-table tracking.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_mark_dirty_seconds_total counter\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_mark_dirty_seconds_total {:.9}",
-        COMMITLOG_APPEND_MARK_DIRTY_MICROS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_mark_dirty_seconds_max Maximum wall time spent updating commit-log dirty-table tracking.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_mark_dirty_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_mark_dirty_seconds_max {:.9}",
-        COMMITLOG_APPEND_MARK_DIRTY_MICROS_MAX.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_MARK_DIRTY_NANOS_MAX.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_sync_notify_seconds_total Total wall time append callers spent in the configured sync strategy notification.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_sync_notify_seconds_total counter\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_sync_notify_seconds_total {:.9}",
-        COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_TOTAL.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_append_sync_notify_seconds_max Maximum wall time an append caller spent in sync strategy notification.\n");
     out.push_str("# TYPE ferrosa_commitlog_append_sync_notify_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_append_sync_notify_seconds_max {:.9}",
-        COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_MAX.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_MAX.load(Ordering::Relaxed) as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_flushes_total Incremental commit-log flushes.\n");
     out.push_str("# TYPE ferrosa_commitlog_flushes_total counter\n");
@@ -319,28 +695,28 @@ fn write_prometheus(out: &mut String) {
     let _ = writeln!(
         out,
         "ferrosa_commitlog_sync_wait_writers_seconds_total {:.9}",
-        flush.sync_wait_writers_micros_total as f64 / 1_000_000.0
+        flush.sync_wait_writers_nanos_total as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_sync_wait_writers_seconds_max Maximum observed wait-for-writers time before commit-log sync.\n");
     out.push_str("# TYPE ferrosa_commitlog_sync_wait_writers_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_sync_wait_writers_seconds_max {:.9}",
-        flush.sync_wait_writers_micros_max as f64 / 1_000_000.0
+        flush.sync_wait_writers_nanos_max as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_sync_file_lock_wait_seconds_total Total wall time commit-log sync spent waiting for the segment file mutex.\n");
     out.push_str("# TYPE ferrosa_commitlog_sync_file_lock_wait_seconds_total counter\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_sync_file_lock_wait_seconds_total {:.9}",
-        flush.sync_file_lock_wait_micros_total as f64 / 1_000_000.0
+        flush.sync_file_lock_wait_nanos_total as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_sync_file_lock_wait_seconds_max Maximum wait for the segment file mutex during commit-log sync.\n");
     out.push_str("# TYPE ferrosa_commitlog_sync_file_lock_wait_seconds_max gauge\n");
     let _ = writeln!(
         out,
         "ferrosa_commitlog_sync_file_lock_wait_seconds_max {:.9}",
-        flush.sync_file_lock_wait_micros_max as f64 / 1_000_000.0
+        flush.sync_file_lock_wait_nanos_max as f64 / 1e9
     );
     out.push_str("# HELP ferrosa_commitlog_sync_write_seconds_total Total wall time spent writing commit-log bytes to the file before sync.\n");
     out.push_str("# TYPE ferrosa_commitlog_sync_write_seconds_total counter\n");
@@ -383,6 +759,13 @@ fn write_prometheus(out: &mut String) {
         out,
         "ferrosa_commitlog_sync_parent_dir_seconds_max {:.9}",
         flush.sync_parent_dir_micros_max as f64 / 1_000_000.0
+    );
+    out.push_str("# HELP ferrosa_commitlog_failed_sync_ranges_total Commit-log sync ranges whose write or sync failed; each also failed every later unpublished range, and the bytes are rewritten by the next flush.\n");
+    out.push_str("# TYPE ferrosa_commitlog_failed_sync_ranges_total counter\n");
+    let _ = writeln!(
+        out,
+        "ferrosa_commitlog_failed_sync_ranges_total {}",
+        flush.failed_sync_ranges
     );
     out.push_str("# HELP ferrosa_commitlog_periodic_idle_flushes_skipped_total Periodic commit-log timer ticks skipped because no writes were pending.\n");
     out.push_str("# TYPE ferrosa_commitlog_periodic_idle_flushes_skipped_total counter\n");
@@ -520,8 +903,14 @@ pub struct CommitLog {
     archived: Arc<Mutex<HashSet<u64>>>,
     /// Serializes rotation through final flush and closed-list publication.
     rotation: Mutex<()>,
+    /// Tripped when a v2 section cannot be sealed; every later append and
+    /// forced sync is refused (fail-stop, see `segment_v2::SectionFence`).
+    v2_fence: Arc<segment_v2::SectionFence>,
     #[cfg(test)]
     before_dirty_hook: Mutex<Option<BeforeDirtyHook>>,
+    /// Injected sync delays and failures, shared with every segment.
+    #[cfg(any(test, feature = "test-support"))]
+    sync_faults: Arc<segment::SyncFaults>,
     /// Strict pair mode retains every unarchived segment before admission.
     strict_archive: std::sync::atomic::AtomicBool,
 
@@ -535,6 +924,115 @@ pub struct CommitLog {
     /// path entirely free of CDC cost. `ArcSwapOption` so the bus can be injected
     /// after the engine is built (lock-free load on the hot path).
     cdc: ArcSwapOption<CdcBus>,
+
+    /// [`TableKey`]s handed out by [`table_key`](Self::table_key).
+    table_keys: Mutex<HashMap<TableId, TableKey>>,
+}
+
+/// A table's dense key in one [`CommitLog`]; see [`CommitLog::table_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableKey(pub(crate) u32);
+
+/// The two shapes an append hands the segment, borrowed.
+enum EntryRef<'a> {
+    /// An owned mutation (also the transaction envelope).
+    Mutation(&'a Mutation),
+    /// The single-row hot path, which never builds a `Mutation`.
+    SingleRow {
+        mutation_id: [u8; 16],
+        table: &'a TableId,
+        /// The caller's [`TableKey`] for `table`, if it holds one.
+        table_key: Option<TableKey>,
+        key: &'a DecoratedKey,
+        row: &'a Arc<Row>,
+        timestamp: i64,
+    },
+}
+
+/// One legacy entry into `segment`: one CAS for the bytes (counting the writer
+/// first), then the big-endian entry. `None`: the segment is full.
+fn place_legacy_in(
+    segment: &Segment,
+    entry: &EntryRef<'_>,
+    max_entry_size: usize,
+) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
+    let total_size = entry.legacy_size();
+    if total_size > max_entry_size {
+        return Err(ferrosa_common::Error::InvalidData(format!(
+            "commit log entry ({total_size} bytes) exceeds segment capacity; increase segment_size"
+        )));
+    }
+    let Some(offset) = segment.allocate_and_begin_write(total_size) else {
+        return Ok(None);
+    };
+    let position = match entry {
+        EntryRef::Mutation(mutation) => segment.write_entry(offset, mutation),
+        EntryRef::SingleRow {
+            mutation_id,
+            table,
+            table_key: _,
+            key,
+            row,
+            timestamp,
+        } => segment.write_single_row_entry(
+            offset,
+            *mutation_id,
+            &table.keyspace,
+            &table.table,
+            key,
+            row,
+            *timestamp,
+        ),
+    };
+    Ok(Some((position, total_size)))
+}
+
+impl EntryRef<'_> {
+    fn legacy_size(&self) -> usize {
+        match self {
+            Self::Mutation(m) => Segment::entry_total_size(m),
+            Self::SingleRow {
+                table, key, row, ..
+            } => Segment::entry_total_size_single_row(&table.keyspace, &table.table, key, row),
+        }
+    }
+
+    fn append_v2(
+        &self,
+        segment: &Segment,
+    ) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
+        match self {
+            Self::Mutation(m) => segment.append_v2(
+                segment::TableRef {
+                    keyspace: &m.keyspace,
+                    table: &m.table,
+                    key: None,
+                },
+                &v2_entry::MutationParts::of(m),
+            ),
+            Self::SingleRow {
+                mutation_id,
+                table,
+                table_key,
+                key,
+                row,
+                timestamp,
+            } => segment.append_v2(
+                segment::TableRef {
+                    keyspace: &table.keyspace,
+                    table: &table.table,
+                    key: *table_key,
+                },
+                &v2_entry::MutationParts {
+                    mutation_id: *mutation_id,
+                    keyspace: &table.keyspace,
+                    key,
+                    rows: std::slice::from_ref(*row),
+                    timestamp: *timestamp,
+                },
+            ),
+        }
+    }
 }
 
 /// What a replay consumer uses to keep a replayed mutation durable.
@@ -597,12 +1095,25 @@ impl CommitLog {
             );
         }
 
-        let first_segment = Arc::new(Segment::with_sync_mode(
+        tracing::info!(
+            format = config.batch.format.name(),
+            env = config::CommitLogFormat::ENV,
+            "commit log: new segments are written in this format"
+        );
+        let first_segment = Segment::with_format(
             first_segment_id,
             config.segment_size,
             &config.log_dir,
             config.batch.sync_mode,
-        ));
+            config.batch.format,
+        );
+        let v2_fence = Arc::new(segment_v2::SectionFence::default());
+        let first_segment = first_segment.with_fence(Arc::clone(&v2_fence));
+        #[cfg(any(test, feature = "test-support"))]
+        let sync_faults = Arc::new(segment::SyncFaults::default());
+        #[cfg(any(test, feature = "test-support"))]
+        let first_segment = first_segment.with_sync_faults(Arc::clone(&sync_faults));
+        let first_segment = Arc::new(first_segment);
         let active = Arc::new(ArcSwap::from(first_segment));
 
         let sync_strategy = Self::create_sync_strategy(&config, Arc::clone(&active));
@@ -616,12 +1127,32 @@ impl CommitLog {
             next_segment_id: AtomicU64::new(first_segment_id + 1),
             archived: Arc::new(Mutex::new(HashSet::new())),
             rotation: Mutex::new(()),
+            v2_fence,
             #[cfg(test)]
             before_dirty_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            sync_faults,
             strict_archive: std::sync::atomic::AtomicBool::new(false),
             archive_tx: None,
             cdc: ArcSwapOption::empty(),
+            table_keys: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The dense key of `table` in this log, assigned on first call and
+    /// stable for the log's life. A caller that holds it (the engine keeps
+    /// one per table) passes it with each append, and a v2 segment then
+    /// places the table by array index instead of hashing and comparing its
+    /// name (t_30f20075). Bytes on disk do not depend on it. One entry per
+    /// table ever written; a dropped table's entry (a few bytes) stays.
+    pub fn table_key(&self, table: &TableId) -> TableKey {
+        let mut keys = self.table_keys.lock();
+        if let Some(key) = keys.get(table) {
+            return *key;
+        }
+        let key = TableKey(u32::try_from(keys.len()).expect("fewer than 2^32 tables"));
+        keys.insert(table.clone(), key);
+        key
     }
 
     /// Attaches a CDC bus so successful appends publish `WrittenOnNode` change
@@ -1016,50 +1547,14 @@ impl CommitLog {
             keyspace = %mutation.keyspace,
         )
         .entered();
-        let total_size = Segment::entry_total_size(mutation);
-
-        // Load active segment and try to allocate. The segment reference MUST
-        // stay paired with the offset — writing to a different segment than
-        // the one where CAS succeeded would corrupt data.
-        //
-        // allocate_and_begin_write() increments in_flight_writers BEFORE the CAS,
-        // closing the window where flush could read partially-written data.
-        let alloc_start = Instant::now();
-        if total_size > self.max_entry_size() {
-            return Err(ferrosa_common::Error::InvalidData(format!(
-                "commit log entry ({total_size} bytes) exceeds segment capacity; increase segment_size"
-            )));
-        }
-        let (segment, offset) = loop {
-            let segment = self.active.load_full();
-            if let Some(offset) = segment.allocate_and_begin_write(total_size) {
-                break (segment, offset);
-            }
-            drop(segment);
-            let rotate_start = Instant::now();
-            self.force_rotate()?;
-            COMMITLOG_APPEND_ROTATIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
-            observe_duration(
-                &COMMITLOG_APPEND_ROTATE_MICROS_TOTAL,
-                &COMMITLOG_APPEND_ROTATE_MICROS_MAX,
-                rotate_start.elapsed(),
-            );
+        let Some((segment, position, total_size)) =
+            self.place_entry(&EntryRef::Mutation(mutation), SegmentRotation::Allowed)?
+        else {
+            return Err(ferrosa_common::Error::InvalidData(
+                "commit log: append reported a full segment although it may rotate".into(),
+            ));
         };
-        observe_duration(
-            &COMMITLOG_APPEND_ALLOC_MICROS_TOTAL,
-            &COMMITLOG_APPEND_ALLOC_MICROS_MAX,
-            alloc_start.elapsed(),
-        );
-
-        let write_start = Instant::now();
-        let position = segment.write_entry(offset, mutation);
-        observe_duration(
-            &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX,
-            write_start.elapsed(),
-        );
-        COMMITLOG_APPENDS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        COMMITLOG_APPEND_BYTES_TOTAL.fetch_add(total_size as u64, Ordering::Relaxed);
+        let offset = position.offset;
 
         // Track the table before releasing the writer fence. Registered tables
         // use immutable snapshots and offset CAS, with no map-shard lock.
@@ -1085,8 +1580,8 @@ impl CommitLog {
             segment.mark_table_dirty(&table_id, position);
         }
         observe_duration(
-            &COMMITLOG_APPEND_MARK_DIRTY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_MARK_DIRTY_MICROS_MAX,
+            &COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL,
+            &COMMITLOG_APPEND_MARK_DIRTY_NANOS_MAX,
             mark_dirty_start.elapsed(),
         );
         // Rotation drains this fence before publishing a closed segment to GC.
@@ -1101,8 +1596,8 @@ impl CommitLog {
             .sync_strategy
             .on_write(&segment, offset, total_size as u64, ack);
         observe_duration(
-            &COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_MAX,
+            &COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_TOTAL,
+            &COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_MAX,
             sync_notify_start.elapsed(),
         );
         synced?;
@@ -1123,6 +1618,70 @@ impl CommitLog {
         Ok(position)
     }
 
+    /// Reserves and writes one entry in the active segment, rotating when it
+    /// is full, in the segment's format. Returns the segment (the writer is
+    /// still counted in flight: the caller marks dirty tables, then calls
+    /// `writer_done`), the entry's position and its total size. `None` only
+    /// when `rotation` is refused and the segment is full.
+    ///
+    /// The segment reference stays paired with the position: writing into a
+    /// different segment than the one whose CAS succeeded would corrupt it.
+    fn place_entry(
+        &self,
+        entry: &EntryRef<'_>,
+        rotation: SegmentRotation,
+    ) -> ferrosa_common::Result<Option<(Arc<Segment>, CommitLogPosition, usize)>> {
+        // Every write path comes through here, whatever its ack policy.
+        self.v2_fence.check()?;
+        let alloc_start = Instant::now();
+        let placed = loop {
+            let segment = self.active.load_full();
+            let write_start = Instant::now();
+            let attempt = match segment.format() {
+                config::CommitLogFormat::Legacy => self.place_legacy(&segment, entry)?,
+                config::CommitLogFormat::Fnf => entry.append_v2(&segment)?,
+            };
+            if let Some((position, total)) = attempt {
+                observe_duration(
+                    &COMMITLOG_APPEND_WRITE_ENTRY_NANOS_TOTAL,
+                    &COMMITLOG_APPEND_WRITE_ENTRY_NANOS_MAX,
+                    write_start.elapsed(),
+                );
+                break (segment, position, total);
+            }
+            drop(segment);
+            if rotation == SegmentRotation::Refused {
+                return Ok(None);
+            }
+            let rotate_start = Instant::now();
+            self.force_rotate()?;
+            COMMITLOG_APPEND_ROTATIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            observe_duration(
+                &COMMITLOG_APPEND_ROTATE_NANOS_TOTAL,
+                &COMMITLOG_APPEND_ROTATE_NANOS_MAX,
+                rotate_start.elapsed(),
+            );
+        };
+        observe_duration(
+            &COMMITLOG_APPEND_ALLOC_NANOS_TOTAL,
+            &COMMITLOG_APPEND_ALLOC_NANOS_MAX,
+            alloc_start.elapsed(),
+        );
+        COMMITLOG_APPENDS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        COMMITLOG_APPEND_BYTES_TOTAL.fetch_add(placed.2 as u64, Ordering::Relaxed);
+        Ok(Some(placed))
+    }
+
+    /// The legacy half of [`place_entry`](Self::place_entry): one CAS for the
+    /// bytes (counting the writer first), then the big-endian entry.
+    fn place_legacy(
+        &self,
+        segment: &Segment,
+        entry: &EntryRef<'_>,
+    ) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
+        place_legacy_in(segment, entry, self.max_entry_size())
+    }
+
     /// Appends a single-row mutation without cloning the row into an owned
     /// [`Mutation`] first. This is the storage write hot path.
     pub fn append_single_row(
@@ -1132,54 +1691,85 @@ impl CommitLog {
         row: &Arc<Row>,
         timestamp: i64,
     ) -> ferrosa_common::Result<CommitLogPosition> {
-        let total_size =
-            Segment::entry_total_size_single_row(&table_id.keyspace, &table_id.table, key, row);
+        self.append_keyed_row(table_id, None, key, row, timestamp)
+    }
 
-        let alloc_start = Instant::now();
-        if total_size > self.max_entry_size() {
-            return Err(ferrosa_common::Error::InvalidData(format!(
-                "commit log entry ({total_size} bytes) exceeds segment capacity; increase segment_size"
-            )));
-        }
-        let (segment, offset) = loop {
-            let segment = self.active.load_full();
-            if let Some(offset) = segment.allocate_and_begin_write(total_size) {
-                break (segment, offset);
-            }
-            drop(segment);
-            let rotate_start = Instant::now();
-            self.force_rotate()?;
-            COMMITLOG_APPEND_ROTATIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
-            observe_duration(
-                &COMMITLOG_APPEND_ROTATE_MICROS_TOTAL,
-                &COMMITLOG_APPEND_ROTATE_MICROS_MAX,
-                rotate_start.elapsed(),
-            );
-        };
-        observe_duration(
-            &COMMITLOG_APPEND_ALLOC_MICROS_TOTAL,
-            &COMMITLOG_APPEND_ALLOC_MICROS_MAX,
-            alloc_start.elapsed(),
-        );
+    /// [`Self::append_single_row`] with the table's [`TableKey`] from
+    /// [`Self::table_key`], so a v2 segment places the table by index.
+    pub fn append_keyed_row(
+        &self,
+        table_id: &TableId,
+        table_key: Option<TableKey>,
+        key: &DecoratedKey,
+        row: &Arc<Row>,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<CommitLogPosition> {
+        let table = (table_id, table_key);
+        self.append_single_row_with(table, key, row, timestamp, SegmentRotation::Allowed)?
+            .ok_or_else(|| {
+                ferrosa_common::Error::InvalidData(
+                    "commit log: append reported a full segment although it may rotate".into(),
+                )
+            })
+    }
 
-        let write_start = Instant::now();
-        let mutation_id = Uuid::new_v4().into_bytes();
-        let position = segment.write_single_row_entry(
-            offset,
+    /// [`Self::try_append_single_row_without_rotation`] with the table's
+    /// [`TableKey`].
+    pub fn try_append_keyed_row_without_rotation(
+        &self,
+        table_id: &TableId,
+        table_key: Option<TableKey>,
+        key: &DecoratedKey,
+        row: &Arc<Row>,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<Option<CommitLogPosition>> {
+        let table = (table_id, table_key);
+        self.append_single_row_with(table, key, row, timestamp, SegmentRotation::Refused)
+    }
+
+    /// [`Self::append_single_row`] that never rotates: `Ok(None)` when the
+    /// active segment has no room for the entry (or is sealed by a rotation in
+    /// progress), with nothing appended. Rotation creates a segment file and
+    /// writes and fsyncs the old one, so a caller on an async runtime worker
+    /// uses this and hands a `None` to a blocking thread.
+    pub fn try_append_single_row_without_rotation(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        row: &Arc<Row>,
+        timestamp: i64,
+    ) -> ferrosa_common::Result<Option<CommitLogPosition>> {
+        self.try_append_keyed_row_without_rotation(table_id, None, key, row, timestamp)
+    }
+
+    /// True when an acknowledged append waits for an fsync before it returns
+    /// (batch and group sync), as reported by the sync strategy's
+    /// `ack_waits_for_fsync` decision.
+    pub fn append_waits_for_fsync(&self) -> bool {
+        self.sync_strategy.ack_waits_for_fsync()
+    }
+
+    fn append_single_row_with(
+        &self,
+        (table_id, table_key): (&TableId, Option<TableKey>),
+        key: &DecoratedKey,
+        row: &Arc<Row>,
+        timestamp: i64,
+        rotation: SegmentRotation,
+    ) -> ferrosa_common::Result<Option<CommitLogPosition>> {
+        let mutation_id = ferrosa_common::mutation_id::next_mutation_id();
+        let entry = EntryRef::SingleRow {
             mutation_id,
-            &table_id.keyspace,
-            &table_id.table,
+            table: table_id,
+            table_key,
             key,
             row,
             timestamp,
-        );
-        observe_duration(
-            &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_WRITE_ENTRY_MICROS_MAX,
-            write_start.elapsed(),
-        );
-        COMMITLOG_APPENDS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        COMMITLOG_APPEND_BYTES_TOTAL.fetch_add(total_size as u64, Ordering::Relaxed);
+        };
+        let Some((segment, position, total_size)) = self.place_entry(&entry, rotation)? else {
+            return Ok(None);
+        };
+        let offset = position.offset;
 
         #[cfg(test)]
         if let Some(hook) = self.before_dirty_hook.lock().take() {
@@ -1188,8 +1778,8 @@ impl CommitLog {
         let mark_dirty_start = Instant::now();
         segment.mark_table_dirty(table_id, position);
         observe_duration(
-            &COMMITLOG_APPEND_MARK_DIRTY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_MARK_DIRTY_MICROS_MAX,
+            &COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL,
+            &COMMITLOG_APPEND_MARK_DIRTY_NANOS_MAX,
             mark_dirty_start.elapsed(),
         );
         // Rotation drains this fence before publishing a closed segment to GC.
@@ -1201,8 +1791,8 @@ impl CommitLog {
             self.sync_strategy
                 .on_write(&segment, offset, total_size as u64, AckPolicy::Durable);
         observe_duration(
-            &COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_TOTAL,
-            &COMMITLOG_APPEND_SYNC_NOTIFY_MICROS_MAX,
+            &COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_TOTAL,
+            &COMMITLOG_APPEND_SYNC_NOTIFY_NANOS_MAX,
             sync_notify_start.elapsed(),
         );
         synced?;
@@ -1217,7 +1807,7 @@ impl CommitLog {
             mutation_id,
         );
 
-        Ok(position)
+        Ok(Some(position))
     }
 
     /// Discards commit log data for a table up to the given position.
@@ -1464,12 +2054,17 @@ impl CommitLog {
     pub fn force_rotate(&self) -> ferrosa_common::Result<()> {
         let _rotation = self.rotation.lock();
         let new_id = self.next_segment_id.fetch_add(1, Ordering::AcqRel);
-        let new_segment = Arc::new(Segment::with_sync_mode(
+        let new_segment = Segment::with_format(
             new_id,
             self.config.segment_size,
             &self.config.log_dir,
             self.config.batch.sync_mode,
-        ));
+            self.config.batch.format,
+        )
+        .with_fence(Arc::clone(&self.v2_fence));
+        #[cfg(any(test, feature = "test-support"))]
+        let new_segment = new_segment.with_sync_faults(Arc::clone(&self.sync_faults));
+        let new_segment = Arc::new(new_segment);
 
         // Swap the new segment in and get the old one.
         let old_segment = self.active.swap(new_segment);
@@ -1620,6 +2215,12 @@ impl CommitLog {
         self.active.load().with_flush_held_for_test(hold);
     }
 
+    /// Sync delay and failure injection for every segment of this log.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sync_faults_for_test(&self) -> Arc<SyncFaults> {
+        Arc::clone(&self.sync_faults)
+    }
+
     /// How far the active segment must be durable to cover every entry
     /// appended before this call.
     pub fn sync_target(&self) -> SyncTarget {
@@ -1639,6 +2240,8 @@ impl CommitLog {
         if segment.is_durable_through(offset) {
             return Ok(());
         }
+        // Not yet durable, and the log can no longer seal sections.
+        self.v2_fence.check()?;
         // A forced sync is accounted like the thread's own fsync: a completed
         // one clears the stall clock and a failed one leaves it running. The
         // flush can still find the target durable once it holds the lock, but
@@ -1724,6 +2327,15 @@ impl CommitLog {
     }
 }
 
+/// Whether an append may rotate the active segment when the entry does not fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentRotation {
+    /// Rotate and retry: may create a file and write and fsync the old segment.
+    Allowed,
+    /// Report the full segment to the caller instead.
+    Refused,
+}
+
 /// A point in one segment that a caller needs durable: everything allocated
 /// below `offset` when [`CommitLog::sync_target`] was taken.
 pub struct SyncTarget {
@@ -1737,6 +2349,23 @@ fn parse_segment_id(filename: &str) -> Option<u64> {
     let id_str = name.strip_suffix(".log")?;
     id_str.parse().ok()
 }
+
+// Declared down here, not with the other modules: a `#[cfg(test)]` above
+// `write_prometheus` hides it from `prometheus_renderer_does_not_format_per_line`.
+#[cfg(test)]
+mod contention_counters_tests;
+#[cfg(test)]
+mod entry_size_tests;
+#[cfg(test)]
+mod v2_append_stage_tests;
+#[cfg(test)]
+mod v2_integration_tests;
+#[cfg(test)]
+mod v2_reader_bound_tests;
+#[cfg(test)]
+mod v2_replay_dedup_tests;
+#[cfg(test)]
+mod v2_structured_id_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1834,6 +2463,36 @@ mod tests {
         "# HELP ferrosa_commitlog_appends_total Total commit-log appends.",
         "# TYPE ferrosa_commitlog_appends_total counter",
         "ferrosa_commitlog_appends_total",
+        "# HELP ferrosa_commitlog_quarantined_sections_total Damaged commit-log v2 runs copied to a quarantine file on replay and not applied.",
+        "# TYPE ferrosa_commitlog_quarantined_sections_total counter",
+        "ferrosa_commitlog_quarantined_sections_total",
+        "# HELP ferrosa_commitlog_quarantined_bytes_total Bytes in the quarantined commit-log v2 runs.",
+        "# TYPE ferrosa_commitlog_quarantined_bytes_total counter",
+        "ferrosa_commitlog_quarantined_bytes_total",
+        "# HELP ferrosa_commitlog_v2_incomplete_tails_total Commit-log v2 segments that ended in a torn, never-acknowledged frame.",
+        "# TYPE ferrosa_commitlog_v2_incomplete_tails_total counter",
+        "ferrosa_commitlog_v2_incomplete_tails_total",
+        "# HELP ferrosa_commitlog_v2_slot_exhausted_total Commit-log v2 allocations refused because the segment ran out of entry slots first.",
+        "# TYPE ferrosa_commitlog_v2_slot_exhausted_total counter",
+        "ferrosa_commitlog_v2_slot_exhausted_total",
+        "# HELP ferrosa_commitlog_v2_registry_full_total Commit-log v2 allocations refused because the segment trailer could not list another table.",
+        "# TYPE ferrosa_commitlog_v2_registry_full_total counter",
+        "ferrosa_commitlog_v2_registry_full_total",
+        "# HELP ferrosa_commitlog_v2_id_inline_fallback_total Commit-log v2 structured mutation ids stored whole because the segment could not list another id prefix.",
+        "# TYPE ferrosa_commitlog_v2_id_inline_fallback_total counter",
+        "ferrosa_commitlog_v2_id_inline_fallback_total",
+        "# HELP ferrosa_commitlog_append_cas_retries_total Commit-log allocation CASes lost to another writer or a section close (both formats).",
+        "# TYPE ferrosa_commitlog_append_cas_retries_total counter",
+        "ferrosa_commitlog_append_cas_retries_total",
+        "# HELP ferrosa_commitlog_v2_inline_section_closes_total Commit-log v2 sections closed by a writer whose entry did not fit (a flush on the append path).",
+        "# TYPE ferrosa_commitlog_v2_inline_section_closes_total counter",
+        "ferrosa_commitlog_v2_inline_section_closes_total",
+        "# HELP ferrosa_commitlog_v2_slot_waits_total Commit-log v2 slots a section close found unpublished and waited for.",
+        "# TYPE ferrosa_commitlog_v2_slot_waits_total counter",
+        "ferrosa_commitlog_v2_slot_waits_total",
+        "# HELP ferrosa_commitlog_v2_section_seal_failures_total Commit-log v2 sections that could not be sealed (a writer missed the slot deadline or died); each fences the commit log.",
+        "# TYPE ferrosa_commitlog_v2_section_seal_failures_total counter",
+        "ferrosa_commitlog_v2_section_seal_failures_total",
         "# HELP ferrosa_commitlog_replay_set_aside_mutations_total Mutations set aside on disk at startup because no schema was available to replay them.",
         "# TYPE ferrosa_commitlog_replay_set_aside_mutations_total counter",
         "ferrosa_commitlog_replay_set_aside_mutations_total",
@@ -1927,6 +2586,9 @@ mod tests {
         "# HELP ferrosa_commitlog_sync_parent_dir_seconds_max Maximum wall time spent syncing a commit-log parent directory.",
         "# TYPE ferrosa_commitlog_sync_parent_dir_seconds_max gauge",
         "ferrosa_commitlog_sync_parent_dir_seconds_max",
+        "# HELP ferrosa_commitlog_failed_sync_ranges_total Commit-log sync ranges whose write or sync failed; each also failed every later unpublished range, and the bytes are rewritten by the next flush.",
+        "# TYPE ferrosa_commitlog_failed_sync_ranges_total counter",
+        "ferrosa_commitlog_failed_sync_ranges_total",
         "# HELP ferrosa_commitlog_periodic_idle_flushes_skipped_total Periodic commit-log timer ticks skipped because no writes were pending.",
         "# TYPE ferrosa_commitlog_periodic_idle_flushes_skipped_total counter",
         "ferrosa_commitlog_periodic_idle_flushes_skipped_total",
@@ -2827,8 +3489,9 @@ mod tests {
         // The client-write gate is unchanged: an ordinary append is refused.
         assert!(
             matches!(
-                cl.append(&mutation_for_table("ks", "client")),
-                Err(ferrosa_common::Error::CommitLogNotDurable { .. })
+                cl.append(&mutation_for_table("ks", "client"))
+                    .map_err(ferrosa_common::Error::into_kind),
+                Err(ferrosa_common::ErrorKind::CommitLogNotDurable { .. })
             ),
             "an acknowledged write must still be refused while the sync thread is dead"
         );
@@ -3412,6 +4075,215 @@ mod tests {
         cl.shutdown().unwrap();
     }
 
+    /// A durable write waits for ONE device sync, not for the in-flight sync
+    /// of someone else's bytes and then its own.
+    ///
+    /// Measured 2026-12-10: a pair write spent 30-450 ms queued on the
+    /// segment's flush lock behind another writer's sync before paying its own
+    /// 25-134 ms sync, so a slow disk doubled every acknowledgment.
+    ///
+    /// Stated as an ordering, not a latency (t_53fa3ed4: a 300 ms wall-clock
+    /// bound failed on a loaded machine). The background writer's device
+    /// sync is held open, and the probe's own device sync must START while it
+    /// is held. A probe queued behind the in-flight sync could not start its
+    /// own until the release, so the overlap is what keeps an acknowledgment
+    /// at one sync rather than two in series. The probe is acknowledged only
+    /// after the release: acknowledgment follows claim order, so an earlier
+    /// range is durable first. The timeout only detects a deadlock.
+    #[test]
+    fn a_durable_write_does_not_queue_behind_an_in_flight_sync() {
+        const DEADLOCK: Duration = Duration::from_secs(20);
+        let dir = tempfile::tempdir().unwrap();
+        let config = CommitLogConfig {
+            segment_size: 1024 * 1024,
+            ..CommitLogConfig::test_config(dir.path())
+        };
+        let cl = Arc::new(CommitLog::new(config).unwrap());
+        let faults = cl.sync_faults_for_test();
+        let hold = faults.hold_next();
+        // Releases the held sync however the test ends, so no thread is left
+        // blocked in it.
+        struct Release(Arc<segment::SyncHold>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let release = Release(Arc::clone(&hold));
+
+        let background = {
+            let cl = Arc::clone(&cl);
+            std::thread::spawn(move || {
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                cl.force_sync()
+            })
+        };
+        assert!(
+            hold.wait_entered(DEADLOCK),
+            "the background writer's sync never started"
+        );
+
+        assert_eq!(faults.wait_syncs_entered(1, DEADLOCK), 1);
+
+        let probe = {
+            let cl = Arc::clone(&cl);
+            std::thread::spawn(move || {
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                cl.force_sync_through(cl.sync_target())
+            })
+        };
+        let entered = faults.wait_syncs_entered(2, DEADLOCK);
+        assert!(
+            !background.is_finished(),
+            "the held background sync finished before its release"
+        );
+        assert_eq!(
+            entered, 2,
+            "the probe's device sync did not start while another writer's sync was in \
+             flight: it queued behind that sync instead of overlapping it"
+        );
+        drop(release);
+        background.join().unwrap().unwrap();
+        probe.join().unwrap().unwrap();
+        cl.shutdown().unwrap();
+    }
+
+    /// Spawn `f` and give it time to claim its flush range (or reach its wait).
+    fn spawn_and_settle<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        let handle = std::thread::spawn(f);
+        std::thread::sleep(Duration::from_millis(60));
+        handle
+    }
+
+    /// Overlapping flushes finish out of order, but no write is acknowledged
+    /// until every byte below its entry has been synced.
+    ///
+    /// The first flush's sync takes 400 ms and the second's none, so the
+    /// second range is on disk first. Its writer must still wait for the
+    /// first: acknowledging it would claim the earlier bytes durable. The
+    /// check is against the ranges the sync hook saw complete, not timing.
+    #[test]
+    fn no_write_is_acknowledged_before_its_bytes_are_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CommitLogConfig {
+            segment_size: 1024 * 1024,
+            ..CommitLogConfig::test_config(dir.path())
+        };
+        let cl = Arc::new(CommitLog::new(config).unwrap());
+        let faults = cl.sync_faults_for_test();
+        let segment_id = cl.active.load().id;
+        faults.push(SyncFault {
+            delay: Duration::from_millis(400),
+            fail: false,
+        });
+        faults.push(SyncFault::default());
+
+        // The write's own bytes end at its position plus its entry size. The
+        // sync target can lie up to SYNC_MARKER_SIZE further, in the next
+        // section's reserved head slot when another flush closed a section
+        // after this append; that slot holds no entry, so it is not part of
+        // what the acknowledgement promises (see `Segment::is_durable_through`).
+        let write = |cl: Arc<CommitLog>, faults: Arc<SyncFaults>| {
+            move || {
+                let mutation = simple_mutation();
+                let position = cl.append_for_explicit_sync(&mutation).unwrap();
+                assert_eq!(position.segment_id, segment_id, "no rotation in this test");
+                let entry_end = position.offset + Segment::entry_total_size(&mutation) as u64;
+                cl.force_sync_through(cl.sync_target()).unwrap();
+                (entry_end, faults.synced_prefix(segment_id))
+            }
+        };
+        let slow = spawn_and_settle(write(Arc::clone(&cl), Arc::clone(&faults)));
+        let fast = spawn_and_settle(write(Arc::clone(&cl), Arc::clone(&faults)));
+        // More writers racing both, each checked the same way.
+        let racers: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(write(Arc::clone(&cl), Arc::clone(&faults))))
+            .collect();
+        for (offset, synced) in [slow.join().unwrap(), fast.join().unwrap()]
+            .into_iter()
+            .chain(racers.into_iter().map(|r| r.join().unwrap()))
+        {
+            assert!(
+                synced >= offset,
+                "a write ending at {offset} was acknowledged with only {synced} bytes synced"
+            );
+        }
+        cl.shutdown().unwrap();
+    }
+
+    /// A failed sync fails its own range, every unpublished range claimed
+    /// after it, and every writer waiting on any of them; nothing becomes
+    /// durable, and the next flush rewrites the bytes.
+    #[test]
+    fn a_failed_sync_fails_every_writer_it_covered_or_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CommitLogConfig {
+            segment_size: 1024 * 1024,
+            ..CommitLogConfig::test_config(dir.path())
+        };
+        let cl = Arc::new(CommitLog::new(config).unwrap());
+        let faults = cl.sync_faults_for_test();
+        let segment = cl.active.load_full();
+        faults.push(SyncFault {
+            delay: Duration::from_millis(400),
+            fail: true,
+        });
+        faults.push(SyncFault::default());
+
+        // Writer A claims the first range; its sync will fail.
+        let a = spawn_and_settle({
+            let cl = Arc::clone(&cl);
+            move || {
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                cl.force_sync()
+            }
+        });
+        // Writer C appends now and asks for durability only after writer B
+        // has claimed a range covering C's entry: C must join B, not sync.
+        cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+        let c_target = cl.sync_target();
+        let b = spawn_and_settle({
+            let cl = Arc::clone(&cl);
+            move || {
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                cl.force_sync()
+            }
+        });
+        let c = cl.force_sync_through(c_target);
+
+        let a = a.join().unwrap();
+        let b = b.join().unwrap();
+        assert!(a.is_err(), "the writer whose sync failed was acknowledged");
+        assert!(
+            b.is_err(),
+            "a writer whose own sync succeeded after a failed earlier range was acknowledged"
+        );
+        assert!(
+            c.is_err(),
+            "a writer that joined an unpublished range behind a failed sync was acknowledged"
+        );
+        assert_eq!(
+            segment.durable_watermark(),
+            0,
+            "a failed sync must not publish anything"
+        );
+
+        cl.force_sync()
+            .expect("the next flush rewrites the failed bytes");
+        let replayed = SegmentReader::open(segment.path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(
+            replayed.len(),
+            3,
+            "every entry must be durable after the retry"
+        );
+        cl.shutdown().unwrap();
+    }
+
     /// No byte a flush made durable is ever written again.
     ///
     /// After flush N the file holds `[0, watermark_N)`. Flush N+1 may only
@@ -3671,8 +4543,8 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        match append("while_dead", &mut acked) {
-            Err(ferrosa_common::Error::CommitLogNotDurable { reason }) => {
+        match append("while_dead", &mut acked).map_err(ferrosa_common::Error::into_kind) {
+            Err(ferrosa_common::ErrorKind::CommitLogNotDurable { reason }) => {
                 assert!(reason.contains("sync thread died"), "{reason}")
             }
             other => panic!("a dead sync thread must refuse the write, got {other:?}"),
@@ -3995,8 +4867,9 @@ mod tests {
         age_one_write_past_the_deadline(&cl);
         assert!(
             matches!(
-                cl.append(&simple_mutation()),
-                Err(ferrosa_common::Error::CommitLogNotDurable { .. })
+                cl.append(&simple_mutation())
+                    .map_err(ferrosa_common::Error::into_kind),
+                Err(ferrosa_common::ErrorKind::CommitLogNotDurable { .. })
             ),
             "the premise: a stalled log refuses"
         );

@@ -56,6 +56,36 @@ class NightlyFuzzWorkflowTest(unittest.TestCase):
             "nightly fuzz must keep ferrosa-loadgen proptest coverage active",
         )
 
+    def test_fuzz_job_reclaims_runner_disk_before_the_all_features_build(self):
+        # This job builds the whole workspace with --all-features in debug;
+        # ci.yml records that build as ">30GB of target artifacts", and a
+        # GitHub-hosted runner starts with ~14GB free. Without a reclaim step
+        # the runner itself dies mid-job writing its own diag log —
+        # "System.IO.IOException: No space left on device :
+        # /home/runner/actions-runner/cached/<v>/_diag/Worker_<ts>-utc.log" —
+        # which is how nightly runs 47601412109, 47975928763, 48218248255 and
+        # 48461658564 all failed, ~14 minutes in, with no failed step recorded.
+        # ci.yml, nightly-slow-tests.yml, elle-strict-serializable-nightly.yml
+        # and jepsen-multi-dc-nightly.yml all reclaim; this job must too, and
+        # must do it before the build that fills the disk.
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(
+            "name: Free disk space",
+            workflow,
+            "nightly fuzz must reclaim runner disk before the --all-features build",
+        )
+        self.assertIn(
+            "/opt/hostedtoolcache",
+            workflow,
+            "the reclaim must include the tool cache; dotnet/android/ghc alone "
+            "still left runners at ENOSPC (see ci.yml 'Free disk space')",
+        )
+        self.assertLess(
+            workflow.index("name: Free disk space"),
+            workflow.index("name: Build AssemblyScript UDF toolchain bundle"),
+            "the reclaim must run before the build, not after the disk is full",
+        )
+
     def test_pair_failover_keeps_replica_reads_and_requires_promotion_for_writes(self):
         smoke = DOCKER_SMOKE.read_text(encoding="utf-8")
         phase_two = smoke.split("# Phase 2: Kill primary, verify degraded behavior", 1)[1]

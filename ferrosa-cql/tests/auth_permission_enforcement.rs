@@ -121,8 +121,8 @@ async fn keyspace_select_grant_is_honoured_on_the_table_in_and_denied_outside_it
         .await
         .expect("SELECT ON KEYSPACE a must permit reading a.t");
 
-    match run(&state, &granted, "SELECT * FROM b.t").await {
-        Err(CqlError::Unauthorized(msg)) => assert!(
+    match (run(&state, &granted, "SELECT * FROM b.t").await).map_err(CqlError::into_kind) {
+        Err(ferrosa_cql::error::CqlErrorKind::Unauthorized(msg)) => assert!(
             msg.contains("granted") && msg.contains("SELECT") && msg.contains("b.t"),
             "denial must name the role, the permission and the table; got {msg}"
         ),
@@ -151,8 +151,8 @@ async fn explain_requires_select_on_the_table_it_describes() {
     // ... and must not plan one against a table it cannot read. A missing
     // refusal here is the leak: the plan discloses table existence, key layout
     // and index choice.
-    match run(&state, &granted, "EXPLAIN SELECT * FROM b.t").await {
-        Err(CqlError::Unauthorized(msg)) => assert!(
+    match (run(&state, &granted, "EXPLAIN SELECT * FROM b.t").await).map_err(CqlError::into_kind) {
+        Err(ferrosa_cql::error::CqlErrorKind::Unauthorized(msg)) => assert!(
             msg.contains("granted") && msg.contains("SELECT") && msg.contains("b.t"),
             "EXPLAIN denial must name the role, the permission and the table; got {msg}"
         ),
@@ -232,15 +232,19 @@ async fn enforcing_mode_still_denies_and_keeps_the_warn_counter_at_zero() {
 
     assert!(
         matches!(
-            run(&state, &granted, "SELECT * FROM b.t").await,
-            Err(CqlError::Unauthorized(_))
+            run(&state, &granted, "SELECT * FROM b.t")
+                .await
+                .map_err(CqlError::into_kind),
+            Err(ferrosa_cql::error::CqlErrorKind::Unauthorized(_))
         ),
         "enforcement mode must deny"
     );
     assert!(
         matches!(
-            run(&state, &granted, "INSERT INTO b.t (k, v) VALUES (2, 2)").await,
-            Err(CqlError::Unauthorized(_))
+            run(&state, &granted, "INSERT INTO b.t (k, v) VALUES (2, 2)")
+                .await
+                .map_err(CqlError::into_kind),
+            Err(ferrosa_cql::error::CqlErrorKind::Unauthorized(_))
         ),
         "enforcement mode must deny"
     );
@@ -328,8 +332,8 @@ async fn warn_mode_logs_the_would_be_denial_and_flipping_it_off_refuses() {
     );
 
     state.schema.set_auth_warn_mode(false);
-    match run(&state, &granted, "SELECT * FROM b.t").await {
-        Err(CqlError::Unauthorized(msg)) => assert!(
+    match (run(&state, &granted, "SELECT * FROM b.t").await).map_err(CqlError::into_kind) {
+        Err(ferrosa_cql::error::CqlErrorKind::Unauthorized(msg)) => assert!(
             msg.contains("granted") && msg.contains("b.t"),
             "the refusal must name the role and the table; got {msg}"
         ),

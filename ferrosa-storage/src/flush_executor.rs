@@ -31,10 +31,15 @@ static POOL: OnceLock<std::result::Result<rayon::ThreadPool, String>> = OnceLock
 /// testable without mutating the process environment — `std::env::set_var` in
 /// one test races every other test that reads the same var (see the rust skill).
 ///
-/// A valid value in the configured range wins. Invalid values log an error and
-/// fall back to the capacity-aware host width.
+/// A valid value in the configured range wins; unset or blank takes the
+/// capacity-aware host width. A malformed or out-of-range value is an error
+/// naming `FERROSA_FLUSH_PARALLELISM`.
 #[cfg(test)]
-fn parse_parallelism_with(env_val: Option<String>, host_default: usize, cap: usize) -> usize {
+fn parse_parallelism_with(
+    env_val: Option<String>,
+    host_default: usize,
+    cap: usize,
+) -> Result<usize, String> {
     let value = env_val
         .map(Ok)
         .unwrap_or(Err(std::env::VarError::NotPresent));
@@ -45,7 +50,7 @@ fn parse_parallelism_value(
     value: Result<String, std::env::VarError>,
     host_default: usize,
     cap: usize,
-) -> usize {
+) -> Result<usize, String> {
     crate::runtime_tuning::parse_usize_env("FERROSA_FLUSH_PARALLELISM", value, host_default, 1, cap)
 }
 
@@ -56,11 +61,11 @@ pub(crate) fn default_parallelism() -> usize {
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(1, cap);
-    parse_parallelism_value(
+    ferrosa_common::tunable::or_die(parse_parallelism_value(
         std::env::var("FERROSA_FLUSH_PARALLELISM"),
         host_default,
         cap,
-    )
+    ))
 }
 
 fn build_pool(width: usize) -> std::result::Result<rayon::ThreadPool, String> {
@@ -144,8 +149,11 @@ mod tests {
 
     #[test]
     fn parse_parallelism_honors_valid_override() {
-        assert_eq!(parse_parallelism_with(Some("4".to_string()), 2, 64), 4);
-        assert_eq!(parse_parallelism_with(Some("  8 ".to_string()), 2, 64), 8);
+        assert_eq!(parse_parallelism_with(Some("4".to_string()), 2, 64), Ok(4));
+        assert_eq!(
+            parse_parallelism_with(Some("  8 ".to_string()), 2, 64),
+            Ok(8)
+        );
     }
 
     #[test]
@@ -159,41 +167,37 @@ mod tests {
                 1,
                 CONFIGURED_CEILING,
             ),
-            CONFIGURED_CEILING
+            Ok(CONFIGURED_CEILING)
         );
-        assert_eq!(
-            crate::runtime_tuning::parse_usize_env(
-                "FERROSA_MAX_FLUSH_PARALLELISM",
-                Ok("257".to_string()),
-                64,
-                1,
-                CONFIGURED_CEILING,
-            ),
-            64
-        );
+        let err = crate::runtime_tuning::parse_usize_env(
+            "FERROSA_MAX_FLUSH_PARALLELISM",
+            Ok("257".to_string()),
+            64,
+            1,
+            CONFIGURED_CEILING,
+        )
+        .unwrap_err();
+        assert!(err.contains("FERROSA_MAX_FLUSH_PARALLELISM"), "{err}");
         assert_eq!(
             parse_parallelism_with(Some("100".to_string()), 4, CONFIGURED_CEILING),
-            100
+            Ok(100)
         );
-        assert_eq!(
-            parse_parallelism_with(Some("1000".to_string()), 4, CONFIGURED_CEILING),
-            4
-        );
+        assert!(parse_parallelism_with(Some("1000".to_string()), 4, CONFIGURED_CEILING).is_err());
     }
 
     #[test]
-    fn unreadable_flush_parallelism_falls_back_to_host_default() {
+    fn unreadable_flush_parallelism_is_an_error() {
         let error = std::env::VarError::NotUnicode(std::ffi::OsString::from("unreadable"));
-        assert_eq!(parse_parallelism_value(Err(error), 4, 64), 4);
+        let err = parse_parallelism_value(Err(error), 4, 64).unwrap_err();
+        assert!(err.contains("FERROSA_FLUSH_PARALLELISM"), "{err}");
     }
 
     #[test]
-    fn parse_parallelism_falls_back_on_invalid_or_absent() {
-        // Missing, malformed, and sub-1 values fall back to host parallelism.
-        for v in [None, Some("garbage".to_string()), Some("0".to_string())] {
-            let w = parse_parallelism_with(v, 4, 64);
-            assert!(w >= 1, "fallback parallelism must be >= 1, got {w}");
-            assert!(w <= 64);
+    fn parse_parallelism_defaults_when_absent_and_refuses_invalid() {
+        assert_eq!(parse_parallelism_with(None, 4, 64), Ok(4));
+        for bad in ["garbage", "0", "-3"] {
+            let err = parse_parallelism_with(Some(bad.to_string()), 4, 64).unwrap_err();
+            assert!(err.contains("FERROSA_FLUSH_PARALLELISM"), "{bad}: {err}");
         }
     }
 

@@ -32,6 +32,9 @@
 //! Completeness (I6) and boundedness (I7) live in
 //! `sparql_scan_bound_invariants.rs` because they need the execution bound.
 
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
 // -----------------------------------------------------------------------------
 // HELD INVARIANT TESTS - four tests are deliberately ABSENT from this file.
 //
@@ -122,6 +125,8 @@ pub struct Fixture {
 fn fixture() -> Fixture {
     let dir = TempDir::new().unwrap();
     let storage = Arc::new(StorageEngine::new(storage_config(&dir), None).unwrap());
+    // These tests call the raw executor, bypassing engine query admission,
+    // which registers the request keyspace in production.
     storage
         .register_table(ferrosa_sparql::triple_store::rdf_triples_schema(KS))
         .unwrap();

@@ -38,14 +38,18 @@ pulling in the large `ferrosa-cql` crate.
 bytes; partition-key values → `build_decorated_key` (single bare; composite
 length-prefixed `[2-byte len][bytes][0x00]`); regular cells + clustering →
 `build_row` / `build_delete_row`. The result is a storage `Row` the engine
-persists. `ferrosa-cql` and `ferrosa-postgres` call the *same* functions, so a
+persists. Key construction copies nothing it does not have to: a fixed-width
+single key column is encoded on the stack into the key's one allocation, and
+`build_decorated_key_owned` moves an owned blob value's buffer into the key
+(t_7a1e2cc3). `ferrosa-cql` and `ferrosa-postgres` call the *same* functions, so a
 row written via Postgres decodes identically over CQL.
 
 **Read path** (storage → front-end): a storage `Partition` →
 `partition_to_rows_with_storage_mapping` → `Vec<Vec<Option<CqlValue>>>`,
 applying tombstone + TTL-expiry skipping and the storage-column-order →
 table-column-order mapping. Variants pair rows with raw clustering bytes (for
-paging cursors) or emit raw byte slices.
+paging cursors) or emit raw byte slices; the raw writers borrow the
+partition-key components from the key (`pk_components`) instead of copying them.
 
 ## Key invariants
 
@@ -62,7 +66,9 @@ paging cursors) or emit raw byte slices.
    row decomposition (`partition_to_rows*`, `visit_/consume_partition_rows_*`)
    propagates it as `RowDecodeError` (column, partition key, reason; the caller
    adds the table with `in_table`). Undecodable partition/clustering key
-   components fail the same way. There is no fallback to NULL.
+   components fail the same way. There is no fallback to NULL. The error's
+   fields are boxed so the per-row `Result` stays pointer-sized
+   (`row_decode_error_is_small`).
 5. **No dependency on `ferrosa-cql`.** Enforced structurally (it would create a
    cycle: `ferrosa-cql` → `ferrosa-row-bridge`).
 

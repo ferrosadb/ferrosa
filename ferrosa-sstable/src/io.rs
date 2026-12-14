@@ -1,5 +1,6 @@
-//! Last revised: 2026-12-04
-//! Last changed: Buffer small immutable indexes once and map larger indexes up to a configurable half-memory default.
+//! Last revised: 2026-12-14
+//! Last changed: A mapped index read is served to a resident-only read when the pages it spans
+//!   were locked resident by an earlier blocking read (`index_residency`); otherwise refused as before.
 //! Correctness: Positional reads share file ownership; eviction preserves active handles.
 //!
 //! Positional I/O traits and file-system implementations.
@@ -30,6 +31,7 @@ impl AppendSink for Vec<u8> {
     }
 }
 
+use ferrosa_common::read_scope::{self, ReadRefusal};
 use ferrosa_common::Result;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -133,6 +135,24 @@ pub trait ReadAt {
             )));
         }
         Ok(())
+    }
+}
+
+/// A generation's immutable logical extent survives local file rehydration.
+/// The backing reader still owns descriptor acquisition and remote identity.
+pub(crate) struct FixedLengthRead<'a, R> {
+    pub(crate) data: &'a R,
+    pub(crate) len: u64,
+}
+impl<R: ReadAt> ReadAt for FixedLengthRead<'_, R> {
+    fn read_at(&self, out: &mut [u8], offset: u64) -> Result<usize> {
+        self.data.read_at(out, offset)
+    }
+    fn read_exact_slice<'b>(&'b self, out: &'b mut [u8], offset: u64) -> Result<&'b [u8]> {
+        self.data.read_exact_slice(out, offset)
+    }
+    fn len(&self) -> Result<u64> {
+        Ok(self.len)
     }
 }
 
@@ -295,6 +315,7 @@ impl FdCache {
                 drop(previous);
             }
         }
+        ferrosa_common::read_scope::assert_may_block("fd cache open");
         let file = std::sync::Arc::new(std::fs::File::open(path)?);
         self.opens
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -361,8 +382,10 @@ enum FileReadAtInner {
     /// Operation-scoped descriptor ownership; never stored on an idle reader.
     Pinned(std::sync::Arc<std::fs::File>),
     BufferedIndex(std::sync::Arc<crate::index_memory::BufferedIndex>),
+    /// A demand-paged index mapping; pages a blocking read touched are locked
+    /// resident and then served to resident-only reads (`index_residency`).
     Mmap {
-        mmap: std::sync::Arc<memmap2::Mmap>,
+        mapped: std::sync::Arc<crate::index_residency::MappedIndex>,
         len: u64,
     },
     Empty,
@@ -447,6 +470,7 @@ fn snapshot_hooks<H: ?Sized>(registry: &RwLock<Vec<Arc<H>>>, name: &str) -> Vec<
 }
 
 fn try_read_file_range(path: &Path, offset: u64, buf: &mut [u8]) -> Result<Option<usize>> {
+    ferrosa_common::read_scope::assert_may_block("file read range hook");
     let hooks = snapshot_hooks(file_read_range_hooks(), "range");
     for hook in &hooks {
         if let Some(bytes) = hook(path, offset, buf.len())? {
@@ -459,6 +483,7 @@ fn try_read_file_range(path: &Path, offset: u64, buf: &mut [u8]) -> Result<Optio
 }
 
 fn try_file_len(path: &Path) -> Result<Option<u64>> {
+    ferrosa_common::read_scope::assert_may_block("file len hook");
     let hooks = snapshot_hooks(file_read_len_hooks(), "len");
     for hook in &hooks {
         if let Some(len) = hook(path)? {
@@ -469,6 +494,7 @@ fn try_file_len(path: &Path) -> Result<Option<u64>> {
 }
 
 fn try_rehydrate_file(path: &Path) -> Result<bool> {
+    ferrosa_common::read_scope::assert_may_block("file rehydration hook");
     let hooks = snapshot_hooks(file_read_rehydration_hooks(), "rehydration");
     for hook in &hooks {
         if hook(path)? {
@@ -495,7 +521,7 @@ pub fn remote_file_len(path: impl AsRef<Path>) -> Result<Option<u64>> {
 }
 
 fn is_not_found(err: &ferrosa_common::Error) -> bool {
-    matches!(err, ferrosa_common::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+    matches!(err.kind(), ferrosa_common::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn global_fd_cache() -> std::sync::Arc<FdCache> {
@@ -539,26 +565,86 @@ pub const INDEX_BUFFER_MAX_BYTES_ENV: &str = "FERROSA_SSTABLE_INDEX_BUFFER_MAX_B
 
 /// The resolved index-mapping ceiling, read at open time so an operator can
 /// retune it without a rebuild.
-fn index_mmap_max_bytes() -> u64 {
+///
+/// A malformed value is an error naming the variable, not the default: a typo
+/// must not leave an index ceiling the operator believes they changed.
+fn index_mmap_max_bytes() -> Result<u64> {
+    let raw = ferrosa_common::tunable::env_text(INDEX_MMAP_MAX_BYTES_ENV)
+        .map_err(ferrosa_common::Error::InvalidData)?;
     index_mmap_limit_from_value(
-        std::env::var(INDEX_MMAP_MAX_BYTES_ENV).ok().as_deref(),
+        raw.as_deref(),
         crate::index_memory::effective_memory_bytes(),
+    )
+    .map_err(ferrosa_common::Error::InvalidData)
+}
+
+fn index_mmap_limit_from_value(
+    value: Option<&str>,
+    effective_memory_bytes: u64,
+) -> std::result::Result<u64, String> {
+    ferrosa_common::tunable::resolve_num_in(
+        INDEX_MMAP_MAX_BYTES_ENV,
+        value,
+        effective_memory_bytes / 2,
+        0,
+        u64::MAX,
     )
 }
 
-fn index_mmap_limit_from_value(value: Option<&str>, effective_memory_bytes: u64) -> u64 {
-    value
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(effective_memory_bytes / 2)
+fn index_buffer_limit_from_value(value: Option<&str>) -> std::result::Result<u64, String> {
+    ferrosa_common::tunable::resolve_num_in(
+        INDEX_BUFFER_MAX_BYTES_ENV,
+        value,
+        DEFAULT_INDEX_BUFFER_MAX_BYTES,
+        0,
+        u64::MAX,
+    )
 }
+
+/// Check the index ceilings, the shared index budget and the page-lock switch
+/// in the environment. Called once at startup so a typo is a clean error
+/// rather than a failed index open.
+///
+/// # Errors
+/// A variable is set but malformed; the message names it.
+pub fn validate_index_env() -> std::result::Result<(), String> {
+    let mmap = ferrosa_common::tunable::env_text(INDEX_MMAP_MAX_BYTES_ENV)?;
+    index_mmap_limit_from_value(
+        mmap.as_deref(),
+        crate::index_memory::effective_memory_bytes(),
+    )?;
+    let buffer = ferrosa_common::tunable::env_text(INDEX_BUFFER_MAX_BYTES_ENV)?;
+    index_buffer_limit_from_value(buffer.as_deref())?;
+    crate::index_memory::buffer_budget_from_env()?;
+    crate::index_residency::lock_resident_from_env()?;
+    crate::index_residency::drain_timeout_from_env()?;
+    Ok(())
+}
+
+mod compaction_scan;
 
 /// Whether `path` names an index component this crate maps when it is small
 /// enough. The length test is applied by the caller, which knows the file size.
+///
+/// Staged names count too. Flush and compaction open the reader they go on to
+/// publish while its components are still named `{component}.{pid}.tmp`, and
+/// keep that reader after the rename ([`FileReadAt::after_rename`]); treating
+/// the staged index as an ordinary file left every lookup through the
+/// published reader doing positional file reads.
 fn is_index_component(path: &std::path::Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
+        .map(staged_component_base)
         .map(|name| name.ends_with("-Partitions.db") || name.ends_with("-Rows.db"))
         .unwrap_or(false)
+}
+
+/// `{component}.{pid}.tmp` -> `{component}`; any other name is returned as is.
+fn staged_component_base(name: &str) -> &str {
+    name.strip_suffix(".tmp")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .filter(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name, |(base, _)| base)
 }
 
 /// Load one bounded immutable component, retaining its byte reservation with
@@ -602,25 +688,47 @@ impl FileReadAt {
             return Self::open_with_cache(path, global_fd_cache());
         }
 
-        Self::open_index_with_max_bytes(&path, index_mmap_max_bytes())
+        Self::open_index_with_max_bytes(&path, index_mmap_max_bytes()?)
     }
 
     /// Open an immutable index for recovery or integrity validation without
     /// copying the entire component into a heap buffer. Mapping still honors
     /// the configured limit and falls back to bounded positional reads.
     pub fn open_index_for_validation(path: &Path) -> Result<Self> {
-        Self::open_index_with_policy(path, index_mmap_max_bytes(), 0)
+        Self::open_index_with_policy(path, index_mmap_max_bytes()?, 0)
     }
 
     fn open_index_with_max_bytes(path: &Path, max_bytes: u64) -> Result<Self> {
-        let buffer_max_bytes = std::env::var(INDEX_BUFFER_MAX_BYTES_ENV)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(DEFAULT_INDEX_BUFFER_MAX_BYTES);
+        let raw = ferrosa_common::tunable::env_text(INDEX_BUFFER_MAX_BYTES_ENV)
+            .map_err(ferrosa_common::Error::InvalidData)?;
+        let buffer_max_bytes = index_buffer_limit_from_value(raw.as_deref())
+            .map_err(ferrosa_common::Error::InvalidData)?;
         Self::open_index_with_policy(path, max_bytes, buffer_max_bytes)
     }
 
     fn open_index_with_policy(path: &Path, max_bytes: u64, buffer_max_bytes: u64) -> Result<Self> {
+        let locking = crate::index_residency::PageLocking::from_env()
+            .map_err(ferrosa_common::Error::InvalidData)?;
+        Self::open_index_with_locking(path, max_bytes, buffer_max_bytes, locking)
+    }
+
+    /// The mapped index behind this reader, if it is one.
+    #[cfg(test)]
+    pub(crate) fn mapped_index(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::index_residency::MappedIndex>> {
+        match &self.inner {
+            FileReadAtInner::Mmap { mapped, .. } => Some(mapped),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn open_index_with_locking(
+        path: &Path,
+        max_bytes: u64,
+        buffer_max_bytes: u64,
+        locking: crate::index_residency::PageLocking,
+    ) -> Result<Self> {
         let mut file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && try_rehydrate_file(path)? => {
@@ -660,7 +768,7 @@ impl FileReadAt {
         };
         Ok(Self {
             inner: FileReadAtInner::Mmap {
-                mmap: std::sync::Arc::new(mmap),
+                mapped: crate::index_residency::MappedIndex::open(mmap, locking),
                 len,
             },
         })
@@ -687,6 +795,18 @@ impl FileReadAt {
 }
 
 impl FileReadAt {
+    /// Retarget path bookkeeping after the owner renames this exact sealed file.
+    /// Memory-backed indexes already retain their bytes; no component is reloaded.
+    pub fn after_rename(mut self, from: &Path, to: &Path) -> Self {
+        if let FileReadAtInner::CachedFd { path, cache } = &mut self.inner {
+            if path == from {
+                cache.invalidate(path);
+                *path = to.to_path_buf();
+            }
+        }
+        self
+    }
+
     /// Open a component whose local copy is known to be evicted, for ranged
     /// read-through.
     ///
@@ -720,6 +840,16 @@ impl FileReadAt {
         }
     }
 
+    /// Bytes a scan reader ([`Self::open_scan`]) has fetched from its file, by
+    /// cause; `None` for every other kind of reader.
+    pub fn scan_read_stats(&self) -> Option<crate::scan::ScanReadStats> {
+        #[cfg(unix)]
+        if let FileReadAtInner::Scan(reader) = &self.inner {
+            return Some(reader.read_stats());
+        }
+        None
+    }
+
     /// Open `path` for a one-pass sequential scan (compaction input): reads bypass
     /// the OS page cache ([`crate::direct::DirectReadFile`]) and the next
     /// `window`-byte span is fetched in the background while the current one is
@@ -747,6 +877,7 @@ impl Drop for FileReadAt {
 
 /// Use the standard positional-read primitive once descriptor ownership is resolved.
 fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> Result<usize> {
+    ferrosa_common::read_scope::assert_may_block("positional file read");
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -763,10 +894,15 @@ fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> Result<usi
 
 impl ReadAt for FileReadAt {
     fn read_exact_slice<'a>(&'a self, scratch: &'a mut [u8], offset: u64) -> Result<&'a [u8]> {
-        let memory = match &self.inner {
-            FileReadAtInner::Mmap { mmap, .. } => Some(mmap.as_ref().as_ref()),
-            FileReadAtInner::BufferedIndex(index) => Some(index.bytes.as_slice()),
-            _ => None,
+        let (memory, mapped) = match &self.inner {
+            FileReadAtInner::Mmap { mapped, .. } => {
+                // A demand-paged mapping can fault to the device unless the
+                // pages this read spans are locked resident.
+                mapped.admit(offset, scratch.len())?;
+                (Some(mapped.mmap.as_ref()), Some(mapped))
+            }
+            FileReadAtInner::BufferedIndex(index) => (Some(index.bytes.as_slice()), None),
+            _ => (None, None),
         };
         if let Some(memory) = memory {
             if scratch.is_empty() {
@@ -786,6 +922,9 @@ impl ReadAt for FileReadAt {
                     ),
                 )));
             }
+            if let Some(mapped) = mapped {
+                mapped.touched(offset, scratch.len());
+            }
             return Ok(&available[..scratch.len()]);
         }
         self.read_exact_at(scratch, offset)?;
@@ -794,6 +933,11 @@ impl ReadAt for FileReadAt {
 
     fn with_read_session<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         if let FileReadAtInner::CachedFd { path, cache } = &self.inner {
+            // A resident-only read must not open a descriptor it may never
+            // use; if it does reach the file, `read_at` refuses.
+            if read_scope::active() {
+                return read(self);
+            }
             match cache.get_or_open(path) {
                 Ok(file) => {
                     return read(&Self {
@@ -818,7 +962,10 @@ impl ReadAt for FileReadAt {
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         match &self.inner {
-            FileReadAtInner::Pinned(file) => read_file_at(file, buf, offset),
+            FileReadAtInner::Pinned(file) => {
+                read_scope::gate(ReadRefusal::FileIo)?;
+                read_file_at(file, buf, offset)
+            }
             FileReadAtInner::BufferedIndex(index) => {
                 let available = usize::try_from(offset)
                     .ok()
@@ -828,19 +975,28 @@ impl ReadAt for FileReadAt {
                 buf[..count].copy_from_slice(&available[..count]);
                 Ok(count)
             }
-            FileReadAtInner::Mmap { mmap, len, .. } => {
+            FileReadAtInner::Mmap { mapped, len, .. } => {
                 if buf.is_empty() || offset >= *len {
                     return Ok(0);
                 }
-                let offset = offset as usize;
-                let n = buf.len().min(mmap.len().saturating_sub(offset));
-                buf[..n].copy_from_slice(&mmap[offset..offset + n]);
+                let mmap = &mapped.mmap;
+                let start = offset as usize;
+                let n = buf.len().min(mmap.len().saturating_sub(start));
+                // A demand-paged mapping can fault to the device unless the
+                // pages this read spans are locked resident.
+                mapped.admit(offset, n)?;
+                buf[..n].copy_from_slice(&mmap[start..start + n]);
+                mapped.touched(offset, n);
                 Ok(n)
             }
             FileReadAtInner::Empty => Ok(0),
             #[cfg(unix)]
-            FileReadAtInner::Scan(reader) => reader.read_at(buf, offset),
+            FileReadAtInner::Scan(reader) => {
+                read_scope::gate(ReadRefusal::FileIo)?;
+                reader.read_at(buf, offset)
+            }
             FileReadAtInner::CachedFd { path, cache } => {
+                read_scope::gate(ReadRefusal::FileIo)?;
                 let file = match cache.get_or_open(path) {
                     Ok(file) => file,
                     Err(e) if is_not_found(&e) => {
@@ -863,27 +1019,36 @@ impl ReadAt for FileReadAt {
 
     fn len(&self) -> Result<u64> {
         match &self.inner {
-            FileReadAtInner::Pinned(file) => Ok(file.metadata()?.len()),
+            FileReadAtInner::Pinned(file) => {
+                read_scope::gate(ReadRefusal::FileIo)?;
+                Ok(file.metadata()?.len())
+            }
             FileReadAtInner::BufferedIndex(index) => Ok(index.bytes.len() as u64),
             FileReadAtInner::Mmap { len, .. } => Ok(*len),
             FileReadAtInner::Empty => Ok(0),
             #[cfg(unix)]
-            FileReadAtInner::Scan(reader) => reader.len(),
-            FileReadAtInner::CachedFd { path, cache } => match std::fs::metadata(path) {
-                Ok(metadata) => Ok(metadata.len()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(len) = try_file_len(path)? {
-                        return Ok(len);
+            FileReadAtInner::Scan(reader) => {
+                read_scope::gate(ReadRefusal::FileIo)?;
+                reader.len()
+            }
+            FileReadAtInner::CachedFd { path, cache } => {
+                read_scope::gate(ReadRefusal::FileIo)?;
+                match std::fs::metadata(path) {
+                    Ok(metadata) => Ok(metadata.len()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if let Some(len) = try_file_len(path)? {
+                            return Ok(len);
+                        }
+                        if try_rehydrate_file(path)? {
+                            cache.invalidate(path);
+                            Ok(std::fs::metadata(path)?.len())
+                        } else {
+                            Err(e.into())
+                        }
                     }
-                    if try_rehydrate_file(path)? {
-                        cache.invalidate(path);
-                        Ok(std::fs::metadata(path)?.len())
-                    } else {
-                        Err(e.into())
-                    }
+                    Err(e) => Err(e.into()),
                 }
-                Err(e) => Err(e.into()),
-            },
+            }
         }
     }
 }
@@ -1106,10 +1271,10 @@ mod tests {
         let mut scratch = [0x55; 3];
         let bytes = reader.read_exact_slice(&mut scratch, 2).unwrap();
         assert_eq!(bytes, b"cde");
-        let FileReadAtInner::Mmap { mmap, .. } = &reader.inner else {
+        let FileReadAtInner::Mmap { mapped, .. } = &reader.inner else {
             panic!("expected mapped index")
         };
-        assert_eq!(bytes.as_ptr(), mmap[2..].as_ptr());
+        assert_eq!(bytes.as_ptr(), mapped.mmap[2..].as_ptr());
         assert_eq!(scratch, [0x55; 3]);
         assert!(reader.read_exact_slice(&mut scratch, 7).is_err());
     }
@@ -1295,6 +1460,362 @@ mod tests {
             FileReadAt::open(&rows).unwrap().inner,
             FileReadAtInner::BufferedIndex(_)
         ));
+    }
+
+    /// Flush and compaction open the reader they publish on the staged names
+    /// (`{gen}-Partitions.db.{pid}.tmp`) and keep it after the rename. Its
+    /// index must be held in memory like any other, or every lookup through
+    /// the published reader is a positional file read.
+    #[test]
+    fn staged_index_components_use_shared_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"index bytes").unwrap();
+            FileReadAt::open(&path).unwrap()
+        };
+
+        for name in ["7-Partitions.db.4242.tmp", "7-Rows.db.4242.tmp"] {
+            let reader = staged(name);
+            assert!(
+                matches!(reader.inner, FileReadAtInner::BufferedIndex(_)),
+                "{name} must be memory-backed"
+            );
+            // After promotion the bytes are still served, from memory.
+            let published = dir.path().join(name.trim_end_matches(".4242.tmp"));
+            std::fs::rename(dir.path().join(name), &published).unwrap();
+            let reader = reader.after_rename(&dir.path().join(name), &published);
+            let mut buf = [0u8; 5];
+            reader.read_exact_at(&mut buf, 0).unwrap();
+            assert_eq!(&buf, b"index");
+        }
+        // Not index components: staged data, and names that only resemble one.
+        for name in [
+            "7-Data.db.4242.tmp",
+            "7-Partitions.db.bak",
+            "7-Partitions.db.x1.tmp",
+            "7-Partitions.db..tmp",
+        ] {
+            assert!(
+                matches!(staged(name).inner, FileReadAtInner::CachedFd { .. }),
+                "{name} must stay file-backed"
+            );
+        }
+    }
+
+    /// A resident-only read is served by memory-backed components and stops
+    /// before any descriptor is opened or read on a file-backed one.
+    #[test]
+    fn resident_only_reads_refuse_file_backed_components() {
+        use ferrosa_common::read_scope::{resident_only, ReadBudget, ReadRefusal};
+
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("1-Partitions.db");
+        let data = dir.path().join("1-Data.db");
+        std::fs::write(&index, b"partitions").unwrap();
+        std::fs::write(&data, b"data bytes").unwrap();
+        let cache = Arc::new(FdCache::with_capacity(
+            std::num::NonZeroUsize::new(4).unwrap(),
+        ));
+        let buffered = FileReadAt::open(&index).unwrap();
+        let file_backed = FileReadAt::open_with_cache(&data, Arc::clone(&cache)).unwrap();
+        let mapped = FileReadAt::open_index_with_policy(&index, u64::MAX, 0).unwrap();
+        assert!(matches!(mapped.inner, FileReadAtInner::Mmap { .. }));
+
+        let (read, refused) = resident_only(ReadBudget::default(), || {
+            let mut buf = [0u8; 4];
+            buffered.with_read_session(|r| r.read_exact_at(&mut buf, 0))?;
+            Ok::<_, ferrosa_common::Error>(buf)
+        });
+        assert_eq!((&read.unwrap(), refused), (b"part", None));
+
+        let opens_before = cache.opens_observed();
+        for (reader, expected) in [
+            (&file_backed, ReadRefusal::FileIo),
+            (&mapped, ReadRefusal::IndexMapped),
+        ] {
+            let (read, refused) = resident_only(ReadBudget::default(), || {
+                let mut buf = [0u8; 4];
+                reader.with_read_session(|r| r.read_exact_at(&mut buf, 0))
+            });
+            assert!(read.is_err());
+            assert_eq!(refused, Some(expected));
+        }
+        let (len, refused) = resident_only(ReadBudget::default(), || file_backed.len());
+        assert!(len.is_err());
+        assert_eq!(refused, Some(ReadRefusal::FileIo));
+        assert_eq!(
+            cache.opens_observed(),
+            opens_before,
+            "a refused read opens no descriptor"
+        );
+
+        // Outside a scope the same readers read normally.
+        let mut buf = [0u8; 4];
+        file_backed.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"data");
+        mapped.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"part");
+    }
+
+    fn os_page_size() -> usize {
+        // SAFETY: sysconf has no preconditions.
+        usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap()
+    }
+
+    /// A patterned index component large enough to span several OS pages,
+    /// opened as a demand-paged mapping (the buffer limit is 0).
+    fn mapped_index(pages: usize) -> (tempfile::TempDir, FileReadAt, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1-Partitions.db");
+        let bytes: Vec<u8> = (0..pages * os_page_size())
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let reader = FileReadAt::open_index_with_policy(&path, u64::MAX, 0).unwrap();
+        assert!(matches!(reader.inner, FileReadAtInner::Mmap { .. }));
+        (dir, reader, bytes)
+    }
+
+    fn inline_read(
+        reader: &FileReadAt,
+        offset: u64,
+        len: usize,
+    ) -> (
+        Result<Vec<u8>>,
+        Option<ferrosa_common::read_scope::ReadRefusal>,
+    ) {
+        use ferrosa_common::read_scope::{resident_only, ReadBudget};
+        resident_only(ReadBudget::default(), || {
+            let mut buf = vec![0u8; len];
+            reader.read_exact_at(&mut buf, offset)?;
+            Ok(buf)
+        })
+    }
+
+    /// The lab profile's hop: a mapped index read refused inline on every
+    /// read although its pages were resident. Once a blocking read has
+    /// touched (and locked) a range, the same range is served inline, with
+    /// the same bytes.
+    #[test]
+    fn a_range_read_on_the_blocking_path_is_served_inline_afterwards() {
+        let page = os_page_size();
+        let (_dir, mapped, bytes) = mapped_index(4);
+        let offset = page as u64 + 16;
+        let mut blocking = vec![0u8; 4096];
+        mapped.read_exact_at(&mut blocking, offset).unwrap();
+        assert_eq!(blocking, bytes[page + 16..page + 16 + 4096]);
+
+        let (read, refused) = inline_read(&mapped, offset, 4096);
+        assert_eq!(refused, None, "a locked mapped range must be read inline");
+        assert_eq!(read.unwrap(), blocking);
+
+        // The borrowed-slice path takes the same gate.
+        let (slice, refused) = ferrosa_common::read_scope::resident_only(
+            ferrosa_common::read_scope::ReadBudget::default(),
+            || {
+                let mut scratch = vec![0u8; 4096];
+                mapped
+                    .read_exact_slice(&mut scratch, offset)
+                    .map(<[u8]>::to_vec)
+            },
+        );
+        assert_eq!(refused, None);
+        assert_eq!(slice.unwrap(), blocking);
+    }
+
+    /// Negative control: a range no blocking read touched is still refused,
+    /// and the refusal leaves it unread.
+    #[test]
+    fn a_range_never_read_on_the_blocking_path_is_still_refused() {
+        use ferrosa_common::read_scope::ReadRefusal;
+        let page = os_page_size() as u64;
+        let (_dir, mapped, _) = mapped_index(4);
+        let mut blocking = vec![0u8; 64];
+        mapped.read_exact_at(&mut blocking, 0).unwrap();
+
+        let (read, refused) = inline_read(&mapped, 2 * page, 64);
+        assert!(read.is_err());
+        assert_eq!(refused, Some(ReadRefusal::IndexMapped));
+    }
+
+    /// A range spanning a locked page and an unlocked one is refused: one
+    /// page that can fault is enough to block a runtime worker.
+    #[test]
+    fn a_range_spanning_a_locked_and_an_unlocked_page_is_refused() {
+        use ferrosa_common::read_scope::ReadRefusal;
+        let page = os_page_size() as u64;
+        let (_dir, mapped, bytes) = mapped_index(4);
+        let mut first = vec![0u8; 32];
+        mapped.read_exact_at(&mut first, page - 32).unwrap();
+        // The touched page alone is served inline...
+        let (read, refused) = inline_read(&mapped, page - 32, 32);
+        assert_eq!((read.unwrap(), refused), (first, None));
+        // ...but not a range that runs into the next page.
+        let (read, refused) = inline_read(&mapped, page - 32, 64);
+        assert!(read.is_err());
+        assert_eq!(refused, Some(ReadRefusal::IndexMapped));
+        // Once the blocking path has read across the boundary, it is inline.
+        let mut across = vec![0u8; 64];
+        mapped.read_exact_at(&mut across, page - 32).unwrap();
+        let (read, refused) = inline_read(&mapped, page - 32, 64);
+        assert_eq!((read.unwrap(), refused), (across.clone(), None));
+        assert_eq!(across, bytes[page as usize - 32..page as usize + 32]);
+    }
+
+    fn mapped_index_with(
+        pages: usize,
+        enabled: bool,
+        budget_bytes: u64,
+    ) -> (
+        tempfile::TempDir,
+        FileReadAt,
+        Arc<crate::index_memory::IndexBufferBudget>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("2-Partitions.db");
+        std::fs::write(&path, vec![9u8; pages * os_page_size()]).unwrap();
+        let budget = Arc::new(crate::index_memory::IndexBufferBudget::new(budget_bytes));
+        let locking = crate::index_residency::PageLocking {
+            enabled,
+            budget: Arc::clone(&budget),
+            drain_timeout: std::time::Duration::from_secs(5),
+        };
+        let reader = FileReadAt::open_index_with_locking(&path, u64::MAX, 0, locking).unwrap();
+        assert!(matches!(reader.inner, FileReadAtInner::Mmap { .. }));
+        (dir, reader, budget)
+    }
+
+    /// When the budget cannot hold the pages, nothing is locked or marked:
+    /// the read is refused inline as before, and the refusal is counted.
+    #[test]
+    fn a_page_lock_the_budget_refuses_leaves_the_range_refused_and_counted() {
+        use crate::index_residency::{page_lock_refused_total, PageLockRefusal};
+        use ferrosa_common::read_scope::ReadRefusal;
+        let page = os_page_size() as u64;
+        let (_dir, mapped, budget) = mapped_index_with(2, true, page - 1);
+        let before = page_lock_refused_total(PageLockRefusal::Budget);
+
+        let mut buf = vec![0u8; 16];
+        mapped.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(buf, vec![9u8; 16], "the blocking read itself is unaffected");
+
+        assert!(page_lock_refused_total(PageLockRefusal::Budget) > before);
+        assert_eq!(budget.used(), 0, "a refused lock holds no budget");
+        let (read, refused) = inline_read(&mapped, 0, 16);
+        assert!(read.is_err());
+        assert_eq!(refused, Some(ReadRefusal::IndexMapped));
+    }
+
+    /// With the switch off, pages are never locked, every inline read of the
+    /// mapping is refused as before, and the blocking reads are counted.
+    #[test]
+    fn with_page_locking_off_mapped_reads_are_refused_and_counted() {
+        use crate::index_residency::{page_lock_refused_total, PageLockRefusal};
+        use ferrosa_common::read_scope::ReadRefusal;
+        let (_dir, mapped, budget) = mapped_index_with(2, false, u64::MAX);
+        let before = page_lock_refused_total(PageLockRefusal::Disabled);
+
+        let mut buf = vec![0u8; 16];
+        mapped.read_exact_at(&mut buf, 0).unwrap();
+
+        assert!(page_lock_refused_total(PageLockRefusal::Disabled) > before);
+        assert_eq!(budget.used(), 0);
+        let (read, refused) = inline_read(&mapped, 0, 16);
+        assert!(read.is_err());
+        assert_eq!(refused, Some(ReadRefusal::IndexMapped));
+    }
+
+    /// Locked bytes are reserved once per page, and the reservation goes back
+    /// to the budget when the mapping's last owner drops.
+    #[test]
+    fn locked_page_bytes_are_reserved_once_and_released_when_the_mapping_drops() {
+        let page = os_page_size() as u64;
+        let (_dir, mapped, budget) = mapped_index_with(4, true, u64::MAX);
+        let mut buf = vec![0u8; 16];
+        mapped.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(budget.used(), page);
+        // Re-reading a locked page reserves nothing more; a new page does.
+        mapped.read_exact_at(&mut buf, 8).unwrap();
+        assert_eq!(budget.used(), page);
+        mapped.read_exact_at(&mut buf, 2 * page - 8).unwrap();
+        assert_eq!(budget.used(), 3 * page);
+        let FileReadAtInner::Mmap { mapped: index, .. } = &mapped.inner else {
+            panic!("expected mapped index")
+        };
+        assert_eq!(index.resident.held_bytes(), 3 * page);
+
+        drop(mapped);
+        assert_eq!(
+            budget.used(),
+            0,
+            "dropping the mapping releases its locked bytes"
+        );
+    }
+
+    #[test]
+    fn the_page_lock_switch_takes_booleans_and_refuses_typos() {
+        use crate::index_residency::{lock_resident_from, INDEX_MMAP_LOCK_RESIDENT_ENV};
+        assert_eq!(lock_resident_from(None), Ok(true));
+        assert_eq!(lock_resident_from(Some(" ")), Ok(true));
+        assert_eq!(lock_resident_from(Some("on")), Ok(true));
+        for off in ["0", "false", "OFF", " no "] {
+            assert_eq!(lock_resident_from(Some(off)), Ok(false), "{off:?}");
+        }
+        let err = lock_resident_from(Some("maybe")).unwrap_err();
+        assert!(err.contains(INDEX_MMAP_LOCK_RESIDENT_ENV), "{err}");
+    }
+
+    #[test]
+    fn a_malformed_index_budget_is_an_error_naming_the_variable() {
+        use crate::index_memory::buffer_budget_from;
+        assert_eq!(buffer_budget_from(None, 1024), Ok(512));
+        assert_eq!(buffer_budget_from(Some("4096"), 1024), Ok(4096));
+        let err = buffer_budget_from(Some("lots"), 1024).unwrap_err();
+        assert!(
+            err.contains("FERROSA_SSTABLE_INDEX_BUFFER_BUDGET_BYTES"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn page_lock_metrics_render_every_reason() {
+        let mut out = String::new();
+        crate::index_residency::render_prometheus(&mut out);
+        for reason in crate::index_residency::PageLockRefusal::ALL {
+            assert!(
+                out.contains(&format!(
+                    "ferrosa_sstable_index_page_lock_refused_total{{reason=\"{}\"}}",
+                    reason.name()
+                )),
+                "{out}"
+            );
+        }
+        assert!(out.contains("ferrosa_sstable_index_locked_bytes "));
+        assert!(out.contains("ferrosa_sstable_index_page_unlocked_total{reason=\"budget\"} "));
+        assert!(out.contains("ferrosa_sstable_index_page_unlock_drain_timeouts_total "));
+    }
+
+    #[test]
+    fn the_unlock_drain_timeout_takes_milliseconds_in_range_and_refuses_typos() {
+        use crate::index_residency::{drain_timeout_from, INDEX_UNLOCK_DRAIN_TIMEOUT_MS_ENV};
+        use std::time::Duration;
+        assert_eq!(drain_timeout_from(None), Ok(Duration::from_millis(1_000)));
+        assert_eq!(
+            drain_timeout_from(Some(" ")),
+            Ok(Duration::from_millis(1_000))
+        );
+        assert_eq!(
+            drain_timeout_from(Some("250")),
+            Ok(Duration::from_millis(250))
+        );
+        for bad in ["0", "60001", "soon", "-5"] {
+            let err = drain_timeout_from(Some(bad)).unwrap_err();
+            assert!(
+                err.contains(INDEX_UNLOCK_DRAIN_TIMEOUT_MS_ENV),
+                "{bad}: {err}"
+            );
+        }
     }
 
     /// The mapping's SAFETY claim is that a component is never truncated or rewritten in place:
@@ -1863,13 +2384,29 @@ mod index_policy_tests {
     #[test]
     fn index_policy_default_is_half_effective_memory_and_override_is_exact() {
         let memory = 128 * 1024 * 1024;
-        assert_eq!(index_mmap_limit_from_value(None, memory), memory / 2);
+        assert_eq!(index_mmap_limit_from_value(None, memory), Ok(memory / 2));
         assert_eq!(
-            index_mmap_limit_from_value(Some("invalid"), memory),
-            memory / 2
+            index_mmap_limit_from_value(Some(""), memory),
+            Ok(memory / 2)
         );
-        assert_eq!(index_mmap_limit_from_value(Some("4096"), memory), 4096);
-        assert_eq!(index_mmap_limit_from_value(Some("0"), memory), 0);
+        assert_eq!(index_mmap_limit_from_value(Some("4096"), memory), Ok(4096));
+        assert_eq!(index_mmap_limit_from_value(Some("0"), memory), Ok(0));
+    }
+
+    #[test]
+    fn a_malformed_index_ceiling_is_an_error_naming_the_variable() {
+        for bad in ["invalid", "-1", "1.5", "16MiB"] {
+            let err = index_mmap_limit_from_value(Some(bad), 1 << 27).unwrap_err();
+            assert!(err.contains(INDEX_MMAP_MAX_BYTES_ENV), "{bad}: {err}");
+            let err = index_buffer_limit_from_value(Some(bad)).unwrap_err();
+            assert!(err.contains(INDEX_BUFFER_MAX_BYTES_ENV), "{bad}: {err}");
+        }
+        assert_eq!(index_buffer_limit_from_value(None), Ok(16 * 1024 * 1024));
+        assert_eq!(index_buffer_limit_from_value(Some("0")), Ok(0));
+        assert_eq!(
+            index_buffer_limit_from_value(Some("1048576")),
+            Ok(1_048_576)
+        );
     }
 
     #[test]
@@ -1877,7 +2414,7 @@ mod index_policy_tests {
         let directory = tempfile::tempdir().unwrap();
         let length = 32 * 1024 * 1024;
         let path = sparse_index(directory.path(), length);
-        let limit = index_mmap_limit_from_value(None, 128 * 1024 * 1024);
+        let limit = index_mmap_limit_from_value(None, 128 * 1024 * 1024).unwrap();
         let reader = FileReadAt::open_index_with_max_bytes(&path, limit).unwrap();
         let mut first_scratch = [0; 8];
         let mut second_scratch = [0; 8];

@@ -241,9 +241,9 @@ mod tests {
         );
 
         // Also verify the error is specifically UnknownMessageType
-        match result {
-            Err(crate::error::NetError::UnknownMessageType(code)) => {
-                assert_eq!(code, 0xFF);
+        match result.as_ref().map_err(crate::error::NetError::kind) {
+            Err(crate::error::NetErrorKind::UnknownMessageType(code)) => {
+                assert_eq!(*code, 0xFF);
             }
             other => panic!("expected UnknownMessageType(0xFF), got {other:?}"),
         }

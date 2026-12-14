@@ -151,6 +151,13 @@ async fn big_evicted_sstable(dir: &std::path::Path, prefix: &str, compression: &
     schema
         .extensions
         .insert("compression.class".to_owned(), compression.to_owned());
+    // These tests count on which pages a BTI open leaves uncached. An fnf
+    // open also reads the file's tail (footer and slot directory), so the
+    // last rows are already cached there.
+    schema.extensions.insert(
+        ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_owned(),
+        "bti".to_owned(),
+    );
     engine.register_table(schema).unwrap();
     let tid = table_id();
     for i in 0..RANGED_ROWS {

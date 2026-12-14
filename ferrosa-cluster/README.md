@@ -7,6 +7,58 @@ ID for each encoded mutation. `tests/single_row_encode.rs` checks wire bytes,
 cached key tokens and the borrowed input's identity. Hex diagnostics use a
 table-driven encoder while retaining the previous lowercase, padded output.
 
+The coordinator's own replica write runs inline on the async task when it avoids
+known fsync and segment-rotation waits (`write_local_replica` in `src/coordinator/write.rs`, over
+`StorageEngine::try_write_inline`): periodic commit-log sync, no write observers
+on the table, room in the active commit-log segment. That is the same call a
+replica makes for a forwarded mutation. It goes to the `coordinator-local-write`
+blocking pool, as every local write did before, when the sync strategy is batch
+or group (the write waits for an fsync), when the table has observers, or when
+the append would rotate the segment. Acknowledgment counting, error handling and
+hints are unchanged: an inline result is counted exactly as the blocking task's
+result was. Inline writes are bounded by the coordinator write semaphore
+(`write_concurrency_limit`), which is acquired before the write; the blocking
+pool's admission still bounds the handed-off ones. A concurrently registered
+observer returns an engine-bound, single-use completion receipt: only observer
+work is handed off, and the local acknowledgment waits for it. The source WAL
+append and memtable insert are not repeated. The detached completion survives a
+dropped coordinator handle and retains the watermark admission through dispatch.
+A disk-space refresh or contended memtable shard lock can still delay the async
+worker, so this is not a universal nonblocking guarantee.
+`ferrosa_coordinator_local_write_inline_total` and
+`ferrosa_coordinator_local_write_handoffs_total{reason}` count the two paths.
+Tests: `src/coordinator/write_local_replica_tests.rs`.
+
+The coordinator's own replica point read also runs inline when storage can
+finish it from memory (`read_local_partition` in `src/coordinator/read.rs`, over
+`StorageEngine::try_read_inline`): memtables, pooled SSTable readers,
+memory-held indexes and cached data chunks, within a work budget. Otherwise
+storage stops before the step that could wait and the read is handed off to
+one of two blocking pools, so a read that needs the disk blocks only itself
+(t_2aa63e9e):
+
+- refusals that need I/O (chunk not resident, file not open, index not
+  mapped, ...) go to `coordinator-local-read-io`
+  (`storage.read_io_pool_threads`, default 32), which runs the full read;
+- refusals that need only CPU (busy memtable partition, inline budget used
+  up) go to `coordinator-local-read-cpu` (`storage.read_cpu_pool_threads`,
+  default cores, at least 2). There the read runs resident-only with no budget
+  and waits for memtable locks (`try_read_off_worker`), so it never queues
+  behind disk reads. If it then finds it needs the disk, it moves to the I/O
+  pool, counted in `ferrosa_coordinator_local_read_cpu_to_io_total{reason}`.
+
+Pool waits are exported as `ferrosa_blocking_pool_wait_seconds_total` and
+`_max` per pool. Regression: `reads_stalled_on_io_do_not_delay_cpu_refused_or_resident_reads`
+(256 reads stalled on a hooked data file; a CPU-refused read and a resident
+read still finish in time; RED with one shared pool).
+`ferrosa_coordinator_local_read_inline_total` and
+`ferrosa_coordinator_local_read_handoffs_total{reason}` count the two paths;
+`ferrosa_read_scope_violations_total` counts blocking work reached inside an
+inline read and must stay zero. `FERROSA_READ_INLINE=0` sends every local read
+to the pool (reason `disabled`). This covers only the coordinator's local point
+read: replica read handlers, range reads and read repair are unchanged. Tests:
+`src/coordinator/read_local_inline_tests.rs`.
+
 `cargo run --release -p ferrosa-cluster --example replica_scope_probe` checks
 in-place replica eligibility selection for allocations, buffer retention and
 release timing. This measures selection only, not complete query latency.
@@ -406,7 +458,7 @@ build; the codec's own cost is its delta against `none`.
   client's own 30 s deadline fired — the unexplained `Request execution
   exceeded a client timeout of 30000ms` on the Jepsen teardown DROP (t_e8abe81a,
   CL-74). On expiry it returns
-  `ClusterError::DdlProposalNotAgreed { operation, required, alive, timeout_ms,
+  `ClusterErrorKind::DdlProposalNotAgreed { operation, required, alive, timeout_ms,
   elapsed_ms }`, which names the statement (`ddl_op_target`), the quorum it
   needed and the wait; `ferrosa-cql` maps it to the CQL unavailable class so
   drivers retry it on another node. The bound is the existing one — the driver's
@@ -443,7 +495,17 @@ build; the codec's own cost is its delta against `none`.
   is seeded, and `main` refuses to start (exit 65). Seed roles it creates are
   persisted to `system_auth.roles` immediately (CL-89, t_95557f4c).
 - `SledLogStore` — sled-backed log + meta trees, legacy-format migration, log
-  inspection/reset tooling. An open retries a transient directory lock under
+  inspection/reset tooling. Log appends AND vote saves (`save_vote_flushed`)
+  report durability through one group-flush thread (`raft-log-flush`), never on
+  the Raft core loop; the openraft fork holds replies until what they claim is
+  on disk (CL-95). A vote fsync longer than `raft_election_timeout_min_ms`
+  fails every election, so keep that timeout well above the disk's worst
+  fsync. A node is now visibly a candidate, naming no leader, for the whole
+  vote fsync of each election it runs; the core used to hide that by blocking
+  on the save. So code that calls `trigger().elect()` and then waits must wait
+  for the leader of a term above the one it started from, not for
+  `current_leader` alone: that wait can return the leader the triggered
+  election is about to depose (the readiness test did, 25 of 25 runs). An open retries a transient directory lock under
   `LockRetryPolicy::DEFAULT` (main's 10 attempts, 50 ms apart, about 490 ms) —
   deliberately short, because a longer wait misses the Raft leader window
   (CL-Tsledrevert). That budget is exhausted by an IN-PROCESS double-open —
@@ -525,6 +587,24 @@ build; the codec's own cost is its delta against `none`.
   command.
 
 ### Coordination (`coordinator/`, `consistency.rs`, `write_path.rs`)
+- `ClusterError` (`error.rs`) — one pointer (8 bytes), a boxed
+  `ClusterErrorKind`, so `Result<()>` is 8 bytes and a coordinator `Result`
+  with a register-sized `Ok` is at most 16 and returns in registers
+  (`error::tests::cluster_error_is_small`). Match with `err.kind()`
+  (`ClusterErrorKind::X`); build with the variant-named constructors
+  (`ClusterError::Internal(msg)`, `.map_err(ClusterError::Net)`),
+  `ClusterError::not_primary()` / `pair_write_unavailable()` /
+  `catch_up_required()`, or `ClusterErrorKind::X { .. }.into()`. Display and
+  `{:?}` are unchanged (`error::tests::display_golden`).
+- Other hot-path errors are boxed the same way (t_6e068600):
+  `accord::apply::ApplyError` (was 56 B) and `raft::quarantine::RecoveryRefusal`
+  (was 40 B) are `X(Box<XInfo>)` with `Deref` to the info struct, built with
+  `X::from(XInfo { .. })`. `StreamConsumeError::Decode` carries a boxed
+  `StreamDecodeFailure`, so the range-read consumer's error is 24 B (was 44).
+  `result_size_ratchets.rs` pins the coordinator's `Result` sizes: unit
+  results 8 B, counts and stream handles at most 16, and the oversized-`Ok`
+  reads (`Option<Vec<Arc<Row>>>` 24, `Vec<Partition>` 24, `Option<Partition>`)
+  at their current size.
 - `ConsistencyLevel` — full CQL CL set incl. `Serial`/`LocalSerial`; `block_for` /
   `block_for_dc` quorum math, wire + string codecs.
 - `write_path.rs` — the front-end-facing replica-placement boundary (ADR-021):
@@ -537,7 +617,18 @@ build; the codec's own cost is its delta against `none`.
   participant sets instead of replicating every key to every connected peer.
 - `coordinator/write.rs` — replica fan-out with `cl.block_for(rf)` ack threshold,
   NTS / `LOCAL_QUORUM` / `EACH_QUORUM` per-DC variants, hinted handoff for failed
-  replicas, post-quorum hint drain, lazy mutation encoding.
+  replicas, post-quorum straggler hints, lazy mutation encoding.
+- `coordinator/post_quorum_drainer.rs` — long-lived drainer shards (one per
+  core, at most 16) that poll the replica writes still pending after a write's
+  client was answered, and hint the ones that fail. A write spawns no task for
+  them (t_893c8af8). Shard queues share the `post_quorum_drain_limit` budget;
+  a full or ended queue falls back to a task for that write, counted in
+  `ferrosa_coordinator_post_quorum_drainer_overflow_total` with WARN/INFO
+  edges. A panic in a drain job is caught, counted in
+  `ferrosa_coordinator_replica_write_lost_total`, and the shard keeps running.
+  A coordinator future dropped with replica writes pending hands them to the
+  drainer too, so their failures are hinted. Bench:
+  `cargo bench -p ferrosa-cluster --bench post_quorum_fanout`.
 - `coordinator/read.rs` — two-phase digest reads over the purged view (CL-80),
   inline read repair on digest mismatch (fail-loud `ReadTimeout` rather than serve
   stale) that sends each target only what it cannot drop itself, judged by the
@@ -675,8 +766,14 @@ build; the codec's own cost is its delta against `none`.
   rewrite).
   **Wire note:** the request/Done payload field additions are a bincode wire
   change — upgrade all nodes together (mixed versions fail decode loudly).
-- **Write backpressure**: `WRITE_CONCURRENCY_LIMIT = 128` semaphore prevents bulk
-  CQL inserts from starving Raft heartbeats on the tokio runtime.
+- **Write backpressure**: each coordinator admits at most
+  `write_concurrency_limit` (128) client writes at once. A write gives its
+  permit back once its client is answered; the replicas still outstanding are
+  driven under a separate `post_quorum_drain_limit` (4096) budget, and when that
+  is full the drain keeps the client permit, so admission still bounds the work
+  (`ferrosa_coordinator_post_quorum_drain_budget_exhausted_total`, CL-96). Both
+  are `[cluster]` keys in `ferrosa.toml` (env `FERROSA_WRITE_CONCURRENCY_LIMIT`,
+  `FERROSA_POST_QUORUM_DRAIN_LIMIT`); a malformed value refuses startup.
 
 ### No hard bounds on streamed data (cap census)
 
@@ -801,6 +898,11 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   lands.
 - `ring/` — `TokenRing` (BTreeMap), SimpleStrategy + NetworkTopologyStrategy
   replica selection with rack diversity, learner `owns_tokens` handling.
+  `nts_replicas` runs per request and keeps its scratch state on the stack
+  (`smallvec`): for up to 4 DCs, 8 racks per DC and 32 nodes the returned
+  `Vec` is its only allocation (`tests/nts_replicas_alloc.rs`; bench
+  `benches/nts_replicas.rs`: 545 ns to 128 ns per call on the 3-node RF3
+  256-vnode shape). Larger clusters spill to the heap and stay correct.
 - `controller/membership.rs` — `MembershipChanger` mutates the four membership
   stores atomically (state machine, openraft voters, network node-map, peers);
   add/remove voter, learner-only join, promote/demote, DC swap drain.
@@ -1246,6 +1348,14 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   never be pooled under another node's id. `PeerFireSink` (range-stream
   replies) also refuses to stream to the local host_id with a specific error
   instead of a bare "unknown peer" (t_b78e8e9a).
+- **A stream reply waits for a reconnecting lane.** A coordinator that has
+  just restarted asks its replicas for a range before their outbound lanes to
+  it are back (about a second). `PeerFireSink` retries a frame while the lane
+  reports `Reconnecting`, for at most 10 s (`fire_through_reconnect`); before,
+  the first chunk was dropped with a warning and the coordinator failed the
+  read at its 30 s timeout (t_5615f746). A frame that is lost all the same is
+  logged as an error once and closes the stream: no later frame, above all no
+  `Done`, follows a hole.
 - **Streaming range reads serve the local replica locally.** A ring entry that
   carries this node's own host_id (under any node id) is the local replica, not
   a remote: `range_read_remotes` (and the fulltext fan-out) drop it, so the
@@ -1298,6 +1408,13 @@ Notable integration suites: `failure_mode_matrix` (44), `raft_election_storm`
 pins that a stuck `Joining` member is reported unhealthy and repaired, while
 `Leaving` / `Decommissioned` / `Learner` are never promoted, CL-29). All run on
 deterministic in-process harnesses unless gated behind `live-infra-tests`.
+
+Future-size bounds (t_7cba4b23): `cluster_request_futures_stay_small`
+(`coordinator/mod.rs`, 4096 B for `WritePath::write`, the coordinator writes
+and the limited-rows reads) and `remote_replica_write_future_stays_small`
+(`coordinator/write.rs`, 3072 B). A request's spawned task holds these
+futures, so a cold path (pair arm, full refetch, read repair, peer dial) that
+is inlined again fails them; each is boxed at its call site with a comment.
 
 Range-scan memory boundedness is guarded by two allocator-tracking suites:
 `range_scan_streaming_memory_bound` (the coordinator **Stream** API is O(1) in N)

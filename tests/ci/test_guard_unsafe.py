@@ -288,6 +288,18 @@ class CfgTest(GuardCase):
                           "crate/src/only_tests.rs": "fn t() { unsafe { 1 } }\n"})
         self.assertEqual(guard.collect(root), [])
 
+    def test_test_module_of_a_non_mod_rs_file_is_not_counted(self):
+        # Rust 2018 layout: `#[cfg(test)] mod t;` inside `residency.rs` lives at
+        # `residency/t.rs`, not beside it.
+        root = self.repo(
+            {
+                "crate/src/lib.rs": "pub mod residency;\n",
+                "crate/src/residency.rs": "pub fn thing() -> i32 { 0 }\n#[cfg(test)]\nmod t;\n",
+                "crate/src/residency/t.rs": "fn helper() { unsafe { 1 } }\n",
+            }
+        )
+        self.assertEqual(guard.collect(root), [])
+
 
 class ItemResolution(GuardCase):
     def test_a_multi_line_signature_still_resolves_the_item(self):

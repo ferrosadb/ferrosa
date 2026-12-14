@@ -94,7 +94,7 @@ SKIPS=(
   @EXTRA_CI@
 )
 case "$1" in
-  run-main) cargo nextest run "${SELECTION[@]}" --partition "hash:$2/3" -E "$MAIN_FILTER" -- "${SKIPS[@]}" ;;
+  run-main) cargo nextest run "${SELECTION[@]}" "${TARGETS[@]}" -E "$MAIN_FILTER" -- "${SKIPS[@]}" ;;
 esac
 """
 

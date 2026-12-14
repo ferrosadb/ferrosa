@@ -518,6 +518,10 @@ pub(super) struct Inputs<'a> {
     pub task: &'a CompactionTask,
     pub readers: &'a [Arc<SSTableReader<FileReadAt>>],
     pub mappings: &'a [ColumnOrdinalMapping],
+    pub direct_window: Option<usize>,
+    /// What the resident-first cursors of already-open inputs read: from
+    /// memory, and from their cold direct sources.
+    pub input_counters: &'a Arc<ferrosa_sstable::scan::CompactionInputCounters>,
 }
 
 /// Select and fold one clustering key, including adjacent duplicates in a source.
@@ -582,6 +586,8 @@ pub(super) fn compact<F: FnMut(usize)>(
         task,
         readers,
         mappings,
+        direct_window,
+        input_counters,
     } = inputs;
     let table = task.table_id.to_string();
     let order = ferrosa_common::ClusteringComparator::for_schema(&task.schema);
@@ -596,10 +602,14 @@ pub(super) fn compact<F: FnMut(usize)>(
         let mut source = Source {
             // Stored order: a legacy input is re-sorted below by the bounded
             // external sorter, not buffered whole by the iterator.
-            iter: reader
-                .scan_iter()
-                .map_err(|e| e.to_string())?
-                .in_stored_order(),
+            iter: match direct_window {
+                Some(window) => {
+                    reader.compaction_scan_iter_counted(window, Arc::clone(input_counters))
+                }
+                None => reader.scan_iter(),
+            }
+            .map_err(|e| e.to_string())?
+            .in_stored_order(),
             header: None,
             head: None,
             spare: None,

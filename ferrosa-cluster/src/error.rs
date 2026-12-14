@@ -3,9 +3,19 @@ use std::fmt;
 use uuid::Uuid;
 
 /// Errors produced by ferrosa-cluster.
+///
+/// One pointer wide: the payload is a boxed [`ClusterErrorKind`], so every
+/// coordinator `Result<T>` with a register-sized `T` is returned in
+/// registers. Match on [`ClusterError::kind`]; build with the variant-named
+/// constructors (`crate::error::ClusterErrorKind::Internal(msg)`), the unit-variant
+/// constructors (`ClusterError::not_primary()`) or
+/// `ClusterErrorKind::X { .. }.into()`.
+pub struct ClusterError(Box<ClusterErrorKind>);
+
+/// What went wrong in ferrosa-cluster; the payload of a [`ClusterError`].
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum ClusterError {
+pub enum ClusterErrorKind {
     /// Not enough replicas available to satisfy consistency level.
     Unavailable {
         consistency: String,
@@ -99,7 +109,89 @@ pub enum ClusterError {
     DataMovementUnverified(String),
 }
 
+impl ClusterError {
+    /// The error's payload, for matching.
+    pub fn kind(&self) -> &ClusterErrorKind {
+        &self.0
+    }
+
+    /// Take the payload by value.
+    pub fn into_kind(self) -> ClusterErrorKind {
+        *self.0
+    }
+
+    /// [`ClusterErrorKind::PairWriteUnavailable`].
+    pub fn pair_write_unavailable() -> Self {
+        ClusterErrorKind::PairWriteUnavailable.into()
+    }
+
+    /// [`ClusterErrorKind::NotPrimary`].
+    pub fn not_primary() -> Self {
+        ClusterErrorKind::NotPrimary.into()
+    }
+
+    /// [`ClusterErrorKind::CatchUpRequired`].
+    pub fn catch_up_required() -> Self {
+        ClusterErrorKind::CatchUpRequired.into()
+    }
+}
+
+/// Constructors named after the [`ClusterErrorKind`] tuple variants they
+/// build, so `crate::error::ClusterErrorKind::Internal(msg)` and `.map_err(crate::error::ClusterErrorKind::Net)`
+/// read as they did when `ClusterError` was the enum. The names break the
+/// snake-case convention on purpose; that keeps several hundred construction
+/// sites unchanged.
+#[allow(non_snake_case)]
+impl ClusterError {
+    pub fn Overloaded(msg: String) -> Self {
+        ClusterErrorKind::Overloaded(msg).into()
+    }
+    pub fn ModeTransitionRejected(reason: String) -> Self {
+        ClusterErrorKind::ModeTransitionRejected(reason).into()
+    }
+    pub fn ReplicationFailed(reason: String) -> Self {
+        ClusterErrorKind::ReplicationFailed(reason).into()
+    }
+    pub fn RaftError(msg: String) -> Self {
+        ClusterErrorKind::RaftError(msg).into()
+    }
+    pub fn NotApproved(host_id: Uuid) -> Self {
+        ClusterErrorKind::NotApproved(host_id).into()
+    }
+    pub fn Storage(err: ferrosa_common::Error) -> Self {
+        ClusterErrorKind::Storage(err).into()
+    }
+    pub fn Net(err: ferrosa_net::error::NetError) -> Self {
+        ClusterErrorKind::Net(err).into()
+    }
+    pub fn Internal(msg: String) -> Self {
+        ClusterErrorKind::Internal(msg).into()
+    }
+    pub fn DataMovementUnverified(msg: String) -> Self {
+        ClusterErrorKind::DataMovementUnverified(msg).into()
+    }
+}
+
+impl From<ClusterErrorKind> for ClusterError {
+    fn from(kind: ClusterErrorKind) -> Self {
+        Self(Box::new(kind))
+    }
+}
+
+/// Prints the payload, exactly as `{:?}` did before it was boxed.
+impl fmt::Debug for ClusterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
 impl fmt::Display for ClusterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl fmt::Display for ClusterErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable {
@@ -184,9 +276,9 @@ impl fmt::Display for ClusterError {
 
 impl std::error::Error for ClusterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Storage(e) => Some(e),
-            Self::Net(e) => Some(e),
+        match self.kind() {
+            ClusterErrorKind::Storage(e) => Some(e),
+            ClusterErrorKind::Net(e) => Some(e),
             _ => None,
         }
     }
@@ -212,35 +304,169 @@ mod tests {
 
     #[test]
     fn error_display_messages() {
-        let e = ClusterError::Unavailable {
+        let e = ClusterError::from(crate::error::ClusterErrorKind::Unavailable {
             consistency: "QUORUM".into(),
             required: 2,
             alive: 1,
-        };
+        });
         assert!(e.to_string().contains("QUORUM"));
 
-        let e = ClusterError::PairWriteUnavailable;
+        let e = ClusterError::pair_write_unavailable();
         assert!(e.to_string().contains("primary"));
 
         // A DDL that could not be agreed names the statement, the bound it
         // waited on, and that it must be retried (never silently done).
-        let e = ClusterError::DdlProposalNotAgreed {
+        let e = ClusterError::from(crate::error::ClusterErrorKind::DdlProposalNotAgreed {
             operation: "DropTable ks.tbl".into(),
             required: 2,
             alive: 1,
             timeout_ms: 5000,
             elapsed_ms: 5004,
-        };
+        });
         let msg = e.to_string();
         assert!(msg.contains("DropTable ks.tbl"), "got: {msg}");
         assert!(msg.contains("5000"), "got: {msg}");
         assert!(msg.contains("retry"), "got: {msg}");
     }
 
+    /// Golden: every variant's exact Display text. `CqlError::from` embeds it
+    /// in client-visible messages, so a layout change must not alter it.
+    #[test]
+    fn display_golden() {
+        let s = |v: &str| v.to_string();
+        let host = Uuid::from_u128(1);
+        let cases: Vec<(ClusterError, String)> = vec![
+            (
+                ClusterError::from(crate::error::ClusterErrorKind::Unavailable {
+                    consistency: s("QUORUM"),
+                    required: 2,
+                    alive: 1,
+                }),
+                s("unavailable: CL=QUORUM, required=2, alive=1"),
+            ),
+            (
+                ClusterError::from(crate::error::ClusterErrorKind::WriteTimeout {
+                    consistency: s("ONE"),
+                    received: 0,
+                    required: 1,
+                }),
+                s("write timeout: CL=ONE, received=0, required=1"),
+            ),
+            (
+                ClusterError::from(crate::error::ClusterErrorKind::ReadTimeout {
+                    consistency: s("ALL"),
+                    received: 2,
+                    required: 3,
+                    data_present: true,
+                }),
+                s("read timeout: CL=ALL, received=2, required=3, data_present=true"),
+            ),
+            (ClusterError::Overloaded(s("q")), s("overloaded: q")),
+            (
+                ClusterError::pair_write_unavailable(),
+                s("pair mode: primary unavailable"),
+            ),
+            (
+                ClusterError::not_primary(),
+                s("this node is not the primary"),
+            ),
+            (
+                ClusterError::from(crate::error::ClusterErrorKind::NotLeader {
+                    leader_id: Some(4),
+                }),
+                s("not Raft leader; forward to node 4"),
+            ),
+            (
+                ClusterError::from(crate::error::ClusterErrorKind::NotLeader { leader_id: None }),
+                s("not Raft leader; leader unknown"),
+            ),
+            (
+                ClusterError::from(crate::error::ClusterErrorKind::DdlProposalNotAgreed {
+                    operation: s("DropTable ks.t"),
+                    required: 2,
+                    alive: 1,
+                    timeout_ms: 5000,
+                    elapsed_ms: 5004,
+                }),
+                s(
+                    "DDL proposal not agreed: DropTable ks.t was accepted by the Raft leader \
+                   but was not committed within 5000ms (waited 5004ms, quorum required=2, \
+                   alive=1); the DDL is unconfirmed, retry it",
+                ),
+            ),
+            (
+                ClusterError::from(crate::error::ClusterErrorKind::DdlFormationInProgress {
+                    waited_ms: 10,
+                    bound_ms: 9,
+                }),
+                s(
+                    "DDL unavailable: cluster formation in progress, no Raft leader elected \
+                   within 9ms (waited 10ms); the DDL was not applied, retry it",
+                ),
+            ),
+            (
+                ClusterError::ModeTransitionRejected(s("m")),
+                s("mode transition rejected: m"),
+            ),
+            (
+                ClusterError::ReplicationFailed(s("p")),
+                s("replication failed: p"),
+            ),
+            (
+                ClusterError::catch_up_required(),
+                s("peer requires full catch-up"),
+            ),
+            (ClusterError::RaftError(s("e")), s("raft error: e")),
+            (
+                ClusterError::NotApproved(host),
+                s("node 00000000-0000-0000-0000-000000000001 not approved to join"),
+            ),
+            (
+                ClusterError::Storage(ferrosa_common::Error::InvalidData(s("x"))),
+                s("storage: invalid data: x"),
+            ),
+            (
+                ClusterError::Net(ferrosa_net::error::NetError::Timeout(s("t"))),
+                s("net: timeout: t"),
+            ),
+            (ClusterError::Internal(s("i")), s("internal: i")),
+            (
+                ClusterError::from(crate::error::ClusterErrorKind::NotImplemented {
+                    feature: s("EACH_QUORUM cross-DC"),
+                }),
+                s("not implemented: EACH_QUORUM cross-DC"),
+            ),
+            (
+                ClusterError::DataMovementUnverified(s("d")),
+                s("data movement not verified, membership change aborted: d"),
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected, "{err:?}");
+        }
+    }
+
+    /// Hot-path size guard. `ClusterError` is one pointer, so `Result<()>`
+    /// uses the Box's non-null niche, and a `Result` with a register-sized
+    /// `Ok` fits the two return registers (x86_64 RAX/RDX, aarch64 x0/x1)
+    /// instead of going through a hidden out-pointer.
+    #[test]
+    fn cluster_error_is_small() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<ClusterError>(), 8);
+        assert_eq!(size_of::<Result<()>>(), 8);
+        assert!(size_of::<Result<u64>>() <= 16);
+        assert!(size_of::<Result<std::sync::Arc<()>>>() <= 16);
+        assert!(size_of::<Result<bool>>() <= 16);
+    }
+
     #[test]
     fn net_error_conversion() {
         let net_err = ferrosa_net::error::NetError::Timeout("test".into());
         let cluster_err: ClusterError = net_err.into();
-        assert!(matches!(cluster_err, ClusterError::Net(_)));
+        assert!(matches!(
+            cluster_err.kind(),
+            crate::error::ClusterErrorKind::Net(_)
+        ));
     }
 }

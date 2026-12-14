@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use ferrosa_net::codec::Lane;
-use ferrosa_net::error::NetError;
+use ferrosa_net::error::{NetError, NetErrorKind};
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 use ferrosa_net::rpc::handler::{PeerId, RpcHandler};
@@ -175,10 +175,10 @@ where
             // The lane refused the request before it left this process, so the
             // peer has not answered: wait for the redial instead of reading
             // the refusal as "schema unconfirmed".
-            Err(NetError::Reconnecting) => {
+            Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Reconnecting) => {
                 let now = Instant::now();
                 let Some(remaining) = deadline.checked_duration_since(now) else {
-                    return Err(schema_push_failed(peer_host_id, NetError::Reconnecting));
+                    return Err(schema_push_failed(peer_host_id, NetError::reconnecting()));
                 };
                 tokio::time::sleep(SCHEMA_PUSH_RETRY_INTERVAL.min(remaining)).await;
             }
@@ -213,7 +213,7 @@ pub async fn initiate_switchover(
     root: &std::path::Path,
 ) -> Result<()> {
     if **role.load() != PairRole::Primary {
-        return Err(ClusterError::NotPrimary);
+        return Err(ClusterError::not_primary());
     }
     if peer_manager
         .peer_capabilities(peer_host_id)
@@ -256,9 +256,9 @@ where
     loop {
         match send(message.clone()).await {
             Ok(response) => return Ok(response),
-            Err(NetError::Reconnecting) => {
+            Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Reconnecting) => {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(ClusterError::Net(NetError::Reconnecting));
+                    return Err(ClusterError::Net(NetError::reconnecting()));
                 };
                 tokio::time::sleep(SCHEMA_PUSH_RETRY_INTERVAL.min(remaining)).await;
             }
@@ -502,7 +502,7 @@ mod tests {
                 let ack = ack.clone();
                 async move {
                     if attempt < 2 {
-                        Err(NetError::Reconnecting)
+                        Err(NetError::reconnecting())
                     } else {
                         Ok(ack)
                     }
@@ -528,7 +528,7 @@ mod tests {
             Uuid::nil(),
             &schema,
             Duration::from_millis(120),
-            |_message| async { Err::<Message, _>(NetError::Reconnecting) },
+            |_message| async { Err::<Message, _>(NetError::reconnecting()) },
         )
         .await;
         let err = result.expect_err("a peer that never becomes reachable is unconfirmed");
@@ -610,7 +610,7 @@ mod tests {
                 let attempt = attempts.fetch_add(1, AtomicOrdering::SeqCst);
                 async move {
                     match (attempt, decode(message)) {
-                        (0 | 1, _) => Err(NetError::Reconnecting),
+                        (0 | 1, _) => Err(NetError::reconnecting()),
                         (_, Some(AuthorityRpc::Prepare)) => {
                             Ok::<Message, NetError>(wire(&AuthorityRpc::Ready {
                                 challenge,
@@ -655,7 +655,7 @@ mod tests {
             &role,
             dir.path(),
             Duration::from_millis(120),
-            |_message| async { Err::<Message, _>(NetError::Reconnecting) },
+            |_message| async { Err::<Message, _>(NetError::reconnecting()) },
         )
         .await;
         let err = result.expect_err("a lane that never comes up never reaches the peer");

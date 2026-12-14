@@ -617,8 +617,10 @@ async fn table_select_grant_is_refused_on_a_sibling_table() {
         "SELECT * FROM ks.other_t",
         "EXPLAIN SELECT * FROM ks.other_t",
     ] {
-        match route_as(&state, &reader, cql).await {
-            Err(ferrosa_cql::error::CqlError::Unauthorized(msg)) => assert!(
+        match (route_as(&state, &reader, cql).await)
+            .map_err(ferrosa_cql::error::CqlError::into_kind)
+        {
+            Err(ferrosa_cql::error::CqlErrorKind::Unauthorized(msg)) => assert!(
                 msg.contains("reader") && msg.contains("SELECT") && msg.contains("ks.other_t"),
                 "`{cql}` denial must name the role, the permission and the table; got {msg}"
             ),

@@ -32,7 +32,9 @@ pub mod compression;
 pub mod data;
 pub mod dio_align;
 pub mod direct;
+pub mod fnf;
 mod index_memory;
+pub mod index_residency;
 pub mod io;
 #[cfg(test)]
 mod legacy_ns_tests;
@@ -40,13 +42,14 @@ pub mod marshal;
 pub mod partition_index;
 pub mod pump;
 pub mod reader;
-mod resident_cache;
+pub mod resident_cache;
 pub use resident_cache::render_data_cache_metrics;
 #[cfg(feature = "test-support")]
 pub use resident_cache::ResidentCacheProbe;
 pub mod row_index;
 pub mod scan;
 pub mod statistics;
+pub mod stored_checksums;
 pub mod toc;
 pub mod trie;
 pub mod types;

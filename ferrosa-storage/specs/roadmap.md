@@ -13,6 +13,80 @@ open work lives in specs and the items below.
 
 ## Done (recent)
 
+- **Commit log v2 append CPU (t_30f20075, 2026-12-13).** Per-append cost on
+  an M-series Mac (`benches/commitlog_append.rs`, lab-mean row 9 B key /
+  150 B value): v2 113.8 ns to about 90 ns, v2 with D8 ids 121.3 ns to about
+  95 ns; legacy 47-49 ns. One-pass staged encode, one snapshot load for the
+  registry, a cheap in-memory name hash, a prefix scan, and a table-chained
+  entry checksum (22.6 ns to 16.9 ns at a 174-byte body). Bytes unchanged.
+  Then the engine's write passes the table's dense `TableKey`
+  (`CommitLog::table_key`, cached on `TableState`), so a segment places the
+  table by array index: v2 with D8 97.9 ns to 89.3 ns (lab mean), 86.0 ns to
+  80.8 ns (fixture). Attribution (`pieces/*`, lab mean): body encode 25 ns,
+  of which the varints 4.4 ns (6.3 ns fixture) against fixed-width integers;
+  length, check byte and CRC about 26 ns; table lookup by name 5.8 ns (by key
+  0); prefix lookup 1-2 ns; token check 4.3 ns; staging copy 3.6 ns.
+  Encoding straight into the reservation (size pass, then encode) is no
+  faster than stage and copy (52.2 vs 55.2 ns; 79 vs 67 ns fixture).
+  Multi-writer (t_89479eb6, `benches/commitlog_append_mw.rs`, 200k appends,
+  median of 5): with production defaults no inline section close happens
+  (the 64 MiB max section exceeds the 32 MiB segment), slot waits are 0-8
+  per run and one rotation per 32 MiB; the engine caches its `TableKey`, so
+  the `table_key` mutex is off the hot path. Both formats hit the same
+  shared-path ceiling (2-3.7M appends/s; 8 writers: legacy 2497 ns, v2 2615-
+  2682 ns per append, periodic). The `write_entry` metric summed whole
+  microseconds per append, so it counted only stalls of 1 us or more; at 16
+  writers it read v2 about 2x legacy (1258 vs 667 ns) while wall time
+  differed by under 5%, the lab's ratio. Done (t_52de2122): the append-path
+  time metrics and the sync wait-writers and file-lock phases sum exact
+  nanoseconds (names and units unchanged). Periodic, median of 5, timed path
+  (`alloc` + `mark_dirty` + `sync_notify`) against wall ns per append,
+  legacy / v2 keyed: 1 writer 218/307, 296/393; 8 writers 1621/2496,
+  1874/2770; 16 writers 3507/4487, 2983/4041. The timed path is 65-78% of
+  wall in both formats (the id mint, CDC and the timers are outside it), and
+  its v2/legacy ratio (1.36, 1.16, 0.85) tracks wall's (1.28, 1.11, 0.90).
+  `write_entry` alone reads v2/legacy 1.66, 1.43, 1.30: v2 encodes and
+  checksums inside it. Follow-ups: slot false sharing (t_a813ac44), the
+  shared ceiling (t_8757844c).
+  Open: v2 still costs about 2x legacy per append (t_89479eb6); write-path
+  hot spots outside the commit log are t_893c8af8, t_208693b6, t_acb502b6,
+  t_f5e93a59, t_a1c9adff, t_9cfe2be0, t_25e32cfa.
+
+- **Structured mutation ids in the v2 commit log (decision D8, 2026-12-13).**
+  One generator (`ferrosa_common::mutation_id`) replaces the four UUIDv4 mint
+  sites; v2 sections list each id prefix once and entries store a prefix index
+  and counter delta. Lab-mean entry 190 B to 176 B at a prefix's first id and
+  178 B about 100k ids later (282 B legacy). Descriptor v2 revision 1; pre-D8
+  v2 segments are refused (FMEA ST-131..ST-134). Lean: `CommitLogFrame`
+  `id_round_trip`, `mkId_injective`. The default stays `legacy`. Open: the lab
+  proof run after lab-clv2; dbaas consume-once restore (t_681c13fa); keyed CDC
+  `event_id` (t_c20dab62); catch-up digest (t_d3487d3e).
+
+- **Commit log v2 on fnf framing, behind `commitlog_format` (2026-12-12).**
+  Steps P0, P1 and P3 of `ferrosa-suite/specs/commitlog-fnf/project-plan.md`:
+  a pure codec (`commitlog/v2_codec`), descriptor version 2 naming the
+  partitioner, the D7 slot table, and replay that quarantines failed sections
+  (FMEA ST-124..ST-130). The lab KeyValue entry drops from 233 B to 140 B. The
+  default stays `legacy`. Review fixes (2026-12-13): a bounded slot wait with a
+  fail-stop fence, non-idempotence derived from the cells, a reader that
+  holds one section at a time, a constant-time table dictionary, and a
+  trailer serialized once per registry snapshot. Open:
+  - P2: Lean extraction of the codec;
+  - P4: segment preallocation;
+  - P5: a lab A/B run;
+  - P6: flipping the default;
+  - dropping the 16-byte id from idempotent cluster writes (123 B entry);
+  - replay dedup of non-idempotent entries by id.
+
+- **Table-tombstone probe without a skiplist search (2026-12-11).** Every
+  partition read probed the reserved table-tombstone key in each memtable, a
+  full skiplist search (0.3% of node CPU in the lab profile). The skiplist
+  memtable now answers it from a flag until a truncate writes the key.
+  Open: a write to a key new to the memtable still searches twice (`get` miss,
+  then `get_or_insert_with`), because the insert needs an owned key and
+  `StorageEngine::write_row` passes a borrowed one. Passing the owned key down
+  removes one search per new-key write.
+
 - **Narrow-partition fragment allocation.** `RangeMerger` grows the output row
   vector on demand rather than reserving the full fragment bound per partition.
   The per-fragment row bound and continuation are retained; one-row capacity
@@ -106,9 +180,12 @@ open work lives in specs and the items below.
 
 - **TWCS / TTL-aware compaction levels.** STCS and UCS are implemented; a
   time-window strategy (or UCS with TTL-aware levels) for time-series tables.
-- **Local NVMe bit-rot detection.** S3 objects are SHA-256-verified on read and
-  flush self-readback exists, but there is no background scrub of local SSTables
-  between flush and first read (FMEA ST-3 residual).
+- **Local NVMe bit-rot detection.** Done 2026-12-12 for nodes without an
+  object store and for degraded ones: the background scrub (`scrub.rs`) checks
+  every local SSTable against its stored checksums. With a healthy object
+  store the upload verifies each SSTable once and the scrub is opt-in
+  (`scrub_with_object_store`); deciding whether it should default on there is
+  open.
 - **HVQ S3 spill-tier vector artifacts.** Page/range-readable `.qvec` resolver so
   vector artifacts need not fit on the compute node (per the storage topic spec's
   HVQ contract); current vector sidecars are whole-blob.
@@ -379,3 +456,17 @@ or changing the compaction concurrency/throughput policy.
 ## Now
 
 - Validate scored full-text search end-to-end: engine, CQL projection, cluster merge, and memory RRF consumption.
+
+## Data file format per table (2026-12-12)
+
+Done: a table's new SSTables are written as `bti` or `fnf` from the table's
+`sstable_format` extension, else the node default `FERROSA_SSTABLE_FORMAT`.
+The whole storage suite passes with `FERROSA_SSTABLE_FORMAT=fnf`, and real
+node processes (single node with a local object store, single node with an
+`fnf` default, and three nodes at replication factor three with the table
+option and with the default) pass `ferrosa/tests/fnf_end_to_end_process.rs`.
+The node default is behind the cluster feature gate (`fnf_gate`). Not yet run
+with `fnf`: a real S3-compatible store, a node bootstrapping into a cluster
+that holds `fnf` files, repair, snapshots and PITR restore, the remote index
+builder (t_339e6c0f). Readers outside the cluster are not gated
+(t_ac228e4d).

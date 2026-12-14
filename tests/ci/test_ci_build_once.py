@@ -134,9 +134,9 @@ class CiBuildsEachShippedBinaryOnce(unittest.TestCase):
         # nothing new.
         suite = test_pr_test_shards.suite()
         runs = [l for l in suite["text"].splitlines() if re.search(r"cargo nextest (?:run|list)\b", l)]
-        self.assertEqual(len(runs), 4, runs)
+        self.assertEqual(len(runs), 6, runs)
         for line in runs:
-            self.assertIn('"${SELECTION[@]}"', line)
+            self.assertIn('"${SELECTION[@]}" "${TARGETS[@]}"', line)
         self.assertIn("package(ferrosa) and (", suite["harness_filter"])
 
     def test_every_real_process_harness_runs_in_the_isolated_step(self):
@@ -156,6 +156,36 @@ class CiBuildsEachShippedBinaryOnce(unittest.TestCase):
         self.assertEqual(excluded, on_disk, "main run must exclude every *_process binary")
         self.assertEqual(selected, on_disk, "isolated step must run every *_process binary")
         self.assertIn("scripts/ci/pr-test-suite.sh run-harness", self.jobs["test"])
+
+    def test_jobs_that_run_a_test_binary_another_job_builds_compile_nothing(self):
+        # Each test binary is built once per run. The oracle runs in the shard
+        # that builds it; the live-cluster tests and the PostgreSQL fault
+        # schedule run binaries a shard or jepsen-smoke built and uploaded.
+        for name in ("postgres-oracle", "integration", "postgres-jepsen-fault"):
+            job = self.jobs[name]
+            self.assertEqual(cargo_commands(job), [], name)
+            self.assertNotIn("Swatinem/rust-cache@", job, name)
+            self.assertNotIn("dtolnay/rust-toolchain@", job, name)
+
+    def test_the_live_cluster_tests_run_the_shards_binaries(self):
+        job = self.jobs["integration"]
+        self.assertRegex(job, r"(?m)^    needs: \[build-node-image, test\]$")
+        self.assertIn("pattern: live-cluster-bins-*", job)
+        self.assertIn("no shard exported", job)
+        shard = self.jobs["test"]
+        self.assertIn("ferrosa-cql::fts_live_cluster ferrosa-cluster::replicated_jsonb_index_live", shard)
+        self.assertIn("name: live-cluster-bins-${{ matrix.shard }}", shard)
+
+    def test_the_jepsen_tests_are_built_once(self):
+        smoke = self.jobs["jepsen-smoke"]
+        builds = [c for c in cargo_commands(smoke) if "--no-run" in c]
+        self.assertEqual(len(builds), 1, cargo_commands(smoke))
+        for target in ("--lib", "--test ci_workflow", "--test postgres_strict_serializable"):
+            self.assertIn(target, builds[0])
+        self.assertIn("name: jepsen-postgres-fault-bin", smoke)
+        fault = self.jobs["postgres-jepsen-fault"]
+        self.assertRegex(fault, r"(?m)^    needs: \[build-node-image, jepsen-smoke\]$")
+        self.assertIn("name: jepsen-postgres-fault-bin", fault)
 
     def test_the_from_source_install_smokes_do_not_run_per_pr(self):
         # install-smoke.yml compiles ferrosa on Linux and macOS and ferrosa-memory

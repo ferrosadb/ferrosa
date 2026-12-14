@@ -105,19 +105,23 @@ impl PairCoordinator {
             ConsistencyLevel::Two => 2,
             ConsistencyLevel::Three => 3,
             ConsistencyLevel::EachQuorum => {
-                return Err(ClusterError::NotImplemented {
-                    feature: "EACH_QUORUM in pair mode".into(),
-                })
+                return Err(ClusterError::from(
+                    crate::error::ClusterErrorKind::NotImplemented {
+                        feature: "EACH_QUORUM in pair mode".into(),
+                    },
+                ))
             }
             _ => cl.block_for(rf),
         };
         let available = 1 + usize::from(self.peer_manager.has_peer(self.peer_host_id));
         if rf == 0 || required == 0 || required > available {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required,
-                alive: available,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required,
+                    alive: available,
+                },
+            ));
         }
         // The local apply (memtable + commit-log fsync) and the replica round
         // trip (which fsyncs on the secondary) run concurrently: latency is the
@@ -295,19 +299,23 @@ impl PairCoordinator {
             ConsistencyLevel::Two => 2,
             ConsistencyLevel::Three => 3,
             ConsistencyLevel::EachQuorum => {
-                return Err(ClusterError::NotImplemented {
-                    feature: "EACH_QUORUM in pair mode".into(),
-                })
+                return Err(ClusterError::from(
+                    crate::error::ClusterErrorKind::NotImplemented {
+                        feature: "EACH_QUORUM in pair mode".into(),
+                    },
+                ))
             }
             _ => cl.block_for(rf),
         };
         let available = 1 + usize::from(self.peer_manager.has_peer(self.peer_host_id));
         if rf == 0 || required == 0 || required > available {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required,
-                alive: available,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required,
+                    alive: available,
+                },
+            ));
         }
         // Encode while the batch is still borrowed: the local apply takes it.
         let body = if available > 1 {
@@ -426,7 +434,7 @@ pub fn encode_single_row_mutation(
     timestamp: i64,
 ) -> Bytes {
     let encoded = Mutation::serialize_borrowed_rows(
-        Uuid::new_v4().into_bytes(),
+        ferrosa_common::mutation_id::next_mutation_id(),
         keyspace,
         table,
         key,
@@ -676,7 +684,7 @@ mod tests {
         let peer_manager = Arc::new(PeerManager::new(config, local_id, Arc::new(NoopListener)));
 
         // add_peer_entry inserts a pool-less entry — send_with_timeout on it
-        // returns Err(NetError::Protocol("no connection pool")), which is the
+        // returns Err(NetErrorKind::Protocol("no connection pool")), which is the
         // same error class produced by a crashed or unreachable secondary.
         let peer_addr: std::net::SocketAddr = "127.0.0.1:7001".parse().unwrap();
         peer_manager.add_peer_entry((peer_id, peer_addr)).await;
@@ -1725,8 +1733,9 @@ mod tests {
         // not some unrelated error type.
         let err = result.unwrap_err();
         let is_replication_or_net = matches!(
-            err,
-            ClusterError::ReplicationFailed(_) | ClusterError::Net(_)
+            err.kind(),
+            crate::error::ClusterErrorKind::ReplicationFailed(_)
+                | crate::error::ClusterErrorKind::Net(_)
         );
         assert!(
             is_replication_or_net,
@@ -1751,7 +1760,10 @@ mod tests {
         let result = decode_mutation(&[0xFF, 0xFF, 0xFF, 0xFF]);
         assert!(result.is_err(), "garbage bytes should fail to decode");
         assert!(
-            matches!(result.unwrap_err(), ClusterError::Internal(_)),
+            matches!(
+                result.unwrap_err().kind(),
+                crate::error::ClusterErrorKind::Internal(_)
+            ),
             "error should be ClusterError::Internal"
         );
     }

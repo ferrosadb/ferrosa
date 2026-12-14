@@ -24,9 +24,9 @@ on:
       - 'ferrosa-jepsen/tests/docker/elle-cluster-rf3.yml'
       - 'ferrosa-jepsen/elle-checker/**'
 
+# `issues: write` belongs to the `alert` job alone (scheduled-failure-alert.yml).
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: elle-strict-serializable
@@ -73,19 +73,46 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      # The dependency cache has to be restored BEFORE `lein deps`; it used to come
+      # after it, so every run fetched from clojars (40 min in job 148671118513, which
+      # cancelled the job at its 45-min limit). ~/.lein holds lein's own self-install
+      # jar, ~/.m2 the jepsen/Elle dependencies. Saved right after a successful warm,
+      # not at job end, so a later failure or cancellation still keeps the deps.
+      - name: Restore lein/Elle deps
+        id: lein-cache
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+        with:
+          path: |
+            ~/.m2
+            ~/.lein
+          key: lein-m2-${{ hashFiles('ferrosa-jepsen/elle-checker/project.clj') }}
+      # A stalled clojars must fail fast and say so, not eat the job's 45 minutes.
+      # A warm cache makes this step seconds; a cold fetch takes a few minutes.
       - name: Install Leiningen + warm Elle deps
         working-directory: ferrosa-jepsen/elle-checker
+        timeout-minutes: 12
         run: |
           set -euo pipefail
-          curl -fsSL -o /usr/local/bin/lein \
+          curl -fsSL --max-time 60 -o /usr/local/bin/lein \
             https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein
           sudo chmod +x /usr/local/bin/lein
-          lein deps   # download jepsen/Elle once (cached via ~/.m2 across runs)
-      - name: Cache lein/Elle deps
-        uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+          status=0
+          timeout 10m lein deps || status=$?
+          if [ "$status" -eq 124 ]; then
+            echo "::error::lein deps did not finish in 10 minutes (cache hit: ${{ steps.lein-cache.outputs.cache-hit == 'true' }}): a dependency repository (clojars or Maven Central) is stalling."
+            exit 1
+          elif [ "$status" -ne 0 ]; then
+            echo "::error::lein deps failed with exit status $status"
+            exit "$status"
+          fi
+      - name: Save lein/Elle deps
+        if: ${{ steps.lein-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
         with:
-          path: ~/.m2
-          key: lein-m2-${{ hashFiles('ferrosa-jepsen/elle-checker/project.clj') }}
+          path: |
+            ~/.m2
+            ~/.lein
+          key: ${{ steps.lein-cache.outputs.cache-primary-key }}
 
       # ── Bring up the RF=3 cluster from the nightly .deb image ──
       - name: Download nightly Ferrosa .deb
@@ -184,17 +211,6 @@ jobs:
         if: always()
         run: docker compose -f "$COMPOSE" down -v || true
 
-      - name: File an issue on failure
-        if: failure() && github.event_name == 'schedule'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh issue create \
-            --title "Nightly Elle strict-serializability FAILED ($(date -u +%F))" \
-            --label correctness \
-            --body "The nightly Accord Elle certification did not return \`valid? true\`. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. See specs/reference/testing-methodology-and-results-2026-07.md." \
-            || true
-
   # A failed or cancelled scheduled run opens (or comments on) this workflow's
   # `scheduled-failure` issue. See scheduled-failure-alert.yml.
   alert:
@@ -206,3 +222,8 @@ jobs:
     uses: ./.github/workflows/scheduled-failure-alert.yml
     with:
       needs-json: ${{ toJSON(needs) }}
+      labels: correctness
+      details: >-
+        The nightly Accord Elle certification did not return `valid? true`
+        (or did not finish). See
+        specs/reference/testing-methodology-and-results-2026-07.md.

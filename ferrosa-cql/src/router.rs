@@ -3347,9 +3347,11 @@ fn build_transaction_write(
     // condition, so encoding one here would silently drop it and let the
     // COMMIT apply the write unconditionally. Reject loudly instead.
     if crate::accord_router::classify_lwt(stmt).is_some() {
-        return Err(CqlError::ConditionalUnsupported {
-            scope: "a BEGIN TRANSACTION block",
-        });
+        return Err(CqlError::from(
+            crate::error::CqlErrorKind::ConditionalUnsupported {
+                scope: "a BEGIN TRANSACTION block",
+            },
+        ));
     }
     refuse_client_timestamp_in_transaction(stmt)?;
 
@@ -4049,10 +4051,8 @@ async fn await_open_transaction_fence(
     wait: std::time::Duration,
 ) -> Result<(), CqlError> {
     use ferrosa_cluster::txn_fence::{FenceState, TRANSACTION_FENCE_POLL};
-    let closed = |reason: String| CqlError::TransactionFenceClosed {
-        keyspace: ks.to_string(),
-        table: table.to_string(),
-        reason,
+    let closed = |reason: String| {
+        CqlError::transaction_fence_closed(ks.to_string(), table.to_string(), reason)
     };
     let polls = wait.as_millis() / TRANSACTION_FENCE_POLL.as_millis().max(1);
     let mut proposed = false;
@@ -5061,13 +5061,15 @@ pub async fn route(
             // A blind LOGGED batch's atomicity lives in `route_batch` below,
             // which both CQL spellings (text and the 0x0D opcode) reach.
             if matches!(stmt, Statement::Batch(_)) {
-                return Err(CqlError::ConditionalUnsupported {
-                    scope: concat!(
-                        "a BATCH statement at SERIAL consistency (Batch CAS is not ",
-                        "implemented; issue it at a non-serial consistency level or send ",
-                        "the conditional statements individually)",
-                    ),
-                });
+                return Err(CqlError::from(
+                    crate::error::CqlErrorKind::ConditionalUnsupported {
+                        scope: concat!(
+                            "a BATCH statement at SERIAL consistency (Batch CAS is not ",
+                            "implemented; issue it at a non-serial consistency level or send ",
+                            "the conditional statements individually)",
+                        ),
+                    },
+                ));
             }
             // Route through the Accord consensus protocol when the coordinator
             // layer (PeerManager + replica list + HLC) has been wired in.
@@ -5079,10 +5081,18 @@ pub async fn route(
                     // A read-only SELECT takes the linearizable-read path (read at a
                     // timestamp after dep-wait); LWT writes take the write path.
                     if let Statement::Select(sel) = &stmt {
-                        return route_accord_read(state, ctx, sel).await;
+                        // Boxed, as the schema statements are: serial reads
+                        // and LWTs are rare and their futures are several KiB.
+                        return Box::pin(route_accord_read(state, ctx, sel)).await;
                     }
-                    return route_lwt_via_accord(state, ctx, &stmt, peers.clone(), clock.clone())
-                        .await;
+                    return Box::pin(route_lwt_via_accord(
+                        state,
+                        ctx,
+                        &stmt,
+                        peers.clone(),
+                        clock.clone(),
+                    ))
+                    .await;
                 }
                 _ => {
                     return Err(CqlError::ServerError(
@@ -5106,6 +5116,113 @@ pub async fn route(
         Statement::Update(u) => route_update(state, ctx, u).await.map(RouteResult::Result),
         Statement::Delete(d) => route_delete(state, ctx, d).await.map(RouteResult::Result),
         Statement::Batch(b) => route_batch(state, ctx, b).await.map(RouteResult::Result),
+        Statement::Use(u) => {
+            validate_keyspace_exists(&state.schema, &u.keyspace)?;
+            let body = result::encode_set_keyspace(&u.keyspace);
+            Ok(RouteResult::SetKeyspace(u.keyspace, body))
+        }
+        Statement::Subscribe(spec) => {
+            let crate::ast::SubscribeSpec {
+                inner,
+                interval,
+                delta,
+                streams,
+            } = spec;
+            // Validate: inner must be a Select
+            match inner.as_ref() {
+                Statement::Select(s) => {
+                    let ks = s
+                        .keyspace
+                        .as_deref()
+                        .or(ctx.current_keyspace.as_deref())
+                        .ok_or_else(|| CqlError::Invalid("no keyspace specified".into()))?;
+                    state.schema.check_permission_borrowed(
+                        ctx.auth,
+                        Permission::Select,
+                        BorrowedResource::Table(ks, &s.table),
+                    )?;
+                }
+                _ => {
+                    return Err(CqlError::Invalid(
+                        "SUBSCRIBE requires a SELECT statement".into(),
+                    ))
+                }
+            }
+            // Snapshot mode re-executes the SELECT on an interval; CDC mode
+            // (ON LOCAL|COMMITTED) streams change events from the engine's CDC
+            // bus. The connection layer spawns the right delivery task per
+            // `streams`.
+            Ok(RouteResult::Subscribe {
+                inner,
+                interval,
+                delta,
+                streams,
+            })
+        }
+        Statement::Unsubscribe { stream_id } => Ok(RouteResult::Unsubscribe { stream_id }),
+        // Schema, role, permission and function statements: boxed so their
+        // futures (several KiB each) do not size the future of every
+        // request that routes here (t_7cba4b23; `spawned_request_task_stays_small`).
+        cold @ (Statement::CreateKeyspace(_)
+        | Statement::CreateTable(_)
+        | Statement::AlterTable(_)
+        | Statement::DropTable(_)
+        | Statement::AlterKeyspace(_)
+        | Statement::DropKeyspace(_)
+        | Statement::CreateRole(_)
+        | Statement::AlterRole(_)
+        | Statement::DropRole(_)
+        | Statement::ListRoles { .. }
+        | Statement::ListPermissions { .. }
+        | Statement::Grant(_)
+        | Statement::Revoke(_)
+        | Statement::GrantRole { .. }
+        | Statement::RevokeRole { .. }
+        | Statement::Truncate(_)
+        | Statement::Compact(_)
+        | Statement::CreateIndex(_)
+        | Statement::DropIndex(_)
+        | Statement::CreateType { .. }
+        | Statement::AlterType { .. }
+        | Statement::DropType { .. }
+        | Statement::CreateFunction { .. }
+        | Statement::DropFunction { .. }
+        | Statement::CreateAggregate { .. }
+        | Statement::DropAggregate { .. }) => {
+            Box::pin(route_schema_statement(state, ctx, cold)).await
+        }
+        Statement::Explain(s) => route_explain(state, ctx, *s).map(RouteResult::Result),
+        // Accord transaction control statements are handled by route_transactional
+        // (the connection layer) before reaching here. If one arrives, return void.
+        Statement::BeginTransaction { .. }
+        | Statement::TransactionBlock { .. }
+        | Statement::Commit { .. }
+        | Statement::Rollback { .. } => Ok(RouteResult::Result(crate::result::encode_void())),
+        // A transaction-scoped statement must be handled by route_transactional; if
+        // it reaches the normal router it is an internal routing bug — fail loud.
+        Statement::InTransaction { .. } => Err(CqlError::Invalid(
+            "transaction-scoped statement reached the normal router (internal error)".to_string(),
+        )),
+    };
+
+    // Track CQL metrics: increment per-opcode counter, and error counter on failure.
+    state.cql_metrics.inc_request(opcode);
+    if result.is_err() {
+        state.cql_metrics.inc_error();
+    }
+
+    result
+}
+
+/// [`route`] for schema, role, permission and function statements. A separate
+/// function so `route` can box it: these are rare, and their futures are
+/// several KiB that would otherwise be copied with every request's task.
+async fn route_schema_statement(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    stmt: Statement,
+) -> Result<RouteResult, CqlError> {
+    match stmt {
         Statement::CreateKeyspace(ck) => route_create_keyspace(state, ctx, ck)
             .await
             .map(RouteResult::Result),
@@ -5156,11 +5273,6 @@ pub async fn route(
         Statement::RevokeRole { role, member } => route_grant_role(state, ctx, role, member, false)
             .await
             .map(RouteResult::Result),
-        Statement::Use(u) => {
-            validate_keyspace_exists(&state.schema, &u.keyspace)?;
-            let body = result::encode_set_keyspace(&u.keyspace);
-            Ok(RouteResult::SetKeyspace(u.keyspace, body))
-        }
         Statement::Truncate(t) => route_truncate(state, ctx, t).await.map(RouteResult::Result),
         Statement::Compact(c) => route_compact(state, ctx, c).await.map(RouteResult::Result),
         Statement::CreateIndex(ci) => route_create_index(state, ctx, ci)
@@ -5169,45 +5281,6 @@ pub async fn route(
         Statement::DropIndex(di) => route_drop_index(state, ctx, di)
             .await
             .map(RouteResult::Result),
-        Statement::Subscribe(spec) => {
-            let crate::ast::SubscribeSpec {
-                inner,
-                interval,
-                delta,
-                streams,
-            } = spec;
-            // Validate: inner must be a Select
-            match inner.as_ref() {
-                Statement::Select(s) => {
-                    let ks = s
-                        .keyspace
-                        .as_deref()
-                        .or(ctx.current_keyspace.as_deref())
-                        .ok_or_else(|| CqlError::Invalid("no keyspace specified".into()))?;
-                    state.schema.check_permission_borrowed(
-                        ctx.auth,
-                        Permission::Select,
-                        BorrowedResource::Table(ks, &s.table),
-                    )?;
-                }
-                _ => {
-                    return Err(CqlError::Invalid(
-                        "SUBSCRIBE requires a SELECT statement".into(),
-                    ))
-                }
-            }
-            // Snapshot mode re-executes the SELECT on an interval; CDC mode
-            // (ON LOCAL|COMMITTED) streams change events from the engine's CDC
-            // bus. The connection layer spawns the right delivery task per
-            // `streams`.
-            Ok(RouteResult::Subscribe {
-                inner,
-                interval,
-                delta,
-                streams,
-            })
-        }
-        Statement::Unsubscribe { stream_id } => Ok(RouteResult::Unsubscribe { stream_id }),
         Statement::CreateType {
             keyspace,
             name,
@@ -5296,27 +5369,12 @@ pub async fn route(
         } => route_drop_aggregate(state, ctx, keyspace, name, arg_types, if_exists)
             .await
             .map(RouteResult::Result),
-        Statement::Explain(s) => route_explain(state, ctx, *s).map(RouteResult::Result),
-        // Accord transaction control statements are handled by route_transactional
-        // (the connection layer) before reaching here. If one arrives, return void.
-        Statement::BeginTransaction { .. }
-        | Statement::TransactionBlock { .. }
-        | Statement::Commit { .. }
-        | Statement::Rollback { .. } => Ok(RouteResult::Result(crate::result::encode_void())),
-        // A transaction-scoped statement must be handled by route_transactional; if
-        // it reaches the normal router it is an internal routing bug — fail loud.
-        Statement::InTransaction { .. } => Err(CqlError::Invalid(
-            "transaction-scoped statement reached the normal router (internal error)".to_string(),
+        // `route` sends only the statements matched above; anything else is
+        // a routing bug, reported to the client instead of executed.
+        _ => Err(CqlError::ServerError(
+            "internal: a non-schema statement reached route_schema_statement".into(),
         )),
-    };
-
-    // Track CQL metrics: increment per-opcode counter, and error counter on failure.
-    state.cql_metrics.inc_request(opcode);
-    if result.is_err() {
-        state.cql_metrics.inc_error();
     }
-
-    result
 }
 
 fn statement_query_label(stmt: &Statement, opcode: CqlOpcode) -> String {
@@ -6430,19 +6488,25 @@ async fn route_select(
     }
 }
 
-fn next_prepared_select_term<'a>(
+/// The term a prepared statement's template slot resolves to, taken rather
+/// than borrowed: a bind marker's value moves out of `bound_terms` (which keeps
+/// `Term::Null` in its place), so a blob bind moves into its `CqlValue`, and
+/// a partition key into its key, without a copy (t_7a1e2cc3). A literal in the
+/// template is borrowed. A fast path takes terms only once it can no longer
+/// return `None`, so the general path never sees a taken slot.
+fn take_prepared_term<'a>(
     template: &'a Term,
-    bound_terms: &'a [Term],
+    bound_terms: &mut [Term],
     bind_idx: &mut usize,
-) -> Option<&'a Term> {
+) -> Option<std::borrow::Cow<'a, Term>> {
     match template {
         Term::BindMarker(_) => {
-            let term = bound_terms.get(*bind_idx)?;
+            let term = bound_terms.get_mut(*bind_idx)?;
             *bind_idx += 1;
-            Some(term)
+            Some(std::borrow::Cow::Owned(std::mem::replace(term, Term::Null)))
         }
         other if term_has_bind_marker(other) => None,
-        other => Some(other),
+        other => Some(std::borrow::Cow::Borrowed(other)),
     }
 }
 
@@ -6489,14 +6553,14 @@ pub async fn route_prepared_select_fast(
     s: &SelectStatement,
     bound_terms: &[Term],
 ) -> Option<Result<RouteResult, CqlError>> {
-    route_prepared_select_fast_with_id(state, ctx, s, bound_terms, None).await
+    route_prepared_select_fast_with_id(state, ctx, s, &mut bound_terms.to_vec(), None).await
 }
 
 async fn route_prepared_select_fast_with_id(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
-    bound_terms: &[Term],
+    bound_terms: &mut [Term],
     id: Option<&[u8; 16]>,
 ) -> Option<Result<RouteResult, CqlError>> {
     let outcome = route_prepared_select_fast_inner(state, ctx, s, bound_terms, id).await?;
@@ -6511,12 +6575,28 @@ async fn route_prepared_select_fast_with_id(
     }))
 }
 
-/// Prepared EXECUTE entry point retaining immutable storage mappings by plan ID.
+/// Prepared EXECUTE entry point retaining immutable storage mappings by plan ID,
+/// for callers that keep their bind values: it copies them. Only tests call it;
+/// the EXECUTE handler uses [`route_prepared_select_fast_cached_taking`].
+#[cfg(test)]
 pub(crate) async fn route_prepared_select_fast_cached(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
     bound_terms: &[Term],
+    id: &[u8; 16],
+) -> Option<Result<RouteResult, CqlError>> {
+    route_prepared_select_fast_with_id(state, ctx, s, &mut bound_terms.to_vec(), Some(id)).await
+}
+
+/// [`route_prepared_select_fast_cached`] that takes its bind values instead of
+/// copying them: the EXECUTE handler's entry point. A `None` return leaves
+/// `bound_terms` untouched for the general path.
+pub(crate) async fn route_prepared_select_fast_cached_taking(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    s: &SelectStatement,
+    bound_terms: &mut [Term],
     id: &[u8; 16],
 ) -> Option<Result<RouteResult, CqlError>> {
     route_prepared_select_fast_with_id(state, ctx, s, bound_terms, Some(id)).await
@@ -6526,7 +6606,7 @@ async fn route_prepared_select_fast_inner(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: &SelectStatement,
-    bound_terms: &[Term],
+    bound_terms: &mut [Term],
     prepared_id: Option<&[u8; 16]>,
 ) -> Option<Result<RouteResult, CqlError>> {
     // `allow_filtering` is deliberately NOT disqualifying.
@@ -6642,14 +6722,14 @@ async fn route_prepared_select_fast_inner(
                 .columns
                 .get(&wc.column)
                 .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", wc.column)))?;
-            let term = next_prepared_select_term(&wc.value, bound_terms, &mut bind_idx)
-                .ok_or_else(|| {
+            let term =
+                take_prepared_term(&wc.value, bound_terms, &mut bind_idx).ok_or_else(|| {
                     CqlError::Invalid("unsupported prepared SELECT bind shape".into())
                 })?;
             let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
             pk_values_by_position.push((
                 col_meta.position,
-                bridge::term_to_cql_value(term, &cql_type)?,
+                bridge::term_into_cql_value(term, &cql_type)?,
             ));
         }
         let limit =
@@ -6674,7 +6754,7 @@ async fn route_prepared_select_fast_inner(
             .iter()
             .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, &state.schema))
             .collect::<Result<Vec<_>, _>>()?;
-        let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
+        let decorated_key = bridge::build_decorated_key_owned(pk_values, &pk_types)?;
         let table_id = TableId::new(&table_meta.keyspace, &table_meta.name);
         let read_strategy = keyspace_strategy(&state.schema, ks);
         let row_limit = limit.unwrap_or(0).max(0) as usize;
@@ -10391,6 +10471,18 @@ pub async fn route_prepared_insert_fast(
     s: &InsertStatement,
     bound_terms: &[Term],
 ) -> Option<Result<RouteResult, CqlError>> {
+    route_prepared_insert_fast_taking(state, ctx, s, &mut bound_terms.to_vec()).await
+}
+
+/// [`route_prepared_insert_fast`] that takes its bind values instead of
+/// copying them: the EXECUTE handler's entry point. A `None` return leaves
+/// `bound_terms` untouched for the general path.
+pub async fn route_prepared_insert_fast_taking(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    s: &InsertStatement,
+    bound_terms: &mut [Term],
+) -> Option<Result<RouteResult, CqlError>> {
     if let Some(error) = replica_write_error(state) {
         return Some(Err(error));
     }
@@ -10459,8 +10551,8 @@ pub async fn route_prepared_insert_fast(
         let mut bind_idx = 0usize;
 
         for (i, col_name) in s.columns.iter().enumerate() {
-            let term = next_prepared_insert_term(&s.values[i], bound_terms, &mut bind_idx)
-                .ok_or_else(|| {
+            let term =
+                take_prepared_term(&s.values[i], bound_terms, &mut bind_idx).ok_or_else(|| {
                     CqlError::Invalid("unsupported prepared INSERT bind shape".into())
                 })?;
             let col_meta = table_meta
@@ -10468,7 +10560,7 @@ pub async fn route_prepared_insert_fast(
                 .get(col_name)
                 .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", col_name)))?;
             let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
-            let value = bridge::term_to_cql_value(term, &cql_type)?;
+            let value = bridge::term_into_cql_value(term, &cql_type)?;
 
             match col_meta.kind {
                 ColumnKind::PartitionKey => pk_vals.push((col_meta.position, value)),
@@ -10540,7 +10632,7 @@ pub async fn route_prepared_insert_fast(
             .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, &state.schema))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
+        let decorated_key = bridge::build_decorated_key_owned(pk_values, &pk_types)?;
         let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
         if !collection_cells.is_empty() {
             row.cells.extend(collection_cells);
@@ -11052,9 +11144,7 @@ async fn read_lwt_row(
         &ck_idx,
         &storage_to_table_indices(meta),
     )
-    .map_err(|e| {
-        CqlError::CorruptCell(e.in_table(format!("{}.{}", target.ks, target.table_id.table)))
-    })?;
+    .map_err(|e| CqlError::from(e.in_table(format!("{}.{}", target.ks, target.table_id.table))))?;
     Ok(rows.into_iter().find(|row| {
         ck_idx
             .iter()
@@ -11121,9 +11211,11 @@ async fn route_update(
 
     if let Some(vtable) = state.schema.virtual_tables().get(ks, &s.table) {
         if s.if_exists || !s.if_conditions.is_empty() {
-            return Err(CqlError::ConditionalUnsupported {
-                scope: "an UPDATE of a virtual table",
-            });
+            return Err(CqlError::from(
+                crate::error::CqlErrorKind::ConditionalUnsupported {
+                    scope: "an UPDATE of a virtual table",
+                },
+            ));
         }
         return route_update_virtual_table(ctx, vtable.as_ref(), &s);
     }
@@ -11933,9 +12025,11 @@ async fn route_batch(
         .iter()
         .any(|s| crate::accord_router::classify_lwt(s).is_some())
     {
-        return Err(CqlError::ConditionalUnsupported {
-            scope: "a BATCH statement",
-        });
+        return Err(CqlError::from(
+            crate::error::CqlErrorKind::ConditionalUnsupported {
+                scope: "a BATCH statement",
+            },
+        ));
     }
 
     // A driver BATCH (opcode 0x0D) can carry members that each say
@@ -12899,12 +12993,72 @@ async fn route_drop_keyspace(
 
 // ── DDL: Table ───────────────────────────────────────────────────────────
 
+/// Why `peers` do not all read `fnf` files, or `None` when they do. Each peer
+/// is its host id and the capability bits it last advertised (`None` when no
+/// handshake with it has been seen). Unknown is not "reads `fnf`".
+fn fnf_unreadable_by(peers: &[(uuid::Uuid, Option<u32>)]) -> Option<String> {
+    let missing: Vec<String> = peers
+        .iter()
+        .filter(|(_, caps)| !caps.is_some_and(|c| c & ferrosa_net::handshake::CAP_FNF_READ != 0))
+        .map(|(host_id, caps)| match caps {
+            Some(_) => format!("{host_id} (its build does not read fnf)"),
+            None => format!("{host_id} (not connected, so its build is unknown)"),
+        })
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "sstable_format = 'fnf' needs every node of the cluster to run a build that reads fnf \
+         files; these do not: {}",
+        missing.join(", ")
+    ))
+}
+
+/// The cluster feature gate of ADR-022: a table takes `sstable_format = 'fnf'`
+/// only when every other node advertises `CAP_FNF_READ`. BTI needs no gate.
+/// A node with no peers (standalone) passes.
+async fn require_every_node_reads(
+    state: &SharedState,
+    format: ferrosa_sstable::fnf::SstableFormat,
+) -> Result<(), CqlError> {
+    if format != ferrosa_sstable::fnf::SstableFormat::Fnf {
+        return Ok(());
+    }
+    match fnf_unreadable_nodes(state).await {
+        None => Ok(()),
+        Some(why) => Err(CqlError::Invalid(why)),
+    }
+}
+
+/// Why the other nodes of this node's cluster do not all read `fnf` files, or
+/// `None` when they do. A node with no peers (standalone) has none to wait
+/// for.
+pub async fn fnf_unreadable_nodes(state: &SharedState) -> Option<String> {
+    use ferrosa_schema::system::peers::ClusterState as _;
+    let peers = state.cluster_state.load().peers();
+    let mut seen = Vec::with_capacity(peers.len());
+    for peer in &peers {
+        let caps = match &state.peer_manager {
+            Some(manager) => manager.peer_capabilities(peer.host_id).await,
+            None => None,
+        };
+        seen.push((peer.host_id, caps));
+    }
+    fnf_unreadable_by(&seen)
+}
+
 async fn route_create_table(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: CreateTableStatement,
 ) -> Result<BytesMut, CqlError> {
     let ks = resolve_keyspace(&s.keyspace, ctx.current_keyspace)?;
+    // Parsed before anything is built, so a bad value changes nothing.
+    let sstable_format = crate::table_options::sstable_format_option(&s.table_options)?;
+    if let Some(format) = sstable_format {
+        require_every_node_reads(state, format).await?;
+    }
 
     // Permission check (M8)
     state.schema.check_permission(
@@ -12987,11 +13141,22 @@ async fn route_create_table(
             .collect(),
         params: parse_table_params(&s.table_options),
         flags: HashSet::new(),
-        extensions: s
-            .extensions
-            .as_ref()
-            .map(|pairs| pairs.iter().cloned().collect())
-            .unwrap_or_default(),
+        extensions: {
+            let mut extensions: HashMap<String, String> = s
+                .extensions
+                .as_ref()
+                .map(|pairs| pairs.iter().cloned().collect())
+                .unwrap_or_default();
+            // `WITH sstable_format = 'fnf'` is stored as a table extension,
+            // where the storage engine reads it (ADR-022).
+            if let Some(format) = sstable_format {
+                extensions.insert(
+                    ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
+                    format.name().to_string(),
+                );
+            }
+            extensions
+        },
         is_system: false,
     };
 
@@ -13414,10 +13579,18 @@ async fn route_alter_table(
     // must carry the CURRENT params with the patch merged on.
     let option_patch = crate::table_options::TableOptionPatch::parse(&s.table_options)?;
 
-    let extensions: Option<HashMap<String, String>> =
+    let mut extensions: Option<HashMap<String, String>> =
         s.extensions.map(|pairs| pairs.into_iter().collect());
     if let Some(extensions) = &extensions {
         refuse_server_only_extensions(extensions)?;
+    }
+    // `WITH sstable_format = '...'` is stored as a table extension.
+    if let Some(format) = option_patch.sstable_format() {
+        require_every_node_reads(state, format).await?;
+        extensions.get_or_insert_with(HashMap::new).insert(
+            ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
+            format.name().to_string(),
+        );
     }
 
     let mut updates = TableUpdates {
@@ -17920,6 +18093,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// (component bytes, hex for replication). The compile runs on a blocking thread
 /// (it drives the QuickJS/wasmtime toolchain synchronously).
 #[cfg(feature = "asc-udf")]
+// compiles a UDF component for CREATE FUNCTION, once per DDL statement; AscError is ferrosa-udf's.
+#[allow(clippy::result_large_err)]
 async fn compile_assemblyscript_body(
     name: &str,
     body: &FunctionBodySource,
@@ -19118,6 +19293,7 @@ fn term_has_udf_call(term: &Term) -> bool {
 mod tests {
     mod conditional_schema_tests;
     mod forming_ddl_tests;
+    mod future_size_tests;
     use super::*;
     use crate::virtual_tables::active_queries::ActiveQueriesTable;
     use crate::virtual_tables::connections::ConnectionsTable;
@@ -19596,7 +19772,7 @@ mod tests {
         ] {
             let result = route(&state, &ctx, crate::parser::parse(query).unwrap()).await;
             assert!(
-                matches!(&result, Err(CqlError::Overloaded(message)) if message.contains("read replica")),
+                matches!(result.as_ref().map_err(CqlError::kind), Err(crate::error::CqlErrorKind::Overloaded(message)) if message.contains("read replica")),
                 "{query}: replica must reject before executing any mutation: {:?}",
                 result.as_ref().err()
             );
@@ -19614,7 +19790,10 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(fast, Some(Err(CqlError::Overloaded(_)))),
+            matches!(
+                fast.map(|r| r.map_err(CqlError::into_kind)),
+                Some(Err(crate::error::CqlErrorKind::Overloaded(_)))
+            ),
             "prepared fast path must reject replica writes"
         );
         let block = crate::parser::parse(
@@ -19625,7 +19804,10 @@ mod tests {
         let transaction =
             route_transactional(&state, &ctx, &block, &mut shim, std::time::Instant::now()).await;
         assert!(
-            matches!(transaction, Some(Err(CqlError::Overloaded(_)))),
+            matches!(
+                transaction.map(|r| r.map_err(CqlError::into_kind)),
+                Some(Err(crate::error::CqlErrorKind::Overloaded(_)))
+            ),
             "transaction dispatch must reject replica mutations before staging"
         );
         let selected = route(
@@ -20452,7 +20634,7 @@ mod tests {
             "the server must accept what it can before refusing"
         );
         assert!(
-            matches!(refusal, CqlError::Overloaded(_)),
+            matches!(refusal.kind(), crate::error::CqlErrorKind::Overloaded(_)),
             "a full buffer must refuse with the typed, retryable overload, not {refusal:?}"
         );
         assert_eq!(
@@ -20596,8 +20778,8 @@ mod tests {
             Some(wrong_partition.encode()),
         );
         assert!(matches!(
-            route_select_raw(&state, &wrong_partition_ctx, &page_select).await,
-            Err(CqlError::Protocol(message))
+            (route_select_raw(&state, &wrong_partition_ctx, &page_select).await).as_ref().map_err(CqlError::kind),
+            Err(crate::error::CqlErrorKind::Protocol(message))
                 if message.contains("does not belong to this bounded partition query")
         ));
 
@@ -20617,8 +20799,8 @@ mod tests {
             first_page.paging_state.clone(),
         );
         assert!(matches!(
-            route_select_raw(&state, &wrong_limit_ctx, &wrong_limit_select).await,
-            Err(CqlError::Protocol(message))
+            (route_select_raw(&state, &wrong_limit_ctx, &wrong_limit_select).await).as_ref().map_err(CqlError::kind),
+            Err(crate::error::CqlErrorKind::Protocol(message))
                 if message.contains("LIMIT does not match")
         ));
 
@@ -21099,7 +21281,10 @@ mod tests {
         };
         let res = route_accord_read(&state, &ctx, &scan).await;
         assert!(
-            matches!(res, Err(CqlError::Invalid(_))),
+            matches!(
+                res.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Invalid(_))
+            ),
             "range SELECT at SERIAL must be rejected (needs a partition-key equality)"
         );
     }
@@ -21134,7 +21319,10 @@ mod tests {
         };
         let res = route_accord_read(&state, &ctx, &point).await;
         assert!(
-            matches!(res, Err(CqlError::ServerError(_))),
+            matches!(
+                res.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::ServerError(_))
+            ),
             "linearizable SELECT without Accord wiring must fail loud, not fake a stale read"
         );
     }
@@ -22467,8 +22655,10 @@ mod tests {
             0x2200,
             "missing optional metadata is Invalid, not a privilege failure: {error}"
         );
-        assert!(matches!(error, CqlError::Invalid(ref message)
-            if message.contains("system_schema.scylla_tables")));
+        assert!(
+            matches!(error.kind(), crate::error::CqlErrorKind::Invalid(ref message)
+            if message.contains("system_schema.scylla_tables"))
+        );
 
         // Absence classification for metadata must not grant application reads.
         let admin = dev_auth();
@@ -22483,8 +22673,10 @@ mod tests {
         }
         let denied = crate::parser::parse("SELECT * FROM restricted.private_rows").unwrap();
         assert!(matches!(
-            route(&state, &ctx, denied).await,
-            Err(CqlError::Unauthorized(_))
+            route(&state, &ctx, denied)
+                .await
+                .map_err(CqlError::into_kind),
+            Err(crate::error::CqlErrorKind::Unauthorized(_))
         ));
     }
 
@@ -22690,7 +22882,7 @@ mod tests {
                 Err(e) => e,
                 Ok(_) => panic!("{cql}: a corrupt cell must fail the read, not return a NULL"),
             };
-            let CqlError::CorruptCell(inner) = &err else {
+            let crate::error::CqlErrorKind::CorruptCell(inner) = err.kind() else {
                 panic!("{cql}: expected CorruptCell, got {err:?}");
             };
             assert_eq!(inner.table(), Some("cc_ks.t"), "{cql}");
@@ -22755,7 +22947,7 @@ mod tests {
                 Err(e) => e,
                 Ok(_) => panic!("{cql}: a corrupt jsonb cell must fail the read, not return NULL"),
             };
-            let CqlError::CorruptCell(inner) = &err else {
+            let crate::error::CqlErrorKind::CorruptCell(inner) = err.kind() else {
                 panic!("{cql}: expected CorruptCell, got {err:?}");
             };
             assert_eq!(inner.table(), Some("cj_ks.t"), "{cql}");
@@ -23258,7 +23450,10 @@ mod tests {
             Err(err) => err,
         };
 
-        assert!(matches!(err, CqlError::Unauthorized(_)));
+        assert!(matches!(
+            err.kind(),
+            crate::error::CqlErrorKind::Unauthorized(_)
+        ));
     }
 
     #[tokio::test]
@@ -23311,7 +23506,7 @@ mod tests {
         };
 
         assert!(
-            matches!(err, CqlError::Invalid(ref message) if message.contains("COMPACT is not supported for ks.t")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(ref message) if message.contains("COMPACT is not supported for ks.t")),
             "expected clear COMPACT unsupported error, got {err:?}"
         );
     }
@@ -25015,6 +25210,192 @@ mod tests {
         route(state, &ctx, stmt).await.map(|_| ())
     }
 
+    /// The `sstable_format` extension of `ks.<table>` as the schema registry
+    /// and the storage engine each hold it.
+    fn sstable_format_of(state: &SharedState, table: &str) -> (Option<String>, Option<String>) {
+        let key = ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION;
+        let registry = state
+            .schema
+            .snapshot()
+            .tables
+            .get(&("ks".to_string(), table.to_string()))
+            .expect("table exists")
+            .extensions
+            .get(key)
+            .cloned();
+        let engine = state
+            .engine
+            .table_schema(&ferrosa_storage::TableId::new("ks", table))
+            .expect("table registered with the engine")
+            .extensions
+            .get(key)
+            .cloned();
+        (registry, engine)
+    }
+
+    /// `CREATE TABLE ... WITH sstable_format` and `ALTER TABLE ... WITH
+    /// sstable_format` reach the storage engine, which is what picks the
+    /// format of the next data file; a table that names none carries none.
+    #[tokio::test]
+    async fn sstable_format_is_set_by_create_and_alter_and_reaches_the_engine() {
+        let (state, _dir) = alter_options_fixture().await;
+        assert_eq!(
+            sstable_format_of(&state, "t"),
+            (None, None),
+            "a table that names no format carries none: BTI stays the default"
+        );
+
+        run_alter(
+            &state,
+            "CREATE TABLE ks.native (k int PRIMARY KEY, v text) WITH sstable_format = 'fnf'",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sstable_format_of(&state, "native"),
+            (Some("fnf".to_string()), Some("fnf".to_string()))
+        );
+
+        let before = alter_options_params(&state);
+        run_alter(&state, "ALTER TABLE ks.t WITH sstable_format = 'fnf'")
+            .await
+            .unwrap();
+        assert_eq!(
+            sstable_format_of(&state, "t"),
+            (Some("fnf".to_string()), Some("fnf".to_string()))
+        );
+        assert_eq!(
+            params_json(&alter_options_params(&state)),
+            params_json(&before),
+            "no other option changes"
+        );
+        run_alter(&state, "ALTER TABLE ks.t WITH sstable_format = 'bti'")
+            .await
+            .unwrap();
+        assert_eq!(
+            sstable_format_of(&state, "t"),
+            (Some("bti".to_string()), Some("bti".to_string()))
+        );
+
+        for refused in [
+            "ALTER TABLE ks.t WITH sstable_format = 'parquet'",
+            "CREATE TABLE ks.bad (k int PRIMARY KEY, v text) WITH sstable_format = 'parquet'",
+        ] {
+            let err = run_alter(&state, refused).await.unwrap_err();
+            assert!(
+                matches!(err.kind(), crate::error::CqlErrorKind::Invalid(msg) if msg.contains("sstable_format")),
+                "{refused}: {err:?}"
+            );
+        }
+        assert_eq!(
+            sstable_format_of(&state, "t").0,
+            Some("bti".to_string()),
+            "a refused ALTER changes nothing"
+        );
+        assert!(
+            !state
+                .schema
+                .snapshot()
+                .tables
+                .contains_key(&("ks".to_string(), "bad".to_string())),
+            "a refused CREATE creates nothing"
+        );
+    }
+
+    /// Every `Data.db` under `dir` whose path names `table`.
+    fn data_files_of(dir: &std::path::Path, table: &str) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        // Bounded by the directory tree of one test's temp dir.
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(&next).expect("read_dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.to_string_lossy().ends_with("Data.db")
+                    && path.to_string_lossy().contains(table)
+                {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    /// The cluster feature gate: `fnf` is refused while any other node has not
+    /// advertised that it reads `fnf`, and a node nobody has heard from counts
+    /// as one that does not.
+    #[test]
+    fn fnf_is_refused_until_every_other_node_advertises_it() {
+        use ferrosa_net::handshake::{CAP_FNF_READ, LOCAL_CAPABILITIES};
+        let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        assert_eq!(fnf_unreadable_by(&[]), None, "a node with no peers");
+        assert_eq!(
+            fnf_unreadable_by(&[(a, Some(LOCAL_CAPABILITIES)), (b, Some(CAP_FNF_READ))]),
+            None
+        );
+        let old_build = LOCAL_CAPABILITIES & !CAP_FNF_READ;
+        let why = fnf_unreadable_by(&[(a, Some(LOCAL_CAPABILITIES)), (b, Some(old_build))])
+            .expect("a node on an older build refuses the option");
+        assert!(
+            why.contains(&b.to_string()) && !why.contains(&a.to_string()),
+            "{why}"
+        );
+        let why = fnf_unreadable_by(&[(a, None)]).expect("an unknown node refuses the option");
+        assert!(why.contains("unknown"), "{why}");
+        assert_ne!(
+            LOCAL_CAPABILITIES & CAP_FNF_READ,
+            0,
+            "this build advertises it"
+        );
+    }
+
+    /// From CQL down to the bytes on disk: a table created with
+    /// `sstable_format = 'fnf'` flushes an fnf data file, and a SELECT reads
+    /// the row back out of it.
+    #[tokio::test]
+    async fn a_table_created_as_fnf_writes_fnf_files_and_selects_from_them() {
+        let (state, dir) = alter_options_fixture().await;
+        run_alter(
+            &state,
+            "CREATE TABLE ks.native (k int PRIMARY KEY, v text) WITH sstable_format = 'fnf'",
+        )
+        .await
+        .unwrap();
+        for i in 0..50 {
+            run_alter(
+                &state,
+                &format!("INSERT INTO ks.native (k, v) VALUES ({i}, 'value-{i}-end')"),
+            )
+            .await
+            .unwrap();
+        }
+        let tid = ferrosa_storage::TableId::new("ks", "native");
+        state.engine.flush(&tid).unwrap();
+
+        let files = data_files_of(dir.path(), "native");
+        assert!(!files.is_empty(), "the flush wrote a data file");
+        for file in &files {
+            let bytes = std::fs::read(file).unwrap();
+            assert_eq!(
+                ferrosa_sstable::fnf::sniff_format(&bytes),
+                ferrosa_sstable::fnf::SstableFormat::Fnf,
+                "{} is not an fnf file",
+                file.display()
+            );
+        }
+
+        let auth = dev_auth();
+        let ctx = alter_options_ctx(&auth);
+        let stmt = crate::parser::parse("SELECT v FROM ks.native WHERE k = 7").unwrap();
+        let RouteResult::Result(body) = route(&state, &ctx, stmt).await.unwrap() else {
+            panic!("a SELECT returns a result frame");
+        };
+        let contains = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(b"value-7-end"), "the row for k = 7 is returned");
+        assert!(!contains(b"value-8-end"), "and no other row");
+    }
+
     /// The red at the real entry point: ALTER, then read the options back from
     /// both the schema registry and the storage engine (compaction reads its
     /// purge horizon from the engine's schema).
@@ -25077,8 +25458,8 @@ mod tests {
         )
         .await
         .expect_err("an unknown option must be refused");
-        match &err {
-            CqlError::Invalid(msg) => {
+        match err.kind() {
+            crate::error::CqlErrorKind::Invalid(msg) => {
                 assert!(
                     msg.contains("no_such_option"),
                     "error must name the option: {msg}"
@@ -25130,8 +25511,8 @@ mod tests {
             let err = run_alter(&state, cql)
                 .await
                 .expect_err(&format!("{cql} must be refused"));
-            match &err {
-                CqlError::Invalid(msg) => assert!(
+            match err.kind() {
+                crate::error::CqlErrorKind::Invalid(msg) => assert!(
                     msg.contains(option),
                     "{cql}: error must name `{option}`: {msg}"
                 ),
@@ -25742,7 +26123,10 @@ mod tests {
                         .await
                         .err()
                         .expect("pair without primary authority must reject DDL");
-                    assert!(matches!(error, CqlError::Overloaded(_)), "{mode}: {error}");
+                    assert!(
+                        matches!(error.kind(), crate::error::CqlErrorKind::Overloaded(_)),
+                        "{mode}: {error}"
+                    );
                     continue;
                 }
                 route(&state, &ks_ctx, stmt)
@@ -27045,7 +27429,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            matches!(err, CqlError::Invalid(message) if message.contains("requires filtering")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(message) if message.contains("requires filtering")),
             "the existing partial partition-key filtering refusal must remain explicit"
         );
     }
@@ -34578,7 +34962,7 @@ mod tests {
 
     fn assert_unauthorized_without_row_data(err: &CqlError, cql: &str) {
         assert!(
-            matches!(err, CqlError::Unauthorized(_)),
+            matches!(err.kind(), crate::error::CqlErrorKind::Unauthorized(_)),
             "`{cql}` must fail with Unauthorized, got {err:?}"
         );
         let text = format!("{err:?} {err}");
@@ -35402,7 +35786,10 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(result.err(), Some(CqlError::Invalid(_))),
+            matches!(
+                result.err().map(crate::error::CqlError::into_kind),
+                Some(crate::error::CqlErrorKind::Invalid(_))
+            ),
             "an unknown vector index method must fail loudly"
         );
     }
@@ -36738,7 +37125,10 @@ mod tests {
             let result = mutation.await;
             writer.join().unwrap();
             assert!(
-                matches!(result, Err(CqlError::Unauthorized(_))),
+                matches!(
+                    result.as_ref().map_err(CqlError::kind),
+                    Err(crate::error::CqlErrorKind::Unauthorized(_))
+                ),
                 "a revoked grant must prevent {statement}: {:?}",
                 result.as_ref().err()
             );
@@ -36850,7 +37240,10 @@ mod tests {
         let result = mutation.await;
         writer.join().unwrap();
         assert!(
-            matches!(result, Err(CqlError::Unauthorized(_))),
+            matches!(
+                result.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Unauthorized(_))
+            ),
             "revoked authority must prevent {statement}: {:?}",
             result.as_ref().err()
         );
@@ -36978,7 +37371,10 @@ mod tests {
         let result = mutation.await;
         writer.join().unwrap();
         assert!(
-            matches!(result, Err(CqlError::Invalid(_))),
+            matches!(
+                result.as_ref().map_err(CqlError::kind),
+                Err(crate::error::CqlErrorKind::Invalid(_))
+            ),
             "a removed state function must refuse the queued aggregate: {:?}",
             result.as_ref().err()
         );
@@ -37604,8 +38000,8 @@ mod tests {
             Ok(_) => panic!("LWT must fail closed until the local Accord state is published"),
         };
 
-        match error {
-            CqlError::ServerError(message) => assert!(
+        match error.into_kind() {
+            crate::error::CqlErrorKind::ServerError(message) => assert!(
                 message.contains("local Accord state unpublished"),
                 "failure must identify the unsafe missing local state: {message:?}"
             ),
@@ -37667,8 +38063,8 @@ mod tests {
             Ok(_) => panic!("LWT in cluster mode must return an error, not silently succeed"),
         };
 
-        match err {
-            CqlError::ServerError(msg) => {
+        match err.into_kind() {
+            crate::error::CqlErrorKind::ServerError(msg) => {
                 assert!(
                     msg.contains("p0-03b-accord-implementation-gap.md"),
                     "error must reference the gap spec, got: {msg:?}"
@@ -37715,7 +38111,9 @@ mod tests {
         .await;
 
         // Must not be the p0-03 ServerError.
-        if let Err(CqlError::ServerError(ref msg)) = result {
+        if let Err(crate::error::CqlErrorKind::ServerError(msg)) =
+            result.as_ref().map_err(crate::error::CqlError::kind)
+        {
             assert!(
                 !msg.contains("p0-03b-accord-implementation-gap"),
                 "standalone mode must not trigger the LWT Accord gap error, got: {msg:?}"
@@ -39694,7 +40092,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            matches!(&err, CqlError::Invalid(message) if message.contains("declared clustering-key order")),
+            matches!(err.kind(), crate::error::CqlErrorKind::Invalid(message) if message.contains("declared clustering-key order")),
             "invalid tuple order must fail before reading an empty partition: {err}"
         );
     }

@@ -341,6 +341,10 @@ pub fn validate_clustering_shape(
     Ok(())
 }
 
+/// `TableSchema::extensions` key holding the table's data file format,
+/// `bti` or `fnf`. Absent means the node's default (ADR-022).
+pub const SSTABLE_FORMAT_EXTENSION: &str = "sstable_format";
+
 /// `TableSchema::extensions` key holding the table's `gc_grace_seconds`.
 pub const GC_GRACE_EXTENSION: &str = "gc_grace_seconds";
 

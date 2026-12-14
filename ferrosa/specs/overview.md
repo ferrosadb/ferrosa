@@ -33,7 +33,7 @@ off the bulk-write path.
 | Module | Responsibility |
 |--------|----------------|
 | `main.rs` (~2.8k LoC) | The full startup sequence + the maintenance loop + graceful shutdown; pure config/host_id helpers are unit-tested here |
-| `runtime.rs` | `RuntimeManager` — dedicated `raft` / `data` / `cql` / `background` tokio runtimes |
+| `runtime.rs` | `RuntimeManager` — dedicated `raft` / `data` / `cql` / `background` tokio runtimes, sized by `RuntimeConfig` (`[runtime]` TOML or `FERROSA_*` env; malformed values refused at startup) |
 | `repair_wiring.rs` | `BinaryRepairContext`, `build_repair_executor` — binds self-heal + anti-entropy repair to the live ring/peer manager |
 | `cql_broadcast.rs` | `parse_cql_broadcast` — externally-advertised CQL address for `system.local` |
 | `web/` | Axum console: `api`, `auth`, `debug`, `observability`, `readiness`, `snapshots`, `static_files`, `ws` |
@@ -87,6 +87,9 @@ replication uniform.
    for internode/graph/auth. `[internode].broadcast` updates the resolved socket
    and preserves the exact configured host/port in `NetConfig::internode_broadcast`
    so the internode handshake does not lose a peer's distinct listening port.
+   The jemalloc decay windows (`[memory] jemalloc_dirty_decay_ms` /
+   `jemalloc_muzzy_decay_ms`) follow the same bridge and are applied to every
+   arena right after `validate_performance_tunables`.
 4. **Auth is driven from one switch.** `FERROSA_AUTH_ENABLED` (or
    `[cql].auth_enabled`) is the source of truth; `resolve_auth_disabled` derives
    the CQL/web/graph/Bolt `auth_disabled` flag. `FERROSA_AUTH_DISABLED` is a
@@ -123,6 +126,17 @@ within a restart intensity, a hung flush is reported as a stall, an impaired tas
 holds `/readyz` at 503, and past the intensity the process syncs the commit log
 and aborts (FMEA FE-9). Shutdown
 drains cluster tasks → internode → memtables → schema in a 30 s timeout window.
+
+## Error reporting (Sentry)
+
+`sentry_reporting.rs` installs the Sentry layer only when `FERROSA_SENTRY_DSN`
+is a usable `https://` DSN; without one there is no layer at all. When
+installed, the layer sits behind a per-layer WARN filter, so INFO and DEBUG
+callsites are disabled for it and no request path calls into Sentry: ERROR
+becomes an event, WARN a breadcrumb, and spans never become Sentry spans
+(`span_filter` refuses all). Before this, the default span filter turned the
+storage engine's per-read INFO span into a Sentry transaction on every read,
+with or without a DSN (4.5% of node CPU at saturation, lab 2026-12-12).
 
 ## Position in the dependency graph
 

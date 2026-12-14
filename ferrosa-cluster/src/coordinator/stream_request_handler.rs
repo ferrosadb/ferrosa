@@ -757,10 +757,69 @@ pub trait SinkFactory: Send + Sync {
     fn for_peer(&self, from: PeerId, request_id: u32) -> Self::Sink;
 }
 
+/// How long a frame waits for a lane that is reconnecting before it is given
+/// up. A peer that restarted is reachable again in about a second; the
+/// coordinator's idle timeout is 30 s, so the wait must end well inside it.
+const FRAME_RECONNECT_BUDGET: Duration = Duration::from_secs(10);
+
+/// Pause between attempts while the lane reconnects.
+const FRAME_RECONNECT_BACKOFF: Duration = Duration::from_millis(25);
+
+/// Runs `fire` until it succeeds, retrying only while the lane reports that it
+/// is reconnecting, for at most `budget`.
+///
+/// A coordinator that has just restarted asks its replicas for a range before
+/// their outbound lanes to it are back. Without the wait the first chunk is
+/// dropped and the coordinator sits out its idle timeout (t_5615f746). Any
+/// other error is returned at once: waiting does not cure it.
+async fn fire_through_reconnect<F, Fut>(
+    mut fire: F,
+    budget: Duration,
+    backoff: Duration,
+) -> ferrosa_net::error::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ferrosa_net::error::Result<()>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let error = match fire().await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let reconnecting = matches!(error.kind(), ferrosa_net::error::NetErrorKind::Reconnecting);
+        if !reconnecting || tokio::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        tokio::time::sleep(backoff).await;
+    }
+}
+
+/// Whether a stream may still send. It closes at the first lost frame and
+/// never reopens: frames are not retransmitted, so anything sent after a loss
+/// would follow a hole.
+#[derive(Default)]
+struct FrameGate {
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl FrameGate {
+    fn open(&self) -> bool {
+        !self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Closes the gate. True for the call that closed it, which is the one
+    /// that reports the loss.
+    fn close(&self) -> bool {
+        !self.closed.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
 /// Production sink: fires every chunk back to the originating peer
-/// via `PeerManager::fire` on `Lane::Bulk`. Wire-side errors are
-/// logged and dropped — the coordinator's `IdleTimeoutWatchdog`
-/// surfaces stalled streams independently.
+/// via `PeerManager::fire` on `Lane::Bulk`. A frame fired while the lane is
+/// reconnecting waits for it (`fire_through_reconnect`). A frame that is
+/// lost all the same is reported once and ends the stream: nothing is sent
+/// after it, and the coordinator's `IdleTimeoutWatchdog` fails the read.
 ///
 /// A request whose originator is this node cannot be answered over the
 /// network: `PeerManager` never holds an entry for the local host_id, so every
@@ -773,6 +832,7 @@ pub struct PeerFireSink {
     target: uuid::Uuid,
     request_id: u32,
     self_target_reported: std::sync::atomic::AtomicBool,
+    gate: FrameGate,
 }
 
 impl PeerFireSink {
@@ -782,6 +842,7 @@ impl PeerFireSink {
             target,
             request_id,
             self_target_reported: std::sync::atomic::AtomicBool::new(false),
+            gate: FrameGate::default(),
         }
     }
 
@@ -811,12 +872,24 @@ impl ChunkSink for PeerFireSink {
             }
             return;
         }
-        if let Err(e) = self.peers.fire(self.target, msg, Lane::Bulk).await {
-            tracing::warn!(
-                request_id = self.request_id,
-                target = %self.target,
-                "stream chunk fire failed: {e}"
-            );
+        if !self.gate.open() {
+            return;
+        }
+        let sent = fire_through_reconnect(
+            || self.peers.fire(self.target, msg.clone(), Lane::Bulk),
+            FRAME_RECONNECT_BUDGET,
+            FRAME_RECONNECT_BACKOFF,
+        )
+        .await;
+        if let Err(e) = sent {
+            if self.gate.close() {
+                tracing::error!(
+                    request_id = self.request_id,
+                    target = %self.target,
+                    "range stream frame lost: {e}; nothing more is sent on this stream, and \
+                     the coordinator fails the read at its idle timeout"
+                );
+            }
         }
     }
 }
@@ -940,6 +1013,86 @@ where
         // Streaming responses ride on fire-and-forget chunks; no
         // synchronous reply.
         None
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const BACKOFF: Duration = Duration::from_millis(1);
+
+    /// A lane to a peer that restarted is `Reconnecting` for about a second.
+    /// A frame fired in that window must be sent once the lane is back, not
+    /// dropped: a dropped chunk leaves the coordinator waiting out its idle
+    /// timeout for a stream that will never finish.
+    #[tokio::test]
+    async fn a_frame_fired_while_the_lane_reconnects_is_sent_once_it_is_back() {
+        let calls = AtomicU32::new(0);
+        let sent = fire_through_reconnect(
+            || async {
+                match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => Err(ferrosa_net::error::NetError::reconnecting()),
+                    _ => Ok(()),
+                }
+            },
+            Duration::from_secs(5),
+            BACKOFF,
+        )
+        .await;
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_lane_that_never_comes_back_fails_the_frame_within_the_budget() {
+        let calls = AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        let sent = fire_through_reconnect(
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(ferrosa_net::error::NetError::reconnecting())
+            },
+            Duration::from_millis(40),
+            BACKOFF,
+        )
+        .await;
+        let error = sent.expect_err("the lane never reconnected");
+        assert!(matches!(
+            error.kind(),
+            ferrosa_net::error::NetErrorKind::Reconnecting
+        ));
+        assert!(calls.load(Ordering::SeqCst) > 1, "it retried");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn an_error_that_waiting_cannot_cure_is_not_retried() {
+        let calls = AtomicU32::new(0);
+        let sent = fire_through_reconnect(
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(ferrosa_net::error::NetError::lane_shutdown())
+            },
+            Duration::from_secs(5),
+            BACKOFF,
+        )
+        .await;
+        assert!(sent.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Chunks carry no retransmission. Once one is lost, a later frame (above
+    /// all the `Done`) must not follow it, or the coordinator could read a
+    /// stream with a hole in it as complete.
+    #[test]
+    fn nothing_is_sent_after_a_lost_frame() {
+        let gate = FrameGate::default();
+        assert!(gate.open());
+        assert!(gate.close(), "the first loss is the one to report");
+        assert!(!gate.open());
+        assert!(!gate.close(), "later losses are not reported again");
     }
 }
 

@@ -14,8 +14,16 @@ name: Scheduled failure alert
 # Fail loud: if the issue cannot be filed or commented on, this job fails, so
 # the run shows the alert itself is broken. It never turns a red run green.
 #
+# It is the ONLY issue filer for a scheduled failure. Workflows that used to file
+# their own issue (nightly-fuzz, nightly-sim, jepsen-multi-dc, the Elle cert)
+# pass what made theirs
+# useful instead: `details` (what failed, where to look), `labels`, and
+# `log-artifact` (+ `log-files`), an artifact whose files' last 3,000
+# characters go into the issue or comment. Two filers meant two issues per red night, and the old ones
+# created a new issue every night and discarded their own filing errors.
+#
 # tests/ci/test_scheduled_failure_alert.py pins that every workflow with a
-# `schedule:` trigger calls this.
+# `schedule:` trigger calls this, and that no workflow files its own issue.
 
 on:
   workflow_call:
@@ -24,6 +32,26 @@ on:
         description: "toJSON(needs) from the caller, to name the jobs that failed"
         required: true
         type: string
+      details:
+        description: "Markdown for the issue and each comment: what failed and where to look"
+        required: false
+        type: string
+        default: ""
+      labels:
+        description: "Comma-separated labels to add besides scheduled-failure (they must exist)"
+        required: false
+        type: string
+        default: ""
+      log-artifact:
+        description: "An artifact of the calling run whose files' tails go into the issue"
+        required: false
+        type: string
+        default: ""
+      log-files:
+        description: "Space-separated paths inside log-artifact to quote; empty quotes every file"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -35,12 +63,28 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # A run can fail before it uploads its logs. The issue is still filed, and
+      # its body says the logs are missing (see `extra` below), so the fallback
+      # is visible where the reader looks.
+      - name: Download the run's logs
+        id: logs
+        if: inputs.log-artifact != ''
+        continue-on-error: true
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ${{ inputs.log-artifact }}
+          path: alert-logs
       - name: Open or update the issue for this workflow
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           WORKFLOW: ${{ github.workflow }}
           NEEDS_JSON: ${{ inputs.needs-json }}
+          DETAILS: ${{ inputs.details }}
+          LABELS: ${{ inputs.labels }}
+          LOG_ARTIFACT: ${{ inputs.log-artifact }}
+          LOG_FILES: ${{ inputs.log-files }}
+          LOGS_OUTCOME: ${{ steps.logs.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -50,17 +94,48 @@ jobs:
             failed="no needed job reported a failure; the run was cancelled"
           fi
           line="Run ${RUN_URL} on \`${GITHUB_SHA::10}\` ($(date -u +%FT%TZ)): ${failed}"
+          extra="${DETAILS}"
+          if [ -n "$LOG_ARTIFACT" ]; then
+            if [ "$LOGS_OUTCOME" = success ]; then
+              if [ -n "$LOG_FILES" ]; then
+                read -ra files <<<"$LOG_FILES"
+              else
+                mapfile -t files < <(cd alert-logs && find . -type f | sed 's|^\./||' | sort)
+              fi
+              for f in "${files[@]}"; do
+                if [ -f "alert-logs/$f" ]; then
+                  extra+=$(printf '\n\n### %s (last 3,000 characters)\n```\n%s\n```' \
+                    "$f" "$(tail -c 3000 "alert-logs/$f")")
+                else
+                  extra+=$(printf '\n\n### %s\nNot in the `%s` artifact.' "$f" "$LOG_ARTIFACT")
+                fi
+              done
+            else
+              echo "::warning::artifact ${LOG_ARTIFACT} could not be downloaded; filing without its logs"
+              extra+=$(printf '\n\nThe run left no `%s` artifact, so no logs are attached.' "$LOG_ARTIFACT")
+            fi
+          fi
+          # GitHub refuses a body over 65,536 characters; a refused body would
+          # fail the alert, so keep the head and say it was cut.
+          if [ "${#extra}" -gt 60000 ]; then
+            extra="${extra:0:60000}"$'\n\n(cut at 60,000 characters; the artifact has the rest)'
+          fi
+          label_args=(--label scheduled-failure)
+          IFS=',' read -ra more <<<"$LABELS"
+          for l in "${more[@]}"; do
+            if [ -n "$l" ]; then label_args+=(--label "$l"); fi
+          done
           gh label create scheduled-failure --color B60205 \
             --description "A scheduled workflow failed; one open issue per workflow" --force
           number=$(gh issue list --state open --label scheduled-failure --limit 200 \
             --json number,title --jq "map(select(.title == \"${title}\")) | .[0].number // empty")
           if [ -n "$number" ]; then
-            gh issue comment "$number" --body "Failed again. ${line}"
+            gh issue comment "$number" --body "$(printf 'Failed again. %s%s\n' "$line" "${extra:+$'\n\n'$extra}")"
             echo "commented on #${number}"
           else
-            gh issue create --title "$title" --label scheduled-failure --body "$(printf '%s\n\n%s\n\n%s\n' \
+            gh issue create --title "$title" "${label_args[@]}" --body "$(printf '%s\n\n%s%s\n\n%s\n' \
               "\`${WORKFLOW}\` failed on its schedule. Later failures are added here as comments." \
-              "${line}" \
+              "${line}" "${extra:+$'\n\n'$extra}" \
               "Close this issue when the cause is fixed. The next failure opens a new one.")"
           fi
           echo "::error::${WORKFLOW} failed on its schedule: ${failed}"

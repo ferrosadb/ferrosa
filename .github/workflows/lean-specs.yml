@@ -185,9 +185,9 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    # A nightly failure is reported by the `alert` job below, not by a step here.
     permissions:
       contents: read
-      issues: write
     env:
       # The pin. `baseline.json` says which build the numbers in it came from, and the
       # check fails when these disagree with it -- comparing counts across toolchains is
@@ -364,23 +364,6 @@ jobs:
           path: .ci-artifacts/lean-gap-diagnostics.json
           if-no-files-found: error
           retention-days: 7
-
-      # A nightly red with no reader is a silent failure. Open one tracking issue, or comment
-      # on the open one, naming the run, so growth on main is seen the next morning.
-      - name: Report a nightly failure
-        if: ${{ failure() && github.event_name == 'schedule' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          title="Lean gap ratchet failed on main"
-          body="Nightly ratchet failed at ${GITHUB_SHA}: ${RUN_URL}"
-          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
-          if [ -n "$issue" ]; then
-            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
-          fi
 
       # Shrinking is a result, not a failure. This records it into an artifact and refuses
       # if anything grew or a crate left the gate, so the artifact is a decision, not a dump.

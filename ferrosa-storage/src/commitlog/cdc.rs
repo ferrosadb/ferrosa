@@ -579,7 +579,10 @@ mod tests {
         .unwrap();
 
         let error = CdcCheckpoint::load(dir.path()).unwrap_err();
-        assert!(matches!(error, ferrosa_common::Error::InvalidFormat(_)));
+        assert!(matches!(
+            error.kind(),
+            ferrosa_common::ErrorKind::InvalidFormat(_)
+        ));
         assert!(error.to_string().contains("exceeds 4096 bytes"));
     }
 

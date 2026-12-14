@@ -1,4 +1,7 @@
 //! Ungrouped aggregates consume rows without sorting or retaining payloads.
+
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
 use ferrosa_sql::exec::{hash_aggregate, AggFunc, AggSpec, TryRowStream};
 use ferrosa_sql::spill::{DirReserver, SpillCtx, SpillError};
 use ferrosa_sql::types::{Row, Value};

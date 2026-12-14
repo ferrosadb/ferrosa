@@ -60,6 +60,8 @@ use crate::memtable::Memtable;
 use crate::merge;
 use crate::range_merger::ColumnOrdinalMapping;
 mod index_read;
+#[cfg(test)]
+mod point_read_early_exit_tests;
 mod write;
 
 /// What a flush did to the table's SSTable set.
@@ -94,6 +96,58 @@ enum SstableMappingOutcome {
 /// `TableStore` so resident reader memory is `O(reader_cap)` across all tables.
 pub(crate) type SharedReaderPool<R> =
     Arc<crate::reader_pool::ReaderPool<(String, u64), SSTableReader<R>>>;
+
+/// Borrowed view of a [`SharedReaderPool`] key, so a point read can look a
+/// reader up as `(&str, u64)` without allocating the owned `(String, u64)`.
+///
+/// Its `Hash` and `Eq` must agree with the owned tuple's: the table key is
+/// hashed as a `str`, then the generation, the order the tuple hashes its
+/// fields in. `reader_pool_key_ref_matches_owned_key` pins that; if the two
+/// ever disagreed a lookup would miss and fall through to the owned-key path,
+/// which is slower but still correct.
+pub(crate) trait ReaderPoolKeyRef {
+    fn table_key(&self) -> &str;
+    fn generation(&self) -> u64;
+}
+
+impl ReaderPoolKeyRef for (String, u64) {
+    fn table_key(&self) -> &str {
+        &self.0
+    }
+    fn generation(&self) -> u64 {
+        self.1
+    }
+}
+
+impl ReaderPoolKeyRef for (&str, u64) {
+    fn table_key(&self) -> &str {
+        self.0
+    }
+    fn generation(&self) -> u64 {
+        self.1
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn ReaderPoolKeyRef + 'a> for (String, u64) {
+    fn borrow(&self) -> &(dyn ReaderPoolKeyRef + 'a) {
+        self
+    }
+}
+
+impl std::hash::Hash for dyn ReaderPoolKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.table_key().hash(state);
+        self.generation().hash(state);
+    }
+}
+
+impl PartialEq for dyn ReaderPoolKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation() == other.generation() && self.table_key() == other.table_key()
+    }
+}
+
+impl Eq for dyn ReaderPoolKeyRef + '_ {}
 
 /// Test-only instrumentation that makes the large-range data-bound contract
 /// observable: it tracks how many `Partition` bodies the streaming read paths
@@ -418,6 +472,10 @@ pub(crate) struct SstableDescriptor {
     /// Whether either persisted key bound uses the legacy non-byte-comparable
     /// encoding and therefore needs a sorting rewrite.
     pub legacy_format: bool,
+    /// Writer-recorded write-time bounds a point read may use to skip this
+    /// SSTable, or `None` when it must always be read (no record in the file,
+    /// legacy timestamps, or a shape the early exit does not cover).
+    pub(crate) point_skip: Option<PointSkipBounds>,
     /// What compaction planning last reported about this generation's local
     /// components, shared by every clone of the descriptor so a view swap
     /// does not reset it. Planning runs over every SSTable on every pass, so
@@ -427,6 +485,167 @@ pub(crate) struct SstableDescriptor {
     /// Shared by view clones; a new descriptor starts unresolved. Failures are
     /// never memoized, and callers must check quarantine before consulting it.
     cached_table_deletion: Arc<std::sync::OnceLock<DeletionTime>>,
+}
+
+/// Per-store counts of the SSTable work point reads did. The process-wide
+/// `ferrosa_storage_read_limited_rows_*` counters carry the same events for
+/// operators; these exist per store so a test (or a bench) can measure one
+/// table without other tables' reads in the number.
+#[derive(Debug)]
+struct PointReadStats {
+    /// SSTables whose partition a point read decoded (a "hit").
+    sstable_partitions_read: std::sync::atomic::AtomicU64,
+    /// SSTables a point read did not open because the sources it had already
+    /// read dominated their write-time bounds.
+    sstables_skipped_by_timestamp: std::sync::atomic::AtomicU64,
+    /// Whether point reads on this store may stop before reading every
+    /// SSTable (`specs/point-read-early-exit.md`).
+    early_exit: std::sync::atomic::AtomicBool,
+}
+
+impl PointReadStats {
+    fn new() -> Self {
+        Self {
+            sstable_partitions_read: std::sync::atomic::AtomicU64::new(0),
+            sstables_skipped_by_timestamp: std::sync::atomic::AtomicU64::new(0),
+            early_exit: std::sync::atomic::AtomicBool::new(point_read_early_exit_default()),
+        }
+    }
+}
+
+/// Process default for the point-read early exit: on, unless
+/// `FERROSA_POINT_READ_EARLY_EXIT` is `0`, `false` or `off`. Turning it off
+/// restores the read-every-SSTable behaviour and is reported once at WARN.
+fn point_read_early_exit_default() -> bool {
+    static DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        let disabled = matches!(
+            std::env::var("FERROSA_POINT_READ_EARLY_EXIT").as_deref(),
+            Ok("0" | "false" | "off")
+        );
+        if disabled {
+            tracing::warn!(
+                "FERROSA_POINT_READ_EARLY_EXIT disables the point-read early exit: every \
+                 point read reads the partition from every SSTable that holds the key"
+            );
+        }
+        !disabled
+    })
+}
+
+/// What a point read may assume about one SSTable without opening it: the
+/// writer-recorded upper bound on every timestamp in the file, for a file
+/// whose shape guarantees that all it can hold for a key is one row of simple
+/// cells (`specs/point-read-early-exit.md`, I2 b and I4).
+///
+/// `None` on the descriptor means the file is read on every point read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PointSkipBounds {
+    /// No cell, liveness, row deletion or partition deletion in the file is
+    /// newer than this.
+    max_timestamp: i64,
+    has_partition_deletion: bool,
+    has_row_deletion: bool,
+}
+
+impl PointSkipBounds {
+    fn from_reader<R: ReadAt + Send + Sync + 'static>(reader: &SSTableReader<R>) -> Option<Self> {
+        let bounds = reader.write_time_bounds()?;
+        let header = reader.header();
+        let simple_cells_only = header.regular_columns.iter().all(|(_, type_name)| {
+            !ferrosa_sstable::marshal::is_multicell(type_name)
+                && !type_name.contains("CounterColumnType")
+        });
+        let one_simple_row = header.clustering_types.is_empty()
+            && header.static_columns.is_empty()
+            && !header.complex_collections
+            && !bounds.has_static_row
+            && simple_cells_only;
+        one_simple_row.then_some(Self {
+            max_timestamp: bounds.max_timestamp,
+            has_partition_deletion: bounds.has_partition_deletion,
+            has_row_deletion: bounds.has_row_deletion,
+        })
+    }
+}
+
+/// What the sources a point read has already read prove about the answer,
+/// kept so an unread SSTable can be skipped when nothing in it can change the
+/// merged partition (`specs/point-read-early-exit.md`, I2).
+///
+/// Only built for a table with no clustering and no static columns: there a
+/// partition is one row, and every source's rows fold into it.
+struct PointReadCoverage {
+    /// Cleared when a source has a shape the proof does not cover.
+    provable: bool,
+    /// Newest partition deletion read, `i64::MIN` if none.
+    partition_deletion: i64,
+    /// Newest row deletion read, `i64::MIN` if none.
+    row_deletion: i64,
+    /// Newest primary-key liveness read, `i64::MIN` if none.
+    liveness: i64,
+    /// Per regular column of the current schema: the newest simple
+    /// (path-less) cell read, `i64::MIN` if none.
+    cells: smallvec::SmallVec<[i64; 8]>,
+}
+
+impl PointReadCoverage {
+    fn new(regular_columns: usize) -> Self {
+        Self {
+            provable: true,
+            partition_deletion: i64::MIN,
+            row_deletion: i64::MIN,
+            liveness: i64::MIN,
+            cells: smallvec::smallvec![i64::MIN; regular_columns],
+        }
+    }
+
+    /// A deletion the merge could keep or drop depending on source order: not
+    /// live, yet carrying the "live" timestamp. No writer produces one; if a
+    /// source holds one the read falls back to reading everything.
+    fn is_unordered_deletion(deletion: DeletionTime) -> bool {
+        !deletion.is_live() && deletion.marked_for_delete_at == i64::MIN
+    }
+
+    /// Fold one source that was read into the coverage.
+    fn observe(&mut self, source: &Partition) {
+        self.partition_deletion = self
+            .partition_deletion
+            .max(source.deletion.marked_for_delete_at);
+        if source.static_row.is_some() || Self::is_unordered_deletion(source.deletion) {
+            self.provable = false;
+        }
+        for row in &source.rows {
+            if !row.clustering.is_empty() || Self::is_unordered_deletion(row.deletion) {
+                self.provable = false;
+            }
+            self.row_deletion = self.row_deletion.max(row.deletion.marked_for_delete_at);
+            self.liveness = self.liveness.max(row.primary_key_liveness.timestamp);
+            for (column, cell) in &row.cells {
+                match self.cells.get_mut(usize::from(*column)) {
+                    // An element cell of a collection covers nothing: only a
+                    // simple cell decides its whole column.
+                    Some(newest) if cell.path.is_none() => {
+                        *newest = (*newest).max(cell.timestamp);
+                    }
+                    Some(_) => {}
+                    None => self.provable = false,
+                }
+            }
+        }
+    }
+
+    /// Whether merging an SSTable with `bounds` into the sources already read
+    /// would leave the merged partition unchanged. Every comparison is
+    /// strict: a timestamp tie is never decided by a file that was not read.
+    fn dominates(&self, bounds: &PointSkipBounds) -> bool {
+        let newest_unread = bounds.max_timestamp;
+        self.provable
+            && self.liveness > newest_unread
+            && self.cells.iter().all(|cell| *cell > newest_unread)
+            && (!bounds.has_row_deletion || self.row_deletion > newest_unread)
+            && (!bounds.has_partition_deletion || self.partition_deletion > newest_unread)
+    }
 }
 
 /// Compaction planning's view of one generation's local components, as stored
@@ -594,6 +813,7 @@ impl SstableDescriptor {
             max_timestamp: header.max_timestamp,
             partition_count: reader.key_count(),
             legacy_format,
+            point_skip: PointSkipBounds::from_reader(reader),
             cached_table_deletion: Arc::new(std::sync::OnceLock::new()),
             planning_report: Arc::new(std::sync::atomic::AtomicU8::new(
                 PlanningComponents::Local as u8,
@@ -749,6 +969,19 @@ pub struct CorruptSstableId {
 /// the newest table deletion time for the view, plus any snapshotted SSTable that
 /// could not be consulted while resolving it.
 type TableDeleteProbe = (DeletionTime, Option<CorruptSstableId>);
+
+/// Where a live SSTable is and which tokens it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SstableLocation {
+    /// Generation id (the file-name prefix).
+    pub gen: String,
+    /// Directory holding the component files.
+    pub dir: std::path::PathBuf,
+    /// Smallest partition token in the SSTable.
+    pub min_token: i64,
+    /// Largest partition token in the SSTable.
+    pub max_token: i64,
+}
 
 impl CorruptSstableId {
     fn from_descriptor(desc: &SstableDescriptor) -> Self {
@@ -948,10 +1181,17 @@ pub struct TableStore<F: FlushTarget> {
     last_flush_indexes: ArcSwap<Vec<String>>,
     /// Counter of SSTable read errors during get_partition.
     pub sstable_read_errors: std::sync::atomic::AtomicU64,
+    /// Per-store point-read work counters and the early-exit switch
+    /// (`specs/point-read-early-exit.md`).
+    point_read: PointReadStats,
     /// Same-generation recovery can replace contents held by old StoreViews.
     /// Disable all immutable deletion memos permanently before quarantine or
     /// recovery; old and current views then use the original uncached probe.
     table_deletion_memo_enabled: std::sync::atomic::AtomicBool,
+    /// Per-table switch for pre-publication warming, on by default; the
+    /// process-wide `FERROSA_SSTABLE_WARM*` settings still apply. Off lets a
+    /// caller (tests of cold reads) keep new generations cold.
+    sstable_warm_enabled: std::sync::atomic::AtomicBool,
     /// Partitions a flush found changed in its frozen memtable after the
     /// snapshot. The sealed write gate makes this impossible; non-zero means
     /// admission is broken (see `TableStore::write`).
@@ -2526,7 +2766,7 @@ pub fn range_scan_compaction_resumes_total() -> u64 {
 
 /// A read that failed because a file is gone: the error a retired input gives.
 fn is_missing_file(error: &ferrosa_common::Error) -> bool {
-    matches!(error, ferrosa_common::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+    matches!(error.kind(), ferrosa_common::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether `later` no longer has some SSTable `earlier` had: compaction (or
@@ -3107,7 +3347,9 @@ impl MissingSstableCache {
     /// Run `open` for `gen` unless it recently failed to open, in which case
     /// fail at once without touching storage.
     pub(crate) fn open_through<T>(&self, gen: &str, open: impl FnOnce() -> Result<T>) -> Result<T> {
-        if self.is_known_missing_at(gen, Instant::now()) {
+        // The clock is read only when some generation is in the cache: with
+        // none, `is_known_missing_at` answers `false` whatever the time is.
+        if self.len() != 0 && self.is_known_missing_at(gen, Instant::now()) {
             self.fast_fails
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(ferrosa_common::Error::Io(std::io::Error::new(
@@ -3809,6 +4051,16 @@ impl<F: FlushTarget> TableStore<F> {
             .collect()
     }
 
+    /// Write options for a generation written under `schema`: the options
+    /// this store was opened with, and the data file format the schema names
+    /// now. The format is read per write so `ALTER TABLE ... WITH
+    /// sstable_format` applies from the next flush, not the next restart.
+    fn options_for(&self, schema: &TableSchema) -> Result<WriteOptions> {
+        let mut options = self.options.clone();
+        options.format = crate::engine::sstable_format_for_schema(schema)?;
+        Ok(options)
+    }
+
     /// Create a new `TableStore` with an empty memtable and no SSTables.
     pub fn new(schema: TableSchema, flush_target: F, options: WriteOptions) -> Self {
         Self::new_with_indexes(schema, flush_target, options, vec![])
@@ -3871,7 +4123,9 @@ impl<F: FlushTarget> TableStore<F> {
                 "vector sidecar builds in flight",
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
+            point_read: PointReadStats::new(),
             table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
+            sstable_warm_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool: Arc::new(crate::reader_pool::ReaderPool::new(
@@ -3911,15 +4165,42 @@ impl<F: FlushTarget> TableStore<F> {
     /// Open (or fetch from the pool) the reader for `desc`. The returned `Arc`
     /// keeps the reader resident for the caller's lifetime; once dropped it
     /// becomes evictable.
+    ///
+    /// A pool hit allocates nothing: the lookup borrows the table key, and the
+    /// owned pool key is built only when the reader has to be opened.
     fn open_reader(&self, desc: &SstableDescriptor) -> Result<Arc<SSTableReader<F::Reader>>> {
-        let dir = desc.dir.clone();
         let gen = desc.gen_num();
-        let key = self.pool_key(desc);
-        let flush_target = &self.flush_target;
+        if ferrosa_common::read_scope::active() {
+            return self.resident_reader(gen);
+        }
         self.missing_sstables.open_through(&desc.gen, || {
-            self.reader_pool
-                .get_or_open(key, || flush_target.open_reader(&dir, gen))
+            let resident: &dyn ReaderPoolKeyRef = &(self.pool_table_key.as_str(), gen);
+            if let Some(reader) = self.reader_pool.get(resident) {
+                return Ok(reader);
+            }
+            self.reader_pool.get_or_open(self.pool_key(desc), || {
+                self.flush_target.open_reader(&desc.dir, gen)
+            })
         })
+    }
+
+    /// [`Self::open_reader`] for a resident-only read: the pooled reader, or a
+    /// refusal. Never opens a file and never takes a lock.
+    ///
+    /// The fail-fast cache of generations that recently failed to open is
+    /// consulted under a mutex once it holds anything, and a pool hit must not
+    /// bypass it, so a non-empty cache refuses. An open failure is never
+    /// recorded from here: a refusal is not a failed open.
+    fn resident_reader(&self, gen: u64) -> Result<Arc<SSTableReader<F::Reader>>> {
+        use ferrosa_common::read_scope::{self, ReadRefusal};
+        read_scope::charge_sstable()?;
+        if self.missing_sstables.len() != 0 {
+            return Err(read_scope::refuse(ReadRefusal::KnownMissingSstable));
+        }
+        let resident: &dyn ReaderPoolKeyRef = &(self.pool_table_key.as_str(), gen);
+        self.reader_pool
+            .get(resident)
+            .ok_or_else(|| read_scope::refuse(ReadRefusal::ReaderNotResident))
     }
 
     /// Open (pooled) the readers for every descriptor whose key range overlaps
@@ -3954,6 +4235,52 @@ impl<F: FlushTarget> TableStore<F> {
         self.reader_pool.insert_arc(self.pool_key(desc), reader);
         // The generation's object exists now: stop failing it fast.
         self.missing_sstables.forget(&desc.gen);
+    }
+
+    /// Turn pre-publication warming of this table's new generations on or off
+    /// (on by default). Tests of cold reads turn it off.
+    pub fn set_sstable_warm_enabled(&self, enabled: bool) {
+        self.sstable_warm_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// [`Self::seed_reader`] for a generation this node just wrote (flush or
+    /// compaction), first warming its data chunks into the resident cache
+    /// (t_2aa63e9e step 4). It runs before the caller's view install, so the
+    /// generation is warm before any read can reach it: its files were
+    /// written with O_DIRECT and are in no cache. Rate-capped, pausing for
+    /// foreground misses, skipped when the file does not fit
+    /// (`FERROSA_SSTABLE_WARM*`). This delays the install by the warm time
+    /// (bounded by `FERROSA_SSTABLE_WARM_MAX_MILLIS`); the generations it
+    /// replaces keep serving meanwhile.
+    fn seed_new_reader(&self, desc: &SstableDescriptor, reader: Arc<SSTableReader<F::Reader>>) {
+        use ferrosa_sstable::resident_cache::{warm_config, WarmOutcome};
+        let config = warm_config();
+        let table_on = self
+            .sstable_warm_enabled
+            .load(std::sync::atomic::Ordering::Acquire);
+        if config.enabled && table_on {
+            let report = reader.warm_resident_cache(&config);
+            match &report.outcome {
+                WarmOutcome::Complete => tracing::debug!(
+                    gen = %desc.gen,
+                    chunks = report.chunks,
+                    elapsed_ms = report.elapsed.as_millis() as u64,
+                    "new SSTable warmed before publication"
+                ),
+                WarmOutcome::Disabled | WarmOutcome::NotCacheable => {}
+                outcome => tracing::warn!(
+                    gen = %desc.gen,
+                    ?outcome,
+                    warmed = report.warmed_chunks,
+                    chunks = report.chunks,
+                    elapsed_ms = report.elapsed.as_millis() as u64,
+                    "new SSTable published without being fully warmed \
+                     (ferrosa_sstable_data_cache_warm_skipped_total / warm_incomplete_total)"
+                ),
+            }
+        }
+        self.seed_reader(desc, reader);
     }
 
     /// Create a `TableStore` with an initial set of SSTable readers already loaded.
@@ -4089,7 +4416,9 @@ impl<F: FlushTarget> TableStore<F> {
                 "vector sidecar builds in flight",
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
+            point_read: PointReadStats::new(),
             table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
+            sstable_warm_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool,
@@ -4186,7 +4515,9 @@ impl<F: FlushTarget> TableStore<F> {
                 "vector sidecar builds in flight",
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
+            point_read: PointReadStats::new(),
             table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
+            sstable_warm_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
             view_retry_exhausted: std::sync::atomic::AtomicU64::new(0),
             reader_pool,
@@ -4249,6 +4580,35 @@ impl<F: FlushTarget> TableStore<F> {
             .map(|(gen, dir)| dir.join(format!("{gen}-Data.db")))
             .filter_map(|path| std::fs::metadata(path).ok().map(|meta| meta.len()))
             .sum()
+    }
+
+    /// SSTables whose partition this store's point reads have decoded so far
+    /// (the per-store twin of
+    /// `ferrosa_storage_read_limited_rows_sstable_hits_total`).
+    pub fn point_read_sstable_partitions_read(&self) -> u64 {
+        self.point_read
+            .sstable_partitions_read
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// SSTables this store's point reads did not open because the sources
+    /// already read dominated their write-time bounds (the per-store twin of
+    /// `ferrosa_storage_read_limited_rows_sstable_skipped_by_timestamp_total`).
+    pub fn point_read_sstables_skipped_by_timestamp(&self) -> u64 {
+        self.point_read
+            .sstables_skipped_by_timestamp
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Allow or forbid this store's point reads to stop before reading every
+    /// SSTable. Off, a point read reads the partition from every SSTable that
+    /// holds the key and merges them all: the reference the early exit must
+    /// equal (`specs/point-read-early-exit.md`, I1). The process default
+    /// comes from `FERROSA_POINT_READ_EARLY_EXIT`.
+    pub fn set_point_read_early_exit(&self, enabled: bool) {
+        self.point_read
+            .early_exit
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Read a partition by merging all sources: active memtable, flushing
@@ -4351,6 +4711,14 @@ impl<F: FlushTarget> TableStore<F> {
             }
 
             let (result, corrupt) = attempt(&view)?;
+            // A resident-only read that met a gate has no answer and no
+            // evidence about any SSTable: return the refusal before the
+            // retry and quarantine policy below can treat it as a failure to
+            // consult one. Checked on the scope, not on `corrupt`, so a
+            // refusal that some layer turned into "unreadable" is still caught.
+            if let Some(reason) = ferrosa_common::read_scope::refused() {
+                return Err(ferrosa_common::read_scope::refuse(reason));
+            }
             let Some(corrupt) = corrupt else {
                 // No snapshotted SSTable failed to be consulted — clean attempt.
                 return Ok(result);
@@ -4421,7 +4789,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// escape: a missing SSTable means missing rows, which reads as the rows
     /// not existing. So an SSTable that cannot be opened or read
     /// ([`Self::unreadable_sstable`], surfaced as a typed
-    /// [`ferrosa_common::Error::CorruptSstable`]) is retried against a freshly
+    /// [`ferrosa_common::ErrorKind::CorruptSstable`]) is retried against a freshly
     /// loaded view — the transient compaction window retires the input and the
     /// merged output serves the rows — and once the bound is exhausted the
     /// SSTable is quarantined for anti-entropy repair and the typed error is
@@ -4455,14 +4823,15 @@ impl<F: FlushTarget> TableStore<F> {
                 Ok(v) => return Ok(v),
                 Err(e) => e,
             };
-            let ferrosa_common::Error::CorruptSstable {
-                ref gen,
+            let ferrosa_common::ErrorKind::CorruptSstable {
+                gen,
                 min_token,
                 max_token,
-            } = err
+            } = err.kind()
             else {
                 return Err(err);
             };
+            let (min_token, max_token) = (*min_token, *max_token);
             if retries < MAX_VIEW_RETRIES && !delivered.get() {
                 retries += 1;
                 #[cfg(test)]
@@ -4520,6 +4889,11 @@ impl<F: FlushTarget> TableStore<F> {
         desc: &SstableDescriptor,
         cause: &ferrosa_common::Error,
     ) -> ferrosa_common::Error {
+        // A resident-only read that stopped before I/O says nothing about the
+        // SSTable: no warning, no error count, and the refusal stays a refusal.
+        if let Some(reason) = ferrosa_common::read_scope::refused() {
+            return ferrosa_common::read_scope::refuse(reason);
+        }
         tracing::warn!(
             op,
             stage,
@@ -4697,10 +5071,57 @@ impl<F: FlushTarget> TableStore<F> {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Generations currently held in the fail-fast cache of failed opens.
+    #[cfg(test)]
+    pub(crate) fn known_missing_sstables_for_test(&self) -> usize {
+        self.missing_sstables.len()
+    }
+
     /// Whether `gen` is currently quarantined (reads overlapping it fail fast).
     /// Used by the repair path to target the SSTable's range and by tests.
     pub fn is_sstable_quarantined(&self, gen: &str) -> bool {
         self.quarantined_sstables.contains(gen)
+    }
+
+    /// Every SSTable in the live view, with the directory that holds its
+    /// components and the token range it covers. What a background pass over
+    /// the table's files (the scrub) iterates.
+    pub fn live_sstables(&self) -> Vec<SstableLocation> {
+        self.view
+            .load()
+            .sstables
+            .iter()
+            .map(|desc| self.location_of(desc))
+            .collect()
+    }
+
+    fn location_of(&self, desc: &SstableDescriptor) -> SstableLocation {
+        SstableLocation {
+            gen: desc.gen.clone(),
+            // A descriptor may carry an empty dir (legacy rows): the flush
+            // target's base dir holds it, as for every other path resolution.
+            dir: if desc.dir.as_os_str().is_empty() {
+                self.flush_dir().to_path_buf()
+            } else {
+                desc.dir.clone()
+            },
+            min_token: desc.min_token,
+            max_token: desc.max_token,
+        }
+    }
+
+    /// Quarantine generation `gen` because a pass over its stored bytes (the
+    /// scrub, or the upload to the object store) found a checksum mismatch.
+    ///
+    /// Same effect as a read finding it unreadable (FMEA ST-56): reads whose
+    /// token range overlaps it fail with the typed corrupt-SSTable error
+    /// until the generation leaves the view. Returns its location, or `None`
+    /// when the generation is not in the live view.
+    pub fn quarantine_checksum_failure(&self, gen: &str) -> Option<SstableLocation> {
+        let view = self.view.load();
+        let desc = view.sstables.iter().find(|desc| desc.gen == gen)?;
+        self.quarantine_sstable(&CorruptSstableId::from_descriptor(desc));
+        Some(self.location_of(desc))
     }
 
     /// Snapshot of all currently-quarantined SSTable generations. The
@@ -4863,9 +5284,28 @@ impl<F: FlushTarget> TableStore<F> {
             }
         }
 
+        // Early exit (`specs/point-read-early-exit.md`): on a table whose
+        // partitions are one row, track what the sources read so far prove, and
+        // skip an SSTable whose writer-recorded bounds show it cannot change the
+        // merged partition. `None` means this read reads every source.
+        let mut coverage = (self
+            .point_read
+            .early_exit
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && start_clustering.is_none()
+            && !retain_projection_metadata
+            && schema.clustering_columns.is_empty()
+            && schema.static_columns.is_empty())
+        .then(|| PointReadCoverage::new(schema.regular_columns.len()));
+        let mut sstables_skipped_by_timestamp = 0u64;
+        let mut sstables_unbounded = 0u64;
+
         // Active memtable
         if let Some(p) = guard.active.get(key)? {
             memtable_hits += 1;
+            if let Some(coverage) = coverage.as_mut() {
+                coverage.observe(&p);
+            }
             sources.push(clone_partition_limited(
                 &p,
                 start_clustering,
@@ -4878,6 +5318,9 @@ impl<F: FlushTarget> TableStore<F> {
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
             if let Some(p) = flushing.get(key)? {
                 flushing_hits += 1;
+                if let Some(coverage) = coverage.as_mut() {
+                    coverage.observe(&p);
+                }
                 sources.push(clone_partition_limited(
                     &p,
                     start_clustering,
@@ -4891,17 +5334,50 @@ impl<F: FlushTarget> TableStore<F> {
         // Tolerate I/O errors from individual SSTables — a corrupt or
         // format-incompatible SSTable should not prevent reading data
         // that exists in other SSTables or the memtable (FRSA-BUG-026).
-        for (i, desc) in guard.sstables.iter().enumerate() {
+        //
+        // The key's filter hash and encoding are the same for every SSTable:
+        // `point_key` computes each at most once for this read.
+        let point_key = ferrosa_sstable::reader::PointKey::new(key);
+        // Visit order. Without early exit: view order (newest generation
+        // first). With it: SSTables that carry no usable bounds first (they are
+        // always read), then by descending recorded max timestamp, so the
+        // newest data is read first and the older files can be skipped. The
+        // merge below still gets its sources in view order.
+        let mut visit: smallvec::SmallVec<[u32; 32]> = (0..guard.sstables.len() as u32).collect();
+        if coverage.is_some() {
+            visit.sort_unstable_by_key(|&i| {
+                let newest = guard.sstables[i as usize]
+                    .point_skip
+                    .map_or(i64::MAX, |bounds| bounds.max_timestamp);
+                (std::cmp::Reverse(newest), i)
+            });
+        }
+        // SSTable sources with their view index, to restore view order.
+        let mut sstable_sources: Vec<(u32, Partition)> = Vec::new();
+        // When several SSTables cannot be consulted, the one latest in view
+        // order is reported, as it was when the loop ran in view order.
+        let mut corrupt_at: Option<u32> = None;
+        let mut note_corrupt = |corrupt: &mut Option<CorruptSstableId>, at: u32, desc| {
+            if corrupt_at.is_none_or(|seen| at >= seen) {
+                corrupt_at = Some(at);
+                *corrupt = Some(CorruptSstableId::from_descriptor(desc));
+            }
+        };
+        for view_index in visit {
+            let i = view_index as usize;
+            let desc = &guard.sstables[i];
             // A quarantined generation is never skipped (FMEA ST-56): when this
             // key's token lies in its range the read cannot be known complete,
             // so report it without re-opening the file and let
             // `with_retried_view` fail the read (or retry onto a view that no
-            // longer holds it).
+            // longer holds it). This runs before the timestamp check, so a
+            // quarantined generation fails the read even if its bounds would
+            // have let it be skipped.
             if self.is_sstable_quarantined(&desc.gen)
                 && key.token.0 >= desc.min_token
                 && key.token.0 <= desc.max_token
             {
-                corrupt = Some(CorruptSstableId::from_descriptor(desc));
+                note_corrupt(&mut corrupt, view_index, desc);
                 continue;
             }
             // Token-prune by descriptor bounds first (no reader open). The
@@ -4912,35 +5388,59 @@ impl<F: FlushTarget> TableStore<F> {
                 sstable_pruned += 1;
                 continue;
             }
+            // Early exit: nothing this SSTable can hold for the key is newer
+            // than what was already read for every part of the row, so merging
+            // it would change nothing. It is not opened.
+            if let Some(coverage) = coverage.as_ref() {
+                match desc.point_skip {
+                    Some(bounds) if coverage.dominates(&bounds) => {
+                        sstables_skipped_by_timestamp += 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => sstables_unbounded += 1,
+                }
+            }
             // In range — open the reader (pooled) and bloom-check precisely.
             let sstable = match self.open_reader(desc) {
                 Ok(r) => r,
+                Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
                 Err(e) => {
                     tracing::error!(%e, gen = %desc.gen, "point read: failed to open SSTable reader");
                     self.sstable_read_errors
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     sstable_errors += 1;
-                    corrupt = Some(CorruptSstableId::from_descriptor(desc));
+                    note_corrupt(&mut corrupt, view_index, desc);
                     continue;
                 }
             };
-            if !sstable.may_contain_key(key) {
+            if !sstable.may_contain_point_key(&point_key) {
                 sstable_pruned += 1;
                 continue;
             }
             sstable_probes += 1;
+            // Admitted just above, so the read does not ask the filter again.
             let source_read = match start_clustering {
-                Some(start) => sstable.get_partition_limited_rows_from(key, start, row_limit),
-                None => sstable.get_partition_limited_rows(key, row_limit),
+                Some(start) => sstable.read_admitted_partition_from(&point_key, start, row_limit),
+                None => sstable.read_admitted_partition(&point_key, row_limit),
             };
             match source_read {
                 Ok(Some(mut p)) => {
                     sstable_hits += 1;
+                    self.point_read
+                        .sstable_partitions_read
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     ColumnOrdinalMapping::for_header(&schema, sstable.header())
                         .remap_partition(&mut p);
-                    sources.push(p);
+                    if let Some(coverage) = coverage.as_mut() {
+                        coverage.observe(&p);
+                    }
+                    sstable_sources.push((view_index, p));
                 }
                 Ok(None) => {}
+                // Not an SSTable failure: the resident-only read stopped
+                // before I/O. No error count, no log, no retry.
+                Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
                 Err(e) => {
                     // A mid-read error after a SUCCESSFUL open is the residual
                     // read-vs-compaction window: the descriptor came from a view
@@ -4956,7 +5456,7 @@ impl<F: FlushTarget> TableStore<F> {
                     // on retry against the fresh view; a genuinely corrupt SSTable
                     // re-errors across all retries and is quarantined + surfaced
                     // loudly (never silently masked).
-                    corrupt = Some(CorruptSstableId::from_descriptor(desc));
+                    note_corrupt(&mut corrupt, view_index, desc);
                     // Detailed diagnostic for truncated SSTable investigation.
                     let id_info = guard
                         .sstable_ids
@@ -4980,6 +5480,19 @@ impl<F: FlushTarget> TableStore<F> {
                 }
             }
         }
+        // The merge breaks metadata ties by source order, so hand it the
+        // SSTable sources in view order whatever order they were read in.
+        sstable_sources.sort_unstable_by_key(|(view_index, _)| *view_index);
+        sources.extend(sstable_sources.into_iter().map(|(_, partition)| partition));
+        self.point_read.sstables_skipped_by_timestamp.fetch_add(
+            sstables_skipped_by_timestamp,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        crate::metrics::observe_read_early_exit(
+            sstables_skipped_by_timestamp,
+            sstables_unbounded,
+            coverage.is_none() && sstable_fanout > 0,
+        );
 
         if sources.is_empty() {
             crate::metrics::observe_read_limited_rows(
@@ -5117,6 +5630,7 @@ impl<F: FlushTarget> TableStore<F> {
             }
             let sstable = match self.open_reader(desc) {
                 Ok(r) => r,
+                Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
                 Err(e) => {
                     tracing::error!(%e, gen = %desc.gen, "clustering read: failed to open SSTable reader");
                     self.sstable_read_errors
@@ -5135,6 +5649,7 @@ impl<F: FlushTarget> TableStore<F> {
                     sources.push(p);
                 }
                 Ok(None) => {}
+                Err(e) if ferrosa_common::read_scope::refused().is_some() => return Err(e),
                 Err(e) => {
                     // Mid-read error after a successful open: same residual
                     // read-vs-compaction window as the partition-read path —
@@ -5253,7 +5768,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// last-write-wins across overlapping memtable/SSTable sources.
     ///
     /// An SSTable covering the partition that cannot be opened or read fails
-    /// the visit (typed [`ferrosa_common::Error::CorruptSstable`]); a window
+    /// the visit (typed [`ferrosa_common::ErrorKind::CorruptSstable`]); a window
     /// recomputed from a subset of its sources would be silently wrong.
     pub fn visit_time_series_window_rows<Cb>(
         &self,
@@ -5980,6 +6495,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// Flush one sealed memtable to its own SSTable, with sidecars for
     /// `target_catalog`, and take it out of `flushing` in the view change
     /// that installs that SSTable.
+    // index sidecar merge during compaction and flush (background).
+    #[allow(clippy::result_large_err)]
     fn flush_sealed(
         &self,
         sealed: &Arc<SealedMemtable>,
@@ -6118,7 +6635,7 @@ impl<F: FlushTarget> TableStore<F> {
         );
 
         // Step 5: Build the SSTable, under the schema captured at the swap.
-        let options = self.options.clone();
+        let options = self.options_for(&flush_schema)?;
 
         let schema = Arc::clone(&flush_schema);
 
@@ -6392,7 +6909,7 @@ impl<F: FlushTarget> TableStore<F> {
             writer.add_partition(p)?;
         }
         let (reader, output_bytes) = if let Some(staging_dir) = staged_output {
-            let output = writer.finish_to_directory_deferred_sync(staging_dir)?;
+            let output = writer.finish_for_publication(staging_dir)?;
             let output_bytes = output.total_size_bytes();
             crate::metrics::observe_flush_phase(
                 crate::metrics::FlushPhase::EncodeSstable,
@@ -6756,7 +7273,7 @@ impl<F: FlushTarget> TableStore<F> {
         // cache hit, then store only the descriptor in the view.
         let new_desc =
             SstableDescriptor::from_reader(format!("{gen}"), flush_dir.clone(), &new_reader);
-        self.seed_reader(&new_desc, new_reader);
+        self.seed_new_reader(&new_desc, new_reader);
         let new_sidecar_map = Arc::new(sidecar_map);
 
         // Once the SSTable reader is installed, the flushed memtable must leave
@@ -6803,12 +7320,12 @@ impl<F: FlushTarget> TableStore<F> {
         let table_label = format!("{}.{}", schema.keyspace, schema.table);
         let mut writer = if let Some(staging_dir) = staged_output.as_ref() {
             SSTableWriter::new_file_backed(
-                self.options.clone(),
+                self.options_for(schema)?,
                 header.clone(),
                 staging_dir.join("Data.db"),
             )?
         } else {
-            SSTableWriter::new(self.options.clone(), header.clone())
+            SSTableWriter::new(self.options_for(schema)?, header.clone())
         };
         let phase_start = Instant::now();
         for p in partitions.iter_mut() {
@@ -6816,7 +7333,7 @@ impl<F: FlushTarget> TableStore<F> {
             writer.add_partition(p)?;
         }
         let (reader, output_bytes) = if let Some(staging_dir) = staged_output {
-            let output = writer.finish_to_directory_deferred_sync(staging_dir)?;
+            let output = writer.finish_for_publication(staging_dir)?;
             let output_bytes = output.total_size_bytes();
             crate::metrics::observe_flush_phase(
                 crate::metrics::FlushPhase::EncodeSstable,
@@ -6866,7 +7383,7 @@ impl<F: FlushTarget> TableStore<F> {
             partitions.len() as u64,
         );
         let reader = Arc::new(reader);
-        self.seed_reader(&desc, Arc::clone(&reader));
+        self.seed_new_reader(&desc, Arc::clone(&reader));
 
         // Publish this generation before the next one is written, so a crash
         // between two leaves the completed ones in the view AND on disk, and a
@@ -7045,7 +7562,7 @@ impl<F: FlushTarget> TableStore<F> {
         // Only used for this phase's elapsed-time metric; the sharded path is
         // entered directly from `flush()`, so it measures from here.
         let total_start = Instant::now();
-        let options = self.options.clone();
+        let options = self.options_for(&schema)?;
         // `schema` is the one captured at the memtable swap (owned, Send+Sync),
         // so the encode closures share it across the rayon pool and a
         // concurrent ALTER cannot change the layout mid-flush.
@@ -7106,9 +7623,7 @@ impl<F: FlushTarget> TableStore<F> {
                             writer.add_partition(partition)?;
                         }
                         let output = match &stage.0 {
-                            Some(dir) => writer
-                                .finish_to_directory_deferred_sync(dir)
-                                .map(ShardOutput::Files),
+                            Some(dir) => writer.finish_for_publication(dir).map(ShardOutput::Files),
                             None => writer.finish().map(ShardOutput::Memory),
                         }?;
                         Ok((output, expanded))
@@ -7220,7 +7735,7 @@ impl<F: FlushTarget> TableStore<F> {
         let mut shard_ids = Vec::with_capacity(published.len());
         for (gen, reader) in &published {
             let desc = SstableDescriptor::from_reader(format!("{gen}"), flush_dir.clone(), reader);
-            self.seed_reader(&desc, Arc::clone(reader));
+            self.seed_new_reader(&desc, Arc::clone(reader));
             shard_sstables.push(desc);
             shard_ids.push((format!("{gen}"), flush_dir.clone()));
         }
@@ -8328,7 +8843,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// stay on the hot path.
     ///
     /// An SSTable in the view that cannot be opened or read fails the walk
-    /// (typed [`ferrosa_common::Error::CorruptSstable`]) rather than hashing a
+    /// (typed [`ferrosa_common::ErrorKind::CorruptSstable`]) rather than hashing a
     /// partial range. Open-stage failures retry against a fresh view before
     /// any callback has run; once `cb` has been invoked a failure is final,
     /// since a retry would deliver partitions twice.
@@ -8916,7 +9431,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// order, merged across the memtables and every SSTable, each trimmed to
     /// `row_limit` rows when `row_limit > 0`. The caller's `limit` is the only
     /// bound. An SSTable in the view that cannot be opened or read fails the
-    /// read (typed [`ferrosa_common::Error::CorruptSstable`]) after the
+    /// read (typed [`ferrosa_common::ErrorKind::CorruptSstable`]) after the
     /// fresh-view retry bound; it never returns fewer rows as `Ok`.
     pub fn read_range_limited_rows(
         &self,
@@ -9356,15 +9871,17 @@ impl<F: FlushTarget> TableStore<F> {
             return Ok(());
         }
         let schema = self.schema.load();
-        Err(ferrosa_common::Error::Overloaded {
-            reason: format!(
-                "vector index {index_name} is being rebuilt for {} generation(s) (e.g. {}); \
+        Err(ferrosa_common::Error::from(
+            ferrosa_common::ErrorKind::Overloaded {
+                reason: format!(
+                    "vector index {index_name} is being rebuilt for {} generation(s) (e.g. {}); \
                  ANN would miss their rows, retry shortly",
-                pending.len(),
-                pending[0]
-            ),
-            table: format!("{}.{}", schema.keyspace, schema.table),
-        })
+                    pending.len(),
+                    pending[0]
+                ),
+                table: format!("{}.{}", schema.keyspace, schema.table),
+            },
+        ))
     }
 
     /// Delete every vector sidecar of `index_name` (global, scoped and
@@ -11375,6 +11892,8 @@ impl<F: FlushTarget> TableStore<F> {
     ///
     /// Returns an error rather than a partial map: a compaction swapped in
     /// without an input's postings would leave that index short.
+    // index sidecar merge during compaction and flush (background).
+    #[allow(clippy::result_large_err)]
     pub(crate) fn merge_sidecars_for_compaction(
         &self,
         input_ids: &[(String, std::path::PathBuf)],
@@ -11432,7 +11951,7 @@ impl<F: FlushTarget> TableStore<F> {
         // Build the descriptor for the compacted output and seed its reader
         // into the pool once; the view swap below may derive more than once.
         let out_desc = SstableDescriptor::from_reader(output_id.clone(), output_path.clone(), &add);
-        self.seed_reader(&out_desc, add);
+        self.seed_new_reader(&out_desc, add);
         let output_sidecars = Arc::new(output_sidecars);
         let input_id_set: std::collections::HashSet<&str> =
             input_ids.iter().map(|(id, _)| id.as_str()).collect();
@@ -12025,6 +12544,8 @@ fn segmented_partition_needs_replay(
 
 #[cfg(test)]
 mod tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
 
     use crate::flush::InMemoryFlushTarget;
@@ -15293,6 +15814,77 @@ mod tests {
     }
 
     #[test]
+    fn known_missing_generation_fails_fast_on_point_read_retries() {
+        let store = store_with_unopenable_sstable(&["a", "b"], &["c"]);
+        let err = store
+            .read(&make_key("c"))
+            .expect_err("a point read over an unopenable generation fails loud");
+        assert_names_sstable(&err, "missing-gen");
+        assert_eq!(
+            missing_cache_counters(&store),
+            (1, 8),
+            "one real open failure, then the 8 fresh-view retries fail fast without reopening"
+        );
+        // A healthy generation is unaffected while another one is in the cache.
+        assert!(store.read(&make_key("a")).unwrap().is_some());
+    }
+
+    #[test]
+    fn reader_pool_key_ref_matches_owned_key() {
+        use std::hash::BuildHasher;
+
+        let owned = ("ks.tbl".to_string(), 42u64);
+        let borrowed: &dyn ReaderPoolKeyRef = &("ks.tbl", 42u64);
+        let state = std::collections::hash_map::RandomState::new();
+        assert_eq!(
+            state.hash_one(&owned),
+            state.hash_one(borrowed),
+            "the borrowed key must hash as the owned pool key does"
+        );
+
+        let pool: crate::reader_pool::ReaderPool<(String, u64), u32> =
+            crate::reader_pool::ReaderPool::new(4);
+        pool.get_or_open(owned, || Ok::<_, ()>(7)).unwrap();
+        assert_eq!(pool.get(borrowed).as_deref(), Some(&7));
+        let other_gen: &dyn ReaderPoolKeyRef = &("ks.tbl", 43u64);
+        let other_table: &dyn ReaderPoolKeyRef = &("ks.tbl2", 42u64);
+        assert!(pool.get(other_gen).is_none());
+        assert!(pool.get(other_table).is_none());
+    }
+
+    /// A point read whose readers are all resident opens nothing, and the
+    /// readers stay evictable afterwards (no pin is left behind).
+    #[test]
+    fn point_read_on_resident_readers_opens_nothing_and_leaves_no_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store_full_overlap(dir.path(), 1024, 3, 4);
+        let key = store
+            .read_token_range(i64::MIN, i64::MAX, 1)
+            .unwrap()
+            .remove(0)
+            .key;
+        let first = store.read(&key).unwrap().expect("key is present");
+        let resident = store.resident_reader_count();
+        for _ in 0..3 {
+            assert_eq!(store.read(&key).unwrap().as_ref(), Some(&first));
+        }
+        assert_eq!(
+            store.resident_reader_count(),
+            resident,
+            "repeated point reads reuse the resident readers"
+        );
+        for desc in store.view.load().sstables.iter() {
+            let key = store.pool_key(desc);
+            let reader = store.reader_pool.peek_arc(&key).expect("resident");
+            assert_eq!(
+                Arc::strong_count(&reader),
+                2,
+                "only the pool and this test hold the reader once the read returns"
+            );
+        }
+    }
+
+    #[test]
     fn known_missing_generation_fails_fast_in_the_bounded_merge_walk() {
         let store = store_with_unopenable_sstable(&["a", "b"], &["c"]);
         store
@@ -18415,6 +19007,102 @@ mod tests {
             let path = entry.unwrap().path();
             assert_eq!(path, dir.path().join(".sstable-staging"));
             assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+        }
+    }
+
+    /// t_2aa63e9e step 4: a flushed generation's data chunks are in the
+    /// resident cache before the view install makes it readable, so its first
+    /// reads do not each miss to the device (its files were written O_DIRECT).
+    #[test]
+    fn a_flushed_generation_is_warm_before_it_serves_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TableStore::new(
+            test_schema(),
+            crate::flush::FileFlushTarget::new_starting_at(dir.path().to_path_buf()).unwrap(),
+            WriteOptions::default(),
+        );
+        let value = vec![0x5a_u8; 512];
+        for i in 0..2_000 {
+            store
+                .write(
+                    &make_key(&format!("warm{i:05}")),
+                    Arc::new(make_row(&value, 10)),
+                )
+                .unwrap();
+        }
+        store.flush().unwrap();
+        let view = store.view.load();
+        assert!(!view.sstables.is_empty());
+        let mut all = 0;
+        for desc in view.sstables.iter() {
+            let reader = store.open_reader(desc).unwrap();
+            let (resident, total) = reader.resident_data_chunks();
+            assert_eq!(
+                resident, total,
+                "generation {} was published cold",
+                desc.gen
+            );
+            all += total;
+        }
+        assert!(
+            all >= 4,
+            "the test needs multi-chunk SSTables, got {all} chunks"
+        );
+    }
+
+    /// Stricter: a reader watching the view during the flush finds every new
+    /// generation fully resident the moment it first appears, so warming
+    /// happened before the install, not after.
+    #[test]
+    fn a_new_generation_is_already_warm_when_it_first_appears_in_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TableStore::new(
+            test_schema(),
+            crate::flush::FileFlushTarget::new_starting_at(dir.path().to_path_buf()).unwrap(),
+            WriteOptions::default(),
+        );
+        let value = vec![0x33_u8; 512];
+        for i in 0..2_000 {
+            store
+                .write(
+                    &make_key(&format!("seen{i:05}")),
+                    Arc::new(make_row(&value, 10)),
+                )
+                .unwrap();
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let seen = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut seen: Vec<(String, usize, usize)> = Vec::new();
+                let deadline = Instant::now() + std::time::Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    let finished = done.load(std::sync::atomic::Ordering::Acquire);
+                    for desc in store.view.load().sstables.iter() {
+                        if seen.iter().any(|(gen, _, _)| *gen == desc.gen) {
+                            continue;
+                        }
+                        let (resident, total) =
+                            store.open_reader(desc).unwrap().resident_data_chunks();
+                        seen.push((desc.gen.clone(), resident, total));
+                    }
+                    if finished {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                seen
+            });
+            store.flush().unwrap();
+            done.store(true, std::sync::atomic::Ordering::Release);
+            watcher.join().unwrap()
+        });
+        assert!(!seen.is_empty(), "the watcher saw no generation");
+        for (gen, resident, total) in &seen {
+            assert!(*total > 0, "generation {gen} has no cacheable chunks");
+            assert_eq!(
+                resident, total,
+                "generation {gen} appeared in the view cold"
+            );
         }
     }
 

@@ -1,6 +1,6 @@
-//! Last revised: 2026-12-03
-//! Last changed: Atomically track dirty offsets through immutable map publication and retirement CAS.
-//! Correctness: Discard cannot erase a concurrent newer dirty position.
+//! Last revised: 2026-12-10
+//! Last changed: Overlap flushes: claim the range under the flush lock, sync outside it, publish in order.
+//! Correctness: Discard cannot erase a concurrent newer dirty position; `last_flushed` never passes an unsynced byte.
 //! Segment: fixed-size byte buffer with lock-free CAS allocation.
 //!
 //! A `Segment` is the central building block of the commit log. Writers
@@ -102,9 +102,90 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::config::{CommitLogPosition, CommitLogSyncMode, TableId};
+use super::config::{CommitLogFormat, CommitLogPosition, CommitLogSyncMode, TableId};
 use super::descriptor::{SegmentDescriptor, HEADER_SIZE};
 use super::mutation::Mutation;
+use super::segment_v2::{self, Lookup, V2State, V2Tunables, CLOSED_SLOTS, OFFSET_MASK};
+use super::v2_codec::{EntryCrc, SectionCrc, SectionHead, Staged, SECTION_PREFIX_LEN};
+use super::v2_entry::{EntryAt, MutationParts};
+
+/// The table a v2 append names: by name always, and by the log's dense
+/// [`TableKey`](super::TableKey) when the caller holds one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TableRef<'a> {
+    pub keyspace: &'a str,
+    pub table: &'a str,
+    pub key: Option<super::TableKey>,
+}
+
+impl<'a> From<&'a TableId> for TableRef<'a> {
+    /// By name only.
+    fn from(table: &'a TableId) -> Self {
+        Self {
+            keyspace: &table.keyspace,
+            table: &table.table,
+            key: None,
+        }
+    }
+}
+
+thread_local! {
+    /// Each writer thread's v2 staging buffer: an entry is encoded here once,
+    /// then copied into its reservation (t_30f20075). It holds at most
+    /// [`STAGE_MAX`](super::v2_codec::STAGE_MAX) bytes of entry, so its
+    /// retained capacity is bounded.
+    static V2_STAGE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// What [`Segment::allocate_v2`] did.
+enum V2Alloc {
+    /// `(offset, slot)` reserved for this writer.
+    Placed(u64, u32),
+    /// Full, out of slots, or sealed: rotate.
+    Rotate,
+    /// The open section would grow past `max_section`: close it and retry.
+    CloseSection,
+}
+
+fn not_durable(reason: String) -> ferrosa_common::Error {
+    ferrosa_common::Error::from(ferrosa_common::ErrorKind::CommitLogNotDurable { reason })
+}
+
+/// Held by a v2 writer from its allocation to its slot publish. Dropped while
+/// armed (the writer unwound), it poisons the slot, so the flusher fails the
+/// section at once instead of waiting or checksumming a hole, and releases
+/// the writer's in-flight count, which its caller will never release now.
+struct V2SlotGuard<'s> {
+    segment: &'s Segment,
+    v2: &'s V2State,
+    slot: u32,
+    armed: bool,
+}
+
+impl Drop for V2SlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.v2.slots.load_full() {
+            Some(slots) => slots.poison(self.slot),
+            // Released only after its writers drained; a writer still here
+            // means the release raced it, and its section can never close.
+            None => tracing::error!(
+                segment_id = self.segment.id,
+                slot = self.slot,
+                "commit log v2: a writer died after its slot table was released"
+            ),
+        }
+        tracing::error!(
+            segment_id = self.segment.id,
+            slot = self.slot,
+            "commit log v2: a writer unwound between its allocation and its publish; \
+             its slot is poisoned and its section will fail"
+        );
+        self.segment.writer_done();
+    }
+}
 
 /// Entry overhead in bytes: entry_size (4) + size_crc (4) + payload_crc (4).
 pub const ENTRY_OVERHEAD: usize = 12;
@@ -122,10 +203,10 @@ static FULL_FLUSH_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SYNCS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SYNC_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SYNC_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
-static SYNC_WAIT_WRITERS_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static SYNC_WAIT_WRITERS_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
-static SYNC_FILE_LOCK_WAIT_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static SYNC_FILE_LOCK_WAIT_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
+static SYNC_WAIT_WRITERS_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SYNC_WAIT_WRITERS_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
+static SYNC_FILE_LOCK_WAIT_NANOS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SYNC_FILE_LOCK_WAIT_NANOS_MAX: AtomicU64 = AtomicU64::new(0);
 static SYNC_WRITE_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SYNC_WRITE_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
 static SYNC_DATA_MICROS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -141,16 +222,17 @@ pub(crate) struct CommitLogFlushMetrics {
     pub syncs: u64,
     pub sync_micros_total: u64,
     pub sync_micros_max: u64,
-    pub sync_wait_writers_micros_total: u64,
-    pub sync_wait_writers_micros_max: u64,
-    pub sync_file_lock_wait_micros_total: u64,
-    pub sync_file_lock_wait_micros_max: u64,
+    pub sync_wait_writers_nanos_total: u64,
+    pub sync_wait_writers_nanos_max: u64,
+    pub sync_file_lock_wait_nanos_total: u64,
+    pub sync_file_lock_wait_nanos_max: u64,
     pub sync_write_micros_total: u64,
     pub sync_write_micros_max: u64,
     pub sync_data_micros_total: u64,
     pub sync_data_micros_max: u64,
     pub sync_parent_dir_micros_total: u64,
     pub sync_parent_dir_micros_max: u64,
+    pub failed_sync_ranges: u64,
 }
 
 pub(crate) fn flush_metrics() -> CommitLogFlushMetrics {
@@ -162,16 +244,17 @@ pub(crate) fn flush_metrics() -> CommitLogFlushMetrics {
         syncs: SYNCS_TOTAL.load(Ordering::Relaxed),
         sync_micros_total: SYNC_MICROS_TOTAL.load(Ordering::Relaxed),
         sync_micros_max: SYNC_MICROS_MAX.load(Ordering::Relaxed),
-        sync_wait_writers_micros_total: SYNC_WAIT_WRITERS_MICROS_TOTAL.load(Ordering::Relaxed),
-        sync_wait_writers_micros_max: SYNC_WAIT_WRITERS_MICROS_MAX.load(Ordering::Relaxed),
-        sync_file_lock_wait_micros_total: SYNC_FILE_LOCK_WAIT_MICROS_TOTAL.load(Ordering::Relaxed),
-        sync_file_lock_wait_micros_max: SYNC_FILE_LOCK_WAIT_MICROS_MAX.load(Ordering::Relaxed),
+        sync_wait_writers_nanos_total: SYNC_WAIT_WRITERS_NANOS_TOTAL.load(Ordering::Relaxed),
+        sync_wait_writers_nanos_max: SYNC_WAIT_WRITERS_NANOS_MAX.load(Ordering::Relaxed),
+        sync_file_lock_wait_nanos_total: SYNC_FILE_LOCK_WAIT_NANOS_TOTAL.load(Ordering::Relaxed),
+        sync_file_lock_wait_nanos_max: SYNC_FILE_LOCK_WAIT_NANOS_MAX.load(Ordering::Relaxed),
         sync_write_micros_total: SYNC_WRITE_MICROS_TOTAL.load(Ordering::Relaxed),
         sync_write_micros_max: SYNC_WRITE_MICROS_MAX.load(Ordering::Relaxed),
         sync_data_micros_total: SYNC_DATA_MICROS_TOTAL.load(Ordering::Relaxed),
         sync_data_micros_max: SYNC_DATA_MICROS_MAX.load(Ordering::Relaxed),
         sync_parent_dir_micros_total: SYNC_PARENT_DIR_MICROS_TOTAL.load(Ordering::Relaxed),
         sync_parent_dir_micros_max: SYNC_PARENT_DIR_MICROS_MAX.load(Ordering::Relaxed),
+        failed_sync_ranges: FAILED_SYNC_RANGES_TOTAL.load(Ordering::Relaxed),
     }
 }
 
@@ -195,10 +278,29 @@ fn observe_sync(duration: Duration) {
     update_max_u64(&SYNC_MICROS_MAX, micros);
 }
 
+/// Whole nanoseconds, saturating at `u64::MAX` (~584 years).
+fn duration_nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The two sync phases that are usually sub-microsecond (no writer in
+/// flight; an uncontended file lock) sum exact nanoseconds (t_52de2122):
+/// whole microseconds would add 0 for most syncs. A u64 of nanoseconds
+/// holds ~584 years, so the sum cannot overflow. The fsync, write and
+/// parent-directory phases are system calls of microseconds to
+/// milliseconds and stay in microseconds.
+fn observe_phase_nanos(total: &AtomicU64, max: &AtomicU64, duration: Duration) {
+    let nanos = duration_nanos(duration);
+    total.fetch_add(nanos, Ordering::Relaxed);
+    update_max_u64(max, nanos);
+}
+
 fn observe_wait_writers(duration: Duration) {
-    let micros = duration_micros(duration);
-    SYNC_WAIT_WRITERS_MICROS_TOTAL.fetch_add(micros, Ordering::Relaxed);
-    update_max_u64(&SYNC_WAIT_WRITERS_MICROS_MAX, micros);
+    observe_phase_nanos(
+        &SYNC_WAIT_WRITERS_NANOS_TOTAL,
+        &SYNC_WAIT_WRITERS_NANOS_MAX,
+        duration,
+    );
 }
 
 fn observe_phase(total: &AtomicU64, max: &AtomicU64, duration: Duration) {
@@ -488,14 +590,22 @@ pub struct Segment {
     sealed: std::sync::atomic::AtomicBool,
 
     /// Persistent file handle for incremental flush. Opened on first flush,
-    /// reused for subsequent appends.
-    file_handle: Mutex<Option<std::fs::File>>,
+    /// reused for subsequent appends. Its mutex is the flush lock: held while
+    /// a flusher chooses its range, NOT while it writes and syncs (a claimed
+    /// range holds its own `Arc` of the file).
+    file_handle: Mutex<Option<Arc<std::fs::File>>>,
 
     /// Byte position up to which data has been flushed AND synced. Every byte
     /// below it is durable and is never written again. Only advanced under
-    /// `file_handle`, after the sync succeeds. While the chain is open it is
-    /// always the offset of a reserved head slot that is not yet on disk.
+    /// `flight`, after the sync succeeds and every earlier claimed range has
+    /// been published. While the chain is open it is always the offset of a
+    /// reserved head slot that is not yet on disk.
     last_flushed: AtomicU64,
+
+    /// Claimed-but-unpublished flush ranges; see `flush_through`.
+    flight: Mutex<FlightState>,
+    /// Signalled whenever a claimed range is published or fails.
+    flight_done: parking_lot::Condvar,
 
     /// Offset of the CURRENT section's head marker slot: reserved, not yet
     /// written to the buffer with its final value, never yet on disk. The
@@ -525,7 +635,199 @@ pub struct Segment {
 
     /// The system call every sync of this segment issues.
     sync_mode: CommitLogSyncMode,
+
+    /// `Some` for a v2 (fnf-framed) segment: its registry, slot table and
+    /// section cursor. For v2, `position` is a packed `(slot, offset)` word
+    /// (`segment_v2::pack`) and the head slot is a 38-byte frame prefix.
+    v2: Option<Box<V2State>>,
+
+    /// Runs between a v2 writer's allocation and its encode, so a test can
+    /// park a writer there.
+    #[cfg(test)]
+    after_v2_allocate_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+
+    /// Injected sync delays and failures for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    sync_faults: Arc<SyncFaults>,
 }
+
+/// One scripted sync: how long it takes and whether it fails.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncFault {
+    /// Added to the real sync, as a slow device would.
+    pub delay: Duration,
+    /// Report the sync as failed (after the delay) without trusting its bytes.
+    pub fail: bool,
+}
+
+/// Test-only fault injection for the commit-log device sync, shared by every
+/// segment of one commit log (rotation hands it to the next segment).
+///
+/// A scripted fault, if any, applies to the next flush to choose its range;
+/// otherwise every sync is delayed by the default delay. Every successful
+/// sync records the byte range it made durable, so a test can check that no
+/// write was acknowledged before its bytes were synced.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+pub struct SyncFaults {
+    default_delay_micros: AtomicU64,
+    script: Mutex<std::collections::VecDeque<SyncFault>>,
+    synced: Mutex<Vec<(u64, u64, u64)>>,
+    hold: Mutex<Option<Arc<SyncHold>>>,
+    /// Device syncs that have started (their write is done).
+    entered: Mutex<u64>,
+    entered_changed: parking_lot::Condvar,
+}
+
+/// A device sync held open by a test: the sync that takes it blocks after
+/// its write until [`release`](Self::release), so a test can order other
+/// work against a sync that is known to be in flight.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+pub struct SyncHold {
+    /// `(entered, released)`.
+    state: Mutex<(bool, bool)>,
+    changed: parking_lot::Condvar,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SyncHold {
+    /// Whether a sync took the hold within `timeout`.
+    pub fn wait_entered(&self, timeout: Duration) -> bool {
+        let mut state = self.state.lock();
+        let deadline = Instant::now() + timeout;
+        // Each wait ends at the deadline at the latest.
+        while !state.0 {
+            if self.changed.wait_until(&mut state, deadline).timed_out() {
+                return state.0;
+            }
+        }
+        true
+    }
+
+    /// Lets the held sync finish. Idempotent.
+    pub fn release(&self) {
+        self.state.lock().1 = true;
+        self.changed.notify_all();
+    }
+
+    fn block(&self) {
+        let mut state = self.state.lock();
+        state.0 = true;
+        self.changed.notify_all();
+        // Bounded by the test, which always releases (see its guard).
+        while !state.1 {
+            self.changed.wait(&mut state);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SyncFaults {
+    /// Holds the next flush's device sync open until the returned hold is
+    /// released.
+    pub fn hold_next(&self) -> Arc<SyncHold> {
+        let hold = Arc::new(SyncHold::default());
+        *self.hold.lock() = Some(Arc::clone(&hold));
+        hold
+    }
+
+    fn take_hold(&self) -> Option<Arc<SyncHold>> {
+        self.hold.lock().take()
+    }
+
+    fn note_sync_entered(&self) {
+        *self.entered.lock() += 1;
+        self.entered_changed.notify_all();
+    }
+
+    /// Waits until `n` device syncs have started, for at most `timeout`, and
+    /// returns how many have.
+    pub fn wait_syncs_entered(&self, n: u64, timeout: Duration) -> u64 {
+        let mut entered = self.entered.lock();
+        let deadline = Instant::now() + timeout;
+        // Each wait ends at the deadline at the latest.
+        while *entered < n {
+            if self
+                .entered_changed
+                .wait_until(&mut entered, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+        *entered
+    }
+
+    /// Delay every unscripted sync by `delay`.
+    pub fn set_delay(&self, delay: Duration) {
+        self.default_delay_micros
+            .store(duration_micros(delay), Ordering::Release);
+    }
+
+    /// Script the next flush (in the order flushes choose their ranges).
+    pub fn push(&self, fault: SyncFault) {
+        self.script.lock().push_back(fault);
+    }
+
+    fn next(&self) -> SyncFault {
+        self.script.lock().pop_front().unwrap_or(SyncFault {
+            delay: Duration::from_micros(self.default_delay_micros.load(Ordering::Acquire)),
+            fail: false,
+        })
+    }
+
+    fn record(&self, segment_id: u64, start: u64, end: u64) {
+        self.synced.lock().push((segment_id, start, end));
+    }
+
+    /// How far `[0, n)` of `segment_id` is covered by syncs that completed
+    /// successfully, merging their ranges from offset 0.
+    pub fn synced_prefix(&self, segment_id: u64) -> u64 {
+        let mut ranges: Vec<(u64, u64)> = self
+            .synced
+            .lock()
+            .iter()
+            .filter(|(id, _, _)| *id == segment_id)
+            .map(|(_, start, end)| (*start, *end))
+            .collect();
+        ranges.sort_unstable();
+        let mut covered = 0;
+        for (start, end) in ranges {
+            if start > covered {
+                break;
+            }
+            covered = covered.max(end);
+        }
+        covered
+    }
+}
+
+/// What [`Segment::reserve_v2_close`] reserved.
+struct V2CloseReservation {
+    /// One past the section's last slot.
+    slot_end: u32,
+    /// One past the section's last entry byte: where the trailer goes.
+    entries_end: u64,
+    /// The next section's head, or `None` when this close was final.
+    next_head: Option<u64>,
+}
+
+/// Flush ranges claimed under the flush lock and written outside it.
+#[derive(Default)]
+struct FlightState {
+    /// End of the highest claimed range: the next flush claims from here.
+    /// Never below `last_flushed`; a failed sync rolls it back to it.
+    planned: u64,
+    /// Claimed ranges not yet published or failed.
+    in_flight: usize,
+    /// Bumped by a failed sync: every range or waiter of an older epoch fails.
+    epoch: u64,
+}
+
+/// Sync ranges that failed, each failing every later unpublished range.
+static FAILED_SYNC_RANGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct SyncPhaseDurations {
@@ -594,16 +896,47 @@ impl Segment {
 
     /// Like [`new`](Self::new), syncing in `sync_mode`.
     pub fn with_sync_mode(id: u64, size: usize, dir: &Path, sync_mode: CommitLogSyncMode) -> Self {
+        Self::with_format(id, size, dir, sync_mode, CommitLogFormat::Legacy)
+    }
+
+    /// Like [`with_sync_mode`](Self::with_sync_mode), writing `format`.
+    pub fn with_format(
+        id: u64,
+        size: usize,
+        dir: &Path,
+        sync_mode: CommitLogSyncMode,
+        format: CommitLogFormat,
+    ) -> Self {
+        let v2 = match format {
+            CommitLogFormat::Legacy => None,
+            CommitLogFormat::Fnf => {
+                assert!(
+                    size as u64 <= OFFSET_MASK,
+                    "a v2 segment holds at most 4 GiB; {size} bytes asked for"
+                );
+                Some(Box::new(V2State::new(size, V2Tunables::get())))
+            }
+        };
+        let head_len = if v2.is_some() {
+            SECTION_PREFIX_LEN
+        } else {
+            SYNC_MARKER_SIZE
+        };
+        let initial = (HEADER_SIZE + head_len) as u64;
         assert!(
-            size >= INITIAL_POSITION as usize + ENTRY_OVERHEAD,
+            size >= initial as usize + ENTRY_OVERHEAD,
             "segment size too small: need at least {} bytes",
-            INITIAL_POSITION as usize + ENTRY_OVERHEAD
+            initial as usize + ENTRY_OVERHEAD
         );
 
         let mut buffer = vec![0u8; size];
 
         // Write the segment header (17 bytes).
-        let descriptor = SegmentDescriptor::new(id);
+        let descriptor = if v2.is_some() {
+            SegmentDescriptor::v2(id)
+        } else {
+            SegmentDescriptor::new(id)
+        };
         descriptor.write_to(&mut buffer[..HEADER_SIZE]);
         // The slot at HEADER_SIZE stays zero: it is the first section's head,
         // written once by the flush that closes that section.
@@ -614,12 +947,12 @@ impl Segment {
         // published length: a flusher that ran before any entry would write the
         // header and marker and stop there.
         let buffer = SegmentBuffer::new(buffer);
-        buffer.publish(INITIAL_POSITION as usize);
+        buffer.publish(initial as usize);
 
         Segment {
             id,
             buffer,
-            position: AtomicU64::new(INITIAL_POSITION),
+            position: AtomicU64::new(initial),
             capacity: size,
             created_at: Instant::now(),
             path,
@@ -631,11 +964,79 @@ impl Segment {
             sealed: std::sync::atomic::AtomicBool::new(false),
             file_handle: Mutex::new(None),
             last_flushed: AtomicU64::new(0),
+            flight: Mutex::new(FlightState::default()),
+            flight_done: parking_lot::Condvar::new(),
             head_marker_offset: AtomicU64::new(HEADER_SIZE as u64),
             chain_closed: std::sync::atomic::AtomicBool::new(false),
             marker_link: Mutex::new(()),
             sync_mode,
+            v2,
+            #[cfg(test)]
+            after_v2_allocate_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            sync_faults: Arc::default(),
         }
+    }
+
+    /// The format this segment is written in.
+    pub fn format(&self) -> CommitLogFormat {
+        if self.v2.is_some() {
+            CommitLogFormat::Fnf
+        } else {
+            CommitLogFormat::Legacy
+        }
+    }
+
+    /// Bytes reserved at each section's start: the 8-byte head marker, or
+    /// the 38-byte v2 frame prefix.
+    fn head_len(&self) -> u64 {
+        if self.v2.is_some() {
+            SECTION_PREFIX_LEN as u64
+        } else {
+            SYNC_MARKER_SIZE as u64
+        }
+    }
+
+    /// The next free byte offset (the low half of a v2 allocation word).
+    fn offset_now(&self) -> u64 {
+        self.position.load(Ordering::Acquire) & OFFSET_MASK
+    }
+
+    /// Park the next v2 writer between allocation and encode.
+    #[cfg(test)]
+    pub(crate) fn set_after_v2_allocate_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_v2_allocate_hook.lock() = Some(Box::new(hook));
+    }
+
+    /// Shares one commit log's section fence with this segment, so a section
+    /// it cannot seal refuses the whole log's later writes. No-op for legacy.
+    pub(crate) fn with_fence(mut self, fence: Arc<segment_v2::SectionFence>) -> Self {
+        if let Some(v2) = self.v2.as_deref_mut() {
+            v2.fence = fence;
+        }
+        self
+    }
+
+    /// Shrinks the v2 max section of this segment alone.
+    #[cfg(test)]
+    pub(crate) fn set_v2_max_section_for_test(&self, bytes: usize) {
+        let v2 = self.v2.as_deref().expect("a v2 segment");
+        v2.max_section.store(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Shortens (or lengthens) the v2 slot deadline of this segment alone.
+    #[cfg(test)]
+    pub(crate) fn set_v2_slot_wait_for_test(&self, wait: Duration) {
+        let v2 = self.v2.as_deref().expect("a v2 segment");
+        v2.slot_wait_ms
+            .store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Share one commit log's sync fault injection with this segment.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_sync_faults(mut self, faults: Arc<SyncFaults>) -> Self {
+        self.sync_faults = faults;
+        self
     }
 
     /// The system call this segment's syncs issue.
@@ -650,6 +1051,11 @@ impl Segment {
     ///
     /// This is the hot path — no locks, just a CAS loop.
     pub fn allocate(&self, entry_total_size: usize) -> Option<u64> {
+        assert!(
+            self.v2.is_none(),
+            "segment {}: a v2 segment allocates through append_v2, never the legacy path",
+            self.id
+        );
         loop {
             let current = self.position.load(Ordering::Acquire);
             let new_pos = current + entry_total_size as u64;
@@ -665,7 +1071,7 @@ impl Segment {
                 Ordering::Acquire,
             ) {
                 Ok(_) => return Some(current),
-                Err(_) => continue, // Another thread won; retry.
+                Err(_) => segment_v2::note_alloc_cas_retry(), // Another thread won; retry.
             }
         }
     }
@@ -694,6 +1100,288 @@ impl Segment {
                 None
             }
         }
+    }
+
+    /// Bytes an entry may end at in a v2 segment: the last section's trailer
+    /// reserve and one more frame prefix stay free, so a close always fits.
+    fn v2_entry_limit(&self, v2: &V2State) -> u64 {
+        (self.capacity as u64).saturating_sub(v2.trailer_reserve as u64 + SECTION_PREFIX_LEN as u64)
+    }
+
+    /// One CAS for a v2 entry's bytes AND its slot (decision D7), counting
+    /// the writer in `in_flight_writers` first, as
+    /// [`allocate_and_begin_write`](Self::allocate_and_begin_write) does.
+    /// Nothing is reserved unless it returns [`V2Alloc::Placed`].
+    fn allocate_v2(&self, v2: &V2State, total: usize) -> V2Alloc {
+        self.in_flight_writers.fetch_add(1, Ordering::SeqCst);
+        if self.sealed.load(Ordering::SeqCst) {
+            self.in_flight_writers.fetch_sub(1, Ordering::SeqCst);
+            return V2Alloc::Rotate;
+        }
+        let limit = self.v2_entry_limit(v2);
+        // Every section stays within `max_section`, prefix and the largest
+        // trailer included, so the reader never buffers more than that.
+        let section_room = v2.max_section().saturating_sub(v2.trailer_reserve as u64);
+        let mut current = self.position.load(Ordering::Acquire);
+        loop {
+            let (slot, offset) = segment_v2::unpack(current);
+            let end = offset + total as u64;
+            let slot_free = (slot as usize) < v2.slot_count;
+            if !slot_free || end > limit {
+                if !slot_free && slot != CLOSED_SLOTS && end <= limit {
+                    segment_v2::note_slot_exhausted(self.id, v2.slot_count);
+                }
+                self.in_flight_writers.fetch_sub(1, Ordering::SeqCst);
+                return V2Alloc::Rotate;
+            }
+            // A stale head is older, so the check is only ever stricter.
+            let head = self.head_marker_offset.load(Ordering::Acquire);
+            let has_entries = offset > head + SECTION_PREFIX_LEN as u64;
+            if has_entries && end.saturating_sub(head) > section_room {
+                self.in_flight_writers.fetch_sub(1, Ordering::SeqCst);
+                return V2Alloc::CloseSection;
+            }
+            let next = segment_v2::pack(slot + 1, end);
+            match self.position.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return V2Alloc::Placed(offset, slot),
+                Err(seen) => {
+                    segment_v2::note_alloc_cas_retry();
+                    current = seen;
+                }
+            }
+        }
+    }
+
+    /// Appends one v2 entry: registry lookup (one snapshot load once the table
+    /// and id prefix are registered), stage the entry (size, encode and
+    /// checksum in one pass), one CAS, copy it in, then publish the bytes and
+    /// the slot. Returns the entry's position and
+    /// total size with the writer still counted in flight (the caller marks
+    /// dirty tables, then calls [`writer_done`](Self::writer_done)).
+    ///
+    /// `Ok(None)`: the segment cannot take it (full, out of slots or table
+    /// names, sealed); rotate and retry. Nothing fails after the allocation,
+    /// so an allocated slot is always filled.
+    pub(crate) fn append_v2<'t, R: super::v2_codec::RowSource>(
+        &self,
+        table: impl Into<TableRef<'t>>,
+        parts: &MutationParts<'_, R>,
+    ) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
+        let table = table.into();
+        let Some(v2) = self.v2.as_deref() else {
+            return Err(ferrosa_common::Error::InvalidData(format!(
+                "commit-log segment {} is legacy; append_v2 called on it",
+                self.id
+            )));
+        };
+        let placed = match table.key {
+            Some(key) => v2.registry.placed_by_key(key.0, &parts.mutation_id),
+            None => v2
+                .registry
+                .placed(table.keyspace, table.table, &parts.mutation_id),
+        };
+        debug_assert!(
+            table.key.is_none()
+                || placed.is_none()
+                || placed
+                    == v2
+                        .registry
+                        .placed(table.keyspace, table.table, &parts.mutation_id),
+            "a TableKey placed {}.{} at another table",
+            table.keyspace,
+            table.table
+        );
+        let at = match placed {
+            Some((table, id_dict)) => EntryAt { table, id_dict },
+            None => match self.register_v2(v2, table, &parts.mutation_id)? {
+                Some(at) => at,
+                None => return Ok(None),
+            },
+        };
+        // Taken, not borrowed: nothing is held across the inline section close
+        // below, and a nested append (there is none) would stage into a fresh
+        // buffer rather than panic.
+        let mut stage = V2_STAGE.take();
+        let placed = self.place_v2(v2, &mut stage, at, parts);
+        if stage.capacity() <= super::v2_codec::STAGE_MAX * 2 {
+            V2_STAGE.set(stage);
+        }
+        placed
+    }
+
+    /// The registry's slow path: registers the table and the id's prefix as
+    /// needed. `Ok(None)`: the trailer cannot list the table; rotate.
+    fn register_v2(
+        &self,
+        v2: &V2State,
+        table: TableRef<'_>,
+        mutation_id: &[u8; 16],
+    ) -> ferrosa_common::Result<Option<EntryAt>> {
+        let index = match v2.registry.index_of(self.id, table.keyspace, table.table) {
+            Lookup::Index(index) => {
+                if let Some(key) = table.key {
+                    v2.registry.bind_key(key.0, index);
+                }
+                index
+            }
+            Lookup::Full if v2.registry.fits_alone(table.keyspace, table.table) => return Ok(None),
+            Lookup::Full => {
+                return Err(ferrosa_common::Error::InvalidData(format!(
+                    "commit log v2: table name {}.{} does not fit the {}-byte trailer reserve \
+                     ({}); raise it",
+                    table.keyspace,
+                    table.table,
+                    v2.trailer_reserve,
+                    V2Tunables::TRAILER_RESERVE_ENV
+                )))
+            }
+        };
+        // Looked up before the allocation, as the table is: a prefix registered here is in
+        // every trailer frozen after this point, so the section the entry lands in lists it.
+        Ok(Some(EntryAt {
+            table: index,
+            id_dict: v2.registry.id_dict(self.id, mutation_id),
+        }))
+    }
+
+    /// The rest of [`append_v2`](Self::append_v2), once the registry has
+    /// placed the entry: stage it (size, encode and checksum in one pass),
+    /// allocate, then copy it into the reservation and publish.
+    fn place_v2<R: super::v2_codec::RowSource>(
+        &self,
+        v2: &V2State,
+        stage: &mut Vec<u8>,
+        at: EntryAt,
+        parts: &MutationParts<'_, R>,
+    ) -> ferrosa_common::Result<Option<(CommitLogPosition, usize)>> {
+        let staged = parts
+            .stage(stage, at, v2.base_ts)
+            .map_err(ferrosa_common::Error::from)?;
+        let total = match staged {
+            Staged::Entry { crc, .. } => crc.len as usize,
+            Staged::TooLarge(size) => size.total,
+        };
+        // Saturating: a segment smaller than its trailer reserve has no room
+        // at all, and refuses every entry below rather than underflowing.
+        let in_segment = self
+            .v2_entry_limit(v2)
+            .saturating_sub((HEADER_SIZE + SECTION_PREFIX_LEN) as u64);
+        let in_section = v2
+            .max_section()
+            .saturating_sub((v2.trailer_reserve + SECTION_PREFIX_LEN) as u64);
+        let largest = in_segment.min(in_section);
+        if total as u64 > largest {
+            return Err(ferrosa_common::Error::InvalidData(format!(
+                "commit log entry ({total} bytes) exceeds the v2 {largest}-byte entry limit; \
+                 increase segment_size or {}",
+                V2Tunables::MAX_SECTION_ENV
+            )));
+        }
+        let (offset, slot) = match self.allocate_v2_closing_full_sections(v2, total)? {
+            Some(placed) => placed,
+            None => return Ok(None),
+        };
+        let mut guard = V2SlotGuard {
+            segment: self,
+            v2,
+            slot,
+            armed: true,
+        };
+        // Taken first: an `if let` would hold the lock while the hook parks,
+        // and block every other writer's own take.
+        #[cfg(test)]
+        let hook = self.after_v2_allocate_hook.lock().take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+        match staged {
+            Staged::Entry { start, crc } => self.write_v2_entry(v2, offset, slot, total, |buf| {
+                buf.copy_from_slice(&stage[start..]);
+                crc
+            }),
+            Staged::TooLarge(size) => self.write_v2_entry(v2, offset, slot, total, |buf| {
+                parts.encode(buf, size, at, v2.base_ts)
+            }),
+        }
+        guard.armed = false;
+        Ok(Some((
+            CommitLogPosition {
+                segment_id: self.id,
+                offset,
+            },
+            total,
+        )))
+    }
+
+    /// [`allocate_v2`](Self::allocate_v2), closing the open section (a flush)
+    /// when the entry would grow it past `max_section`. `None`: rotate.
+    fn allocate_v2_closing_full_sections(
+        &self,
+        v2: &V2State,
+        total: usize,
+    ) -> ferrosa_common::Result<Option<(u64, u32)>> {
+        // One close empties the section, and the entry fits an empty one (the
+        // caller checked), so a third attempt fails only if other writers
+        // refilled it twice in between.
+        for _ in 0..8 {
+            match self.allocate_v2(v2, total) {
+                V2Alloc::Placed(offset, slot) => return Ok(Some((offset, slot))),
+                V2Alloc::Rotate => return Ok(None),
+                V2Alloc::CloseSection => {
+                    segment_v2::note_inline_section_close();
+                    self.flush_to_disk()?;
+                }
+            }
+        }
+        Err(ferrosa_common::Error::InvalidData(format!(
+            "commit-log segment {}: no room in a section for a {total}-byte entry after 8 \
+             section closes",
+            self.id
+        )))
+    }
+
+    /// Fills the writer's own reservation (`fill` gets exactly `len` bytes:
+    /// it copies a staged entry in, or encodes one in place) and publishes it.
+    ///
+    /// # Safety Argument
+    ///
+    /// As [`write_entry`](Self::write_entry): `allocate_v2`'s CAS returned
+    /// `[offset, offset + len)` to this writer alone, so the view covers
+    /// exactly the bytes it owns. The bytes are published, then the slot
+    /// `Release`, so a flusher that sees the slot sees the bytes.
+    fn write_v2_entry(
+        &self,
+        v2: &V2State,
+        offset: u64,
+        slot: u32,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> EntryCrc,
+    ) {
+        let off = offset as usize;
+        // SAFETY: this writer owns [off, off + len) because `allocate_v2`'s
+        // single CAS on the packed `(slot, offset)` word moved the offset past
+        // it for this writer alone, so no other writer and no close (which
+        // reserves only past the offset it CASes) holds an overlapping range;
+        // the bytes are published before the slot, so a flusher that sees the
+        // slot never reads a half-written view.
+        let buf = unsafe { self.buffer.range_mut(off, len) };
+        let crc = fill(buf);
+        assert_eq!(
+            crc.len as usize, len,
+            "a v2 entry must fill its reservation"
+        );
+        self.buffer.publish(off + len);
+        let slots = v2.slots.load();
+        let slots = slots
+            .as_ref()
+            .expect("a v2 slot table is released only after its writers drained");
+        slots.publish(slot, crc);
     }
 
     /// Prevent delayed holders of the old active Arc from allocating after
@@ -876,7 +1564,16 @@ impl Segment {
     /// the end of its range. The slot reservation itself goes through
     /// `allocate_and_begin_write`, so it counts as an in-flight writer while
     /// the head is written and also respects `sealed`.
-    fn close_section(&self) -> ferrosa_common::Result<u64> {
+    fn close_section(&self) -> ferrosa_common::Result<(u64, Option<Duration>)> {
+        if let Some(v2) = self.v2.as_deref() {
+            return self
+                .close_section_v2(v2)
+                .map(|(end, waited)| (end, Some(waited)));
+        }
+        self.close_section_legacy().map(|end| (end, None))
+    }
+
+    fn close_section_legacy(&self) -> ferrosa_common::Result<u64> {
         let _linking = self.marker_link.lock();
         if self.chain_closed.load(Ordering::Acquire) {
             return Ok(self.position.load(Ordering::Acquire));
@@ -949,6 +1646,198 @@ impl Segment {
         Ok(())
     }
 
+    /// Closes the open v2 section and returns the flush end and how long it
+    /// waited for the section's writers.
+    ///
+    /// Under `marker_link`, with table registration frozen:
+    ///
+    /// 1. Size the trailer from every table registered so far. A writer
+    ///    registers its table before it allocates, so every entry already in
+    ///    the section names a listed table; one that registers later
+    ///    allocates after step 2 and lands in the next section.
+    /// 2. One CAS reserves the trailer and the next section's prefix, with no
+    ///    slot. Sealed (or no room for a prefix): reserve the trailer alone
+    ///    and store [`CLOSED_SLOTS`], so no allocation can land after it.
+    /// 3. Wait for every slot of the section, combine them into the section
+    ///    CRC (decision D7: entry bytes are never read), and write the trailer
+    ///    and this section's prefix.
+    ///
+    /// An empty section is left open and its head is the flush end, as in
+    /// [`close_section_legacy`](Self::close_section_legacy).
+    fn close_section_v2(&self, v2: &V2State) -> ferrosa_common::Result<(u64, Duration)> {
+        let _linking = self.marker_link.lock();
+        if let Some(reason) = v2.failed.get() {
+            return Err(not_durable(reason.clone()));
+        }
+        if self.chain_closed.load(Ordering::Acquire) {
+            return Ok((self.offset_now(), Duration::ZERO));
+        }
+        let head = self.head_marker_offset.load(Ordering::Acquire);
+        let entries_start = head + SECTION_PREFIX_LEN as u64;
+        let (frozen, tables) = v2.registry.freeze();
+        let trailer = tables.trailer();
+        let Some(reserved) = self.reserve_v2_close(entries_start, trailer.len())? else {
+            return Ok((head, Duration::ZERO));
+        };
+        drop(frozen);
+        let cursor = *v2.cursor.lock();
+        let slots = v2.slots.load_full().ok_or_else(|| {
+            ferrosa_common::Error::InvalidData(format!(
+                "commit-log segment {}: slot table released before its last section closed",
+                self.id
+            ))
+        })?;
+        let waited = match slots.wait_filled(cursor.first_slot..reserved.slot_end, v2.slot_wait()) {
+            Ok(waited) => waited,
+            Err(failure) => return Err(self.fail_v2_section(v2, cursor.ordinal, &failure)),
+        };
+        let entries_len = u32::try_from(reserved.entries_end - entries_start).map_err(|_| {
+            ferrosa_common::Error::InvalidData(format!(
+                "commit-log segment {}: section entries exceed u32",
+                self.id
+            ))
+        })?;
+        let mut crc = SectionCrc::new(SectionHead {
+            ordinal: cursor.ordinal,
+            segment_id: self.id,
+            base_ts: v2.base_ts,
+            entries_len,
+        });
+        for slot in cursor.first_slot..reserved.slot_end {
+            crc.push(slots.entry(slot).ok_or_else(|| {
+                ferrosa_common::Error::InvalidData(format!(
+                    "commit-log segment {}: slot {slot} empty after the wait",
+                    self.id
+                ))
+            })?);
+        }
+        let prefix = crc.finish(trailer).map_err(|e| {
+            ferrosa_common::Error::InvalidData(format!(
+                "commit-log segment {}: section {} cannot be framed: {e}",
+                self.id, cursor.ordinal
+            ))
+        })?;
+        self.write_v2_frame_ends(head, &prefix, reserved.entries_end, trailer)?;
+        *v2.cursor.lock() = segment_v2::SectionCursor {
+            ordinal: cursor.ordinal + 1,
+            first_slot: reserved.slot_end,
+        };
+        let trailer_end = reserved.entries_end + trailer.len() as u64;
+        match reserved.next_head {
+            Some(next) => {
+                self.head_marker_offset.store(next, Ordering::Release);
+                Ok((next, waited))
+            }
+            None => {
+                self.chain_closed.store(true, Ordering::Release);
+                Ok((trailer_end, waited))
+            }
+        }
+    }
+
+    /// A section whose slots cannot all be read: log it at ERROR with the
+    /// segment, section and slots, count it, make every later close of this
+    /// segment fail with the same reason (no section after the hole is ever
+    /// framed), seal the segment and fence the commit log. Nothing of the
+    /// section was written, so nothing in it is acknowledged.
+    fn fail_v2_section(
+        &self,
+        v2: &V2State,
+        section: u32,
+        failure: &segment_v2::SlotWaitFailure,
+    ) -> ferrosa_common::Error {
+        let reason = segment_v2::note_seal_failure(self.id, section, failure);
+        // First failure wins; the close holds `marker_link`, so there is one.
+        let reason = v2.failed.get_or_init(|| reason).clone();
+        self.sealed.store(true, Ordering::SeqCst);
+        v2.fence.trip(&reason);
+        not_durable(reason)
+    }
+
+    /// Step 2 of [`close_section_v2`](Self::close_section_v2). `None` when
+    /// the section holds no entry.
+    fn reserve_v2_close(
+        &self,
+        entries_start: u64,
+        trailer_len: usize,
+    ) -> ferrosa_common::Result<Option<V2CloseReservation>> {
+        let capacity = self.capacity as u64;
+        let mut current = self.position.load(Ordering::Acquire);
+        loop {
+            let (slot, offset) = segment_v2::unpack(current);
+            if offset == entries_start {
+                return Ok(None);
+            }
+            let trailer_end = offset + trailer_len as u64;
+            let with_next = trailer_end + SECTION_PREFIX_LEN as u64;
+            let open = !self.sealed.load(Ordering::SeqCst) && with_next <= capacity;
+            let (word, next_head) = if open {
+                (segment_v2::pack(slot, with_next), Some(trailer_end))
+            } else if trailer_end <= capacity {
+                // Final: nothing may allocate past this trailer.
+                self.sealed.store(true, Ordering::SeqCst);
+                (segment_v2::pack(CLOSED_SLOTS, trailer_end), None)
+            } else {
+                return Err(ferrosa_common::Error::InvalidData(format!(
+                    "commit-log segment {}: no room for the final trailer ({trailer_len} \
+                     bytes at {offset} of {capacity}); the entry limit should forbid this",
+                    self.id
+                )));
+            };
+            match self
+                .position
+                .compare_exchange(current, word, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Ok(Some(V2CloseReservation {
+                        slot_end: slot,
+                        entries_end: offset,
+                        next_head,
+                    }))
+                }
+                Err(seen) => current = seen,
+            }
+        }
+    }
+
+    /// Writes a closed v2 section's trailer at `trailer_at` and its prefix at
+    /// `head`, then publishes the trailer's end. The caller holds
+    /// `marker_link` and reserved both ranges: the prefix when the previous
+    /// section closed, the trailer in [`reserve_v2_close`](Self::reserve_v2_close).
+    fn write_v2_frame_ends(
+        &self,
+        head: u64,
+        prefix: &[u8; SECTION_PREFIX_LEN],
+        trailer_at: u64,
+        trailer: &[u8],
+    ) -> ferrosa_common::Result<()> {
+        let end = trailer_at as usize + trailer.len();
+        // Checked against the allocation, as `write_head_marker` does, so a
+        // released buffer fails loudly instead of panicking in `range_mut`.
+        if end > self.buffer.allocated() {
+            return Err(ferrosa_common::Error::InvalidData(format!(
+                "commit-log segment {}: section end {end} lies outside the {}-byte buffer \
+                 (released before its chain was closed?)",
+                self.id,
+                self.buffer.allocated()
+            )));
+        }
+        // SAFETY: `marker_link` is held for the duration, so no other closer can
+        // write these 38 bytes, and the previous close's CAS reserved them with
+        // no slot, so no writer was ever handed them; `range_mut`'s bound check
+        // then confirms they are still inside the allocation.
+        let head_bytes = unsafe { self.buffer.range_mut(head as usize, SECTION_PREFIX_LEN) };
+        head_bytes.copy_from_slice(prefix);
+        // SAFETY: `marker_link` is still held, and this close's own CAS in
+        // `reserve_v2_close` reserved the trailer range with no slot, so no
+        // writer owns it; it starts at or after the prefix's end, so the two
+        // views are disjoint.
+        let trailer_bytes = unsafe { self.buffer.range_mut(trailer_at as usize, trailer.len()) };
+        trailer_bytes.copy_from_slice(trailer);
+        self.buffer.publish(end);
+        Ok(())
+    }
+
     /// Internal helper to write a sync marker into its own eight bytes.
     fn write_sync_marker_into(marker: &mut [u8], segment_id: u64, next_marker_offset: u32) {
         // next_marker_offset: u32 (4 bytes)
@@ -991,7 +1880,7 @@ impl Segment {
     /// Closing before the lock gave every queued caller its own section and
     /// its own serial fsync.
     pub fn flush_to_disk(&self) -> ferrosa_common::Result<()> {
-        self.flush_through(self.position.load(Ordering::Acquire))
+        self.flush_through(self.offset_now())
     }
 
     /// Whether every byte allocated below `target` is already on disk.
@@ -1006,61 +1895,101 @@ impl Segment {
     /// last_flushed` counts. Anything else is answered "not durable", which
     /// costs at most a flush, never an early acknowledgement.
     pub(crate) fn is_durable_through(&self, target: u64) -> bool {
-        let flushed = self.last_flushed.load(Ordering::Acquire);
-        if target <= flushed {
+        self.covered_by(self.last_flushed.load(Ordering::Acquire), target)
+    }
+
+    /// Whether `target` lies below `watermark`, with the head-slot allowance
+    /// described at [`is_durable_through`](Self::is_durable_through).
+    fn covered_by(&self, watermark: u64, target: u64) -> bool {
+        if target <= watermark {
             return true;
         }
         !self.chain_closed.load(Ordering::Acquire)
-            && flushed > 0
-            && flushed == self.head_marker_offset.load(Ordering::Acquire)
-            && target <= flushed + SYNC_MARKER_SIZE as u64
+            && watermark > 0
+            && watermark == self.head_marker_offset.load(Ordering::Acquire)
+            && target <= watermark + self.head_len()
     }
 
     /// [`flush_to_disk`](Self::flush_to_disk) for a caller that needs only
-    /// the bytes below `target`: once it holds the flush lock it returns
-    /// without I/O if the flush it queued behind already covered `target`,
-    /// instead of fsyncing entries other writers appended after it.
+    /// the bytes below `target`.
+    ///
+    /// # Overlapping flushes
+    ///
+    /// The flush lock (`file_handle`) is held only to CHOOSE a range: close
+    /// the section, drain the append path, and claim `[planned, end)`. The
+    /// write and the device sync run outside it, so a writer that appends
+    /// while another flush is in flight starts its own sync at once instead
+    /// of waiting for that one to finish first. A durable write therefore
+    /// waits for one device sync, not two (measured 2026-12-10: 30-450 ms of
+    /// lock wait in front of 25-134 ms syncs).
+    ///
+    /// Durability is published strictly in order: a range raises
+    /// `last_flushed` only once every range before it has, so the watermark
+    /// never covers a byte whose sync has not completed.
+    ///
+    /// Group commit: a caller whose `target` already lies inside a claimed
+    /// range issues no sync; it waits for that range to be published.
+    ///
+    /// Failure: a failed sync fails its own range and every range claimed
+    /// before the failure that is not yet published (the epoch changes), and
+    /// every caller waiting on any of them. The claim rolls back to
+    /// `last_flushed`, so the next flush rewrites those bytes. Nothing is
+    /// ever reported durable that a successful sync did not cover.
     pub(crate) fn flush_through(&self, target: u64) -> ferrosa_common::Result<()> {
-        // File I/O happens under the file_handle mutex so concurrent flushers
-        // never write the same range twice. `release_buffer()` also takes
-        // this lock, so once we hold it the buffer's (ptr, len, cap) is
-        // stable for the duration of this flush. Lock order: file_handle,
-        // then marker_link (inside `close_section`), as in `release_buffer`.
+        // Lock order: file_handle, then marker_link (inside `close_section`),
+        // then `flight`, as in `release_buffer`.
         let lock_start = Instant::now();
         self.flush_waiters.fetch_add(1, Ordering::AcqRel);
-        let mut handle = self.file_handle.lock();
+        let handle = self.file_handle.lock();
         self.flush_waiters.fetch_sub(1, Ordering::AcqRel);
         let file_lock_wait = lock_start.elapsed();
         if self.is_durable_through(target) {
             return Ok(());
         }
-        let end = self.close_section()?;
-        self.write_through(&mut handle, end as usize, file_lock_wait)
+        {
+            let flight = self.flight.lock();
+            if self.covered_by(flight.planned, target) {
+                let epoch = flight.epoch;
+                drop(flight);
+                drop(handle);
+                return self.wait_for_published(target, epoch);
+            }
+        }
+        let (end, waited) = self.close_section()?;
+        self.flush_claimed(handle, end as usize, target, file_lock_wait, waited)
     }
 
-    fn write_through(
+    /// Claim `[planned, end)` under the flush lock, then write and sync it
+    /// outside the lock and publish it in order.
+    fn flush_claimed(
         &self,
-        handle: &mut Option<std::fs::File>,
+        mut handle: parking_lot::MutexGuard<'_, Option<Arc<std::fs::File>>>,
         end: usize,
+        target: u64,
         file_lock_wait: Duration,
+        section_waited: Option<Duration>,
     ) -> ferrosa_common::Result<()> {
         let sync_start = Instant::now();
         let _span = tracing::info_span!("commitlog.sync", segment_id = self.id,).entered();
         // Every byte below `end` was allocated before `end` was chosen, so
         // its writer already counts in `in_flight_writers`. After this,
-        // buffer[..end] is fully written.
+        // buffer[..end] is fully written. A v2 close already waited for
+        // exactly the writers of its section (their slots), so it does not
+        // wait here for writers of the next one.
         let mut phases = SyncPhaseDurations {
-            wait_writers: self.wait_for_writers(),
+            wait_writers: match section_waited {
+                Some(waited) => waited,
+                None => self.wait_for_writers(),
+            },
             file_lock_wait,
             ..SyncPhaseDurations::default()
         };
         observe_wait_writers(phases.wait_writers);
-        observe_phase(
-            &SYNC_FILE_LOCK_WAIT_MICROS_TOTAL,
-            &SYNC_FILE_LOCK_WAIT_MICROS_MAX,
+        observe_phase_nanos(
+            &SYNC_FILE_LOCK_WAIT_NANOS_TOTAL,
+            &SYNC_FILE_LOCK_WAIT_NANOS_MAX,
             phases.file_lock_wait,
         );
-        let start = self.last_flushed.load(Ordering::Acquire) as usize;
         // Publish only bytes that exist. `end` comes from the allocation, and a
         // writer can hold a reservation for a while before it has written a byte
         // of it; taking the smaller of the two costs a slow writer one extra
@@ -1068,29 +1997,26 @@ impl Segment {
         // range and then move the watermark past it, so the entry would never
         // reach disk while the index said it was there.
         let end = end.min(self.buffer.written());
-        if end <= start {
-            // Already durable: a flusher with a later end wrote AND synced
-            // this range under this lock before advancing the watermark (or
-            // the segment was closed and released after its final flush).
-            // `end` is never 0 (the header precedes the first head slot), so
-            // a never-flushed segment (`start == 0`) always gets here with
-            // something to write.
-            return Ok(());
+        let (claimed_start, epoch) = {
+            let flight = self.flight.lock();
+            (flight.planned as usize, flight.epoch)
+        };
+        if end <= claimed_start {
+            // Every byte up to `end` is already claimed by an in-flight flush
+            // (or durable, or the segment was released after its final
+            // flush): wait for it instead of syncing again.
+            drop(handle);
+            return self.wait_for_published(target, epoch);
         }
-
         if self.buffer.allocated() < end {
             return Err(ferrosa_common::Error::InvalidData(format!(
                 "commit-log segment {}: flush to {end} past the {}-byte buffer with only \
-                 {start} bytes durable",
+                 {} bytes durable",
                 self.id,
-                self.buffer.allocated()
+                self.buffer.allocated(),
+                self.last_flushed.load(Ordering::Acquire)
             )));
         }
-
-        // SAFETY: `wait_for_writers()` above drained every writer of the bytes
-        // below `end`; `prefix` additionally asserts they were published, so the
-        // view cannot cover a reservation whose writer has not written yet.
-        let buf = unsafe { self.buffer.prefix(end) };
 
         let created = handle.is_none() && !self.path.exists();
         if handle.is_none() {
@@ -1100,54 +2026,167 @@ impl Segment {
             // Truncate only a file this segment has never made durable.
             let f = fs::OpenOptions::new()
                 .create(true)
-                .truncate(start == 0)
+                .truncate(claimed_start == 0)
                 .write(true)
                 .open(&self.path)?;
-            *handle = Some(f);
+            *handle = Some(Arc::new(f));
         }
-        let Some(file) = handle.as_mut() else {
+        let Some(file) = handle.as_ref().map(Arc::clone) else {
             unreachable!("file handle opened above");
         };
+        // SAFETY: `wait_for_writers()` above drained every writer of the bytes
+        // below `end`; `prefix` additionally asserts they were published, so the
+        // view cannot cover a reservation whose writer has not written yet. The
+        // view outlives the flush lock: no writer reaches below `position`, the
+        // next head slot (at `end`) is outside it, and `release_buffer` waits
+        // for every claimed range to finish before it frees the allocation.
+        let buf = unsafe { self.buffer.prefix(end) };
 
-        // Positional write: the range lands at its own offset even if an
-        // earlier attempt failed partway, so a retry can never misplace it.
-        use std::os::unix::fs::FileExt;
-        let write_start = Instant::now();
-        file.write_all_at(&buf[start..end], start as u64)?;
-        phases.write = write_start.elapsed();
-        observe_phase(
-            &SYNC_WRITE_MICROS_TOTAL,
-            &SYNC_WRITE_MICROS_MAX,
-            phases.write,
-        );
-        let sync_data_start = Instant::now();
-        sync_file(file, self.sync_mode)?;
-        phases.sync_data = sync_data_start.elapsed();
-        observe_phase(
-            &SYNC_DATA_MICROS_TOTAL,
-            &SYNC_DATA_MICROS_MAX,
-            phases.sync_data,
-        );
-        if created {
-            let parent_sync_start = Instant::now();
-            sync_parent_dir(&self.path, self.sync_mode)?;
-            phases.parent_dir_sync = parent_sync_start.elapsed();
+        let (start, epoch) = {
+            let mut flight = self.flight.lock();
+            let start = flight.planned as usize;
+            flight.planned = end as u64;
+            flight.in_flight += 1;
+            (start, flight.epoch)
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let (fault, hold) = (self.sync_faults.next(), self.sync_faults.take_hold());
+        // The WRITE stays under the flush lock, in claim order, so the file is
+        // always a contiguous prefix of the buffer: a reader tailing the open
+        // segment, or replay after a crash, never finds a later section on
+        // disk with an earlier one missing. It is a page-cache copy; only the
+        // device sync below, the slow part, runs outside the lock.
+        // Positional: the range lands at its own offset even if an earlier
+        // attempt failed partway, so a retry can never misplace it.
+        let written = {
+            use std::os::unix::fs::FileExt;
+            let write_start = Instant::now();
+            let written = file.write_all_at(&buf[start..end], start as u64);
+            phases.write = write_start.elapsed();
             observe_phase(
-                &SYNC_PARENT_DIR_MICROS_TOTAL,
-                &SYNC_PARENT_DIR_MICROS_MAX,
-                phases.parent_dir_sync,
+                &SYNC_WRITE_MICROS_TOTAL,
+                &SYNC_WRITE_MICROS_MAX,
+                phases.write,
             );
+            written
+        };
+        drop(handle);
+
+        let io = (|| -> ferrosa_common::Result<()> {
+            written?;
+            let sync_data_start = Instant::now();
+            sync_file(&file, self.sync_mode)?;
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                self.sync_faults.note_sync_entered();
+                if let Some(hold) = &hold {
+                    hold.block();
+                }
+                std::thread::sleep(fault.delay);
+                if fault.fail {
+                    return Err(std::io::Error::other("injected commit-log sync failure").into());
+                }
+                self.sync_faults.record(self.id, start as u64, end as u64);
+            }
+            phases.sync_data = sync_data_start.elapsed();
+            observe_phase(
+                &SYNC_DATA_MICROS_TOTAL,
+                &SYNC_DATA_MICROS_MAX,
+                phases.sync_data,
+            );
+            if created {
+                let parent_sync_start = Instant::now();
+                sync_parent_dir(&self.path, self.sync_mode)?;
+                phases.parent_dir_sync = parent_sync_start.elapsed();
+                observe_phase(
+                    &SYNC_PARENT_DIR_MICROS_TOTAL,
+                    &SYNC_PARENT_DIR_MICROS_MAX,
+                    phases.parent_dir_sync,
+                );
+            }
+            Ok(())
+        })();
+        let published = self.publish_in_order(start as u64, end as u64, epoch, io);
+        if published.is_ok() {
+            let written = end - start;
+            INCREMENTAL_FLUSHES_TOTAL.fetch_add(1, Ordering::Relaxed);
+            INCREMENTAL_FLUSH_BYTES_TOTAL.fetch_add(written as u64, Ordering::Relaxed);
+            SYNCS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            let total = sync_start.elapsed();
+            observe_sync(total);
+            maybe_warn_slow_sync(self.id, written, total, &phases);
         }
-        let written = end - start;
-        INCREMENTAL_FLUSHES_TOTAL.fetch_add(1, Ordering::Relaxed);
-        INCREMENTAL_FLUSH_BYTES_TOTAL.fetch_add(written as u64, Ordering::Relaxed);
-        SYNCS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        let total = sync_start.elapsed();
-        observe_sync(total);
-        maybe_warn_slow_sync(self.id, written, total, &phases);
-        // Only now is [start, end) durable.
-        self.last_flushed.store(end as u64, Ordering::Release);
-        Ok(())
+        published
+    }
+
+    /// Raise `last_flushed` to `end` once every earlier range is published,
+    /// or fail: a failed sync rolls the claim back and changes the epoch,
+    /// which fails every other unpublished range and its waiters.
+    fn publish_in_order(
+        &self,
+        start: u64,
+        end: u64,
+        epoch: u64,
+        io: ferrosa_common::Result<()>,
+    ) -> ferrosa_common::Result<()> {
+        let mut flight = self.flight.lock();
+        let outcome = match io {
+            Err(error) => {
+                if flight.epoch == epoch {
+                    flight.epoch += 1;
+                    flight.planned = self.last_flushed.load(Ordering::Acquire);
+                    FAILED_SYNC_RANGES_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(
+                        segment_id = self.id,
+                        start,
+                        end,
+                        %error,
+                        "commitlog: sync failed; this range and every later unpublished range \
+                         are NOT durable and will be rewritten by the next flush"
+                    );
+                }
+                Err(error)
+            }
+            Ok(()) => loop {
+                if flight.epoch != epoch {
+                    break Err(self.earlier_sync_failed(start));
+                }
+                if self.last_flushed.load(Ordering::Acquire) == start {
+                    // Only now is [start, end) durable, and so is all before it.
+                    self.last_flushed.store(end, Ordering::Release);
+                    break Ok(());
+                }
+                self.flight_done.wait(&mut flight);
+            },
+        };
+        flight.in_flight -= 1;
+        drop(flight);
+        self.flight_done.notify_all();
+        outcome
+    }
+
+    /// Wait until `target` is durable, or fail if a sync claimed in `epoch`
+    /// failed first.
+    fn wait_for_published(&self, target: u64, epoch: u64) -> ferrosa_common::Result<()> {
+        let mut flight = self.flight.lock();
+        loop {
+            if self.is_durable_through(target) {
+                return Ok(());
+            }
+            if flight.epoch != epoch {
+                return Err(self.earlier_sync_failed(target));
+            }
+            self.flight_done.wait(&mut flight);
+        }
+    }
+
+    fn earlier_sync_failed(&self, offset: u64) -> ferrosa_common::Error {
+        std::io::Error::other(format!(
+            "commit-log segment {}: a sync covering offset {offset} or an earlier range failed; \
+             these bytes are not durable",
+            self.id
+        ))
+        .into()
     }
 
     /// Closes the persistent file handle, releasing the file descriptor.
@@ -1291,7 +2330,7 @@ impl Segment {
 
     /// Returns the current write position (next available offset).
     pub fn current_position(&self) -> u64 {
-        self.position.load(Ordering::Acquire)
+        self.offset_now()
     }
 
     /// Returns the segment file path.
@@ -1385,12 +2424,24 @@ impl Segment {
         // is not finds the buffer gone and fails loudly.
         let _handle = self.file_handle.lock();
         let _linking = self.marker_link.lock();
+        // A claimed range writes from a view of the buffer outside the flush
+        // lock: wait until every one has finished before freeing it. They
+        // need only `flight` to finish, so holding the locks above is safe.
+        {
+            let mut flight = self.flight.lock();
+            while flight.in_flight > 0 {
+                self.flight_done.wait(&mut flight);
+            }
+        }
         // SAFETY: `marker_link` and `file_handle` are held for the duration, so no
         // flusher can be inside a prefix view and no marker writer inside a range
         // view; `release` is atomic (it zeroes the published length `Release` before
         // it drops the allocation), so a stale reservation fails its bound check
         // rather than dereferencing freed memory.
         unsafe { self.buffer.release() };
+        if let Some(v2) = self.v2.as_deref() {
+            v2.slots.store(None);
+        }
     }
 
     /// Offset up to which this segment's bytes are durable on disk.

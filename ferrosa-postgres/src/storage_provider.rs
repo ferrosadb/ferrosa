@@ -491,8 +491,8 @@ impl ScanCause {
     }
 
     fn from_storage(error: ferrosa_common::Error) -> Self {
-        let code = match &error {
-            ferrosa_common::Error::NoSuchTable { .. } => "42P01",
+        let code = match error.kind() {
+            ferrosa_common::ErrorKind::NoSuchTable { .. } => "42P01",
             _ => "58000",
         };
 

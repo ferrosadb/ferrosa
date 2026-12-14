@@ -1233,3 +1233,7 @@ mod tests {
 #[cfg(test)]
 #[path = "connection_backpressure_tests.rs"]
 mod connection_backpressure_tests;
+
+#[cfg(test)]
+#[path = "connection_write_coalescing_tests.rs"]
+mod connection_write_coalescing_tests;

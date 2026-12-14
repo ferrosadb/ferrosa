@@ -51,6 +51,7 @@ import Ferrosa.Cql.RequestAccounting
 import Ferrosa.Storage.Recovery
 import Ferrosa.Storage.Tombstone
 import Ferrosa.Storage.Format
+import Ferrosa.Storage.ObjectFormat
 import Ferrosa.Storage.EvictionMarker
 import Ferrosa.Sql.Semantics
 import Ferrosa.Sql.Expr
@@ -76,6 +77,7 @@ import Ferrosa.Sql.Constraint
 import Ferrosa.Storage.Mvcc
 import Ferrosa.Storage.Streaming
 import Ferrosa.Storage.SyncHealth
+import Ferrosa.Storage.CommitLogFrame
 import Ferrosa.Ownership.Machine
 import Ferrosa.Ownership.Audit
 import Ferrosa.Ownership.Obligations

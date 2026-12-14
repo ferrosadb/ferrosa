@@ -2,6 +2,10 @@
 
 use bytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
+use futures::FutureExt;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use ferrosa_common::key::DecoratedKey;
@@ -9,7 +13,9 @@ use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 use ferrosa_sstable::types::Row;
-use ferrosa_storage::TableId;
+use ferrosa_storage::{
+    InlineWrite, InlineWriteRefusal, PendingObserverDispatch, StorageEngine, TableId,
+};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
@@ -18,11 +24,134 @@ use crate::error::ClusterError;
 use crate::pair::coordinator::encode_single_row_mutation;
 
 use super::metrics;
+use super::post_quorum_drainer::PostQuorumDrainer;
 use super::ClusterCoordinator;
 
 type ReplicaWriteTarget = (u64, Option<(uuid::Uuid, String)>, String);
 type ReplicaWriteJoin = JoinHandle<ReplicaResult>;
-type NtsReplicaWriteJoin = JoinHandle<(ReplicaResult, String)>;
+
+/// One replica's write, polled by whoever holds the fan-out.
+type ReplicaWriteFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// The replica writes of one coordinated write that have not finished.
+///
+/// Remote writes are plain futures polled by the coordinator's own task (and
+/// after the consistency level is met, by the one post-acknowledgment drain
+/// task), not a spawned task each. A spawned task gave two guarantees that
+/// this type keeps:
+///
+/// - **A write outlives its caller.** If the fan-out is dropped with writes
+///   still pending (the client request was cancelled, or the coordinator
+///   returned early on an error), `Drop` hands them to a task that drives
+///   them to completion. Their results are discarded, as a dropped
+///   `JoinHandle`'s were; each write still logs and counts its own failure.
+/// - **A panic stays in its write.** [`isolate_panic`] turns a panic in one
+///   replica's future into "no acknowledgment" for that replica.
+///
+/// A fan-out with remote replicas carries its [`StragglerHint`]: dropped with
+/// writes pending, it hands them to the post-quorum drainer, which hints the
+/// ones that fail, exactly as after a quorum (t_893c8af8).
+struct ReplicaFanOut<T: ReplicaOutcome> {
+    pending: FuturesUnordered<ReplicaWriteFuture<T>>,
+    abandon: Option<StragglerHint>,
+}
+
+impl<T: ReplicaOutcome> ReplicaFanOut<T> {
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Hint the writes still pending if this fan-out is dropped before
+    /// they finish.
+    fn hint_if_abandoned(&mut self, hint: StragglerHint) {
+        self.abandon = Some(hint);
+    }
+
+    /// The next write to finish, or `None` when none are left.
+    async fn next(&mut self) -> Option<T> {
+        self.pending.next().await
+    }
+}
+
+impl<T: ReplicaOutcome> FromIterator<ReplicaWriteFuture<T>> for ReplicaFanOut<T> {
+    fn from_iter<I: IntoIterator<Item = ReplicaWriteFuture<T>>>(iter: I) -> Self {
+        Self {
+            pending: iter.into_iter().collect(),
+            abandon: None,
+        }
+    }
+}
+
+impl<T: ReplicaOutcome> Drop for ReplicaFanOut<T> {
+    fn drop(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        let abandoned = pending.len();
+        if let Some(hint) = self.abandon.take() {
+            tracing::debug!(
+                abandoned,
+                "coordinator dropped with replica writes pending; draining and hinting them"
+            );
+            let drainer = Arc::clone(&hint.drainer);
+            drainer.submit(Box::pin(drain_post_quorum(pending, hint)));
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                tracing::debug!(
+                    abandoned,
+                    "coordinator dropped with replica writes pending; finishing them on a task"
+                );
+                runtime.spawn(async move { while pending.next().await.is_some() {} });
+            }
+            Err(e) => {
+                tracing::error!(
+                    abandoned,
+                    %e,
+                    "replica writes dropped unfinished: no runtime to finish them on; \
+                     those replicas will need hints from another write or repair"
+                );
+            }
+        }
+    }
+}
+
+/// Run one replica's write so that a panic in it is that replica's failure
+/// and nothing more: logged, and answered with `on_panic`. This is what the
+/// task boundary did when each remote write was spawned (the join error was
+/// logged and the replica counted as not acknowledged).
+fn isolate_panic<T, F>(what: &'static str, on_panic: T, write: F) -> ReplicaWriteFuture<T>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    Box::pin(async move {
+        match AssertUnwindSafe(write).catch_unwind().await {
+            Ok(result) => result,
+            Err(_panic) => {
+                metrics::inc_replica_write_lost();
+                tracing::error!(what, "replica write panicked; counted as not acknowledged");
+                on_panic
+            }
+        }
+    })
+}
+
+/// A local write that was handed to the blocking pool, as a fan-out member.
+/// The pool job runs whether or not this future is polled.
+fn joined_local_write(join: ReplicaWriteJoin) -> ReplicaWriteFuture<ReplicaResult> {
+    Box::pin(async move {
+        match join.await {
+            Ok(result) => result,
+            Err(e) => {
+                tracing::warn!(%e, "replica write task failed");
+                ReplicaResult::Failure { host_id: None }
+            }
+        }
+    })
+}
 
 /// Admits `work` against the `coordinator-local-write` blocking-pool capacity,
 /// then spawns it. Awaiting yields the job's handle; a full pool makes the
@@ -35,6 +164,122 @@ where
     ferrosa_common::task_pool::TaskPool::current("coordinator-local-write")
         .spawn_blocking(work)
         .await
+}
+
+/// The coordinator's own replica write: finished inline, or running on a
+/// blocking thread.
+enum LocalReplicaWrite {
+    /// Written (or failed) on the calling task; nothing to await.
+    Done(ReplicaResult),
+    /// Finishing the write could wait on the disk, so it was handed to the
+    /// `coordinator-local-write` blocking pool. The handle joins the fan-out.
+    HandedOff(ReplicaWriteJoin),
+}
+
+enum LocalWriteWork {
+    Write {
+        table_id: TableId,
+        key: DecoratedKey,
+        row: Arc<Row>,
+        timestamp: i64,
+    },
+    Observers(PendingObserverDispatch),
+}
+
+impl LocalWriteWork {
+    fn run(self, storage: &StorageEngine) -> Result<(), ferrosa_common::Error> {
+        match self {
+            Self::Write {
+                table_id,
+                key,
+                row,
+                timestamp,
+            } => storage.write(&table_id, &key, row, timestamp),
+            Self::Observers(pending) => {
+                pending.complete();
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Writes the local replica's copy of a row.
+///
+/// The write runs inline when storage can finish it without waiting on the
+/// disk: periodic commit-log sync, no observers on the table, room in the
+/// active commit-log segment. That is an append to an in-memory segment and a
+/// memtable insert, the same call a replica makes for a forwarded mutation,
+/// and a blocking-thread hand-off costs many times the write itself.
+///
+/// Otherwise (batch or group sync, where the write waits for an fsync; an
+/// observed table; a segment rotation) storage hands the row back untouched
+/// and the write goes to a blocking thread. Each hand-off is counted by reason.
+/// This avoids known fsync/rotation waits, not every synchronous wait: disk-space
+/// refresh and memtable lock contention can still delay the runtime worker.
+/// Concurrently registered observers return an owned completion, which goes to
+/// this same blocking pool before acknowledgment without replaying the write.
+///
+/// Inline writes are bounded by the coordinator write semaphore, which every
+/// caller holds; handed-off writes are also bounded by the blocking pool's
+/// admission.
+fn write_local_replica(
+    storage: &Arc<StorageEngine>,
+    table_id: &TableId,
+    key: &DecoratedKey,
+    row: Arc<Row>,
+    timestamp: i64,
+    context: &'static str,
+) -> LocalReplicaWrite {
+    metrics::inc_replica_write_attempt(true);
+    let (work, reason) = match storage.try_write_inline(table_id, key, row, timestamp) {
+        Ok(InlineWrite::Applied) => {
+            metrics::inc_local_write_inline();
+            metrics::inc_replica_write_ack(true);
+            return LocalReplicaWrite::Done(ReplicaResult::Ack { host_id: None });
+        }
+        Ok(InlineWrite::NeedsBlockingThread { row, reason }) => (
+            LocalWriteWork::Write {
+                table_id: table_id.clone(),
+                key: key.clone(),
+                row,
+                timestamp,
+            },
+            reason,
+        ),
+        Ok(InlineWrite::NeedsObserverDispatch(pending)) => (
+            LocalWriteWork::Observers(pending),
+            InlineWriteRefusal::TableHasObservers,
+        ),
+        Err(e) => {
+            tracing::warn!(%e, context, "local write failed");
+            metrics::inc_replica_write_failure(true);
+            return LocalReplicaWrite::Done(ReplicaResult::Failure { host_id: None });
+        }
+    };
+
+    metrics::inc_local_write_handoff(reason);
+    let storage = Arc::clone(storage);
+    LocalReplicaWrite::HandedOff(tokio::spawn(async move {
+        match spawn_storage_blocking(move || work.run(&storage))
+            .await
+            .await
+        {
+            Ok(Ok(())) => {
+                metrics::inc_replica_write_ack(true);
+                ReplicaResult::Ack { host_id: None }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(%e, context, "local write failed");
+                metrics::inc_replica_write_failure(true);
+                ReplicaResult::Failure { host_id: None }
+            }
+            Err(e) => {
+                tracing::warn!(%e, context, "local storage worker failed");
+                metrics::inc_replica_write_failure(true);
+                ReplicaResult::Failure { host_id: None }
+            }
+        }
+    }))
 }
 
 struct TrackedWritePermit {
@@ -51,6 +296,31 @@ impl TrackedWritePermit {
 impl Drop for TrackedWritePermit {
     fn drop(&mut self) {
         metrics::dec_write_admission_in_flight();
+    }
+}
+
+/// What keeps a post-quorum drain within its bound once its client has been
+/// answered.
+enum DrainPermit {
+    /// A permit from the drain budget; the client's admission permit is free.
+    Drain { _permit: OwnedSemaphorePermit },
+    /// The drain budget was full, so the drain keeps the client's admission
+    /// permit: new writes wait for it, as they did before t_7f337dc6.
+    Admission { _permit: TrackedWritePermit },
+}
+
+impl DrainPermit {
+    fn drain(permit: OwnedSemaphorePermit) -> Self {
+        metrics::inc_post_quorum_drains_in_flight();
+        Self::Drain { _permit: permit }
+    }
+}
+
+impl Drop for DrainPermit {
+    fn drop(&mut self) {
+        if let Self::Drain { .. } = self {
+            metrics::dec_post_quorum_drains_in_flight();
+        }
     }
 }
 
@@ -80,6 +350,36 @@ enum ReplicaResult {
     Failure {
         host_id: Option<uuid::Uuid>,
     },
+}
+
+/// What a fan-out member yields, reduced to the replica's result.
+trait ReplicaOutcome: Send + 'static {
+    fn replica_result(&self) -> &ReplicaResult;
+}
+
+impl ReplicaOutcome for ReplicaResult {
+    fn replica_result(&self) -> &ReplicaResult {
+        self
+    }
+}
+
+/// The NTS fan-out also yields the replica's datacenter.
+impl ReplicaOutcome for (ReplicaResult, String) {
+    fn replica_result(&self) -> &ReplicaResult {
+        &self.0
+    }
+}
+
+/// What the replica writes still pending after the coordinator stops waiting
+/// need in order to be hinted, and the drainer that will poll them.
+struct StragglerHint {
+    drainer: Arc<PostQuorumDrainer>,
+    hint_store: Option<Arc<crate::hints::HintStore>>,
+    table_id: TableId,
+    key: DecoratedKey,
+    body: Bytes,
+    timestamp: i64,
+    reason: &'static str,
 }
 
 fn should_refresh_peer_pool(err: &str) -> bool {
@@ -186,54 +486,97 @@ impl ClusterCoordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_post_quorum_hint_drain(
-        fan_out: FuturesUnordered<ReplicaWriteJoin>,
-        hint_store: Option<Arc<crate::hints::HintStore>>,
-        table_id: TableId,
-        key: DecoratedKey,
-        body: Bytes,
+    /// The hint context for a write with remote replicas.
+    fn straggler_hint(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        body: &Bytes,
         timestamp: i64,
         reason: &'static str,
-        write_permit: TrackedWritePermit,
-    ) {
-        if fan_out.is_empty() {
-            return;
+    ) -> StragglerHint {
+        StragglerHint {
+            drainer: Arc::clone(&self.post_quorum_drainer),
+            hint_store: self.hint_store.clone(),
+            table_id: table_id.clone(),
+            key: key.clone(),
+            body: body.clone(),
+            timestamp,
+            reason,
         }
-        ferrosa_net::task_pool::TaskPool::current("coordinator-post-quorum-write").spawn(
-            async move {
-                let _write_permit = write_permit;
-                drain_post_quorum_replica_writes(
-                    fan_out, hint_store, table_id, key, body, timestamp, reason,
-                )
-                .await;
-            },
-        );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_post_quorum_hint_drain_nts(
-        fan_out: FuturesUnordered<NtsReplicaWriteJoin>,
-        hint_store: Option<Arc<crate::hints::HintStore>>,
-        table_id: TableId,
-        key: DecoratedKey,
-        body: Bytes,
-        timestamp: i64,
-        reason: &'static str,
+    /// Hand the replica writes still pending at the client's answer to the
+    /// post-quorum drainer, under a drain permit (or the client permit when
+    /// the drain budget is full). No task is spawned per write.
+    fn submit_post_quorum_drain<T: ReplicaOutcome>(
+        &self,
+        mut fan_out: ReplicaFanOut<T>,
         write_permit: TrackedWritePermit,
     ) {
         if fan_out.is_empty() {
             return;
         }
-        ferrosa_net::task_pool::TaskPool::current("coordinator-post-quorum-write").spawn(
-            async move {
-                let _write_permit = write_permit;
-                drain_post_quorum_nts_replica_writes(
-                    fan_out, hint_store, table_id, key, body, timestamp, reason,
-                )
-                .await;
-            },
-        );
+        let Some(hint) = fan_out.abandon.take() else {
+            // Only a fan-out without remote replicas lacks a hint context, and
+            // its local write cannot still be pending once the level is met.
+            tracing::error!(
+                pending = fan_out.pending.len(),
+                "internal: post-quorum replica writes with no hint context; \
+                 finishing them without hints"
+            );
+            return;
+        };
+        let pending = std::mem::take(&mut fan_out.pending);
+        let drain_permit = self.post_quorum_drain_permit(write_permit);
+        self.post_quorum_drainer.submit(Box::pin(async move {
+            let _drain_permit = drain_permit;
+            drain_post_quorum(pending, hint).await;
+        }));
+    }
+
+    /// Trade a write's client admission permit for a drain permit once its
+    /// client has been answered, so a slow replica no longer holds admission
+    /// (t_7f337dc6). When the drain budget is full the drain keeps the client
+    /// permit, and the fallback is counted and logged on its first occurrence
+    /// and every 1024th after.
+    fn post_quorum_drain_permit(&self, write_permit: TrackedWritePermit) -> DrainPermit {
+        match self.post_quorum_drain_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => {
+                drop(write_permit);
+                DrainPermit::drain(permit)
+            }
+            Err(reason) => {
+                let total = metrics::inc_post_quorum_drain_budget_exhausted();
+                if total == 1 || total.is_multiple_of(1024) {
+                    tracing::warn!(
+                        total,
+                        limit = self.post_quorum_drain_limit,
+                        ?reason,
+                        "post-quorum drain budget full: the drain keeps its client admission \
+                         permit, so new writes wait on slow replicas"
+                    );
+                }
+                DrainPermit::Admission {
+                    _permit: write_permit,
+                }
+            }
+        }
+    }
+
+    /// Wait until no post-quorum drain holds a drain permit. A drain that fell
+    /// back to its client permit is not covered: wait on `write_semaphore` for
+    /// those.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_post_quorum_drains(&self) {
+        let limit = u32::try_from(self.post_quorum_drain_limit)
+            .expect("post-quorum drain limit fits a semaphore acquire");
+        let _all = self
+            .post_quorum_drain_semaphore
+            .clone()
+            .acquire_many_owned(limit)
+            .await
+            .expect("the drain semaphore is never closed");
     }
 
     /// Coordinate a write to the appropriate replicas.
@@ -281,10 +624,12 @@ impl ClusterCoordinator {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| crate::error::ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: 0,
-                alive: 0,
+            .map_err(|_| {
+                crate::error::ClusterError::from(crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: 0,
+                    alive: 0,
+                })
             })?;
         let permit = TrackedWritePermit::new(permit);
 
@@ -306,11 +651,13 @@ impl ClusterCoordinator {
         }
 
         if replicas.len() < required {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required,
-                alive: replicas.len(),
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required,
+                    alive: replicas.len(),
+                },
+            ));
         }
 
         // Collect (replica_id, Option<host_id>) before dropping the ring guard
@@ -358,14 +705,18 @@ impl ClusterCoordinator {
         } else {
             None
         };
-        // Build concurrent remote writes. StorageEngine::write is synchronous,
-        // so the local replica runs on Tokio's blocking pool instead of holding
-        // a CQL runtime worker during storage or commit-log waits. Remote writes
-        // remain task-backed so post-quorum sends survive coordinator return.
+        // Build concurrent replica writes. The local replica is written inline
+        // when storage can finish without waiting on the disk, and on the
+        // blocking pool otherwise (see `write_local_replica`), so a CQL runtime
+        // worker is never held during an fsync or a commit-log rotation.
+        // Remote writes are futures of this task, not a task each; once the
+        // consistency level is met one drain task takes over the ones still
+        // pending, and `ReplicaFanOut` finishes them if this future is
+        // dropped first.
         let mut local_row = Some(row);
         let mut acks = 0usize;
         let mut failed_replicas: Vec<uuid::Uuid> = Vec::new();
-        let mut fan_out: FuturesUnordered<ReplicaWriteJoin> = replica_targets
+        let mut fan_out: ReplicaFanOut<ReplicaResult> = replica_targets
             .into_iter()
             .filter_map(|(replica_id, remote)| {
                 if replica_id == self.local_node_id {
@@ -373,33 +724,23 @@ impl ClusterCoordinator {
                         tracing::error!(replica_id, "token ring returned local replica twice");
                         return None;
                     };
-                    metrics::inc_replica_write_attempt(true);
-                    let storage = Arc::clone(&self.storage);
-                    let table_id = table_id.clone();
-                    let key = key.clone();
-                    return Some(tokio::spawn(async move {
-                        match spawn_storage_blocking(move || {
-                            storage.write(&table_id, &key, row, timestamp)
-                        })
-                        .await
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                metrics::inc_replica_write_ack(true);
-                                ReplicaResult::Ack { host_id: None }
-                            }
-                            Ok(Err(e)) => {
-                                tracing::warn!(%e, "local write failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                            Err(e) => {
-                                tracing::warn!(%e, "local storage worker failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
+                    return match write_local_replica(
+                        &self.storage,
+                        table_id,
+                        key,
+                        row,
+                        timestamp,
+                        "replica write",
+                    ) {
+                        LocalReplicaWrite::Done(ReplicaResult::Ack { .. }) => {
+                            acks += 1;
+                            None
                         }
-                    }));
+                        // A failed local write has no peer to hint: it counts
+                        // as no acknowledgment, as the task's result did.
+                        LocalReplicaWrite::Done(ReplicaResult::Failure { .. }) => None,
+                        LocalReplicaWrite::HandedOff(join) => Some(joined_local_write(join)),
+                    };
                 }
 
                 let work = ReplicaWriteWork::Remote {
@@ -409,102 +750,94 @@ impl ClusterCoordinator {
                 };
                 let peer_manager = self.peer_manager.clone();
 
-                Some(ferrosa_net::task_pool::TaskPool::current(
+                Some(isolate_panic(
                     "coordinator-remote-write",
-                )
-                .spawn(async move {
-                    match work {
-                        ReplicaWriteWork::Remote {
-                            replica_id,
-                            remote,
-                            body,
-                        } => {
-                            metrics::inc_replica_write_attempt(false);
-                            match remote {
-                                None => {
-                                    tracing::warn!(
-                                        replica_id,
-                                        "no host_id for replica — dropping write"
-                                    );
-                                    ReplicaResult::Failure { host_id: None }
-                                }
-                                Some((hid, addr)) => {
-                                    // `body` is `Some` here because at least one
-                                    // replica was non-local (we set it above when
-                                    // `has_remote` was true).
-                                    let forward_body = match body {
-                                        Some(b) => b,
-                                        None => {
-                                            tracing::error!(
-                                                replica_id,
-                                                "internal: missing body for remote replica"
-                                            );
-                                            return ReplicaResult::Failure { host_id: Some(hid) };
-                                        }
-                                    };
-                                    match ClusterCoordinator::send_remote_write_with_reconnect(
-                                        peer_manager,
-                                        hid,
-                                        &addr,
-                                        Message::MutationForward(forward_body),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Message::MutationAck(_)) => {
-                                            metrics::inc_replica_write_ack(false);
-                                            ReplicaResult::Ack { host_id: Some(hid) }
-                                        }
-                                        Ok(other) => {
-                                            tracing::warn!(
-                                                ?other,
-                                                "unexpected response from replica"
-                                            );
-                                            metrics::inc_replica_write_failure(false);
-                                            ReplicaResult::Failure { host_id: Some(hid) }
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(%e, %hid, "MutationForward failed");
-                                            metrics::inc_replica_write_failure(false);
-                                            ReplicaResult::Failure { host_id: Some(hid) }
+                    ReplicaResult::Failure { host_id: None },
+                    async move {
+                        match work {
+                            ReplicaWriteWork::Remote {
+                                replica_id,
+                                remote,
+                                body,
+                            } => {
+                                metrics::inc_replica_write_attempt(false);
+                                match remote {
+                                    None => {
+                                        tracing::warn!(
+                                            replica_id,
+                                            "no host_id for replica — dropping write"
+                                        );
+                                        ReplicaResult::Failure { host_id: None }
+                                    }
+                                    Some((hid, addr)) => {
+                                        // `body` is `Some` here because at least one
+                                        // replica was non-local (we set it above when
+                                        // `has_remote` was true).
+                                        let forward_body = match body {
+                                            Some(b) => b,
+                                            None => {
+                                                tracing::error!(
+                                                    replica_id,
+                                                    "internal: missing body for remote replica"
+                                                );
+                                                return ReplicaResult::Failure {
+                                                    host_id: Some(hid),
+                                                };
+                                            }
+                                        };
+                                        match ClusterCoordinator::send_remote_write_with_reconnect(
+                                            peer_manager,
+                                            hid,
+                                            &addr,
+                                            Message::MutationForward(forward_body),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Message::MutationAck(_)) => {
+                                                metrics::inc_replica_write_ack(false);
+                                                ReplicaResult::Ack { host_id: Some(hid) }
+                                            }
+                                            Ok(other) => {
+                                                tracing::warn!(
+                                                    ?other,
+                                                    "unexpected response from replica"
+                                                );
+                                                metrics::inc_replica_write_failure(false);
+                                                ReplicaResult::Failure { host_id: Some(hid) }
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(%e, %hid, "MutationForward failed");
+                                                metrics::inc_replica_write_failure(false);
+                                                ReplicaResult::Failure { host_id: Some(hid) }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                }))
+                    },
+                ))
             })
             .collect();
+        if let Some(body) = &body {
+            fan_out.hint_if_abandoned(self.straggler_hint(
+                table_id,
+                key,
+                body,
+                timestamp,
+                "replica write failed after the coordinator stopped waiting",
+            ));
+        }
 
         // Drain results until CL is met, collecting only actual failed replica
         // host_ids. Pending remote writes are left running after quorum and are
         // drained by a detached task that hints only real post-quorum failures.
         if acks >= required {
-            if let Some(body) = body {
-                Self::spawn_post_quorum_hint_drain(
-                    fan_out,
-                    self.hint_store.clone(),
-                    table_id.clone(),
-                    key.clone(),
-                    body,
-                    timestamp,
-                    "replica write failed after quorum was satisfied",
-                    permit,
-                );
-            } else {
-                debug_assert!(fan_out.is_empty());
-            }
+            self.submit_post_quorum_drain(fan_out, permit);
             return Ok(());
         }
 
-        while let Some(joined) = fan_out.next().await {
-            let result = match joined {
-                Ok(result) => result,
-                Err(e) => {
-                    tracing::warn!(%e, "replica write task failed");
-                    continue;
-                }
-            };
+        while let Some(result) = fan_out.next().await {
             match result {
                 ReplicaResult::Ack { .. } => {
                     acks += 1;
@@ -534,20 +867,7 @@ impl ClusterCoordinator {
                         );
                     }
                 }
-                if let Some(body) = body {
-                    Self::spawn_post_quorum_hint_drain(
-                        fan_out,
-                        self.hint_store.clone(),
-                        table_id.clone(),
-                        key.clone(),
-                        body,
-                        timestamp,
-                        "replica write failed after quorum was satisfied",
-                        permit,
-                    );
-                } else {
-                    debug_assert!(fan_out.is_empty());
-                }
+                self.submit_post_quorum_drain(fan_out, permit);
                 return Ok(());
             }
         }
@@ -584,11 +904,13 @@ impl ClusterCoordinator {
         if acks >= required {
             Ok(())
         } else {
-            Err(ClusterError::WriteTimeout {
-                consistency: cl.to_string(),
-                received: acks,
-                required,
-            })
+            Err(ClusterError::from(
+                crate::error::ClusterErrorKind::WriteTimeout {
+                    consistency: cl.to_string(),
+                    received: acks,
+                    required,
+                },
+            ))
         }
     }
 
@@ -619,10 +941,12 @@ impl ClusterCoordinator {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| crate::error::ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: 0,
-                alive: 0,
+            .map_err(|_| {
+                crate::error::ClusterError::from(crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: 0,
+                    alive: 0,
+                })
             })?;
         let permit = TrackedWritePermit::new(permit);
 
@@ -636,11 +960,13 @@ impl ClusterCoordinator {
         // The coordinator must itself hold the marker (it serves the table too);
         // otherwise "all acknowledged" would be a lie about this node.
         if required == 0 || !targets.contains(&self.local_node_id) {
-            return Err(crate::error::ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: required.max(1),
-                alive: 0,
-            });
+            return Err(crate::error::ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: required.max(1),
+                    alive: 0,
+                },
+            ));
         }
 
         let replica_targets: Vec<(u64, Option<(uuid::Uuid, String)>)> = targets
@@ -659,6 +985,8 @@ impl ClusterCoordinator {
             encode_single_row_mutation(&table_id.keyspace, &table_id.table, key, &row, timestamp);
 
         let mut local_row = Some(row);
+        let mut acks = 0usize;
+        let mut failed = 0usize;
         // Build the fan-out: local write when self is a target, `MutationForward`
         // for every remote target.
         let mut fan_out: FuturesUnordered<ReplicaWriteJoin> = replica_targets
@@ -669,33 +997,24 @@ impl ClusterCoordinator {
                         tracing::error!(replica_id, "token ring returned local replica twice");
                         return None;
                     };
-                    metrics::inc_replica_write_attempt(true);
-                    let storage = Arc::clone(&self.storage);
-                    let table_id = table_id.clone();
-                    let key = key.clone();
-                    return Some(tokio::spawn(async move {
-                        match spawn_storage_blocking(move || {
-                            storage.write(&table_id, &key, row, timestamp)
-                        })
-                        .await
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                metrics::inc_replica_write_ack(true);
-                                ReplicaResult::Ack { host_id: None }
-                            }
-                            Ok(Err(e)) => {
-                                tracing::warn!(%e, "local all-serving write failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                            Err(e) => {
-                                tracing::warn!(%e, "local storage worker failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
+                    return match write_local_replica(
+                        &self.storage,
+                        table_id,
+                        key,
+                        row,
+                        timestamp,
+                        "all-serving write",
+                    ) {
+                        LocalReplicaWrite::Done(ReplicaResult::Ack { .. }) => {
+                            acks += 1;
+                            None
                         }
-                    }));
+                        LocalReplicaWrite::Done(ReplicaResult::Failure { .. }) => {
+                            failed += 1;
+                            None
+                        }
+                        LocalReplicaWrite::HandedOff(join) => Some(join),
+                    };
                 }
 
                 let peer_manager = self.peer_manager.clone();
@@ -751,8 +1070,6 @@ impl ClusterCoordinator {
         // ack would leave a serving node without the marker) and no hint fallback
         // (a hint is a deferred, best-effort write; a table tombstone must be held
         // now, or the truncate is a lie).
-        let mut acks = 0usize;
-        let mut failed = 0usize;
         while let Some(joined) = fan_out.next().await {
             match joined {
                 Ok(ReplicaResult::Ack { .. }) => acks += 1,
@@ -766,11 +1083,13 @@ impl ClusterCoordinator {
         drop(permit);
 
         if failed > 0 || acks < required {
-            return Err(ClusterError::WriteTimeout {
-                consistency: cl.to_string(),
-                received: acks,
-                required,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::WriteTimeout {
+                    consistency: cl.to_string(),
+                    received: acks,
+                    required,
+                },
+            ));
         }
         Ok(())
     }
@@ -795,10 +1114,12 @@ impl ClusterCoordinator {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| crate::error::ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: 0,
-                alive: 0,
+            .map_err(|_| {
+                crate::error::ClusterError::from(crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: 0,
+                    alive: 0,
+                })
             })?;
         let permit = TrackedWritePermit::new(permit);
 
@@ -832,11 +1153,13 @@ impl ClusterCoordinator {
                 .count()
         });
         if !available.satisfied() {
-            return Err(ClusterError::Unavailable {
-                consistency: cl.to_string(),
-                required: available.required,
-                alive: available.received,
-            });
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::Unavailable {
+                    consistency: cl.to_string(),
+                    required: available.required,
+                    alive: available.received,
+                },
+            ));
         }
         let quorum = |total, acks: &std::collections::HashMap<String, usize>| {
             super::dc_quorum::progress(cl, strategy, &local_dc, total, |dc| {
@@ -874,71 +1197,84 @@ impl ClusterCoordinator {
             .collect();
         drop(ring);
 
-        // Keep local storage off the async worker: a filesystem or commit-log
-        // wait must not consume a CQL runtime thread. Remote writes are
-        // task-backed so post-quorum sends survive coordinator return.
+        // The local replica is written inline when storage can finish without
+        // waiting on the disk, and on the blocking pool otherwise (see
+        // `write_local_replica`): a filesystem or commit-log wait must not
+        // consume a CQL runtime thread. Remote writes are futures of this
+        // task, not a task each; once the consistency level is met one drain
+        // task takes over the ones still pending, and `ReplicaFanOut`
+        // finishes them if this future is dropped first.
         let mut local_row = Some(row);
         let mut total_acks = 0usize;
         let mut dc_acks: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         let mut failed_replicas: Vec<uuid::Uuid> = Vec::new();
-        let mut fan_out: FuturesUnordered<NtsReplicaWriteJoin> = replica_targets
-            .into_iter()
-            .filter_map(|(replica_id, remote, dc)| {
-                let work = if replica_id == self.local_node_id
-                    || remote
-                        .as_ref()
-                        .is_some_and(|(host, _)| *host == local_host_id)
-                {
-                    let Some(row) = local_row.take() else {
-                        tracing::error!(replica_id, "token ring returned local replica twice");
-                        return None;
-                    };
-                    metrics::inc_replica_write_attempt(true);
-                    let storage = Arc::clone(&self.storage);
-                    let table_id = table_id.clone();
-                    let key = key.clone();
-                    return Some(tokio::spawn(async move {
-                        let result = match spawn_storage_blocking(move || {
-                            storage.write(&table_id, &key, row, timestamp)
-                        })
-                        .await
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                metrics::inc_replica_write_ack(true);
-                                ReplicaResult::Ack { host_id: None }
+        let mut fan_out: ReplicaFanOut<(ReplicaResult, String)> =
+            replica_targets
+                .into_iter()
+                .filter_map(|(replica_id, remote, dc)| {
+                    let work = if replica_id == self.local_node_id
+                        || remote
+                            .as_ref()
+                            .is_some_and(|(host, _)| *host == local_host_id)
+                    {
+                        let Some(row) = local_row.take() else {
+                            tracing::error!(replica_id, "token ring returned local replica twice");
+                            return None;
+                        };
+                        return match write_local_replica(
+                            &self.storage,
+                            table_id,
+                            key,
+                            row,
+                            timestamp,
+                            "NTS replica write",
+                        ) {
+                            LocalReplicaWrite::Done(ReplicaResult::Ack { .. }) => {
+                                total_acks += 1;
+                                *dc_acks.entry(dc).or_insert(0) += 1;
+                                None
                             }
-                            Ok(Err(e)) => {
-                                tracing::warn!(%e, "local NTS write failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
-                            }
-                            Err(e) => {
-                                tracing::warn!(%e, "local NTS storage worker failed");
-                                metrics::inc_replica_write_failure(true);
-                                ReplicaResult::Failure { host_id: None }
+                            // No peer to hint: counted as no acknowledgment, as
+                            // the task's result was.
+                            LocalReplicaWrite::Done(ReplicaResult::Failure { .. }) => None,
+                            LocalReplicaWrite::HandedOff(join) => {
+                                let local: ReplicaWriteFuture<_> = Box::pin(async move {
+                                    match join.await {
+                                        Ok(result) => (result, dc),
+                                        Err(e) => {
+                                            tracing::warn!(%e, "local NTS write task failed");
+                                            (ReplicaResult::Failure { host_id: None }, dc)
+                                        }
+                                    }
+                                });
+                                Some(local)
                             }
                         };
-                        (result, dc)
-                    }));
-                } else {
-                    NtsReplicaWriteWork::Remote {
-                        remote,
-                        body: body.clone(),
-                        dc,
-                    }
-                };
-                let peer_manager = self.peer_manager.clone();
+                    } else {
+                        NtsReplicaWriteWork::Remote {
+                            remote,
+                            body: body.clone(),
+                            dc,
+                        }
+                    };
+                    let peer_manager = self.peer_manager.clone();
+                    let NtsReplicaWriteWork::Remote { dc: panic_dc, .. } = &work;
+                    let on_panic = (ReplicaResult::Failure { host_id: None }, panic_dc.clone());
 
-                Some(
-                    ferrosa_net::task_pool::TaskPool::current("coordinator-remote-write").spawn(
+                    Some(isolate_panic(
+                        "coordinator-remote-write",
+                        on_panic,
                         async move {
                             match work {
                                 NtsReplicaWriteWork::Remote { remote, body, dc } => {
                                     metrics::inc_replica_write_attempt(false);
                                     let result = match remote {
-                                None => ReplicaResult::Failure { host_id: None },
+                                None => {
+                                    tracing::warn!(%dc, "no host_id for NTS replica — dropping write");
+                                    metrics::inc_replica_write_failure(false);
+                                    ReplicaResult::Failure { host_id: None }
+                                }
                                 Some((hid, addr)) => {
                                     match ClusterCoordinator::send_remote_write_with_reconnect(
                                         peer_manager,
@@ -952,7 +1288,8 @@ impl ClusterCoordinator {
                                             metrics::inc_replica_write_ack(false);
                                             ReplicaResult::Ack { host_id: Some(hid) }
                                         }
-                                        Ok(_) => {
+                                        Ok(other) => {
+                                            tracing::warn!(?other, %hid, "unexpected response from NTS replica");
                                             metrics::inc_replica_write_failure(false);
                                             ReplicaResult::Failure { host_id: Some(hid) }
                                         }
@@ -968,36 +1305,26 @@ impl ClusterCoordinator {
                                 }
                             }
                         },
-                    ),
-                )
-            })
-            .collect();
+                    ))
+                })
+                .collect();
+        fan_out.hint_if_abandoned(self.straggler_hint(
+            table_id,
+            key,
+            &body,
+            timestamp,
+            "NTS replica write failed after the coordinator stopped waiting",
+        ));
 
         // Drain results, track per-DC if EACH_QUORUM.
         let progress = quorum(total_acks, &dc_acks);
         let satisfied = progress.satisfied();
         if satisfied {
-            Self::spawn_post_quorum_hint_drain_nts(
-                fan_out,
-                self.hint_store.clone(),
-                table_id.clone(),
-                key.clone(),
-                body,
-                timestamp,
-                "NTS replica write failed after quorum was satisfied",
-                permit,
-            );
+            self.submit_post_quorum_drain(fan_out, permit);
             return Ok(());
         }
 
-        while let Some(joined) = fan_out.next().await {
-            let (result, dc) = match joined {
-                Ok(result) => result,
-                Err(e) => {
-                    tracing::warn!(%e, "NTS replica write task failed");
-                    continue;
-                }
-            };
+        while let Some((result, dc)) = fan_out.next().await {
             match result {
                 ReplicaResult::Ack { .. } => {
                     total_acks += 1;
@@ -1022,16 +1349,7 @@ impl ClusterCoordinator {
                         "NTS replica write failed before quorum was satisfied",
                     )?;
                 }
-                Self::spawn_post_quorum_hint_drain_nts(
-                    fan_out,
-                    self.hint_store.clone(),
-                    table_id.clone(),
-                    key.clone(),
-                    body,
-                    timestamp,
-                    "NTS replica write failed after quorum was satisfied",
-                    permit,
-                );
+                self.submit_post_quorum_drain(fan_out, permit);
                 return Ok(());
             }
         }
@@ -1057,97 +1375,51 @@ impl ClusterCoordinator {
         if satisfied {
             Ok(())
         } else {
-            Err(ClusterError::WriteTimeout {
-                consistency: cl.to_string(),
-                received: progress.received,
-                required: progress.required,
-            })
+            Err(ClusterError::from(
+                crate::error::ClusterErrorKind::WriteTimeout {
+                    consistency: cl.to_string(),
+                    received: progress.received,
+                    required: progress.required,
+                },
+            ))
         }
     }
 }
 
-async fn drain_post_quorum_replica_writes(
-    mut fan_out: FuturesUnordered<ReplicaWriteJoin>,
-    hint_store: Option<Arc<crate::hints::HintStore>>,
-    table_id: TableId,
-    key: DecoratedKey,
-    body: Bytes,
-    timestamp: i64,
-    reason: &'static str,
+/// Drive the replica writes still pending after the coordinator stopped
+/// waiting, and hint the remote ones that fail (including a data-lane
+/// timeout). Runs on a [`PostQuorumDrainer`] shard.
+async fn drain_post_quorum<T: ReplicaOutcome>(
+    mut pending: FuturesUnordered<ReplicaWriteFuture<T>>,
+    hint: StragglerHint,
 ) {
     let mut failed_replicas = Vec::new();
-    while let Some(joined) = fan_out.next().await {
-        match joined {
-            Ok(ReplicaResult::Ack { host_id: Some(_) }) => {
+    while let Some(outcome) = pending.next().await {
+        match outcome.replica_result() {
+            ReplicaResult::Ack { host_id: Some(_) } => {
                 metrics::inc_post_quorum_remote_ack();
             }
-            Ok(ReplicaResult::Ack { host_id: None }) => {}
-            Ok(ReplicaResult::Failure { host_id: Some(hid) }) => {
+            ReplicaResult::Ack { host_id: None } => {}
+            ReplicaResult::Failure { host_id: Some(hid) } => {
                 metrics::inc_post_quorum_remote_failure();
-                failed_replicas.push(hid);
+                failed_replicas.push(*hid);
             }
-            Ok(ReplicaResult::Failure { host_id: None }) => {}
-            Err(e) => {
-                tracing::warn!(%e, "post-quorum replica write task failed");
-            }
+            ReplicaResult::Failure { host_id: None } => {}
         }
     }
 
     if !failed_replicas.is_empty() {
         let failed_count = failed_replicas.len();
         if let Err(e) = ClusterCoordinator::store_hints_with_store(
-            hint_store.as_ref(),
-            &table_id,
-            &key,
-            &body,
-            timestamp,
+            hint.hint_store.as_ref(),
+            &hint.table_id,
+            &hint.key,
+            &hint.body,
+            hint.timestamp,
             failed_replicas,
-            reason,
+            hint.reason,
         ) {
-            tracing::error!(%e, failed_count, reason, "post-quorum hint store failed");
-        }
-    }
-}
-
-async fn drain_post_quorum_nts_replica_writes(
-    mut fan_out: FuturesUnordered<NtsReplicaWriteJoin>,
-    hint_store: Option<Arc<crate::hints::HintStore>>,
-    table_id: TableId,
-    key: DecoratedKey,
-    body: Bytes,
-    timestamp: i64,
-    reason: &'static str,
-) {
-    let mut failed_replicas = Vec::new();
-    while let Some(joined) = fan_out.next().await {
-        match joined {
-            Ok((ReplicaResult::Ack { host_id: Some(_) }, _)) => {
-                metrics::inc_post_quorum_remote_ack();
-            }
-            Ok((ReplicaResult::Ack { host_id: None }, _)) => {}
-            Ok((ReplicaResult::Failure { host_id: Some(hid) }, _)) => {
-                metrics::inc_post_quorum_remote_failure();
-                failed_replicas.push(hid);
-            }
-            Ok((ReplicaResult::Failure { host_id: None }, _)) => {}
-            Err(e) => {
-                tracing::warn!(%e, "post-quorum NTS replica write task failed");
-            }
-        }
-    }
-
-    if !failed_replicas.is_empty() {
-        let failed_count = failed_replicas.len();
-        if let Err(e) = ClusterCoordinator::store_hints_with_store(
-            hint_store.as_ref(),
-            &table_id,
-            &key,
-            &body,
-            timestamp,
-            failed_replicas,
-            reason,
-        ) {
-            tracing::error!(%e, failed_count, reason, "post-quorum NTS hint store failed");
+            tracing::error!(%e, failed_count, reason = hint.reason, "post-quorum hint store failed");
         }
     }
 }
@@ -1176,6 +1448,43 @@ mod tests {
     use ferrosa_net::rpc::{HandlerRegistry, RpcHandler};
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
     use ferrosa_storage::{CommitLogConfig, CompactionConfig, StorageEngine, StorageEngineConfig};
+
+    /// t_7cba4b23: one remote replica write is boxed per replica per write
+    /// (two allocations per RF=3 write), so its size is allocated and copied
+    /// twice per write. 5728 B with the peer dials inline, 2456 B with them
+    /// boxed (most of it two 192-byte `Message`s held through
+    /// `PeerManager::send`, itself 1760 B). The bound leaves 25% headroom and
+    /// fails if a dial is inlined again.
+    #[tokio::test]
+    async fn remote_replica_write_future_stays_small() {
+        const MAX_BYTES: usize = 3072;
+        struct Quiet;
+        impl PeerEventListener for Quiet {
+            fn on_peer_connected(&self, _peer: PeerId) {}
+            fn on_peer_disconnected(&self, _peer: PeerId) {}
+            fn on_peer_suspected(&self, _peer: PeerId) {}
+            fn on_peer_recovered(&self, _peer_id: Uuid) {}
+            fn on_peer_failed(&self, _peer_id: Uuid) {}
+        }
+        let peers = Arc::new(PeerManager::new(
+            Arc::new(NetConfig::default()),
+            Uuid::new_v4(),
+            Arc::new(Quiet),
+        ));
+        let send = ClusterCoordinator::send_remote_write_with_reconnect(
+            peers,
+            Uuid::nil(),
+            "127.0.0.1:7000",
+            Message::MutationForward(Bytes::new()),
+        );
+        let size = std::mem::size_of_val(&send);
+        eprintln!("future size: send_remote_write_with_reconnect {size} bytes");
+        assert!(
+            size <= MAX_BYTES,
+            "a remote replica write future is {size} bytes (max {MAX_BYTES}); \
+             a cold path (peer dial) is inlined"
+        );
+    }
 
     #[test]
     fn stale_lane_errors_trigger_peer_refresh_for_writes() {
@@ -1438,8 +1747,8 @@ mod tests {
             .coordinate_write(&table_id, &key, Arc::new(row), 1000)
             .await;
         assert!(result.is_err());
-        match result.unwrap_err() {
-            ClusterError::Unavailable {
+        match result.unwrap_err().into_kind() {
+            crate::error::ClusterErrorKind::Unavailable {
                 required, alive, ..
             } => {
                 assert_eq!(required, 2); // QUORUM of 3 = 2
@@ -1843,8 +2152,8 @@ mod tests {
                 .await;
 
             // The write should time out (only 1 ACK from local, need 2 for QUORUM).
-            match result {
-                Err(ClusterError::WriteTimeout {
+            match result.map_err(ClusterError::into_kind) {
+                Err(crate::error::ClusterErrorKind::WriteTimeout {
                     received, required, ..
                 }) => {
                     assert_eq!(required, 2, "QUORUM of RF=3 requires 2");
@@ -2082,7 +2391,10 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(ClusterError::WriteTimeout { .. })),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout { .. })
+            ),
             "expected WriteTimeout, got: {result:?}"
         );
 
@@ -2254,6 +2566,7 @@ mod tests {
             "merge each cell: unrelated newer timestamps cannot hide an acknowledged value"
         );
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            writer.wait_for_post_quorum_drains().await;
             while writer.write_semaphore.available_permits() != permits {
                 tokio::task::yield_now().await;
             }
@@ -2321,6 +2634,7 @@ mod tests {
             )
             .await;
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            coordinator.wait_for_post_quorum_drains().await;
             while coordinator.write_semaphore.available_permits() != permits {
                 tokio::task::yield_now().await;
             }
@@ -2460,8 +2774,8 @@ mod tests {
             .await;
 
         // Local node ACKs (1), but LOCAL_QUORUM for dc1_rf=2 requires 2 => WriteTimeout
-        match result {
-            Err(ClusterError::WriteTimeout {
+        match result.map_err(ClusterError::into_kind) {
+            Err(crate::error::ClusterErrorKind::WriteTimeout {
                 required, received, ..
             }) => {
                 assert_eq!(required, 2, "LOCAL_QUORUM of dc1 rf=2 requires 2");
@@ -2532,7 +2846,10 @@ mod tests {
         // dc1 ACK=1 (local), dc2 ACK=0 (remote unreachable)
         // EACH_QUORUM requires quorum in both => fail
         assert!(
-            matches!(result, Err(ClusterError::WriteTimeout { .. })),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout { .. })
+            ),
             "expected WriteTimeout, got: {result:?}"
         );
     }
@@ -2608,6 +2925,497 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Remote replica writes are futures of the coordinator, not tasks
+    // -----------------------------------------------------------------------
+
+    /// Local node 1 plus two remote replicas that have peer entries but no
+    /// connection, so their writes fail. One data centre, RF=3.
+    async fn local_plus_two_unreachable_replicas(
+        dir: &std::path::Path,
+    ) -> (ClusterCoordinator, Arc<crate::hints::HintStore>, [Uuid; 2]) {
+        let storage = test_storage(dir);
+        register_test_table(&storage);
+        let hint_store = make_hint_store(dir);
+        let remotes = [Uuid::new_v4(), Uuid::new_v4()];
+        let pm = Arc::new(PeerManager::new(
+            Arc::new(NetConfig::default()),
+            Uuid::new_v4(),
+            Arc::new(NoopListener),
+        ));
+        pm.add_peer_entry((remotes[0], "127.0.0.1:9".parse().unwrap()))
+            .await;
+        pm.add_peer_entry((remotes[1], "127.0.0.1:10".parse().unwrap()))
+            .await;
+
+        let mut local = make_node("10.0.0.1:7000");
+        local.data_center = "datacenter1".to_string();
+        let mut node2 = make_node("127.0.0.1:9");
+        node2.host_id = remotes[0];
+        node2.data_center = "datacenter1".to_string();
+        let mut node3 = make_node("127.0.0.1:10");
+        node3.host_id = remotes[1];
+        node3.data_center = "datacenter1".to_string();
+
+        let mut ring = TokenRing::new();
+        ring.add_node(1u64, local);
+        ring.add_node(2u64, node2);
+        ring.add_node(3u64, node3);
+        ring.assign_tokens(1u64, &[50]);
+        ring.assign_tokens(2u64, &[100]);
+        ring.assign_tokens(3u64, &[200]);
+
+        let coordinator = ClusterCoordinator::new(
+            Arc::new(ArcSwap::from_pointee(ring)),
+            pm,
+            1u64,
+            storage,
+            3,
+            ConsistencyLevel::One,
+        )
+        .with_hint_store(hint_store.clone());
+        (coordinator, hint_store, remotes)
+    }
+
+    fn alive_tasks() -> usize {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    }
+
+    /// The local replica acknowledges on the calling task, which satisfies
+    /// CL=ONE. The two remote writes are then still outstanding; they go to
+    /// the coordinator's long-lived post-quorum drainer and cost no task of
+    /// their own (t_893c8af8; before it, one drain task per write). The first
+    /// write starts the drainer's shards, so the count is taken on the
+    /// second. On this single-threaded runtime nothing spawned by the write
+    /// can finish before the count is read.
+    #[tokio::test]
+    async fn write_acknowledged_locally_leaves_no_task_for_the_remote_replicas() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, hint_store, remotes) =
+            local_plus_two_unreachable_replicas(dir.path()).await;
+        let table_id = TableId::new("test_ks", "test_tbl");
+
+        coordinator
+            .coordinate_write(&table_id, &test_key(), Arc::new(test_row()), 1000)
+            .await
+            .unwrap();
+        wait_for_pending_hint_count(&hint_store, remotes[0], 1).await;
+        wait_for_pending_hint_count(&hint_store, remotes[1], 1).await;
+
+        let before = alive_tasks();
+        coordinator
+            .coordinate_write(&table_id, &test_key(), Arc::new(test_row()), 1001)
+            .await
+            .unwrap();
+        assert_eq!(
+            alive_tasks() - before,
+            0,
+            "outstanding remote writes go to the drainer, not a task per write"
+        );
+
+        // The remaining replicas are still driven to completion after the
+        // acknowledgment, and their failures still become hints.
+        wait_for_pending_hint_count(&hint_store, remotes[0], 2).await;
+        wait_for_pending_hint_count(&hint_store, remotes[1], 2).await;
+    }
+
+    #[tokio::test]
+    async fn nts_write_acknowledged_locally_leaves_no_task_for_the_remote_replicas() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, hint_store, remotes) =
+            local_plus_two_unreachable_replicas(dir.path()).await;
+        let table_id = TableId::new("test_ks", "test_tbl");
+        let strategy = crate::ring::strategy::ReplicationStrategy::NetworkTopology {
+            dc_rf: std::collections::HashMap::from([("datacenter1".to_string(), 3usize)]),
+        };
+
+        let key = test_key();
+        let write = |ts: i64| {
+            coordinator.coordinate_write_nts(
+                &table_id,
+                &key,
+                Arc::new(test_row()),
+                ts,
+                ConsistencyLevel::One,
+                &strategy,
+            )
+        };
+        // The first write starts the drainer's shards.
+        write(1000).await.unwrap();
+        wait_for_pending_hint_count(&hint_store, remotes[0], 1).await;
+        wait_for_pending_hint_count(&hint_store, remotes[1], 1).await;
+
+        let before = alive_tasks();
+        write(1001).await.unwrap();
+        assert_eq!(
+            alive_tasks() - before,
+            0,
+            "outstanding remote writes go to the drainer, not a task per write"
+        );
+
+        wait_for_pending_hint_count(&hint_store, remotes[0], 2).await;
+        wait_for_pending_hint_count(&hint_store, remotes[1], 2).await;
+    }
+
+    /// Acknowledges a forwarded mutation and counts it.
+    struct CountingAckHandler {
+        received: Arc<std::sync::atomic::AtomicUsize>,
+        seen: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl RpcHandler for CountingAckHandler {
+        async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+            let Message::MutationForward(_) = msg else {
+                return None;
+            };
+            self.received
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.seen.notify_one();
+            Some(Message::MutationAck(Bytes::new()))
+        }
+    }
+
+    /// A write whose caller goes away before the consistency level is met
+    /// must still reach its replicas: a spawned task outlives its caller, an
+    /// inline future does not, so the fan-out hands unfinished writes to a
+    /// task when it is dropped.
+    ///
+    /// The remote replica has no connection pool yet, so the write cannot be
+    /// on the wire when the coordinator's future is dropped after one poll;
+    /// it gets there only if something keeps driving it.
+    #[tokio::test]
+    async fn remote_write_completes_after_the_coordinator_future_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(dir.path());
+        register_test_table(&storage);
+
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::new(tokio::sync::Notify::new());
+        let (server, addr, remote_host_id) = start_rpc_server(
+            MsgType::MutationForward,
+            Arc::new(CountingAckHandler {
+                received: received.clone(),
+                seen: seen.clone(),
+            }),
+        )
+        .await;
+
+        let pm = Arc::new(PeerManager::new(
+            Arc::new(NetConfig::default()),
+            Uuid::new_v4(),
+            Arc::new(NoopListener),
+        ));
+        let mut local = make_node("10.0.0.1:7000");
+        local.host_id = Uuid::new_v4();
+        local.data_center = "datacenter1".to_string();
+        let mut remote = make_node(&addr.to_string());
+        remote.host_id = remote_host_id;
+        remote.data_center = "datacenter1".to_string();
+        let mut ring = TokenRing::new();
+        ring.add_node(1u64, local);
+        ring.add_node(2u64, remote);
+        ring.assign_tokens(1u64, &[50]);
+        ring.assign_tokens(2u64, &[100]);
+        let coordinator = make_coordinator(ring, pm, 1u64, storage, 2, ConsistencyLevel::All);
+        let strategy = crate::ring::strategy::ReplicationStrategy::NetworkTopology {
+            dc_rf: std::collections::HashMap::from([("datacenter1".to_string(), 2usize)]),
+        };
+        let table_id = TableId::new("test_ks", "test_tbl");
+        let key = test_key();
+
+        {
+            let write = coordinator.coordinate_write_nts(
+                &table_id,
+                &key,
+                Arc::new(test_row()),
+                1000,
+                ConsistencyLevel::All,
+                &strategy,
+            );
+            tokio::pin!(write);
+            // CL=ALL needs the remote acknowledgment, which cannot have
+            // arrived: the peer is not even connected yet.
+            assert!(
+                futures::poll!(write.as_mut()).is_pending(),
+                "the write must still be waiting for the remote replica"
+            );
+            assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 0);
+        } // the coordinator's future is dropped here
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), seen.notified())
+            .await
+            .expect("the remote replica must still receive the write");
+        assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.shutdown(std::time::Duration::from_millis(50)).await;
+    }
+
+    /// Counts forwarded mutations and acknowledges each one only after the
+    /// test opens `gate`: a replica that is slow for as long as the test says.
+    struct GatedAckHandler {
+        received: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl RpcHandler for GatedAckHandler {
+        async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+            let Message::MutationForward(_) = msg else {
+                return None;
+            };
+            self.received
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _open = self
+                .gate
+                .acquire()
+                .await
+                .expect("the test never closes the replica's gate");
+            Some(Message::MutationAck(Bytes::new()))
+        }
+    }
+
+    /// Local node 1 plus one remote replica behind `GatedAckHandler`, RF=2,
+    /// with `permits` coordinator admission permits.
+    async fn local_plus_one_gated_replica(
+        dir: &std::path::Path,
+        permits: usize,
+    ) -> (
+        ClusterCoordinator,
+        Arc<RpcServer>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Semaphore>,
+    ) {
+        let storage = test_storage(dir);
+        register_test_table(&storage);
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (server, addr, remote_host_id) = start_rpc_server(
+            MsgType::MutationForward,
+            Arc::new(GatedAckHandler {
+                received: received.clone(),
+                gate: gate.clone(),
+            }),
+        )
+        .await;
+        let pm = Arc::new(PeerManager::new(
+            Arc::new(NetConfig::default()),
+            Uuid::new_v4(),
+            Arc::new(NoopListener),
+        ));
+        let mut local = make_node("10.0.0.1:7000");
+        local.host_id = Uuid::new_v4();
+        let mut remote = make_node(&addr.to_string());
+        remote.host_id = remote_host_id;
+        let mut ring = TokenRing::new();
+        ring.add_node(1u64, local);
+        ring.add_node(2u64, remote);
+        ring.assign_tokens(1u64, &[50]);
+        ring.assign_tokens(2u64, &[100]);
+        let mut coordinator = make_coordinator(ring, pm, 1u64, storage, 2, ConsistencyLevel::One);
+        coordinator.write_semaphore = Arc::new(tokio::sync::Semaphore::new(permits));
+        (coordinator, server, received, gate)
+    }
+
+    /// t_7f337dc6. At CL=ONE the client is answered on the local
+    /// acknowledgment, so its admission permit must be free for the next
+    /// write while a slow replica is still being drained.
+    ///
+    /// RED before the fix: the post-quorum drain held the permit until the
+    /// slowest replica acknowledged, so with one permit the second write
+    /// waited on a replica the first client had stopped waiting for. In the
+    /// lab that held 128 permits per coordinator through RF3 round trips and
+    /// turned the 100k ops/s step into 127 ms write p99 while reads stayed
+    /// at 27 ms. It fails on the permit wait, not on a missing symbol.
+    #[tokio::test]
+    async fn a_slow_replica_does_not_hold_admission_after_the_client_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, server, received, gate) =
+            local_plus_one_gated_replica(dir.path(), 1).await;
+        let table_id = TableId::new("test_ks", "test_tbl");
+        let key = test_key();
+
+        coordinator
+            .coordinate_write_with(
+                &table_id,
+                &key,
+                Arc::new(test_row()),
+                1000,
+                ConsistencyLevel::One,
+                2,
+            )
+            .await
+            .expect("the local acknowledgment satisfies CL=ONE");
+
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            coordinator.coordinate_write_with(
+                &table_id,
+                &key,
+                Arc::new(test_row()),
+                1001,
+                ConsistencyLevel::One,
+                2,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(second, Ok(Ok(()))),
+            "the second write must not wait for the first write's slow replica: {second:?}"
+        );
+        assert_eq!(
+            gate.available_permits(),
+            0,
+            "precondition: the replica has acknowledged nothing yet"
+        );
+
+        // Let both drains finish, and require that both writes reached it.
+        gate.add_permits(2);
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            coordinator.wait_for_post_quorum_drains(),
+        )
+        .await;
+        assert!(
+            drained.is_ok(),
+            "post-quorum drains must finish once the replica answers"
+        );
+        // Both writes reached the replica. A forward can arrive twice: the
+        // coordinator re-sends after establishing the connection pool to a
+        // peer it had never dialled, so this counts at least, not exactly.
+        let received = received.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            received >= 2,
+            "both writes must reach the replica, got {received}"
+        );
+        server.shutdown(std::time::Duration::from_millis(50)).await;
+    }
+
+    fn drain_budget_exhausted_total() -> u64 {
+        metrics::render_prometheus()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("ferrosa_coordinator_post_quorum_drain_budget_exhausted_total ")
+            })
+            .expect("the counter is rendered")
+            .parse()
+            .expect("the counter is a whole number")
+    }
+
+    /// The control for the test above: releasing the client permit must not
+    /// make post-quorum work unbounded. With one drain permit the second
+    /// write's drain finds the budget full and keeps its client permit, so a
+    /// third write waits until the slow replica answers, and the fallback is
+    /// counted.
+    #[tokio::test]
+    async fn a_full_drain_budget_keeps_the_client_permit_so_admission_still_bounds_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut coordinator, server, _received, gate) =
+            local_plus_one_gated_replica(dir.path(), 1).await;
+        coordinator.post_quorum_drain_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        coordinator.post_quorum_drain_limit = 1;
+        let table_id = TableId::new("test_ks", "test_tbl");
+        let key = test_key();
+        let write = |timestamp| {
+            coordinator.coordinate_write_with(
+                &table_id,
+                &key,
+                Arc::new(test_row()),
+                timestamp,
+                ConsistencyLevel::One,
+                2,
+            )
+        };
+        let exhausted_before = drain_budget_exhausted_total();
+
+        write(1000)
+            .await
+            .expect("first write: its drain takes the one drain permit");
+        write(1001)
+            .await
+            .expect("second write: answered, its drain keeps the client permit");
+        assert!(
+            drain_budget_exhausted_total() > exhausted_before,
+            "the fallback to the client permit must be counted"
+        );
+
+        let third = write(1002);
+        tokio::pin!(third);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), third.as_mut())
+                .await
+                .is_err(),
+            "with both budgets full the third write must wait for admission"
+        );
+
+        gate.add_permits(16);
+        tokio::time::timeout(std::time::Duration::from_secs(10), third)
+            .await
+            .expect("the third write is admitted once the slow replica answers")
+            .expect("the third write succeeds");
+        let all_admission = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            coordinator.write_semaphore.clone().acquire_many_owned(1),
+        )
+        .await;
+        assert!(
+            all_admission.is_ok(),
+            "the fallback drain must release its client permit"
+        );
+        drop(all_admission);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            coordinator.wait_for_post_quorum_drains(),
+        )
+        .await
+        .expect("drains finish once the replica answers");
+        server.shutdown(std::time::Duration::from_millis(50)).await;
+    }
+
+    /// A panic in one replica's write is that replica's failure only: the
+    /// fan-out reports it as not acknowledged and still yields the others.
+    /// When each remote write was a spawned task the task boundary did this.
+    ///
+    /// Written with the change: `isolate_panic` did not exist before it, so
+    /// this test could only fail to compile, not fail on behaviour. Its
+    /// negative control (awaiting the write without `catch_unwind`) makes
+    /// the panic escape into the test.
+    #[tokio::test]
+    async fn a_panicking_replica_write_is_one_failure_and_the_rest_complete() {
+        let peer = Uuid::new_v4();
+        let mut fan_out: ReplicaFanOut<ReplicaResult> = [
+            isolate_panic("test", ReplicaResult::Failure { host_id: None }, async {
+                panic!("replica write blew up")
+            }),
+            isolate_panic(
+                "test",
+                ReplicaResult::Failure { host_id: None },
+                async move {
+                    tokio::task::yield_now().await;
+                    ReplicaResult::Ack {
+                        host_id: Some(peer),
+                    }
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut acks = Vec::new();
+        let mut unattributed_failures = 0;
+        while let Some(result) = fan_out.next().await {
+            match result {
+                ReplicaResult::Ack { host_id } => acks.push(host_id),
+                ReplicaResult::Failure { host_id: None } => unattributed_failures += 1,
+                ReplicaResult::Failure { host_id: Some(_) } => panic!("no such failure"),
+            }
+        }
+        assert_eq!(acks, vec![Some(peer)]);
+        assert_eq!(unattributed_failures, 1);
+        assert!(fan_out.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
     // Audit correctness tests
     // -----------------------------------------------------------------------
 
@@ -2665,7 +3473,10 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(ClusterError::WriteTimeout { .. })),
+            matches!(
+                result.as_ref().map_err(ClusterError::kind),
+                Err(crate::error::ClusterErrorKind::WriteTimeout { .. })
+            ),
             "write should timeout when remote replica has no connection: {result:?}"
         );
 
@@ -2749,7 +3560,13 @@ mod tests {
         // If result is Ok, both mutations somehow succeeded (unlikely with
         // nonexistent table, but depends on coordinator error handling).
     }
+
+    include!("write_local_replica_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "write_straggler_tests.rs"]
+mod straggler_tests;
 
 #[cfg(test)]
 mod blocking_storage_tests {

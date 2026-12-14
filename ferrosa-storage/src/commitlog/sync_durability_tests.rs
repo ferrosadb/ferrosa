@@ -50,8 +50,8 @@ fn wait_until(what: &str, limit: Duration, mut condition: impl FnMut() -> bool) 
 }
 
 fn assert_not_durable(result: ferrosa_common::Result<()>, why: &str) {
-    match result {
-        Err(ferrosa_common::Error::CommitLogNotDurable { reason }) => {
+    match result.map_err(ferrosa_common::Error::into_kind) {
+        Err(ferrosa_common::ErrorKind::CommitLogNotDurable { reason }) => {
             assert!(reason.contains(why), "refusal should say {why:?}: {reason}")
         }
         other => panic!("the write must be refused as not durable ({why}), got {other:?}"),
@@ -276,9 +276,12 @@ fn a_failing_periodic_fsync_refuses_writes_until_one_succeeds() {
     // write's own fsync can fail first, and then it is refused: correctly,
     // since it is not durable. Either outcome is right here; it raced on a
     // loaded machine (2026-10-07) when this asserted the ack.
-    match sync.on_write(&segment, offset, 128, AckPolicy::Durable) {
+    match sync
+        .on_write(&segment, offset, 128, AckPolicy::Durable)
+        .map_err(ferrosa_common::Error::into_kind)
+    {
         Ok(()) => {}
-        Err(ferrosa_common::Error::CommitLogNotDurable { reason })
+        Err(ferrosa_common::ErrorKind::CommitLogNotDurable { reason })
             if reason.contains("fsync failed: I/O error: EIO") => {}
         other => panic!("the first write is acked, or refused by its own failed fsync: {other:?}"),
     }

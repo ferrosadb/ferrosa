@@ -55,14 +55,17 @@ use ferrosa_common::{
 };
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 use std::sync::Arc;
-use uuid::Uuid;
 
 /// A mutation: one or more row writes targeting a single table.
 #[derive(Debug, Clone)]
 pub struct Mutation {
-    /// Globally-unique mutation identifier (UUID v4 stored as 16 raw bytes).
+    /// Globally-unique mutation identifier (16 raw bytes).
     ///
-    /// Generated at write time via [`Mutation::new`].  Used during commit-log
+    /// Generated at write time via [`Mutation::new`] from
+    /// [`ferrosa_common::mutation_id::next_mutation_id`]: a UUIDv8 of a 60-bit per-process
+    /// random prefix and a 62-bit counter (decision D8), so the commit log stores it as a
+    /// prefix index and a counter delta. Ids from older builds are UUIDv4 and stay valid;
+    /// they are stored whole. Used during commit-log
     /// replay to deduplicate mutations that were written more than once (e.g.
     /// because a crash occurred during a previous replay).
     ///
@@ -72,11 +75,11 @@ pub struct Mutation {
     /// non-zero id is in that set (`StorageEngine::open` for the streaming pass,
     /// `StorageEngine::replay_mutations` for the pending one). So mutations of
     /// one statement must each carry a distinct id: sharing one would make replay
-    /// apply the batch's first mutation and silently drop the rest. The cost of a
-    /// v4 per mutation is one OS-entropy call (`getrandom` → `getentropy`) per
-    /// write, which is accepted — a batched, derived or counter-based id is only
-    /// safe if it is still unique per mutation across the whole log, and a
-    /// collision here is silent data loss on replay.
+    /// apply the batch's first mutation and silently drop the rest. A counter-based id is
+    /// safe only if it is unique per mutation across the whole log, and a collision here is
+    /// silent data loss on replay: the generator never wraps its counter (it draws a new
+    /// prefix at 2^62), and a restart draws a new prefix rather than resuming one
+    /// (Lean: `CommitLogFrame.mkId_injective`).
     ///
     /// A zero value (`[0u8; 16]`) is the legacy sentinel for mutations read
     /// from old commit-log segments that pre-date this field.  Zero ids are
@@ -112,7 +115,7 @@ impl Mutation {
         timestamp: i64,
     ) -> Self {
         Self {
-            mutation_id: Uuid::new_v4().into_bytes(),
+            mutation_id: ferrosa_common::mutation_id::next_mutation_id(),
             keyspace,
             table,
             key,
@@ -131,17 +134,14 @@ impl Mutation {
 }
 
 /// Errors that can occur during deserialization.
+///
+/// `Truncated` carries its payload boxed so `MutationError` stays at 24 bytes:
+/// every field read of a commit-log mutation returns `Result<_, MutationError>`
+/// (forge task t_6e068600).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MutationError {
     /// Buffer was truncated — not enough bytes to read a field.
-    Truncated {
-        /// What field was being read.
-        field: &'static str,
-        /// How many bytes were needed.
-        needed: usize,
-        /// How many bytes were available.
-        available: usize,
-    },
+    Truncated(Box<TruncatedRead>),
     /// A string field contained invalid UTF-8.
     InvalidUtf8 {
         /// Which field.
@@ -171,16 +171,24 @@ pub enum MutationError {
     NothingToJoin,
 }
 
+/// Payload of [`MutationError::Truncated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruncatedRead {
+    /// What field was being read.
+    pub field: &'static str,
+    /// How many bytes were needed.
+    pub needed: usize,
+    /// How many bytes were available.
+    pub available: usize,
+}
+
 impl std::fmt::Display for MutationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MutationError::Truncated {
-                field,
-                needed,
-                available,
-            } => write!(
+            MutationError::Truncated(read) => write!(
                 f,
-                "truncated buffer reading {field}: needed {needed} bytes, got {available}"
+                "truncated buffer reading {}: needed {} bytes, got {}",
+                read.field, read.needed, read.available
             ),
             MutationError::InvalidUtf8 { field } => {
                 write!(f, "invalid UTF-8 in field {field}")
@@ -228,11 +236,11 @@ impl<'a> ReadCursor<'a> {
 
     fn read_bytes(&mut self, n: usize, field: &'static str) -> Result<&'a [u8]> {
         if self.remaining() < n {
-            return Err(MutationError::Truncated {
+            return Err(MutationError::Truncated(Box::new(TruncatedRead {
                 field,
                 needed: n,
                 available: self.remaining(),
-            });
+            })));
         }
         let slice = &self.buf[self.pos..self.pos + n];
         self.pos += n;
@@ -1002,6 +1010,36 @@ mod tests {
     use super::*;
     use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+
+    /// Golden: the commit-log bytes of a partition key, pinned before the
+    /// key's in-memory storage changed (t_7a1e2cc3). Segments on disk are read
+    /// by later builds, so these bytes must never move.
+    #[test]
+    fn golden_key_bytes_in_commit_log_entry() {
+        let m = Mutation {
+            mutation_id: [7u8; 16],
+            keyspace: "k".to_string(),
+            table: "t".to_string(),
+            key: DecoratedKey {
+                token: Token(0x0102_0304_0506_0708),
+                key: PartitionKey::new(vec![0xDE, 0xAD, 0x00]),
+            },
+            rows: vec![],
+            timestamp: 9,
+        };
+        let mut buf = vec![0u8; m.serialized_size()];
+        m.serialize_into(&mut buf);
+        let mut expected = vec![7u8; 16];
+        expected.extend_from_slice(&[0, 1, b'k', 0, 1, b't']);
+        expected.extend_from_slice(&[0, 3, 0xDE, 0xAD, 0x00]);
+        expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        expected.extend_from_slice(&9i64.to_be_bytes());
+        expected.extend_from_slice(&[0, 0]);
+        assert_eq!(buf, expected);
+        let back = Mutation::deserialize_from(&buf).expect("decode golden");
+        assert_eq!(back.key, m.key);
+        assert_eq!(back.key.key.as_bytes(), &[0xDE, 0xAD, 0x00]);
+    }
 
     /// A mutation as a pre-t_cf637b6e build encoded an Accord write: every LWW
     /// stamp in nanoseconds. The same bytes arrive by commit-log replay,
@@ -1950,6 +1988,8 @@ mod tests {
 
 #[cfg(test)]
 mod prop_tests {
+    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+    #![allow(clippy::result_large_err)]
     use super::*;
     use ferrosa_common::test_generators::{arb_cell_value, arb_decorated_key};
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};

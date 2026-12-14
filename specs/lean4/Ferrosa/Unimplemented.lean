@@ -31,6 +31,8 @@ import Ferrosa.Cql.Batch
 import Ferrosa.Storage.Recovery
 import Ferrosa.Storage.Tombstone
 import Ferrosa.Storage.Format
+import Ferrosa.Storage.CommitLogFrame
+import Ferrosa.Storage.ObjectFormat
 import Ferrosa.Sql.Semantics
 import Ferrosa.Bolt.Session
 import Ferrosa.Sparql.Semantics
@@ -86,6 +88,10 @@ def areas : List Area := [
   ⟨"Ferrosa.Storage.Recovery", Ferrosa.Storage.Recovery.ledger, Ferrosa.Storage.Recovery.main⟩,
   ⟨"Ferrosa.Storage.Tombstone", Ferrosa.Storage.Tombstone.ledger, Ferrosa.Storage.Tombstone.main⟩,
   ⟨"Ferrosa.Storage.Format", Ferrosa.Storage.Format.ledger, Ferrosa.Storage.Format.main⟩,
+  ⟨"Ferrosa.Storage.CommitLogFrame", Ferrosa.Storage.CommitLogFrame.ledger,
+   Ferrosa.Storage.CommitLogFrame.main⟩,
+  ⟨"Ferrosa.Storage.ObjectFormat", Ferrosa.Storage.ObjectFormat.ledger,
+   Ferrosa.Storage.ObjectFormat.main⟩,
   ⟨"Ferrosa.Sql.Semantics", Ferrosa.Sql.ledger, Ferrosa.Sql.main⟩,
   ⟨"Ferrosa.Bolt.Session", Ferrosa.Bolt.ledger, Ferrosa.Bolt.main⟩,
   ⟨"Ferrosa.Sparql.Semantics", Ferrosa.Sparql.ledger, Ferrosa.Sparql.main⟩,
@@ -140,11 +146,11 @@ theorem area_keys_are_distinct : (areas.map (·.key)).Nodup := by decide
 
 /-- Pinned so that dropping a ledger with no reds — which the total cannot see — is still a build
     failure rather than a quietly smaller registry. -/
-theorem registered_ledger_count : areas.length = 27 := by decide
+theorem registered_ledger_count : areas.length = 29 := by decide
 
 /-! ## The total, derived
 
-`ledgerTotal` is the sum of the registered ledgers' red counts and contains no literal term, so there is nothing for it to fall out of step with and `ledgerTotal_is_the_registry_sum` records only its definition. The pin at sixty-two guards the opposite failure: dropping a whole ledger from `areas` shrinks the total without changing any local count. `ledgerTotal_pinned` makes that a build failure rather than a quieter number.
+`ledgerTotal` is the sum of the registered ledgers' red counts and contains no literal term, so there is nothing for it to fall out of step with and `ledgerTotal_is_the_registry_sum` records only its definition. The pin at one hundred and twenty-seven guards the opposite failure: dropping a whole ledger from `areas` shrinks the total without changing any local count. `ledgerTotal_pinned` makes that a build failure rather than a quieter number.
 -/
 
 /-- The number of red items across the corpus: the sum of the registered ledgers' `redCount`.
@@ -157,12 +163,15 @@ theorem ledgerTotal_is_the_registry_sum :
     ledgerTotal = (areas.map fun a => redCount a.ledger).sum := rfl
 
 /-- Pinned so that removing a ledger from the registry — the drift that has recurred here — is a
-    build failure rather than a silently smaller total. Ninety-seven: the raft surface audit added
-    three reds without adding an area, the startup and replay audit added three, partial application
-    two, the grant projection one, `6c270518` closed one, the projection layer added seven, the
-    quarantine design added six, the memory-discipline audit added an area of thirty-six items
-    with fourteen reds, and removing the SSTable reader's vector-returning scan closed one. -/
-theorem ledgerTotal_pinned : ledgerTotal = 115 := by decide
+    build failure rather than a silently smaller total. One hundred and twenty-seven. Among the
+    changes that moved it: the raft surface audit added three reds without adding an area, the
+    startup and replay audit added three, partial application two, the grant projection one,
+    `6c270518` closed one, the projection layer added seven, the quarantine design added six, the
+    memory-discipline audit added an area of thirty-six items with fourteen reds, removing the
+    SSTable reader's vector-returning scan closed one, and the v2 commit-log design added two (its
+    codec and its quarantine action). The engine's quarantine action is built and pinned by tests,
+    which closed one of those two. -/
+theorem ledgerTotal_pinned : ledgerTotal = 127 := by decide
 
 /-- Print every registered ledger, with the header its area module prints. -/
 def printAllLedgers : IO Unit := do
@@ -211,6 +220,38 @@ def unimplemented : List Item := [
    "Ferrosa.Storage.Format", "a flush can resume at the last verified record"⟩,
   ⟨"fnf", "a table can be exported to BTI for Cassandra by compaction",
    "Ferrosa.Storage.Format", "a table can be exported to BTI for Cassandra by compaction"⟩,
+  ⟨"commit log v2", "the Rust codec is the codec proved in CommitLogFrame",
+   "Ferrosa.Storage.CommitLogFrame", "code: the Rust codec is the codec proved here"⟩,
+  ⟨"fnf object storage", "a partition larger than one frame is stored as a chain of bounded frames",
+   "Ferrosa.Storage.ObjectFormat",
+   "a partition larger than one frame is stored as a chain of bounded frames"⟩,
+  ⟨"fnf object storage", "every manifest version is signed, names its predecessor, and is anchored outside the bucket",
+   "Ferrosa.Storage.ObjectFormat",
+   "every manifest version is signed, names its predecessor, and is anchored outside the bucket"⟩,
+  ⟨"fnf object storage", "the index under construction is durable before each part is shipped",
+   "Ferrosa.Storage.ObjectFormat",
+   "the index under construction is durable before each part is shipped"⟩,
+  ⟨"fnf object storage", "the wrapped file key is durable before the first encrypted unit",
+   "Ferrosa.Storage.ObjectFormat",
+   "the wrapped file key is durable before the first encrypted unit"⟩,
+  ⟨"fnf object storage", "fnf components are read by range through a chunk directory",
+   "Ferrosa.Storage.ObjectFormat", "fnf components are read by range through a chunk directory"⟩,
+  ⟨"fnf object storage", "an object may be as large as the store accepts",
+   "Ferrosa.Storage.ObjectFormat", "an object may be as large as the store accepts"⟩,
+  ⟨"fnf object storage", "a scalar secondary index is a component of the file, with locators",
+   "Ferrosa.Storage.ObjectFormat",
+   "a scalar secondary index is a component of the file, with locators"⟩,
+  ⟨"fnf object storage", "SSTable components are encrypted per unit under a customer-held key",
+   "Ferrosa.Storage.ObjectFormat",
+   "SSTable components are encrypted per unit under a customer-held key"⟩,
+  ⟨"fnf object storage",
+   "an encrypted unit is bound to its record and ordinal, not only to its offset",
+   "Ferrosa.Storage.ObjectFormat",
+   "an encrypted unit is bound to its record and ordinal, not only to its offset"⟩,
+  ⟨"fnf object storage",
+   "every setting that shaped a file is recorded in the file or its manifest entry",
+   "Ferrosa.Storage.ObjectFormat",
+   "every setting that shaped a file is recorded in the file or its manifest entry"⟩,
   ⟨"SQL", "a multi-statement transaction is atomic",
    "Ferrosa.Sql.Semantics", "a multi-statement transaction is atomic"⟩,
   ⟨"Bolt", "queued result streams are bounded",
@@ -296,6 +337,10 @@ def nonDefects : List Other := [
   ⟨"fnf", "record CRCs cost less than 5% of point-read p99",
    "measurement: needs the harness, not a theorem",
    "Ferrosa.Storage.Format", "record CRCs cost less than 5% of point-read p99"⟩,
+  ⟨"fnf object storage", "a cold point read issues at most two requests against the data component",
+   "measurement: needs a real object store, not a theorem",
+   "Ferrosa.Storage.ObjectFormat",
+   "a cold point read issues at most two requests against the data component"⟩,
   ⟨"Bolt", "replies can be paired to messages by index",
    "inherited: Bolt pairs them by arrival, and a FAILURE carries no statement identity",
    "Ferrosa.Bolt.Session", "replies can be paired to messages by index"⟩,
@@ -318,8 +363,8 @@ def nonDefects : List Other := [
 
 /-! ## Rows that are discharged now
 
-Five rows classify items that are met now, either because the ledger absorbed the claim or because
-the code was fixed and the claim was written into the ledger afterwards. They are kept, not deleted —
+Six rows classify items that are met now. In some the ledger absorbed the claim. In others the code
+was fixed, or built, after the claim was written into the ledger. They are kept, not deleted —
 deleting a row is how the count stayed balanced while the bookkeeping went wrong — and each one is
 required to name a real ledger item whose status is `.met`. They are not part of the classification:
 `nothing_discharged_is_still_classified` keeps the two lists apart.
@@ -352,7 +397,10 @@ def discharged : List Discharged := [
    "Ferrosa.Raft.Obligations", "an entry is published only when its ordered system-table write landed"⟩,
   ⟨"Raft", "a published grant projection carries the complete permission set",
    "regression witness for 1a89858a: `Raft.the_persisted_delta_contradicts_the_live_cell` records the shape the fix removed, where Grant persisted `entry.clone()` (the delta) and Revoke persisted a whole-resource tombstone while the state machine kept the union and the remainder, so a restart changed a role's authorization answers with nothing logged and nothing failing. The fix's own tests assert only the post-state, which is why the pre-fix shape is recorded here",
-   "Ferrosa.Raft.Obligations", "a published grant projection carries the complete permission set"⟩
+   "Ferrosa.Raft.Obligations", "a published grant projection carries the complete permission set"⟩,
+  ⟨"commit log v2", "the engine quarantines a failed section instead of stopping",
+   "discharged: the v2 reader is built. `SegmentReader::quarantine` (ferrosa-storage/src/commitlog/reader/v2.rs) copies a failed run byte for byte to `quarantine_path`, writes a report, counts it in `ferrosa_commitlog_quarantined_sections_total` and `_bytes_total`, and replay goes on. Engine startup replays through `open_and_replay_streaming_with_rejections`. The tests `the_engine_quarantines_a_failed_section_instead_of_stopping` and `v2_quarantine_keeps_every_byte` (ferrosa-storage/src/commitlog/v2_integration_tests.rs) pin it: the damaged section is not applied, the later sections replay, the segment is kept, and the quarantine file holds every byte of the run. `CommitLogFrame.the_engine_quarantines_a_failed_section_instead_of_stopping` records that shape",
+   "Ferrosa.Storage.CommitLogFrame", "code: the engine quarantines a failed section instead of stopping"⟩
 ]
 
 /-! ## The checks
@@ -404,7 +452,7 @@ theorem every_red_is_classified_exactly_once (a : Area) (ha : a ∈ areas) :
     (a.ledger.filter isRed).all (fun i => rows.count (a.key, i.name) == 1) = true := by
   obtain ⟨k, l, p⟩ := a
   simp only [areas, List.mem_cons, List.not_mem_nil, or_false] at ha
-  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
   all_goals decide
 
 /-- **(c)** Each area's rows number exactly that area's reds. -/
@@ -412,7 +460,7 @@ theorem per_area_counts (a : Area) (ha : a ∈ areas) :
     (rows.filter fun r => r.1 == a.key).length = redCount a.ledger := by
   obtain ⟨k, l, p⟩ := a
   simp only [areas, List.mem_cons, List.not_mem_nil, or_false] at ha
-  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  rcases ha with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
   all_goals decide
 
 /-- The pairs the discharged rows name: not part of the classification, but still checked. -/
@@ -444,7 +492,7 @@ theorem every_ledger_item_is_classified :
     Ferrosa.Broken.broken.length + unimplemented.length + nonDefects.length = ledgerTotal := by
   native_decide
 
-/-- Forty-five items have no code path yet, and the count is pinned so a row cannot disappear
+/-- Fifty-six items have no code path yet, and the count is pinned so a row cannot disappear
     between commits without this failing. The local-read Jepsen row left for `discharged`; the
     Jepsen-evidence spec added three (the indeterminate split, the final read, and Elle's exit
     code), packet JE-2 closed the exit-code row, and the memory-discipline audit added five:
@@ -452,15 +500,21 @@ theorem every_ledger_item_is_classified :
     check that the spill medium is not memory, and no PITR rewrap to hold to the transform rule.
     The BATCH contract added two: Accord-backed Batch CAS, and a condition inside a
     `BEGIN TRANSACTION` block. Both are now REFUSED loudly — the reds record that the feature the
-    documentation promises is absent, not that a client can be misled by it. -/
-theorem unimplemented_has_the_right_length : unimplemented.length = 45 := by native_decide
+    documentation promises is absent, not that a client can be misled by it. The object-storage
+    design for `fnf` added six: the ranged reader, the upload path for objects past 78 GiB, index
+    components with locators, per-unit encryption, the binding of an encrypted unit to its record,
+    and settings recorded in the file. Its design review added four: a partition as a chain of
+    frames, a signed and anchored manifest, a durable index checkpoint before each shipped part, and the file key durable before
+    the data. The v2 commit-log design added two: its Rust codec and the engine's quarantine
+    action. The quarantine action is built now, and its row moved to `discharged`. -/
+theorem unimplemented_has_the_right_length : unimplemented.length = 56 := by native_decide
 
-/-- Eight, not seven: two rows were discharged into the ledger itself (see `discharged`), one new
+/-- Nine: two rows were discharged into the ledger itself (see `discharged`), one new
     row records the refuted constant-probe claim in the MVCC ledger, and one records the staging
     requirement the staged apply does not meet. -/
-theorem eight_are_not_defects : nonDefects.length = 8 := by native_decide
+theorem nine_are_not_defects : nonDefects.length = 9 := by native_decide
 
-/-- **Live defects now outnumber everything else.**  Forty-six reds against eight requirements,
+/-- **Live defects now outnumber everything else.**  Sixty-two reds against nine requirements,
     proofs, measurements, inherited protocol behaviour and closures. This theorem had the opposite
     direction until the memory specs found three more: the closer the specs get to the code, the
     more of it turns out to be shipping something that is not true. The raft surface audit added

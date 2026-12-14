@@ -97,7 +97,7 @@ impl AuthRateLimiter {
         if entry.count >= self.config.max_attempts {
             let since_last = now.duration_since(entry.last_failure);
             if since_last < self.config.lockout_duration {
-                return Err(SchemaError::AuthenticationThrottled);
+                return Err(SchemaError::authentication_throttled());
             }
             // Lockout expired — allow
             return Ok(());
@@ -109,7 +109,7 @@ impl AuthRateLimiter {
             let backoff = Self::compute_backoff(&self.config, entry.count);
             let since_last = now.duration_since(entry.last_failure);
             if since_last < backoff {
-                return Err(SchemaError::AuthenticationThrottled);
+                return Err(SchemaError::authentication_throttled());
             }
         }
 
@@ -203,8 +203,8 @@ mod tests {
         // Should now be locked out
         let result = limiter.check_rate_limit("charlie");
         assert!(result.is_err());
-        match result.unwrap_err() {
-            SchemaError::AuthenticationThrottled => {}
+        match result.unwrap_err().into_kind() {
+            crate::error::SchemaErrorKind::AuthenticationThrottled => {}
             other => panic!("expected AuthenticationThrottled, got: {other}"),
         }
     }

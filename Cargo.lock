@@ -1524,6 +1524,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3bf17ca9970796968718fdfc1285ac5ac21e2973e69a494ffb3ddac92263016"
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2196,7 +2205,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2332,6 +2341,7 @@ dependencies = [
  "bytes",
  "capnp",
  "crc32fast",
+ "criterion",
  "dashmap",
  "ferrosa-cdc",
  "ferrosa-common",
@@ -2352,6 +2362,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sled",
+ "smallvec",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -2388,6 +2399,7 @@ name = "ferrosa-cql"
 version = "0.40.8"
 dependencies = [
  "ahash 0.8.12",
+ "allocation-counter",
  "arc-swap",
  "async-trait",
  "bytes",
@@ -2648,6 +2660,7 @@ dependencies = [
  "bytes",
  "capnp",
  "capnpc",
+ "criterion",
  "dashmap",
  "ferrosa-common",
  "futures",
@@ -2661,6 +2674,7 @@ dependencies = [
  "serial_test",
  "sha2 0.10.9",
  "snap",
+ "socket2 0.6.3",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -2851,6 +2865,7 @@ name = "ferrosa-sstable"
 version = "0.40.8"
 dependencies = [
  "arc-swap",
+ "crc32c",
  "crc32fast",
  "criterion",
  "crossbeam-channel",
@@ -2864,7 +2879,9 @@ dependencies = [
  "rayon",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
  "tracing",
+ "uuid",
  "zstd",
 ]
 
@@ -2874,7 +2891,9 @@ version = "0.40.8"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "bytemuck",
  "bytes",
+ "crc32c",
  "crc32fast",
  "criterion",
  "crossbeam-channel",
@@ -3840,7 +3859,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4447,7 +4466,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4820,7 +4839,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "openraft"
 version = "0.9.25+ferrosadb.1"
-source = "git+https://github.com/ferrosadb/openraft.git?rev=f2ede905#f2ede9052e92ced0315e6cfbe452ec2a668cfcba"
+source = "git+https://github.com/ferrosadb/openraft.git?rev=3466893c#3466893c2118fa43b48dd0a3dbbbd05577afd738"
 dependencies = [
  "anyerror",
  "byte-unit",
@@ -4842,7 +4861,7 @@ dependencies = [
 [[package]]
 name = "openraft-macros"
 version = "0.9.25+ferrosadb.1"
-source = "git+https://github.com/ferrosadb/openraft.git?rev=f2ede905#f2ede9052e92ced0315e6cfbe452ec2a668cfcba"
+source = "git+https://github.com/ferrosadb/openraft.git?rev=3466893c#3466893c2118fa43b48dd0a3dbbbd05577afd738"
 dependencies = [
  "jiff",
  "proc-macro2",
@@ -4988,7 +5007,7 @@ dependencies = [
  "oxilangtag",
  "oxiri",
  "rand 0.9.4",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -5692,7 +5711,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -6620,7 +6639,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6679,7 +6698,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7380,7 +7399,7 @@ dependencies = [
  "oxrdf",
  "peg",
  "rand 0.9.4",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -7627,10 +7646,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9182,7 +9201,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

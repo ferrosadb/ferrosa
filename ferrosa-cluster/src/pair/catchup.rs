@@ -41,7 +41,7 @@ pub async fn request_catchup(
     match resp {
         Message::PairCatchUpResponse(body) => {
             if body.is_empty() {
-                return Err(ClusterError::CatchUpRequired);
+                return Err(ClusterError::catch_up_required());
             }
             decode_catchup_response(&body)
         }

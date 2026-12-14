@@ -1,4 +1,7 @@
 //! Explicit offline migration: durable refusal until publication, retry, and v2-only serving.
+
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
 use ferrosa_cluster::write_path::WritePath;
 use ferrosa_common::CellValue;
 use ferrosa_sparql::{

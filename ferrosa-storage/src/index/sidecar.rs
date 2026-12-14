@@ -67,6 +67,9 @@
 //! the result. A v2 file of a bytewise-compatible table is mapped as it is:
 //! byte order IS its typed order, so rewriting it would change nothing.
 
+// index sidecars are written and merged by flush and compaction (background), not on the request path.
+#![allow(clippy::result_large_err)]
+
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};

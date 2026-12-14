@@ -50,7 +50,7 @@ flowchart TD
     THRESH -->|no| UNAVAIL2["return Unavailable"]
     THRESH -->|yes| FAN["fan out: local write + remote MutationForward"]
 
-    FAN --> L["local StorageEngine.apply"]
+    FAN --> L["local StorageEngine write<br/>(inline; blocking pool if it may wait on disk)"]
     FAN --> R1["replica 2 (remote peer)"]
     FAN --> R2["replica 3 (remote peer)"]
 
@@ -61,14 +61,17 @@ flowchart TD
     COLLECT --> MET{"acks gte block_for rf ?"}
     MET -->|no, timed out| WT["return WriteTimeout"]
     MET -->|yes| HINT["store hints for failed replicas<br/>(HintStore, byte-budget capped)"]
-    HINT --> DRAIN["spawn post-quorum hint drain<br/>(detached, holds permit)"]
+    HINT --> DRAIN["submit post-quorum drain job to a drainer shard<br/>(holds a drain permit; the client permit only<br/>when the drain budget is full; no task per write)"]
     DRAIN --> OK["return Ok to front-end"]
 
     HINT -.->|no hint store| WARN["log ERROR: divergent replicas<br/>need anti-entropy repair"]
 ```
 
-Key points: the permit is held by the post-quorum drain task so stragglers are
-captured as hints without blocking the client. NTS / `LOCAL_QUORUM` /
+Key points: once the consistency level is met the client's admission permit
+is traded for a permit from the separate `post_quorum_drain_limit` budget and
+released, so stragglers are captured as hints without holding admission
+(CL-96). The stragglers are polled by the coordinator's long-lived drainer
+shards (`post_quorum_drainer.rs`), not a task per write (CL-98). When the drain budget is full the drain keeps the client permit. NTS / `LOCAL_QUORUM` /
 `EACH_QUORUM` variants compute per-DC ack thresholds via `block_for_dc`. The
 symmetric read path issues one full read plus `block_for - 1` digest reads, then
 on digest mismatch fail-loud re-fetches the newest copy and repairs stale
