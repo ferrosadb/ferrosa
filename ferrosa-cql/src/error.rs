@@ -46,6 +46,15 @@ pub enum CqlErrorKind {
     /// proposal is unconfirmed — nothing is known about whether any node
     /// applied it (forge t_e8abe81a).
     DdlProposalNotAgreed(Box<DdlProposalNotAgreedInfo>),
+    /// 0x1000 — the peer this request was forwarded to refused it as not
+    /// ready to serve (no Raft leader known during an election, Raft not
+    /// started), before proposing or applying anything (t_f2e3905a).
+    ///
+    /// Shares the *unavailable* code, like [`Self::DdlProposalNotAgreed`], so
+    /// a driver retries it on another node even for a non-idempotent
+    /// statement. It used to leave as a 0x0000 server error, which drivers do
+    /// not retry. The message is the peer's own reason.
+    PeerNotReady(String),
     /// 0x1100 — replicas alive but not enough acknowledged the write.
     WriteTimeout(Box<WriteTimeoutInfo>),
     /// 0x1200 — replicas alive but not enough responded to the read.
@@ -314,7 +323,9 @@ impl CqlError {
             CqlErrorKind::ServerError(_) | CqlErrorKind::CorruptCell(_) => 0x0000,
             CqlErrorKind::Protocol(_) | CqlErrorKind::ProtocolVersionMismatch { .. } => 0x000A,
             CqlErrorKind::BadCredentials | CqlErrorKind::AuthenticationThrottled => 0x0100,
-            CqlErrorKind::Unavailable { .. } | CqlErrorKind::DdlProposalNotAgreed { .. } => 0x1000,
+            CqlErrorKind::Unavailable { .. }
+            | CqlErrorKind::DdlProposalNotAgreed { .. }
+            | CqlErrorKind::PeerNotReady(_) => 0x1000,
             CqlErrorKind::Overloaded(_) => 0x1001,
             CqlErrorKind::WriteTimeout { .. } | CqlErrorKind::TransactionTimeout { .. } => 0x1100,
             CqlErrorKind::ReadTimeout { .. } => 0x1200,
@@ -393,6 +404,13 @@ impl CqlError {
                 buf.put_i32(saturating_i32(info.required));
                 buf.put_i32(saturating_i32(info.alive));
             }
+            CqlErrorKind::PeerNotReady(_) => {
+                // The Unavailable trailer, exact (see DdlProposalNotAgreed):
+                // one node had to serve it and none could yet.
+                put_consistency(&mut buf, ConsistencyLevel::Quorum);
+                buf.put_i32(1);
+                buf.put_i32(0);
+            }
             CqlErrorKind::AlreadyExists(info) => {
                 buf.put_u16(info.keyspace.len() as u16);
                 buf.put_slice(info.keyspace.as_bytes());
@@ -453,6 +471,11 @@ impl std::fmt::Display for CqlErrorKind {
             } => write!(
                 f,
                 "unavailable: CL={consistency}, required={required}, alive={alive}"
+            ),
+            Self::PeerNotReady(reason) => write!(
+                f,
+                "unavailable: the node serving this request is not ready and did not \
+                 run it; retry: {reason}"
             ),
             Self::DdlProposalNotAgreed(info) => {
                 let DdlProposalNotAgreedInfo {
@@ -757,6 +780,20 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 data_present,
             }),
             ferrosa_cluster::error::ClusterErrorKind::Overloaded(msg) => Self::Overloaded(msg),
+            // A peer that refused as not ready ran nothing (every `NotReady`
+            // reply is sent before a proposal or an apply), so the client may
+            // retry it elsewhere (t_f2e3905a).
+            ferrosa_cluster::error::ClusterErrorKind::Net(e)
+                if matches!(
+                    e.kind(),
+                    ferrosa_net::error::NetErrorKind::RemoteHandlerFailed {
+                        kind: ferrosa_net::rpc::error_reply::RemoteFailureKind::NotReady,
+                        ..
+                    }
+                ) =>
+            {
+                Self::from(CqlErrorKind::PeerNotReady(e.to_string()))
+            }
             // Typed storage refusals map exactly as `From<ferrosa_common::Error>`
             // maps them (Overloaded keeps its `table=.. reason=..` text).
             ferrosa_cluster::error::ClusterErrorKind::Storage(e)
@@ -1009,6 +1046,81 @@ mod tests {
             message.contains("5000"),
             "the client must be told the bound that expired, got: {message}"
         );
+    }
+
+    /// The cluster error a forwarded DDL meets when the peer it reached
+    /// refused it as not-ready (`RemoteFailureKind::NotReady`), with the
+    /// detail the live refusal carried on 2026-12-14 (t_f2e3905a).
+    fn forwarded_ddl_refused(
+        kind: ferrosa_net::rpc::error_reply::RemoteFailureKind,
+    ) -> ferrosa_cluster::ClusterError {
+        ferrosa_cluster::ClusterError::Net(
+            ferrosa_net::error::NetErrorKind::RemoteHandlerFailed {
+                msg_type: ferrosa_net::codec::MsgType::PairDdlForward,
+                kind,
+                detail: "GRANT SELECT ON KEYSPACE agent_memory: refused during a Raft leader \
+                         election; nothing was proposed, retry: not Raft leader; leader unknown"
+                    .into(),
+            }
+            .into(),
+        )
+    }
+
+    /// t_f2e3905a. Every `NotReady` refusal is sent before anything is
+    /// proposed or applied, so it is retryable. It reached the client as
+    /// ServerError (0x0000, "This indicates a server-side bug"), which no
+    /// driver retries. It must leave as Unavailable (0x1000) with the exact
+    /// Unavailable trailer, the code a driver's default policy retries on
+    /// another node even for a non-idempotent statement, keeping the detail.
+    #[test]
+    fn a_peer_not_ready_refusal_is_a_retryable_unavailable_not_a_server_error() {
+        let cql_err: CqlError =
+            forwarded_ddl_refused(ferrosa_net::rpc::error_reply::RemoteFailureKind::NotReady)
+                .into();
+
+        assert_eq!(cql_err.error_code(), 0x1000, "got {cql_err:?}");
+        let message = cql_err.to_string();
+        assert!(
+            message.contains("refused during a Raft leader election")
+                && message.contains("nothing was proposed"),
+            "the client must still see why it was refused, got: {message}"
+        );
+        let body = cql_err.encode_body();
+        assert_eq!(&body[..4], &0x1000u32.to_be_bytes());
+        let msg_len = u16::from_be_bytes([body[4], body[5]]) as usize;
+        let mut offset = 6 + msg_len;
+        assert_eq!(
+            u16::from_be_bytes([body[offset], body[offset + 1]]),
+            ConsistencyLevel::Quorum.to_wire()
+        );
+        offset += 2;
+        let int_at =
+            |o: usize| i32::from_be_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]]);
+        assert_eq!(
+            int_at(offset),
+            1,
+            "required: the one node that must serve it"
+        );
+        assert_eq!(int_at(offset + 4), 0, "alive: none could serve it yet");
+        assert_eq!(
+            offset + 8,
+            body.len(),
+            "code + message + trailer, nothing more"
+        );
+    }
+
+    /// The control: a peer whose handler RAN and failed, or panicked, may have
+    /// had side effects, so those stay server errors and are not retried.
+    #[test]
+    fn a_peer_handler_failure_is_still_a_server_error() {
+        use ferrosa_net::rpc::error_reply::RemoteFailureKind;
+        for kind in [
+            RemoteFailureKind::HandlerFailed,
+            RemoteFailureKind::HandlerPanicked,
+        ] {
+            let cql_err: CqlError = forwarded_ddl_refused(kind).into();
+            assert_eq!(cql_err.error_code(), 0x0000, "{kind:?} -> {cql_err:?}");
+        }
     }
 
     #[test]

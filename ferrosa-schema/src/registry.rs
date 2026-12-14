@@ -5,8 +5,8 @@
 //! Correctness: restored roles replace bootstrap state, while normal replicated
 //! creates remain idempotent. The legacy `cassandra` superuser is opt-in and is
 //! never created with an implicit password.
-//! Last revised: 2026-09-17.
-//! Last changed: made the legacy compatibility superuser explicit-secret only.
+//! Last revised: 2026-12-14
+//! Last changed: Reuse only the password proof for repeated graph requests.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -137,6 +137,9 @@ pub struct Schema {
     lifecycle: Arc<crate::lifecycle::Lifecycle>,
     /// Password hashing configuration.
     hasher_config: PasswordHasher,
+    graph_passwords: std::sync::OnceLock<Option<crate::auth::verified::VerifiedPasswords>>,
+    #[cfg(test)]
+    password_checks: std::sync::atomic::AtomicUsize,
     /// Password strength policy (used by create_role/alter_role in CRUD operations).
     password_policy: PasswordPolicy,
     /// Authentication rate limiter.
@@ -252,6 +255,9 @@ impl Schema {
             write_lock: Mutex::new(()),
             lifecycle: Arc::new(crate::lifecycle::Lifecycle::default()),
             hasher_config: config.hasher,
+            graph_passwords: Default::default(),
+            #[cfg(test)]
+            password_checks: Default::default(),
             password_policy: config.password_policy,
             rate_limiter: AuthRateLimiter::new(config.rate_limit),
             audit_sink: config.audit_sink,
@@ -911,6 +917,29 @@ impl Schema {
     /// Checks the rate limiter, verifies the password, optionally upgrades
     /// the hash algorithm, and returns an `AuthContext` on success.
     pub fn authenticate(&self, username: &str, password: &str) -> crate::Result<AuthContext> {
+        self.authenticate_inner(username, password, None)
+    }
+
+    /// Authenticate a Graph HTTP request on a blocking thread. Only the
+    /// password check can be reused. All admission and audit steps still run.
+    /// Without OS randomness the normal verifier handles every request.
+    pub fn authenticate_graph_request(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> crate::Result<AuthContext> {
+        let cache = self
+            .graph_passwords
+            .get_or_init(crate::auth::verified::VerifiedPasswords::new);
+        self.authenticate_inner(username, password, cache.as_ref())
+    }
+
+    fn authenticate_inner(
+        &self,
+        username: &str,
+        password: &str,
+        cache: Option<&crate::auth::verified::VerifiedPasswords>,
+    ) -> crate::Result<AuthContext> {
         // 1. Check rate limiter BEFORE hashing (prevent CPU-based DoS)
         self.rate_limiter.check_rate_limit(username)?;
 
@@ -921,10 +950,19 @@ impl Schema {
         // 3. Verify password
         let (verified, role_data) = match role {
             Some(r) if r.can_login => match &r.salted_hash {
-                Some(hash) => (
-                    PasswordHasher::verify_password_any(password, hash).unwrap_or(false),
-                    Some(r),
-                ),
+                Some(hash) => {
+                    let check = || {
+                        #[cfg(test)]
+                        self.password_checks
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        PasswordHasher::verify_password_any(password, hash).unwrap_or(false)
+                    };
+                    let verified = match cache {
+                        Some(cache) => cache.verify(username, password, &snap, check),
+                        None => check(),
+                    };
+                    (verified, Some(r))
+                }
                 None => (false, Some(r)),
             },
             _ => {
@@ -933,6 +971,12 @@ impl Schema {
                 (false, None)
             }
         };
+
+        // A waiter can outlive the snapshot it took before joining a
+        // concurrent check. Re-enter ordinary authentication in that race.
+        if cache.is_some() && verified && !Arc::ptr_eq(&snap, &self.snapshot()) {
+            return self.authenticate(username, password);
+        }
 
         if !verified {
             self.rate_limiter.record_failure(username);
@@ -2441,6 +2485,94 @@ mod tests {
     }
 
     // ---- Task 18 tests ----
+
+    #[test]
+    fn graph_auth_reuses_only_success_and_preserves_audit() {
+        let sink = Arc::new(TestAuditSink::new());
+        let schema = test_schema_with_explicit_legacy_superuser(sink.clone());
+        sink.clear();
+        for _ in 0..3 {
+            assert!(
+                schema
+                    .authenticate_graph_request("cassandra", "configured-cassandra")
+                    .unwrap()
+                    .is_superuser
+            );
+        }
+        assert_eq!(
+            schema
+                .password_checks
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            sink.events()
+                .iter()
+                .filter(|e| matches!(e.event, AuditEventKind::AuthSuccess { .. }))
+                .count(),
+            3
+        );
+        // The shared limiter starts backoff after the second failure.
+        for _ in 0..2 {
+            assert!(schema
+                .authenticate_graph_request("cassandra", "wrong")
+                .is_err());
+        }
+        assert_eq!(
+            schema
+                .password_checks
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert!(matches!(
+            schema
+                .authenticate_graph_request("cassandra", "configured-cassandra")
+                .unwrap_err()
+                .into_kind(),
+            crate::error::SchemaErrorKind::AuthenticationThrottled
+        ));
+    }
+
+    #[test]
+    fn graph_auth_observes_role_changes_and_password_rotation() {
+        use crate::auth::role::RoleUpdates;
+        let schema = test_schema_with_explicit_legacy_superuser(Arc::new(TestAuditSink::new()));
+        let login = |pass: &str| schema.authenticate_graph_request("cassandra", pass);
+        assert!(login("configured-cassandra").unwrap().is_superuser);
+        schema
+            .alter_role_internal(
+                "cassandra",
+                RoleUpdates {
+                    is_superuser: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!login("configured-cassandra").unwrap().is_superuser);
+        let hash = schema.hasher_config.hash_password("rotated").unwrap();
+        schema
+            .alter_role_internal(
+                "cassandra",
+                RoleUpdates {
+                    password: Some(hash),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(login("rotated").is_ok());
+        assert!(login("configured-cassandra").is_err());
+        schema.rate_limiter.record_success("cassandra");
+        schema
+            .alter_role_internal(
+                "cassandra",
+                RoleUpdates {
+                    can_login: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(login("rotated").is_err());
+    }
 
     #[test]
     fn authenticate_valid_credentials() {

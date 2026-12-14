@@ -206,6 +206,20 @@ pub struct LaneHealth {
     threshold: u32,
     failures: u32,
     verdict: LaneVerdict,
+    /// The failing episode in progress: opened by the first probe, kept open
+    /// by probes that succeed (the peer answers pings while its RPCs still
+    /// fail), closed by a real round trip or a failed probe. Logging reports
+    /// its edges, not each probe cycle (t_d0727b01).
+    episode: Option<LaneEpisode>,
+}
+
+/// What a failing episode amounted to, for the line that reports its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneEpisode {
+    /// RPC failures observed during the episode.
+    pub failures: u64,
+    /// Probes started during the episode.
+    pub probes: u32,
 }
 
 impl Default for LaneHealth {
@@ -227,15 +241,35 @@ impl LaneHealth {
             threshold: threshold.max(1),
             failures: 0,
             verdict: LaneVerdict::Healthy,
+            episode: None,
         }
     }
 
     /// Record a successful round trip: the connection demonstrably works, so
-    /// clear both the run of failures and any verdict. A successful probe
-    /// resolves the same way, which is what keeps a slow peer connected.
-    pub fn record_success(&mut self, _now: Instant) {
+    /// clear the run of failures and any verdict. Returns the failing episode
+    /// this success ended, if one was open, so its end is reported once.
+    pub fn record_success(&mut self, _now: Instant) -> Option<LaneEpisode> {
         self.failures = 0;
         self.verdict = LaneVerdict::Healthy;
+        self.episode.take()
+    }
+
+    /// Record a health probe that succeeded: the peer is slow, not gone, so the
+    /// connection is kept and the run restarts. The episode stays open, since
+    /// the RPCs that started it have not succeeded yet. Returns `true` for the
+    /// episode's first probe success, the one worth reporting.
+    pub fn probe_succeeded(&mut self) -> bool {
+        if self.verdict != LaneVerdict::Probing {
+            return false;
+        }
+        self.failures = 0;
+        self.verdict = LaneVerdict::Healthy;
+        self.episode.is_some_and(|e| e.probes == 1)
+    }
+
+    /// The failing episode in progress, if any.
+    pub fn episode(&self) -> Option<LaneEpisode> {
+        self.episode
     }
 
     /// Record a send failure or timeout observed at `now`.
@@ -251,6 +285,9 @@ impl LaneHealth {
     /// `now` is accepted for call-site symmetry with [`Self::record_success`];
     /// the run no longer depends on it.
     pub fn record_failure(&mut self, _now: Instant) -> LaneAction {
+        if let Some(episode) = &mut self.episode {
+            episode.failures = episode.failures.saturating_add(1);
+        }
         if self.verdict != LaneVerdict::Healthy {
             // A probe or a reconnect is already under way. Starting another
             // would multiply dials against a peer that is already down.
@@ -259,6 +296,15 @@ impl LaneHealth {
         self.failures = self.failures.saturating_add(1);
         if self.failures >= self.threshold {
             self.verdict = LaneVerdict::Probing;
+            match &mut self.episode {
+                Some(episode) => episode.probes = episode.probes.saturating_add(1),
+                None => {
+                    self.episode = Some(LaneEpisode {
+                        failures: u64::from(self.failures),
+                        probes: 1,
+                    })
+                }
+            }
             return LaneAction::Probe;
         }
         LaneAction::None
@@ -266,9 +312,11 @@ impl LaneHealth {
 
     /// Record the outcome of a health probe. Returns [`LaneAction::Reconnect`]
     /// when this probe's failure condemns the lane, and [`LaneAction::None`] for
-    /// a stale result arriving after the verdict was already resolved.
+    /// a stale result arriving after the verdict was already resolved. The
+    /// episode ends with the condemnation, which the reconnect path reports.
     pub fn probe_failed(&mut self) -> LaneAction {
         if self.verdict == LaneVerdict::Probing {
+            self.episode = None;
             self.verdict = LaneVerdict::Condemned;
             return LaneAction::Reconnect;
         }

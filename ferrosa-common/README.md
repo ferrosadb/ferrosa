@@ -64,7 +64,10 @@ here — it lives in `ferrosa-cql` / `ferrosa-row-bridge`.
   (`error::tests::display_golden`). Notable typed variant
   `ErrorKind::CorruptSstable { gen, min_token, max_token }` with
   `corrupt_sstable()` / `corrupt_sstable_range()` for failover + targeted
-  repair, and `is_backpressure()` for overload classification.
+  repair, `ErrorKind::ObjectStoreUnavailable` with
+  `is_object_store_unavailable()` for an object-store request that failed
+  (an outage, never a verdict on the SSTable, so it must not quarantine;
+  t_bbf28115), and `is_backpressure()` for overload classification.
 - **Accord primitives** — `Timestamp`, `TxnId`, `BallotNumber` /
   `AcceptedBallot` / `PromisedBallot` (type-safe role separation),
   `HybridLogicalClock` (coherent time/sequence locking, drift-rejecting `merge`), `BallotGenerator`,
@@ -202,7 +205,7 @@ back:
 | Keys | `PartitionKey`, `DecoratedKey`, `DecoratedKey::filter_hash` |
 | Cells | `CellValue::{live,expiring,tombstone,is_live,is_tombstone,is_expiring}` |
 | Types | `DataType`, `CqlType::type_id`, `CqlValue` |
-| Errors | `Error`, `ErrorKind`, `Result`, `Error::{kind,into_kind,corrupt_sstable,corrupt_sstable_range,is_backpressure}` |
+| Errors | `Error`, `ErrorKind`, `Result`, `Error::{kind,into_kind,corrupt_sstable,corrupt_sstable_range,is_object_store_unavailable,is_backpressure}` |
 | Accord | `Timestamp`, `TxnId`, `BallotNumber`/`AcceptedBallot`/`PromisedBallot`, `HybridLogicalClock`, `BallotGenerator`, `TxnPhase`, `TxnState` |
 | Schema | `TableSchema`, `ColumnDefinition`, `PinConfig`, `fixed_width_for_marshal_type`, `validate_cell_bytes`, `validate_clustering_shape` |
 | Geometry | `Geometry`, `marshal_wkb`, `parse_wkb` |
