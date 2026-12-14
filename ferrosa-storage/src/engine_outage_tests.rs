@@ -563,3 +563,278 @@ fn open_engine_reads_and_backfills_a_generation_evicted_at_runtime() {
     );
     engine.shutdown().unwrap();
 }
+
+// ---- t_bbf28115: a store outage is not corruption --------------------------
+
+/// Wraps a store; while `failing` is set, every GET (and HEAD) of an SSTable
+/// component fails the way an unreachable S3 endpoint does after its retries
+/// (`Generic`, as `object_store` reports a connection error). The manifest
+/// and every other object still load.
+#[derive(Debug)]
+struct UnreachableComponents {
+    inner: Arc<dyn object_store::ObjectStore>,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Display for UnreachableComponents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UnreachableComponents")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for UnreachableComponents {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOpts,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst)
+            && location.as_ref().ends_with(".db")
+        {
+            return Err(object_store::Error::Generic {
+                store: "UnreachableComponents",
+                source: "error sending request: connection reset (simulated R2 outage)".into(),
+            });
+        }
+        self.inner.get_opts(location, options).await
+    }
+    async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'_, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+    async fn copy_if_not_exists(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
+/// An engine started through `open` over `store`, holding one generation of
+/// `k0..k4` (values `v0..v4`) that the sync evicted to the store at runtime.
+/// The pooled reader and fd are dropped, so the next read reopens the
+/// generation through the object store. Returns the engine and the gen.
+fn runtime_evicted_generation(
+    runtime: &tokio::runtime::Runtime,
+    dir: &std::path::Path,
+    store: &Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+) -> (StorageEngine, String) {
+    let engine = try_reopen_engine(runtime, dir, store, prefix).unwrap();
+    engine.register_table(test_schema()).unwrap();
+    let tid = table_id();
+    for i in 0..5 {
+        engine
+            .write(
+                &tid,
+                &make_key(&format!("k{i}")),
+                Arc::new(make_row(format!("v{i}").as_bytes(), 1000)),
+                1000,
+            )
+            .unwrap();
+    }
+    engine.flush(&tid).unwrap();
+    assert!(runtime.block_on(engine.sync_sstables_to_s3()).unwrap() >= 1);
+    let table_dir = engine.table_sstable_dir(&tid);
+    let gen = StorageEngine::evicted_generations(&dir.join("sstables"))
+        .into_values()
+        .flatten()
+        .next()
+        .expect("the sync evicted the generation at runtime");
+    assert!(!table_dir.join(format!("{gen}-Data.db")).exists());
+    engine.evict_pooled_reader_for_test(&tid, gen.parse().unwrap());
+    ferrosa_sstable::io::evict_global_fd_for_test(table_dir.join(format!("{gen}-Data.db")));
+    (engine, gen)
+}
+
+/// t_bbf28115, live on the Mac memory cluster 2026-12-13: R2 failed a HEAD of
+/// an evicted generation's `Data.db` (`Generic S3 error: Error after 10
+/// retries`). The evicted-read layer reported that as `invalid format`, the
+/// range read turned it into `CorruptSstable`, and after its view retries the
+/// HEALTHY generation was quarantined: every later read over its token range
+/// failed until repair, and repair's Merkle walk failed through the same read.
+///
+/// A store outage says nothing about the SSTable. While the store is
+/// unreachable the range read must fail loud (never a short `Ok`) but not as
+/// corruption and without quarantining; once the store answers again the same
+/// read must return every row with its value, with no restore or repair.
+///
+/// RED as written on 6df9f71f2: the generation is quarantined, so the
+/// outage error is `CorruptSstable` and the read after recovery still fails.
+#[test]
+fn store_outage_during_a_range_read_does_not_quarantine_the_generation() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _context = runtime.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let flaky = Arc::new(UnreachableComponents {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        failing: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store: Arc<dyn object_store::ObjectStore> = flaky.clone();
+    let (engine, gen) = runtime_evicted_generation(&runtime, dir.path(), &store, "t-bbf2");
+    let tid = table_id();
+
+    flaky.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let during = engine.read_range(&tid, None, None, 100);
+    let err = match during {
+        Ok(rows) => panic!(
+            "a range read with the evicted generation unreachable returned Ok({} rows): \
+             a partial result",
+            rows.len()
+        ),
+        Err(e) => e,
+    };
+    assert!(
+        err.corrupt_sstable_range().is_none(),
+        "an unreachable store is not a corrupt SSTable: {err}"
+    );
+    assert!(
+        engine.table_quarantined_sstable_gens(&tid).is_empty(),
+        "gen {gen} was quarantined for a store outage: {err}"
+    );
+
+    flaky.failing.store(false, std::sync::atomic::Ordering::SeqCst);
+    let after = engine
+        .read_range(&tid, None, None, 100)
+        .unwrap_or_else(|e| panic!("the read after the store recovered failed: {e}"));
+    let expected: std::collections::BTreeSet<(Vec<u8>, Vec<u8>)> = (0..5)
+        .map(|i| (format!("k{i}").into_bytes(), format!("v{i}").into_bytes()))
+        .collect();
+    assert_eq!(
+        partition_keys_and_values(&after),
+        expected,
+        "every row reads back its value once the store answers"
+    );
+    engine.shutdown().unwrap();
+}
+
+/// t_bbf28115, the point-read twin: a single-partition read of an evicted
+/// generation while the store is unreachable fails loud (never `Ok(None)`,
+/// which reads as "no such row"), quarantines nothing, and reads the value
+/// once the store answers.
+#[test]
+fn store_outage_during_a_point_read_does_not_quarantine_the_generation() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _context = runtime.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let flaky = Arc::new(UnreachableComponents {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        failing: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store: Arc<dyn object_store::ObjectStore> = flaky.clone();
+    let (engine, gen) = runtime_evicted_generation(&runtime, dir.path(), &store, "t-bbf2-point");
+    let tid = table_id();
+
+    flaky.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = match engine.read(&tid, &make_key("k2")) {
+        Ok(found) => panic!(
+            "a point read with the evicted generation unreachable answered Ok({}): \
+             a missing row or a value read from nowhere",
+            if found.is_some() { "Some" } else { "None" }
+        ),
+        Err(e) => e,
+    };
+    assert!(
+        err.corrupt_sstable_range().is_none(),
+        "an unreachable store is not a corrupt SSTable: {err}"
+    );
+    assert!(
+        engine.table_quarantined_sstable_gens(&tid).is_empty(),
+        "gen {gen} was quarantined for a store outage: {err}"
+    );
+
+    flaky.failing.store(false, std::sync::atomic::Ordering::SeqCst);
+    let partition = engine
+        .read(&tid, &make_key("k2"))
+        .unwrap_or_else(|e| panic!("the read after the store recovered failed: {e}"))
+        .expect("k2 exists once the store answers");
+    assert_eq!(
+        partition.rows[0].cells[0].1.value.as_deref(),
+        Some(&b"v2"[..]),
+        "k2 reads back its value"
+    );
+    engine.shutdown().unwrap();
+}
+
+/// t_bbf28115, the exact-clustering-row read (the before-image read of a
+/// PostgreSQL COMMIT): same contract as the point read.
+#[test]
+fn store_outage_during_a_clustering_row_read_does_not_quarantine_the_generation() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _context = runtime.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let flaky = Arc::new(UnreachableComponents {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        failing: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store: Arc<dyn object_store::ObjectStore> = flaky.clone();
+    let (engine, gen) =
+        runtime_evicted_generation(&runtime, dir.path(), &store, "t-bbf2-clustering");
+    let tid = table_id();
+    // `make_row`'s clustering key.
+    let clustering = [0x00, 0x00, 0x00, 0x01];
+
+    flaky.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = match engine.read_clustering_row(&tid, &make_key("k4"), &clustering) {
+        Ok(found) => panic!(
+            "a clustering-row read with the evicted generation unreachable answered Ok({})",
+            if found.is_some() { "Some" } else { "None" }
+        ),
+        Err(e) => e,
+    };
+    assert!(
+        err.corrupt_sstable_range().is_none(),
+        "an unreachable store is not a corrupt SSTable: {err}"
+    );
+    assert!(
+        engine.table_quarantined_sstable_gens(&tid).is_empty(),
+        "gen {gen} was quarantined for a store outage: {err}"
+    );
+
+    flaky.failing.store(false, std::sync::atomic::Ordering::SeqCst);
+    let partition = engine
+        .read_clustering_row(&tid, &make_key("k4"), &clustering)
+        .unwrap_or_else(|e| panic!("the read after the store recovered failed: {e}"))
+        .expect("k4's row exists once the store answers");
+    assert_eq!(
+        partition.rows[0].cells[0].1.value.as_deref(),
+        Some(&b"v4"[..]),
+        "k4 reads back its value"
+    );
+    engine.shutdown().unwrap();
+}
