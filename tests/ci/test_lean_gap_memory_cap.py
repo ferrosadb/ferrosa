@@ -47,9 +47,26 @@ OVER_CAP_CHILD = "x = bytearray(2 * 1024 * 1024 * 1024); print(len(x))\n"
 
 class CapDefaultTest(unittest.TestCase):
     def test_the_default_leaves_the_rest_of_the_box_a_working_set(self):
-        total_kb = next(int(line.split()[1]) for line in
-                        Path("/proc/meminfo").read_text().splitlines()
-                        if line.startswith("MemTotal:"))
+        # `mem_cap` reads /proc/meminfo, which is Linux-only: on macOS it returns
+        # None, and that is the tool's documented behaviour, not a defect. So
+        # derive the expectation from the same source the tool reads rather than
+        # opening the file here, and pin the real property: WHEN a total is
+        # readable, the default is 60% of it and never zero.
+        try:
+            total_kb = next(
+                int(line.split()[1])
+                for line in Path("/proc/meminfo").read_text().splitlines()
+                if line.startswith("MemTotal:")
+            )
+        except (OSError, StopIteration, ValueError):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LEAN_GAP_MEM_MAX", None)
+                self.assertIsNone(
+                    rep.mem_cap(),
+                    "with no readable MemTotal the ceiling must be None, not a "
+                    "fabricated size that is recorded as if it had been enforced",
+                )
+            return
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("LEAN_GAP_MEM_MAX", None)
             self.assertEqual(rep.mem_cap(), f"{total_kb * 6 // 10 // (1024 * 1024)}G")
