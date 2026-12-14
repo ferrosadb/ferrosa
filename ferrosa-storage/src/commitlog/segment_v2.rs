@@ -189,6 +189,37 @@ pub(crate) fn id_inline_fallback_total() -> u64 {
     ID_INLINE_FALLBACK_TOTAL.load(Ordering::Relaxed)
 }
 
+/// Contention counters (t_89479eb6), Relaxed: each is one uncontended-path
+/// increment on an already-slow branch (a lost CAS, a section close, an
+/// empty slot), never on an append that goes straight through.
+///
+/// Allocation CASes lost to another writer or a close, both formats.
+static ALLOC_CAS_RETRIES_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Sections a writer closed itself because its entry would not fit.
+static INLINE_SECTION_CLOSES_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Slots a section close found unpublished and had to wait for.
+static SLOT_WAITS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn alloc_cas_retries_total() -> u64 {
+    ALLOC_CAS_RETRIES_TOTAL.load(Ordering::Relaxed)
+}
+
+pub(crate) fn inline_section_closes_total() -> u64 {
+    INLINE_SECTION_CLOSES_TOTAL.load(Ordering::Relaxed)
+}
+
+pub(crate) fn slot_waits_total() -> u64 {
+    SLOT_WAITS_TOTAL.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_alloc_cas_retry() {
+    ALLOC_CAS_RETRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_inline_section_close() {
+    INLINE_SECTION_CLOSES_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn note_slot_exhausted(segment_id: u64, slots: usize) {
     // Once per segment: the CAS that sees it fails, the caller rotates.
     SLOT_EXHAUSTED_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -276,6 +307,9 @@ impl SlotTable {
                     POISONED_SLOT => return Err(self.failure(range, true, started)),
                     0 => {}
                     _ => break,
+                }
+                if spins == 0 {
+                    SLOT_WAITS_TOTAL.fetch_add(1, Ordering::Relaxed);
                 }
                 spins = spins.saturating_add(1);
                 if spins <= 1000 {

@@ -1052,7 +1052,7 @@ impl Segment {
                 Ordering::Acquire,
             ) {
                 Ok(_) => return Some(current),
-                Err(_) => continue, // Another thread won; retry.
+                Err(_) => segment_v2::note_alloc_cas_retry(), // Another thread won; retry.
             }
         }
     }
@@ -1130,7 +1130,10 @@ impl Segment {
                 Ordering::Acquire,
             ) {
                 Ok(_) => return V2Alloc::Placed(offset, slot),
-                Err(seen) => current = seen,
+                Err(seen) => {
+                    segment_v2::note_alloc_cas_retry();
+                    current = seen;
+                }
             }
         }
     }
@@ -1311,7 +1314,10 @@ impl Segment {
             match self.allocate_v2(v2, total) {
                 V2Alloc::Placed(offset, slot) => return Ok(Some((offset, slot))),
                 V2Alloc::Rotate => return Ok(None),
-                V2Alloc::CloseSection => self.flush_to_disk()?,
+                V2Alloc::CloseSection => {
+                    segment_v2::note_inline_section_close();
+                    self.flush_to_disk()?;
+                }
             }
         }
         Err(ferrosa_common::Error::InvalidData(format!(

@@ -259,7 +259,14 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
     through a byte table, and needs one multiply. Bytes on disk are
     unchanged. `benches/commitlog_append.rs` measures the per-append cost
     (`append/*`), the id mint (`mint/*`), the checksum candidates
-    (`entry_crc/*`) and each piece of the append alone (`pieces/*`). The
+    (`entry_crc/*`) and each piece of the append alone (`pieces/*`).
+    `benches/commitlog_append_mw.rs` runs 1-16 writers on one `CommitLog`
+    per format, with no sync or with the periodic defaults, and prints ns per
+    append, appends/s, the `write_entry` metric per append and the
+    contention counters (`contention_counters()`, also exported:
+    `ferrosa_commitlog_append_cas_retries_total`,
+    `ferrosa_commitlog_v2_inline_section_closes_total`,
+    `ferrosa_commitlog_v2_slot_waits_total`). The
     engine's single-row write passes the table's dense `TableKey`
     (`CommitLog::table_key`, taken once per table and kept on its
     `TableState`); a segment binds it to the table's trailer index on first

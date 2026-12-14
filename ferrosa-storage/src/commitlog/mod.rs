@@ -406,6 +406,37 @@ pub fn empty_segment_skipped_total() -> u64 {
     EMPTY_SEGMENT_SKIPPED_TOTAL.load(Ordering::Relaxed)
 }
 
+/// The process-wide counters that attribute multi-writer append cost
+/// (t_89479eb6), read together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContentionCounters {
+    /// Allocation CASes lost to another writer or a section close.
+    pub alloc_cas_retries: u64,
+    /// v2 sections a writer closed itself (a flush on the append path).
+    pub v2_inline_section_closes: u64,
+    /// v2 slots a section close found unpublished and waited for.
+    pub v2_slot_waits: u64,
+    /// Appends that rotated the active segment inline.
+    pub rotations: u64,
+    /// Appends, all paths.
+    pub appends: u64,
+    /// The `write_entry` metric's sum, in whole microseconds per append
+    /// (sub-microsecond appends add 0).
+    pub write_entry_micros: u64,
+}
+
+/// Reads [`ContentionCounters`].
+pub fn contention_counters() -> ContentionCounters {
+    ContentionCounters {
+        alloc_cas_retries: segment_v2::alloc_cas_retries_total(),
+        v2_inline_section_closes: segment_v2::inline_section_closes_total(),
+        v2_slot_waits: segment_v2::slot_waits_total(),
+        rotations: COMMITLOG_APPEND_ROTATIONS_TOTAL.load(Ordering::Relaxed),
+        appends: COMMITLOG_APPENDS_TOTAL.load(Ordering::Relaxed),
+        write_entry_micros: COMMITLOG_APPEND_WRITE_ENTRY_MICROS_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
 /// Renders commit-log counters in Prometheus exposition format.
 pub fn render_prometheus() -> String {
     let mut out = String::new();
@@ -474,6 +505,21 @@ fn write_prometheus(out: &mut String) {
             "ferrosa_commitlog_v2_id_inline_fallback_total",
             "Commit-log v2 structured mutation ids stored whole because the segment could not list another id prefix.",
             segment_v2::id_inline_fallback_total(),
+        ),
+        (
+            "ferrosa_commitlog_append_cas_retries_total",
+            "Commit-log allocation CASes lost to another writer or a section close (both formats).",
+            segment_v2::alloc_cas_retries_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_inline_section_closes_total",
+            "Commit-log v2 sections closed by a writer whose entry did not fit (a flush on the append path).",
+            segment_v2::inline_section_closes_total(),
+        ),
+        (
+            "ferrosa_commitlog_v2_slot_waits_total",
+            "Commit-log v2 slots a section close found unpublished and waited for.",
+            segment_v2::slot_waits_total(),
         ),
         (
             "ferrosa_commitlog_v2_section_seal_failures_total",
@@ -2291,6 +2337,8 @@ fn parse_segment_id(filename: &str) -> Option<u64> {
 // Declared down here, not with the other modules: a `#[cfg(test)]` above
 // `write_prometheus` hides it from `prometheus_renderer_does_not_format_per_line`.
 #[cfg(test)]
+mod contention_counters_tests;
+#[cfg(test)]
 mod entry_size_tests;
 #[cfg(test)]
 mod v2_append_stage_tests;
@@ -2417,6 +2465,15 @@ mod tests {
         "# HELP ferrosa_commitlog_v2_id_inline_fallback_total Commit-log v2 structured mutation ids stored whole because the segment could not list another id prefix.",
         "# TYPE ferrosa_commitlog_v2_id_inline_fallback_total counter",
         "ferrosa_commitlog_v2_id_inline_fallback_total",
+        "# HELP ferrosa_commitlog_append_cas_retries_total Commit-log allocation CASes lost to another writer or a section close (both formats).",
+        "# TYPE ferrosa_commitlog_append_cas_retries_total counter",
+        "ferrosa_commitlog_append_cas_retries_total",
+        "# HELP ferrosa_commitlog_v2_inline_section_closes_total Commit-log v2 sections closed by a writer whose entry did not fit (a flush on the append path).",
+        "# TYPE ferrosa_commitlog_v2_inline_section_closes_total counter",
+        "ferrosa_commitlog_v2_inline_section_closes_total",
+        "# HELP ferrosa_commitlog_v2_slot_waits_total Commit-log v2 slots a section close found unpublished and waited for.",
+        "# TYPE ferrosa_commitlog_v2_slot_waits_total counter",
+        "ferrosa_commitlog_v2_slot_waits_total",
         "# HELP ferrosa_commitlog_v2_section_seal_failures_total Commit-log v2 sections that could not be sealed (a writer missed the slot deadline or died); each fences the commit log.",
         "# TYPE ferrosa_commitlog_v2_section_seal_failures_total counter",
         "ferrosa_commitlog_v2_section_seal_failures_total",

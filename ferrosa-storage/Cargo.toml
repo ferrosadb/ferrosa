@@ -177,6 +177,10 @@ name = "commitlog_append"
 harness = false
 
 [[bench]]
+name = "commitlog_append_mw"
+harness = false
+
+[[bench]]
 name = "write_amplification"
 harness = false
 # Uses `drive_compactions_until_idle`, which is test-support only.

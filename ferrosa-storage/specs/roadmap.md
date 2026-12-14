@@ -28,6 +28,18 @@ open work lives in specs and the items below.
   0); prefix lookup 1-2 ns; token check 4.3 ns; staging copy 3.6 ns.
   Encoding straight into the reservation (size pass, then encode) is no
   faster than stage and copy (52.2 vs 55.2 ns; 79 vs 67 ns fixture).
+  Multi-writer (t_89479eb6, `benches/commitlog_append_mw.rs`, 200k appends,
+  median of 5): with production defaults no inline section close happens
+  (the 64 MiB max section exceeds the 32 MiB segment), slot waits are 0-8
+  per run and one rotation per 32 MiB; the engine caches its `TableKey`, so
+  the `table_key` mutex is off the hot path. Both formats hit the same
+  shared-path ceiling (2-3.7M appends/s; 8 writers: legacy 2497 ns, v2 2615-
+  2682 ns per append, periodic). The `write_entry` metric sums whole
+  microseconds per append, so it counts only stalls of 1 us or more; at 16
+  writers it reads v2 about 2x legacy (1258 vs 667 ns) while wall time
+  differs by under 5%, the lab's ratio. Follow-ups: ns-resolution metrics
+  (t_52de2122), slot false sharing (t_a813ac44), the shared ceiling
+  (t_8757844c).
   Open: v2 still costs about 2x legacy per append (t_89479eb6); write-path
   hot spots outside the commit log are t_893c8af8, t_208693b6, t_acb502b6,
   t_f5e93a59, t_a1c9adff, t_9cfe2be0, t_25e32cfa.
