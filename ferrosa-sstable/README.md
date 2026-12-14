@@ -945,6 +945,36 @@ with the pages still locked, and
 `ferrosa_sstable_index_page_unlock_drain_timeouts_total` counts it, with a WARN
 on the edges.
 
+### Why a mapped read was refused, and locking new generations ahead (t_bdad08a4)
+
+Every resident-only read whose first refusal is a mapped index read is counted
+in `ferrosa_sstable_index_mapped_refusals_total{cause}`. The cause is read from
+the refused pages' history on the refusal path only (the gate stays loads):
+
+| cause | meaning |
+|---|---|
+| `cold_mapping` | no read has locked a page of this generation yet (the footer and root its opener read do not count) |
+| `first_touch` | other pages are locked; these never were |
+| `refused_before` | an inline read was refused on these pages and nothing locked them since |
+| `unlocked` | these pages were locked and cold-page eviction unlocked them |
+| `lock_refused` | the last lock of this mapping's pages was refused (budget, `RLIMIT_MEMLOCK`, permission) |
+| `lock_disabled` | page locking is off |
+
+After #743 the remaining ~2% of `index_mapped` hand-offs had no lock refusal
+behind them. The cause is new generations: flush and compaction outputs are
+seeded into the reader pool before publication, so their first reads find the
+reader resident and the index unlocked. `SSTableReader::lock_index_ahead` locks
+a demand-paged `Partitions.db`/`Rows.db` whole before publication. It is called
+from the storage crate's pre-publication warm, behind the same switches
+(`FERROSA_SSTABLE_WARM`, the per-table warm switch, and
+`FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT`). It reserves only free index budget:
+when the budget is short it locks nothing and evicts nothing, and the first
+reads lock their own pages on a blocking thread as before. The pages' access
+bits stay clear, so pages no read uses are the first eviction victims. Outcomes
+are counted in `ferrosa_sstable_index_lock_ahead_total{outcome}` (`locked`,
+`disabled`, `budget`, `memlock_limit`, `permission`, `other`); an `mlock`
+failure is also a `page_lock_refused` with its usual edge WARN.
+
 The `memlock_limit` and `permission` refusals are tested against the real
 kernel: `index_residency::memlock_tests` re-runs the test binary as a child
 that lowers its own `RLIMIT_MEMLOCK`. A limit below the range gives `ENOMEM`

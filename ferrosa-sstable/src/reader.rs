@@ -1307,6 +1307,9 @@ impl<R: ReadAt> SSTableReader<R> {
         // Validate the immutable component at open, without a pass-through cache wrapper.
         components.rows.len()?;
         let rows = components.rows;
+        // What opening read (footer, root) is the opener's, not a read's.
+        partition_index.reader().opened();
+        rows.opened();
 
         Ok(SSTableReader {
             partition_index,
@@ -1553,6 +1556,17 @@ impl<R: ReadAt> SSTableReader<R> {
                 _ => WarmReport::skipped(WarmOutcome::NotCacheable),
             },
         }
+    }
+
+    /// Lock this SSTable's demand-paged index components (`Partitions.db`, `Rows.db`) before it
+    /// serves reads, from free index budget only, so its first inline reads are not handed off
+    /// as `index_mapped`. For a generation this node just wrote, before publication. `None` for
+    /// a component that is not a mapping (buffered, positional or in memory). Blocking.
+    pub fn lock_index_ahead(&self) -> [Option<crate::index_residency::LockAhead>; 2] {
+        [
+            self.partition_index.reader().lock_ahead(),
+            self.rows.lock_ahead(),
+        ]
     }
 
     fn resident_handle(&self) -> Option<&crate::resident_cache::chunks::CacheHandle> {

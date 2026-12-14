@@ -141,6 +141,7 @@
     "index_integration": 3,
     "index_mmap_residency": 2,
     "index_stream_stalled_consumer": 2,
+    "inline_read_fresh_sstable_index": 1,
     "inline_read_mapped_index": 1,
     "integration": 2,
     "interp": 1,

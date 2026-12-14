@@ -479,3 +479,13 @@ with `fnf`: a real S3-compatible store, a node bootstrapping into a cluster
 that holds `fnf` files, repair, snapshots and PITR restore, the remote index
 builder (t_339e6c0f). Readers outside the cluster are not gated
 (t_ac228e4d).
+
+## New generations' mapped indexes locked before publication (2026-12-14)
+
+Implemented (t_bdad08a4, FMEA ST-140): `TableStore::seed_new_reader` locks a
+just-written generation's demand-paged index from free budget before the view
+install. Locally, 5,000 first inline reads of a just-flushed SSTable went from
+4,887 hand-offs to 0. Next: confirm in a lab run with
+`ferrosa_sstable_index_mapped_refusals_total{cause}` and
+`ferrosa_sstable_index_lock_ahead_total{outcome}`; recovered and rehydrated
+generations are still published unlocked.
