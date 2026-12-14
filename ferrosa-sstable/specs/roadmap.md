@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sstable
 doc: roadmap
-last_updated: 2026-12-11
+last_updated: 2026-12-14
 ---
 
 # ferrosa-sstable — Roadmap
@@ -156,6 +156,15 @@ budget.
 ## Index memory ownership (2026-12-04)
 
 Implemented: half-effective-memory index defaults, explicit byte overrides, bounded immutable small-index buffers, and borrowed index slices. Next: benchmark cold/warm lookups, faults and memory under concurrent flush/compaction; no end-to-end speedup is implied by the implementation alone.
+
+## Locked resident mapped index pages (2026-12-14)
+
+Implemented: lock-on-mark resident-page bitmap so a mapped index read whose
+pages a blocking read locked runs inline (README "Resident mapped index pages
+read inline"). Next: a lab run with `LimitMEMLOCK` raised, comparing
+`ferrosa_coordinator_local_read_handoffs_total{reason="index_mapped"}` and the
+context-switch share against lab-735c-20261214; an unlock-on-cold policy if
+locked index bytes ever approach the budget.
 
 ## Point-read optimization validation
 

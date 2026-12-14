@@ -1,7 +1,8 @@
 //! Module: Detect index memory limits and bound immutable buffered-index ownership.
 //! Correctness: Resident bytes stay within the configured budget until their final owner drops.
-//! Last revised: 2026-12-04
-//! Last changed: Add cgroup-aware half-memory defaults and allocation-free byte reservations.
+//! Last revised: 2026-12-14
+//! Last changed: Reservations can absorb one another (locked mapped index pages share this
+//!   budget); a malformed budget setting fails loud instead of falling back to the default.
 
 #[cfg(any(target_os = "linux", test))]
 use std::io::Read;
@@ -150,6 +151,12 @@ impl IndexBufferBudget {
         }
     }
 
+    /// Bytes currently reserved.
+    #[cfg(test)]
+    pub(super) fn used(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
+    }
+
     pub(super) fn reserve(self: &Arc<Self>, bytes: u64) -> Option<IndexBufferReservation> {
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
@@ -169,6 +176,23 @@ pub(super) struct IndexBufferReservation {
     bytes: u64,
 }
 
+impl IndexBufferReservation {
+    /// Bytes this reservation holds.
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Take over `other`'s bytes, so one reservation holds both and releases both on drop.
+    pub(super) fn absorb(&mut self, mut other: IndexBufferReservation) {
+        assert!(
+            Arc::ptr_eq(&self.budget, &other.budget),
+            "absorbed an index reservation from a different budget"
+        );
+        self.bytes += other.bytes;
+        other.bytes = 0;
+    }
+}
+
 impl Drop for IndexBufferReservation {
     fn drop(&mut self) {
         self.budget.used.fetch_sub(self.bytes, Ordering::Release);
@@ -182,13 +206,30 @@ pub(super) struct BufferedIndex {
     pub(super) _reservation: IndexBufferReservation,
 }
 
+/// The shared budget (bytes) for buffered indexes and locked mapped index pages, from
+/// `FERROSA_SSTABLE_INDEX_BUFFER_BUDGET_BYTES` or half of effective memory. Pure.
+///
+/// # Errors
+/// The value is set but is not a whole number of bytes; the message names the variable.
+pub(super) fn buffer_budget_from(value: Option<&str>, memory: u64) -> Result<u64, String> {
+    ferrosa_common::tunable::resolve_num_in(BUFFER_BUDGET_ENV, value, memory / 2, 0, u64::MAX)
+}
+
+/// [`buffer_budget_from`] on the process environment.
+///
+/// # Errors
+/// See [`buffer_budget_from`].
+pub(super) fn buffer_budget_from_env() -> Result<u64, String> {
+    let raw = ferrosa_common::tunable::env_text(BUFFER_BUDGET_ENV)?;
+    buffer_budget_from(raw.as_deref(), effective_memory_bytes())
+}
+
 pub(super) fn buffer_budget() -> &'static Arc<IndexBufferBudget> {
     static BUDGET: OnceLock<Arc<IndexBufferBudget>> = OnceLock::new();
     BUDGET.get_or_init(|| {
-        let bytes = std::env::var(BUFFER_BUDGET_ENV)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or_else(|| effective_memory_bytes() / 2);
+        // A malformed value used to fall back to the default silently; startup validation
+        // (`io::validate_index_env`) reports it, and this is the backstop.
+        let bytes = ferrosa_common::tunable::or_die(buffer_budget_from_env());
         Arc::new(IndexBufferBudget::new(bytes))
     })
 }

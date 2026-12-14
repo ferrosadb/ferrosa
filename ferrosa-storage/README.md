@@ -805,8 +805,9 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
 - **Flush, compaction, inline-read and index tunables** — the flush
   (`flush_threshold_bytes`, `flush_max_age_secs`, `flush_parallelism`) and
   compaction (`compaction_*`) knobs, the inline read budget
-  (`inline_read_*`) and the index ceilings (`index_buffer_max_bytes`,
-  `index_mmap_max_bytes`) are settable under `[storage]` in the `ferrosa` TOML
+  (`inline_read_*`), the index ceilings (`index_buffer_max_bytes`,
+  `index_mmap_max_bytes`), the index budget (`index_buffer_budget_bytes`) and
+  the mapped-index page-lock switch (`index_mmap_lock_resident`) are settable under `[storage]` in the `ferrosa` TOML
   (full list with env names and defaults in `PROFILE.md`). A set-but-malformed
   value is an error naming the variable: `CompactionConfig::try_from_env`,
   `runtime_tuning::validate_env` (re-exported as `validate_tunable_env`) and the

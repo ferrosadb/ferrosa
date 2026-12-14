@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sstable
 status: implemented
-last_updated: 2026-12-11
+last_updated: 2026-12-14
 executive_summary: >
   The Cassandra-compatible BTI (Big Trie-Indexed) SSTable reader and writer —
   the engine's on-disk data layer. Reads and writes the 8-component BTI format
@@ -432,14 +432,31 @@ the final buffer owner drops; concurrent opens cannot exceed that byte budget.
 
 Larger indexes use normal read-only, demand-paged mappings up to
 `FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES`, also defaulting to half effective
-memory. The kernel can reclaim file-backed pages; the mapping does not lock
-them into physical RAM. An explicit zero disables the corresponding path.
+memory. The kernel can reclaim file-backed pages it has not been asked to
+lock (see "Locked resident mapped index pages" below). An explicit zero
+disables the corresponding path.
 Exhausted buffer reservations fall back to mapping; files above the mapping
 limit, or mapping failures, use bounded positional I/O. Data.db remains on its
 existing I/O path. Memory discovery is memoized; lookup does not query the OS.
 Linux honors cgroup v1/v2 membership and ancestor limits, bounded by physical
 memory; macOS reads total memory once. If discovery is unavailable, automatic
 memory limits resolve to zero and explicit byte overrides remain available.
+
+## Locked resident mapped index pages (2026-12-14)
+
+`index_residency::MappedIndex` pairs a mapping with `ResidentPages`, one atomic
+bit per OS page. `FileReadAt`'s mapped arms call `admit` before touching a range
+(inside a read scope: refuse with `IndexMapped` unless every page bit is set;
+outside: pass) and `touched` after (outside a scope only: `mlock` the pages the
+read spanned, reserve their bytes from the shared index budget, then set the
+bits). Lock-then-mark makes a set bit a guarantee that the page cannot fault;
+the inline check is atomic loads only. The blocking path serialises marking on
+a per-mapping mutex so a page is reserved once. Refusals (`disabled`, `budget`,
+`memlock_limit`, `permission`, `other`) leave the bits clear, are counted in
+`ferrosa_sstable_index_page_lock_refused_total{reason}` and WARNed on edges.
+Field order drops the mapping (unlocking it) before the reservation is
+released. Switch: `FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT` (TOML `[storage]
+index_mmap_lock_resident`, default on), validated by `io::validate_index_env`.
 
 ## Point-read ownership
 

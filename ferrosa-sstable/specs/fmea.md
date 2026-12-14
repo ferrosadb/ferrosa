@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sstable
 doc: fmea
-last_updated: 2026-12-12 (fnf data files)
+last_updated: 2026-12-14 (locked resident mapped index pages)
 ---
 
 # ferrosa-sstable — FMEA / Known Issues
@@ -190,6 +190,14 @@ payload checks. This prevents metadata seeks from multiplying full-window I/O.
 ## Index memory ownership (2026-12-04)
 
 Resident index allocations use atomic byte reservations; a reservation outlives every shared buffer clone. On reservation/allocation failure the reader uses a mapping, and mapping failure uses positional I/O. This is a bound on owned index bytes, not a hard process-RSS guarantee. Tests cover concurrent reservations, final-owner release, nested cgroup limits and both buffered/mapped slice lifetimes.
+
+## Locked resident mapped index pages (2026-12-14)
+
+| ID | Failure mode | Effect | S | O | D | RPN | Mitigation / status |
+|----|--------------|--------|---|---|---|-----|---------------------|
+| ST-24 | A mapped index page an inline read uses is evicted between a residency check and the access | A runtime worker page-faults to the device: every task on that worker waits on I/O | 7 | 1 | 7 | 49 | **By construction.** No probe is used. A page's bit is set only after `mlock` locked it and its bytes were reserved (`index_residency::ResidentPages::lock_after_read`); bits are never cleared while the mapping lives, and unmapping (which unlocks) happens before the reservation is released. Tests: `a_range_read_on_the_blocking_path_is_served_inline_afterwards`, `a_range_spanning_a_locked_and_an_unlocked_page_is_refused`, `locked_page_bytes_are_reserved_once_and_released_when_the_mapping_drops`. Residual: an external truncation of a mapped index (never done by ferrosa) would SIGBUS any mapped read, locked or not. |
+| ST-25 | The page lock is refused: budget exhausted, `RLIMIT_MEMLOCK` (systemd's default `LimitMEMLOCK` is 8 MiB), or `EPERM` | Bits stay clear, so mapped index reads keep the old hand-off to a blocking thread (the lab's ~39% of local reads): a throughput loss, never a wrong answer | 4 | 6 | 2 | 48 | **Designed fallback, observable.** `ferrosa_sstable_index_page_lock_refused_total{reason}` counts each refusal; `ferrosa_sstable_index_locked_bytes` is the locked total; a WARN fires on the edges only (started failing, reason changed, recovered) and, for `memlock_limit`/`permission`, names `LimitMEMLOCK`/`ulimit -l` as the fix. A refused lock holds no budget. Tests: `a_page_lock_the_budget_refuses_leaves_the_range_refused_and_counted`, `with_page_locking_off_mapped_reads_are_refused_and_counted`. |
+| ST-26 | Locked pages pin memory the OS can no longer reclaim | Up to the shared index budget (`FERROSA_SSTABLE_INDEX_BUFFER_BUDGET_BYTES`, default half of effective memory) of index pages stays resident until its SSTable is dropped | 5 | 3 | 3 | 45 | Locked bytes are reserved from the same budget as buffered indexes, so the two together stay within it; only pages a read touched are locked, not whole files. `index_mmap_lock_resident = false` turns locking off. Residual: pages stay locked for the reader's life even if they go cold; there is no unlock-on-cold policy. |
 
 ## Borrowed point reads and immutable cache slots
 

@@ -435,6 +435,20 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "index_mmap_max_bytes",
         TunableKind::Count,
     ),
+    // Shared budget for buffered indexes and locked mapped index pages.
+    (
+        "FERROSA_SSTABLE_INDEX_BUFFER_BUDGET_BYTES",
+        "storage",
+        "index_buffer_budget_bytes",
+        TunableKind::Count,
+    ),
+    // Lock mapped index pages a blocking read touched, so inline reads use them.
+    (
+        "FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT",
+        "storage",
+        "index_mmap_lock_resident",
+        TunableKind::Flag,
+    ),
     // Flush and compaction (ferrosa-storage).
     (
         "FERROSA_FLUSH_THRESHOLD_BYTES",
@@ -5773,6 +5787,20 @@ mod tests {
             "2097152",
             "FERROSA_SSTABLE_INDEX_MMAP_MAX_BYTES",
             "2097152",
+        ),
+        (
+            "storage",
+            "index_buffer_budget_bytes",
+            "8388608",
+            "FERROSA_SSTABLE_INDEX_BUFFER_BUDGET_BYTES",
+            "8388608",
+        ),
+        (
+            "storage",
+            "index_mmap_lock_resident",
+            "false",
+            "FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT",
+            "false",
         ),
         (
             "storage",

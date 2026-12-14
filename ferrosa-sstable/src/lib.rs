@@ -34,6 +34,7 @@ pub mod dio_align;
 pub mod direct;
 pub mod fnf;
 mod index_memory;
+pub mod index_residency;
 pub mod io;
 #[cfg(test)]
 mod legacy_ns_tests;
