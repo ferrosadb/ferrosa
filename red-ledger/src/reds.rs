@@ -415,6 +415,14 @@ pub const REDS: &[Red] = &[
         claim_kind: ClaimKind::Design,
     },
     Red {
+        name: "sql_autocommitretry__the_model_s_afterlosses_is_the_rust_note_contender",
+        module: "Ferrosa.Sql.AutocommitRetry",
+        claim: "the model's `afterLosses` is the Rust `note_contender`",
+        why: "the Rust growth rule is pinned by `a_loss_grows_the_budget_by_the_contender_that_caused_it` and by `sixteen_clients_on_one_hot_key_never_surface_40001`, not by a refinement proof; the model would stay green if the code drifted",
+        witness: "none (implementation item)",
+        claim_kind: ClaimKind::Design,
+    },
+    Red {
         name: "sql_consistency__the_coordinator_enforces_the_per_datacenter_requirement_for_every_write_not_a_total",
         module: "Ferrosa.Sql.Consistency",
         claim: "the coordinator enforces the per-datacenter requirement for every write, not a total",

@@ -857,6 +857,27 @@ pub const METS: &[Met] = &[
         claim_kind: ClaimKind::Design,
     },
     Met {
+        name: "sql_autocommitretry__a_budget_cannot_shrink_as_more_contention_is_observed",
+        module: "Ferrosa.Sql.AutocommitRetry",
+        claim: "a budget cannot shrink as more contention is observed",
+        proof: "AutocommitRetry.the_budget_never_shrinks",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
+        name: "sql_autocommitretry__code_an_autocommit_statement_s_retry_budget_follows_contention_not_a_constant",
+        module: "Ferrosa.Sql.AutocommitRetry",
+        claim: "code: an autocommit statement's retry budget follows contention, not a constant",
+        proof: "AutocommitRetry.the_budget_is_ahead_of_the_losses_it_observed",
+        claim_kind: ClaimKind::Code,
+    },
+    Met {
+        name: "sql_autocommitretry__the_retry_loop_terminates_whatever_the_contention",
+        module: "Ferrosa.Sql.AutocommitRetry",
+        claim: "the retry loop terminates whatever the contention",
+        proof: "AutocommitRetry.the_budget_is_bounded",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
         name: "sql_consistency__a_consistency_level_only_detects_a_write_skew_retrying_is_the_client_s_decision",
         module: "Ferrosa.Sql.Consistency",
         claim: "a consistency level only detects a write skew; retrying is the client's decision",

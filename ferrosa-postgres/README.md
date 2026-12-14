@@ -269,8 +269,14 @@ latest change have not yet been measured.
   so the front end discards that attempt and re-executes the whole statement on a fresh
   snapshot, as PostgreSQL's READ COMMITTED re-evaluates it. Replies are held until the
   attempt that commits, so the command tag and `RETURNING` rows are that attempt's.
-  Bounded: 20 executions, full-jitter exponential backoff (2 ms doubling, capped at
-  100 ms); exhaustion logs WARN and returns the last `40001`. Any IMPLICIT transaction
+  Bounded by the contention it observes, not by a constant: each lost attempt is a
+  committed write by another writer on the same key, so every loss grows the budget by
+  8 attempts from a floor of 20, up to a hard stop of 4096 executions (t_5d73c2a0). A
+  fixed cap of 20 refused 27% of the statements on a key shared by 16 writers, because
+  the refusal probability of a fixed cap `A` at `N` contenders is `((N-1)/N)^A` —
+  measured 170 of 640, against a predicted 0.275. Full-jitter exponential backoff
+  (2 ms doubling, capped at 100 ms); exhaustion logs WARN and returns the last `40001`.
+  Any IMPLICIT transaction
   (no `BEGIN`) records no read set: it is judged by the rows it writes, so
   `UPDATE t ... FROM UNNEST(...)` no longer loses to a concurrent `INSERT` of other rows
   into `t`, and a read-only implicit statement (a `SELECT`, including the streamed ones
@@ -284,7 +290,9 @@ latest change have not yet been measured.
   `ferrosa_pg_autocommit_recovered_total`, `ferrosa_pg_autocommit_retry_exhausted_total`.
   Tests: the hot-key upsert, `FROM UNNEST`, explicit-block and `RETURNING` tests in
   `tests/pg_update_predicates.rs` and `tests/pg_update_predicates_cluster.rs`;
-  `autocommit_retry::tests` (classification, the cap, backoff).
+  `autocommit_retry::tests` (classification, budget growth, backoff),
+  `sixteen_clients_on_one_hot_key_never_surface_40001` (16 writers, one key, zero
+  `40001`).
   A `SET` value may READ a column. `UPDATE t SET c = c + 1` (pgbench's `abalance = abalance + :delta`)
   reads the row's current value first — the committed storage image, with the open
   transaction's own buffered writes overlaid, so an earlier statement in the same

@@ -951,3 +951,77 @@ async fn distinct_key_upserts_and_unnest_joins_never_surface_40001() {
         failures.first()
     );
 }
+
+// ── The retry budget must follow the work, not a constant (t_5d73c2a0) ───────
+
+/// PostgreSQL never answers a single autocommit statement with 40001, at any
+/// contention. The shipped retry budget was a constant of 20 attempts, so a
+/// statement sharing one key with `N - 1` others could spend its whole budget
+/// losing and be refused: `((N-1)/N)^20` is 0.003 at N=4, 0.069 at N=8 and
+/// 0.275 at N=16.
+///
+/// Measured on 6df9f71f2 before the fix, 16 clients x 40 statements on ONE key:
+/// 170 of 640 refused (0.266, against a predicted 0.275), every refusal counted
+/// as exhausted, alongside 5443 retries and 453 recoveries. The retry loop was
+/// running; its budget was simply sized for four contenders. At the shape of
+/// `returning_reports_only_the_committed_attempt` (4 x 40) it refused 1 of 160.
+///
+/// Sixteen sessions incrementing ONE key must therefore all succeed. RED as
+/// written: a refusal reaches the client and the tally assertion never holds.
+/// It fails on the behaviour, not on a missing symbol. Ten statements per client
+/// keeps it in the failing regime (about 44 expected refusals at 0.275) while
+/// costing a third of the wall clock of forty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sixteen_clients_on_one_hot_key_never_surface_40001() {
+    let cluster = cluster().await;
+    const CLIENTS: usize = 16;
+    const STATEMENTS: usize = 10;
+    let setup = connect(cluster.ports[0]).await;
+    setup
+        .execute("INSERT INTO zz (k, n) VALUES (42, 0)", &[])
+        .await
+        .expect("seed the hot key");
+
+    let mut tasks = Vec::new();
+    for _ in 0..CLIENTS {
+        let port = cluster.ports[0];
+        tasks.push(tokio::spawn(async move {
+            let client = connect(port).await;
+            let mut refused = Vec::new();
+            for _ in 0..STATEMENTS {
+                if let Err(error) = client
+                    .query(
+                        "INSERT INTO zz (k, n) VALUES (42, 1) \
+                         ON CONFLICT (k) DO UPDATE SET n = zz.n + 1 RETURNING n",
+                        &[],
+                    )
+                    .await
+                {
+                    refused.push(format!("{error:?}"));
+                }
+            }
+            refused
+        }));
+    }
+    let mut refused = Vec::new();
+    for task in tasks {
+        refused.extend(task.await.expect("client task"));
+    }
+    assert!(
+        refused.is_empty(),
+        "{} of {} autocommit statements on one hot key were refused, first: {:?}",
+        refused.len(),
+        CLIENTS * STATEMENTS,
+        refused.first()
+    );
+    let n: i64 = setup
+        .query("SELECT n FROM zz WHERE k = 42", &[])
+        .await
+        .expect("read the hot key")[0]
+        .get(0);
+    assert_eq!(
+        n,
+        (CLIENTS * STATEMENTS) as i64,
+        "every increment landed exactly once"
+    );
+}
