@@ -124,3 +124,12 @@ required-features = ["alloc-probe"]
 [[bench]]
 name = "nts_replicas"
 harness = false
+
+# ── benches ─────────────────────────────────────────────────────────────
+# `benches/post_quorum_fanout.rs`: write fan-out to 3 remote replicas at
+# QUORUM (2) with the third replica slow, so every write leaves a post-quorum
+# straggler. Microbenchmark over loopback; run with
+# `cargo bench -p ferrosa-cluster --bench post_quorum_fanout`.
+[[bench]]
+name = "post_quorum_fanout"
+harness = false

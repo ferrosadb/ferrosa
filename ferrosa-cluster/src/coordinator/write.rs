@@ -1239,7 +1239,11 @@ impl ClusterCoordinator {
                                 NtsReplicaWriteWork::Remote { remote, body, dc } => {
                                     metrics::inc_replica_write_attempt(false);
                                     let result = match remote {
-                                None => ReplicaResult::Failure { host_id: None },
+                                None => {
+                                    tracing::warn!(%dc, "no host_id for NTS replica — dropping write");
+                                    metrics::inc_replica_write_failure(false);
+                                    ReplicaResult::Failure { host_id: None }
+                                }
                                 Some((hid, addr)) => {
                                     match ClusterCoordinator::send_remote_write_with_reconnect(
                                         peer_manager,
@@ -1253,7 +1257,8 @@ impl ClusterCoordinator {
                                             metrics::inc_replica_write_ack(false);
                                             ReplicaResult::Ack { host_id: Some(hid) }
                                         }
-                                        Ok(_) => {
+                                        Ok(other) => {
+                                            tracing::warn!(?other, %hid, "unexpected response from NTS replica");
                                             metrics::inc_replica_write_failure(false);
                                             ReplicaResult::Failure { host_id: Some(hid) }
                                         }
@@ -3565,6 +3570,10 @@ mod tests {
 
     include!("write_local_replica_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "write_straggler_tests.rs"]
+mod straggler_tests;
 
 #[cfg(test)]
 mod blocking_storage_tests {
