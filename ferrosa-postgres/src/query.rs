@@ -6745,10 +6745,64 @@ fn value_column_type(v: &SqlValue) -> ColumnType {
 }
 
 /// The default output column name with no `AS` alias: the lowercased function
-/// name for a function call, else Postgres's `?column?`.
+/// name for a function call, the inner select's column name for a scalar
+/// subquery, else Postgres's `?column?`.
+///
+/// A subquery inherits the name of the column its inner select produces
+/// (t_176d4426): `SELECT (SELECT max(amount) FROM ro ...)` is named `max`, which is
+/// what psql and every typed client display, and what a driver reading by key
+/// looks up. Naming it `?column?` made the record addressable only by position.
 fn default_scalar_name(value: &ScalarValue) -> String {
     match value {
         ScalarValue::Func(name) => name.to_ascii_lowercase(),
+        ScalarValue::Subquery(stmt) => inner_column_name(stmt),
+        _ => "?column?".to_string(),
+    }
+}
+
+/// The name an inner select gives its first output column, which is the name an
+/// unaliased scalar subquery inherits. `SELECT *` has no expression to name, so it
+/// falls back to `?column?` as PostgreSQL does for a non-column expression.
+fn inner_column_name(stmt: &ferrosa_sql::ast::SelectStmt) -> String {
+    use ferrosa_sql::ast::{Projection, SelectItem};
+    let Projection::Items(items) = &stmt.projection else {
+        return "?column?".to_string();
+    };
+    let Some(first) = items.first() else {
+        return "?column?".to_string();
+    };
+    if let Some(alias) = first.alias() {
+        return alias.to_string();
+    }
+    match first {
+        SelectItem::Column { col, .. } => col.name.clone(),
+        SelectItem::Aggregate { func, .. } => aggregate_column_name(*func).to_string(),
+        SelectItem::Expr { expr, .. } => scalar_expr_name(expr),
+    }
+}
+
+/// PostgreSQL's name for an unaliased aggregate call.
+fn aggregate_column_name(func: ferrosa_sql::AggFunc) -> &'static str {
+    use ferrosa_sql::AggFunc;
+    match func {
+        AggFunc::Count => "count",
+        AggFunc::Sum => "sum",
+        AggFunc::Avg => "avg",
+        AggFunc::Min => "min",
+        AggFunc::Max => "max",
+    }
+}
+
+/// PostgreSQL's name for an unaliased scalar expression inside a subquery.
+fn scalar_expr_name(expr: &ferrosa_sql::ast::ScalarExpr) -> String {
+    use ferrosa_sql::ast::ScalarExpr;
+    match expr {
+        ScalarExpr::Column(c) => c.name.clone(),
+        ScalarExpr::Subquery(inner) => inner_column_name(inner),
+        ScalarExpr::Cast { expr, ty } => match &**expr {
+            ScalarExpr::Column(c) => c.name.clone(),
+            _ => ty.name.clone(),
+        },
         _ => "?column?".to_string(),
     }
 }

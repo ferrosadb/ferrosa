@@ -1863,3 +1863,70 @@ async fn a_numeric_column_compares_with_an_integer_by_value() {
         .expect("n = 2.00");
     assert_eq!(ids(rows), vec![3]);
 }
+
+/// t_176d4426 — a scalar subquery's output column is named after the inner
+/// select's column, not `?column?`.
+///
+/// PostgreSQL names `(SELECT max(amount) FROM ro ...)` as `max`, because the
+/// subquery's output column already has that name and an unaliased expression
+/// inherits it. Ferrosa named it `?column?`, so a driver reading the record by key
+/// — which is how psql and every typed client display it — saw the wrong name.
+///
+/// RED as written: the `columns[0].name` assertion fails, and it fails on the value
+/// the caller reads back, not on a symbol this change adds.
+#[tokio::test]
+async fn a_scalar_subquery_is_named_after_the_inner_column() {
+    let fx = start().await;
+    fx.client
+        .batch_execute(
+            "CREATE TABLE ro (id integer PRIMARY KEY, customer_id integer, amount numeric)",
+        )
+        .await
+        .expect("CREATE TABLE ro");
+    fx.client
+        .batch_execute("INSERT INTO ro (id, customer_id, amount) VALUES (13, 3, 42.00)")
+        .await
+        .expect("seed ro");
+
+    let rows = fx
+        .client
+        .query(
+            "SELECT (SELECT max(amount) FROM ro o WHERE o.customer_id = 3)",
+            &[],
+        )
+        .await
+        .expect("scalar subquery");
+    let columns = rows[0].columns();
+    assert_eq!(
+        columns[0].name(),
+        "max",
+        "an unaliased scalar subquery inherits the inner select's column name"
+    );
+
+    // The value is still the aggregate's. Read through `CAST(... AS text)` so the
+    // assertion is about the number, not about tokio-postgres' numeric decoder.
+    let rows = fx
+        .client
+        .query(
+            "SELECT CAST((SELECT max(amount) FROM ro o WHERE o.customer_id = 3) AS text)",
+            &[],
+        )
+        .await
+        .expect("scalar subquery as text");
+    assert_eq!(
+        rows[0].get::<_, Option<String>>(0).as_deref(),
+        Some("42"),
+        "max(amount) is 42.00"
+    );
+
+    // An explicit alias still wins.
+    let rows = fx
+        .client
+        .query(
+            "SELECT (SELECT max(amount) FROM ro o WHERE o.customer_id = 3) AS peak",
+            &[],
+        )
+        .await
+        .expect("aliased scalar subquery");
+    assert_eq!(rows[0].columns()[0].name(), "peak");
+}
