@@ -95,18 +95,27 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   (`memtable/mem_partition.rs`) and write through its one `upsert`, so they
   cannot diverge on merge rules; the point reads (`partition_deletion`,
   `get_row`, `read_slice`) run on it under the partition's (skiplist) or
-  shard's (sharded) read lock. A `MemPartition`'s clustered rows are a
-  path-copying byte trie keyed by `ClusteringComparator::encode_sort_key`
-  (`memtable/row_trie.rs`, t_1150572d): leaves of at most 128 rows in
-  comparator order, compressed edges, so a write costs the same wherever its
-  clustering key lands (1.0-1.3 us per mid-partition insert into 200k rows,
-  21 us on the old sorted `Vec`). Point reads seek in the trie; scans take an
-  O(1) clone under the lock and build their `Partition` after releasing it,
-  which is O(rows) (FMEA ST-143). A proptest runs the trie against the
-  sorted-`Vec` merge (`merge_row_into_partition`, kept as the reference); the
-  model proof is `specs/lean4/Ferrosa/Storage/MemtableRowTrie.lean`.
+  shard's (sharded) read lock. A `MemPartition` holds its clustered rows two
+  ways. Up to `[storage] memtable_small_partition_rows` rows (default 128,
+  `0..=4096`, `FERROSA_MEMTABLE_SMALL_PARTITION_ROWS`; t_c79b0200) they are the
+  stored `Arc<Partition>`'s sorted `Vec`, merged by the sorted-`Vec` merge
+  (`merge_row_into_partition`), and a whole-partition read (`get`, `scan`,
+  `scan_sources`) hands out that `Arc` with no allocation. Past it the
+  partition converts once to a path-copying byte trie keyed by
+  `ClusteringComparator::encode_sort_key` (`memtable/row_trie.rs`,
+  t_1150572d): leaves of at most 128 rows in comparator order, compressed
+  edges, so a write costs the same wherever its clustering key lands
+  (1.0-1.5 us per mid-partition insert into 200k rows, about 21 us on the
+  sorted `Vec`). It never converts back: a memtable partition never loses a
+  row. Point reads seek in the trie; scans of a trie partition take an O(1)
+  clone under the lock and build their `Partition` after releasing it, which
+  is O(rows) (FMEA ST-143). A proptest runs both representations against the
+  sorted-`Vec` merge across the threshold; the model proof is
+  `specs/lean4/Ferrosa/Storage/MemtableRowTrie.lean`.
   `benches/memtable_wide_partition.rs` times append, overwrite and
-  mid-partition insert into one 200k-row partition on both backings.
+  mid-partition insert into one 200k-row partition, full scans and gets over
+  20k ten-row partitions, and the write that crosses the threshold, on both
+  backings.
   Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
   size accounting comes from the rows the merge touched, never a walk of the
   whole partition, so a write costs the same at any partition size
@@ -849,8 +858,9 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   compaction (`compaction_*`) knobs, the inline read budget
   (`inline_read_*`), the index ceilings (`index_buffer_max_bytes`,
   `index_mmap_max_bytes`), the index budget (`index_buffer_budget_bytes`) and
-  the mapped-index page-lock switch (`index_mmap_lock_resident`) and the
-  memtable point-index switch (`memtable_point_index`) are settable under `[storage]` in the `ferrosa` TOML
+  the mapped-index page-lock switch (`index_mmap_lock_resident`), the
+  memtable point-index switch (`memtable_point_index`) and the
+  small-partition threshold (`memtable_small_partition_rows`) are settable under `[storage]` in the `ferrosa` TOML
   (full list with env names and defaults in `PROFILE.md`). A set-but-malformed
   value is an error naming the variable: `CompactionConfig::try_from_env`,
   `runtime_tuning::validate_env` (re-exported as `validate_tunable_env`) and the

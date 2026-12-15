@@ -355,9 +355,13 @@ thread-aware.
 The in-place merge still shifted the row `Vec`'s tail when a clustering key
 landed mid-partition (t_1150572d): 21 us per insert at 200k rows. The rows are
 now a byte trie keyed by the clustering sort key (`memtable/row_trie.rs`), at
-1.0-1.3 us per insert. Remaining (t_2bc9b809): scans and flush still build a
-whole `Partition` from the trie (FMEA ST-143); streaming `(sort_key, &Row)` to
-the BTI writer and the range merger removes that copy.
+1.0-1.5 us per insert. A partition of at most `[storage]
+memtable_small_partition_rows` rows (default 128) stays a sorted `Vec` in a
+shared `Arc<Partition>`, so whole-partition reads of the narrow partitions most
+tables have share it again (t_c79b0200). Remaining (t_2bc9b809): scans and
+flush still build a whole `Partition` from a trie partition (FMEA ST-143);
+streaming `(sort_key, &Row)` to the BTI writer and the range merger removes
+that copy.
 
 Read-ahead config: `FERROSA_COMPACTION_READAHEAD_BYTES`, default 1 MiB,
 range 1..=256 MiB, rounded up to 4096 bytes. Invalid values emit ERROR and fall back;
