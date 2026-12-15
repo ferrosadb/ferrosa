@@ -783,7 +783,6 @@ fn try_bind_triple(
         }
     }
     let mut row = existing.clone();
-
     if !bind_or_check_subject(&tp.subject, s, &mut row)
         || !bind_or_check_predicate(&tp.predicate, p, &mut row)
         || !bind_or_check_object(&tp.object, o, &mut row)
@@ -812,8 +811,24 @@ fn bind_or_check_subject(
             try_insert_binding(row, var.as_str(), &binding)
         }
         TermPattern::NamedNode(n) => n.as_str() == subject,
-        // A blank node in the PATTERN is a non-selectable variable and
-        // constrains nothing; a quoted triple is rejected by the planner.
+        // A blank node in a PATTERN is a non-selectable variable, and it joins by
+        // IDENTITY: spargebra desugars `a / b` (a sequence path) into `a ?_:b`, `?_:b b`
+        // with an anonymous blank node as the intermediate. Treating it as "constrains
+        // nothing" meant the two hops never met, so a sequence path from a bound
+        // subject ignored that subject and multiplied rows (t_f893ca03). It is kept
+        // out of the projection by the planner, so it stays non-selectable.
+        TermPattern::BlankNode(node) => {
+            // The value is the triple's own term, so its KIND is the triple's: the
+            // other hop bound this join variable as a URI, and comparing a URI
+            // against a blank node never matches. Same rule the Variable arm uses.
+            let binding = if subject.starts_with("_:") {
+                Binding::blank_node(subject)
+            } else {
+                Binding::uri(subject)
+            };
+            try_insert_binding(row, &format!("_:{}", node.as_str()), &binding)
+        }
+        // A quoted triple is rejected by the planner before it gets here.
         _ => true,
     }
 }
@@ -853,7 +868,11 @@ fn bind_or_check_object(
             literal.language(),
         )
         .is_ok_and(|expected| expected == *object),
-        TermPattern::BlankNode(_) => true,
+        // Same identity join as the subject arm: a blank node in the pattern is a
+        // non-selectable variable, not a wildcard (t_f893ca03).
+        TermPattern::BlankNode(node) => {
+            try_insert_binding(row, &format!("_:{}", node.as_str()), object)
+        }
         TermPattern::Triple(_) => false,
     }
 }

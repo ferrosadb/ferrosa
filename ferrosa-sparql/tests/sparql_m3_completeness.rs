@@ -750,3 +750,47 @@ async fn filter_in_selects_the_listed_terms() {
         "IN selects only what it lists"
     );
 }
+
+// ---------------------------------------------------------------------------
+// t_f893ca03 — a sequence path from a bound subject
+// ---------------------------------------------------------------------------
+
+/// `ex:alice ex:knows/ex:knows/foaf:name ?n` walks from the BOUND subject.
+///
+/// A sequence path is `a / b`: follow `a`, then `b` from each intermediate node. The
+/// pattern has a bound start (`ex:alice`), so the walk begins there and only the
+/// reachable terminal nodes come back. Ferrosa had no `Sequence` arm at all — the
+/// path matched the catch-all and failed, and the coverage run recorded it as
+/// "many rows" — so the bound subject was never applied.
+///
+/// RED as written: the query does not yield the one reachable name.
+#[tokio::test]
+async fn a_sequence_path_walks_from_the_bound_subject() {
+    let (storage, wp, _dir) = setup();
+    let eng = engine(storage, wp);
+
+    // alice --knows--> bob --knows--> carol --name--> "Carol"
+    // and an unrelated erin --name--> "Erin", reachable from nobody.
+    eng.execute_update(
+        "INSERT DATA { \
+            <http://ex/alice> <http://ex/knows> <http://ex/bob> . \
+            <http://ex/bob>   <http://ex/knows> <http://ex/carol> . \
+            <http://ex/carol> <http://ex/name>  \"Carol\" . \
+            <http://ex/erin>  <http://ex/name>  \"Erin\" }",
+        KS,
+    )
+    .await
+    .expect("seed the knows chain");
+
+    let names = select_values(
+        &eng,
+        "SELECT ?n WHERE { <http://ex/alice> <http://ex/knows>/<http://ex/knows>/<http://ex/name> ?n }",
+        "n",
+    )
+    .await;
+    assert_eq!(
+        names,
+        vec!["Carol".to_string()],
+        "a sequence path from the bound subject reaches only what is two knows away"
+    );
+}
