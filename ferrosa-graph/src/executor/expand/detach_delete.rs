@@ -9,11 +9,11 @@
 //! `timestamp + 1` would outrank a later chunk's tombstone at `timestamp`.
 //!
 //! One statement is one batch, whatever number of vertices it matched
-//! ([`DetachBatch`], t_94d9dc03). It used to commit one batch per vertex,
+//! (`DetachBatch`, t_94d9dc03). It used to commit one batch per vertex,
 //! each built from two full passes over every edge table: a statement over
 //! `n` vertices read the edge tables `2n` times, and a failure part way left
 //! the vertices already committed deleted. Now the vertices are grouped
-//! [`TARGETS_PER_SCAN`] at a time, each group costs two passes, and nothing is
+//! `TARGETS_PER_SCAN` at a time, each group costs two passes, and nothing is
 //! written until the single commit.
 //!
 //! - **The batch is staged**, not collected: every mutation is serialized into a

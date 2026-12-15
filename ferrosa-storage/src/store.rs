@@ -3128,7 +3128,7 @@ pub fn range_scan_resumes_total() -> u64 {
 /// Whether a local range-scan producer has ever been admitted to a slot, and
 /// how long it has actually held one (t_4b7d9c72).
 ///
-/// A consumer waiting on [`Store::range_iter_projected_fragmented`] cannot tell
+/// A consumer waiting on [`TableStore::range_iter_projected_fragmented`] cannot tell
 /// two states apart from the stream alone: a producer whose walk is wedged, and
 /// a producer that is still queued for admission behind a slower scan. They
 /// differ in exactly one way — whether the producer has ever been given a slot —
