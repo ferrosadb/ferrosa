@@ -36,8 +36,12 @@ Other callers of `authenticate` still verify every login.
   `extensions`, `is_system`; `to_storage_schema` also carries the table's
   `gc_grace_seconds` into the storage schema's `extensions` — a negative value is
   not carried, so the storage layer purges nothing for that table), `ColumnMetadata` (`ColumnKind`,
-  `ClusteringOrder`, `ColumnMask` for dynamic data masking), `IndexMetadata`,
+  `ClusteringOrder`, `ColumnMask` for dynamic data masking, `char_width` for
+  PostgreSQL `char(n)`), `IndexMetadata`,
   `UserTypeMetadata`, `UserFunctionMetadata`, `UserAggregateMetadata`.
+  `ColumnMetadata` rides in Raft records as bincode, so `char_width` has two
+  binary layouts (`column::char_width_wire`): v0.41.4's, without the field, used
+  whenever it loses nothing, and the current one. JSON always carries the field.
 - **Schema registry** ([`registry.rs`](src/registry.rs), ~3.9k LoC) — the
   `Schema` type with auth-checked CRUD (`create_keyspace`, `create_table`,
   `alter_table`, `drop_*`, `create_index`, `create_role`, `create_role_hashed`,

@@ -197,11 +197,15 @@ impl std::error::Error for UnresolvedRaftTarget {}
 ///
 /// openraft's error types are large by design (dictated by the crate).
 #[allow(clippy::result_large_err)]
+///
+/// The body is in v0.41.4's column layout unless some column carries
+/// `char_width` (see `cluster_config_wire::serialize_compatible`), so a peer
+/// still on v0.41.4 reads every request that does not need the new field.
 fn encode<T: serde::Serialize>(
     value: &T,
 ) -> Result<Bytes, RPCError<u64, BasicNode, RaftError<u64>>> {
-    bincode::serialize(value)
-        .map(Bytes::from)
+    crate::config::cluster_config_wire::serialize_compatible(value)
+        .map(|(bytes, _layout)| Bytes::from(bytes))
         .map_err(|e| RPCError::Network(NetworkError::new(&*e)))
 }
 
@@ -760,3 +764,7 @@ mod tests {
         assert!(SocketAddr::from_str(addr).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "wire_compat/char_width_rpc_tests.rs"]
+mod char_width_rpc_wire_compat_tests;

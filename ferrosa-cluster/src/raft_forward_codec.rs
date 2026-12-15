@@ -225,8 +225,10 @@ pub fn encode_forwarded_command(
     if capnp_allowed && is_framed_op(&cmd.op) {
         Ok(Bytes::from(encode_frame(cmd)?))
     } else {
-        bincode::serialize(cmd)
-            .map(Bytes::from)
+        // v0.41.4's column layout unless a column carries `char_width`, so a
+        // v0.41.4 leader reads every forwarded command that does not need it.
+        crate::config::cluster_config_wire::serialize_compatible(cmd)
+            .map(|(bytes, _layout)| Bytes::from(bytes))
             .map_err(|e| ForwardFrameError::Bincode(e.to_string()))
     }
 }
@@ -270,7 +272,13 @@ pub fn decode_forwarded_command(body: &[u8]) -> Result<RaftCommand, ForwardFrame
     {
         decode_frame(body)
     } else {
-        bincode::deserialize(body).map_err(|e| ForwardFrameError::Bincode(e.to_string()))
+        // An untagged bincode body may be in any layout a peer still writes
+        // (a v0.41.4 follower's has no `char_width`).
+        crate::config::cluster_config_wire::decode_with_legacy_fallback(
+            "forwarded raft command",
+            || crate::config::cluster_config_wire::deserialize_bounded(body),
+        )
+        .map_err(|e| ForwardFrameError::Bincode(e.to_string()))
     }
 }
 
