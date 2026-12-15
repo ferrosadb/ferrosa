@@ -101,6 +101,11 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
   `ClusterMembershipForward` (`0x82`), so a forwarded schema/membership op travels
   capnp and falls back to the shipped bincode body for any peer without the bit (a
   versioned magic on the body tells the receiver which it is);
+  `CAP_RAFT_SCHEMA_CHAR_WIDTH` (1<<15) — the peer's `ForwardedRaftCommand` reader
+  reads `FwdColumnMetadata.charWidth`; a forwarded command whose columns carry a
+  `char_width` is framed only for a leader with this bit too, and sent as bincode
+  to one without it (v0.41.4/v0.41.5 readers ignore the field). Bit 6 stays
+  retired (it was `CAP_JSONB_V1`);
   `CAP_PURGED_READ` (1<<9) — the peer serves `PurgedReadRequest` (`0x4D`), a
   whole-partition full read answered without what its own compaction would drop,
   so the coordinator sends it only to a peer with the bit and the plain

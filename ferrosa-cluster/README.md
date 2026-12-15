@@ -601,7 +601,16 @@ build; the codec's own cost is its delta against `none`.
   bincode body. A body that carries the magic but does not parse is refused by name
   (`ForwardFrameError::Malformed` / `UnsupportedVersion` / `Truncated` / `BadMagic`)
   and is never retried as bincode, so a torn frame can never become a half-parsed
-  command.
+  command. `FwdColumnMetadata.charWidth` (appended, a NULL pointer reads as
+  `None`) carries `ColumnMetadata::char_width` (CL-101).
+- `raft_forward_encoding.rs` — the frame-or-bincode decision for one forwarded
+  command (`choose_encoding`). A v0.41.4/v0.41.5 leader advertises
+  `CAP_RAFT_SCHEMA_CAPNP` but its frame reader has no `charWidth` and ignores it,
+  so a command whose columns carry a width goes as a frame only to a leader that
+  also advertised `CAP_RAFT_SCHEMA_CHAR_WIDTH`; otherwise it goes as bincode, where
+  the width forces the layout v0.41.5 reads and v0.41.4 refuses by name. Plain code
+  over integers and booleans, extracted and proved in `specs/lean4-rust`
+  (`ForwardEncoding`).
 - `raft/entry_frame.rs` + `config.rs` (`cluster_config_wire`) — the binary layouts
   of replicated records (CL-100). `ColumnMetadata::char_width` did not exist up to
   v0.41.4, and bincode is positional, so every record carrying a table (log

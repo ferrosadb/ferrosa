@@ -285,14 +285,19 @@ pub async fn forward_raft_command_to_leader(
     leader_uuid: uuid::Uuid,
     cmd: RaftCommand,
 ) -> Result<()> {
-    // Cap'n Proto is chosen ONLY for a peer that advertised `CAP_RAFT_SCHEMA_CAPNP`;
-    // a peer on the previous build is sent the bincode body it already understands.
-    // The receiver tells the two apart by the frame's versioned wire magic, and an
-    // op the frame does not cover keeps the bincode body either way.
-    let capnp_allowed = peer_manager
-        .peer_capabilities(leader_uuid)
-        .await
-        .is_some_and(|caps| caps & ferrosa_net::handshake::CAP_RAFT_SCHEMA_CAPNP != 0);
+    // Cap'n Proto is chosen ONLY for a leader that can read everything the
+    // command carries: it advertised `CAP_RAFT_SCHEMA_CAPNP`, the frame covers
+    // the op, and, if a column has a `char_width`, it also advertised
+    // `CAP_RAFT_SCHEMA_CHAR_WIDTH` (v0.41.4/v0.41.5 readers ignore the width).
+    // Otherwise the bincode body, which every build reads and in which a width
+    // forces a layout v0.41.4 refuses by name. The receiver tells the two apart
+    // by the frame's versioned wire magic.
+    let encoding = crate::raft_forward_encoding::choose_encoding(
+        peer_manager.peer_capabilities(leader_uuid).await,
+        crate::raft_forward_codec::is_framed_op(&cmd.op),
+        crate::raft_forward_codec::carries_char_width(&cmd.op),
+    );
+    let capnp_allowed = encoding == crate::raft_forward_encoding::ForwardEncoding::Capnp;
     let body =
         crate::raft_forward_codec::encode_forwarded_command(&cmd, capnp_allowed).map_err(|e| {
             ClusterError::Internal(format!("forward_raft_command_to_leader serialize: {e}"))
@@ -482,6 +487,10 @@ impl RpcHandler for LazyClusterMembershipForwardHandler {
         Some(Message::ClusterMembershipForwardAck(ack_bytes))
     }
 }
+
+#[cfg(test)]
+#[path = "raft/wire_compat/char_width_capnp_tests.rs"]
+mod char_width_capnp_wire_compat_tests;
 
 #[cfg(test)]
 mod tests {
