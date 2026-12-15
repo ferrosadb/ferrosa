@@ -69,6 +69,8 @@ use ferrosa_common::schema::TableSchema;
 use ferrosa_common::Result;
 use ferrosa_sstable::types::{DeletionTime, Partition, Row};
 
+use super::mem_partition::MemPartition;
+
 use super::point_index::{Lookup, PartitionSlot, PointIndex};
 use super::Memtable;
 
@@ -112,7 +114,7 @@ fn new_partition_bytes(key: &DecoratedKey) -> usize {
     let empty_partition = super::sharded::ARC_HEADER_BYTES
         + std::mem::size_of::<Partition>()
         + key.key.retained_heap_bytes();
-    let slot = super::sharded::ARC_HEADER_BYTES + std::mem::size_of::<RwLock<Arc<Partition>>>();
+    let slot = super::sharded::ARC_HEADER_BYTES + std::mem::size_of::<RwLock<MemPartition>>();
     let node = std::mem::size_of::<DecoratedKey>()
         + std::mem::size_of::<PartitionSlot>()
         + (1 + MEAN_TOWER_LINKS) * std::mem::size_of::<usize>();
@@ -192,12 +194,7 @@ impl SkipListMemtable {
         let mut created = false;
         let entry = self.map.get_or_insert_with(key.clone(), || {
             created = true;
-            Arc::new(RwLock::new(Arc::new(Partition {
-                key: key.clone(),
-                deletion: DeletionTime::LIVE,
-                static_row: None,
-                rows: vec![],
-            })))
+            Arc::new(RwLock::new(MemPartition::new(key.clone())))
         });
         let slot = Arc::clone(entry.value());
         drop(entry);
@@ -214,6 +211,46 @@ impl SkipListMemtable {
             self.size.fetch_add(grown, Ordering::Relaxed);
         }
         slot
+    }
+
+    /// Run `read` on the partition held for `key` under its read lock, or
+    /// return `None` when the memtable holds none.
+    ///
+    /// The per-read table-tombstone probe misses without a search until a
+    /// truncate writes the reserved key here. A `put` of that key raises the
+    /// flag before inserting, so a reader that finds it clear is ordered
+    /// before that write, exactly as if its search had missed.
+    ///
+    /// A resident-only read (`read_scope`) does not wait for a writer's row
+    /// merge: it refuses with `MemtableBusy`, except off the runtime worker
+    /// (CPU hand-off pool), where it waits for the writer's single merge. It
+    /// also refuses a partition past the resident row budget before `read`
+    /// runs.
+    fn read_partition<R>(
+        &self,
+        key: &DecoratedKey,
+        read: impl FnOnce(&MemPartition) -> R,
+    ) -> Result<Option<R>> {
+        if self.is_unwritten_table_tombstone(key) {
+            return Ok(None);
+        }
+        let Some(slot) = self.slot_for_read(key) else {
+            return Ok(None);
+        };
+        if !ferrosa_common::read_scope::active() {
+            return Ok(Some(read(&slot.read())));
+        }
+        let guard = match slot.try_read() {
+            Some(guard) => guard,
+            None if ferrosa_common::read_scope::waits_for_locks() => slot.read(),
+            None => {
+                return Err(ferrosa_common::read_scope::refuse(
+                    ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
+                ))
+            }
+        };
+        ferrosa_common::read_scope::check_memtable_rows(guard.row_count())?;
+        Ok(Some(read(&guard)))
     }
 
     /// `key`'s partition handle for a read, or `None` when the memtable holds
@@ -264,13 +301,12 @@ impl Memtable for SkipListMemtable {
         // independent and contention short. This is what removes the O(N)
         // clone-per-write that made filling a partition O(N^2); see module docs.
         let mut guard = slot.write();
-        let was_empty = guard.rows.is_empty();
+        let was_empty = guard.has_no_rows();
 
-        let partition = Arc::make_mut(&mut guard);
         // The merge returns the size change of the rows it touched; re-walking
         // the whole partition before and after made every write O(N) and a
         // replay of one partition O(N^2) (t_32b6670b).
-        let delta = super::sharded::merge_row_into_partition(partition, row, schema)?;
+        let delta = guard.upsert(row, schema)?;
 
         // Record the write only after it is in the partition, so a rejected row
         // cannot make a reader believe something landed (I-1: the epoch must be
@@ -285,46 +321,33 @@ impl Memtable for SkipListMemtable {
     }
 
     fn get(&self, key: &DecoratedKey) -> Result<Option<Arc<Partition>>> {
-        // Clone the `Arc` under a brief read lock, then release it. Cheap (one
-        // atomic refcount bump) and never deep-copies the partition.
-        //
-        // The per-read table-tombstone probe misses without a search until a
-        // truncate writes the reserved key here. A `put` of that key raises the
-        // flag before inserting, so a reader that finds it clear is ordered
-        // before that write, exactly as if its search had missed.
-        if self.is_unwritten_table_tombstone(key) {
-            return Ok(None);
-        }
-        let Some(slot) = self.slot_for_read(key) else {
-            return Ok(None);
-        };
-        if ferrosa_common::read_scope::active() {
-            // A resident-only read does not wait for a writer's row merge.
-            // Off the runtime worker (CPU hand-off pool) the read waits for
-            // the writer's single row merge instead of refusing again.
-            let guard = match slot.try_read() {
-                Some(guard) => guard,
-                None if ferrosa_common::read_scope::waits_for_locks() => slot.read(),
-                None => {
-                    return Err(ferrosa_common::read_scope::refuse(
-                        ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
-                    ))
-                }
-            };
-            let partition = Arc::clone(&guard);
-            drop(guard);
-            ferrosa_common::read_scope::check_memtable_rows(partition.rows.len())?;
-            return Ok(Some(partition));
-        }
-        let partition = Arc::clone(&slot.read());
-        Ok(Some(partition))
+        // One atomic refcount bump under a brief read lock; never a deep copy.
+        self.read_partition(key, MemPartition::partition)
+    }
+
+    fn partition_deletion(&self, key: &DecoratedKey) -> Result<Option<DeletionTime>> {
+        self.read_partition(key, MemPartition::deletion)
+    }
+
+    fn get_row(&self, key: &DecoratedKey, clustering: &[u8]) -> Result<Option<Partition>> {
+        Ok(self
+            .read_partition(key, |partition| partition.get_row(clustering))?
+            .flatten())
+    }
+
+    fn read_slice(
+        &self,
+        key: &DecoratedKey,
+        slice: super::RowSlice<'_>,
+    ) -> Result<Option<Partition>> {
+        self.read_partition(key, |partition| partition.read_slice(slice))
     }
 
     fn snapshot(&self) -> Vec<Partition> {
         // SkipMap iterates in key order (DecoratedKey: token then key bytes).
         self.map
             .iter()
-            .map(|entry| (**entry.value().read()).clone())
+            .map(|entry| entry.value().read().to_partition())
             .collect()
     }
 
@@ -341,7 +364,7 @@ impl Memtable for SkipListMemtable {
                 start.is_none_or(|s| key >= s) && end.is_none_or(|e| key <= e)
             })
             .take(limit)
-            .map(|entry| (**entry.value().read()).clone())
+            .map(|entry| entry.value().read().to_partition())
             .collect()
     }
 
@@ -364,7 +387,7 @@ impl Memtable for SkipListMemtable {
                 })
                 // Hand out the stored `Arc<Partition>` (one atomic refcount
                 // bump per entry) — never deep-clone on a read-only scan.
-                .map(|entry| Arc::clone(&entry.value().read())),
+                .map(|entry| entry.value().read().partition()),
         )
     }
 
@@ -407,7 +430,7 @@ impl Memtable for SkipListMemtable {
             // concurrent writer (I-2). The lock is released when this iteration
             // step ends, so a writer waits at most one callback (I-5).
             let guard = entry.value().read();
-            if !f(&guard) {
+            if !f(guard.as_partition()) {
                 return;
             }
         }
@@ -433,38 +456,14 @@ impl Memtable for SkipListMemtable {
             if !in_range(entry.key()) {
                 continue;
             }
-            // Scope the guard so it is dropped before `f` runs.
-            //
-            // `(**guard).clone()` — a DEEP `Partition` clone, deliberately not
-            // `guard.clone()`. `entry.value()` is `RwLock<Arc<Partition>>`, so
-            // `guard.clone()` would resolve through `Deref` to `Arc::clone`: a
-            // refcount bump, not a copy. That would leave an extra strong
-            // reference alive for the duration of `f`, so a concurrent `put`
-            // would find `Arc::make_mut` with refcount > 1 and copy-on-write the
-            // whole partition — re-introducing the very regression this exists to
-            // fix, and doing it silently (an Arc clone is correct-looking and
-            // cheap, and `f(&owned)` still compiles through `Deref`).
+            // Scope the guard so it is dropped before `f` runs. The copy is an
+            // owned `Partition` (rows shared, not deep-copied): it holds no
+            // reference to the memtable's own handle, so a concurrent `put`
+            // still merges in place while `f` runs. `MemPartition` has no
+            // `Deref` to its handle, so a refcount bump cannot be taken here by
+            // accident, which is what the strong-count assertion once guarded.
             let guard = entry.value().read();
-            // Pin the shape: taking the clone must not add a reference. Compared
-            // against the count *with this guard held*, so any legitimate
-            // external holder (another reader's `get`) is included on both sides
-            // and does not produce a false positive.
-            //
-            // NOT `#[cfg(debug_assertions)]`-gated, even though the assertion is
-            // debug-only: `debug_assert_eq!` expands to
-            // `if cfg!(debug_assertions) { assert_eq!(..) }` — a *runtime* `if`
-            // — so its arguments are still name-resolved in a release build. Gating
-            // the binding away makes release compilation fail with E0425. The cost
-            // of keeping it is one relaxed atomic load per cloned partition.
-            let refs_before = std::sync::Arc::strong_count(&guard);
-            let owned = (**guard).clone();
-            debug_assert_eq!(
-                std::sync::Arc::strong_count(&guard),
-                refs_before,
-                "the cloned visit must deep-clone the partition, not bump the \
-                 memtable's Arc: the strong count rose by taking the clone, so a \
-                 concurrent write would copy-on-write instead of merging in place"
-            );
+            let owned = guard.to_partition();
             drop(guard);
             f(&owned);
         }
@@ -1006,12 +1005,7 @@ mod tests {
         let key = make_key("raced");
         mem.map.insert(
             key.clone(),
-            Arc::new(RwLock::new(Arc::new(Partition {
-                key: key.clone(),
-                deletion: DeletionTime::LIVE,
-                static_row: None,
-                rows: vec![],
-            }))),
+            Arc::new(RwLock::new(MemPartition::new(key.clone()))),
         );
         // Before the second writer: an empty, unpublished partition reads as
         // absent, as if the creator's write had not happened yet.

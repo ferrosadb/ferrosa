@@ -28,6 +28,7 @@ use ferrosa_common::schema::TableSchema;
 use ferrosa_common::Result;
 use ferrosa_sstable::types::{DeletionTime, Partition, Row};
 
+use super::mem_partition::MemPartition;
 use super::Memtable;
 
 /// Default number of shards. 64 gives good contention distribution on
@@ -67,7 +68,7 @@ pub fn configured_num_shards() -> usize {
 /// to different shards never contend.
 pub struct ShardedBTreeMemtable {
     /// The shards. Public for test visibility (e.g., `multi_shard_distribution`).
-    pub(crate) shards: Vec<RwLock<BTreeMap<DecoratedKey, Arc<Partition>>>>,
+    pub(crate) shards: Vec<RwLock<BTreeMap<DecoratedKey, MemPartition>>>,
     /// Number of shards.
     num_shards: usize,
     /// Approximate total memory usage in bytes. Updated on each put.
@@ -110,6 +111,38 @@ impl ShardedBTreeMemtable {
         Self::new(configured_num_shards())
     }
 
+    /// Run `read` on the partition held for `key` under its shard's read
+    /// lock, or return `None` when the memtable holds none.
+    ///
+    /// A resident-only read (`read_scope`) does not wait for a writer holding
+    /// the shard: it refuses with `MemtableBusy`, except off the runtime worker
+    /// (CPU hand-off pool), where it waits for the writer. It also refuses a
+    /// partition past the resident row budget before `read` runs.
+    fn read_partition<R>(
+        &self,
+        key: &DecoratedKey,
+        read: impl FnOnce(&MemPartition) -> R,
+    ) -> Result<Option<R>> {
+        let lock = &self.shards[self.shard_index(key)];
+        if !ferrosa_common::read_scope::active() {
+            return Ok(lock.read().get(key).map(read));
+        }
+        let shard = match lock.try_read() {
+            Some(shard) => shard,
+            None if ferrosa_common::read_scope::waits_for_locks() => lock.read(),
+            None => {
+                return Err(ferrosa_common::read_scope::refuse(
+                    ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
+                ))
+            }
+        };
+        let Some(partition) = shard.get(key) else {
+            return Ok(None);
+        };
+        ferrosa_common::read_scope::check_memtable_rows(partition.row_count())?;
+        Ok(Some(read(partition)))
+    }
+
     /// Determine which shard a key belongs to.
     fn shard_index(&self, key: &DecoratedKey) -> usize {
         (key.token.0 as u64 % self.num_shards as u64) as usize
@@ -146,7 +179,7 @@ impl ShardedBTreeMemtable {
             Some(e) => Bound::Included(e),
             None => Bound::Unbounded,
         };
-        shard.range((lo, hi)).next().map(|(_, arc)| Arc::clone(arc))
+        shard.range((lo, hi)).next().map(|(_, p)| p.partition())
     }
 
     /// Seek one shard's next entry strictly after `after`, bounded by `end` —
@@ -169,7 +202,7 @@ impl ShardedBTreeMemtable {
         shard
             .range((Bound::Excluded(after), hi))
             .next()
-            .map(|(_, arc)| Arc::clone(arc))
+            .map(|(_, p)| p.partition())
     }
 }
 
@@ -196,14 +229,13 @@ impl Memtable for ShardedBTreeMemtable {
         };
 
         if let Some(existing) = shard.get_mut(key) {
-            // We need to mutate the partition inside the Arc. Since we hold the
-            // write lock, no other thread can be reading/writing this shard.
-            // Use Arc::make_mut for copy-on-write if there are other Arc refs.
-            let partition = Arc::make_mut(existing);
+            // We hold the shard's write lock, so no other thread can be
+            // reading or writing this partition; the merge copies on write only
+            // if a reader still holds the partition's shared handle.
             // The merge reports the size change of the rows it touched. Walking
             // the whole partition before and after, as this did, made every
             // write O(rows-in-partition) and replay O(N^2) (t_32b6670b).
-            let delta = merge_row_into_partition(partition, row, schema)?;
+            let delta = existing.upsert(row, schema)?;
             apply_size_delta(&self.size, delta);
         } else {
             // New partition. A partition-tombstone marker (empty clustering,
@@ -213,15 +245,10 @@ impl Memtable for ShardedBTreeMemtable {
             // tombstone timestamp (see `super::is_partition_tombstone`).
             // The same merge as an existing partition, so a static-row marker
             // lands in `Partition::static_row` here too.
-            let mut partition = Partition {
-                key: key.clone(),
-                deletion: DeletionTime::LIVE,
-                static_row: None,
-                rows: Vec::with_capacity(1),
-            };
-            merge_row_into_partition(&mut partition, row, schema)?;
-            let size = estimate_partition_size(&partition) + btree_entry_bytes();
-            shard.insert(key.clone(), Arc::new(partition));
+            let mut partition = MemPartition::new(key.clone());
+            partition.upsert(row, schema)?;
+            let size = partition.heap_bytes() + btree_entry_bytes();
+            shard.insert(key.clone(), partition);
             self.count.fetch_add(1, Ordering::Relaxed);
             self.size.fetch_add(size, Ordering::Relaxed);
         }
@@ -234,29 +261,25 @@ impl Memtable for ShardedBTreeMemtable {
     }
 
     fn get(&self, key: &DecoratedKey) -> Result<Option<Arc<Partition>>> {
-        let idx = self.shard_index(key);
-        if ferrosa_common::read_scope::active() {
-            // A resident-only read does not wait for a writer holding the shard.
-            // Off the runtime worker (CPU hand-off pool) the read waits for
-            // the writer instead of refusing again.
-            let shard = match self.shards[idx].try_read() {
-                Some(shard) => shard,
-                None if ferrosa_common::read_scope::waits_for_locks() => self.shards[idx].read(),
-                None => {
-                    return Err(ferrosa_common::read_scope::refuse(
-                        ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
-                    ))
-                }
-            };
-            let partition = shard.get(key).cloned();
-            drop(shard);
-            if let Some(partition) = &partition {
-                ferrosa_common::read_scope::check_memtable_rows(partition.rows.len())?;
-            }
-            return Ok(partition);
-        }
-        let shard = self.shards[idx].read();
-        Ok(shard.get(key).cloned())
+        self.read_partition(key, MemPartition::partition)
+    }
+
+    fn partition_deletion(&self, key: &DecoratedKey) -> Result<Option<DeletionTime>> {
+        self.read_partition(key, MemPartition::deletion)
+    }
+
+    fn get_row(&self, key: &DecoratedKey, clustering: &[u8]) -> Result<Option<Partition>> {
+        Ok(self
+            .read_partition(key, |partition| partition.get_row(clustering))?
+            .flatten())
+    }
+
+    fn read_slice(
+        &self,
+        key: &DecoratedKey,
+        slice: super::RowSlice<'_>,
+    ) -> Result<Option<Partition>> {
+        self.read_partition(key, |partition| partition.read_slice(slice))
     }
 
     fn snapshot(&self) -> Vec<Partition> {
@@ -272,7 +295,7 @@ impl Memtable for ShardedBTreeMemtable {
                         let guard = shard.read();
                         guard
                             .values()
-                            .map(|arc| Partition::clone(arc))
+                            .map(MemPartition::to_partition)
                             .collect::<Vec<_>>()
                     })
                 })
@@ -309,7 +332,7 @@ impl Memtable for ShardedBTreeMemtable {
                                 start.is_none_or(|s| *key >= s) && end.is_none_or(|e| *key <= e)
                             })
                             .take(limit)
-                            .map(|(_, arc)| Partition::clone(arc))
+                            .map(|(_, p)| p.to_partition())
                             .collect::<Vec<_>>()
                     })
                 })
@@ -361,11 +384,11 @@ impl Memtable for ShardedBTreeMemtable {
             |key: &DecoratedKey| start.is_none_or(|s| key >= s) && end.is_none_or(|e| key <= e);
         for shard in &self.shards {
             let guard = shard.read();
-            for (key, arc) in guard.iter() {
+            for (key, p) in guard.iter() {
                 if in_range(key) {
                     // Borrowed: never `Arc::clone`, so a concurrent writer keeps
                     // merging in place instead of hitting `Arc::make_mut`'s COW.
-                    if !f(arc) {
+                    if !f(p.as_partition()) {
                         return;
                     }
                 }
@@ -400,7 +423,7 @@ impl Memtable for ShardedBTreeMemtable {
                 guard
                     .iter()
                     .filter(|(key, _)| in_range(key))
-                    .map(|(_, arc)| (**arc).clone())
+                    .map(|(_, p)| p.to_partition())
                     .collect()
             };
             // Guard released here; consumers run against owned clones.

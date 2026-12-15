@@ -91,6 +91,11 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   reads), `scan` (borrowed), `scan_sources` (lazy range-merge input),
   `scan_owned` (full text) and `flush_rows`. `store.rs` calls nothing else, so
   a backing can answer them from its own row structure.
+  Both backings store a memtable-internal `MemPartition` per key
+  (`memtable/mem_partition.rs`) and write through its one `upsert`, so they
+  cannot diverge on merge rules; the point reads (`partition_deletion`,
+  `get_row`, `read_slice`) run on it under the partition's (skiplist) or
+  shard's (sharded) read lock.
   `benches/memtable_wide_partition.rs` times append, overwrite and
   mid-partition insert into one 200k-row partition on both backings.
   Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
