@@ -72,8 +72,18 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   `SkipListMemtable::get` answers the per-read table-tombstone probe from a
   flag, without a skiplist search, until a truncate writes the reserved key
   into that memtable. `SkipListMemtable::put` walks the skiplist once per
-  write, new partition or existing (`get_or_insert_with`, t_29273513);
-  `benches/memtable_put.rs` measures put cost at 1, 2 and 4 writer threads.
+  write that creates a partition (`get_or_insert_with`, t_29273513). An
+  optional token-keyed hash index beside the skiplist (`memtable/point_index.rs`,
+  t_dc47a388; `[storage] memtable_point_index` / `FERROSA_MEMTABLE_POINT_INDEX`,
+  default off, read once per new memtable) answers point puts and gets on
+  existing partitions, and gets of absent keys, without a walk. Measured on
+  `benches/memtable_put.rs` (200k partitions; medians of three interleaved
+  runs at 1/2/4 threads): existing-partition writes -42/-31/-30%, hot-key
+  writes -49/-27/-11%, point-read hits -57/-54/-45%, misses -91/-82/-75%;
+  new-partition writes +19/+25/+60% and full scans +51/+43/+42% per partition
+  (one more dependent load through the shared slot), and 554 -> 611 bytes per
+  one-cell partition, all charged to `size_bytes`. `benches/memtable_put.rs` measures put, point
+  get, scan and bytes per partition at 1, 2 and 4 threads.
   Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
   size accounting comes from the rows the merge touched, never a walk of the
   whole partition, so a write costs the same at any partition size
@@ -810,7 +820,8 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   compaction (`compaction_*`) knobs, the inline read budget
   (`inline_read_*`), the index ceilings (`index_buffer_max_bytes`,
   `index_mmap_max_bytes`), the index budget (`index_buffer_budget_bytes`) and
-  the mapped-index page-lock switch (`index_mmap_lock_resident`) are settable under `[storage]` in the `ferrosa` TOML
+  the mapped-index page-lock switch (`index_mmap_lock_resident`) and the
+  memtable point-index switch (`memtable_point_index`) are settable under `[storage]` in the `ferrosa` TOML
   (full list with env names and defaults in `PROFILE.md`). A set-but-malformed
   value is an error naming the variable: `CompactionConfig::try_from_env`,
   `runtime_tuning::validate_env` (re-exported as `validate_tunable_env`) and the

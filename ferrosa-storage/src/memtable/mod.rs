@@ -7,6 +7,8 @@
 pub mod eager_index;
 pub mod index;
 pub mod mem_index;
+#[cfg(feature = "skiplist-memtable")]
+mod point_index;
 pub mod sharded;
 #[cfg(feature = "skiplist-memtable")]
 pub mod skiplist;

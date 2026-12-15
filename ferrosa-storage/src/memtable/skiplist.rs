@@ -41,6 +41,22 @@
 //!
 //! See `ferrosa-storage/tests/memtable_write_alloc_bound.rs` for the regression
 //! guard: writes to an existing partition must not allocate per write.
+//!
+//! # Point index
+//!
+//! Optionally (`with_point_index(true)`; the store follows `[storage]
+//! memtable_point_index`, default off), beside the skiplist sits a token-keyed
+//! hash index
+//! (`point_index::PointIndex`) that maps each partition to the same
+//! `PartitionSlot` the skiplist node holds. A point `put` or `get` on a
+//! partition already in the memtable looks it up there and never walks the
+//! skiplist; a `get` of a key the memtable does not hold misses there too.
+//! The skiplist stays the ordered structure: flush, scans and token-ordered
+//! iteration read only it. A `put` that finds no entry walks the skiplist,
+//! links the partition (I-H1: skiplist first), publishes it in the index, and
+//! only then merges its row (I-H2), so a point read that misses the index is
+//! ordered before every row of that partition. The invariants are spelled out
+//! in the `point_index` module.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -53,12 +69,17 @@ use ferrosa_common::schema::TableSchema;
 use ferrosa_common::Result;
 use ferrosa_sstable::types::{DeletionTime, Partition, Row};
 
+use super::point_index::{Lookup, PartitionSlot, PointIndex};
 use super::Memtable;
 
-/// Memtable using crossbeam-skiplist for the index and a per-partition
-/// `RwLock<Arc<Partition>>` for the value (in-place merge; see module docs).
+/// Memtable using crossbeam-skiplist for the ordered index, a hash index for
+/// point operations, and a per-partition `RwLock<Arc<Partition>>` for the
+/// value (in-place merge; see module docs).
 pub struct SkipListMemtable {
-    map: SkipMap<DecoratedKey, RwLock<Arc<Partition>>>,
+    map: SkipMap<DecoratedKey, PartitionSlot>,
+    /// Point lookups by token and key; `None` only in the skiplist-only
+    /// reference the tests compare against.
+    point: Option<PointIndex>,
     size: AtomicUsize,
     count: AtomicUsize,
     /// Smallest timestamp of anything accepted by `put` (`i64::MAX` when empty).
@@ -80,25 +101,38 @@ pub struct SkipListMemtable {
 
 /// Heap bytes a partition costs before it holds a row: the empty partition
 /// behind its `Arc`, the key (bytes and shared owner, charged once: the node's
-/// key and the partition's are clones sharing them), and the skip-list node,
-/// which stores the key handle, the locked pointer, the node's reference count
+/// key, the partition's and the point index's are clones sharing them), the
+/// shared slot (`Arc` header and the locked pointer), and the skip-list node,
+/// which stores the key handle, the slot pointer, the node's reference count
 /// and height, and its tower. Tower height is geometric with ratio one half,
-/// so a node carries two links on average.
+/// so a node carries two links on average. The point index's table is charged
+/// separately, by the bytes it actually grows ([`PointIndex::publish`]).
 fn new_partition_bytes(key: &DecoratedKey) -> usize {
     const MEAN_TOWER_LINKS: usize = 2;
     let empty_partition = super::sharded::ARC_HEADER_BYTES
         + std::mem::size_of::<Partition>()
         + key.key.retained_heap_bytes();
+    let slot = super::sharded::ARC_HEADER_BYTES + std::mem::size_of::<RwLock<Arc<Partition>>>();
     let node = std::mem::size_of::<DecoratedKey>()
-        + std::mem::size_of::<RwLock<Arc<Partition>>>()
+        + std::mem::size_of::<PartitionSlot>()
         + (1 + MEAN_TOWER_LINKS) * std::mem::size_of::<usize>();
-    empty_partition + node
+    empty_partition + slot + node
 }
 
 impl SkipListMemtable {
+    /// A memtable without the point index: every point operation walks the
+    /// skiplist. This is the default (`[storage] memtable_point_index`).
     pub fn new() -> Self {
+        Self::with_point_index(false)
+    }
+
+    /// A memtable with the point index on or off. The store picks this once per
+    /// memtable from `[storage] memtable_point_index`
+    /// (`FERROSA_MEMTABLE_POINT_INDEX`); a live memtable never changes mode.
+    pub fn with_point_index(enabled: bool) -> Self {
         Self {
             map: SkipMap::new(),
+            point: enabled.then(PointIndex::new),
             size: AtomicUsize::new(0),
             count: AtomicUsize::new(0),
             min_ts: AtomicI64::new(i64::MAX),
@@ -107,6 +141,12 @@ impl SkipListMemtable {
             #[cfg(test)]
             searches: AtomicUsize::new(0),
         }
+    }
+
+    /// Skiplist searches made so far (tests only).
+    #[cfg(test)]
+    pub(crate) fn skiplist_walks(&self) -> usize {
+        self.searches.load(Ordering::Relaxed)
     }
 
     /// Count one skiplist search (tests only).
@@ -125,6 +165,70 @@ impl SkipListMemtable {
         key.token == tombstone.token
             && crate::table_tombstone::is_table_tombstone_key(key)
             && !self.table_tombstone_written.load(Ordering::Acquire)
+    }
+
+    /// `key`'s partition handle, creating the partition if this memtable has
+    /// none. A partition already published in the point index costs no
+    /// skiplist walk. Otherwise one walk (`get_or_insert_with`) finds or links
+    /// the node, and the handle is published in the index before the caller
+    /// merges a row into it (I-H1, I-H2 in `point_index`). Every writer that
+    /// came through the skiplist publishes, not only the one that created the
+    /// node: a second writer can find the node before its creator has
+    /// published it, and must not return with its row unreachable by a point
+    /// read. Publishing an already-published key is a no-op (I-H3).
+    fn slot_for_write(&self, key: &DecoratedKey) -> PartitionSlot {
+        if let Some(Lookup::Hit(slot)) = self.point.as_ref().map(|p| p.lookup(key)) {
+            return slot;
+        }
+        // Take the index entry in ONE walk: `get_or_insert_with` finds the
+        // partition or links a new one at the position its search found, and
+        // resolves a concurrent first-insert race atomically (its closure runs
+        // at most once per key, and only for the winner). A separate `get`
+        // first made every write that created a partition walk twice
+        // (t_29273513). The owned key it needs is a reference-count bump: a
+        // key's bytes are shared, never copied (t_7a1e2cc3). The closure has no
+        // side effect beyond `created`, which only the winning insert sets.
+        self.note_search();
+        let mut created = false;
+        let entry = self.map.get_or_insert_with(key.clone(), || {
+            created = true;
+            Arc::new(RwLock::new(Arc::new(Partition {
+                key: key.clone(),
+                deletion: DeletionTime::LIVE,
+                static_row: None,
+                rows: vec![],
+            })))
+        });
+        let slot = Arc::clone(entry.value());
+        drop(entry);
+        let mut grown = 0;
+        if let Some(point) = &self.point {
+            grown = point.publish(key, &slot);
+        }
+        if created {
+            // A partition this call created costs its own allocation, the slot
+            // and the map node that hold it, beyond the row the merge reports.
+            grown += new_partition_bytes(key);
+        }
+        if grown > 0 {
+            self.size.fetch_add(grown, Ordering::Relaxed);
+        }
+        slot
+    }
+
+    /// `key`'s partition handle for a read, or `None` when the memtable holds
+    /// no row for it. The point index answers both a hit and an absent token
+    /// without a walk (an absent token is authoritative by I-H2); only a token
+    /// owned by a colliding key, or the skiplist-only reference, walks.
+    fn slot_for_read(&self, key: &DecoratedKey) -> Option<PartitionSlot> {
+        match self.point.as_ref().map(|p| p.lookup(key)) {
+            Some(Lookup::Hit(slot)) => Some(slot),
+            Some(Lookup::Absent) => None,
+            Some(Lookup::Collision) | None => {
+                self.note_search();
+                self.map.get(key).map(|entry| Arc::clone(entry.value()))
+            }
+        }
     }
 }
 
@@ -149,25 +253,8 @@ impl Memtable for SkipListMemtable {
         if crate::table_tombstone::is_table_tombstone_key(key) {
             self.table_tombstone_written.store(true, Ordering::Release);
         }
-        // Take the index entry in ONE walk: `get_or_insert_with` finds the
-        // partition or links a new one at the position its search found, and
-        // resolves a concurrent first-insert race atomically (its closure runs
-        // at most once per key, and only for the winner). A separate `get`
-        // first made every write that created a partition walk twice
-        // (t_29273513). The owned key it needs is a reference-count bump: a
-        // key's bytes are shared, never copied (t_7a1e2cc3). The closure has no
-        // side effect beyond `created`, which only the winning insert sets.
-        self.note_search();
-        let mut created = false;
-        let entry = self.map.get_or_insert_with(key.clone(), || {
-            created = true;
-            RwLock::new(Arc::new(Partition {
-                key: key.clone(),
-                deletion: DeletionTime::LIVE,
-                static_row: None,
-                rows: vec![],
-            }))
-        });
+        // Published in the point index before the row lands (I-H2).
+        let slot = self.slot_for_write(key);
 
         // Merge the row IN PLACE under the per-partition write lock. `Arc::make_mut`
         // reuses the partition's buffer when this memtable holds the only `Arc`
@@ -176,7 +263,7 @@ impl Memtable for SkipListMemtable {
         // partition's lock — never the map's — keeps distinct partitions
         // independent and contention short. This is what removes the O(N)
         // clone-per-write that made filling a partition O(N^2); see module docs.
-        let mut guard = entry.value().write();
+        let mut guard = slot.write();
         let was_empty = guard.rows.is_empty();
 
         let partition = Arc::make_mut(&mut guard);
@@ -191,12 +278,6 @@ impl Memtable for SkipListMemtable {
         self.write_epoch.fetch_add(1, Ordering::Release);
 
         super::sharded::apply_size_delta(&self.size, delta);
-        if created {
-            // The merge reported only the row. A partition this call created
-            // also costs its own allocation and the map node that holds it.
-            self.size
-                .fetch_add(new_partition_bytes(key), Ordering::Relaxed);
-        }
         if was_empty {
             self.count.fetch_add(1, Ordering::Relaxed);
         }
@@ -214,17 +295,16 @@ impl Memtable for SkipListMemtable {
         if self.is_unwritten_table_tombstone(key) {
             return Ok(None);
         }
-        self.note_search();
+        let Some(slot) = self.slot_for_read(key) else {
+            return Ok(None);
+        };
         if ferrosa_common::read_scope::active() {
             // A resident-only read does not wait for a writer's row merge.
-            let Some(entry) = self.map.get(key) else {
-                return Ok(None);
-            };
             // Off the runtime worker (CPU hand-off pool) the read waits for
             // the writer's single row merge instead of refusing again.
-            let guard = match entry.value().try_read() {
+            let guard = match slot.try_read() {
                 Some(guard) => guard,
-                None if ferrosa_common::read_scope::waits_for_locks() => entry.value().read(),
+                None if ferrosa_common::read_scope::waits_for_locks() => slot.read(),
                 None => {
                     return Err(ferrosa_common::read_scope::refuse(
                         ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
@@ -236,10 +316,8 @@ impl Memtable for SkipListMemtable {
             ferrosa_common::read_scope::check_memtable_rows(partition.rows.len())?;
             return Ok(Some(partition));
         }
-        Ok(self
-            .map
-            .get(key)
-            .map(|entry| Arc::clone(&entry.value().read())))
+        let partition = Arc::clone(&slot.read());
+        Ok(Some(partition))
     }
 
     fn snapshot(&self) -> Vec<Partition> {
@@ -493,6 +571,10 @@ mod tests {
     /// never there.
     #[test]
     fn the_table_tombstone_probe_does_not_search_a_memtable_without_one() {
+        // Without the point index (the default): with it, the probe's absent
+        // token would also miss without a walk, so the flag's own
+        // short-circuit is pinned where it is the only thing that avoids the
+        // search.
         let mem = SkipListMemtable::new();
         let schema = test_schema();
         for i in 0..1000 {
@@ -519,14 +601,15 @@ mod tests {
         assert_eq!(mem.searches.load(Ordering::Relaxed) - before, 1);
     }
 
-    /// t_29273513: a write walks the skiplist once, whether it lands on an
-    /// existing partition or creates one. The lab profile of 2026-12-14 put the
-    /// skiplist walk (`try_pin_loop`, `insert_internal`) at 3.3% of node CPU under
-    /// `put`; a write that created a partition paid a lookup that missed and then
-    /// a second walk to insert.
+    /// t_29273513: a write that creates a partition walks the skiplist once.
+    /// The lab profile of 2026-12-14 put the skiplist walk (`try_pin_loop`,
+    /// `insert_internal`) at 3.3% of node CPU under `put`; a write that created
+    /// a partition paid a lookup that missed and then a second walk to insert.
+    /// A write to an existing partition walks it zero times (t_dc47a388, see
+    /// `a_point_op_on_an_existing_partition_does_not_walk_the_skiplist`).
     #[test]
-    fn a_put_walks_the_skiplist_once() {
-        let mem = SkipListMemtable::new();
+    fn a_put_that_creates_a_partition_walks_the_skiplist_once() {
+        let mem = SkipListMemtable::with_point_index(true);
         let schema = test_schema();
         for i in 0..1000 {
             mem.put(
@@ -549,9 +632,10 @@ mod tests {
 
         assert_eq!(
             (created, existing),
-            (1, 1),
+            (1, 0),
             "skiplist walks per put (creating a partition, existing partition): \
-             ({created}, {existing}); each write must walk once"
+             ({created}, {existing}); a new partition walks once, an existing one \
+             is found in the point index"
         );
         // Both writes landed.
         assert_eq!(mem.partition_count(), 1001);
@@ -560,6 +644,46 @@ mod tests {
             k7.rows[0].cells[0].1.value.as_deref(),
             Some(b"w".as_slice())
         );
+    }
+
+    /// t_dc47a388: a point write or read on a partition the memtable already
+    /// holds goes through the hash index and never walks the skiplist. At 200k
+    /// partitions a write to an existing partition cost ~1 us against ~0.18 us
+    /// when hot: the difference is the cache misses down the skiplist tower.
+    #[test]
+    fn a_point_op_on_an_existing_partition_does_not_walk_the_skiplist() {
+        let mem = SkipListMemtable::with_point_index(true);
+        let schema = test_schema();
+        for i in 0..1000 {
+            mem.put(
+                &make_key(&format!("k{i}")),
+                Arc::new(make_row(0, b"v", 1)),
+                &schema,
+            )
+            .unwrap();
+        }
+
+        let before = mem.searches.load(Ordering::Relaxed);
+        mem.put(&make_key("k7"), Arc::new(make_row(0, b"w", 2)), &schema)
+            .unwrap();
+        let put_walks = mem.searches.load(Ordering::Relaxed) - before;
+
+        let before = mem.searches.load(Ordering::Relaxed);
+        let k7 = mem.get(&make_key("k7")).unwrap().expect("k7 is present");
+        let get_walks = mem.searches.load(Ordering::Relaxed) - before;
+
+        assert_eq!(
+            (put_walks, get_walks),
+            (0, 0),
+            "skiplist walks for a put and a get on an existing partition: \
+             ({put_walks}, {get_walks}); both must be answered by the hash index"
+        );
+        // The write landed and the read saw it.
+        assert_eq!(
+            k7.rows[0].cells[0].1.value.as_deref(),
+            Some(b"w".as_slice())
+        );
+        assert_eq!(mem.partition_count(), 1000);
     }
 
     /// Once a truncate writes the table tombstone, the probe finds it, in this
@@ -816,6 +940,336 @@ mod tests {
         for t in 0..num_threads {
             for k in 0..keys_per_thread {
                 assert!(mem.get(&make_key(&format!("t{t}_k{k}"))).unwrap().is_some());
+            }
+        }
+    }
+
+    /// A point read of a key the memtable does not hold is answered by the
+    /// point index (an absent token is authoritative, I-H2), not by a walk.
+    /// That is the common read: the partition's data is in SSTables.
+    #[test]
+    fn a_get_of_a_key_the_memtable_does_not_hold_does_not_walk_the_skiplist() {
+        let mem = SkipListMemtable::with_point_index(true);
+        let schema = test_schema();
+        for i in 0..1000 {
+            mem.put(
+                &make_key(&format!("k{i}")),
+                Arc::new(make_row(0, b"v", 1)),
+                &schema,
+            )
+            .unwrap();
+        }
+        let before = mem.searches.load(Ordering::Relaxed);
+        assert!(mem.get(&make_key("absent")).unwrap().is_none());
+        assert_eq!(mem.searches.load(Ordering::Relaxed) - before, 0);
+    }
+
+    /// Two keys with one token. The first owns the index entry; the second is
+    /// found through the skiplist (one walk), and both read back their own
+    /// value, in token-then-key order on a scan.
+    #[test]
+    fn keys_sharing_a_token_are_both_found() {
+        let mem = SkipListMemtable::with_point_index(true);
+        let schema = test_schema();
+        let first = key_with_token(7, "first");
+        let second = key_with_token(7, "second");
+        mem.put(&first, Arc::new(make_row(0, b"one", 1)), &schema)
+            .unwrap();
+        mem.put(&second, Arc::new(make_row(0, b"two", 1)), &schema)
+            .unwrap();
+        mem.put(&second, Arc::new(make_row(0, b"two'", 2)), &schema)
+            .unwrap();
+
+        let before = mem.searches.load(Ordering::Relaxed);
+        let a = mem.get(&first).unwrap().expect("first");
+        let first_walks = mem.searches.load(Ordering::Relaxed) - before;
+        let before = mem.searches.load(Ordering::Relaxed);
+        let b = mem.get(&second).unwrap().expect("second");
+        let second_walks = mem.searches.load(Ordering::Relaxed) - before;
+
+        assert_eq!(cell_value(&a), b"one");
+        assert_eq!(cell_value(&b), b"two'");
+        assert_eq!((first_walks, second_walks), (0, 1));
+        assert_eq!(mem.partition_count(), 2);
+        let scanned: Vec<_> = mem.range_iter(None, None).map(|p| p.key.clone()).collect();
+        assert_eq!(scanned, vec![first, second]);
+    }
+
+    /// A writer that reaches a partition another writer linked but has not
+    /// yet published must publish it before its own row lands, or a point
+    /// read after that writer returns misses its row (I-H2). The creator's
+    /// window is staged directly: the node is linked with no index entry.
+    #[test]
+    fn a_writer_that_finds_an_unpublished_partition_publishes_it() {
+        let mem = SkipListMemtable::with_point_index(true);
+        let schema = test_schema();
+        let key = make_key("raced");
+        mem.map.insert(
+            key.clone(),
+            Arc::new(RwLock::new(Arc::new(Partition {
+                key: key.clone(),
+                deletion: DeletionTime::LIVE,
+                static_row: None,
+                rows: vec![],
+            }))),
+        );
+        // Before the second writer: an empty, unpublished partition reads as
+        // absent, as if the creator's write had not happened yet.
+        assert!(mem.get(&key).unwrap().is_none());
+
+        mem.put(&key, Arc::new(make_row(0, b"landed", 1)), &schema)
+            .unwrap();
+        let read = mem
+            .get(&key)
+            .unwrap()
+            .expect("a put that returned must be visible to a point read");
+        assert_eq!(cell_value(&read), b"landed");
+        assert_one_handle(&mem, &key);
+    }
+
+    /// Writers race to create the same partitions while readers point-read
+    /// them. A key whose put has returned is always readable with that
+    /// writer's cell, and when all writers finish every key has one handle
+    /// holding every writer's cell: no partition lost, none split in two.
+    #[test]
+    fn racing_creators_and_point_reads_never_lose_or_split_a_partition() {
+        race_creators_and_point_reads(true);
+        race_creators_and_point_reads(false);
+    }
+
+    fn race_creators_and_point_reads(point_index: bool) {
+        const WRITERS: usize = 4;
+        const KEYS: usize = 2_000;
+        let mem = Arc::new(SkipListMemtable::with_point_index(point_index));
+        let schema = Arc::new(wide_schema(WRITERS));
+        let progress: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..WRITERS).map(|_| AtomicUsize::new(0)).collect());
+        let done = Arc::new(AtomicBool::new(false));
+
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let (mem, schema, progress) =
+                    (Arc::clone(&mem), Arc::clone(&schema), Arc::clone(&progress));
+                std::thread::spawn(move || {
+                    for i in 0..KEYS {
+                        let value = format!("w{w}");
+                        mem.put(
+                            &make_key(&format!("race{i}")),
+                            Arc::new(make_row(w as u16, value.as_bytes(), 1)),
+                            &schema,
+                        )
+                        .unwrap();
+                        progress[w].store(i + 1, Ordering::Release);
+                    }
+                })
+            })
+            .collect();
+        let readers: Vec<_> = (0..2)
+            .map(|r: u64| {
+                let (mem, progress, done) =
+                    (Arc::clone(&mem), Arc::clone(&progress), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let mut checked = 0usize;
+                    let mut n: u64 = r;
+                    while !done.load(Ordering::Acquire) {
+                        n = n
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        let w = (n >> 33) as usize % WRITERS;
+                        let landed = progress[w].load(Ordering::Acquire);
+                        if landed == 0 {
+                            continue;
+                        }
+                        let i = (n >> 13) as usize % landed;
+                        let partition = mem
+                            .get(&make_key(&format!("race{i}")))
+                            .unwrap()
+                            .unwrap_or_else(|| panic!("race{i} lost after writer {w} returned"));
+                        let row = &partition.rows[0];
+                        assert!(
+                            row.cells.iter().any(|(c, _)| usize::from(*c) == w),
+                            "race{i} is missing writer {w}'s cell after its put returned"
+                        );
+                        checked += 1;
+                    }
+                    checked
+                })
+            })
+            .collect();
+
+        for h in writers {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let checked: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(
+            checked > 0,
+            "the readers checked nothing; the race was not exercised"
+        );
+
+        assert_eq!(mem.partition_count(), KEYS);
+        for i in 0..KEYS {
+            let key = make_key(&format!("race{i}"));
+            let partition = mem.get(&key).unwrap().expect("every key landed");
+            assert_eq!(partition.rows[0].cells.len(), WRITERS, "race{i} split");
+            if point_index {
+                assert_one_handle(&mem, &key);
+            }
+        }
+    }
+
+    fn key_with_token(token: i64, bytes: &str) -> DecoratedKey {
+        DecoratedKey {
+            token: ferrosa_common::token::Token(token),
+            key: PartitionKey::new(bytes.as_bytes().to_vec()),
+        }
+    }
+
+    fn cell_value(partition: &Partition) -> &[u8] {
+        partition.rows[0].cells[0]
+            .1
+            .value
+            .as_deref()
+            .expect("live cell")
+    }
+
+    fn wide_schema(columns: usize) -> TableSchema {
+        let mut schema = test_schema();
+        schema.regular_columns = (0..columns)
+            .map(|c| ColumnDefinition {
+                name: format!("c{c}"),
+                type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            })
+            .collect();
+        schema
+    }
+
+    /// The point index and the skiplist hold the same handle for `key`.
+    fn assert_one_handle(mem: &SkipListMemtable, key: &DecoratedKey) {
+        let node = Arc::clone(mem.map.get(key).expect("linked").value());
+        let point = mem.point.as_ref().expect("indexed memtable");
+        match point.lookup(key) {
+            Lookup::Hit(slot) => assert!(
+                Arc::ptr_eq(&slot, &node),
+                "the point index and the skiplist hold different handles for {key:?}"
+            ),
+            Lookup::Absent | Lookup::Collision => panic!("{key:?} is not published"),
+        }
+    }
+
+    /// The proptest's persisted seed (`proptest-regressions/memtable/
+    /// skiplist.txt`), pinned as a plain case: two identical puts to one
+    /// partition read the same with the point index on and off. The seed was
+    /// recorded while a negative control published a copy of the skiplist's
+    /// handle (the second put then landed in the copy, so the scan and the
+    /// point read disagreed); the shipped code passes it.
+    #[test]
+    fn a_repeated_identical_put_reads_the_same_with_and_without_the_index() {
+        let schema = test_schema();
+        let key = make_key("same");
+        let reads: Vec<_> = [true, false]
+            .into_iter()
+            .map(|on| {
+                let mem = SkipListMemtable::with_point_index(on);
+                for _ in 0..2 {
+                    mem.put(&key, Arc::new(make_row(0, &[0], 0)), &schema)
+                        .unwrap();
+                }
+                let point = mem.get(&key).unwrap().map(|p| (*p).clone());
+                (point, mem.snapshot(), mem.partition_count())
+            })
+            .collect();
+        assert_eq!(reads[0], reads[1]);
+        assert_eq!(reads[0].1, vec![reads[0].0.clone().expect("written")]);
+    }
+
+    mod agrees_with_skiplist_only {
+        // test code: proptest's `TestCaseError` never runs on a request path, so
+        // the register-return limit (forge task t_6e068600) does not apply.
+        #![allow(clippy::result_large_err)]
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone)]
+        enum Op {
+            Put {
+                key: u8,
+                column: u16,
+                value: u8,
+                ts: i64,
+            },
+            Get {
+                key: u8,
+            },
+        }
+
+        /// Keys 0..4 share one token (collisions); the rest hash normally.
+        fn key(n: u8) -> DecoratedKey {
+            if n < 4 {
+                key_with_token(99, &format!("same-token-{n}"))
+            } else {
+                make_key(&format!("key-{n}"))
+            }
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                (0u8..12, 0u16..3, any::<u8>(), 0i64..4).prop_map(|(key, column, value, ts)| {
+                    Op::Put {
+                        key,
+                        column,
+                        value,
+                        ts,
+                    }
+                }),
+                (0u8..14).prop_map(|key| Op::Get { key }),
+            ]
+        }
+
+        fn visit(mem: &SkipListMemtable) -> Vec<Partition> {
+            let mut out = Vec::new();
+            mem.for_each_partition(None, None, &mut |p| {
+                out.push(p.clone());
+                true
+            });
+            out
+        }
+
+        proptest! {
+            /// Any interleaving of puts and gets reads the same through the
+            /// point index as through the skiplist alone, and every path a
+            /// flush or scan reads (`snapshot`, `range_iter`,
+            /// `for_each_partition`) emits identical partitions in identical
+            /// order. Column 2 is outside the two-column schema, so some puts
+            /// are rejected and must leave both memtables unchanged.
+            #[test]
+            fn point_index_agrees_with_the_skiplist_only_memtable(
+                ops in proptest::collection::vec(op(), 1..120)
+            ) {
+                let schema = wide_schema(2);
+                let indexed = SkipListMemtable::with_point_index(true);
+                let reference = SkipListMemtable::with_point_index(false);
+                for op in ops {
+                    match op {
+                        Op::Put { key: k, column, value, ts } => {
+                            let row = Arc::new(make_row(column, &[value], ts));
+                            let a = indexed.put(&key(k), Arc::clone(&row), &schema).is_ok();
+                            let b = reference.put(&key(k), row, &schema).is_ok();
+                            prop_assert_eq!(a, b);
+                        }
+                        Op::Get { key: k } => {
+                            let a = indexed.get(&key(k)).unwrap().map(|p| (*p).clone());
+                            let b = reference.get(&key(k)).unwrap().map(|p| (*p).clone());
+                            prop_assert_eq!(a, b);
+                        }
+                    }
+                }
+                prop_assert_eq!(indexed.partition_count(), reference.partition_count());
+                prop_assert_eq!(indexed.snapshot(), reference.snapshot());
+                let a: Vec<Partition> = indexed.range_iter(None, None).map(|p| (*p).clone()).collect();
+                let b: Vec<Partition> = reference.range_iter(None, None).map(|p| (*p).clone()).collect();
+                prop_assert_eq!(a, b);
+                prop_assert_eq!(visit(&indexed), visit(&reference));
             }
         }
     }
