@@ -463,6 +463,14 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "memtable_point_index",
         TunableKind::Flag,
     ),
+    // Rows a memtable partition keeps as a sorted Vec before the row trie
+    // (ferrosa-storage, t_c79b0200).
+    (
+        "FERROSA_MEMTABLE_SMALL_PARTITION_ROWS",
+        "storage",
+        "memtable_small_partition_rows",
+        TunableKind::Count,
+    ),
     // Flush and compaction (ferrosa-storage).
     (
         "FERROSA_FLUSH_THRESHOLD_BYTES",
@@ -5829,6 +5837,13 @@ mod tests {
             "true",
             "FERROSA_MEMTABLE_POINT_INDEX",
             "true",
+        ),
+        (
+            "storage",
+            "memtable_small_partition_rows",
+            "64",
+            "FERROSA_MEMTABLE_SMALL_PARTITION_ROWS",
+            "64",
         ),
         (
             "storage",

@@ -8,10 +8,27 @@
 //!
 //! A reader asks it for what it reads — the deletion, one row, a slice of
 //! rows — and gets a [`Partition`], the shared DTO the SSTable, merge and wire
-//! code use. How the rows are held is this type's business alone: a
-//! [`RowTrie`] keyed by the clustering sort key (t_1150572d), so a write costs
-//! the same wherever its clustering key lands, and a clone is O(1) (a reader
-//! takes one under the lock and builds its `Partition` after releasing it).
+//! code use. How the rows are held is this type's business alone, and it holds
+//! them one of two ways:
+//!
+//! - **Small** (at most `small_rows` clustered rows, `[storage]
+//!   memtable_small_partition_rows`, default [`DEFAULT_SMALL_PARTITION_ROWS`]):
+//!   the stored `Arc<Partition>` with its rows in a sorted `Vec`, merged by the
+//!   sorted-`Vec` merge (`merge_row_into_partition`). A whole-partition read
+//!   hands out that `Arc`: no allocation, no copy (t_c79b0200). A write that
+//!   lands while a reader holds it copies the partition, at most `small_rows`
+//!   row pointers.
+//! - **Large**: a [`RowTrie`] keyed by the clustering sort key (t_1150572d), so
+//!   a write costs the same wherever its clustering key lands. A
+//!   whole-partition read builds its `Partition` (O(rows), rows shared); a
+//!   clone is O(1), so a scan takes one under the lock and builds after
+//!   releasing it.
+//!
+//! A small partition converts to the trie once, on the write that takes it past
+//! `small_rows`. It never converts back: a memtable partition never loses a
+//! row (a delete is a tombstone row or a partition deletion), so its row count
+//! never falls below the threshold again, and a flush retires the whole
+//! memtable rather than shrinking its partitions.
 
 use std::sync::Arc;
 
@@ -21,91 +38,235 @@ use ferrosa_common::{ClusteringComparator, Result};
 use ferrosa_sstable::types::{DeletionTime, Partition, Row};
 
 use super::row_trie::RowTrie;
-use super::sharded::{merge_partition_level, row_heap_bytes, Placement};
+use super::sharded::{
+    estimate_partition_size, merge_partition_level, merge_row_into_partition, row_heap_bytes,
+    Placement,
+};
 use super::RowSlice;
+
+/// Clustered rows a partition holds as a sorted `Vec` before it converts to
+/// the row trie: the trie's leaf size, so the `Vec` it replaces is never
+/// longer than one leaf. `[storage] memtable_small_partition_rows`.
+pub const DEFAULT_SMALL_PARTITION_ROWS: usize = 128;
+
+/// The accepted `memtable_small_partition_rows` values. `0` keeps every
+/// partition in the trie; above the end a mid-partition insert into the `Vec`
+/// costs more than the trie it would have used, which is the defect t_1150572d
+/// removed. A representation bound, not a result bound: every row is kept and
+/// read either way.
+pub const SMALL_PARTITION_ROWS_RANGE: std::ops::RangeInclusive<usize> = 0..=4096;
 
 /// One partition held by a memtable. See the module docs.
 #[derive(Clone)]
 pub(crate) struct MemPartition {
+    /// The table's clustering order, which the rows are kept in.
+    order: ClusteringComparator,
+    /// Rows above which the partition is held as a trie.
+    small_rows: usize,
+    body: Body,
+}
+
+#[derive(Clone)]
+enum Body {
+    Small(Arc<Partition>),
+    Large(Box<Large>),
+}
+
+#[derive(Clone)]
+struct Large {
     key: DecoratedKey,
     deletion: DeletionTime,
     static_row: Option<Row>,
-    /// The table's clustering order, which [`Self::rows`] is keyed by.
-    order: ClusteringComparator,
     rows: RowTrie,
 }
 
 impl MemPartition {
     /// An empty partition for `key` of a table whose clustering order is
-    /// `order`.
-    pub(crate) fn new(key: DecoratedKey, order: ClusteringComparator) -> Self {
+    /// `order`, held as a sorted `Vec` up to `small_rows` clustered rows.
+    pub(crate) fn new(key: DecoratedKey, order: ClusteringComparator, small_rows: usize) -> Self {
         Self {
-            key,
-            deletion: DeletionTime::LIVE,
-            static_row: None,
             order,
-            rows: RowTrie::default(),
+            small_rows,
+            body: Body::Small(Arc::new(Partition {
+                key,
+                deletion: DeletionTime::LIVE,
+                static_row: None,
+                rows: Vec::new(),
+            })),
         }
     }
 
     /// An empty partition for `key` of `schema`'s table.
-    pub(crate) fn for_schema(key: DecoratedKey, schema: &TableSchema) -> Self {
-        Self::new(key, ClusteringComparator::for_schema(schema))
+    pub(crate) fn for_schema(key: DecoratedKey, schema: &TableSchema, small_rows: usize) -> Self {
+        Self::new(key, ClusteringComparator::for_schema(schema), small_rows)
     }
 
     /// Merge one written row: a partition tombstone into the deletion, a
     /// static-row marker into the static row, anything else into the row with
     /// its clustering key (cell-level last-write-wins, tombstone wins a tie).
-    /// The same rules as [`super::sharded::merge_row_into_partition`], the
-    /// sorted-`Vec` reference this is checked against. Returns the change in
+    /// One set of rules for both representations. Returns the change in
     /// [`Self::heap_bytes`].
     pub(crate) fn upsert(&mut self, row: Arc<Row>, schema: &TableSchema) -> Result<isize> {
-        match merge_partition_level(&mut self.deletion, &mut self.static_row, row, schema)? {
-            Placement::Absorbed(delta) => Ok(delta),
-            Placement::Clustered { row, static_delta } => {
-                Ok(static_delta + self.rows.upsert(row, &self.order, schema)?)
+        let delta = match &mut self.body {
+            Body::Small(partition) => upsert_small(partition, row, schema)?,
+            Body::Large(large) => {
+                match merge_partition_level(
+                    &mut large.deletion,
+                    &mut large.static_row,
+                    row,
+                    schema,
+                )? {
+                    Placement::Absorbed(delta) => delta,
+                    Placement::Clustered { row, static_delta } => {
+                        static_delta + large.rows.upsert(row, &self.order, schema)?
+                    }
+                }
             }
+        };
+        if self.row_count() > self.small_rows {
+            if let Body::Small(_) = self.body {
+                return Ok(delta + self.convert_to_trie(schema)?);
+            }
+        }
+        Ok(delta)
+    }
+
+    /// Move a small partition's rows into a trie: once, on the write that took
+    /// it past `small_rows`. Returns the change in [`Self::heap_bytes`]
+    /// (O(`small_rows`), paid once per partition).
+    fn convert_to_trie(&mut self, schema: &TableSchema) -> Result<isize> {
+        let Body::Small(small) = &self.body else {
+            return Ok(0);
+        };
+        let small = Arc::clone(small);
+        let before = self.heap_bytes() as isize;
+        let mut rows = RowTrie::default();
+        for row in &small.rows {
+            rows.upsert(Arc::clone(row), &self.order, schema)?;
+        }
+        debug_assert_eq!(rows.len(), small.rows.len(), "conversion kept every row");
+        self.body = Body::Large(Box::new(Large {
+            key: small.key.clone(),
+            deletion: small.deletion,
+            static_row: small.static_row.clone(),
+            rows,
+        }));
+        Ok(self.heap_bytes() as isize - before)
+    }
+
+    /// Whether the partition is held as the row trie (tests only).
+    #[cfg(test)]
+    pub(crate) fn is_trie(&self) -> bool {
+        matches!(self.body, Body::Large(_))
+    }
+
+    /// Check the representation's invariants (tests only): a small partition's
+    /// rows strictly ascend in the comparator's order and number at most
+    /// `small_rows`; a large one passes the trie's shape check.
+    #[cfg(test)]
+    pub(crate) fn check_shape(&self) -> std::result::Result<(), String> {
+        match &self.body {
+            Body::Small(p) => {
+                if p.rows.len() > self.small_rows {
+                    return Err(format!(
+                        "{} rows held small, past {}",
+                        p.rows.len(),
+                        self.small_rows
+                    ));
+                }
+                match p.rows.windows(2).position(|w| {
+                    !self
+                        .order
+                        .compare(&w[0].clustering, &w[1].clustering)
+                        .is_lt()
+                }) {
+                    Some(at) => Err(format!("small rows out of order at {at}")),
+                    None => Ok(()),
+                }
+            }
+            Body::Large(l) => l.rows.check_shape(&self.order).map_err(|e| e.to_string()),
         }
     }
 
     /// Whether the partition holds no clustered row.
     pub(crate) fn has_no_rows(&self) -> bool {
-        self.rows.len() == 0
+        self.row_count() == 0
     }
 
     /// How many clustered rows the partition holds.
     pub(crate) fn row_count(&self) -> usize {
-        self.rows.len()
+        match &self.body {
+            Body::Small(partition) => partition.rows.len(),
+            Body::Large(large) => large.rows.len(),
+        }
     }
 
     /// The partition-level deletion.
     pub(crate) fn deletion(&self) -> DeletionTime {
-        self.deletion
+        match &self.body {
+            Body::Small(partition) => partition.deletion,
+            Body::Large(large) => large.deletion,
+        }
     }
 
-    /// The whole partition, as a new shared [`Partition`]. Builds the row
-    /// list: O(rows), rows shared, not copied.
+    /// The whole partition. A small one hands out its stored `Arc` (a
+    /// reference-count bump); a large one builds the row list: O(rows), rows
+    /// shared, not copied.
     pub(crate) fn partition(&self) -> Arc<Partition> {
-        Arc::new(self.to_partition())
+        match &self.body {
+            Body::Small(partition) => Arc::clone(partition),
+            Body::Large(large) => Arc::new(large.to_partition()),
+        }
+    }
+
+    /// [`Self::partition`] for a partition the caller owns: a small one gives up
+    /// its `Arc` without another reference-count bump.
+    pub(crate) fn into_partition(self) -> Arc<Partition> {
+        match self.body {
+            Body::Small(partition) => partition,
+            Body::Large(large) => Arc::new(large.to_partition()),
+        }
+    }
+
+    /// Lend the whole partition to `read`: a small one lends what it stores, a
+    /// large one builds it first.
+    pub(crate) fn with_partition<R>(&self, read: impl FnOnce(&Partition) -> R) -> R {
+        match &self.body {
+            Body::Small(partition) => read(partition),
+            Body::Large(large) => read(&large.to_partition()),
+        }
     }
 
     /// The row whose clustering key is exactly `clustering`, with the
     /// partition's deletion and static row; `None` when that leaves nothing a
     /// read must see (no such row, a live deletion, no static row).
     pub(crate) fn get_row(&self, clustering: &[u8]) -> Result<Option<Partition>> {
+        let found = match &self.body {
+            Body::Small(partition) => partition
+                .rows
+                .binary_search_by(|row| self.order.compare(&row.clustering, clustering))
+                .ok()
+                .map(|at| &partition.rows[at]),
+            Body::Large(large) => large.rows.get(clustering, &self.order)?,
+        };
         // Byte-equal, as the reads before the trie matched: a key the
         // comparator holds equal but spelled differently is not this row.
-        let rows: Vec<Arc<Row>> = self
-            .rows
-            .get(clustering, &self.order)?
+        let rows: Vec<Arc<Row>> = found
             .filter(|row| row.clustering == clustering)
             .map(Arc::clone)
             .into_iter()
             .collect();
-        if rows.is_empty() && self.deletion.is_live() && self.static_row.is_none() {
+        if rows.is_empty() && self.deletion().is_live() && !self.has_static_row() {
             return Ok(None);
         }
         Ok(Some(self.with_rows(rows)))
+    }
+
+    fn has_static_row(&self) -> bool {
+        match &self.body {
+            Body::Small(partition) => partition.static_row.is_some(),
+            Body::Large(large) => large.static_row.is_some(),
+        }
     }
 
     /// The rows `slice` selects, with the partition's deletion and static row.
@@ -114,42 +275,99 @@ impl MemPartition {
         if slice.limit == 0 {
             return Ok(self.to_partition());
         }
-        let mut rows = Vec::with_capacity(slice.limit.min(self.rows.len()));
-        self.rows.visit(slice.after, &self.order, &mut |row| {
-            rows.push(Arc::clone(row));
-            rows.len() < slice.limit
-        })?;
+        let mut rows = Vec::with_capacity(slice.limit.min(self.row_count()));
+        match &self.body {
+            Body::Small(partition) => {
+                let from = slice.after.map_or(0, |after| {
+                    partition
+                        .rows
+                        .partition_point(|row| self.order.compare(&row.clustering, after).is_le())
+                });
+                rows.extend(partition.rows[from..].iter().take(slice.limit).cloned());
+            }
+            Body::Large(large) => large.rows.visit(slice.after, &self.order, &mut |row| {
+                rows.push(Arc::clone(row));
+                rows.len() < slice.limit
+            })?,
+        }
         Ok(self.with_rows(rows))
     }
 
     /// An owned copy of the partition. Rows are shared, not copied.
     pub(crate) fn to_partition(&self) -> Partition {
-        self.with_rows(self.rows.rows())
+        match &self.body {
+            Body::Small(partition) => {
+                self.with_rows(partition.rows.iter().map(Arc::clone).collect())
+            }
+            Body::Large(large) => large.to_partition(),
+        }
     }
 
     fn with_rows(&self, rows: Vec<Arc<Row>>) -> Partition {
+        let (key, deletion, static_row) = match &self.body {
+            Body::Small(p) => (&p.key, p.deletion, &p.static_row),
+            Body::Large(l) => (&l.key, l.deletion, &l.static_row),
+        };
         Partition {
-            key: self.key.clone(),
-            deletion: self.deletion,
-            static_row: self.static_row.clone(),
+            key: key.clone(),
+            deletion,
+            static_row: static_row.clone(),
             rows,
         }
     }
 
     /// Heap bytes the partition holds beyond its own inline struct (which the
-    /// backing that stores it charges): its key's bytes, its static row and
-    /// its row trie. Walks every row: use it for a partition being built, never
-    /// per write into an existing one.
+    /// backing that stores it charges). Small: the `Arc<Partition>` and all it
+    /// holds ([`estimate_partition_size`]). Large: the boxed key, deletion and
+    /// static row, and the row trie. Walks every row: use it for a partition
+    /// being built, never per write into an existing one.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.key.key.retained_heap_bytes()
-            + self.static_row.as_ref().map_or(0, row_heap_bytes)
-            + self.rows.heap_bytes()
+        match &self.body {
+            Body::Small(partition) => estimate_partition_size(partition),
+            Body::Large(large) => {
+                std::mem::size_of::<Large>()
+                    + large.key.key.retained_heap_bytes()
+                    + large.static_row.as_ref().map_or(0, row_heap_bytes)
+                    + large.rows.heap_bytes()
+            }
+        }
     }
+}
+
+impl Large {
+    fn to_partition(&self) -> Partition {
+        Partition {
+            key: self.key.clone(),
+            deletion: self.deletion,
+            static_row: self.static_row.clone(),
+            rows: self.rows.rows(),
+        }
+    }
+}
+
+/// Merge into a small partition with the sorted-`Vec` merge. In place when the
+/// memtable holds the only handle; when a reader still holds one, the merge
+/// copies the partition (at most `small_rows` row pointers) and the size change
+/// is the copy's size against the original's, since the memtable stops holding
+/// the original.
+fn upsert_small(
+    partition: &mut Arc<Partition>,
+    row: Arc<Row>,
+    schema: &TableSchema,
+) -> Result<isize> {
+    if let Some(owned) = Arc::get_mut(partition) {
+        return merge_row_into_partition(owned, row, schema);
+    }
+    let before = estimate_partition_size(partition) as isize;
+    let copy = Arc::make_mut(partition);
+    merge_row_into_partition(copy, row, schema)?;
+    Ok(estimate_partition_size(copy) as isize - before)
 }
 
 #[cfg(test)]
 mod tests {
-    //! `MemPartition` (row trie) against the sorted-`Vec` reference,
+    //! `MemPartition` (sorted `Vec` while small, row trie past the threshold)
+    //! against the sorted-`Vec` reference,
     //! `merge_row_into_partition` on a `Partition`: same contents after every
     //! write, same point and slice reads, size deltas that add up to the full
     //! walk, and the trie's shape invariants. The Lean model of the same claim
@@ -342,7 +560,11 @@ mod tests {
 
     /// Apply `ops` to both stores, checking contents, size and shape after
     /// every write and every read shape at the end.
-    fn check_against_reference(shape: Shape, ops: &[Op]) -> std::result::Result<(), TestCaseError> {
+    fn check_against_reference(
+        shape: Shape,
+        ops: &[Op],
+        small_rows: usize,
+    ) -> std::result::Result<(), TestCaseError> {
         let schema = schema(shape);
         let order = ClusteringComparator::for_schema(&schema);
         let mut reference = Partition {
@@ -351,7 +573,7 @@ mod tests {
             static_row: None,
             rows: Vec::new(),
         };
-        let mut trie = MemPartition::for_schema(key(), &schema);
+        let mut trie = MemPartition::for_schema(key(), &schema, small_rows);
         let mut resident = trie.heap_bytes() as isize;
         let mut snapshots: Vec<(MemPartition, Partition)> = Vec::new();
         for (i, op) in ops.iter().enumerate() {
@@ -372,10 +594,19 @@ mod tests {
                 i
             );
             prop_assert_eq!(trie.row_count(), reference.rows.len());
-            if let Err(broken) = trie.rows.check_shape(&order) {
+            if let Err(broken) = trie.check_shape() {
                 return Err(TestCaseError::fail(format!("shape after op {i}: {broken}")));
             }
-            if i % 97 == 0 {
+            // Converts once, past the threshold, and never back.
+            prop_assert_eq!(
+                trie.is_trie(),
+                trie.row_count() > small_rows,
+                "representation after op {} ({} rows, threshold {})",
+                i,
+                trie.row_count(),
+                small_rows
+            );
+            if i % 97 == 0 || trie.row_count() == small_rows {
                 snapshots.push((trie.clone(), reference.clone()));
             }
         }
@@ -435,13 +666,16 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(48))]
 
         /// Random writes over a key span from dense (mostly overwrites) to
-        /// sparse (mostly inserts), up to a few leaves' worth of rows.
+        /// sparse (mostly inserts), up to a few leaves' worth of rows, with a
+        /// small-partition threshold from "always the trie" (0) to the
+        /// default, so most cases cross it mid-run (t_c79b0200).
         #[test]
         fn trie_partition_matches_the_sorted_vec_reference(
             (shape, ops) in (shape(), prop_oneof![Just(20i32), Just(400), Just(5_000)])
-                .prop_flat_map(|(shape, span)| (Just(shape), proptest::collection::vec(op(span), 1..700)))
+                .prop_flat_map(|(shape, span)| (Just(shape), proptest::collection::vec(op(span), 1..700))),
+            small_rows in prop_oneof![Just(0usize), Just(1), Just(7), Just(DEFAULT_SMALL_PARTITION_ROWS)]
         ) {
-            check_against_reference(shape, &ops)?;
+            check_against_reference(shape, &ops, small_rows)?;
         }
     }
 
@@ -480,8 +714,10 @@ mod tests {
         ];
         for shape in shapes {
             for (name, ops) in &runs {
-                if let Err(e) = check_against_reference(shape, ops) {
-                    panic!("{shape:?} {name}: {e}");
+                for small_rows in [0, DEFAULT_SMALL_PARTITION_ROWS] {
+                    if let Err(e) = check_against_reference(shape, ops, small_rows) {
+                        panic!("{shape:?} {name}, threshold {small_rows}: {e}");
+                    }
                 }
             }
         }

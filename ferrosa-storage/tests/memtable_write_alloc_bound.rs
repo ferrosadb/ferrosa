@@ -63,7 +63,7 @@ use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::schema::{ColumnDefinition, TableSchema};
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 use ferrosa_storage::memtable::skiplist::SkipListMemtable;
-use ferrosa_storage::memtable::Memtable;
+use ferrosa_storage::memtable::{Memtable, DEFAULT_SMALL_PARTITION_ROWS};
 
 // --- allocation counter (this integration test is its own binary) ---
 //
@@ -218,21 +218,64 @@ fn memtable_writes_do_not_allocate_per_write() {
     let pk = key("pk");
     mem.put(&pk, Arc::new(row(0, b"seed", 0)), &schema).unwrap();
 
+    // A partition is a sorted `Vec` up to `DEFAULT_SMALL_PARTITION_ROWS` rows
+    // and a row trie past it, converting once on the write that crosses it
+    // (t_c79b0200). The rule holds in each regime; the crossing is measured on
+    // its own, because a one-time conversion is not a per-write cost.
     const BATCH: i32 = 64;
-    let first = measure(&mem, &pk, rows(1..=BATCH), &schema);
-    let second = measure(&mem, &pk, rows(BATCH + 1..=2 * BATCH), &schema);
-
+    const HALF: i32 = BATCH / 2;
+    let small = DEFAULT_SMALL_PARTITION_ROWS as i32;
     assert!(
-        first < BATCH as usize,
-        "the first batch of {BATCH} writes into an existing partition cost {first} \
+        BATCH < small,
+        "the small-regime batches must stay below the threshold"
+    );
+    let first = measure(&mem, &pk, rows(1..=HALF), &schema);
+    let second = measure(&mem, &pk, rows(HALF + 1..=BATCH), &schema);
+    assert!(
+        first < HALF as usize,
+        "the first batch of {HALF} writes into an existing small partition cost {first} \
          allocations; a per-write clone of the partition is the O(N) defect"
     );
     assert!(
         second <= first + 2,
-        "writing into a partition that is {BATCH} rows larger cost {second} allocations \
-         vs {first} for the first batch. The per-write cost GREW with the partition — \
-         that is the O(N) clone-per-write defect, and a full partition is O(N^2) to \
-         fill. On a live node this put 52% of commit-log replay into the allocator."
+        "writing into a small partition that is {HALF} rows larger cost {second} \
+         allocations vs {first} for the first batch. The per-write cost GREW with the \
+         partition — that is the O(N) clone-per-write defect, and a full partition is \
+         O(N^2) to fill. On a live node this put 52% of commit-log replay into the \
+         allocator."
+    );
+
+    // The crossing: fill to the threshold and one past it. The conversion
+    // builds the trie once, a bounded number of allocations for at most
+    // `small` rows (measured 14 when this was written).
+    let crossing = measure(&mem, &pk, rows(BATCH + 1..=small), &schema);
+    let crossing_rows = (small - BATCH) as usize;
+    assert!(
+        crossing <= first * crossing_rows / HALF as usize + DEFAULT_SMALL_PARTITION_ROWS / 4,
+        "converting a {small}-row partition to the trie cost {crossing} allocations \
+         for {crossing_rows} writes: more than a bounded one-time build"
+    );
+
+    // Past the threshold an append fills a trie leaf and starts a new one
+    // every `small` rows, so the batches here span whole leaves: two each.
+    let leafy = 2 * small;
+    let third = measure(&mem, &pk, rows(small + 1..=small + leafy), &schema);
+    let fourth = measure(
+        &mem,
+        &pk,
+        rows(small + leafy + 1..=small + 2 * leafy),
+        &schema,
+    );
+    assert!(
+        third < leafy as usize,
+        "a batch of {leafy} writes into a trie partition cost {third} allocations; \
+         a per-write copy of the partition is the O(N) defect"
+    );
+    assert!(
+        fourth <= third + 2,
+        "writing into a trie partition that is {leafy} rows larger cost {fourth} \
+         allocations vs {third} for the batch before. The per-write cost GREW with \
+         the partition."
     );
 
     // --- supersede (overwrite an EXISTING row): must not clone the winner ---

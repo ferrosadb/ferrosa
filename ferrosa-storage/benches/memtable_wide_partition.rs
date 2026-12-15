@@ -11,6 +11,17 @@
 //!   row of the batch, so a structure that defers ordering work to its first
 //!   reader shows the cost there.
 //!
+//!
+//! And the narrow shapes (t_c79b0200), `NARROW_PARTITIONS` partitions of
+//! `NARROW_ROWS` rows each, the key-value-like layout most tables have:
+//!
+//! - `narrow-scan`, `narrow-sources`: one full `scan` / `scan_sources`, per
+//!   partition.
+//! - `narrow-get`: one whole-partition `get`, per get.
+//! - `cross-threshold`: the write that takes a partition from 128 rows (the
+//!   default small-partition threshold) to 129, per write: where a small
+//!   partition converts to the row trie.
+//!
 //! Printed per memtable and shape: the median over `REPS` runs of wall time per
 //! op. Rows are built before the clock starts and the partition is prefilled
 //! outside it. Single-threaded: this measures the row structure, not lock
@@ -35,6 +46,12 @@ const DEFAULT_PREFILL: i32 = 200_000;
 const OPS: i32 = 20_000;
 const SPACING: i32 = 64;
 const DEFAULT_REPS: usize = 7;
+const NARROW_PARTITIONS: i32 = 20_000;
+const NARROW_ROWS: i32 = 10;
+/// The default `memtable_small_partition_rows`; the crossing write is the one
+/// after it.
+const THRESHOLD_ROWS: i32 = 128;
+const CROSSING_PARTITIONS: i32 = 2_000;
 
 fn schema() -> TableSchema {
     TableSchema {
@@ -125,6 +142,75 @@ fn run_once(make: Make, shape: Shape, prefill: i32, schema: &TableSchema) -> f64
     wall.as_nanos() as f64 / f64::from(OPS)
 }
 
+#[derive(Clone, Copy)]
+enum Narrow {
+    Scan,
+    Sources,
+    Get,
+    CrossThreshold,
+}
+
+impl Narrow {
+    fn name(self) -> &'static str {
+        match self {
+            Narrow::Scan => "narrow-scan",
+            Narrow::Sources => "narrow-sources",
+            Narrow::Get => "narrow-get",
+            Narrow::CrossThreshold => "cross-threshold",
+        }
+    }
+}
+
+fn narrow_key(p: i32) -> DecoratedKey {
+    DecoratedKey::new(PartitionKey::new(format!("narrow-{p:06}").into_bytes()))
+}
+
+/// One timed run of a narrow shape; wall nanoseconds per partition (scans),
+/// per get, or per crossing write.
+fn run_narrow(make: Make, shape: Narrow, schema: &TableSchema) -> f64 {
+    let mem = make();
+    let (partitions, rows) = match shape {
+        Narrow::CrossThreshold => (CROSSING_PARTITIONS, THRESHOLD_ROWS),
+        _ => (NARROW_PARTITIONS, NARROW_ROWS),
+    };
+    let keys: Vec<DecoratedKey> = (0..partitions).map(narrow_key).collect();
+    for key in &keys {
+        for r in 0..rows {
+            mem.put(key, row(r * SPACING, 1), schema).expect("prefill");
+        }
+    }
+    let start = Instant::now();
+    let seen: usize = match shape {
+        Narrow::Scan => {
+            let mut seen = 0;
+            mem.scan(None, None, &mut |p| {
+                seen += p.rows.len();
+                true
+            });
+            seen
+        }
+        Narrow::Sources => mem.scan_sources(None, None).map(|p| p.rows.len()).sum(),
+        Narrow::Get => keys
+            .iter()
+            .map(|k| mem.get(k).expect("get").expect("present").rows.len())
+            .sum(),
+        Narrow::CrossThreshold => {
+            let crossing: Vec<Arc<Row>> = (0..partitions)
+                .map(|_| row(THRESHOLD_ROWS * SPACING, 2))
+                .collect();
+            let start = Instant::now();
+            for (key, r) in keys.iter().zip(crossing) {
+                mem.put(key, r, schema).expect("crossing put");
+            }
+            let wall = start.elapsed();
+            return wall.as_nanos() as f64 / f64::from(partitions);
+        }
+    };
+    let wall = start.elapsed();
+    assert_eq!(seen, (partitions * rows) as usize, "every row read");
+    wall.as_nanos() as f64 / f64::from(partitions)
+}
+
 fn env_usize(name: &str, default: usize) -> usize {
     match std::env::var(name) {
         Ok(v) => v
@@ -157,6 +243,18 @@ fn main() {
                 .collect();
             walls.sort_by(f64::total_cmp);
             println!("{name:<9} {:<13} {:>7.1}", shape.name(), walls[reps / 2]);
+        }
+        for shape in [
+            Narrow::Scan,
+            Narrow::Sources,
+            Narrow::Get,
+            Narrow::CrossThreshold,
+        ] {
+            let mut walls: Vec<f64> = (0..reps)
+                .map(|_| run_narrow(make, shape, &schema))
+                .collect();
+            walls.sort_by(f64::total_cmp);
+            println!("{name:<9} {:<15} {:>7.1}", shape.name(), walls[reps / 2]);
         }
     }
 }

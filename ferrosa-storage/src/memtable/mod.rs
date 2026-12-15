@@ -8,6 +8,7 @@ pub mod eager_index;
 pub mod index;
 pub mod mem_index;
 mod mem_partition;
+pub use mem_partition::{DEFAULT_SMALL_PARTITION_ROWS, SMALL_PARTITION_ROWS_RANGE};
 #[cfg(feature = "skiplist-memtable")]
 mod point_index;
 mod row_trie;
@@ -999,11 +1000,14 @@ impl<'a> RowSlice<'a> {
 }
 
 /// The rows of `partition` that `slice` selects, with its deletion and static
-/// row. Rows are shared, not copied.
+/// row. Rows are shared, not copied: a limit of 0 (every row) takes the same
+/// path, so the partition is never cloned whole.
 fn slice_partition(partition: &Partition, slice: RowSlice<'_>) -> Partition {
-    if slice.limit == 0 {
-        return partition.clone();
-    }
+    let limit = if slice.limit == 0 {
+        usize::MAX
+    } else {
+        slice.limit
+    };
     Partition {
         key: partition.key.clone(),
         deletion: partition.deletion,
@@ -1016,7 +1020,7 @@ fn slice_partition(partition: &Partition, slice: RowSlice<'_>) -> Partition {
                     .after
                     .is_none_or(|after| slice.order.compare(&row.clustering, after).is_gt())
             })
-            .take(slice.limit)
+            .take(limit)
             .cloned()
             .collect(),
     }

@@ -1864,8 +1864,8 @@ fn new_memtable() -> Arc<dyn Memtable> {
 
 /// The memtable `new_memtable` builds under `tuning`. Every memtable the store
 /// creates (open, rotation, truncate) comes through here, so the point-index
-/// switch is read once per memtable and a live memtable never changes mode.
-#[cfg_attr(any(not(feature = "skiplist-memtable"), miri), allow(unused_variables))]
+/// switch and the small-partition threshold are read once per memtable and a
+/// live memtable never changes mode.
 fn new_memtable_with(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> Arc<dyn Memtable> {
     #[cfg(all(feature = "skiplist-memtable", not(miri)))]
     {
@@ -1873,13 +1873,17 @@ fn new_memtable_with(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> Ar
     }
     #[cfg(any(not(feature = "skiplist-memtable"), miri))]
     {
-        Arc::new(ShardedBTreeMemtable::with_default_shards())
+        Arc::new(
+            ShardedBTreeMemtable::with_default_shards()
+                .with_small_partition_rows(tuning.memtable_small_partition_rows),
+        )
     }
 }
 
 #[cfg(all(feature = "skiplist-memtable", not(miri)))]
 fn new_skiplist_memtable(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> SkipListMemtable {
     SkipListMemtable::with_point_index(tuning.memtable_point_index)
+        .with_small_partition_rows(tuning.memtable_small_partition_rows)
 }
 
 /// `[storage] memtable_point_index` reaches the memtables the store builds.
@@ -1976,6 +1980,49 @@ mod memtable_point_index_switch {
     fn a_malformed_switch_value_fails_naming_the_variable() {
         let err = tuning_with(Some("sometimes")).expect_err("a malformed value must not parse");
         assert!(err.contains(MEMTABLE_POINT_INDEX_ENV), "{err}");
+    }
+
+    /// `[storage] memtable_small_partition_rows` (t_c79b0200) reaches the
+    /// memtables the store builds: under the default a 2-row partition is
+    /// small and two gets share the stored partition; at `0` every partition
+    /// is a trie and each get builds its own. A malformed value fails naming
+    /// the variable.
+    #[test]
+    fn the_small_partition_threshold_reaches_store_memtables() {
+        use crate::runtime_tuning::MEMTABLE_SMALL_PARTITION_ROWS_ENV;
+        let with = |value: Option<&str>| {
+            let _guard = ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let saved = std::env::var_os(MEMTABLE_SMALL_PARTITION_ROWS_ENV);
+            match value {
+                Some(v) => std::env::set_var(MEMTABLE_SMALL_PARTITION_ROWS_ENV, v),
+                None => std::env::remove_var(MEMTABLE_SMALL_PARTITION_ROWS_ENV),
+            }
+            let tuning = StorageRuntimeTuning::try_from_env();
+            match saved {
+                Some(v) => std::env::set_var(MEMTABLE_SMALL_PARTITION_ROWS_ENV, v),
+                None => std::env::remove_var(MEMTABLE_SMALL_PARTITION_ROWS_ENV),
+            }
+            tuning
+        };
+        let shares = |tuning: &StorageRuntimeTuning| {
+            let mem = new_memtable_with(tuning);
+            let key = DecoratedKey::new(PartitionKey::new(b"pk".to_vec()));
+            mem.put(&key, row(1), &schema()).expect("put");
+            let first = mem.get(&key).expect("get").expect("present");
+            let second = mem.get(&key).expect("get").expect("present");
+            Arc::ptr_eq(&first, &second)
+        };
+        let default = with(None).expect("unset is the default");
+        let trie_only = with(Some("0")).expect("0 parses");
+        assert_eq!(
+            (shares(&default), shares(&trie_only)),
+            (true, false),
+            "gets share the stored partition (default, threshold 0)"
+        );
+        let err = with(Some("many")).expect_err("a malformed value must not parse");
+        assert!(err.contains(MEMTABLE_SMALL_PARTITION_ROWS_ENV), "{err}");
     }
 }
 

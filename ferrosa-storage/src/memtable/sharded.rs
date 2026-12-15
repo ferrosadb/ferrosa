@@ -84,6 +84,9 @@ pub struct ShardedBTreeMemtable {
     /// Every accepted `put`, so a reader can tell in O(1) whether anything was
     /// written since it looked (see [`Memtable::write_epoch`]).
     write_epoch: AtomicUsize,
+    /// Clustered rows a partition holds as a sorted `Vec` before it converts
+    /// to the row trie (`[storage] memtable_small_partition_rows`).
+    small_rows: usize,
 }
 
 impl ShardedBTreeMemtable {
@@ -101,7 +104,17 @@ impl ShardedBTreeMemtable {
             write_contention_count: AtomicUsize::new(0),
             min_ts: AtomicI64::new(i64::MAX),
             write_epoch: AtomicUsize::new(0),
+            small_rows: super::DEFAULT_SMALL_PARTITION_ROWS,
         }
+    }
+
+    /// This memtable with partitions held as a sorted `Vec` up to `rows`
+    /// clustered rows (`[storage] memtable_small_partition_rows`; see
+    /// `memtable::mem_partition`).
+    #[must_use]
+    pub fn with_small_partition_rows(mut self, rows: usize) -> Self {
+        self.small_rows = rows;
+        self
     }
 
     /// Create a new sharded memtable with the configured default shard
@@ -245,7 +258,7 @@ impl Memtable for ShardedBTreeMemtable {
             // tombstone timestamp (see `super::is_partition_tombstone`).
             // The same merge as an existing partition, so a static-row marker
             // lands in `Partition::static_row` here too.
-            let mut partition = MemPartition::for_schema(key.clone(), schema);
+            let mut partition = MemPartition::for_schema(key.clone(), schema, self.small_rows);
             partition.upsert(row, schema)?;
             let size = partition.heap_bytes() + btree_entry_bytes();
             shard.insert(key.clone(), partition);
@@ -389,7 +402,7 @@ impl Memtable for ShardedBTreeMemtable {
                 if in_range(key) {
                     // Borrowed: never `Arc::clone`, so a concurrent writer keeps
                     // merging in place instead of hitting `Arc::make_mut`'s COW.
-                    if !f(&p.to_partition()) {
+                    if !p.with_partition(|p| f(p)) {
                         return;
                     }
                 }
@@ -464,7 +477,6 @@ pub(crate) const ROW_SLOT_BYTES: usize = std::mem::size_of::<Arc<Row>>();
 /// Walks every row: use it for a partition being built, never per write into
 /// an existing one. The accounting is checked against a counting allocator in
 /// `tests/memtable_accounting_tracks_resident_bytes.rs`.
-#[cfg(test)]
 pub(crate) fn estimate_partition_size(partition: &Partition) -> usize {
     ARC_HEADER_BYTES
         + std::mem::size_of::<Partition>()
@@ -529,7 +541,6 @@ fn static_row_size(static_row: &Option<Row>) -> isize {
 /// partition does not hold yet is stored as the writer's own `Arc`. Only a
 /// merge into an existing row (or the static row) mutates, and then a row still
 /// shared elsewhere is copied on write.
-#[cfg(test)]
 pub(crate) fn merge_row_into_partition(
     partition: &mut Partition,
     new_row: Arc<Row>,
