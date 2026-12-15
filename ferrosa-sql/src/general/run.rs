@@ -265,8 +265,41 @@ fn scan(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Box::new(zip_longest(arrays, *ordinality).map(Ok)))
         }
+        // `generate_series(start, stop)`: the INCLUSIVE range, ascending. A stop below
+        // start is an empty series and a NULL bound is an empty series, both as in
+        // PostgreSQL (t_07aa234b). Bounded so one query cannot ask for a series that
+        // cannot be held: the row count is capped and refused by name past the cap.
+        SourceTable::GenerateSeries { start, stop } => {
+            let lo = eval(start, &env)?;
+            let hi = eval(stop, &env)?;
+            let (Value::Int(lo), Value::Int(hi)) = (lo, hi) else {
+                return Err(ExecError::eval(
+                    "42883",
+                    "function generate_series requires two integer arguments".to_string(),
+                ));
+            };
+            if hi < lo {
+                return Ok(computed(Vec::new()));
+            }
+            let count = (hi - lo + 1) as usize;
+            if count > MAX_SERIES_ROWS {
+                return Err(ExecError::eval(
+                    "54000",
+                    format!(
+                        "generate_series would produce {count} rows, above the {MAX_SERIES_ROWS}                          row limit for a set-returning function"
+                    ),
+                ));
+            }
+            Ok(computed(
+                (lo..=hi).map(|n| Row(vec![Value::Int(n)])).collect(),
+            ))
+        }
     }
 }
+
+/// The most rows one `generate_series` may produce. A set-returning function is
+/// materialised, so an unbounded request is refused by name rather than allocated.
+const MAX_SERIES_ROWS: usize = 1_000_000;
 
 /// An `UNNEST` argument's elements; a NULL array has none (PostgreSQL).
 fn unnest_items(v: Value) -> Result<Vec<Value>, ExecError> {

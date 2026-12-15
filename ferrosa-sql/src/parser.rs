@@ -1608,7 +1608,11 @@ impl Parser {
         let values = matches!(self.peek(), Some(Tok::LParen)) && self.peek_word_at(1, "VALUES");
         let unnest =
             self.peek_word("UNNEST") && matches!(self.toks.get(self.pos + 1), Some(Tok::LParen));
-        if !values && !unnest {
+        // `generate_series(start, stop)` is a set-returning function in FROM, like
+        // UNNEST: one row per integer in the inclusive range (t_07aa234b).
+        let series = self.peek_word("GENERATE_SERIES")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::LParen));
+        if !values && !unnest && !series {
             return self.parse_table_ref();
         }
         let source = if values {
@@ -1618,6 +1622,18 @@ impl Parser {
             self.expect(&Tok::RParen, ")")?;
             RowSource::Values {
                 rows,
+                columns: Vec::new(),
+            }
+        } else if series {
+            self.next(); // generate_series
+            self.expect(&Tok::LParen, "(")?;
+            let start = Box::new(self.parse_scalar_expr()?);
+            self.expect(&Tok::Comma, ",")?;
+            let stop = Box::new(self.parse_scalar_expr()?);
+            self.expect(&Tok::RParen, ")")?;
+            RowSource::GenerateSeries {
+                start,
+                stop,
                 columns: Vec::new(),
             }
         } else {
@@ -1642,10 +1658,21 @@ impl Parser {
                 columns: Vec::new(),
             }
         };
-        if matches!(self.peek(), Some(Tok::As)) {
+        let explicit_as = matches!(self.peek(), Some(Tok::As));
+        if explicit_as {
             self.next();
         }
-        let alias = self.ident()?;
+        // An alias is optional on a row source in PostgreSQL: `FROM generate_series(1,3)`
+        // names the column after the function. Only an explicit `AS` forces a name.
+        let alias = if !explicit_as && !matches!(self.peek(), Some(Tok::Ident(_))) {
+            match &source {
+                RowSource::GenerateSeries { .. } => "generate_series".to_string(),
+                RowSource::Unnest { .. } => "unnest".to_string(),
+                RowSource::Values { .. } => "values".to_string(),
+            }
+        } else {
+            self.ident()?
+        };
         let names = if matches!(self.peek(), Some(Tok::LParen)) {
             self.parse_paren_ident_list()?
         } else {
@@ -1661,6 +1688,11 @@ impl Parser {
             } => RowSource::Unnest {
                 args,
                 ordinality,
+                columns: names,
+            },
+            RowSource::GenerateSeries { start, stop, .. } => RowSource::GenerateSeries {
+                start,
+                stop,
                 columns: names,
             },
         };

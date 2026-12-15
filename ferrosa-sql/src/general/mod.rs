@@ -100,6 +100,12 @@ enum SourceTable {
         args: Vec<CExpr>,
         ordinality: bool,
     },
+    /// `generate_series(start, stop)` in FROM: one row per integer in the inclusive
+    /// range, ascending (t_07aa234b).
+    GenerateSeries {
+        start: CExpr,
+        stop: CExpr,
+    },
 }
 
 impl std::fmt::Debug for SourceTable {
@@ -114,6 +120,7 @@ impl std::fmt::Debug for SourceTable {
                 .field("args", &args.len())
                 .field("ordinality", ordinality)
                 .finish(),
+            SourceTable::GenerateSeries { .. } => f.write_str("GenerateSeries"),
         }
     }
 }
@@ -554,6 +561,7 @@ impl Compiler<'_> {
                 all
             }
             RowSource::Unnest { args, .. } => args.iter().collect(),
+            RowSource::GenerateSeries { start, stop, .. } => vec![start.as_ref(), stop.as_ref()],
         };
         if exprs.iter().any(|e| has_subquery(e)) {
             return Err(ExecError::Unsupported(format!(
@@ -589,6 +597,33 @@ impl Compiler<'_> {
                     .collect();
                 let schema = item_schema(name, columns, &tys, |i| format!("column{}", i + 1))?;
                 Ok((SourceTable::Values(compiled), schema))
+            }
+            RowSource::GenerateSeries {
+                start,
+                stop,
+                columns,
+            } => {
+                // Two integer expressions, one output column. The series is generated
+                // when the source is scanned (see run.rs), because the bounds are
+                // evaluated against the enclosing row.
+                let (c_start, ty_start) = compile(start, "generate_series")?;
+                let (c_stop, ty_stop) = compile(stop, "generate_series")?;
+                for t in [ty_start, ty_stop].into_iter().flatten() {
+                    if !matches!(t, ColumnType::Int | ColumnType::BigInt) {
+                        return Err(ExecError::eval(
+                            "42883",
+                            format!("function generate_series has no variant taking {t:?}"),
+                        ));
+                    }
+                }
+                let schema = item_schema(name, columns, &[ColumnType::Int], |_| name.to_string())?;
+                Ok((
+                    SourceTable::GenerateSeries {
+                        start: c_start,
+                        stop: c_stop,
+                    },
+                    schema,
+                ))
             }
             RowSource::Unnest {
                 args,
