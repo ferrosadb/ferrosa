@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex};
 use ferrosa_common::cell::CellValue;
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::read_scope::ReadRefusal;
-use ferrosa_common::schema::{ColumnDefinition, TableSchema};
+use ferrosa_common::schema::{ColumnDefinition, TableSchema, SSTABLE_FORMAT_EXTENSION};
 use ferrosa_common::Token;
+use ferrosa_sstable::fnf::SstableFormat;
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 use ferrosa_storage::engine::{InlineRead, PointRead};
 use ferrosa_storage::{StorageEngine, StorageEngineConfig, TableId};
@@ -58,6 +59,16 @@ fn key(n: u32) -> DecoratedKey {
 }
 
 fn engine(dir: &std::path::Path) -> StorageEngine {
+    engine_writing(dir, SstableFormat::Bti)
+}
+
+/// An engine whose table names its data file format, so the test does not
+/// depend on the node default or the cluster's fnf gate.
+fn engine_writing(dir: &std::path::Path, format: SstableFormat) -> StorageEngine {
+    let name = match format {
+        SstableFormat::Bti => "bti",
+        SstableFormat::Fnf => "fnf",
+    };
     let engine = StorageEngine::new(StorageEngineConfig::test_config(dir), None).expect("engine");
     engine
         .register_table(TableSchema {
@@ -70,7 +81,9 @@ fn engine(dir: &std::path::Path) -> StorageEngine {
                 name: "val".to_string(),
                 type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
             }],
-            extensions: Default::default(),
+            extensions: [(SSTABLE_FORMAT_EXTENSION.to_string(), name.to_string())]
+                .into_iter()
+                .collect(),
         })
         .expect("register table");
     engine
@@ -201,10 +214,48 @@ fn every_index_mapped_refusal_names_its_cause() {
 /// count of refusals, not on a missing symbol.
 #[test]
 fn the_first_reads_of_a_just_flushed_sstable_run_inline() {
+    first_reads_of_a_just_flushed_sstable_run_inline(SstableFormat::Bti);
+}
+
+/// The same for a table written as fnf. fnf changes only Data.db; the
+/// partition and row indexes are the same mapped files, so publishing locks
+/// them the same way.
+///
+/// RED with the flush's lock-ahead removed (store.rs at b958ce2e2^): every
+/// read is handed off `index_mapped`, as for BTI.
+#[test]
+fn the_first_reads_of_a_just_flushed_fnf_sstable_run_inline() {
+    first_reads_of_a_just_flushed_sstable_run_inline(SstableFormat::Fnf);
+}
+
+/// The format of every Data.db under `dir`, sniffed from its first bytes.
+fn data_file_formats(dir: &std::path::Path) -> Vec<SstableFormat> {
+    let mut formats = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("read dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.to_string_lossy().ends_with("Data.db") {
+                let bytes = std::fs::read(&path).expect("read Data.db");
+                formats.push(ferrosa_sstable::fnf::sniff_format(&bytes));
+            }
+        }
+    }
+    formats
+}
+
+fn first_reads_of_a_just_flushed_sstable_run_inline(format: SstableFormat) {
     let _serial = setup();
     let dir = tempfile::tempdir().unwrap();
-    let engine = engine(dir.path());
+    let engine = engine_writing(dir.path(), format);
     write_and_flush(&engine);
+    let formats = data_file_formats(dir.path());
+    assert!(
+        !formats.is_empty() && formats.iter().all(|f| *f == format),
+        "the flush must write {format:?} data files; found {formats:?}"
+    );
 
     let mut handed_off = std::collections::BTreeMap::<&str, u32>::new();
     let mut inline = Vec::new();
