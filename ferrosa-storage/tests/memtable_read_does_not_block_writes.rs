@@ -479,3 +479,79 @@ fn write_epoch_advances_only_on_accepted_writes() {
          real late write (I-1)"
     );
 }
+
+/// Rows in a small partition: well below the default small-partition
+/// threshold (`[storage] memtable_small_partition_rows`, 128).
+const SMALL_ROWS: i32 = 10;
+
+/// A memtable holding `k` as a small partition, among a few others.
+fn small_partitions(mem: &dyn Memtable, k: &DecoratedKey, s: &TableSchema) {
+    for name in ["before", "after", "other"] {
+        mem.put(&key(name), Arc::new(row(0, b"v", 1)), s)
+            .expect("put");
+    }
+    for ck in 0..SMALL_ROWS {
+        mem.put(k, Arc::new(row(ck, b"small", i64::from(ck))), s)
+            .expect("put");
+    }
+}
+
+/// t_c79b0200: a whole-partition read of a small partition hands out the
+/// stored partition, never a newly built one. Building one per read made a
+/// scan over many narrow partitions 5-70x slower than the sorted-`Vec`
+/// memtable. Every handle is held alive across the comparison, so equal
+/// addresses mean one allocation, not a freed one reused.
+fn assert_small_reads_share_the_stored_partition(name: &str, mem: &dyn Memtable) {
+    let s = schema();
+    let k = key("small");
+    small_partitions(mem, &k, &s);
+
+    let first = mem.get(&k).unwrap().expect("partition present");
+    let second = mem.get(&k).unwrap().expect("partition present");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "{name}: two gets of a small partition built two partitions"
+    );
+    assert!(
+        Arc::strong_count(&first) >= 3,
+        "{name}: the memtable and both gets must share one partition; count {}",
+        Arc::strong_count(&first)
+    );
+
+    let mut lent = None;
+    mem.scan(None, None, &mut |p: &Partition| {
+        if p.key == k {
+            lent = Some(std::ptr::from_ref(p));
+        }
+        true
+    });
+    assert_eq!(
+        lent,
+        Some(Arc::as_ptr(&first)),
+        "{name}: scan lent a newly built partition, not the stored one"
+    );
+
+    let sources: Vec<Arc<Partition>> = mem.scan_sources(None, None).collect();
+    let source = sources
+        .iter()
+        .find(|p| p.key == k)
+        .expect("scan_sources yields the partition");
+    assert!(
+        Arc::ptr_eq(source, &first),
+        "{name}: scan_sources built a new partition, not the stored one"
+    );
+    assert_eq!(first.rows.len(), SMALL_ROWS as usize, "{name}: every row");
+}
+
+#[test]
+fn small_partition_reads_share_the_stored_partition_skiplist() {
+    assert_small_reads_share_the_stored_partition("skiplist", &SkipListMemtable::new());
+}
+
+#[test]
+fn small_partition_reads_share_the_stored_partition_sharded() {
+    assert_small_reads_share_the_stored_partition(
+        "sharded",
+        &ferrosa_storage::memtable::sharded::ShardedBTreeMemtable::new(4),
+    );
+}
