@@ -26,10 +26,13 @@ Sourced from in-code deferral notes (`data.rs`, `writer.rs`), the FMEA gaps
 - **Complex-column support (FMEA ST-3).** Implement collections / UDT / tuple /
   frozen cell encode+decode in the Data.db codec, or surface unsupported complex
   columns as an explicit error to any consuming crate that needs them.
-- **Point lookup of row-indexed Cassandra partitions (forge t_de515fd2).**
-  `get_partition` misses or errors on real Cassandra 5.0 BTI partitions large
-  enough to carry a `Rows.db` row index, for every codec; a full scan reads
-  them correctly. Red first against `tests/fixtures/cassandra_snappy`.
+- **Walk Cassandra's row-index trie for clustering seeks.** Point reads of
+  row-indexed Cassandra partitions landed 2026-12-15 (t_de515fd2:
+  `RowIndexFormat::Cassandra`). `get_clustering_row` and
+  `get_partition_limited_rows_from` still scan a Cassandra partition from its
+  start: its trie maps block separators to blocks (payload: block offset plus
+  an optional open-marker deletion flag), so seeking needs a floor lookup and
+  that payload decoder, not ferrosa's exact row lookup (forge t_e6e98962).
 - **Prove Cassandra reads ferrosa's Snappy / Deflate files.** Both codecs are
   read and written as of 2026-12-15, checked against independent decoders.
   Loading a ferrosa-written Snappy and Deflate SSTable into Cassandra 5.0

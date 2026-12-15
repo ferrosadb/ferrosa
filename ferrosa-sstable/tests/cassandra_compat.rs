@@ -1119,13 +1119,20 @@ fn compressed_fixture_value(pk: &str, ck: i32) -> String {
     )
 }
 
-/// Open a fixture a real Cassandra 5.0 wrote with `compressor` and assert
-/// every row reads back, in order, with the exact value that was inserted.
-///
-/// Reads by full scan, not `get_partition`: point lookups of partitions that
-/// carry a `Rows.db` row index fail for every codec, uncompressed included
-/// (forge t_de515fd2). Scanning keeps this test about the codec.
-fn assert_real_cassandra_compressed_fixture(fixture: &str, compressor: &str) {
+/// The three real Cassandra 5.0 fixtures holding the same rows, with the
+/// codec each one's CompressionInfo.db names.
+const REAL_CASSANDRA_FIXTURES: [(&str, &str); 3] = [
+    ("cassandra_snappy", "SnappyCompressor"),
+    ("cassandra_deflate", "DeflateCompressor"),
+    ("cassandra_lz4_compacted", "LZ4Compressor"),
+];
+
+/// Partition keys of the real Cassandra fixtures, in Murmur3 token order.
+const REAL_CASSANDRA_KEYS: [&str; 5] = ["echo", "delta", "alpha", "charlie", "bravo"];
+
+/// Open a fixture a real Cassandra 5.0 wrote with `compressor`, checking the
+/// fixture really carries that codec.
+fn open_real_cassandra_fixture(fixture: &str, compressor: &str) -> SSTableReader<Vec<u8>> {
     let dir = fixture_dir(fixture).unwrap_or_else(|| {
         panic!("fixture {fixture} is committed; see cassandra_snappy/README.md")
     });
@@ -1146,6 +1153,112 @@ fn assert_real_cassandra_compressed_fixture(fixture: &str, compressor: &str) {
     })
     .unwrap_or_else(|e| panic!("{fixture}: open failed: {e}"));
     assert_eq!(reader.key_count(), 5, "{fixture}: partition count");
+    reader
+}
+
+/// Assert `partition` is `pk` holding exactly the fixture rows `cks`, in order.
+fn assert_fixture_rows(
+    fixture: &str,
+    pk: &str,
+    partition: &ferrosa_sstable::types::Partition,
+    cks: std::ops::Range<i32>,
+) {
+    assert_eq!(
+        partition.key.key.as_bytes(),
+        pk.as_bytes(),
+        "{fixture}: partition key"
+    );
+    let expected: Vec<String> = cks.map(|ck| compressed_fixture_value(pk, ck)).collect();
+    let got: Vec<String> = partition
+        .rows
+        .iter()
+        .map(|row| {
+            let values: Vec<&[u8]> = row
+                .cells
+                .iter()
+                .filter_map(|(_, cell)| cell.value.as_deref())
+                .collect();
+            assert_eq!(values.len(), 1, "{fixture}: one value per row in {pk}");
+            String::from_utf8(values[0].to_vec()).expect("text value")
+        })
+        .collect();
+    assert_eq!(got, expected, "{fixture}: rows of {pk}");
+}
+
+/// Every partition of every real Cassandra fixture carries a `Rows.db` row
+/// index (each is ~20 KiB, over Cassandra's 16 KiB `column_index_size`), so
+/// its Partitions.db payload is a Rows.db position, not a Data.db one.
+/// RED before this change (forge t_de515fd2): `get_partition` read Cassandra's
+/// Rows.db entry with ferrosa's fixed-width layout, took vint bytes as an
+/// `i64` Data.db position, and returned `Ok(None)` for echo, delta, alpha and
+/// charlie and `UnexpectedEof` ("wanted 37 bytes, got 11") for bravo, the last
+/// entry in the file, for every codec.
+#[test]
+fn point_read_real_cassandra_row_indexed_partitions() {
+    for (fixture, compressor) in REAL_CASSANDRA_FIXTURES {
+        let reader = open_real_cassandra_fixture(fixture, compressor);
+        for pk in REAL_CASSANDRA_KEYS {
+            let dk = DecoratedKey::new(PartitionKey::from(pk.as_bytes()));
+            let partition = reader
+                .get_partition(&dk)
+                .unwrap_or_else(|e| panic!("{fixture}: get_partition({pk}) failed: {e}"))
+                .unwrap_or_else(|| panic!("{fixture}: get_partition({pk}) found nothing"));
+            assert_fixture_rows(fixture, pk, &partition, 0..200);
+        }
+    }
+}
+
+/// Clustering-bounded point reads (a `LIMIT`, a page resumed after ck 150 or
+/// 190, one clustered row) resolve the partition through the same Rows.db
+/// entry. RED before this change for the same reason as
+/// `point_read_real_cassandra_row_indexed_partitions`.
+#[test]
+fn bounded_point_reads_of_real_cassandra_row_indexed_partitions() {
+    for (fixture, compressor) in REAL_CASSANDRA_FIXTURES {
+        let reader = open_real_cassandra_fixture(fixture, compressor);
+        for pk in REAL_CASSANDRA_KEYS {
+            let dk = DecoratedKey::new(PartitionKey::from(pk.as_bytes()));
+            let read = |what: &str, result: ferrosa_common::Result<Option<_>>| {
+                result
+                    .unwrap_or_else(|e| panic!("{fixture}: {what} of {pk} failed: {e}"))
+                    .unwrap_or_else(|| panic!("{fixture}: {what} of {pk} found nothing"))
+            };
+
+            let first = read("limit 10", reader.get_partition_limited_rows(&dk, 10));
+            assert_fixture_rows(fixture, pk, &first, 0..10);
+
+            let page = read(
+                "page after 150",
+                reader.get_partition_limited_rows_from(&dk, &150_i32.to_be_bytes(), 20),
+            );
+            assert_fixture_rows(fixture, pk, &page, 151..171);
+
+            let tail = read(
+                "page after 190",
+                reader.get_partition_limited_rows_from(&dk, &190_i32.to_be_bytes(), 50),
+            );
+            assert_fixture_rows(fixture, pk, &tail, 191..200);
+
+            let row = read(
+                "row 150",
+                reader.get_clustering_row(&dk, &150_i32.to_be_bytes()),
+            );
+            assert_fixture_rows(fixture, pk, &row, 150..151);
+
+            let absent = reader
+                .get_clustering_row(&dk, &500_i32.to_be_bytes())
+                .unwrap_or_else(|e| panic!("{fixture}: row 500 of {pk} failed: {e}"));
+            assert!(absent.is_none(), "{fixture}: {pk} has no row 500");
+        }
+    }
+}
+
+/// Open a fixture a real Cassandra 5.0 wrote with `compressor` and assert
+/// every row reads back, in order, with the exact value that was inserted,
+/// by full scan. Point reads of the same fixtures are covered by
+/// `point_read_real_cassandra_row_indexed_partitions`.
+fn assert_real_cassandra_compressed_fixture(fixture: &str, compressor: &str) {
+    let reader = open_real_cassandra_fixture(fixture, compressor);
 
     let mut scan = reader
         .partitions_iter()
