@@ -117,3 +117,8 @@ bind = "127.0.0.1:8815"
 # tls_cert = "/etc/ferrosa/tls/server.crt"
 # tls_key = "/etc/ferrosa/tls/server.key"
 # require_tls = false
+
+[accord]
+# Report (WARN once per episode, INFO on recovery) a dependency registration whose
+# cycle search examines more than this many edges. A reporting bound, never a cap.
+# wait_search_warn_edges = 100000

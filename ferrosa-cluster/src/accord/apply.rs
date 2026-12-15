@@ -31,7 +31,7 @@ use ferrosa_storage::write_set_spill::WriteSetSpill;
 use ferrosa_storage::{Mutation, StorageEngine};
 use parking_lot::Mutex;
 
-use crate::accord::dep_wait::DepWaitGraph;
+use crate::accord::dep_wait::{DepWaitGraph, SlowSearchEdge, SlowSearchReporter};
 
 // ---------------------------------------------------------------------------
 // Parked-apply reclamation tunables
@@ -1567,6 +1567,10 @@ pub struct DepWaitApplier {
     /// [`WriteSetSpill::should_stage`]'s floor), read once here; never a cap —
     /// a larger write-set is staged, not refused.
     park_spill_floor_bytes: u64,
+    /// Edge-reports dependency registrations whose cycle search exceeds the
+    /// configured bound (`FERROSA_ACCORD_WAIT_SEARCH_WARN_EDGES`), so a stuck
+    /// apply thread names itself in the log (t_41fc23b5).
+    slow_search: Mutex<SlowSearchReporter>,
 }
 
 impl DepWaitApplier {
@@ -1583,7 +1587,18 @@ impl DepWaitApplier {
                     .ok()
                     .as_deref(),
             ),
+            slow_search: Mutex::new(SlowSearchReporter::new(
+                crate::accord::dep_wait::wait_search_warn_edges_or_panic(),
+            )),
         }
+    }
+
+    /// Override the slow-registration reporting bound (edges examined). The
+    /// externalized tunable is `FERROSA_ACCORD_WAIT_SEARCH_WARN_EDGES`; this
+    /// builder exists so the edge reporting is testable without process env.
+    pub fn with_wait_search_warn_edges(mut self, edges: u64) -> Self {
+        self.slow_search = Mutex::new(SlowSearchReporter::new(edges));
+        self
     }
 
     /// Override the payload-bytes floor at or above which a parked write-set is
@@ -1788,37 +1803,85 @@ impl DepWaitApplier {
     }
 
     /// Register this transaction's waits on every dependency that has not applied on
-    /// this replica yet.
+    /// this replica yet, as ONE graph step with ONE cycle search.
     ///
-    /// Returns `true` when at least one dependency is unresolved, so the caller must
-    /// PARK the write-set rather than apply it. A cycle among parked transactions is
-    /// never silently dropped: the edge is not recorded, so carrying on would let this
-    /// transaction apply ahead of (or park forever behind) a dependency. The state
-    /// machine waives dependencies that execute after the waiter, so a cycle here means
-    /// an ordering invariant broke — refuse the apply loudly, leaving no
-    /// half-registered waits.
-    fn register_waits_or_refuse(&self, txn_id: TxnId, deps: &[TxnId]) -> Result<bool, ApplyError> {
-        let mut graph = self.graph.lock();
-        let mut waiting = false;
-        for dep in deps {
-            if !graph.is_applied(dep) {
-                waiting = true;
-                if let Err(error) = graph.register_wait(txn_id, *dep) {
-                    graph.clear_waits(txn_id);
-                    tracing::error!(
-                        txn = txn_id.0.time,
-                        dep = dep.0.time,
-                        %error,
-                        "accord apply: dependency cycle among parked transactions — refusing the apply"
-                    );
-                    return Err(ApplyError::from(crate::accord::apply::ApplyErrorInfo {
-                        txn_id,
-                        reason: error.to_string(),
-                    }));
-                }
+    /// Returns `Some(added)` when at least one dependency is unresolved, so the
+    /// caller must PARK the write-set rather than apply it; `added` is exactly the
+    /// edges this call registered, so a failed park rolls back those and no more.
+    /// A cycle among parked transactions is never silently dropped: the state
+    /// machine waives dependencies that execute after the waiter, so a cycle here
+    /// means an ordering invariant broke — refuse the apply loudly. The graph has
+    /// already rolled back exactly the edges this call added; the waits an earlier,
+    /// admitted registration made stay, so its parked write-set still wakes.
+    fn register_waits_or_refuse(
+        &self,
+        txn_id: TxnId,
+        deps: &[TxnId],
+    ) -> Result<Option<Vec<TxnId>>, ApplyError> {
+        let started = Instant::now();
+        let (outcome, parked_total) = {
+            let mut graph = self.graph.lock();
+            let outcome = graph.register_waits(txn_id, deps);
+            (outcome, graph.waiting_count())
+        };
+        let work = match &outcome {
+            Ok(registration) => registration.work,
+            Err(_) => 0,
+        };
+        self.report_search_cost(txn_id, deps.len(), work, parked_total, started);
+        match outcome {
+            Ok(registration) if registration.waiting => Ok(Some(registration.added)),
+            Ok(_) => Ok(None),
+            Err(error) => {
+                tracing::error!(
+                    txn = txn_id.0.time,
+                    dep_count = deps.len(),
+                    %error,
+                    "accord apply: dependency cycle among parked transactions — refusing the apply"
+                );
+                Err(ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+                    txn_id,
+                    reason: error.to_string(),
+                }))
             }
         }
-        Ok(waiting)
+    }
+
+    /// Edge-report a registration's search cost against the configured bound:
+    /// one WARN when registrations start exceeding it (naming the transaction,
+    /// its dependency count, the work, the parked backlog and the time spent under
+    /// the graph lock), one INFO when they come back under it.
+    fn report_search_cost(
+        &self,
+        txn_id: TxnId,
+        dep_count: usize,
+        work: u64,
+        parked_total: usize,
+        started: Instant,
+    ) {
+        let Some(edge) = self.slow_search.lock().observe(work) else {
+            return;
+        };
+        match edge {
+            SlowSearchEdge::Started { work } => tracing::warn!(
+                txn = txn_id.0.time,
+                dep_count,
+                work,
+                parked_total,
+                elapsed_us = started.elapsed().as_micros() as u64,
+                "accord apply: dependency registration is slow — its cycle search examined more \
+                 edges than FERROSA_ACCORD_WAIT_SEARCH_WARN_EDGES; reported once per episode"
+            ),
+            SlowSearchEdge::Recovered {
+                slow_registrations,
+                worst_work,
+            } => tracing::info!(
+                slow_registrations,
+                worst_work,
+                parked_total,
+                "accord apply: dependency registrations are back under the slow-search bound"
+            ),
+        }
     }
 
     /// Attempt to apply a committed **multi-key** transaction: its full
@@ -1844,15 +1907,15 @@ impl DepWaitApplier {
         // TxnId-keyed; deps are a property of the transaction, not the key).
         let deps: Vec<TxnId> = union_write_set_deps(mutations.iter().flat_map(|m| m.deps.iter()));
 
-        if self.register_waits_or_refuse(txn_id, &deps)? {
+        if let Some(added) = self.register_waits_or_refuse(txn_id, &deps)? {
             // Park the WHOLE write-set so the cascade replays every key's REAL
             // data when the last dependency resolves — not an empty placeholder,
             // and not just the first key.
             if let Err(e) = self.park(txn_id, mutations) {
-                // Staging the parked payloads failed: fail loud and leave no
-                // half-parked state and no half-registered waits, so the apply can
-                // be retried rather than the write silently dropped.
-                self.graph.lock().clear_waits(txn_id);
+                // Staging the parked payloads failed: fail loud and roll back
+                // exactly the waits this call registered, so the apply can be
+                // retried rather than the write silently dropped.
+                self.graph.lock().unregister_waits(txn_id, &added);
                 return Err(e);
             }
             return Ok(Vec::new());
@@ -1892,7 +1955,7 @@ impl DepWaitApplier {
     ) -> Result<Vec<(TxnId, Vec<u8>)>, ApplyError> {
         let deps: Vec<TxnId> = union_write_set_deps(mutations.iter().flat_map(|m| m.deps.iter()));
 
-        if self.register_waits_or_refuse(txn_id, &deps)? {
+        if let Some(added) = self.register_waits_or_refuse(txn_id, &deps)? {
             // Park the WHOLE write-set: the parked representation must outlive this
             // call, so the borrowed payloads are materialized here (a large set spills
             // to disk in `build_parked_set`).
@@ -1905,7 +1968,7 @@ impl DepWaitApplier {
                 })
                 .collect();
             if let Err(e) = self.park(txn_id, owned) {
-                self.graph.lock().clear_waits(txn_id);
+                self.graph.lock().unregister_waits(txn_id, &added);
                 return Err(e);
             }
             return Ok(Vec::new());
@@ -2028,6 +2091,12 @@ impl DepWaitApplier {
         self.graph.lock().is_applied(txn_id)
     }
 
+    /// Cumulative dependency-cycle search work (edges examined) since this
+    /// engine was built — see [`DepWaitGraph::cycle_search_work`].
+    pub fn cycle_search_work(&self) -> u64 {
+        self.graph.lock().cycle_search_work()
+    }
+
     /// Number of transactions currently waiting on dependencies.
     pub fn waiting_count(&self) -> usize {
         self.graph.lock().waiting_count()
@@ -2147,6 +2216,10 @@ impl StorageApplier for CdcPublishingApplier {
 // ===========================================================================
 // Tests
 // ===========================================================================
+
+#[cfg(test)]
+#[path = "dep_wait_cost_tests.rs"]
+mod dep_wait_cost_tests;
 
 #[cfg(test)]
 mod tests {
