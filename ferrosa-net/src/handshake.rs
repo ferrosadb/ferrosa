@@ -122,7 +122,8 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_FULLTEXT_SCORED
     | CAP_FNF_READ
     | CAP_MUTATION_GROUP
-    | CAP_RAFT_SCHEMA_CHAR_WIDTH;
+    | CAP_RAFT_SCHEMA_CHAR_WIDTH
+    | CAP_CLUSTERING_ORDER_V2;
 
 /// Can apply bounded groups and return one status byte per mutation.
 pub const CAP_MUTATION_GROUP: u32 = 1 << 14;
@@ -139,6 +140,20 @@ pub const CAP_MUTATION_GROUP: u32 = 1 << 14;
 /// (`ferrosa_cluster::raft_forward_encoding`). Bit 6 is not reused: it was
 /// `CAP_JSONB_V1`, which older builds may still advertise.
 pub const CAP_RAFT_SCHEMA_CHAR_WIDTH: u32 = 1 << 15;
+
+/// The node merges replica rows in TYPED clustering order (clustering-order
+/// version 2: `ferrosa_common::ClusteringComparator`), and accepts a streamed
+/// range read whose fragments are in that order.
+///
+/// 0.38.10 (what ferrosa-installer 0.8.5 ships) and every build before
+/// clustering-order version 2 order a partition's rows by their RAW BYTES and
+/// merge replica streams that way, so equal keys from a typed-order replica
+/// never meet and come back twice (t_f8252859). A replica answering a streamed
+/// range read from a requester WITHOUT this bit therefore sends each partition
+/// in raw byte order (`ferrosa_cluster::coordinator::stream_request_handler`).
+/// An unknown requester is treated as lacking it. Appended after
+/// [`CAP_RAFT_SCHEMA_CHAR_WIDTH`]; never renumber.
+pub const CAP_CLUSTERING_ORDER_V2: u32 = 1 << 16;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,6 +453,17 @@ mod tests {
         assert_eq!(other_bits & CAP_RAFT_SCHEMA_CHAR_WIDTH, 0);
         assert_ne!(LOCAL_CAPABILITIES & CAP_RAFT_SCHEMA_CHAR_WIDTH, 0);
         assert_ne!(LOCAL_CAPABILITIES & CAP_RAFT_SCHEMA_CAPNP, 0);
+    }
+
+    /// The clustering-order-v2 bit (t_f8252859) is appended after the
+    /// char_width bit, collides with no other advertised bit, and is
+    /// advertised: a replica streams raw byte order to any peer without it.
+    #[test]
+    fn the_clustering_order_v2_bit_is_pinned_and_advertised() {
+        assert_eq!(CAP_CLUSTERING_ORDER_V2, 1 << 16);
+        let other_bits = (LOCAL_CAPABILITIES & !CAP_CLUSTERING_ORDER_V2) | (1 << 6);
+        assert_eq!(other_bits & CAP_CLUSTERING_ORDER_V2, 0);
+        assert_ne!(LOCAL_CAPABILITIES & CAP_CLUSTERING_ORDER_V2, 0);
     }
 
     fn test_config(cluster: &str, psk: Option<&str>) -> NetConfig {
