@@ -216,6 +216,21 @@ impl StatsMetadata {
             ClusteringRowOrder::Typed
         }
     }
+
+    /// The layout of this SSTable's Rows.db entries (t_de515fd2).
+    ///
+    /// Ferrosa writes Rows.db entries only for clustered tables, and every
+    /// ferrosa writer stores an EMPTY StatsMetadata (version 1) or
+    /// [`TYPED_CLUSTERING_ORDER_MARKER`] (version 2) for a clustered table
+    /// (see [`build_simple_bti_stats_metadata`]). Any other StatsMetadata is
+    /// Cassandra's real statistics, so its Rows.db is Cassandra's layout.
+    pub fn row_index_format(&self) -> crate::row_index::RowIndexFormat {
+        if self.data.is_empty() || self.data == TYPED_CLUSTERING_ORDER_MARKER {
+            crate::row_index::RowIndexFormat::Ferrosa
+        } else {
+            crate::row_index::RowIndexFormat::Cassandra
+        }
+    }
 }
 
 /// Build Cassandra 5 BTI StatsMetadata for a simple primary-key table.
@@ -1327,6 +1342,22 @@ mod tests {
             build_simple_bti_stats_metadata(&header, b"a", b"b", 1, 1, 1, 1.0).is_none(),
             "clustered-table StatsMetadata needs the clustered Slice serializer"
         );
+    }
+
+    #[test]
+    fn row_index_format_follows_the_writer() {
+        use crate::row_index::RowIndexFormat;
+        let legacy = StatsMetadata { data: Vec::new() };
+        assert_eq!(legacy.row_index_format(), RowIndexFormat::Ferrosa);
+        assert_eq!(
+            StatsMetadata::typed_clustering_order().row_index_format(),
+            RowIndexFormat::Ferrosa
+        );
+        // Anything else is Cassandra's real StatsMetadata.
+        let cassandra = StatsMetadata {
+            data: vec![0x7f, 0xf8, 0x00, 0x01],
+        };
+        assert_eq!(cassandra.row_index_format(), RowIndexFormat::Cassandra);
     }
 
     // -- CRC validation --

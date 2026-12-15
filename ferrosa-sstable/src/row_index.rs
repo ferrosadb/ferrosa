@@ -13,11 +13,125 @@
 //!
 //! The trie (preceding the footer) maps clustering key byte-comparable
 //! prefixes to block offsets within the partition's data.
+//!
+//! That fixed-width layout is ferrosa's own. A Rows.db that Apache Cassandra
+//! 5.0 wrote holds the same key prefix followed by its `TrieIndexEntry`
+//! (variable-length integers, see [`RowIndexFormat::Cassandra`]), and its
+//! trie maps block *separators* to block offsets, so it is not an exact-match
+//! row map. [`read_entry_in`] decodes either layout.
 
 use crate::io::ReadAt;
 use crate::trie::node;
 use crate::trie::walker;
+use crate::varint::{read_signed_vint_at, read_unsigned_vint_at};
 use ferrosa_common::{Error, Result};
+
+/// The layout of a Rows.db entry, decided per SSTable by who wrote it
+/// (`StatsMetadata::row_index_format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowIndexFormat {
+    /// Ferrosa's layout ([`serialize_entry`]): fixed-width big-endian fields,
+    /// and a trie keyed by every row's clustering sort key whose payload is
+    /// that row's offset within the partition.
+    Ferrosa,
+    /// Apache Cassandra 5.0 BTI (`BtiTableWriter.IndexWriter.append` +
+    /// `TrieIndexEntry.serialize`): the u16-length-prefixed partition key,
+    /// then, relative to the position just after the key (`base`):
+    /// unsigned vint Data.db position, signed vint `trie_root - base`,
+    /// unsigned vint block count, and a `DeletionTime` (one `0x80` byte when
+    /// live, else 8-byte markedForDeleteAt + 4-byte unsigned
+    /// localDeletionTime). Its trie maps block separators to blocks, so
+    /// [`lookup_clustering_in_entry`] must not be used on it.
+    Cassandra,
+}
+
+/// Cassandra's `DeletionTime` flag byte for a live (not deleted) partition.
+const CASSANDRA_DELETION_IS_LIVE: u8 = 0x80;
+
+/// Read the row index entry at `offset` in the given `format`.
+pub fn read_entry_in<R: ReadAt>(
+    reader: &R,
+    offset: u64,
+    format: RowIndexFormat,
+) -> Result<RowIndexEntry> {
+    match format {
+        RowIndexFormat::Ferrosa => RowIndex::read_entry(reader, offset),
+        RowIndexFormat::Cassandra => read_cassandra_entry(reader, offset),
+    }
+}
+
+/// Decode a Cassandra 5.0 BTI Rows.db entry (see [`RowIndexFormat::Cassandra`]).
+///
+/// A live deletion is returned as ferrosa's live markers (`i32::MAX`,
+/// `i64::MIN`). A non-live localDeletionTime is Cassandra's unsigned seconds,
+/// kept bit-for-bit in the `i32` field. Fails on a trie root that is not
+/// before the entry, a zero block count, or corrupt deletion flags.
+pub fn read_cassandra_entry<R: ReadAt>(reader: &R, offset: u64) -> Result<RowIndexEntry> {
+    let mut len_buf = [0u8; 2];
+    reader.read_exact_at(&mut len_buf, offset)?;
+    let pk_len = u16::from_be_bytes(len_buf) as usize;
+    let mut partition_key = vec![0u8; pk_len];
+    reader.read_exact_at(&mut partition_key, offset + 2)?;
+
+    let base = offset + 2 + pk_len as u64;
+    let mut pos = base;
+    let (data_position, n) = read_unsigned_vint_at(reader, pos)?;
+    pos += n as u64;
+    let (root_delta, n) = read_signed_vint_at(reader, pos)?;
+    pos += n as u64;
+    let (blocks, n) = read_unsigned_vint_at(reader, pos)?;
+    pos += n as u64;
+
+    let trie_root = i64::try_from(base)
+        .ok()
+        .and_then(|b| b.checked_add(root_delta))
+        .filter(|root| (0..offset as i64).contains(root))
+        .ok_or_else(|| {
+            Error::InvalidData(format!(
+                "Cassandra row index entry at {offset}: trie root delta {root_delta} \
+                 from {base} is not before the entry"
+            ))
+        })? as u64;
+    let block_count = u32::try_from(blocks)
+        .ok()
+        .filter(|&count| count > 0)
+        .ok_or_else(|| {
+            Error::InvalidData(format!(
+                "Cassandra row index entry at {offset}: invalid block count {blocks}"
+            ))
+        })?;
+    let (local_deletion_time, marked_for_delete_at) = read_cassandra_deletion(reader, pos)?;
+
+    Ok(RowIndexEntry {
+        partition_key,
+        data_position,
+        trie_root,
+        block_count,
+        local_deletion_time,
+        marked_for_delete_at,
+    })
+}
+
+/// Decode Cassandra 5.0's `DeletionTime` at `pos` as
+/// `(local_deletion_time, marked_for_delete_at)`.
+fn read_cassandra_deletion<R: ReadAt>(reader: &R, pos: u64) -> Result<(i32, i64)> {
+    let mut first = [0u8; 1];
+    reader.read_exact_at(&mut first, pos)?;
+    if first[0] == CASSANDRA_DELETION_IS_LIVE {
+        return Ok((i32::MAX, i64::MIN));
+    }
+    if first[0] & CASSANDRA_DELETION_IS_LIVE != 0 {
+        return Err(Error::InvalidData(format!(
+            "Cassandra row index entry: corrupt DeletionTime flags {:#04x} at {pos}",
+            first[0]
+        )));
+    }
+    let mut buf = [0u8; 12];
+    reader.read_exact_at(&mut buf, pos)?;
+    let marked_for_delete_at = i64::from_be_bytes(buf[0..8].try_into().unwrap());
+    let local_deletion_time = u32::from_be_bytes(buf[8..12].try_into().unwrap()) as i32;
+    Ok((local_deletion_time, marked_for_delete_at))
+}
 
 /// A single partition's row index entry.
 #[derive(Debug, Clone)]
@@ -123,7 +237,9 @@ impl<R: ReadAt> RowIndex<R> {
     }
 }
 
-/// Look up a clustering key using an already-parsed row-index entry.
+/// Look up a clustering key using an already-parsed row-index entry of
+/// [`RowIndexFormat::Ferrosa`]; a Cassandra trie holds block separators, not
+/// rows, so an exact lookup in it would miss rows that exist.
 /// `clustering_key` is the trie key: for a clustering-order version 2 file
 /// the comparator's sort key (`ClusteringComparator::encode_sort_key`), for a
 /// version 1 file the raw clustering bytes (t_8f93be9a).
@@ -385,6 +501,93 @@ mod tests {
 
         // "x" should be found.
         assert_eq!(row_index.lookup_clustering(0, b"x").unwrap(), Some(42));
+    }
+
+    /// The `echo` entry of the real Cassandra 5.0 fixture
+    /// `tests/fixtures/cassandra_snappy/Rows.db`, bytes 0x12..0x20: the
+    /// entry's trie root node lives at 0x12 and the entry starts at 0x16.
+    const CASSANDRA_ECHO_ROWS_DB: [u8; 32] = [
+        0x02, 0x40, 0x78, 0x02, 0x50, 0xb0, 0x50, 0x02, 0xa0, 0xc8, 0x06, 0x03, 0x16, 0x00, 0x12,
+        0x00, 0x12, 0x80, 0x21, 0x40, 0x02, 0x07, 0x00, 0x04, b'e', b'c', b'h', b'o', 0x00, 0x13,
+        0x02, 0x80,
+    ];
+
+    #[test]
+    fn cassandra_entry_decodes_real_fixture_bytes() {
+        let entry = read_entry_in(
+            &CASSANDRA_ECHO_ROWS_DB.to_vec(),
+            0x16,
+            RowIndexFormat::Cassandra,
+        )
+        .unwrap();
+        assert_eq!(entry.partition_key, b"echo");
+        assert_eq!(entry.data_position, 0);
+        // vint 0x13 zigzag-decodes to -10, from base 0x1c (just after the key).
+        assert_eq!(entry.trie_root, 0x12);
+        assert_eq!(entry.block_count, 2);
+        assert_eq!(entry.local_deletion_time, i32::MAX);
+        assert_eq!(entry.marked_for_delete_at, i64::MIN);
+    }
+
+    #[test]
+    fn ferrosa_layout_misreads_cassandra_entry() {
+        // The pre-fix failure (t_de515fd2): ferrosa's fixed-width reader runs
+        // off the end of a Cassandra entry.
+        let read = read_entry_in(
+            &CASSANDRA_ECHO_ROWS_DB.to_vec(),
+            0x16,
+            RowIndexFormat::Ferrosa,
+        );
+        assert!(read.is_err(), "fixed-width layout must not fit: {read:?}");
+    }
+
+    /// Build `prefix` bytes of filler, then a Cassandra entry for key `pk`.
+    fn cassandra_entry(prefix: usize, data_pos: u64, root_delta: i64, blocks: u64) -> Vec<u8> {
+        let mut out = vec![0u8; prefix];
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(b"pk");
+        let mut buf = [0u8; 9];
+        let n = crate::varint::write_unsigned_vint(&mut buf, data_pos);
+        out.extend_from_slice(&buf[..n]);
+        let n = crate::varint::write_signed_vint(&mut buf, root_delta);
+        out.extend_from_slice(&buf[..n]);
+        let n = crate::varint::write_unsigned_vint(&mut buf, blocks);
+        out.extend_from_slice(&buf[..n]);
+        out
+    }
+
+    #[test]
+    fn cassandra_entry_decodes_deleted_partition() {
+        let mut data = cassandra_entry(10, 70_000, -14, 3);
+        data.extend_from_slice(&1_700_000_000_000_000i64.to_be_bytes());
+        data.extend_from_slice(&3_000_000_000u32.to_be_bytes());
+        let entry = read_cassandra_entry(&data, 10).unwrap();
+        assert_eq!(entry.data_position, 70_000);
+        assert_eq!(entry.trie_root, 0);
+        assert_eq!(entry.block_count, 3);
+        assert_eq!(entry.marked_for_delete_at, 1_700_000_000_000_000);
+        assert_eq!(entry.local_deletion_time as u32, 3_000_000_000);
+    }
+
+    #[test]
+    fn cassandra_entry_rejects_inconsistent_fields() {
+        let with_live = |mut data: Vec<u8>| {
+            data.push(CASSANDRA_DELETION_IS_LIVE);
+            data
+        };
+        // The trie root must precede the entry.
+        let err = read_cassandra_entry(&with_live(cassandra_entry(10, 0, 0, 1)), 10).unwrap_err();
+        assert!(err.to_string().contains("trie root"), "{err}");
+        let err = read_cassandra_entry(&with_live(cassandra_entry(10, 0, -20, 1)), 10).unwrap_err();
+        assert!(err.to_string().contains("trie root"), "{err}");
+        // An indexed partition has at least one block.
+        let err = read_cassandra_entry(&with_live(cassandra_entry(10, 0, -5, 0)), 10).unwrap_err();
+        assert!(err.to_string().contains("block count"), "{err}");
+        // A flag byte with the live bit set must be exactly the live byte.
+        let mut data = cassandra_entry(10, 0, -5, 1);
+        data.push(0x81);
+        let err = read_cassandra_entry(&data, 10).unwrap_err();
+        assert!(err.to_string().contains("DeletionTime"), "{err}");
     }
 
     #[test]

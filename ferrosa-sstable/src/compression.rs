@@ -1,5 +1,5 @@
 //! Last revised: 2026-12-15
-//! Last changed: reads Cassandra Snappy/Deflate chunks and compaction's trailing empty chunk.
+//! Last changed: reads and writes Cassandra Snappy/Deflate chunks; accepts compaction's trailing empty chunk.
 //! Correctness: Cursor parity, corruption, ordinal-remap and bounded-decode tests;
 //! real Cassandra 5.0 Snappy, Deflate and compacted-LZ4 fixtures.
 
@@ -14,9 +14,9 @@
 //! - **LZ4** (`lz4_flex`): Default. Fast compression/decompression.
 //! - **Zstd** (`zstd`): Better ratio, slightly slower.
 //! - **None**: Uncompressed. Uses CRC.db instead of CompressionInfo.db.
-//! - **Snappy** (`snap`) and **Deflate** (`flate2`): read-only, for files
-//!   Cassandra wrote with `SnappyCompressor` / `DeflateCompressor`. Encoding
-//!   either returns `UnsupportedCompression`.
+//! - **Snappy** (`snap`) and **Deflate** (`flate2`): Cassandra's
+//!   `SnappyCompressor` / `DeflateCompressor`, read and written in BTI files.
+//!   `fnf` frames cannot name them.
 //!
 //! # CompressionInfo Format
 //!
@@ -42,11 +42,11 @@ pub enum Compression {
     /// Zstd compression with configurable level.
     Zstd { level: i32 },
     /// Cassandra's `SnappyCompressor`: each chunk is one raw Snappy block
-    /// (no framing). Read-only: ferrosa decodes it and refuses to encode it.
+    /// (no framing). BTI only: no `fnf` frame header flag names it.
     Snappy,
     /// Cassandra's `DeflateCompressor`: each chunk is one zlib stream
-    /// (`java.util.zip.Deflater` with its default header). Read-only, like
-    /// [`Compression::Snappy`].
+    /// (`java.util.zip.Deflater` with its default header and level). BTI
+    /// only, like [`Compression::Snappy`].
     Deflate,
 }
 
@@ -105,6 +105,54 @@ thread_local! {
     /// call for call, while still allocating each table's backing `Box`
     /// only once.
     static LZ4_TABLES: RefCell<Option<Lz4Tables>> = const { RefCell::new(None) };
+
+    /// Per-thread Snappy encoder, reused so its hash table is allocated once
+    /// per compression thread rather than once per chunk.
+    static SNAPPY_ENCODER: RefCell<Option<snap::raw::Encoder>> = const { RefCell::new(None) };
+
+    /// Per-thread zlib stream at Cassandra's `Deflater` default level, `reset`
+    /// before each chunk so each chunk is an independent stream.
+    static DEFLATE_STREAM: RefCell<Option<flate2::Compress>> = const { RefCell::new(None) };
+}
+
+/// Upper bound on a zlib stream for `len` input bytes. zlib's own
+/// `compressBound` is `len + len/4096 + len/16384 + len/2^25 + 13`, wrapper
+/// included; the extra `5 * (len / 16383 + 1)` covers an encoder that falls
+/// back to stored blocks of at most 16 KiB (5 header bytes each) plus the
+/// 2-byte header and 4-byte Adler-32 trailer.
+fn deflate_bound(len: usize) -> usize {
+    len + (len >> 12) + (len >> 14) + (len >> 25) + 13 + 6 + 5 * (len / 16_383 + 1)
+}
+
+/// One zlib stream for `src` into `dst`; fails rather than truncating.
+fn compress_deflate_into(src: &[u8], dst: &mut [u8]) -> Result<usize> {
+    DEFLATE_STREAM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let stream =
+            slot.get_or_insert_with(|| flate2::Compress::new(flate2::Compression::default(), true));
+        stream.reset();
+        let status = stream
+            .compress(src, dst, flate2::FlushCompress::Finish)
+            .map_err(|e| Error::InvalidData(format!("Deflate compression failed: {e}")))?;
+        if status != flate2::Status::StreamEnd || stream.total_in() != src.len() as u64 {
+            return Err(Error::InvalidData(format!(
+                "Deflate compression of {} bytes did not finish within {} output bytes",
+                src.len(),
+                dst.len()
+            )));
+        }
+        Ok(stream.total_out() as usize)
+    })
+}
+
+/// One raw Snappy block for `src` into `dst`.
+fn compress_snappy_into(src: &[u8], dst: &mut [u8]) -> Result<usize> {
+    SNAPPY_ENCODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        slot.get_or_insert_with(snap::raw::Encoder::new)
+            .compress(src, dst)
+            .map_err(|e| Error::InvalidData(format!("Snappy compression failed: {e}")))
+    })
 }
 
 /// The two reusable LZ4 hash tables described on [`LZ4_TABLES`]. `small` is
@@ -164,18 +212,9 @@ impl Compression {
                 4 + lz4_flex::block::get_maximum_output_size(len)
             }
             Compression::Zstd { .. } => zstd::zstd_safe::compress_bound(len),
-            // Never written: `compress_into` refuses these before using a
-            // bound, so the input length is as good as any.
-            Compression::Snappy | Compression::Deflate => len,
+            Compression::Snappy => snap::raw::max_compress_len(len),
+            Compression::Deflate => deflate_bound(len),
         }
-    }
-
-    /// The error every encode path returns for a codec ferrosa only reads.
-    fn read_only(&self) -> Error {
-        Error::UnsupportedCompression(format!(
-            "{} (ferrosa reads SSTables compressed with it but writes only LZ4, Zstd or none)",
-            self.compressor_name().unwrap_or("no compressor")
-        ))
     }
 
     /// Compress `src` into caller-owned `dst`, writing no more than
@@ -278,7 +317,8 @@ impl Compression {
                     Ok(output.pos())
                 })
             }
-            Compression::Snappy | Compression::Deflate => Err(self.read_only()),
+            Compression::Snappy => compress_snappy_into(src, dst),
+            Compression::Deflate => compress_deflate_into(src, dst),
         }
     }
 
@@ -288,7 +328,12 @@ impl Compression {
             Compression::None => Ok(data.to_vec()),
             Compression::Lz4 => Ok(lz4_flex::compress_prepend_size(data)),
             Compression::Zstd { level } => zstd::encode_all(data, *level).map_err(Error::Io),
-            Compression::Snappy | Compression::Deflate => Err(self.read_only()),
+            Compression::Snappy | Compression::Deflate => {
+                let mut out = vec![0u8; self.compress_bound(data.len())];
+                let written = self.compress_into(data, &mut out)?;
+                out.truncate(written);
+                Ok(out)
+            }
         }
     }
 
@@ -806,21 +851,43 @@ mod tests {
         }
     }
 
-    /// Snappy and Deflate are read-only: every encode path refuses them by
-    /// name, so a writer configured with one fails loud instead of writing
-    /// something else under that name.
+    /// Snappy and Deflate encode in the layout Cassandra's compressors write
+    /// (a raw Snappy block; a zlib stream), so the decoders and an
+    /// independent decoder both read them back. `compress_into` writes the
+    /// same bytes as `compress`, refuses a destination below
+    /// `compress_bound`, and the bound holds for incompressible input.
     #[test]
-    fn snappy_and_deflate_refuse_to_encode() {
+    fn snappy_and_deflate_encode_what_cassandra_reads() {
+        use std::io::Read;
+        let text = b"lorem ipsum dolor sit amet ".repeat(40);
+        let noise: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
         for codec in [Compression::Snappy, Compression::Deflate] {
-            let name = codec.compressor_name().unwrap();
-            let err = codec.compress(b"payload").unwrap_err().to_string();
-            assert!(err.contains(name), "{err}");
-            let mut dst = vec![0u8; 64];
-            let err = codec
-                .compress_into(b"payload", &mut dst)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains(name), "{err}");
+            for raw in [&b""[..], &text[..], &noise[..]] {
+                let compressed = codec.compress(raw).unwrap();
+                let independent = match codec {
+                    Compression::Snappy => snap::raw::Decoder::new()
+                        .decompress_vec(&compressed)
+                        .unwrap(),
+                    _ => {
+                        let mut out = Vec::new();
+                        flate2::read::ZlibDecoder::new(&compressed[..])
+                            .read_to_end(&mut out)
+                            .unwrap();
+                        out
+                    }
+                };
+                assert_eq!(independent, raw, "{codec:?}");
+                assert_eq!(codec.decompress(&compressed, raw.len()).unwrap(), raw);
+
+                let bound = codec.compress_bound(raw.len());
+                let mut dst = vec![0u8; bound];
+                let n = codec.compress_into(raw, &mut dst).unwrap();
+                assert_eq!(&dst[..n], &compressed[..], "{codec:?} into == compress");
+                let mut small = vec![0u8; bound - 1];
+                assert!(codec.compress_into(raw, &mut small).is_err());
+            }
         }
     }
 

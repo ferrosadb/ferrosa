@@ -9,8 +9,8 @@
 `ferrosa-sstable` owns the binary, on-disk SSTable format. It reads and writes
 the **BTI (Big Trie-Indexed)** format that is the default in Apache Cassandra
 5.x — trie-indexed partition/row indexes, delta-encoded rows against a
-serialization header, LZ4/Zstd compression (and read-only Snappy/Deflate for
-Cassandra-written files), and a Cassandra-compatible bloom
+serialization header, LZ4/Zstd compression (plus Cassandra's Snappy and Deflate,
+in BTI files only), and a Cassandra-compatible bloom
 filter. All I/O is synchronous and routes through the `ReadAt`/`WriteAt` traits,
 so the same reader/writer logic runs over a local file (`FileReadAt`) or an S3
 object (`S3ReadAt`, which lives in `ferrosa-storage`) without a runtime
@@ -154,8 +154,14 @@ resolution beyond the serialization header, or cluster routing.
 
   `Compression::{Snappy, Deflate}` decode Cassandra's `SnappyCompressor`
   (one raw Snappy block per chunk, `snap::raw`) and `DeflateCompressor` (one
-  zlib stream per chunk, `flate2`) chunks. Both are read-only: `compress`
-  and `compress_into` return `UnsupportedCompression` naming the codec. A
+  zlib stream per chunk, `flate2`) chunks, and encode them the same way:
+  Deflate at `java.util.zip.Deflater`'s default level, each chunk its own
+  stream. Both encoders reuse one per-thread context, and an independent
+  decoder (`snap::raw::Decoder`, `flate2::read::ZlibDecoder`) reads what they
+  write (`snappy_and_deflate_encode_what_cassandra_reads`,
+  `write_with_snappy_and_deflate_reads_back_every_partition`). `fnf` frames
+  cannot carry either: an `fnf` framer refuses both before writing a header,
+  and `ferrosa-storage` refuses a Snappy or Deflate table set to `fnf`. A
   Snappy block whose declared length exceeds the destination, and a Deflate
   stream that does not end inside it, are refused before or instead of being
   truncated (`snappy_decodes_a_raw_block_and_refuses_one_larger_than_the_chunk`,
@@ -385,13 +391,18 @@ local evidence does not establish an end-to-end throughput improvement.
   Cassandra *BTI* SSTable with collections via `SSTableReader` (its header has no
   Ferrosa byte — today collection/UDT imports read `Data.db` directly through
   `DataReader` with an explicit header). Tracked in t_83c4f093 / t_b7cec413.
-- **Writing Snappy / Deflate** — ferrosa reads both (Cassandra's
-  `SnappyCompressor` and `DeflateCompressor`) but writes only None / LZ4 /
-  Zstd; encoding either returns `UnsupportedCompression` naming it, and an
-  `fnf` framer refuses both before writing a header.
-- **Point lookup of row-indexed Cassandra partitions** — `get_partition`
-  misses or errors on real Cassandra 5.0 partitions that carry a `Rows.db` row
-  index, whatever the codec; full scans are correct (forge t_de515fd2).
+- **Snappy / Deflate in `fnf`** — both are read and written in BTI files,
+  but no `fnf` frame header flag names them, so an `fnf` framer refuses both.
+  Files ferrosa writes with them are checked with independent decoders, not
+  yet by loading them into Cassandra.
+- **Seeking through a Cassandra row-index trie** — point reads of real
+  Cassandra 5.0 partitions that carry a `Rows.db` row index work (forge
+  t_de515fd2: `row_index::RowIndexFormat::Cassandra` decodes Cassandra's
+  vint `TrieIndexEntry`, chosen per SSTable by
+  `StatsMetadata::row_index_format`), but the Cassandra trie itself (block
+  separators, not rows) is not walked: `get_clustering_row` and
+  `get_partition_limited_rows_from` scan the partition from its start, as they
+  do for a ferrosa file without a row index.
 
 ## How it works
 
