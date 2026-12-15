@@ -84,6 +84,15 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   (one more dependent load through the shared slot), and 554 -> 611 bytes per
   one-cell partition, all charged to `size_bytes`. `benches/memtable_put.rs` measures put, point
   get, scan and bytes per partition at 1, 2 and 4 threads.
+  Readers outside the memtable module state what they read through
+  intent-named trait methods (t_2bc9b809): `partition_deletion` (the table
+  tombstone probe), `get_row` (one clustering key), `read_slice` with a
+  `RowSlice` (rows after a key, up to a limit: partition and time-series
+  reads), `scan` (borrowed), `scan_sources` (lazy range-merge input),
+  `scan_owned` (full text) and `flush_rows`. `store.rs` calls nothing else, so
+  a backing can answer them from its own row structure.
+  `benches/memtable_wide_partition.rs` times append, overwrite and
+  mid-partition insert into one 200k-row partition on both backings.
   Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
   size accounting comes from the rows the merge touched, never a walk of the
   whole partition, so a write costs the same at any partition size
