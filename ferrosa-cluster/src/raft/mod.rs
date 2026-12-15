@@ -7,6 +7,7 @@
 
 pub mod consensus_metrics;
 pub mod election_guard;
+pub(crate) mod entry_frame;
 pub mod group_id;
 pub mod handlers;
 pub mod leader_contact;
@@ -20,6 +21,8 @@ pub mod replication_health;
 pub mod snapshot_pusher;
 pub mod snapshot_transport;
 pub mod state_machine;
+#[cfg(test)]
+pub(crate) mod wire_compat_fixture;
 
 pub use group_id::{RaftGroupId, DEFAULT_DC_NAME};
 

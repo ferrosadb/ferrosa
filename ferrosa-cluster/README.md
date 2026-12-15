@@ -602,6 +602,17 @@ build; the codec's own cost is its delta against `none`.
   (`ForwardFrameError::Malformed` / `UnsupportedVersion` / `Truncated` / `BadMagic`)
   and is never retried as bincode, so a torn frame can never become a half-parsed
   command.
+- `raft/entry_frame.rs` + `config.rs` (`cluster_config_wire`) — the binary layouts
+  of replicated records (CL-100). `ColumnMetadata::char_width` did not exist up to
+  v0.41.4, and bincode is positional, so every record carrying a table (log
+  entries, snapshots, AppendEntries, forwarded DDL) has a pre-`char_width` and a
+  `char_width` layout. Writers use `serialize_compatible`: v0.41.4's bytes exactly
+  unless a column has a width. A log entry's format byte names its layout (`1`
+  pre-`char_width`, `2` with it, anything else refused by name); untagged records
+  are read by `decode_in_layouts` in `RecordLayout::UNTAGGED_ORDER` (current,
+  pre-`char_width`, 0.35.x). Golden bytes from v0.41.4's own encoders live in
+  `tests/fixtures/*_v0_41_4.bin`; the frame dispatch is extracted and proved in
+  `specs/lean4-rust` (`RaftFrame`).
 
 ### Coordination (`coordinator/`, `consistency.rs`, `write_path.rs`)
 - `ClusterError` (`error.rs`) — one pointer (8 bytes), a boxed

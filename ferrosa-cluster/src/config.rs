@@ -265,33 +265,123 @@ pub(crate) mod cluster_config_wire {
         }
     }
 
-    /// Run `decode` in the current layout; if it fails, retry it reading the
-    /// 0.35.x layout. `what` names the record for the log line. The retry's
-    /// error is discarded: the current-layout error is the one to report.
+    /// A binary layout a replicated record may have been written in.
+    ///
+    /// Two independent changes are in play: `ClusterConfig` (0.35.x carried an
+    /// extra byte, see the module doc) and `ColumnMetadata::char_width`
+    /// (absent up to v0.41.4, see
+    /// [`ferrosa_schema::metadata::column::char_width_wire`]). Only three
+    /// combinations were ever written, so only three are read.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum RecordLayout {
+        /// This build: 0.30-compatible `ClusterConfig`, columns carry
+        /// `char_width`.
+        Current,
+        /// 0.36.0 through v0.41.4: 0.30-compatible `ClusterConfig`, no
+        /// `char_width`.
+        PreCharWidth,
+        /// 0.35.x: `ClusterConfig` carries `pair_quorum_strict`, no
+        /// `char_width`.
+        V035,
+    }
+
+    impl RecordLayout {
+        /// Every layout, newest first: the order an untagged record is tried
+        /// in. Current first, because a pre-char_width record read as current
+        /// fails at its first column (the next byte is a name length, not a
+        /// valid `Option` tag) unless that name is one byte long.
+        pub(crate) const UNTAGGED_ORDER: [Self; 3] =
+            [Self::Current, Self::PreCharWidth, Self::V035];
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::Current => "current",
+                Self::PreCharWidth => "pre-char_width (v0.41.4 and earlier)",
+                Self::V035 => "ferrosa 0.35.x ClusterConfig",
+            }
+        }
+
+        fn column_layout(self) -> ferrosa_schema::metadata::column::char_width_wire::ColumnLayout {
+            use ferrosa_schema::metadata::column::char_width_wire::ColumnLayout;
+            match self {
+                Self::Current => ColumnLayout::CharWidth,
+                Self::PreCharWidth | Self::V035 => ColumnLayout::PreCharWidth,
+            }
+        }
+
+        /// Run `decode` reading in this layout.
+        pub(crate) fn read<R>(self, decode: impl FnOnce() -> R) -> R {
+            let _guard =
+                LayoutGuard(READ_V035_LAYOUT.with(|flag| flag.replace(self == Self::V035)));
+            ferrosa_schema::metadata::column::char_width_wire::read_in(self.column_layout(), decode)
+        }
+    }
+
+    /// Run `decode` in each of `layouts` in turn and return the first that
+    /// reads. A layout other than the first is logged loudly. When none
+    /// reads, the FIRST layout's error is returned: it is the layout the
+    /// record was expected to be in, so its error is the one that explains
+    /// the damage. `what` names the record for the log line.
+    pub(crate) fn decode_in_layouts<T, E: std::fmt::Display>(
+        what: &str,
+        layouts: &[RecordLayout],
+        decode: impl Fn() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let Some((first, rest)) = layouts.split_first() else {
+            panic!("decode_in_layouts({what}) called with no layout to read");
+        };
+        let first_err = match first.read(&decode) {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        for layout in rest {
+            if let Ok(value) = layout.read(&decode) {
+                if *layout == RecordLayout::PreCharWidth {
+                    // Not a degraded path: this build itself writes the
+                    // pre-char_width layout whenever it is lossless, so an
+                    // untagged record from a current peer lands here too.
+                    tracing::debug!(
+                        record = what,
+                        expected_layout = first.name(),
+                        "decoded a record in the pre-char_width column layout"
+                    );
+                } else {
+                    tracing::warn!(
+                        record = what,
+                        layout = layout.name(),
+                        expected_layout = first.name(),
+                        expected_layout_error = %first_err,
+                        "decoded a record written in an older binary layout; \
+                         it is rewritten in the current layout when next persisted"
+                    );
+                }
+                return Ok(value);
+            }
+        }
+        Err(first_err)
+    }
+
+    /// Decode a record that carries no format tag: every layout, newest first
+    /// ([`RecordLayout::UNTAGGED_ORDER`]).
     pub(crate) fn decode_with_legacy_fallback<T, E: std::fmt::Display>(
         what: &str,
         decode: impl Fn() -> Result<T, E>,
     ) -> Result<T, E> {
-        let current_err = match decode() {
-            Ok(value) => return Ok(value),
-            Err(e) => e,
-        };
-        let retried = {
-            let _guard = LayoutGuard(READ_V035_LAYOUT.with(|flag| flag.replace(true)));
-            decode()
-        };
-        match retried {
-            Ok(value) => {
-                tracing::warn!(
-                    record = what,
-                    current_layout_error = %current_err,
-                    "decoded a record written in the ferrosa 0.35.x ClusterConfig layout; \
-                     it is rewritten in the 0.30-compatible layout when next persisted"
-                );
-                Ok(value)
-            }
-            Err(_) => Err(current_err),
-        }
+        decode_in_layouts(what, &RecordLayout::UNTAGGED_ORDER, decode)
+    }
+
+    /// `bincode::serialize(value)` in the oldest column layout that loses
+    /// nothing: byte-identical to v0.41.4 unless some column carries
+    /// `char_width`. Returns the layout the bytes are in.
+    pub(crate) fn serialize_compatible<T: serde::Serialize + ?Sized>(
+        value: &T,
+    ) -> bincode::Result<(
+        Vec<u8>,
+        ferrosa_schema::metadata::column::char_width_wire::ColumnLayout,
+    )> {
+        ferrosa_schema::metadata::column::char_width_wire::encode_lossless_pre_char_width_first(
+            || bincode::serialize(value),
+        )
     }
 }
 

@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-schema
 doc: fmea
-last_updated: 2026-10-15
+last_updated: 2026-12-15
 ---
 
 # ferrosa-schema — FMEA / Known Issues
@@ -23,6 +23,7 @@ aspirations.
 | SC-6 | Full-snapshot clone on every mutation | Each DDL/grant clones the entire `SchemaSnapshot` (all keyspaces, tables, roles, grants, indexes, types, functions, aggregates) under `write_lock`. On a very large schema this makes every write O(schema size). | 4 | 4 | 3 | 48 | Accepted trade-off for lock-free reads via `ArcSwap`. Reads (hot path) are unaffected. Revisit if schema cardinality grows large. |
 | SC-7 | Auto-rehash on login swallows failures silently | In `authenticate`, the hash-upgrade block uses `if let Ok(new_hash) = ...` and on error simply leaves the old hash; there is no log line when the rehash fails. | 3 | 3 | 6 | 54 | Login still succeeds with the old hash (fail-safe), but a persistently-failing rehash is invisible. Add a `tracing::warn!` on the error arm. |
 | SC-8 | Identifier validation is ASCII-only and length-capped at 48 | `validate_table`/`validate_keyspace` reject anything but `[A-Za-z0-9_]{1,48}`. Quoted/Unicode identifiers that Cassandra permits are rejected. | 3 | 3 | 2 | 18 | Intentional conservative subset; low risk, surfaces a clear `InvalidSchema` error (fail-loud). |
+| SC-9 (t_db0aaab0) | `ColumnMetadata::char_width` added as a plain field changed `ColumnMetadata`'s bincode layout. `#[serde(default)]` only helps named formats (JSON); bincode has no field names. | Every bincode record holding a column written by v0.41.4 or earlier misread, and every record this build wrote was unreadable by v0.41.4 (ferrosa-cluster CL-100). | 9 | 7 | 4 | 252 → 18 | **Fixed:** `char_width_wire` gives the field two binary layouts, chosen by a scoped thread-local switch (`read_in`, `encode_lossless_pre_char_width_first`); a width refuses the old layout instead of being dropped. JSON always carries the field. Tests: `metadata::column::tests` against a frozen copy of v0.41.4's struct. **Rule for the next field:** a field added to any type that rides in a Raft record needs the same treatment, or a trailing extension; `#[serde(default)]` alone is a break. |
 
 ## Top risks to act on
 

@@ -109,6 +109,17 @@ trust:
     what does not hold is any claim that this file is what today's toolchain produces.
 
 
+  - `RaftFrame` (from `ferrosa-cluster/src/raft/entry_frame.rs`) extracted at aeneas `e7795715`
+    with no exclusions. `Link/RaftFrame.lean` proves, about the extracted code, that `classify`
+    never fails, that a tagged entry is classified by its fifth byte alone, that only the format
+    bytes `1` and `2` name a layout (any other byte is `Unsupported` carrying itself), and that the
+    writer's byte classifies back to its layout. The per-format decode (`decode_encodeV1`,
+    `decode_encodeV2`, `decode_write`, `write_lossless_is_v1`, `decode_unknown_format`) is proved
+    over a hand MODEL in `Link/RaftFrameModel.lean`, because the bodies are serde/bincode, which
+    the translator cannot take. The model's dispatch is tied to the extraction by
+    `frameOf_is_format_frame`; its body layouts are tied to the Rust only by golden bytes captured
+    from v0.41.4's encoders (`ferrosa-cluster/tests/fixtures/*_v0_41_4.bin`).
+
 ## What "linked" does and does not mean yet
 
 Three theorems in `Link/Count.lean` are stated over extracted constants, and two of the three
