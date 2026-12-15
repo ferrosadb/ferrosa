@@ -1696,7 +1696,24 @@ impl Parser {
     /// any other shape, or more than one join, is a list of [`JoinClause`]s.
     fn parse_joins(&mut self) -> Result<(Option<Join>, Vec<JoinClause>), ParseError> {
         let mut joins = Vec::new();
+        // `FROM a, b` and `FROM a CROSS JOIN b` are the same thing in PostgreSQL: an
+        // inner join with no qualifying predicate, i.e. the full cross product. Both
+        // used to stop the parser (`expected end of statement, found Comma`), so no
+        // query using them ran at all (t_07aa234b). The condition is a constant TRUE,
+        // which an inner join already admits — there is no new join kind.
+        let cross = ScalarExpr::Literal(Value::Bool(true));
         loop {
+            // A comma continues the FROM list: another cross-product input.
+            if matches!(self.peek(), Some(Tok::Comma)) {
+                self.next();
+                let table = self.parse_from_item()?;
+                joins.push(JoinClause {
+                    kind: JoinKind::Inner,
+                    table,
+                    on: cross.clone(),
+                });
+                continue;
+            }
             let kind = if matches!(self.peek(), Some(Tok::Join)) {
                 JoinKind::Inner
             } else if matches!(self.peek(), Some(Tok::Inner)) {
@@ -1708,6 +1725,17 @@ impl Parser {
                     self.next();
                 }
                 JoinKind::Left
+            } else if self.peek_word("CROSS") {
+                // `CROSS JOIN t` — no ON condition; the product is the whole point.
+                self.next();
+                self.expect(&Tok::Join, "JOIN")?;
+                let table = self.parse_from_item()?;
+                joins.push(JoinClause {
+                    kind: JoinKind::Inner,
+                    table,
+                    on: cross.clone(),
+                });
+                continue;
             } else {
                 break;
             };

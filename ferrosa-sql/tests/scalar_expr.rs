@@ -231,6 +231,27 @@ fn joins_on_arbitrary_conditions_and_more_than_two_tables() {
     assert_eq!(rows, vec![vec![int(3), int(3)]]);
 }
 
+#[test]
+fn comma_and_cross_join_are_the_same_product() {
+    // t_07aa234b: PostgreSQL accepts `FROM t a, t b` and `FROM t a CROSS JOIN t b`
+    // as one thing — every row of `a` paired with every row of `b`. Ferrosa refused
+    // both at the parser (`expected end of statement, found Comma` and
+    // `found Ident("CROSS")`).
+    //
+    // RED as written: the parse fails, so the query never runs. `t` has 3 rows, so
+    // the product is 9.
+    assert_eq!(
+        select("SELECT count(*) FROM t a, t b", &[]),
+        vec![vec![int(9)]],
+        "a comma join is a cross product"
+    );
+    assert_eq!(
+        select("SELECT count(*) FROM t a CROSS JOIN t b", &[]),
+        vec![vec![int(9)]],
+        "CROSS JOIN is the same product"
+    );
+}
+
 // -- subqueries -----------------------------------------------------------------
 
 #[test]
