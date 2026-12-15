@@ -103,6 +103,7 @@ pub enum MsgType {
     /// Reply to [`MsgType::RaftRepairSnapshotRequest`].
     RaftRepairSnapshotResponse = 0x18,
     // Data
+    MutationGroup = 0x84,
     MutationForward = 0x20,
     MutationAck = 0x21,
     ReadRequest = 0x22,
@@ -315,6 +316,7 @@ impl TryFrom<u8> for MsgType {
             0x14 => Ok(Self::RaftInstallSnapshot),
             0x17 => Ok(Self::RaftRepairSnapshotRequest),
             0x18 => Ok(Self::RaftRepairSnapshotResponse),
+            0x84 => Ok(Self::MutationGroup),
             0x20 => Ok(Self::MutationForward),
             0x21 => Ok(Self::MutationAck),
             0x22 => Ok(Self::ReadRequest),
