@@ -108,7 +108,8 @@ class TheAlertFilesOneIssuePerWorkflowAndFailsLoud(unittest.TestCase):
 class TheFilingScriptRuns(unittest.TestCase):
     """Run the filing step against a stub `gh` that records what it was asked to do."""
 
-    def run_step(self, existing="", logs=None, log_files="", outcome="success", labels="bug,testing"):
+    def run_step(self, existing="", logs=None, log_files="", outcome="success", labels="bug,testing",
+                 label_names=""):
         import json, os, subprocess, tempfile, yaml
         text = (WORKFLOWS / ALERT).read_text(encoding="utf-8")
         steps = yaml.safe_load(text)["jobs"]["file-issue"]["steps"]
@@ -120,14 +121,15 @@ class TheFilingScriptRuns(unittest.TestCase):
         (bin_dir / "gh").write_text(
             '#!/usr/bin/env python3\nimport json,os,sys\n'
             'open(os.environ["GH_LOG"],"a").write(json.dumps(sys.argv[1:])+"\\n")\n'
-            'if sys.argv[1:3]==["issue","list"]: print(os.environ.get("EXISTING",""))\n')
+            'if sys.argv[1:3]==["issue","list"]: print(os.environ.get("EXISTING",""))\n'
+            'if sys.argv[1:3]==["label","list"]: print("\\n".join(filter(None, os.environ.get("LABEL_NAMES","").split(","))))\n')
         (bin_dir / "gh").chmod(0o755)
         for rel, content in (logs or {}).items():
             path = work / "alert-logs" / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
         env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GH_LOG": str(work / "gh.log"),
-               "EXISTING": existing, "WORKFLOW": "Nightly X", "GITHUB_SHA": "0123456789abcdef",
+               "EXISTING": existing, "LABEL_NAMES": label_names, "WORKFLOW": "Nightly X", "GITHUB_SHA": "0123456789abcdef",
                "RUN_URL": "https://example.invalid/run/1", "DETAILS": "What failed.",
                "LABELS": labels, "LOG_ARTIFACT": "x-logs" if logs is not None else "",
                "LOG_FILES": log_files, "LOGS_OUTCOME": outcome,
@@ -161,6 +163,18 @@ class TheFilingScriptRuns(unittest.TestCase):
         self.assertIn("What failed.", body)
         self.assertIn("### t.log", body)
         self.assertIn("### missing.log\nNot in the `x-logs` artifact.", body)
+
+    def test_a_label_the_repo_lacks_is_created_before_filing(self):
+        # The Elle cert's alert names `correctness`, a label this repo never
+        # created. gh refuses to file with an unknown label, so the alert job
+        # failed instead of reporting the Elle failure (run 49485183126).
+        done, calls = self.run_step(labels="bug,correctness", label_names="bug,testing")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        created = [c[2] for c in calls if c[:2] == ["label", "create"] and c[2] != "scheduled-failure"]
+        self.assertEqual(created, ["correctness"])
+        create = next(c for c in calls if c[:2] == ["issue", "create"])
+        self.assertEqual([create[i + 1] for i, a in enumerate(create) if a == "--label"],
+                         ["scheduled-failure", "bug", "correctness"])
 
     def test_missing_logs_are_said_in_the_issue(self):
         done, calls = self.run_step(logs={}, outcome="failure")

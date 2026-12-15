@@ -38,7 +38,7 @@ on:
         type: string
         default: ""
       labels:
-        description: "Comma-separated labels to add besides scheduled-failure (they must exist)"
+        description: "Comma-separated labels to add besides scheduled-failure (created if missing)"
         required: false
         type: string
         default: ""
@@ -122,8 +122,19 @@ jobs:
           fi
           label_args=(--label scheduled-failure)
           IFS=',' read -ra more <<<"$LABELS"
+          # gh refuses to file with a label the repo does not have ("could not
+          # add label: 'x' not found"), which fails this job and loses the
+          # report. The Elle cert names `correctness`, which was never created,
+          # so make a caller's label first. No --force: an existing label keeps
+          # its colour and description.
+          known=$(gh label list --limit 200 --json name --jq '.[].name')
           for l in "${more[@]}"; do
-            if [ -n "$l" ]; then label_args+=(--label "$l"); fi
+            if [ -n "$l" ]; then
+              if ! grep -qxF "$l" <<<"$known"; then
+                gh label create "$l" --color EDEDED
+              fi
+              label_args+=(--label "$l")
+            fi
           done
           gh label create scheduled-failure --color B60205 \
             --description "A scheduled workflow failed; one open issue per workflow" --force
