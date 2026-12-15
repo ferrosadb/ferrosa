@@ -51,10 +51,12 @@ unsafe impl GlobalAlloc for TrackingAlloc {
 #[global_allocator]
 static ALLOC: TrackingAlloc = TrackingAlloc;
 
+// The allocator is process-wide. Fixture construction, warmup and teardown
+// in another test would otherwise count towards the active test's peak.
+// Hold the guard from before the first allocation through the last drop.
 static MEASURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn measure_peak<R>(f: impl FnOnce() -> R) -> (R, i64) {
-    let _guard = MEASURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+fn measure_peak<R>(_guard: &std::sync::MutexGuard<'_, ()>, f: impl FnOnce() -> R) -> (R, i64) {
     LIVE.store(0, Ordering::SeqCst);
     PEAK.store(0, Ordering::SeqCst);
     ARMED.store(true, Ordering::SeqCst);
@@ -177,6 +179,7 @@ fn report(
 /// (`partitions_iter` + `next_partition`, dropping each) should NOT.
 #[test]
 fn sstable_read_peak_scales_with_file_only_for_the_materializing_path() {
+    let guard = MEASURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     const SMALL: usize = 500;
     const LARGE: usize = 4000; // 8× the partitions, 8× the file
     const ROWS: usize = 50;
@@ -193,7 +196,7 @@ fn sstable_read_peak_scales_with_file_only_for_the_materializing_path() {
     warm(&large);
 
     // Streaming: peak must be ~flat across an 8× larger file.
-    let (_, small_stream) = measure_peak(|| {
+    let (_, small_stream) = measure_peak(&guard, || {
         let mut iter = small.partitions_iter().expect("iter");
         let mut count = 0usize;
         while iter.next_partition().expect("next").is_some() {
@@ -201,7 +204,7 @@ fn sstable_read_peak_scales_with_file_only_for_the_materializing_path() {
         }
         count
     });
-    let (_, large_stream) = measure_peak(|| {
+    let (_, large_stream) = measure_peak(&guard, || {
         let mut iter = large.partitions_iter().expect("iter");
         let mut count = 0usize;
         while iter.next_partition().expect("next").is_some() {
@@ -211,8 +214,8 @@ fn sstable_read_peak_scales_with_file_only_for_the_materializing_path() {
     });
 
     // Materializing baseline: peak should track the whole file.
-    let (small_count, small_mat) = measure_peak(|| materialize(&small).len());
-    let (large_count, large_mat) = measure_peak(|| materialize(&large).len());
+    let (small_count, small_mat) = measure_peak(&guard, || materialize(&small).len());
+    let (large_count, large_mat) = measure_peak(&guard, || materialize(&large).len());
     assert_eq!(small_count, SMALL);
     assert_eq!(large_count, LARGE);
 
@@ -237,9 +240,10 @@ fn sstable_read_peak_scales_with_file_only_for_the_materializing_path() {
 /// The in-memory `finish()` self-verification (Gate B) reopened the SSTable by
 /// deep-cloning every component (`Data.db`, `Partitions.db`, `Rows.db`) into a
 /// second copy. Measure the `finish()` peak with verification ON vs OFF to
-/// quantify that clone — it should be ~one extra table's worth of bytes.
+/// catch a return of that full-table copy. Verification now borrows the data.
 #[test]
 fn writer_finish_verify_clone_is_measurable() {
+    let guard = MEASURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     const N: usize = 4000;
     const ROWS: usize = 50;
 
@@ -262,13 +266,14 @@ fn writer_finish_verify_clone_is_measurable() {
     };
 
     // Build OUTSIDE the window so the measured peak is the `finish()` call
-    // itself (where the verification clone happens), not the write/build phase.
+    // itself, excluding partition construction and writes.
     let verified = build(true);
     let plain = build(false);
     let (verify_peak, plain_peak) = {
         let (verify_out, verify_peak) =
-            measure_peak(|| verified.finish().expect("finish verified"));
-        let (plain_out, plain_peak) = measure_peak(|| plain.finish().expect("finish unverified"));
+            measure_peak(&guard, || verified.finish().expect("finish verified"));
+        let (plain_out, plain_peak) =
+            measure_peak(&guard, || plain.finish().expect("finish unverified"));
         assert_eq!(verify_out.data.len(), plain_out.data.len());
         (verify_peak, plain_peak)
     };

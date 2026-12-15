@@ -190,6 +190,8 @@ pub enum Message {
 
     // Data — opaque payloads
     MutationForward(Bytes),
+    /// A negotiated group of independently acknowledged replica writes.
+    MutationGroup(Vec<Bytes>),
     MutationAck(Bytes),
     ReadRequest(Bytes),
     ReadResponse(Bytes),
@@ -429,6 +431,7 @@ impl Message {
             Self::RaftInstallSnapshot(_) => MsgType::RaftInstallSnapshot,
             Self::RaftRepairSnapshotRequest(_) => MsgType::RaftRepairSnapshotRequest,
             Self::RaftRepairSnapshotResponse(_) => MsgType::RaftRepairSnapshotResponse,
+            Self::MutationGroup(_) => MsgType::MutationGroup,
             Self::MutationForward(_) => MsgType::MutationForward,
             Self::MutationAck(_) => MsgType::MutationAck,
             Self::ReadRequest(_) => MsgType::ReadRequest,
@@ -518,6 +521,20 @@ impl Message {
     /// Encode message body to bytes. Does NOT include the frame header.
     pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
         match self {
+            Self::MutationGroup(items) => {
+                if !(2..=8).contains(&items.len()) {
+                    return Err(NetError::Protocol("invalid group count".into()));
+                }
+                buf.reserve(1 + items.iter().map(|b| 4 + b.len()).sum::<usize>());
+                buf.put_u8(items.len() as u8);
+                for item in items {
+                    buf.put_u32(
+                        u32::try_from(item.len())
+                            .map_err(|_| NetError::Protocol("oversize group item".into()))?,
+                    );
+                    buf.extend_from_slice(item);
+                }
+            }
             Self::Handshake {
                 cluster_name,
                 host_id,
@@ -871,6 +888,30 @@ impl Message {
             }
             MsgType::RaftRepairSnapshotResponse => {
                 Self::RaftRepairSnapshotResponse(body.split_to(body.remaining()))
+            }
+            MsgType::MutationGroup => {
+                let Some(&count) = body.first() else {
+                    return Err(NetError::Protocol("missing group count".into()));
+                };
+                if !(2..=8).contains(&count) {
+                    return Err(NetError::Protocol("invalid group count".into()));
+                }
+                body.advance(1);
+                let mut items = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    let len = body
+                        .try_get_u32()
+                        .map_err(|_| NetError::Protocol("short group length".into()))?
+                        as usize;
+                    if len > body.len() {
+                        return Err(NetError::Protocol("short group item".into()));
+                    }
+                    items.push(body.split_to(len));
+                }
+                if !body.is_empty() {
+                    return Err(NetError::Protocol("trailing group bytes".into()));
+                }
+                Self::MutationGroup(items)
             }
             MsgType::MutationForward => Self::MutationForward(body.split_to(body.remaining())),
             MsgType::MutationAck => Self::MutationAck(body.split_to(body.remaining())),

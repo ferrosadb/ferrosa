@@ -743,6 +743,7 @@ async fn lane_actor_loop(
     };
     let mut pending_streams = VecDeque::new();
     let mut dispatch_retry_scheduled = false;
+    let mut carried = None;
     // Per-RPC outcomes fed back into connection health. A half-open socket has
     // no clean close for the alive watcher to observe, so this is the only
     // signal that the peer has stopped answering.
@@ -769,26 +770,30 @@ async fn lane_actor_loop(
         // promptly, so a release that lands before the first poll could be
         // missed and the thread stranded — exactly what the reaper exists to
         // prevent. One wake per 50 ms at idle, on the raft lane only.
-        let cmd = tokio::select! {
-            maybe = rx.recv() => match maybe {
-                Some(cmd) => cmd,
-                // All senders gone. The raft actor's context holds one, so this
-                // is the pooled/plain actors' exit path, unchanged.
-                None => break,
-            },
-            // A dispatched request ended: handled like any other command.
-            Some(done) = window.rpcs.next(), if !window.rpcs.is_empty() => done,
-            _ = async {
-                match &reaper {
-                    Some(reaper) => loop {
-                        if reaper.is_woken() {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    },
-                    None => std::future::pending::<()>().await,
-                }
-            } => break,
+        let cmd = if let Some(cmd) = carried.take() {
+            cmd
+        } else {
+            tokio::select! {
+                maybe = rx.recv() => match maybe {
+                    Some(cmd) => cmd,
+                    // All senders gone. The raft actor's context holds one, so this
+                    // is the pooled/plain actors' exit path, unchanged.
+                    None => break,
+                },
+                // A dispatched request ended: handled like any other command.
+                Some(done) = window.rpcs.next(), if !window.rpcs.is_empty() => done,
+                _ = async {
+                    match &reaper {
+                        Some(reaper) => loop {
+                            if reaper.is_woken() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        },
+                        None => std::future::pending::<()>().await,
+                    }
+                } => break,
+            }
         };
         match cmd {
             LaneCommand::Send {
@@ -814,6 +819,41 @@ async fn lane_actor_loop(
                         enqueued_at,
                     },
                 );
+                if lane == Lane::Data
+                    && matches!(
+                        pending_streams.back(),
+                        Some(PendingLaneCommand::Send {
+                            msg: Message::MutationForward(_),
+                            ..
+                        })
+                    )
+                    && matches!(&state, LaneState::Connected(c) if groups_enabled(c, &ctx.config))
+                {
+                    while pending_streams.len() < pending_stream_capacity.min(8) {
+                        match rx.try_recv() {
+                            Ok(LaneCommand::Send {
+                                msg: msg @ Message::MutationForward(_),
+                                timeout,
+                                enqueued_at,
+                                reply,
+                            }) => push_pending_stream(
+                                lane,
+                                &mut pending_streams,
+                                PendingLaneCommand::Send {
+                                    msg,
+                                    timeout,
+                                    enqueued_at,
+                                    reply,
+                                },
+                            ),
+                            Ok(other) => {
+                                carried = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
                 dispatch_retry_scheduled = dispatch_stream_window(
                     &state,
                     lane,
@@ -1149,7 +1189,6 @@ fn dispatch_stream_window(
                         continue;
                     }
                 };
-                metrics::record_lane_stream_wait(lane, enqueued_at.elapsed(), stream_limit);
                 if !metrics::try_start_rpc(lane, ctx.config.data_lane_max_in_flight) {
                     // Requeued with its original `enqueued_at`: the wait for
                     // the process-wide cap also counts against its budget.
@@ -1167,8 +1206,27 @@ fn dispatch_stream_window(
                     break;
                 }
 
+                metrics::record_lane_stream_wait(lane, enqueued_at.elapsed(), stream_limit);
                 window.in_flight_streams += 1;
                 let client = client.clone();
+                if lane == Lane::Data
+                    && matches!(msg, Message::MutationForward(_))
+                    && !pending_streams.is_empty()
+                    && groups_enabled(&client, &ctx.config)
+                {
+                    if let Some((items, others)) = collect_group(
+                        &msg,
+                        timeout,
+                        enqueued_at,
+                        pending_streams,
+                        ctx.config.max_frame_body_size as usize,
+                    ) {
+                        window.rpcs.push(Box::pin(send_group(
+                            *client, items, others, reply, remaining,
+                        )));
+                        continue;
+                    }
+                }
                 window.rpcs.push(Box::pin(async move {
                     let result =
                         rpc_outcome(lane, client.send_with_timeout(msg, lane, remaining)).await;
@@ -1199,7 +1257,6 @@ fn dispatch_stream_window(
                         continue;
                     }
                 };
-                metrics::record_lane_stream_wait(lane, enqueued_at.elapsed(), stream_limit);
                 if !metrics::try_start_rpc(lane, ctx.config.data_lane_max_in_flight) {
                     pending_streams.push_front(PendingLaneCommand::Fire {
                         msg,
@@ -1215,6 +1272,7 @@ fn dispatch_stream_window(
                     break;
                 }
 
+                metrics::record_lane_stream_wait(lane, enqueued_at.elapsed(), stream_limit);
                 window.in_flight_streams += 1;
                 let client = client.clone();
                 window.rpcs.push(Box::pin(async move {
@@ -1239,6 +1297,207 @@ fn dispatch_stream_window(
     }
     metrics::observe_lane_pending_streams(lane, pending_streams.len());
     retry_scheduled
+}
+
+type Reply = oneshot::Sender<Result<Message>>;
+
+fn groups_enabled(client: &RpcClient, config: &NetConfig) -> bool {
+    config.advertised_capabilities
+        & client.peer_capabilities()
+        & crate::handshake::CAP_MUTATION_GROUP
+        != 0
+}
+
+fn collect_group(
+    first: &Message,
+    timeout: Duration,
+    start: tokio::time::Instant,
+    queue: &mut VecDeque<PendingLaneCommand>,
+    max: usize,
+) -> Option<(Vec<bytes::Bytes>, Vec<Reply>)> {
+    let Message::MutationForward(first) = first else {
+        return None;
+    };
+    let mut len = 5 + first.len();
+    let mut items = Vec::new();
+    let mut others = Vec::new();
+    while items.len() < 8 {
+        let Some(PendingLaneCommand::Send {
+            msg: Message::MutationForward(body),
+            timeout: t,
+            reply,
+            enqueued_at,
+        }) = queue.front()
+        else {
+            break;
+        };
+        len += 4 + body.len();
+        if len > max
+            || *t != timeout
+            || *enqueued_at < start
+            || reply.is_closed()
+            || enqueued_at.elapsed() >= timeout
+        {
+            break;
+        }
+        if items.is_empty() {
+            items.reserve_exact(8);
+            others.reserve_exact(7);
+            items.push(first.clone());
+        }
+        let Some(PendingLaneCommand::Send {
+            msg: Message::MutationForward(body),
+            reply,
+            ..
+        }) = queue.pop_front()
+        else {
+            unreachable!()
+        };
+        items.push(body);
+        others.push(reply);
+    }
+    (!others.is_empty()).then_some((items, others))
+}
+
+#[test]
+fn grouped_failures_retain_retry_class() {
+    for error in [
+        NetError::Timeout("peer".into()),
+        NetError::reconnecting(),
+        NetError::overloaded(),
+        NetError::lane_shutdown(),
+    ] {
+        let sibling = sibling_error(&error);
+        assert_eq!(
+            std::mem::discriminant(error.kind()),
+            std::mem::discriminant(sibling.kind())
+        );
+    }
+}
+
+// Every caller needs the original error class to make the same retry decision.
+fn sibling_error(err: &NetError) -> NetError {
+    use NetErrorKind::*;
+    match err.kind() {
+        Timeout(s) => NetError::Timeout(s.clone()),
+        Reconnecting => NetError::reconnecting(),
+        Overloaded => NetError::overloaded(),
+        LaneShutdown => NetError::lane_shutdown(),
+        Io(e) => NetError::Io(
+            e.raw_os_error()
+                .map(std::io::Error::from_raw_os_error)
+                .unwrap_or_else(|| std::io::Error::new(e.kind(), e.to_string())),
+        ),
+        Protocol(s) => NetError::Protocol(s.clone()),
+        PeerSuspected(id) => NetError::PeerSuspected(*id),
+        FrameTooLarge { size, max } => FrameTooLarge {
+            size: *size,
+            max: *max,
+        }
+        .into(),
+        InvalidLane(n) => NetError::InvalidLane(*n),
+        UnknownMessageType(n) => NetError::UnknownMessageType(*n),
+        HandshakeFailed(s) => NetError::HandshakeFailed(s.clone()),
+        StartupFailed(s) => NetError::StartupFailed(s.clone()),
+        RemoteHandlerFailed {
+            msg_type,
+            kind,
+            detail,
+        } => RemoteHandlerFailed {
+            msg_type: *msg_type,
+            kind: *kind,
+            detail: detail.clone(),
+        }
+        .into(),
+    }
+}
+
+/// Validate the entire response before notifying any caller. An all-success
+/// response needs no results allocation. Only typed failures carry a body.
+fn decode_group_ack(msg: Message, count: usize) -> Result<Option<Vec<Result<Message>>>> {
+    use bytes::Buf;
+    let invalid = || NetError::Protocol("invalid grouped acknowledgement".into());
+    let Message::MutationAck(mut body) = msg else {
+        return Err(invalid());
+    };
+    if body.len() == count && body.iter().all(|v| *v == 1) {
+        return Ok(None);
+    }
+    let mut results = Vec::with_capacity(count);
+    for _ in 0..count {
+        let outcome = match body.try_get_u8().map_err(|_| invalid())? {
+            0 => Err(NetError::Timeout(
+                "replica withheld mutation acknowledgement".into(),
+            )),
+            1 => Ok(Message::MutationAck(bytes::Bytes::new())),
+            2 => {
+                let failure = crate::rpc::error_reply::RpcErrorReply::decode(&mut body)?;
+                Err(NetErrorKind::RemoteHandlerFailed {
+                    msg_type: crate::codec::MsgType::MutationForward,
+                    kind: failure.kind,
+                    detail: failure.detail,
+                }
+                .into())
+            }
+            _ => return Err(invalid()),
+        };
+        results.push(outcome);
+    }
+    if !body.is_empty() {
+        return Err(invalid());
+    }
+    Ok(Some(results))
+}
+
+#[test]
+fn group_ack_rejects_partial_trailing_and_unknown_statuses() {
+    for bad in [&[1u8][..], &[1, 1, 1], &[1, 3], &[1, 2, 6, 0, 3, 65]] {
+        assert!(
+            decode_group_ack(Message::MutationAck(bytes::Bytes::copy_from_slice(bad)), 2).is_err()
+        );
+    }
+}
+
+async fn send_group(
+    client: RpcClient,
+    items: Vec<bytes::Bytes>,
+    others: Vec<Reply>,
+    reply: Reply,
+    remaining: Duration,
+) -> LaneCommand {
+    let lane = Lane::Data;
+    let response = rpc_outcome(
+        lane,
+        client.send_with_timeout(Message::MutationGroup(items), lane, remaining),
+    )
+    .await;
+    metrics::finish_rpc(lane);
+    let result = match response.and_then(|msg| decode_group_ack(msg, others.len() + 1)) {
+        Ok(None) => {
+            for tx in others {
+                let _ = tx.send(Ok(Message::MutationAck(bytes::Bytes::new())));
+            }
+            Ok(Message::MutationAck(bytes::Bytes::new()))
+        }
+        Ok(Some(results)) => {
+            let mut replies = results.into_iter();
+            let first = replies.next().expect("validated nonempty group");
+            for (tx, outcome) in others.into_iter().zip(replies) {
+                let _ = tx.send(outcome);
+            }
+            first
+        }
+        Err(err) => {
+            if matches!(err.kind(), NetErrorKind::Timeout(_)) {
+                metrics::record_rpc_timeout(lane);
+            }
+            for tx in others {
+                let _ = tx.send(Err(sibling_error(&err)));
+            }
+            Err(err)
+        }
+    };
+    LaneCommand::SendComplete { result, reply }
 }
 
 fn push_pending_stream(
@@ -1810,7 +2069,9 @@ mod tests {
     /// A data lane over an in-memory socket that records every byte the
     /// client writes, to a peer that acks each request and keeps the frames it
     /// read, in order.
-    async fn counted_data_lane() -> (
+    async fn counted_data_lane(
+        batch: bool,
+    ) -> (
         LaneHandle,
         crate::rpc::write_batch::test_io::WriteProbe,
         Arc<parking_lot::Mutex<Vec<crate::codec::Frame>>>,
@@ -1821,7 +2082,10 @@ mod tests {
         let received = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let peer_received = Arc::clone(&received);
         tokio::spawn(async move {
-            let config = NetConfig::default();
+            let mut config = NetConfig::default();
+            if !batch {
+                config.advertised_capabilities &= !(1 << 14);
+            }
             let mut framed = tokio_util::codec::Framed::new(
                 peer_io,
                 crate::codec::InternodeCodec::new(config.max_frame_body_size),
@@ -1837,7 +2101,11 @@ mod tests {
                         frame.header.stream_id,
                         0,
                     ),
-                    body: bytes::Bytes::new(),
+                    body: if frame.header.msg_type as u8 == 0x84 {
+                        bytes::Bytes::from_static(&[1, 0, 1])
+                    } else {
+                        bytes::Bytes::new()
+                    },
                 };
                 peer_received.lock().push(frame);
                 framed.send(ack).await.expect("ack");
@@ -1869,6 +2137,131 @@ mod tests {
         (handle, probe, received)
     }
 
+    // Process-wide counters and slots must be isolated from other lane tests.
+    #[tokio::test]
+    async fn retries_charge_stream_wait_only_when_dispatched() {
+        const CHILD: &str = "FERROSA_TEST_LANE_WAIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "retries_charge_stream_wait_only_when_dispatched",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let metric = |key: &str| -> f64 {
+            metrics::render_prometheus()
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(' ')?;
+                    (name == key).then(|| value.parse().unwrap())
+                })
+                .unwrap()
+        };
+        let wait = || metric(r#"ferrosa_net_lane_stream_wait_seconds_total{lane="data"}"#);
+        for fire in [true, false] {
+            let before = wait();
+            let blocked = metric("ferrosa_net_data_lane_cap_blocked_total");
+            let (handle, _, frames) = counted_data_lane(false).await;
+            let cap = NetConfig::default().data_lane_max_in_flight;
+            for _ in 0..cap {
+                assert!(metrics::try_start_rpc(Lane::Data, cap));
+            }
+            let task = tokio::spawn(async move {
+                let msg = Message::MutationForward(mutation_body(7));
+                if fire {
+                    handle.fire(msg, None).await.unwrap();
+                } else {
+                    assert!(matches!(
+                        handle.send(msg, None).await,
+                        Ok(Message::MutationAck(_))
+                    ));
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while metric("ferrosa_net_data_lane_cap_blocked_total") < blocked + 2.0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(frames.lock().is_empty());
+            assert_eq!(wait(), before, "blocked retries have not dispatched");
+            for _ in 0..cap {
+                metrics::finish_rpc(Lane::Data);
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                task.await.unwrap();
+                while frames.lock().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(wait() > before);
+            let frames = frames.lock();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].body, mutation_body(7));
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_mutations_use_separate_streams_with_legacy_peer() {
+        let (handle, _, received) = counted_data_lane(false).await;
+        let replies = futures::future::join_all(
+            (0..3).map(|i| handle.send(Message::MutationForward(mutation_body(i)), None)),
+        )
+        .await;
+        assert!(replies.iter().all(Result::is_ok));
+        let frames = received.lock();
+        assert_eq!(frames.len(), 3);
+        assert!(frames
+            .iter()
+            .all(|f| f.header.msg_type == crate::codec::MsgType::MutationForward));
+    }
+
+    #[tokio::test]
+    async fn queued_mutations_share_one_stream_and_preserve_individual_failures() {
+        let (handle, _, received) = counted_data_lane(true).await;
+        let results = futures::future::join_all(
+            (0..3).map(|i| handle.send(Message::MutationForward(mutation_body(i)), None)),
+        )
+        .await;
+        let frames = received.lock();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].header.msg_type,
+            crate::codec::MsgType::MutationGroup
+        );
+        assert!(matches!(
+            results[1].as_ref().unwrap_err().kind(),
+            NetErrorKind::Timeout(_)
+        ));
+        let mut expected = vec![3u8];
+        for i in 0..3 {
+            expected.extend_from_slice(&206u32.to_be_bytes());
+            expected.extend_from_slice(&mutation_body(i));
+        }
+        assert_eq!(frames[0].body.as_ref(), expected);
+        assert!(matches!(
+            results.as_slice(),
+            [
+                Ok(Message::MutationAck(_)),
+                Err(_),
+                Ok(Message::MutationAck(_))
+            ]
+        ));
+    }
+
     /// A replica-write-sized body (206 bytes; 250 with the v1 header) that
     /// identifies `n`.
     fn mutation_body(n: u8) -> bytes::Bytes {
@@ -1883,7 +2276,7 @@ mod tests {
     async fn data_lane_requests_queued_together_share_a_socket_write() {
         use futures::StreamExt;
         const K: u8 = 16;
-        let (handle, probe, received) = counted_data_lane().await;
+        let (handle, probe, received) = counted_data_lane(false).await;
         let writes_before = probe.writes();
         let bytes_before = probe.bytes().len();
 
@@ -1928,7 +2321,7 @@ mod tests {
     /// waited on would show as elapsed time.
     #[tokio::test(start_paused = true)]
     async fn a_lone_data_lane_request_is_written_at_once() {
-        let (handle, probe, received) = counted_data_lane().await;
+        let (handle, probe, received) = counted_data_lane(false).await;
         let writes_before = probe.writes();
         let started = tokio::time::Instant::now();
         let ack = handle

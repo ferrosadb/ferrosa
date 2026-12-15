@@ -33,7 +33,7 @@ pub struct CountedLane {
 
 impl CountedLane {
     /// Open a data lane to an in-memory peer that acknowledges every
-    /// request with an empty `MutationAck`. Call inside a tokio runtime.
+    /// request with a `MutationAck`. Call inside a tokio runtime.
     pub async fn connect() -> Result<Self> {
         let (client_io, peer_io) = tokio::io::duplex(DUPLEX);
         let (client_io, probe) = CountingStream::counting_only(client_io);
@@ -95,7 +95,7 @@ impl CountedLane {
 }
 
 /// The peer: complete the handshake, then answer each request with an
-/// empty ack on the same stream.
+/// ack on the same stream.
 async fn ack_every_request(io: tokio::io::DuplexStream) {
     let config = NetConfig::default();
     let mut framed = Framed::new(io, InternodeCodec::new(config.max_frame_body_size));
@@ -111,18 +111,37 @@ async fn ack_every_request(io: tokio::io::DuplexStream) {
                 return;
             }
         };
+        let body = if request.header.msg_type == MsgType::MutationGroup {
+            let Ok(Message::MutationGroup(items)) =
+                Message::decode(MsgType::MutationGroup, &mut request.body.clone())
+            else {
+                return;
+            };
+            Bytes::from_static(&[1; 8]).slice(..items.len())
+        } else {
+            Bytes::new()
+        };
         let ack = Frame {
             header: FrameHeader::new(
                 MsgType::MutationAck,
                 Lane::Data,
                 request.header.stream_id,
-                0,
+                body.len() as u32,
             ),
-            body: Bytes::new(),
+            body,
         };
         if let Err(error) = framed.send(ack).await {
             tracing::error!(%error, "bench peer: write failed");
             return;
         }
     }
+}
+
+#[tokio::test]
+async fn benchmark_peer_acknowledges_every_queued_mutation() {
+    let lane = CountedLane::connect().await.unwrap();
+    let replies =
+        futures::future::join_all((0..17).map(|_| lane.send_mutation(Bytes::from_static(b"row"))))
+            .await;
+    assert!(replies.iter().all(Result::is_ok), "{replies:?}");
 }

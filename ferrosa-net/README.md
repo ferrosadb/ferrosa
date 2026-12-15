@@ -3,6 +3,23 @@
 > The internode transport: custom framed TCP wire protocol, PSK-HMAC handshake,
 > three priority lanes per peer, and a cancel-safe actor-based connection pool.
 
+## Replica write grouping
+
+When both peers advertise `CAP_MUTATION_GROUP`, the data lane can send two
+to eight already queued `MutationForward` requests in one stream. It never
+waits to fill a group. A lone write or an older peer uses the existing
+single-request format. Each group shares one frame limit and one deadline.
+Reads, fire-and-forget traffic, Raft and bulk traffic stay separate.
+
+The body uses a one-byte count and a big-endian u32 length per mutation.
+The receiver validates the full envelope before dispatching borrowed slices.
+Handlers run independently within a bounded join. All replies wait for the
+slowest member. In request order, 1 means applied, 0 means the replica withheld
+its acknowledgment (reported immediately as a timeout), and 2 carries an
+encoded RPC error. The sender validates every result before accepting any
+success. A transport failure affects the whole group. This protocol does
+not provide atomic multi-write semantics.
+
 ## What this crate is
 
 `ferrosa-net` owns the **wire protocol and peer lifecycle** for ferrosa's
@@ -400,3 +417,11 @@ blank value counts as unset.
 | `keepalive_interval_secs` | `FERROSA_NET_KEEPALIVE_INTERVAL_SECS` | 10 | gap between probes |
 | `keepalive_probes` | `FERROSA_NET_KEEPALIVE_PROBES` | 3 | unanswered probes before close |
 | `unacked_send_deadline_secs` | `FERROSA_NET_UNACKED_SEND_DEADLINE_SECS` | 30 | unacknowledged-send deadline (Linux `TCP_USER_TIMEOUT`) |
+
+### Peer lane wait accounting
+
+The stream wait total and maximum measure elapsed time from before mailbox
+reservation through dispatch. That includes queue reservation time, so do not
+add the two counters. A request waiting for process capacity contributes once
+when admitted. Failed attempts increment the cap-blocked counter. Reaching
+the per-peer stream limit can prevent a process admission attempt entirely.
