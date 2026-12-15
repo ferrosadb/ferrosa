@@ -1,5 +1,8 @@
 import FerrosaRust.Storage
 import FerrosaRust.Link.Count
+import FerrosaRust.RaftFrame
+import FerrosaRust.Link.RaftFrameModel
+import FerrosaRust.Link.RaftFrame
 
 /-! ## Rust, translated, and the theorems about it
 
