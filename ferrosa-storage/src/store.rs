@@ -11090,10 +11090,9 @@ impl<F: FlushTarget> TableStore<F> {
         // time, so the table is not materialized (I-4).
         guard
             .active
-            .for_each_partition_cloned(None, None, &mut |partition| add_partition(partition));
+            .scan_owned(None, None, &mut |partition| add_partition(partition));
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            flushing
-                .for_each_partition_cloned(None, None, &mut |partition| add_partition(partition));
+            flushing.scan_owned(None, None, &mut |partition| add_partition(partition));
         }
         drop(guard);
 
