@@ -1,7 +1,7 @@
 //! Module: Compression of `fnf` frame bodies with the table's codec.
 //! Correctness: A packed body decodes to exactly the length it declares, bounded by the reader's limit, or is refused.
-//! Last revised: 2026-12-13
-//! Last changed: Bodies are packed into buffers of their own so a batch can be packed in parallel.
+//! Last revised: 2026-12-15
+//! Last changed: A packer refuses Snappy/Deflate, which no fnf header flag names.
 //!
 //! The file header names one codec for the whole file. A frame whose body was
 //! compressed carries the `PACKED` flag and stores
@@ -49,12 +49,14 @@ impl FrameCodec {
         }
     }
 
-    /// The codec a writer configured with `compression` uses.
-    pub fn of(compression: &Compression) -> Self {
+    /// The codec a writer configured with `compression` uses, or `None` for
+    /// a codec ferrosa only reads (Snappy, Deflate), which no header names.
+    pub fn of(compression: &Compression) -> Option<Self> {
         match compression {
-            Compression::None => Self::None,
-            Compression::Lz4 => Self::Lz4,
-            Compression::Zstd { .. } => Self::Zstd,
+            Compression::None => Some(Self::None),
+            Compression::Lz4 => Some(Self::Lz4),
+            Compression::Zstd { .. } => Some(Self::Zstd),
+            Compression::Snappy | Compression::Deflate => None,
         }
     }
 
@@ -119,17 +121,21 @@ impl FrameCodec {
 #[derive(Debug)]
 pub struct Packer {
     compression: Compression,
+    codec: FrameCodec,
 }
 
 impl Packer {
-    /// A packer for `compression`.
-    pub fn new(compression: Compression) -> Self {
-        Self { compression }
+    /// A packer for `compression`. Refuses a codec no `fnf` header can name.
+    pub fn new(compression: Compression) -> Result<Self, FnfError> {
+        let codec = FrameCodec::of(&compression).ok_or(FnfError::ChainMisuse {
+            why: "fnf frames are compressed with LZ4, Zstd or nothing",
+        })?;
+        Ok(Self { compression, codec })
     }
 
     /// The codec recorded in the file header.
     pub fn codec(&self) -> FrameCodec {
-        FrameCodec::of(&self.compression)
+        self.codec
     }
 
     /// The packed form of `body` in a buffer of its own, or `None` when

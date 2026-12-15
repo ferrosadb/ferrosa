@@ -9,7 +9,8 @@
 `ferrosa-sstable` owns the binary, on-disk SSTable format. It reads and writes
 the **BTI (Big Trie-Indexed)** format that is the default in Apache Cassandra
 5.x — trie-indexed partition/row indexes, delta-encoded rows against a
-serialization header, LZ4/Zstd compression, and a Cassandra-compatible bloom
+serialization header, LZ4/Zstd compression (and read-only Snappy/Deflate for
+Cassandra-written files), and a Cassandra-compatible bloom
 filter. All I/O is synchronous and routes through the `ReadAt`/`WriteAt` traits,
 so the same reader/writer logic runs over a local file (`FileReadAt`) or an S3
 object (`S3ReadAt`, which lives in `ferrosa-storage`) without a runtime
@@ -124,7 +125,7 @@ resolution beyond the serialization header, or cluster routing.
   flush and compaction publish) are memory-held like any other; before this
   they were opened as plain files, so lookups through a freshly flushed reader
   did positional file reads until the reader was reopened.
-- **Compression** — `Compression::{None, Lz4, Zstd { level }}` with per-chunk
+- **Compression** — `Compression::{None, Lz4, Zstd { level }, Snappy, Deflate}` with per-chunk
   CRC32 validation on read. `compress_bound(len)` / `compress_into(src, dst)`
   (T-036) compress into a caller-owned buffer instead of returning a fresh
   `Vec`, for the streaming writer's `ChunkCompressor` to reuse per chunk.
@@ -150,6 +151,18 @@ resolution beyond the serialization header, or cluster routing.
   `decompress_none_refuses_more_than_the_caller_allowed`,
   `decompress_refuses_a_payload_that_declares_more_than_the_caller_allowed`,
   and `decompress_zstd_refuses_more_than_the_caller_allowed`.
+
+  `Compression::{Snappy, Deflate}` decode Cassandra's `SnappyCompressor`
+  (one raw Snappy block per chunk, `snap::raw`) and `DeflateCompressor` (one
+  zlib stream per chunk, `flate2`) chunks. Both are read-only: `compress`
+  and `compress_into` return `UnsupportedCompression` naming the codec. A
+  Snappy block whose declared length exceeds the destination, and a Deflate
+  stream that does not end inside it, are refused before or instead of being
+  truncated (`snappy_decodes_a_raw_block_and_refuses_one_larger_than_the_chunk`,
+  `deflate_decodes_a_zlib_stream_and_refuses_one_that_does_not_end`). Real
+  Cassandra 5.0 files for both, plus a compacted LZ4 file, are committed under
+  `tests/fixtures/cassandra_{snappy,deflate,lz4_compacted}` and read in
+  `tests/cassandra_compat.rs`.
 
   This is a per-call output bound, not a process-wide memory budget.
   The caller still determines the initial allocation size, and
@@ -372,7 +385,13 @@ local evidence does not establish an end-to-end throughput improvement.
   Cassandra *BTI* SSTable with collections via `SSTableReader` (its header has no
   Ferrosa byte — today collection/UDT imports read `Data.db` directly through
   `DataReader` with an explicit header). Tracked in t_83c4f093 / t_b7cec413.
-- **Snappy / Deflate compression** — only None / LZ4 / Zstd are supported.
+- **Writing Snappy / Deflate** — ferrosa reads both (Cassandra's
+  `SnappyCompressor` and `DeflateCompressor`) but writes only None / LZ4 /
+  Zstd; encoding either returns `UnsupportedCompression` naming it, and an
+  `fnf` framer refuses both before writing a header.
+- **Point lookup of row-indexed Cassandra partitions** — `get_partition`
+  misses or errors on real Cassandra 5.0 partitions that carry a `Rows.db` row
+  index, whatever the codec; full scans are correct (forge t_de515fd2).
 
 ## How it works
 
@@ -459,7 +478,9 @@ counts them. Each `DataReader` adds what it normalised to the
 External: `crc32fast`, `crossbeam-channel` (the `depth >= 1` write pump's
 `full`/`free`/error channels and stall-watchdog `select!`, T-033 — D7), `libc`
 (O_DIRECT/`F_NOCACHE`/`posix_fadvise`/`pwritev` for `direct::DirectWriter` and
-`pump::FileSink`), `arc-swap` (published immutable cache slots), `lru`, `lz4_flex`, `memmap2`, `rayon`, `tracing` (loud
+`pump::FileSink`), `arc-swap` (published immutable cache slots), `flate2`
+(decodes Cassandra Deflate chunks), `lru`, `lz4_flex`, `memmap2`, `rayon`,
+`snap` (decodes Cassandra Snappy chunks), `tracing` (loud
 fallback logging), `zstd` (>= 0.14.3, resets reused stream contexts so an
 abandoned compression cannot leak into the next chunk). **No async runtime** — positional I/O is
 synchronous; S3 wrappers live in `ferrosa-storage`.
@@ -698,7 +719,11 @@ serialization.
 
 `CompressionInfo::read` rejects negative signed fields, non-positive chunk
 lengths, inconsistent chunk counts, and offset lists that are not zero-based
-and strictly increasing. It validates the encoded option/offset extents before
+and strictly increasing. One extra offset is accepted: Cassandra's compaction
+writer ends with an empty chunk (no payload, CRC32 of nothing) that its own
+reader never addresses. The offset is kept as the end of the last data chunk,
+and `CompressionInfo::data_chunk_count()` (used for cache warming and
+residency) excludes it. It validates the encoded option/offset extents before
 walking them or allocating the offset vector. The `fuzz/` package keeps
 `sstable_offsets` and `checksum_parsing` targets seeded from the checked-in
 golden SSTables; the offset target pairs mutated metadata with the golden

@@ -592,7 +592,7 @@ struct CompressedSource<'a, 'b, R: ReadAt> {
 
 impl<R: ReadAt> crate::resident_cache::chunks::ChunkSource for CompressedSource<'_, '_, R> {
     fn chunk_count(&self) -> usize {
-        self.data.ci.chunk_offsets.len()
+        self.data.ci.data_chunk_count()
     }
     fn decoded_len(&self, _chunk: usize) -> usize {
         self.data.ci.chunk_length
@@ -1584,7 +1584,7 @@ impl<R: ReadAt> SSTableReader<R> {
             return file.directory.slots();
         }
         if let Some(ci) = &self.compression_info {
-            ci.chunk_offsets.len()
+            ci.data_chunk_count()
         } else if let Some(table) = &self.crc_table {
             table.crcs.len()
         } else {
@@ -4499,6 +4499,50 @@ mod tests {
             .expect("row is present");
         assert_eq!(suffix.rows.len(), 1);
         assert_eq!(native.stats().hits - after.hits, 1);
+    }
+
+    /// A Cassandra compaction output lists one empty trailing chunk after its
+    /// 26 data chunks (`tests/fixtures/cassandra_lz4_compacted`). Warming and
+    /// residency count data chunks only: decoding that empty chunk as LZ4
+    /// fails, so counting it would turn every warm of such a file into a
+    /// failure.
+    #[test]
+    fn warming_a_cassandra_compaction_output_skips_its_empty_trailing_chunk() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/cassandra_lz4_compacted");
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        let mut reader = SSTableReader::open(SSTableComponents {
+            data: read("Data.db"),
+            partitions: read("Partitions.db"),
+            rows: read("Rows.db"),
+            filter: read("Filter.db"),
+            compression_info: Some(read("CompressionInfo.db")),
+            statistics: read("Statistics.db"),
+        })
+        .unwrap();
+        let ci = reader.compression_info.as_ref().unwrap();
+        assert_eq!(
+            (ci.chunk_offsets.len(), ci.data_chunk_count()),
+            (27, 26),
+            "the fixture must carry the trailing empty chunk to test anything"
+        );
+
+        let native = crate::resident_cache::ResidentCache::new(4 * 1024 * 1024).unwrap();
+        reader.decompressed_chunks.resident = Some(native.handle());
+        let report = reader.warm_resident_cache(&crate::resident_cache::WarmConfig {
+            enabled: true,
+            rate_bytes_per_sec: 1 << 40,
+            max_bytes: 1 << 40,
+            max_duration: std::time::Duration::from_secs(10),
+            span_bytes: 64 * 1024,
+        });
+        assert_eq!(
+            report.outcome,
+            crate::resident_cache::WarmOutcome::Complete,
+            "{report:?}"
+        );
+        assert_eq!((report.chunks, report.warmed_chunks), (26, 26));
+        assert_eq!(reader.resident_data_chunks(), (26, 26));
     }
 
     #[test]

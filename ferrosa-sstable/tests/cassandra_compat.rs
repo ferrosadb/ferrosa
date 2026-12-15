@@ -1109,6 +1109,105 @@ fn read_cassandra_generated_ttl_cells() {
     // Full parsing test will be added once fixture naming is standardized
 }
 
+/// The value `tests/fixtures/cassandra_snappy/README.md` inserted for
+/// `(pk, ck)` (the deflate and compacted-LZ4 fixtures hold the same rows).
+fn compressed_fixture_value(pk: &str, ck: i32) -> String {
+    let repeats = usize::try_from(ck % 5 + 1).expect("ck is non-negative");
+    format!(
+        "{pk}:{ck}:{}",
+        "lorem ipsum dolor sit amet ".repeat(repeats)
+    )
+}
+
+/// Open a fixture a real Cassandra 5.0 wrote with `compressor` and assert
+/// every row reads back, in order, with the exact value that was inserted.
+///
+/// Reads by full scan, not `get_partition`: point lookups of partitions that
+/// carry a `Rows.db` row index fail for every codec, uncompressed included
+/// (forge t_de515fd2). Scanning keeps this test about the codec.
+fn assert_real_cassandra_compressed_fixture(fixture: &str, compressor: &str) {
+    let dir = fixture_dir(fixture).unwrap_or_else(|| {
+        panic!("fixture {fixture} is committed; see cassandra_snappy/README.md")
+    });
+    let info = load_component(&dir, "CompressionInfo.db");
+    assert!(
+        info.windows(compressor.len())
+            .any(|w| w == compressor.as_bytes()),
+        "{fixture}/CompressionInfo.db must name {compressor}: the fixture tests the codec it says"
+    );
+
+    let reader = SSTableReader::open(SSTableComponents {
+        data: load_component(&dir, "Data.db"),
+        partitions: load_component(&dir, "Partitions.db"),
+        rows: load_component(&dir, "Rows.db"),
+        filter: load_component(&dir, "Filter.db"),
+        compression_info: Some(info),
+        statistics: load_component(&dir, "Statistics.db"),
+    })
+    .unwrap_or_else(|e| panic!("{fixture}: open failed: {e}"));
+    assert_eq!(reader.key_count(), 5, "{fixture}: partition count");
+
+    let mut scan = reader
+        .partitions_iter()
+        .unwrap_or_else(|e| panic!("{fixture}: scan failed to start: {e}"));
+    let mut seen = Vec::new();
+    while let Some(partition) = scan
+        .next_partition()
+        .unwrap_or_else(|e| panic!("{fixture}: scan failed after {seen:?}: {e}"))
+    {
+        let pk = String::from_utf8(partition.key.key.as_bytes().to_vec()).expect("text key");
+        assert_eq!(partition.rows.len(), 200, "{fixture}: rows in {pk}");
+        for (ck, row) in (0..200i32).zip(&partition.rows) {
+            let values: Vec<&[u8]> = row
+                .cells
+                .iter()
+                .filter_map(|(_, cell)| cell.value.as_deref())
+                .collect();
+            assert_eq!(
+                values,
+                vec![compressed_fixture_value(&pk, ck).as_bytes()],
+                "{fixture}: value of ({pk}, {ck})"
+            );
+        }
+        seen.push(pk);
+    }
+    // Murmur3 token order, the same order the `multi_partition` fixture has.
+    assert_eq!(
+        seen,
+        ["echo", "delta", "alpha", "charlie", "bravo"],
+        "{fixture}: partitions in token order"
+    );
+}
+
+/// Real Cassandra 5.0 BTI SSTable written with `SnappyCompressor` and 4 KiB
+/// chunks (26 chunks, so chunk offsets and per-chunk CRCs are exercised).
+/// RED before this change: `open` refused `UnsupportedCompression("SnappyCompressor")`.
+#[test]
+fn read_real_cassandra_snappy_sstable() {
+    assert_real_cassandra_compressed_fixture("cassandra_snappy", "SnappyCompressor");
+}
+
+/// Real Cassandra 5.0 BTI SSTable written with `DeflateCompressor`. Cassandra
+/// flushes Deflate tables with LZ4 (`flush_compression: fast`), so a Deflate
+/// SSTable only exists after compaction, and carries compaction's trailing
+/// empty chunk (see `read_real_cassandra_compacted_lz4_sstable`).
+/// RED before this change: `open` refused `UnsupportedCompression("DeflateCompressor")`.
+#[test]
+fn read_real_cassandra_deflate_sstable() {
+    assert_real_cassandra_compressed_fixture("cassandra_deflate", "DeflateCompressor");
+}
+
+/// Real Cassandra 5.0 BTI SSTable rewritten by `nodetool compact`: its
+/// CompressionInfo.db lists 27 chunk offsets for 26 chunks of data, the last
+/// an empty chunk (no payload, CRC32 of nothing). Cassandra addresses chunks
+/// by position, so it never reads that chunk.
+/// RED before this change: `open` refused "chunk count does not match data
+/// length and chunk length" for an LZ4 file, so this is not codec-specific.
+#[test]
+fn read_real_cassandra_compacted_lz4_sstable() {
+    assert_real_cassandra_compressed_fixture("cassandra_lz4_compacted", "LZ4Compressor");
+}
+
 #[test]
 fn bloom_filter_matches_fixture_keys() {
     let Some(dir) = fixture_dir("multi_partition") else {
