@@ -3750,55 +3750,6 @@ fn position_iter_at_token<R: ReadAt + Send + Sync + 'static>(
     Ok(())
 }
 
-fn partition_with_matching_clustering(
-    partition: &Partition,
-    clustering: &[u8],
-) -> Option<Partition> {
-    let rows: Vec<Arc<Row>> = partition
-        .rows
-        .iter()
-        .filter(|row| row.clustering == clustering)
-        .map(Arc::clone)
-        .collect();
-
-    if rows.is_empty() && partition.deletion.is_live() && partition.static_row.is_none() {
-        return None;
-    }
-
-    Some(Partition {
-        key: partition.key.clone(),
-        deletion: partition.deletion,
-        static_row: partition.static_row.clone(),
-        rows,
-    })
-}
-
-fn clone_partition_limited(
-    partition: &Partition,
-    start_clustering: Option<&[u8]>,
-    row_limit: usize,
-    order: &ferrosa_common::ClusteringComparator,
-) -> Partition {
-    if row_limit == 0 {
-        return partition.clone();
-    }
-
-    Partition {
-        key: partition.key.clone(),
-        deletion: partition.deletion,
-        static_row: partition.static_row.clone(),
-        rows: partition
-            .rows
-            .iter()
-            .filter(|row| {
-                start_clustering.is_none_or(|start| order.compare(&row.clustering, start).is_gt())
-            })
-            .take(row_limit)
-            .cloned()
-            .collect(),
-    }
-}
-
 /// Add one live row to a scalar memtable index using the same predicate and
 /// key-encoding semantics for write-time maintenance and CREATE INDEX backfill.
 fn insert_scalar_memtable_index_row(
@@ -5413,12 +5364,12 @@ impl<F: FlushTarget> TableStore<F> {
         let key = crate::table_tombstone::table_tombstone_key_ref();
         let mut best = DeletionTime::LIVE;
         let mut corrupt: Option<CorruptSstableId> = None;
-        if let Some(p) = guard.active.get(key)? {
-            best = crate::table_tombstone::newest_deletion(best, p.deletion);
+        if let Some(deletion) = guard.active.partition_deletion(key)? {
+            best = crate::table_tombstone::newest_deletion(best, deletion);
         }
         for sealed in guard.flushing.iter() {
-            if let Some(p) = sealed.memtable.get(key)? {
-                best = crate::table_tombstone::newest_deletion(best, p.deletion);
+            if let Some(deletion) = sealed.memtable.partition_deletion(key)? {
+                best = crate::table_tombstone::newest_deletion(best, deletion);
             }
         }
         let token = key.token.0;
@@ -5553,33 +5504,34 @@ impl<F: FlushTarget> TableStore<F> {
         let mut sstables_skipped_by_timestamp = 0u64;
         let mut sstables_unbounded = 0u64;
 
+        // The memtables' share of the read. Coverage observes the slice, which
+        // is the whole partition whenever coverage is tracked: a table without
+        // clustering columns holds at most one row per partition, and coverage
+        // requires no start bound.
+        let order = self.clustering_order();
+        let slice = crate::memtable::RowSlice {
+            after: start_clustering,
+            limit: row_limit,
+            order: &order,
+        };
+
         // Active memtable
-        if let Some(p) = guard.active.get(key)? {
+        if let Some(p) = guard.active.read_slice(key, slice)? {
             memtable_hits += 1;
             if let Some(coverage) = coverage.as_mut() {
                 coverage.observe(&p);
             }
-            sources.push(clone_partition_limited(
-                &p,
-                start_clustering,
-                row_limit,
-                &self.clustering_order(),
-            ));
+            sources.push(p);
         }
 
         // Flushing memtable
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            if let Some(p) = flushing.get(key)? {
+            if let Some(p) = flushing.read_slice(key, slice)? {
                 flushing_hits += 1;
                 if let Some(coverage) = coverage.as_mut() {
                     coverage.observe(&p);
                 }
-                sources.push(clone_partition_limited(
-                    &p,
-                    start_clustering,
-                    row_limit,
-                    &self.clustering_order(),
-                ));
+                sources.push(p);
             }
         }
 
@@ -5864,17 +5816,13 @@ impl<F: FlushTarget> TableStore<F> {
         let mut sources: Vec<Partition> = Vec::new();
         let mut corrupt: Option<CorruptSstableId> = None;
 
-        if let Some(p) = guard.active.get(key)? {
-            if let Some(filtered) = partition_with_matching_clustering(&p, clustering) {
-                sources.push(filtered);
-            }
+        if let Some(filtered) = guard.active.get_row(key, clustering)? {
+            sources.push(filtered);
         }
 
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            if let Some(p) = flushing.get(key)? {
-                if let Some(filtered) = partition_with_matching_clustering(&p, clustering) {
-                    sources.push(filtered);
-                }
+            if let Some(filtered) = flushing.get_row(key, clustering)? {
+                sources.push(filtered);
             }
         }
 
@@ -6084,22 +6032,23 @@ impl<F: FlushTarget> TableStore<F> {
         let mut partition_delete_at = ferrosa_sstable::types::DeletionTime::LIVE;
         let mut mem_row_iters: Vec<std::vec::IntoIter<Arc<Row>>> = Vec::new();
 
-        if let Some(partition) = guard.active.get(key)? {
+        let every_row = crate::memtable::RowSlice::all(&order);
+        if let Some(partition) = guard.active.read_slice(key, every_row)? {
             if partition.deletion.marked_for_delete_at > partition_delete_at.marked_for_delete_at {
                 partition_delete_at = partition.deletion;
             }
-            let mut rows = partition.rows.clone();
+            let mut rows = partition.rows;
             rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
             mem_row_iters.push(rows.into_iter());
         }
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            if let Some(partition) = flushing.get(key)? {
+            if let Some(partition) = flushing.read_slice(key, every_row)? {
                 if partition.deletion.marked_for_delete_at
                     > partition_delete_at.marked_for_delete_at
                 {
                     partition_delete_at = partition.deletion;
                 }
-                let mut rows = partition.rows.clone();
+                let mut rows = partition.rows;
                 rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
                 mem_row_iters.push(rows.into_iter());
             }
