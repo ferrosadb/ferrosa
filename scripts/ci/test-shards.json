@@ -120,6 +120,7 @@
     "fnf_framing": 2,
     "fnf_table": 2,
     "formation_late_node_first_ddl_process": 3,
+    "front_end_per_request": 1,
     "fts_live_cluster": 2,
     "fulltext_replica_bulk_lane_budget": 2,
     "fulltext_replica_memory_bound": 3,

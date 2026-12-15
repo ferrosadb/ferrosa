@@ -99,6 +99,7 @@ fn measured_sizes() -> Vec<(&'static str, usize)> {
             &ctx,
             &insert,
             &mut insert_terms,
+            Some(&[0; 16]),
         )),
     ));
     let stmt = parser::parse("SELECT * FROM ks.t WHERE k = 1").expect("parse");

@@ -2396,8 +2396,14 @@ async fn handle_execute(
                 .await
             }
             Statement::Insert(insert) => {
-                crate::router::route_prepared_insert_fast_taking(state, &ctx, insert, bound_terms)
-                    .await
+                crate::router::route_prepared_insert_fast_taking(
+                    state,
+                    &ctx,
+                    insert,
+                    bound_terms,
+                    Some(&id),
+                )
+                .await
             }
             _ => None,
         };

@@ -960,7 +960,25 @@ pub fn parse_cql_type_in_keyspace(
     keyspace: &str,
     schema: &Schema,
 ) -> Result<CqlType, CqlError> {
+    #[cfg(any(test, feature = "test-util"))]
+    TYPE_NAME_PARSES.with(|n| n.set(n.get() + 1));
     ferrosa_row_bridge::parse_cql_type_in_keyspace(s, keyspace, schema).map_err(CqlError::from)
+}
+
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    /// Test-only: schema type names parsed on this thread through
+    /// [`parse_cql_type_in_keyspace`], the request path's only route to
+    /// `ferrosa_common::cql_type::names::scalar_from_name`.
+    static TYPE_NAME_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: how many schema type names this thread has parsed through
+/// [`parse_cql_type_in_keyspace`]. A prepared EXECUTE should parse none: its
+/// column types are resolved once per prepared statement and schema version.
+#[cfg(any(test, feature = "test-util"))]
+pub fn type_name_parses_on_this_thread() -> u64 {
+    TYPE_NAME_PARSES.with(std::cell::Cell::get)
 }
 
 // ---------------------------------------------------------------------------
