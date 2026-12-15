@@ -6739,7 +6739,7 @@ impl<F: FlushTarget> TableStore<F> {
         // "maybe a late write" — conservative in the safe direction, since a
         // write that lands during the snapshot also bumps it and forces the walk.
         let snapshot_epoch = old_active.write_epoch();
-        let mut partitions = old_active.snapshot();
+        let mut partitions = old_active.flush_rows();
         crate::metrics::observe_flush_phase(
             crate::metrics::FlushPhase::SnapshotMemtable,
             phase_start.elapsed(),
@@ -7448,7 +7448,7 @@ impl<F: FlushTarget> TableStore<F> {
         // Loaded once, and only if something actually needs replaying.
         let mut replay_ctx = None;
         if late_writer_drain_needed(old_active.as_ref(), snapshot_epoch) {
-            old_active.for_each_partition(None, None, &mut |p| {
+            old_active.scan(None, None, &mut |p| {
                 if !late_partition_needs_replay(&flushed_by_key, &expanded_keys, p) {
                     return true;
                 }
@@ -7700,7 +7700,7 @@ impl<F: FlushTarget> TableStore<F> {
             };
             let mut replay_ctx = None;
             let order = self.clustering_order();
-            old_active.for_each_partition(None, None, &mut |p| {
+            old_active.scan(None, None, &mut |p| {
                 let images = by_key.get(&p.key).map(Vec::as_slice).unwrap_or(&[]);
                 if !segmented_partition_needs_replay(images, p, &order) {
                     return true;
@@ -7924,7 +7924,7 @@ impl<F: FlushTarget> TableStore<F> {
         // check skips this walk entirely when nothing landed after the snapshot.
         let mut replay_ctx = None;
         if late_writer_drain_needed(old_active.as_ref(), snapshot_epoch) {
-            old_active.for_each_partition(None, None, &mut |p| {
+            old_active.scan(None, None, &mut |p| {
                 if !late_partition_needs_replay(&flushed_by_key, &expanded_keys, p) {
                     return true;
                 }
