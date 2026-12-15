@@ -1,5 +1,5 @@
-//! Last revised: 2026-11-05
-//! Last changed: retain bounded physical metadata for canonical projection ordering.
+//! Last revised: 2026-12-15
+//! Last changed: `ensure_rows_strictly_ordered` for the replica merge, which must not trust a replica's row order (t_f8252859).
 //! Correctness: Stable LWW reconciliation and collection-path tests.
 //!
 //! Read-path merge for partitions from multiple SSTables and memtables.

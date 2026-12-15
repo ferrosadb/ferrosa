@@ -1436,6 +1436,16 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   serving a silent partial — compaction's legacy-format rewrite is the at-rest
   fix.
 
+- **`merge::ensure_rows_strictly_ordered`** puts one source's rows into strict
+  clustering order, folding a repeated key by last-write-wins, and leaves rows
+  that already are untouched (one comparison per row, no allocation). The
+  coordinator's replica merge in `ferrosa-cluster` runs it on every fragment a
+  replica sends, because a replica on a pre-clustering-order-v2 build (0.38.10)
+  streams raw byte order (t_f8252859). Shares `sort_and_fold_rows` with
+  `merge_partitions` and `ensure_partition_rows_sorted`. Lean model:
+  `specs/lean4-rust/FerrosaRust/Link/RowOrderModel.lean`, tied by the proptest
+  `merge::tests::ensure_rows_strictly_ordered_matches_the_lean_model`.
+
 - **A range scan whose consumer stopped reading pauses and gives back its
   thread (ST-82, ST-84).** Every range producer (`range_iter`,
   `range_iter_projected` and the `*_fragmented` variants) is a `RangeScan` on

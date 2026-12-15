@@ -154,9 +154,12 @@ fn visible(partitions: Vec<Partition>) -> Visible {
 /// assertions below prove nothing: every 0.38.10 partition is in raw byte
 /// order, and at least one is NOT in typed order.
 fn assert_fixture_is_legacy_order(table: &str, legacy: &[Partition], order: &ClusteringComparator) {
+    // Raw byte order is the opaque-key comparator's order.
+    let bytes = ClusteringComparator::from_types(["blob"]);
     for p in legacy {
         assert!(
-            p.rows.is_sorted_by(|a, b| a.clustering <= b.clustering),
+            p.rows
+                .is_sorted_by(|a, b| bytes.compare(&a.clustering, &b.clustering).is_le()),
             "{table}: a 0.38.10 partition is not in raw byte order"
         );
     }

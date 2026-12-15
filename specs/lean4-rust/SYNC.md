@@ -132,6 +132,15 @@ trust:
     the bincode body with a width (golden-byte tests) and that the frame carries the width
     (`raft_forward::char_width_capnp_wire_compat_tests`).
 
+  - `Link/RowOrderModel.lean` is a MODEL of `ferrosa_storage::merge::ensure_rows_strictly_ordered`
+    (t_f8252859), not an extraction: the body is `is_sorted_by`, a stable `sort_by`, `dedup_by` and
+    the typed clustering comparator, none of which the Aeneas standard library models. It proves
+    that the model's output is strictly ordered, holds exactly the input's keys, holds no key twice,
+    and keeps the newest row of each key. The proptest
+    `merge::tests::ensure_rows_strictly_ordered_matches_the_lean_model` checks the same four
+    properties against the Rust over random signed keys; that test, not the toolchain, is the tie,
+    so `check-sync.sh` does not watch this file.
+
 ## What "linked" does and does not mean yet
 
 Three theorems in `Link/Count.lean` are stated over extracted constants, and two of the three
