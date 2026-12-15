@@ -9545,3 +9545,74 @@ async fn http_limit_short_circuits_expansion_hydration() {
          limited={read_2} unlimited={read_all}"
     );
 }
+
+/// t_743d269f / t_04660ccf — a write's result is its RETURN projection, or nothing.
+///
+/// Two defects in one place:
+///  * `CREATE (m:Movie {title: …}) RETURN m.title` returned **null** for the property
+///    just written: the projection resolved only a bare variable (`RETURN m`), so any
+///    property expression fell to null.
+///  * A write with **no** RETURN answered a synthetic `status` row ("created 1
+///    vertices"). Neo4j returns no rows; write counts belong in the summary, not in a
+///    record.
+///
+/// The existing `http_create_with_return_round_trip` asserted only that a row EXISTED,
+/// which is why a row full of nulls passed it. This asserts the values.
+///
+/// RED as written: the property comes back null and the no-RETURN case returns one row.
+#[tokio::test]
+async fn http_create_return_projects_the_values_it_wrote() {
+    let (schema, storage, _dir) = setup();
+    create_social_graph_schema(&schema);
+    register_social_tables_with_storage(&storage);
+    let app = build_app(Arc::clone(&schema), Arc::clone(&storage));
+
+    let resp = app
+        .oneshot(json_request(
+            "POST",
+            "/graph/query",
+            Some(serde_json::json!({
+                "query": "CREATE (p:Person {name: 'Grace', age: 85}) \
+                          RETURN p.name, p.age",
+                "keyspace": "social"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    let row = &body["rows"][0];
+    assert_eq!(
+        row[0], "Grace",
+        "RETURN of a property just written reports the value, not null: {body}"
+    );
+    assert_eq!(row[1], 85, "and the second property: {body}");
+}
+
+/// A write with no RETURN returns NO rows, not a synthetic status row.
+#[tokio::test]
+async fn http_create_without_return_returns_no_rows() {
+    let (schema, storage, _dir) = setup();
+    create_social_graph_schema(&schema);
+    register_social_tables_with_storage(&storage);
+    let app = build_app(Arc::clone(&schema), Arc::clone(&storage));
+
+    let resp = app
+        .oneshot(json_request(
+            "POST",
+            "/graph/query",
+            Some(serde_json::json!({
+                "query": "CREATE (p:Person {name: 'Ada'})",
+                "keyspace": "social"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    let rows = body["rows"].as_array().expect("rows array");
+    assert!(
+        rows.is_empty(),
+        "a write with no RETURN returns no rows; counts belong in the summary, got {body}"
+    );
+}
