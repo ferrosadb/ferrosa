@@ -100,7 +100,8 @@ pub(crate) struct StorageRuntimeTuning {
 /// before it converts to the row trie, whose writes cost the same at any size
 /// (`memtable::mem_partition`). Default
 /// [`crate::memtable::DEFAULT_SMALL_PARTITION_ROWS`]; `0` keeps every
-/// partition in the trie; at most [`crate::memtable::MAX_SMALL_PARTITION_ROWS`].
+/// partition in the trie; the accepted values are
+/// [`crate::memtable::SMALL_PARTITION_ROWS_RANGE`].
 /// A malformed or out-of-range value is an error naming the variable.
 pub(crate) const MEMTABLE_SMALL_PARTITION_ROWS_ENV: &str = "FERROSA_MEMTABLE_SMALL_PARTITION_ROWS";
 
@@ -285,8 +286,8 @@ impl StorageRuntimeTuning {
             memtable_small_partition_rows: read_usize(
                 MEMTABLE_SMALL_PARTITION_ROWS_ENV,
                 defaults.memtable_small_partition_rows,
-                0,
-                crate::memtable::MAX_SMALL_PARTITION_ROWS,
+                *crate::memtable::SMALL_PARTITION_ROWS_RANGE.start(),
+                *crate::memtable::SMALL_PARTITION_ROWS_RANGE.end(),
             )?,
         })
     }
@@ -777,14 +778,15 @@ mod tests {
     /// to the trie's leaf size, and refuses anything else naming the variable.
     #[test]
     fn small_partition_rows_is_bounded_and_fails_loud() {
-        use crate::memtable::{DEFAULT_SMALL_PARTITION_ROWS, MAX_SMALL_PARTITION_ROWS};
+        use crate::memtable::{DEFAULT_SMALL_PARTITION_ROWS, SMALL_PARTITION_ROWS_RANGE};
+        let max = *SMALL_PARTITION_ROWS_RANGE.end();
         let parse = |raw: &str| {
             parse_usize_env(
                 MEMTABLE_SMALL_PARTITION_ROWS_ENV,
                 Ok(raw.into()),
                 DEFAULT_SMALL_PARTITION_ROWS,
                 0,
-                MAX_SMALL_PARTITION_ROWS,
+                max,
             )
         };
         assert_eq!(
@@ -794,10 +796,7 @@ mod tests {
         assert_eq!(parse("0"), Ok(0));
         assert_eq!(parse(" 64 "), Ok(64));
         assert_eq!(parse(""), Ok(DEFAULT_SMALL_PARTITION_ROWS));
-        assert_eq!(
-            parse(&MAX_SMALL_PARTITION_ROWS.to_string()),
-            Ok(MAX_SMALL_PARTITION_ROWS)
-        );
+        assert_eq!(parse(&max.to_string()), Ok(max));
         for bad in ["4097", "-1", "lots", "1.5"] {
             let err = parse(bad).unwrap_err();
             assert!(

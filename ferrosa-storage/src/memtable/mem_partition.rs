@@ -49,10 +49,12 @@ use super::RowSlice;
 /// longer than one leaf. `[storage] memtable_small_partition_rows`.
 pub const DEFAULT_SMALL_PARTITION_ROWS: usize = 128;
 
-/// The largest accepted `memtable_small_partition_rows`. Above it a
-/// mid-partition insert into the `Vec` costs more than the trie it would have
-/// used, which is the defect t_1150572d removed.
-pub const MAX_SMALL_PARTITION_ROWS: usize = 4096;
+/// The accepted `memtable_small_partition_rows` values. `0` keeps every
+/// partition in the trie; above the end a mid-partition insert into the `Vec`
+/// costs more than the trie it would have used, which is the defect t_1150572d
+/// removed. A representation bound, not a result bound: every row is kept and
+/// read either way.
+pub const SMALL_PARTITION_ROWS_RANGE: std::ops::RangeInclusive<usize> = 0..=4096;
 
 /// One partition held by a memtable. See the module docs.
 #[derive(Clone)]
@@ -294,7 +296,9 @@ impl MemPartition {
     /// An owned copy of the partition. Rows are shared, not copied.
     pub(crate) fn to_partition(&self) -> Partition {
         match &self.body {
-            Body::Small(partition) => Partition::clone(partition),
+            Body::Small(partition) => {
+                self.with_rows(partition.rows.iter().map(Arc::clone).collect())
+            }
             Body::Large(large) => large.to_partition(),
         }
     }
