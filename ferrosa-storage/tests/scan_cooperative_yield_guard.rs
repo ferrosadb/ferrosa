@@ -40,8 +40,10 @@ fn range_scan_run_body(src: &str) -> &str {
 }
 
 /// Functions that may call `global_pool()`: the one helper that routes a range
-/// scan through the scheduler.
-const POOL_HELPERS: [&str; 1] = ["spawn_resumable_range_scan"];
+/// scan through the scheduler. It records each admission so a consumer can tell
+/// queue wait from a wedged walk (t_4b7d9c72); `spawn_resumable_range_scan` is
+/// now a test-only wrapper around it.
+const POOL_HELPERS: [&str; 1] = ["spawn_resumable_range_scan_with_admission"];
 
 /// `store.rs` up to its unit-test module: the guards are about production
 /// call paths, and the tests drive the helpers directly.
@@ -74,10 +76,10 @@ fn scheduler_pool_is_reached_only_through_the_range_scan_helper() {
     // B1 T1.5 / FM-6 — interactive point-read bypass. Three invariants keep the
     // scheduler off the point-read path:
     //   (a) `global_pool()` is called ONLY inside `spawn_resumable_range_scan`;
-    //   (b) `spawn_resumable_range_scan(...)` is called only from
-    //       `range_scan_stream`; and
-    //   (c) `range_scan_stream` and `whole_partition_range_scan` are called only
-    //       from `range_iter*` (or each other).
+    //   (b) that helper is called only from `range_scan_stream_with_admission`
+    //       (and the `#[cfg(test)]` wrapper `spawn_resumable_range_scan`); and
+    //   (c) `range_scan_stream[_with_admission]` and `whole_partition_range_scan`
+    //       are called only from `range_iter*` (or each other).
     // Together they guarantee the point-read methods (`read` /
     // `read_limited_rows` / `read_clustering_row`) never touch the scheduler, so a
     // `PartitionKeyLookup` has zero scheduler calls.
@@ -99,23 +101,35 @@ fn scheduler_pool_is_reached_only_through_the_range_scan_helper() {
         "expected {POOL_HELPERS:?} to call global_pool()"
     );
 
+    let wrapper_at = src
+        .find("fn spawn_resumable_range_scan<")
+        .expect("the test-only wrapper exists");
+    assert!(
+        src[..wrapper_at].trim_end().ends_with("#[cfg(test)]"),
+        "spawn_resumable_range_scan must stay #[cfg(test)]: production reaches the pool only \
+         through spawn_resumable_range_scan_with_admission (T1.5 / FM-6)"
+    );
+
     let mut call_sites = 0usize;
-    for (idx, _) in src.match_indices("spawn_resumable_range_scan(tx") {
+    for (idx, _) in src.match_indices("spawn_resumable_range_scan_with_admission(tx") {
         let name = enclosing_fn_name(&src, idx);
-        assert_eq!(
-            name, "range_scan_stream",
-            "spawn_resumable_range_scan is called from `{name}` (T1.5 / FM-6)"
+        assert!(
+            name == "range_scan_stream_with_admission" || name == "spawn_resumable_range_scan",
+            "spawn_resumable_range_scan_with_admission is called from `{name}` (T1.5 / FM-6)"
         );
         call_sites += 1;
     }
     for pattern in [
         "self.range_scan_stream(",
+        "self.range_scan_stream_with_admission(",
         "self.whole_partition_range_scan(",
     ] {
         for (idx, _) in src.match_indices(pattern) {
             let name = enclosing_fn_name(&src, idx);
             assert!(
-                name.contains("range_iter") || name == "whole_partition_range_scan",
+                name.contains("range_iter")
+                    || name == "whole_partition_range_scan"
+                    || name == "range_scan_stream",
                 "{pattern} is called from `{name}` — only range_iter* scan producers may \
                  route work through the scheduler pool (T1.5 / FM-6)."
             );
