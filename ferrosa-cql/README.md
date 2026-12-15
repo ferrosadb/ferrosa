@@ -49,6 +49,13 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
 - **Frame codec** (`frame.rs`) — `tokio_util::codec` `Framed` decoder/encoder for
   the 9-byte CQL header + body, opcode table, LZ4/Snappy body compression, and a
   custom `STREAMING_FLAG` (bit 0x10) for SUBSCRIBE response frames.
+  **Compression by protocol version (CQL-36).** v4 compresses each envelope
+  with LZ4 or Snappy. v5 segments define LZ4 only (`native_protocol_v5.spec`
+  §2.3), so a v5 STARTUP asking for Snappy is refused with the reference's
+  protocol error, "Snappy compression is not supported in protocol V5", and
+  commits nothing. A codec configured for v5 + Snappy anyway sends its segments
+  uncompressed and refuses a compressed one by name. A Snappy encode error is
+  returned, never replaced by the uncompressed input.
   **Read buffer refill (2026-12-10, `read_room.rs`).** `Framed` tops its read
   buffer up to one byte of room only, and every decoded frame takes its bytes
   out of that room, so over each 8 KiB a request was split across two reads and
@@ -122,7 +129,11 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   scalar aggregates (`SUM`/`MIN`/`MAX`/`AVG`) fold through an O(1) streaming
   accumulator (`stream_builtin_aggregates`) over the uncapped
   `range_read_stream_all_with` (exact over the whole table, no `all_rows`
-  materialization); a user `LIMIT N` above the storage OOM guard streams
+  materialization). Their result is typed by one table,
+  `builtin_aggregate_result_type`, the same one that encodes the value:
+  integer columns keep their type (`avg(int)` is an `int`, truncated, as in
+  Cassandra), `float` stays `float`, `counter` is `bigint`, and every other
+  type is `double` (CQL-34). A user `LIMIT N` above the storage OOM guard streams
   (take-`N`) instead of a `Vec` materialization.
   **Result cursors** (`result_cursor.rs`). A full-table SELECT whose result
   cannot be produced in scan order — `ORDER BY` (with or without `LIMIT`),
@@ -241,6 +252,12 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   Map element assignments (`map[key] = value`) are emitted as complex cells
   whose path is the encoded key and whose value is the encoded map value. They
   therefore compose safely with whole-map inserts and later key removals.
+  `DELETE m[key]` writes the matching element tombstone at that path (the same
+  cell `m = m - {key}` writes), so the other entries survive, before and after
+  a flush (`router::build_delete_mutation`, t_9f4fed77). A prepared `DELETE
+  m[?]` binds the key first, as `key(m)`. An element delete on a frozen map
+  and a list delete by index (`DELETE l[i]`, t_fa0c1930) are refused by name
+  and change nothing.
   **Timestamp bounds validation (Bug C, t_a0f922a3)**: `validate_timestamp_ms`
   rejects any `timestamp` cell outside `[TIMESTAMP_MIN_MS, TIMESTAMP_MAX_MS]`
   (the `ferrosa_common::temporal` calendar range, years -262143..=262142, which
@@ -261,7 +278,9 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   MD5 of the query text, weight-bounded. EXECUTE preserves the exact wire
   encoding for scalar types that lack lossless parser literals (`date`, `time`,
   `duration`, `decimal`, and arbitrarily large `varint`) until the value is
-  decoded against its prepared column type.
+  decoded against its prepared column type. A value bound as "not set"
+  (length -2) leaves its column untouched: the write it names is dropped
+  before routing, and an unset key or condition is refused (CQL-33).
 - **Pagination** (`paging.rs`) — opaque `paging_state` cursor (pk + ck +
   remaining-in-partition flag, HMAC-signed) for CQL v5 paging. Queries served
   from a result cursor carry a different token instead (`result_cursor::CursorToken`:
@@ -312,6 +331,22 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   `BEGIN` / body / `COMMIT` statements and the documented single-query
   `BEGIN TRANSACTION; ...; COMMIT TRANSACTION;` block form use the same
   registry-backed Accord path; body errors roll the block back immediately.
+  **Counter tables follow Cassandra's rules (CQL-35).** INSERT into a counter
+  table is refused on every path (QUERY, prepared EXECUTE, BATCH), and CREATE
+  TABLE refuses mixing counter with non-counter columns and a counter key.
+  **Every column type must resolve (CQL-36).** CREATE TABLE and ALTER TABLE
+  ADD refuse a type that names neither a built-in type nor a user type in the
+  keyspace, nested types included, with Cassandra's `Unknown type ks.name`.
+  **A not-applied conditional write shows Cassandra's columns (CQL-37).**
+  `[applied]=false` alone when the row is missing, the whole row for
+  `IF [NOT] EXISTS`, and only the conditioned columns for `IF <col> ...`, on
+  the standalone and the Accord path alike.
+  **writetime/ttl columns are named by their call (CQL-39).** `writetime(a)`
+  and `ttl(t)` name their result columns `writetime(a)` / `ttl(t)` in QUERY,
+  EXECUTE and PREPARE metadata; an alias still wins.
+  **system_schema.types matches Cassandra (CQL-38).** Field types are written
+  frozen (`frozen<set<text>>`, `frozen<address>`), and the route honours its
+  WHERE clause and SELECT list.
   **Every conditional write is evaluated, never dropped (t_cd5142b5).**
   Standalone `UPDATE`/`DELETE ... IF <cond>`, `IF EXISTS` and `INSERT ... IF NOT
   EXISTS` read the current row and evaluate the clause with the same
@@ -709,6 +744,11 @@ bind values and partition reads still run for every execution. No row results ar
 memoized. Result type resolution and projection-vector construction still occur per
 request; this is not an allocation-free query path.
 
+Only tables present in the schema snapshot take the prepared fast path. A table the
+general SELECT path synthesizes (the `system_schema` tables, virtual tables) falls
+through to it, so a prepared schema probe returns the same rows as the unprepared
+query; a genuinely missing table is still reported there (t_1bb1ac67).
+
 The configured prepared-cache approximate byte weight is divided 75% for AST plans
 and 25% for storage layouts. Layout weights include vector/string capacity. These
 Moka eviction limits are cache weights, not a hard process RSS limit; active Arc
@@ -723,6 +763,12 @@ A no-LIMIT `fts_score()` query materializes the complete scored match set;
 key-only no-LIMIT queries keep the bounded streaming path. `fts_score()` is
 rejected without an `fts_match` predicate. The parser does not accept
 `SELECT *, fts_score(...)`; project columns explicitly.
+
+## Projected scans and unread columns (t_f78d3899)
+
+A projected scan's rows carry value-elided cells for columns outside the SELECT
+list, so a row alive only through such a column is still returned. The router
+decodes every projected stream with `ferrosa_row_bridge::projected_storage_to_table`.
 
 ## Socket tunables
 

@@ -806,29 +806,46 @@ fn ferrosa_projected_read_over_complex_column() {
     writer.add_partition(&partition).unwrap();
     let output = writer.finish().unwrap();
 
+    // A projected read keeps every cell's metadata, so row visibility is decided
+    // from the whole row (t_f78d3899), and elides the value of each cell outside
+    // the projection to empty bytes.
+    let elided: &[u8] = &[];
+
     // Project only the scalar column (ordinal 1): the list complex framing must
-    // be skipped without drift.
+    // be skipped without drift, its element kept with its path and no value.
     let mut reader = DataReader::new(&output.data, &header, 0);
     let p = reader
         .read_partition_projected(&[1])
         .unwrap()
         .expect("partition");
     let cells = &p.rows[0].cells;
-    assert_eq!(cells.len(), 1, "only the projected scalar column");
-    assert_eq!(cells[0].0, 1);
-    assert_eq!(cells[0].1.value.as_deref(), Some(&42i32.to_be_bytes()[..]));
+    assert_eq!(
+        cells.len(),
+        2,
+        "the projected scalar and the elided list element"
+    );
+    assert_eq!(cells[0].0, 0);
+    assert_eq!(cells[0].1.path.as_deref(), Some(&lp[..]));
+    assert_eq!(cells[0].1.value.as_deref(), Some(elided));
+    assert_eq!(cells[0].1.timestamp, ts);
+    assert_eq!(cells[1].0, 1);
+    assert_eq!(cells[1].1.value.as_deref(), Some(&42i32.to_be_bytes()[..]));
 
-    // Project only the list column (ordinal 0): its element cell comes back.
+    // Project only the list column (ordinal 0): its element cell comes back, and
+    // the scalar is elided.
     let mut reader = DataReader::new(&output.data, &header, 0);
     let p = reader
         .read_partition_projected(&[0])
         .unwrap()
         .expect("partition");
     let cells = &p.rows[0].cells;
-    assert_eq!(cells.len(), 1, "one list element");
+    assert_eq!(cells.len(), 2, "the list element and the elided scalar");
     assert_eq!(cells[0].0, 0);
     assert_eq!(cells[0].1.path.as_deref(), Some(&lp[..]));
     assert_eq!(cells[0].1.value.as_deref(), Some(&99i32.to_be_bytes()[..]));
+    assert_eq!(cells[1].0, 1);
+    assert_eq!(cells[1].1.value.as_deref(), Some(elided));
+    assert_eq!(cells[1].1.timestamp, ts);
 }
 
 #[test]
@@ -1107,6 +1124,218 @@ fn read_cassandra_generated_ttl_cells() {
     // When fixtures exist, verify expiring cells are parsed with correct TTL
     eprintln!("Cassandra TTL fixture directory exists at {:?}", dir);
     // Full parsing test will be added once fixture naming is standardized
+}
+
+/// The value `tests/fixtures/cassandra_snappy/README.md` inserted for
+/// `(pk, ck)` (the deflate and compacted-LZ4 fixtures hold the same rows).
+fn compressed_fixture_value(pk: &str, ck: i32) -> String {
+    let repeats = usize::try_from(ck % 5 + 1).expect("ck is non-negative");
+    format!(
+        "{pk}:{ck}:{}",
+        "lorem ipsum dolor sit amet ".repeat(repeats)
+    )
+}
+
+/// The three real Cassandra 5.0 fixtures holding the same rows, with the
+/// codec each one's CompressionInfo.db names.
+const REAL_CASSANDRA_FIXTURES: [(&str, &str); 3] = [
+    ("cassandra_snappy", "SnappyCompressor"),
+    ("cassandra_deflate", "DeflateCompressor"),
+    ("cassandra_lz4_compacted", "LZ4Compressor"),
+];
+
+/// Partition keys of the real Cassandra fixtures, in Murmur3 token order.
+const REAL_CASSANDRA_KEYS: [&str; 5] = ["echo", "delta", "alpha", "charlie", "bravo"];
+
+/// Open a fixture a real Cassandra 5.0 wrote with `compressor`, checking the
+/// fixture really carries that codec.
+fn open_real_cassandra_fixture(fixture: &str, compressor: &str) -> SSTableReader<Vec<u8>> {
+    let dir = fixture_dir(fixture).unwrap_or_else(|| {
+        panic!("fixture {fixture} is committed; see cassandra_snappy/README.md")
+    });
+    let info = load_component(&dir, "CompressionInfo.db");
+    assert!(
+        info.windows(compressor.len())
+            .any(|w| w == compressor.as_bytes()),
+        "{fixture}/CompressionInfo.db must name {compressor}: the fixture tests the codec it says"
+    );
+
+    let reader = SSTableReader::open(SSTableComponents {
+        data: load_component(&dir, "Data.db"),
+        partitions: load_component(&dir, "Partitions.db"),
+        rows: load_component(&dir, "Rows.db"),
+        filter: load_component(&dir, "Filter.db"),
+        compression_info: Some(info),
+        statistics: load_component(&dir, "Statistics.db"),
+    })
+    .unwrap_or_else(|e| panic!("{fixture}: open failed: {e}"));
+    assert_eq!(reader.key_count(), 5, "{fixture}: partition count");
+    reader
+}
+
+/// Assert `partition` is `pk` holding exactly the fixture rows `cks`, in order.
+fn assert_fixture_rows(
+    fixture: &str,
+    pk: &str,
+    partition: &ferrosa_sstable::types::Partition,
+    cks: std::ops::Range<i32>,
+) {
+    assert_eq!(
+        partition.key.key.as_bytes(),
+        pk.as_bytes(),
+        "{fixture}: partition key"
+    );
+    let expected: Vec<String> = cks.map(|ck| compressed_fixture_value(pk, ck)).collect();
+    let got: Vec<String> = partition
+        .rows
+        .iter()
+        .map(|row| {
+            let values: Vec<&[u8]> = row
+                .cells
+                .iter()
+                .filter_map(|(_, cell)| cell.value.as_deref())
+                .collect();
+            assert_eq!(values.len(), 1, "{fixture}: one value per row in {pk}");
+            String::from_utf8(values[0].to_vec()).expect("text value")
+        })
+        .collect();
+    assert_eq!(got, expected, "{fixture}: rows of {pk}");
+}
+
+/// Every partition of every real Cassandra fixture carries a `Rows.db` row
+/// index (each is ~20 KiB, over Cassandra's 16 KiB `column_index_size`), so
+/// its Partitions.db payload is a Rows.db position, not a Data.db one.
+/// RED before this change (forge t_de515fd2): `get_partition` read Cassandra's
+/// Rows.db entry with ferrosa's fixed-width layout, took vint bytes as an
+/// `i64` Data.db position, and returned `Ok(None)` for echo, delta, alpha and
+/// charlie and `UnexpectedEof` ("wanted 37 bytes, got 11") for bravo, the last
+/// entry in the file, for every codec.
+#[test]
+fn point_read_real_cassandra_row_indexed_partitions() {
+    for (fixture, compressor) in REAL_CASSANDRA_FIXTURES {
+        let reader = open_real_cassandra_fixture(fixture, compressor);
+        for pk in REAL_CASSANDRA_KEYS {
+            let dk = DecoratedKey::new(PartitionKey::from(pk.as_bytes()));
+            let partition = reader
+                .get_partition(&dk)
+                .unwrap_or_else(|e| panic!("{fixture}: get_partition({pk}) failed: {e}"))
+                .unwrap_or_else(|| panic!("{fixture}: get_partition({pk}) found nothing"));
+            assert_fixture_rows(fixture, pk, &partition, 0..200);
+        }
+    }
+}
+
+/// Clustering-bounded point reads (a `LIMIT`, a page resumed after ck 150 or
+/// 190, one clustered row) resolve the partition through the same Rows.db
+/// entry. RED before this change for the same reason as
+/// `point_read_real_cassandra_row_indexed_partitions`.
+#[test]
+fn bounded_point_reads_of_real_cassandra_row_indexed_partitions() {
+    for (fixture, compressor) in REAL_CASSANDRA_FIXTURES {
+        let reader = open_real_cassandra_fixture(fixture, compressor);
+        for pk in REAL_CASSANDRA_KEYS {
+            let dk = DecoratedKey::new(PartitionKey::from(pk.as_bytes()));
+            let read = |what: &str, result: ferrosa_common::Result<Option<_>>| {
+                result
+                    .unwrap_or_else(|e| panic!("{fixture}: {what} of {pk} failed: {e}"))
+                    .unwrap_or_else(|| panic!("{fixture}: {what} of {pk} found nothing"))
+            };
+
+            let first = read("limit 10", reader.get_partition_limited_rows(&dk, 10));
+            assert_fixture_rows(fixture, pk, &first, 0..10);
+
+            let page = read(
+                "page after 150",
+                reader.get_partition_limited_rows_from(&dk, &150_i32.to_be_bytes(), 20),
+            );
+            assert_fixture_rows(fixture, pk, &page, 151..171);
+
+            let tail = read(
+                "page after 190",
+                reader.get_partition_limited_rows_from(&dk, &190_i32.to_be_bytes(), 50),
+            );
+            assert_fixture_rows(fixture, pk, &tail, 191..200);
+
+            let row = read(
+                "row 150",
+                reader.get_clustering_row(&dk, &150_i32.to_be_bytes()),
+            );
+            assert_fixture_rows(fixture, pk, &row, 150..151);
+
+            let absent = reader
+                .get_clustering_row(&dk, &500_i32.to_be_bytes())
+                .unwrap_or_else(|e| panic!("{fixture}: row 500 of {pk} failed: {e}"));
+            assert!(absent.is_none(), "{fixture}: {pk} has no row 500");
+        }
+    }
+}
+
+/// Open a fixture a real Cassandra 5.0 wrote with `compressor` and assert
+/// every row reads back, in order, with the exact value that was inserted,
+/// by full scan. Point reads of the same fixtures are covered by
+/// `point_read_real_cassandra_row_indexed_partitions`.
+fn assert_real_cassandra_compressed_fixture(fixture: &str, compressor: &str) {
+    let reader = open_real_cassandra_fixture(fixture, compressor);
+
+    let mut scan = reader
+        .partitions_iter()
+        .unwrap_or_else(|e| panic!("{fixture}: scan failed to start: {e}"));
+    let mut seen = Vec::new();
+    while let Some(partition) = scan
+        .next_partition()
+        .unwrap_or_else(|e| panic!("{fixture}: scan failed after {seen:?}: {e}"))
+    {
+        let pk = String::from_utf8(partition.key.key.as_bytes().to_vec()).expect("text key");
+        assert_eq!(partition.rows.len(), 200, "{fixture}: rows in {pk}");
+        for (ck, row) in (0..200i32).zip(&partition.rows) {
+            let values: Vec<&[u8]> = row
+                .cells
+                .iter()
+                .filter_map(|(_, cell)| cell.value.as_deref())
+                .collect();
+            assert_eq!(
+                values,
+                vec![compressed_fixture_value(&pk, ck).as_bytes()],
+                "{fixture}: value of ({pk}, {ck})"
+            );
+        }
+        seen.push(pk);
+    }
+    // Murmur3 token order, the same order the `multi_partition` fixture has.
+    assert_eq!(
+        seen,
+        ["echo", "delta", "alpha", "charlie", "bravo"],
+        "{fixture}: partitions in token order"
+    );
+}
+
+/// Real Cassandra 5.0 BTI SSTable written with `SnappyCompressor` and 4 KiB
+/// chunks (26 chunks, so chunk offsets and per-chunk CRCs are exercised).
+/// RED before this change: `open` refused `UnsupportedCompression("SnappyCompressor")`.
+#[test]
+fn read_real_cassandra_snappy_sstable() {
+    assert_real_cassandra_compressed_fixture("cassandra_snappy", "SnappyCompressor");
+}
+
+/// Real Cassandra 5.0 BTI SSTable written with `DeflateCompressor`. Cassandra
+/// flushes Deflate tables with LZ4 (`flush_compression: fast`), so a Deflate
+/// SSTable only exists after compaction, and carries compaction's trailing
+/// empty chunk (see `read_real_cassandra_compacted_lz4_sstable`).
+/// RED before this change: `open` refused `UnsupportedCompression("DeflateCompressor")`.
+#[test]
+fn read_real_cassandra_deflate_sstable() {
+    assert_real_cassandra_compressed_fixture("cassandra_deflate", "DeflateCompressor");
+}
+
+/// Real Cassandra 5.0 BTI SSTable rewritten by `nodetool compact`: its
+/// CompressionInfo.db lists 27 chunk offsets for 26 chunks of data, the last
+/// an empty chunk (no payload, CRC32 of nothing). Cassandra addresses chunks
+/// by position, so it never reads that chunk.
+/// RED before this change: `open` refused "chunk count does not match data
+/// length and chunk length" for an LZ4 file, so this is not codec-specific.
+#[test]
+fn read_real_cassandra_compacted_lz4_sstable() {
+    assert_real_cassandra_compressed_fixture("cassandra_lz4_compacted", "LZ4Compressor");
 }
 
 #[test]

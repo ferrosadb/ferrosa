@@ -1859,13 +1859,123 @@ impl<F: FlushTarget> FulltextSidecarBuild<F> {
 /// Miri before it reaches ferrosa's own unsafe (`OwnedMerger`). Production
 /// builds never set `miri`.
 fn new_memtable() -> Arc<dyn Memtable> {
+    new_memtable_with(crate::runtime_tuning::storage_runtime_tuning())
+}
+
+/// The memtable `new_memtable` builds under `tuning`. Every memtable the store
+/// creates (open, rotation, truncate) comes through here, so the point-index
+/// switch is read once per memtable and a live memtable never changes mode.
+#[cfg_attr(any(not(feature = "skiplist-memtable"), miri), allow(unused_variables))]
+fn new_memtable_with(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> Arc<dyn Memtable> {
     #[cfg(all(feature = "skiplist-memtable", not(miri)))]
     {
-        Arc::new(SkipListMemtable::new())
+        Arc::new(new_skiplist_memtable(tuning))
     }
     #[cfg(any(not(feature = "skiplist-memtable"), miri))]
     {
         Arc::new(ShardedBTreeMemtable::with_default_shards())
+    }
+}
+
+#[cfg(all(feature = "skiplist-memtable", not(miri)))]
+fn new_skiplist_memtable(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> SkipListMemtable {
+    SkipListMemtable::with_point_index(tuning.memtable_point_index)
+}
+
+/// `[storage] memtable_point_index` reaches the memtables the store builds.
+#[cfg(all(test, feature = "skiplist-memtable", not(miri)))]
+mod memtable_point_index_switch {
+    use super::*;
+    use crate::runtime_tuning::{StorageRuntimeTuning, MEMTABLE_POINT_INDEX_ENV};
+    use ferrosa_common::cell::CellValue;
+    use ferrosa_common::key::{DecoratedKey, PartitionKey};
+    use ferrosa_common::schema::{ColumnDefinition, TableSchema};
+    use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+
+    /// Serializes the tests that set the switch's environment variable.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn schema() -> TableSchema {
+        TableSchema {
+            keyspace: "ks".to_string(),
+            table: "t".to_string(),
+            key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            clustering_columns: vec![],
+            static_columns: vec![],
+            regular_columns: vec![ColumnDefinition {
+                name: "v".to_string(),
+                type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            }],
+            extensions: Default::default(),
+        }
+    }
+
+    fn row(ts: i64) -> Arc<Row> {
+        Arc::new(Row {
+            clustering: vec![],
+            cells: vec![(0, CellValue::live(b"v".to_vec(), ts))],
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: LivenessInfo::with_timestamp(ts),
+        })
+    }
+
+    /// Parse the tuning with the variable set to `value` (unset for `None`),
+    /// the way startup does, then restore it.
+    fn tuning_with(value: Option<&str>) -> std::result::Result<StorageRuntimeTuning, String> {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved = std::env::var_os(MEMTABLE_POINT_INDEX_ENV);
+        match value {
+            Some(v) => std::env::set_var(MEMTABLE_POINT_INDEX_ENV, v),
+            None => std::env::remove_var(MEMTABLE_POINT_INDEX_ENV),
+        }
+        let tuning = StorageRuntimeTuning::try_from_env();
+        match saved {
+            Some(v) => std::env::set_var(MEMTABLE_POINT_INDEX_ENV, v),
+            None => std::env::remove_var(MEMTABLE_POINT_INDEX_ENV),
+        }
+        tuning
+    }
+
+    /// Skiplist walks for a second put to one partition, in a memtable the
+    /// store's factory built under `tuning`.
+    fn existing_put_walks(tuning: &StorageRuntimeTuning) -> usize {
+        let mem = new_skiplist_memtable(tuning);
+        let key = DecoratedKey::new(PartitionKey::new(b"pk".to_vec()));
+        mem.put(&key, row(1), &schema()).expect("first put");
+        let before = mem.skiplist_walks();
+        mem.put(&key, row(2), &schema()).expect("second put");
+        mem.skiplist_walks() - before
+    }
+
+    /// The switch is read from the environment that `[storage]
+    /// memtable_point_index` sets (ferrosa's `STORAGE_TUNABLE_BRIDGES`) and
+    /// decides how the store's memtables are built: on, a write to an existing
+    /// partition is found in the point index (0 walks); off or unset, it
+    /// walks the skiplist once.
+    #[test]
+    fn the_switch_decides_whether_store_memtables_carry_the_point_index() {
+        let on = tuning_with(Some("true")).expect("true parses");
+        let off = tuning_with(Some("false")).expect("false parses");
+        let unset = tuning_with(None).expect("unset is the default");
+        assert_eq!(
+            (
+                existing_put_walks(&on),
+                existing_put_walks(&off),
+                existing_put_walks(&unset)
+            ),
+            (0, 1, 1),
+            "skiplist walks for an existing-partition put with the switch (on, off, unset)"
+        );
+    }
+
+    /// A malformed value is an error naming the variable, so startup
+    /// (`runtime_tuning::validate_env`) refuses it instead of guessing.
+    #[test]
+    fn a_malformed_switch_value_fails_naming_the_variable() {
+        let err = tuning_with(Some("sometimes")).expect_err("a malformed value must not parse");
+        assert!(err.contains(MEMTABLE_POINT_INDEX_ENV), "{err}");
     }
 }
 
@@ -3015,6 +3125,63 @@ pub fn range_scan_resumes_total() -> u64 {
     RANGE_SCAN_RESUMES_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a local range-scan producer has ever been admitted to a slot, and
+/// how long it has actually held one (t_4b7d9c72).
+///
+/// A consumer waiting on [`TableStore::range_iter_projected_fragmented`] cannot tell
+/// two states apart from the stream alone: a producer whose walk is wedged, and
+/// a producer that is still queued for admission behind a slower scan. They
+/// differ in exactly one way — whether the producer has ever been given a slot —
+/// and on a loaded runner the second is common. Reporting the second as "the
+/// source produced no fragment" is a false accusation that gets the budget
+/// widened until the detector stops firing.
+///
+/// The supervisor updates this around each admission; the stream carries a clone
+/// so a consumer can ask which starvation it is looking at.
+#[derive(Clone, Debug, Default)]
+pub struct ScanAdmission {
+    admitted_runs: Arc<std::sync::atomic::AtomicU64>,
+    slot_micros: Arc<std::sync::atomic::AtomicU64>,
+    queued_micros: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ScanAdmission {
+    /// Runs of this producer that were granted a slot. Zero means it has never
+    /// been scheduled, so nothing has been asked of its walk yet.
+    pub fn admitted_runs(&self) -> u64 {
+        self.admitted_runs
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Total microseconds this producer has held a scheduler slot — its own
+    /// service time, excluding every microsecond it spent queued.
+    pub fn slot_micros(&self) -> u64 {
+        self.slot_micros.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Total microseconds this producer has spent waiting for admission.
+    pub fn queued_micros(&self) -> u64 {
+        self.queued_micros
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether a budget that expired without a fragment expired because this
+    /// producer was never scheduled, rather than because its walk is stuck.
+    ///
+    /// True when the producer has held a slot for less than half the budget it
+    /// was given, i.e. most of that budget was queue wait. A producer that did
+    /// hold its slot and produced nothing is not starved — it is wedged, and the
+    /// fail-loud error is the correct report.
+    pub fn starved_rather_than_wedged(&self, budget: std::time::Duration) -> bool {
+        self.slot_micros() < budget.as_micros() as u64 / 2
+    }
+}
+
+/// The local engine stream for one coordinated scan, with the admission record
+/// that lets a consumer distinguish a starved producer from a wedged one.
+pub type LocalScanStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = Result<Arc<Partition>>> + Send>>;
+
 /// Run a [`RangeScan`] through the bounded scheduler pool, pausing it while its
 /// consumer is not reading and resuming it when the consumer makes room.
 ///
@@ -3025,9 +3192,20 @@ pub fn range_scan_resumes_total() -> u64 {
 /// fair queue). Every admission keeps two properties: cancellation while
 /// queued (the consumer dropped the stream) and fail-loud overload. A producer
 /// panic is delivered as an error, never as a short stream.
+#[cfg(test)]
 fn spawn_resumable_range_scan<S: PausableScan>(
     tx: tokio::sync::mpsc::Sender<Result<Arc<Partition>>>,
     scan: S,
+) {
+    spawn_resumable_range_scan_with_admission(tx, scan, ScanAdmission::default())
+}
+
+/// [`spawn_resumable_range_scan`], recording each admission into `admission` so
+/// a consumer can tell queue wait from a wedged walk (t_4b7d9c72).
+fn spawn_resumable_range_scan_with_admission<S: PausableScan>(
+    tx: tokio::sync::mpsc::Sender<Result<Arc<Partition>>>,
+    scan: S,
+    admission: ScanAdmission,
 ) {
     tokio::spawn(async move {
         let mut scan = scan;
@@ -3047,18 +3225,52 @@ fn spawn_resumable_range_scan<S: PausableScan>(
                 }
             };
             let pool = ferrosa_sched::global_pool();
+            // Time spent here and not yet admitted is queue wait, not service
+            // time. Recording both is what lets the consumer name which
+            // starvation it hit (t_4b7d9c72).
+            let run_started = std::time::Instant::now();
+            let queued_at = std::time::Instant::now();
             let outcome = match ticket.take() {
                 None => {
-                    pool.execute_scan(
-                        ferrosa_sched::SchedClass::Bulk,
-                        ferrosa_sched::DEFAULT_SCAN_CHUNK_BUDGET,
-                        cancel,
-                        produce,
-                    )
-                    .await
+                    let ran = pool
+                        .execute_scan(
+                            ferrosa_sched::SchedClass::Bulk,
+                            ferrosa_sched::DEFAULT_SCAN_CHUNK_BUDGET,
+                            cancel,
+                            produce,
+                        )
+                        .await;
+                    admission.queued_micros.fetch_add(
+                        queued_at.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    ran
                 }
-                Some(next) => pool.resume_scan(next, cancel, produce).await,
+                Some(next) => {
+                    let ran = pool.resume_scan(next, cancel, produce).await;
+                    admission.queued_micros.fetch_add(
+                        queued_at.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    ran
+                }
             };
+            // `Ran` means the producer held a slot and ran; the time between the
+            // admission return and this point IS its service time only when it
+            // ran, so subtract the queue wait that precedes admission. A cancelled
+            // or shed request held no slot at all and must not count as admitted.
+            if matches!(outcome, Ok(ferrosa_sched::ScanOutcome::Ran(_))) {
+                admission
+                    .admitted_runs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Service time is everything this run spent after admission.
+                let queue_micros = queued_at.elapsed().as_micros() as u64;
+                let total_micros = run_started.elapsed().as_micros() as u64;
+                admission.slot_micros.fetch_add(
+                    total_micros.saturating_sub(queue_micros),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             let (back, stopped, next_ticket) = match outcome {
                 Ok(ferrosa_sched::ScanOutcome::Ran(Some(stopped))) => stopped,
                 Ok(ferrosa_sched::ScanOutcome::Ran(None))
@@ -4254,7 +4466,8 @@ impl<F: FlushTarget> TableStore<F> {
 
     /// [`Self::seed_reader`] for a generation this node just wrote (flush or
     /// compaction), first warming its data chunks into the resident cache
-    /// (t_2aa63e9e step 4). It runs before the caller's view install, so the
+    /// (t_2aa63e9e step 4), and locking its demand-paged index components from
+    /// free index budget (t_bdad08a4). It runs before the caller's view install, so the
     /// generation is warm before any read can reach it: its files were
     /// written with O_DIRECT and are in no cache. Rate-capped, pausing for
     /// foreground misses, skipped when the file does not fit
@@ -4268,6 +4481,14 @@ impl<F: FlushTarget> TableStore<F> {
             .sstable_warm_enabled
             .load(std::sync::atomic::Ordering::Acquire);
         if config.enabled && table_on {
+            // Index pages first: a lookup precedes every data chunk, and a mapped index
+            // nobody has locked hands every inline read of this generation to a blocking
+            // thread (`index_mapped`, cause `cold_mapping`) until reads lock it page by page.
+            // Free index budget only; outcomes are counted in
+            // ferrosa_sstable_index_lock_ahead_total.
+            for outcome in reader.lock_index_ahead().into_iter().flatten() {
+                tracing::debug!(gen = %desc.gen, outcome = outcome.name(), "new SSTable index locked ahead");
+            }
             let report = reader.warm_resident_cache(&config);
             match &report.outcome {
                 WarmOutcome::Complete => tracing::debug!(
@@ -7991,8 +8212,9 @@ impl<F: FlushTarget> TableStore<F> {
     }
 
     /// Projection-aware variant of `range_iter`. SSTable cells
-    /// whose ordinals are NOT in `wanted` are byte-skipped via
-    /// `DataReader::read_cell_skip` — saves one syscall + one heap
+    /// whose ordinals are NOT in `wanted` keep their liveness metadata and
+    /// have their values skipped (`DataReader::read_cell_elided`, so row
+    /// visibility is judged on the whole row) — saves one syscall + one heap
     /// alloc + the value-byte memcpy per skipped cell. Memtable
     /// partitions retain their full cells (already in memory).
     ///
@@ -8037,6 +8259,28 @@ impl<F: FlushTarget> TableStore<F> {
         fragment_rows: Option<usize>,
         start: Option<&DecoratedKey>,
         end: Option<&DecoratedKey>,
+    ) -> std::pin::Pin<Box<dyn futures::stream::Stream<Item = Result<Arc<Partition>>> + Send>>
+    where
+        F: Send + Sync + 'static,
+    {
+        self.range_scan_stream_with_admission(
+            wanted,
+            partition_limit,
+            fragment_rows,
+            start,
+            end,
+            ScanAdmission::default(),
+        )
+    }
+
+    fn range_scan_stream_with_admission(
+        &self,
+        wanted: Option<Vec<u16>>,
+        partition_limit: Option<usize>,
+        fragment_rows: Option<usize>,
+        start: Option<&DecoratedKey>,
+        end: Option<&DecoratedKey>,
+        admission: ScanAdmission,
     ) -> std::pin::Pin<Box<dyn futures::stream::Stream<Item = Result<Arc<Partition>>> + Send>>
     where
         F: Send + Sync + 'static,
@@ -8098,11 +8342,38 @@ impl<F: FlushTarget> TableStore<F> {
             resumes: 0,
             table_delete,
         };
-        spawn_resumable_range_scan(tx, scan);
+        spawn_resumable_range_scan_with_admission(tx, scan, admission.clone());
 
         Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         }))
+    }
+
+    /// [`Self::range_iter_projected_fragmented`], returning the producer's
+    /// admission record alongside the stream so a consumer can tell a starved
+    /// producer from a wedged one (t_4b7d9c72).
+    ///
+    /// The record is cloneable and safe to read at any time; it is written only
+    /// by the supervisor task around each admission.
+    pub fn range_iter_projected_fragmented_with_admission(
+        &self,
+        wanted: Vec<u16>,
+        start: Option<&DecoratedKey>,
+        end: Option<&DecoratedKey>,
+    ) -> (LocalScanStream, ScanAdmission)
+    where
+        F: Send + Sync + 'static,
+    {
+        let admission = ScanAdmission::default();
+        let stream = self.range_scan_stream_with_admission(
+            Some(wanted),
+            None,
+            Some(crate::range_merger::rows_per_fragment()),
+            start,
+            end,
+            admission.clone(),
+        );
+        (stream, admission)
     }
 
     /// ADR-020 lazy range iterator. Returns an async `Stream` that
@@ -14501,10 +14772,15 @@ mod tests {
             .unwrap();
 
         // Then the reader decodes legacy physical ordinal 1 and exposes it as ordinal 0.
+        // Column b keeps its metadata with its value elided.
         let row = &partition.rows[0];
-        assert_eq!(row.cells.len(), 1);
+        assert_eq!(row.cells.len(), 2);
         assert_eq!(row.cells[0].0, 0);
         assert_eq!(row.cells[0].1.value.as_deref(), Some(b"aye".as_slice()));
+        assert_eq!(
+            (row.cells[1].0, row.cells[1].1.value.as_deref()),
+            (1, Some(b"".as_slice()))
+        );
         assert!(
             futures::StreamExt::next(&mut stream).await.is_none(),
             "expected exactly one partition"

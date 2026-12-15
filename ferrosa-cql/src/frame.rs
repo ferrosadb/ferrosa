@@ -414,7 +414,13 @@ impl CqlCodec {
                 prefixed.extend_from_slice(&wire_payload);
                 let plain = match compression {
                     Compression::Lz4 => decompress_lz4(&prefixed)?,
-                    Compression::Snappy => decompress_snappy(&prefixed)?,
+                    Compression::Snappy => {
+                        return Err(CqlError::Protocol(
+                            "compressed v5 segment on a Snappy connection: native protocol \
+                             v5 defines only LZ4 segment compression"
+                                .into(),
+                        ));
+                    }
                 };
                 if plain.len() != uncompressed_len {
                     return Err(CqlError::Protocol(format!(
@@ -646,7 +652,7 @@ impl Encoder<CqlFrame> for CqlCodec {
         } else if let Some(compression) = self.compression {
             let compressed = match compression {
                 Compression::Lz4 => compress_lz4(&item.body),
-                Compression::Snappy => compress_snappy(&item.body),
+                Compression::Snappy => compress_snappy(&item.body)?,
             };
             if compressed.len() < item.body.len() {
                 header.length = compressed.len() as u32;
@@ -817,9 +823,17 @@ fn decompress_lz4(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
 }
 
 /// Compress data using Snappy (raw format, no framing).
-fn compress_snappy(data: &[u8]) -> Vec<u8> {
+///
+/// An encode error is returned, never replaced by the input: uncompressed
+/// bytes sent under the compression flag would be undecodable by the peer.
+fn compress_snappy(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
     let mut encoder = snap::raw::Encoder::new();
-    encoder.compress_vec(data).unwrap_or_else(|_| data.to_vec())
+    encoder.compress_vec(data).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Snappy compression failed: {e}"),
+        )
+    })
 }
 
 /// Decompress Snappy data.
@@ -1028,16 +1042,12 @@ fn encode_v5_message_compressed_with(
         match compression {
             None => put_v5_frame_with_uncompressed_len(chunk, 0, self_contained, dst),
             Some(Compression::Lz4) => put_v5_lz4_segment(chunk, self_contained, dst),
+            // v5 defines no Snappy segment format (native_protocol_v5.spec
+            // §2.3.2), and the server refuses Snappy at a v5 STARTUP (CQL-36).
+            // A codec configured this way sends its segments uncompressed,
+            // which §2.3.2 allows on any compressed connection.
             Some(Compression::Snappy) => {
-                let compressed = compress_snappy(chunk);
-                // Strip the 4-byte big-endian length prefix the v4 helpers
-                // prepend; the v5 header carries that length instead.
-                let block = &compressed[4..];
-                if block.len() < chunk.len() {
-                    put_v5_frame_with_uncompressed_len(block, chunk.len(), self_contained, dst);
-                } else {
-                    put_v5_frame_with_uncompressed_len(chunk, 0, self_contained, dst);
-                }
+                put_v5_frame_with_uncompressed_len(chunk, 0, self_contained, dst)
             }
         }
     }
@@ -1433,8 +1443,8 @@ mod tests {
 
     #[test]
     fn test_compress_decompress_snappy() {
-        let data = b"Hello, world! This is a test of Snappy compression in CQL v5 frames.";
-        let compressed = compress_snappy(data);
+        let data = b"Hello, world! This is a test of Snappy compression in CQL v4 frames.";
+        let compressed = compress_snappy(data).expect("compress");
         let decompressed = decompress_snappy(&compressed).unwrap();
         assert_eq!(decompressed, data);
     }
@@ -1459,7 +1469,7 @@ mod tests {
     #[test]
     fn test_snappy_empty_data() {
         let data = b"";
-        let compressed = compress_snappy(data);
+        let compressed = compress_snappy(data).expect("compress");
         let decompressed = decompress_snappy(&compressed).unwrap();
         assert!(decompressed.is_empty());
     }
@@ -1577,7 +1587,7 @@ mod tests {
         // Highly compressible data: 1000 bytes of the same byte.
         let body_data = vec![b'X'; 1000];
         let lz4_compressed = compress_lz4(&body_data);
-        let snappy_compressed = compress_snappy(&body_data);
+        let snappy_compressed = compress_snappy(&body_data).expect("compress");
 
         assert!(
             lz4_compressed.len() < body_data.len(),

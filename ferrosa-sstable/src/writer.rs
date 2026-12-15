@@ -4510,6 +4510,75 @@ mod tests {
         assert!(ci.chunk_offsets.len() > 1, "should have multiple chunks");
     }
 
+    /// A table whose schema names Cassandra's `SnappyCompressor` or
+    /// `DeflateCompressor` is flushed with that codec: every chunk decodes
+    /// with it, CompressionInfo.db names it, and the partitions read back
+    /// equal to what was written. RED before the encoders existed: the
+    /// writer refused both codecs by name.
+    #[test]
+    fn write_with_snappy_and_deflate_reads_back_every_partition() {
+        let header = test_header();
+        let mut partitions: Vec<Partition> = (0..20)
+            .map(|i| {
+                make_partition(
+                    format!("ckey{i:04}").as_bytes(),
+                    &[0x00, 0x00, 0x00, i as u8],
+                    format!("codec_value_{i:04}_lorem_ipsum_lorem_ipsum").as_bytes(),
+                    1_000_000 + i as i64,
+                )
+            })
+            .collect();
+        partitions.sort_by(|a, b| a.key.cmp(&b.key));
+
+        for (codec, name) in [
+            (Compression::Snappy, "SnappyCompressor"),
+            (Compression::Deflate, "DeflateCompressor"),
+        ] {
+            let options = WriteOptions {
+                compression: Some(codec.clone()),
+                bloom_fp_chance: 0.01,
+                chunk_size: 64,
+                verify_output: true,
+                format: Default::default(),
+            };
+            let mut writer = SSTableWriter::new(options, header.clone());
+            for p in &partitions {
+                writer.add_partition(p).unwrap();
+            }
+            let output = writer.finish().unwrap();
+            let info = output.compression_info.as_ref().unwrap();
+            let ci = CompressionInfo::read(info).unwrap();
+            assert_eq!(ci.compression, codec, "{name}");
+            assert!(
+                info.windows(name.len()).any(|w| w == name.as_bytes()),
+                "CompressionInfo.db must name {name}"
+            );
+            assert!(ci.chunk_offsets.len() > 1, "{name}: several chunks");
+
+            let mut data = Vec::new();
+            for (i, start) in ci.chunk_offsets.iter().enumerate() {
+                let end = ci
+                    .chunk_offsets
+                    .get(i + 1)
+                    .map_or(output.data.len(), |next| *next as usize);
+                let chunk = &output.data[*start as usize..end];
+                let (payload, crc) = chunk.split_at(chunk.len() - 4);
+                assert_eq!(
+                    crc32fast::hash(payload).to_be_bytes(),
+                    crc,
+                    "{name} chunk {i}"
+                );
+                data.extend_from_slice(&codec.decompress(payload, ci.chunk_length).unwrap());
+            }
+            let mut reader = DataReader::new(&data, &header, 0);
+            let mut read = Vec::new();
+            while let Some(p) = reader.read_partition().unwrap() {
+                read.push(p);
+            }
+            assert_eq!(read, partitions, "{name}");
+        }
+    }
+
     #[test]
     fn write_partition_with_cell_own_timestamp() {
         let header = test_header();

@@ -39,7 +39,7 @@ rows are the source of truth on reboot.
 | `metadata/` | `KeyspaceMetadata`, `TableMetadata`/`TableParams`/`TableFlag`, `ColumnMetadata`/`ColumnKind`/`ColumnMask`, `IndexMetadata`, `UserTypeMetadata`, `UserFunctionMetadata`, `UserAggregateMetadata` |
 | `auth/` | `AuthContext`, `RoleMetadata`, `Permission`/`Resource`, recursive `check_permission`; `PasswordHasher` (bcrypt/argon2id), `PasswordPolicy`, `AuthRateLimiter`, `scram` (D4), `bootstrap` seed roles |
 | `audit/` | `AuditSink` trait + `LogAuditSink`/`SystemTableAuditSink`/`CompositeSink`/`TestAuditSink`; `AuditEvent`/`AuditEventKind` |
-| `system/` | Query builders for `system.local`, `system.peers(_v2)`, `system_schema.*`, `system_auth.*`; `persistence` column-index contract + `SystemTableMutation` |
+| `system/` | Query builders for `system.local`, `system.peers(_v2)`, `system_schema.*`, `system_auth.*`; `persistence` column-index contract + `SystemTableMutation`; `system_schema.columns` renders types as Cassandra does (tuples frozen) except vectors, still `blob` (t_9bc4db01, t_ed765f58) |
 | `virtual_table` + `virtual_registry` | `VirtualTable` trait for code-backed observability tables; lock-free `VirtualTableRegistry` |
 | `validation` | Identifier / partition-key / replication validation for DDL |
 | `startup` | `DeploymentMode`, `validate_production_requirements`, `ProductionViolation` |

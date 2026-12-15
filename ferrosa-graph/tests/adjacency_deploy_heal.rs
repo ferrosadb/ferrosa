@@ -110,6 +110,7 @@ fn column(name: &str, kind: ColumnKind, position: i32, ty: &str) -> ColumnMetada
         column_type: ty.to_string(),
         clustering_order,
         mask: None,
+        char_width: None,
     }
 }
 

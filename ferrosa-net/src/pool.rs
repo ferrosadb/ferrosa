@@ -448,6 +448,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_replica_writes_over_tcp_keep_their_own_outcomes() {
+        let config = NetConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..NetConfig::default()
+        };
+        let registry = Arc::new(HandlerRegistry::new());
+        use crate::rpc::{error_reply::RemoteFailureKind, HandlerOutcome};
+        struct Apply;
+        #[async_trait::async_trait]
+        impl RpcHandler for Apply {
+            async fn handle(&self, _: PeerId, msg: Message) -> Option<Message> {
+                let Message::MutationForward(body) = msg else {
+                    return None;
+                };
+                (body.as_ref() != b"bad").then(|| Message::MutationAck(bytes::Bytes::new()))
+            }
+            async fn handle_outcome(&self, from: PeerId, msg: Message) -> HandlerOutcome {
+                match self.handle(from, msg).await {
+                    Some(ack) => HandlerOutcome::Reply(ack),
+                    None => HandlerOutcome::fail(RemoteFailureKind::NotReady, "waiting for schema"),
+                }
+            }
+        }
+        registry.register(MsgType::MutationForward, Arc::new(Apply));
+        let server = Arc::new(RpcServer::new(
+            config.clone(),
+            uuid::Uuid::new_v4(),
+            registry,
+        ));
+        let addr = server.start_and_get_addr().await.unwrap();
+
+        let pool = PriorityPool::connect(
+            Arc::new(config),
+            uuid::Uuid::new_v4(),
+            &addr.to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let replies = futures::future::join_all([b"one", b"bad", b"two"].into_iter().map(|v| {
+            pool.send(
+                Message::MutationForward(bytes::Bytes::from_static(v)),
+                Lane::Data,
+            )
+        }))
+        .await;
+        assert!(
+            matches!(
+                &replies[..],
+                [
+                    Ok(Message::MutationAck(_)),
+                    Err(e),
+                    Ok(Message::MutationAck(_))
+                ] if matches!(e.kind(), NetErrorKind::RemoteHandlerFailed {
+                    msg_type: MsgType::MutationForward, kind: RemoteFailureKind::NotReady, detail
+                } if detail == "waiting for schema")
+            ),
+            "{replies:?}"
+        );
+        pool.shutdown().await;
+        server.shutdown(Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test]
     async fn pool_connects_and_sends_on_each_lane() {
         let config = NetConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),

@@ -45,7 +45,12 @@ class SecurityDnsPrerequisite(unittest.TestCase):
         self.workflow = yaml.safe_load(WORKFLOW.read_text())
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        # `assert_restored` compares `self.resolv.resolve()` with
+        # `self.root / "run/..."`. On macOS a temp dir under /var is a symlink to
+        # /private/var, so resolve() returns a spelling the fixture does not use
+        # and the test fails on the spelling rather than on the DNS state it is
+        # about. Canonicalise the root once so the two agree.
+        self.root = Path(self.temp.name).resolve()
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for prefix in ("etc", "run"):

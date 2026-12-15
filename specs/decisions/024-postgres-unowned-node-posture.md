@@ -121,6 +121,34 @@ already a user. No password-less path is added, not even behind a development
 flag. The fix for "no credential works" is to create a credential, not to delete
 authentication.
 
+### The posture covers Bolt too (amended 2026-12-11, t_7ee4ab54)
+
+The Bolt listener (`ferrosa-graph`) follows this record. On a node with no login
+role it answers HELLO with a `FAILURE` (code
+`Neo.ClientError.Security.Unauthorized`, the Bolt authentication status) whose
+message is the same text as the PostgreSQL `FATAL`, with or without
+credentials, and closes the connection. A session never starts, so the refusal
+cannot surface later as a write denial. Before this amendment such a node
+accepted HELLO and ran a credential-less session as a non-superuser role, and a
+credentialed one as a superuser without checking the password.
+
+The decision is shared, not copied: `Schema::login_roles_configured()` and
+`ferrosa_schema::auth::bootstrap::NO_ROLES_REFUSAL` live in `ferrosa-schema`.
+`SchemaVerifierStore::login_roles_configured()` delegates to the former, and
+`ferrosa_postgres::NO_ROLES_REFUSAL` re-exports the latter. The Bolt listener
+logs once at startup: `Bolt listener is bound and cannot authenticate anyone:
+<text>`. Tests (`ferrosa-graph/tests/bolt_divergences.rs`, over TCP):
+`an_unowned_node_refuses_a_credentialless_hello_by_name`,
+`an_unowned_node_refuses_a_credentialed_hello_by_name`, positive control
+`an_owned_node_logs_in_with_credentials_and_writes`, negative control
+`an_owned_node_refuses_a_wrong_password_without_the_unowned_text`.
+
+Not covered yet: the graph HTTP listener still treats every request as the
+superuser when `auth_disabled` is set, and Bolt still accepts any password as
+the superuser when `auth_disabled` is set on a node whose registry does hold
+login roles (the deprecated `FERROSA_AUTH_DISABLED=true` with auth enabled).
+Both are open questions for the owner, not decided here.
+
 ## Consequences
 
 - **Appliance path unchanged and still satisfiable.** With CQL auth on and

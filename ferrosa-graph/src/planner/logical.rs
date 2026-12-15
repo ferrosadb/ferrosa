@@ -128,7 +128,7 @@ fn permission_for_statement(stmt: &Statement) -> Permission {
         | Statement::Unwind { .. }
         | Statement::Return { .. }
         | Statement::Union { .. } => Permission::Select,
-        Statement::Create { .. } => Permission::Modify,
+        Statement::Create { .. } | Statement::MatchCreate { .. } => Permission::Modify,
         Statement::Set { .. } => Permission::Modify,
         Statement::Remove { .. } => Permission::Modify,
         Statement::Delete { .. } => Permission::Modify,
@@ -196,6 +196,14 @@ pub fn validate(
             pattern
         }
         Statement::Create { patterns, .. } => patterns,
+        Statement::MatchCreate {
+            pattern, create, ..
+        } => {
+            for pat in create {
+                resolve_pattern_labels(snap, auth, keyspace, perm, pat, &mut bindings)?;
+            }
+            pattern
+        }
         Statement::Set { pattern, .. } => pattern,
         Statement::Remove { pattern, .. } => pattern,
         Statement::Delete { pattern, .. } => pattern,

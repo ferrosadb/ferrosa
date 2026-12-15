@@ -39,11 +39,7 @@ impl SchemaVerifierStore {
     /// roles were applied some other way) can authenticate, and saying
     /// otherwise would be a lie the client can disprove.
     pub fn login_roles_configured(&self) -> bool {
-        self.schema
-            .snapshot()
-            .roles
-            .values()
-            .any(|role| role.can_login && role.scram.is_some())
+        self.schema.login_roles_configured()
     }
 }
 

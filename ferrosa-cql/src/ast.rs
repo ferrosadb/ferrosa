@@ -266,6 +266,12 @@ pub enum Term {
     BlobLiteral(Vec<u8>),
     BoolLiteral(bool),
     Null,
+    /// A bound value sent as "not set" (native protocol v4+, `[value]` length
+    /// -2). It exists only between value decoding and
+    /// `connection::apply_unset_values`, which drops the write it names (the
+    /// column is left untouched, t_55203bf0) or refuses it where "not set"
+    /// has no meaning (a key, a condition). It never reaches the router.
+    Unset,
     BindMarker(Option<String>),
     InList(Vec<Term>),
     ListLiteral(Vec<Term>),

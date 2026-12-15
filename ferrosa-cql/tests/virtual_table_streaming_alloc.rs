@@ -6,10 +6,11 @@
 //! whether the streaming path holds its outer structure constant instead of
 //! building a per-call collection.
 //!
-//! Method (mirrors `ferrosa-sstable/tests/row_encode_alloc.rs`):
-//!   * a process-wide counting `#[global_allocator]`;
-//!   * ALL measured shapes run inside ONE `#[test]` fn, because the counter is
-//!     thread-unaware and other test threads would corrupt it;
+//! Method:
+//!   * a counting `#[global_allocator]` that charges each allocation to the
+//!     thread that made it (the pattern of
+//!     `ferrosa-storage/tests/support/thread_alloc.rs`), so another thread's
+//!     allocations never land in a measurement window;
 //!   * warm up, then measure the steady-state DELTA of a single call;
 //!   * a fixture (256 rows) far larger than any internal buffer.
 //!
@@ -31,7 +32,8 @@
 //! is measured, not hidden.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use ferrosa_cql::virtual_tables::alerts::{AlertRegistry, AlertSeverity, AlertsTable};
@@ -39,22 +41,37 @@ use ferrosa_schema::virtual_table::VirtualTable;
 
 struct CountingAllocator;
 
-static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Allocator calls made by this thread. Const-initialised, so reading it
+    /// from inside the allocator cannot itself allocate.
+    static ALLOC_EVENTS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Charge one allocator call to the calling thread. `try_with` because a
+/// thread can still allocate while its thread-locals are being torn down; that
+/// call is outside every measurement window, so it is dropped by design.
+fn record_alloc() {
+    let _ = ALLOC_EVENTS.try_with(|n| n.set(n.get() + 1));
+}
+
+fn thread_alloc_events() -> usize {
+    ALLOC_EVENTS.with(Cell::get)
+}
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        record_alloc();
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        record_alloc();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        record_alloc();
         unsafe { System.alloc_zeroed(layout) }
     }
 }
@@ -65,9 +82,9 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 /// `(allocator calls, result)` for `f`. Count FIRST so a caller cannot bind the
 /// result to the count by mistake.
 fn count_allocs<R>(f: impl FnOnce() -> R) -> (usize, R) {
-    let before = ALLOC_EVENTS.load(Ordering::Relaxed);
+    let before = thread_alloc_events();
     let out = f();
-    (ALLOC_EVENTS.load(Ordering::Relaxed) - before, out)
+    (thread_alloc_events() - before, out)
 }
 
 fn alerts_table(n: usize) -> AlertsTable {
@@ -106,26 +123,73 @@ fn visit_profile(table: &AlertsTable, label: &str) -> (Vec<usize>, usize) {
     (counts, warm_rows)
 }
 
+/// Allocates on another thread for as long as it lives, the way a test
+/// harness or runtime thread does while a measurement window is open.
+/// Bounded: it stops at `MAX_ROUNDS` even if never told to.
+struct BackgroundAllocator {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BackgroundAllocator {
+    fn start() -> Self {
+        const MAX_ROUNDS: usize = 50_000_000;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let running = Arc::new(std::sync::Barrier::new(2));
+        let flag = Arc::clone(&stop);
+        let started = Arc::clone(&running);
+        let handle = std::thread::spawn(move || {
+            std::hint::black_box(vec![0u8; 64]);
+            started.wait();
+            for _ in 0..MAX_ROUNDS {
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::hint::black_box(vec![0u8; 64]);
+            }
+        });
+        // Measure only once the thread is allocating, so every window overlaps it.
+        running.wait();
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for BackgroundAllocator {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            handle
+                .join()
+                .expect("the background allocator thread must not panic");
+        }
+    }
+}
+
 #[test]
 fn virtual_table_read_path_allocation_profile() {
     const N: usize = 256;
+    // Another thread allocates throughout. A process-wide counter charged its
+    // allocations to whichever window was open, which is how CI saw
+    // [2817, 2821, 2817, 2817]. The counter is per thread, so the counts below
+    // are this thread's alone and must be exact.
+    let _background = BackgroundAllocator::start();
 
     // --- 1. visit_rows steady state + correctness ----------------------
     let table = alerts_table(N);
     let (visit_counts, visited) = visit_profile(&table, &format!("N={N}"));
     assert_eq!(visited, N, "visit_rows must visit every row exactly once");
-    // Steady state means the cost does not GROW across repeated calls — a
-    // growing per-call collection is the defect this guards. Asserting exact
-    // CONSTANCY fails on a correct implementation whenever one background
-    // allocation lands inside the measurement window (observed in CI:
-    // [1537, 1537, 1541, 1537] — three flat calls and one +4). Assert
-    // non-growth against the FIRST call, which still catches a collection that
-    // accumulates per call (that grows without bound) while tolerating a small
-    // constant jitter.
+    // Steady state: every call costs exactly the same. A per-call collection
+    // that accumulates would make the counts grow. The counter sees only this
+    // thread, so another thread's allocations cannot perturb it; CI flaked on
+    // [1537, 1537, 1541, 1537] and [2817, 2821, 2817, 2817] while it was
+    // process-wide.
     let first = visit_counts[0];
     assert!(
-        visit_counts.iter().all(|c| *c <= first),
-        "visit_rows steady-state cost must not GROW across repeated calls \
+        visit_counts.iter().all(|c| *c == first),
+        "visit_rows must cost exactly the same on every steady-state call \
          (no accumulating per-call collection); got {visit_counts:?}"
     );
     let visit_calls = visit_counts[0];

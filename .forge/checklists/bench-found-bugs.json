@@ -1,0 +1,472 @@
+{
+  "name": "bench-found-bugs",
+  "created": "2026-12-12T09:10:30.618145Z",
+  "updated": "2026-12-14T16:56:36.457121Z",
+  "items": [
+    {
+      "id": "s1-data-loss-cql-t-25fbffec-acknowledged-writes-lost-on-sigkill-after-a-graceful-restart",
+      "title": "S1 data loss | cql | t_25fbffec acknowledged writes lost on SIGKILL after a graceful restart",
+      "status": "completed",
+      "completed_at": "2026-12-12T10:12:03.694855Z",
+      "notes": "Independent check on 00a605dce, done by the coordinator in a scratch worktree. With ferrosa-storage/src/commitlog/mod.rs reverted to the parent, the storage crash test fails: \"10 of 160 acknowledged keys missing or wrong: [150..159]\", 3 passed and 1 failed. With the fix restored, 4 pass and 0 fail."
+    },
+    {
+      "id": "s1-data-loss-cql-t-9f4fed77-delete-m-x-nulls-the-whole-map",
+      "title": "S1 data loss | cql | t_9f4fed77 DELETE m['x'] nulls the whole map",
+      "status": "completed",
+      "completed_at": "2026-12-12T16:28:22.214417Z",
+      "notes": "90cd4bb72 on fix/bench-found-graph. With ferrosa-cql/src reverted, the red is 6 failed and 2 passed: DELETE m['x'] left [] (expected [(y,2),(z,26)]); prepared DELETE m[?] gave ServerError 'int requires 4 bytes'; the batched and post-flush cases also left []; DELETE l[1] and DELETE fm['x'] each silently nulled the column. Negative controls: whole-column DELETE m still clears the map, and the UPDATE removal sweep passes before and after. Gates: fmt clean, clippy clean, ferrosa-cql 1560 passed. Follow-ups: t_f4c04ec6 (phantom row), t_fa0c1930 (list index delete), t_8fc88291 and t_d664eed3 (prepared metadata)."
+    },
+    {
+      "id": "s1-data-loss-pg-t-ffc81e6e-insert-of-a-duplicate-primary-key-overwrites-the-row-no-unique-violation",
+      "title": "S1 data loss | pg | t_ffc81e6e INSERT of a duplicate primary key overwrites the row (no unique_violation)",
+      "status": "completed",
+      "completed_at": "2026-12-12T17:26:06.542213Z",
+      "notes": "4e9832a06 on fix/bench-found-pg. Red at the wire, on the parent with only the test applied: \"a second 'a': ()\" (pg_ddl_create_table.rs:1643); the duplicate INSERT returned Ok and overwrote the row. Fixed: 23505 <table>_pkey, nothing written; the original row's values survive the single, mixed, in-statement, composite and COPY duplicates. Negative control: query.rs reverted, the test fails again. Gates: fmt and clippy clean, ferrosa-postgres 815/0. Follow-up: t_bf4e4647."
+    },
+    {
+      "id": "s1-data-loss-cql-t-55203bf0-bound-unset-value-overwrites-the-cell-with-null",
+      "title": "S1 data loss | cql | t_55203bf0 bound UNSET value overwrites the cell with null",
+      "status": "completed",
+      "completed_at": "2026-12-12T10:46:34.523118Z",
+      "notes": "58cf8b8c6 fix(cql): a bound UNSET value leaves its column untouched. The red before the fix: a_prepared_insert_leaves_an_unset_column_untouched got left (Some(\"hjrp\"), None), right (Some(\"hjrp\"), Some(\"b0\")). Negative control: decoding -2 as null turns 6 of 8 tests red."
+    },
+    {
+      "id": "s1-data-loss-cql-t-7c6be59d-snapshot-restore-keeps-rows-written-after-the-snapshot",
+      "title": "S1 data loss | cql | t_7c6be59d snapshot restore keeps rows written after the snapshot",
+      "status": "completed",
+      "completed_at": "2026-12-12T11:56:01.442160Z",
+      "notes": "d2f94da69 on fix/bench-found-cql. Red: an in-place restore gave (keep,drop)=(5,9), want (5,0); the PIT restore gave (5,5), want (5,3); the real binary with FERROSA_RESTORE_SNAPSHOT=snap1 gave \"150 rows read back, 100 acknowledged\". The negative control reproduces all four reds. Also fixed: a snapshot left out the generations it had just flushed. Follow-up: t_e5f12ae6. Gates: storage 2362/2362; web::snapshots 43/43; process 5/5; clippy clean."
+    },
+    {
+      "id": "s1-data-loss-graph-t-94d9dc03-detach-delete-of-100-nodes-times-out-non-atomic-multi-vertex-delete",
+      "title": "S1 data loss | graph | t_94d9dc03 DETACH DELETE of ~100 nodes times out (non-atomic multi-vertex delete)",
+      "status": "completed",
+      "completed_at": "2026-12-12T12:02:13.675398Z",
+      "notes": "07625f995 on fix/bench-found-graph. Red (src reverted): 'deleting 10 vertices scanned the 2 edge tables 40 times; expected at most 4' and 'statement failed (injected commit failure) but left 1 of its ten vertices deleted'. Negative control: empty match commits nothing. clippy clean; ferrosa-graph 732 passed."
+    },
+    {
+      "id": "s2-wrong-answer-pg-t-f18876d4-numeric-compared-with-an-integer-literal-matches-no-rows",
+      "title": "S2 wrong answer | pg | t_f18876d4 numeric compared with an integer literal matches no rows",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-sparql-t-451e5b0a-filter-not-exists-ignored-every-row-returned",
+      "title": "S2 wrong answer | sparql | t_451e5b0a FILTER NOT EXISTS ignored, every row returned",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-sparql-t-680e039c-from-graph-ignored-reads-the-empty-default-graph",
+      "title": "S2 wrong answer | sparql | t_680e039c FROM <graph> ignored, reads the empty default graph",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-sparql-t-f893ca03-sequence-path-from-a-bound-subject-ignores-the-subject",
+      "title": "S2 wrong answer | sparql | t_f893ca03 sequence path from a bound subject ignores the subject",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-sparql-t-fc78d8d5-filter-on-lang-langmatches-matches-no-rows",
+      "title": "S2 wrong answer | sparql | t_fc78d8d5 FILTER on lang()/langMatches() matches no rows",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-sparql-t-ccf9070b-filter-p-in-in-graph-returns-wrong-rows",
+      "title": "S2 wrong answer | sparql | t_ccf9070b FILTER (?p IN (...)) in GRAPH returns wrong rows",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-graph-t-743d269f-create-return-m-title-returns-null-for-properties-just-written",
+      "title": "S2 wrong answer | graph | t_743d269f CREATE ... RETURN m.title returns null for properties just written",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-graph-t-04660ccf-create-merge-answer-a-synthetic-status-row-and-ignore-return",
+      "title": "S2 wrong answer | graph | t_04660ccf CREATE/MERGE answer a synthetic status row and ignore RETURN",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-graph-t-0d25fb0d-undefined-variable-and-type-error-answered-instead-of-refused",
+      "title": "S2 wrong answer | graph | t_0d25fb0d undefined variable and type error answered instead of refused",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-cql-t-c8e4a581-avg-result-bytes-do-not-match-the-column-type-in-metadata",
+      "title": "S2 wrong answer | cql | t_c8e4a581 avg() result bytes do not match the column type in metadata",
+      "status": "completed",
+      "completed_at": "2026-12-12T12:17:23.878313Z",
+      "notes": "b5e922a5a on fix/bench-found-cql. Red: \"QUERY: column 4 declared 0x0007 (8 bytes) but sent 4 bytes\" (aggregate_result_types_wire.rs, the bench's exact query); EXECUTE showed the same. Negative control: with the parent's router.rs and connection.rs, 3/3 tests fail. Gates: cql 1561 passed; clippy clean. avg(int) is now int, truncated, as in Cassandra. decimal/varint still return double (t_aef7608f)."
+    },
+    {
+      "id": "s2-wrong-answer-cql-t-09812803-insert-into-counter-mixed-counter-tables-accepted",
+      "title": "S2 wrong answer | cql | t_09812803 INSERT into counter / mixed counter tables accepted",
+      "status": "completed",
+      "completed_at": "2026-12-12T12:41:23.927759Z",
+      "notes": "6d9956c29 on fix/bench-found-cql. Red in counter_table_rules_wire.rs: QUERY, prepared and BATCH INSERT, plus the mixed CREATE, each reported \"must be refused / left: Result\" (4 of 5 failed; the UPDATE control passed). Negative control: the parent's router.rs fails the same 4 of 5. Gates: cql 1566 passed, clippy clean. A counter key column is now refused as well."
+    },
+    {
+      "id": "s2-wrong-answer-cql-t-e3ba3c8b-create-table-with-an-unknown-column-type-accepted",
+      "title": "S2 wrong answer | cql | t_e3ba3c8b CREATE TABLE with an unknown column type accepted",
+      "status": "completed",
+      "completed_at": "2026-12-12T13:04:32.268191Z",
+      "notes": "d44feeace on fix/bench-found-cql. Red in unknown_column_type_wire.rs: the CREATE with notatype, the nested list/map/tuple/key cases and ALTER ADD each reported \"... must be refused\" (3 of 4 failed; the control passed). Negative control: the parent's router.rs and bridge.rs fail the same 3 of 4. Gates: cql 1570 passed, clippy clean. Follow-up: t_f43fd5b0 (a ks.udt type name is a parse error)."
+    },
+    {
+      "id": "s2-wrong-answer-pg-t-9052e1a2-numeric-p-s-text-output-drops-the-declared-scale",
+      "title": "S2 wrong answer | pg | t_9052e1a2 numeric(p,s) text output drops the declared scale",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-pg-t-32ad6b5f-char-n-not-blank-padded-on-read",
+      "title": "S2 wrong answer | pg | t_32ad6b5f char(n) not blank-padded on read",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-cql-t-05ab006c-not-applied-lwt-returns-every-column-instead-of-applied-plus-existing",
+      "title": "S2 wrong answer | cql | t_05ab006c not-applied LWT returns every column instead of [applied] plus existing",
+      "status": "completed",
+      "completed_at": "2026-12-12T13:21:08.580353Z",
+      "notes": "939d98b09 on fix/bench-found-cql. Red (lwt_not_applied_columns_wire.rs): DELETE ... IF EXISTS on a missing row gave left [\"[applied]\",\"id\",\"balance\",\"owner\"], right [\"[applied]\"]; a failed IF owner='alice' gave every column, want [\"[applied]\",\"owner\"]. 2 of 3 failed; the IF NOT EXISTS control passed. Negative control: the parent's router.rs fails the same 2 of 3. Gates: cql 1573 passed, clippy clean. Both the standalone and the Accord path use not_applied_columns. Conditional BATCH rows are a follow-up: t_fd314e4f."
+    },
+    {
+      "id": "s2-wrong-answer-graph-t-e8dd505a-bolt-return-n-sends-a-map-with-ferrosa-keys-instead-of-a-node",
+      "title": "S2 wrong answer | graph | t_e8dd505a Bolt RETURN n sends a map with __ferrosa_* keys instead of a Node",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-cql-t-9bc4db01-system-schema-columns-reports-vector-as-blob-tuples-without-frozen",
+      "title": "S2 wrong answer | cql | t_9bc4db01 system_schema.columns reports vector as blob, tuples without frozen<>",
+      "status": "completed",
+      "completed_at": "2026-12-12T16:16:16.541049Z",
+      "notes": "Tuple half: 58b4f3000 on fix/bench-found-cql (system_schema.columns reports tuples frozen; red in system_schema_tuple_types_wire.rs and schema_tables unit test tuples_are_reported_frozen). Vector half deferred by owner decision (option B) to t_ed765f58: keep reporting blob until ferrosa-memory and ferrosa-dbaas upgrade their scylla drivers (t_4f617985, t_4a1b9ab9); not this PR."
+    },
+    {
+      "id": "s2-wrong-answer-cql-t-cdc02e9c-system-schema-types-drops-frozen-on-a-udt-field",
+      "title": "S2 wrong answer | cql | t_cdc02e9c system_schema.types drops frozen<> on a UDT field",
+      "status": "completed",
+      "completed_at": "2026-12-12T14:01:26.541063Z",
+      "notes": "37070e654 on fix/bench-found-cql. Red (system_schema_udt_field_types_wire.rs): with the parent sources, \"projection left [keyspace_name, type_name, field_names, field_types] right [type_name, field_types]\". With the projection fixed but the old rendering: [\"text\",\"int\",\"set<text>\"], want frozen<set<text>>; also cov.address, want frozen<address>. Also fixed: the route ignored WHERE and the SELECT list. Gates: cql 1575 passed, clippy clean."
+    },
+    {
+      "id": "s2-wrong-answer-pg-t-176d4426-scalar-subquery-column-named-column",
+      "title": "S2 wrong answer | pg | t_176d4426 scalar subquery column named ?column?",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-graph-t-682cddd9-count-distinct-p-column-named-count-p",
+      "title": "S2 wrong answer | graph | t_682cddd9 count(DISTINCT p) column named count(p)",
+      "status": "pending"
+    },
+    {
+      "id": "s2-wrong-answer-cql-t-fd1c60ec-writetime-a-ttl-t-columns-misnamed",
+      "title": "S2 wrong answer | cql | t_fd1c60ec writetime(a)/ttl(t) columns misnamed",
+      "status": "completed",
+      "completed_at": "2026-12-12T15:18:44.501111Z",
+      "notes": "af53cc851 on fix/bench-found-cql. Red (writetime_ttl_column_names_wire.rs): QUERY left [\"k\",\"a\",\"writetime\"], right [..,\"writetime(a)\"]; PREPARE left [\"a\",\"writetime\",\"ttl\"], right [\"a\",\"writetime(a)\",\"ttl(t)\"]. 2 of 3 failed; the alias control passed. Negative control: the parent's router.rs and connection.rs fail the same 2 of 3. Gates: cql 1578 passed, clippy clean. Follow-up: t_a0573c04 (names of the other built-ins)."
+    },
+    {
+      "id": "s3-security-cql-t-b2c3465b-ferrosa-cql-max-connections-per-ip-not-enforced",
+      "title": "S3 security | cql | t_b2c3465b FERROSA_CQL_MAX_CONNECTIONS_PER_IP not enforced",
+      "status": "pending"
+    },
+    {
+      "id": "s3-security-web-t-8b4e9e9b-api-restore-404-leaks-the-absolute-store-path",
+      "title": "S3 security | web | t_8b4e9e9b /api/restore 404 leaks the absolute store path",
+      "status": "pending",
+      "notes": "Parked, not committed: the lane was stopped by the owner before the gates finished. Patch: /private/tmp/claude-501/-Users-bkearns-src-ferrosa-suite-ferrosa/2747e4de-5c2f-4db1-a4af-4ad2b4a92be3/scratchpad/t_8b4e9e9b-restore-404-no-store-path.patch (applies cleanly on af53cc851). It contains the fix, the tests and the docs (storage ST-117, ferrosa FE-21). Verified so far:\n- Red: the web test got \"invalid format: failed to read object at ...: Object at location /private/var/folders/.../objectstore/... not found\", want \"snapshot 'nope' does not exist\".\n- With the fix, web::snapshots passes 44/44.\n- Both negative controls fail: the parent's storage loader, and the parent's handler.\n- fmt and clippy (storage + ferrosa, all features) are clean.\nNot run: the full ferrosa-storage suite and the ferrosa web:: suite. Draft commit message: scratchpad/msg-8b4e9e9b.txt. Follow-up: t_d260b417."
+    },
+    {
+      "id": "s3-security-cql-t-228a6628-ferrosa-auth-warn-true-still-refuses-a-failed-login",
+      "title": "S3 security | cql | t_228a6628 FERROSA_AUTH_WARN=true still refuses a failed login",
+      "status": "pending",
+      "notes": "Ben decided 2026-12-12 (t_37f1315a): docs fix. Warn mode covers authorization only. The ferrosa commit corrects the PROFILE.md wording and adds a test pinning that a wrong password is refused under AUTH_WARN. The getting-started page goes in the S6 ferrosa-docs PR. The graph auth posture t_235f1a14 (refuse both) is added to the graph lane at S3."
+    },
+    {
+      "id": "s4-valid-op-refused-cql-t-9098a444-update-of-only-a-static-column-fails-with-internal-error",
+      "title": "S4 valid op refused | cql | t_9098a444 UPDATE of only a static column fails with internal error",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-graph-t-4fdfeb33-create-of-an-anonymous-labelled-node-fails",
+      "title": "S4 valid op refused | graph | t_4fdfeb33 CREATE of an anonymous labelled node fails",
+      "status": "completed",
+      "completed_at": "2026-12-12T11:53:34.121154Z",
+      "notes": "dc5bb1a57 on fix/bench-found-graph. The red, with src reverted, over Bolt/TCP: CREATE (:BenchRow {...}) returned FAILURE SemanticError \"validation error: CREATE node with label 'BenchRow' has no resolved binding\" (bolt_divergences.rs:412). Negative control: the named form still writes, and count is exactly 2. Gates: fmt and clippy are clean; ferrosa-graph has 727 passing."
+    },
+    {
+      "id": "s4-valid-op-refused-graph-t-80d4e74a-match-create-a-r-b-parse-error",
+      "title": "S4 valid op refused | graph | t_80d4e74a MATCH ... CREATE (a)-[:R]->(b) parse error",
+      "status": "completed",
+      "completed_at": "2026-12-12T12:12:59.444258Z",
+      "notes": "91fba3544 on fix/bench-found-graph. Red (src reverted, Bolt): MATCH ... CREATE (a)-[:BUCKET_PEER]->(b) -> SyntaxError 'expected RETURN, ... after MATCH, got Keyword(Create)' (bolt_divergences.rs:444); 3 failed. Negative control: MATCH binding no row creates nothing. clippy clean; ferrosa-graph 735 passed."
+    },
+    {
+      "id": "s4-valid-op-refused-graph-t-4620c815-anonymous-anchor-node-in-a-relationship-pattern-rejected",
+      "title": "S4 valid op refused | graph | t_4620c815 anonymous anchor node in a relationship pattern rejected",
+      "status": "completed",
+      "completed_at": "2026-12-12T11:53:34.435379Z",
+      "notes": "4e3e3bf20 on fix/bench-found-graph. With physical.rs reverted, MATCH ()-[:NEXT]->(b:BenchRow {pk: 2}) returns FAILURE \"validation error: relationship pattern found before any anchor node\" (bolt_divergences.rs:444); 2 passed, 1 failed. The anonymous-anchor half is fixed by dc5bb1a57. Negative control: (a)-[:NEXT]->(b {pk:1}) is empty. Gates: fmt and clippy clean; ferrosa-graph 729 passed."
+    },
+    {
+      "id": "s4-valid-op-refused-graph-t-7ee4ab54-bolt-with-auth-off-refuses-by-name-per-adr-024",
+      "title": "S4 valid op refused | graph | t_7ee4ab54 Bolt with auth off refuses by name per ADR-024",
+      "status": "completed",
+      "completed_at": "2026-12-12T12:35:59.528264Z",
+      "notes": "e95a9cde1 on fix/bench-found-graph. Red (ferrosa-graph/src reverted, Bolt): 'credential-less HELLO: expected a FAILURE, got Success' and same for credentialed. Negative controls: owned node logs in and writes; wrong password refused without the ADR text. clippy clean on graph/schema/postgres; suites 1968 passed, 1 known flake (t_5d73c2a0)."
+    },
+    {
+      "id": "s4-valid-op-refused-cql-t-1bb1ac67-prepared-select-on-system-schema-keyspaces-not-found",
+      "title": "S4 valid op refused | cql | t_1bb1ac67 prepared SELECT on system_schema.keyspaces not found",
+      "status": "completed",
+      "completed_at": "2026-12-12T11:25:30.388837Z",
+      "notes": "2f4a6633a on fix/bench-found-graph (base 6aa6a80ca). The red, with the router change reverted: \"prepared SELECT on system_schema.keyspaces must execute: ServerError(\\\"table system_schema.keyspaces not found\\\")\" (prepared_system_schema_wire.rs:70). Negative control: the missing-table test passes before and after the change. Gates: fmt clean; clippy -p ferrosa-cql --all-features -D warnings clean; ferrosa-cql suite 1555 passed. The one failure, route_create_function_assemblyscript, is environmental: --all-features enables live-infra-tests and FERROSA_ASC_BUNDLE was unset."
+    },
+    {
+      "id": "s4-valid-op-refused-pg-t-d816293c-quoted-date-literal-refused-for-a-date-column",
+      "title": "S4 valid op refused | pg | t_d816293c quoted date literal refused for a date column",
+      "status": "completed",
+      "completed_at": "2026-12-12T16:47:18.545023Z",
+      "notes": "552d5c865 on fix/bench-found-pg. The red, taken on main + #733: a COPY cell or untyped literal for a date/time column was refused with 0A000 (no text form), and comparing a date column with an untyped literal gave 42846. Negative control: with the fix reverted, `--test pg_ddl_create_table date_and_time_text_round_trips` fails. The stale unit test a_column_type_without_a_text_form_is_refused_by_name now uses duration. Gates: ferrosa-sql + ferrosa-postgres green, clippy clean."
+    },
+    {
+      "id": "s4-valid-op-refused-pg-t-522dfd58-pg-divergences-from-local-smoke-count-distinct-like-nested-aggregates-date-trunc-extract-group-by-alias-rank",
+      "title": "S4 valid op refused | pg | t_522dfd58 pg divergences from local smoke (count DISTINCT, LIKE, nested aggregates, date_trunc/extract, GROUP BY alias, rank)",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-cql-t-2eede485-getting-started-begin-transaction-transfer-refused",
+      "title": "S4 valid op refused | cql | t_2eede485 getting-started BEGIN TRANSACTION transfer refused",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-cql-t-3ddb1624-delete-with-a-clustering-range-refused",
+      "title": "S4 valid op refused | cql | t_3ddb1624 DELETE with a clustering range refused",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-cql-t-d5e4fea4-list-prepend-and-list-index-set-refused",
+      "title": "S4 valid op refused | cql | t_d5e4fea4 list prepend and list index set refused",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-pg-t-2118a508-insert-without-a-column-list-is-a-parse-error",
+      "title": "S4 valid op refused | pg | t_2118a508 INSERT without a column list is a parse error",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-pg-t-fcba204e-show-parameter-is-a-parse-error",
+      "title": "S4 valid op refused | pg | t_fcba204e SHOW <parameter> is a parse error",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-pg-t-e6d5712a-information-schema-columns-does-not-exist",
+      "title": "S4 valid op refused | pg | t_e6d5712a information_schema.columns does not exist",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-pg-t-a765529b-non-reserved-keyword-cannot-name-a-column",
+      "title": "S4 valid op refused | pg | t_a765529b non-reserved keyword cannot name a column",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-graph-t-1611643c-delete-detach-delete-remove-cannot-be-followed-by-return",
+      "title": "S4 valid op refused | graph | t_1611643c DELETE/DETACH DELETE/REMOVE cannot be followed by RETURN",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-graph-t-b713db84-match-n-with-no-label-refused",
+      "title": "S4 valid op refused | graph | t_b713db84 MATCH (n) with no label refused",
+      "status": "pending"
+    },
+    {
+      "id": "s4-valid-op-refused-cql-t-bef13221-select-token-k-unknown-function",
+      "title": "S4 valid op refused | cql | t_bef13221 SELECT token(k) unknown function",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-pg-t-da76734c-union-intersect-except",
+      "title": "S5 missing syntax | pg | t_da76734c UNION/INTERSECT/EXCEPT",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-pg-t-78dad230-derived-table-in-from",
+      "title": "S5 missing syntax | pg | t_78dad230 derived table in FROM",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-pg-t-cfeb7eae-full-outer-join-and-nulls-first-last",
+      "title": "S5 missing syntax | pg | t_cfeb7eae FULL OUTER JOIN and NULLS FIRST/LAST",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-pg-t-3088a662-jsonb-and",
+      "title": "S5 missing syntax | pg | t_3088a662 jsonb @> and ?",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-pg-t-c93b0e23-array-subscript-any-array-length-cardinality",
+      "title": "S5 missing syntax | pg | t_c93b0e23 array subscript, = ANY, ||, array_length, cardinality",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-pg-t-b31ea3ce-aggregate-filter-where",
+      "title": "S5 missing syntax | pg | t_b31ea3ce aggregate FILTER (WHERE)",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-pg-t-e67f2c81-substring-x-from-a-for-b-position-a-in-b",
+      "title": "S5 missing syntax | pg | t_e67f2c81 substring(x FROM a FOR b) / position(a IN b)",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-pg-t-78caffbf-with-recursive",
+      "title": "S5 missing syntax | pg | t_78caffbf WITH RECURSIVE",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-pg-t-0ad62b8a-pgvector-surface-extension-vector-n-distance-operators",
+      "title": "S5 missing syntax | pg | t_0ad62b8a pgvector surface (extension, vector(n), distance operators)",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-cql-t-11093780-vector-similarity-literal-using-sai-ann-of",
+      "title": "S5 missing syntax | cql | t_11093780 vector similarity literal, USING 'sai', ANN OF",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-cql-t-02029fe5-insert-json-select-json",
+      "title": "S5 missing syntax | cql | t_02029fe5 INSERT JSON / SELECT JSON",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-cql-t-52f39353-group-by-partition-key",
+      "title": "S5 missing syntax | cql | t_52f39353 GROUP BY partition key",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-cql-t-12942127-integer-literal-wider-than-64-bits-for-varint",
+      "title": "S5 missing syntax | cql | t_12942127 integer literal wider than 64 bits for varint",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-cql-t-1fd2eac5-select-m-y-map-element",
+      "title": "S5 missing syntax | cql | t_1fd2eac5 SELECT m['y'] map element",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-cql-t-3be63b56-per-partition-limit",
+      "title": "S5 missing syntax | cql | t_3be63b56 PER PARTITION LIMIT",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-cql-t-d4160002-system-schema-tables-compaction-column",
+      "title": "S5 missing syntax | cql | t_d4160002 system_schema.tables compaction column",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-cql-t-284ed5bc-cast-x-as-text",
+      "title": "S5 missing syntax | cql | t_284ed5bc CAST(x AS text)",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-cql-t-8e2d3214-update-one-non-frozen-udt-field",
+      "title": "S5 missing syntax | cql | t_8e2d3214 UPDATE one non-frozen UDT field",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-dfc35e5c-merge-on-create-set-on-match-set",
+      "title": "S5 missing syntax | graph | t_dfc35e5c MERGE ON CREATE SET / ON MATCH SET",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-b9cec04c-skip",
+      "title": "S5 missing syntax | graph | t_b9cec04c SKIP",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-fb166395-case-when",
+      "title": "S5 missing syntax | graph | t_fb166395 CASE WHEN",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-9c6a443e-starts-with-ends-with",
+      "title": "S5 missing syntax | graph | t_9c6a443e STARTS WITH / ENDS WITH",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-58f8ef46-modulo",
+      "title": "S5 missing syntax | graph | t_58f8ef46 % modulo",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-640bf75e-standard-functions-toboolean-ceil-toupper-labels-point-date-localtime",
+      "title": "S5 missing syntax | graph | t_640bf75e standard functions (toBoolean, ceil, toUpper, labels, point, date, localtime)",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-69464ad5-unwind-after-with",
+      "title": "S5 missing syntax | graph | t_69464ad5 UNWIND after WITH",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-cc8f6866-set-n-map",
+      "title": "S5 missing syntax | graph | t_cc8f6866 SET n += {map}",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-def9eed8-regex-match",
+      "title": "S5 missing syntax | graph | t_def9eed8 =~ regex match",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-cc6b9243-shortestpath",
+      "title": "S5 missing syntax | graph | t_cc6b9243 shortestPath",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-375a053c-reduce",
+      "title": "S5 missing syntax | graph | t_375a053c reduce()",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-d1508a66-count-pattern-subquery",
+      "title": "S5 missing syntax | graph | t_d1508a66 COUNT { pattern } subquery",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-e265826d-namespaced-functions-point-distance-duration-between",
+      "title": "S5 missing syntax | graph | t_e265826d namespaced functions (point.distance, duration.between)",
+      "status": "pending"
+    },
+    {
+      "id": "s5-missing-syntax-graph-t-16cefebb-incoming-pattern-comprehension",
+      "title": "S5 missing syntax | graph | t_16cefebb incoming pattern comprehension",
+      "status": "pending"
+    },
+    {
+      "id": "s6-docs-ferrosa-docs-t-654b94f8-ferrosa-superuser-password-vs-ferrosa-seed-admin-password",
+      "title": "S6 docs | ferrosa-docs | t_654b94f8 FERROSA_SUPERUSER_PASSWORD vs FERROSA_SEED_ADMIN_PASSWORD",
+      "status": "pending"
+    },
+    {
+      "id": "s6-docs-ferrosa-docs-t-00058a82-toml-key-wins-over-ferrosa-variable",
+      "title": "S6 docs | ferrosa-docs | t_00058a82 TOML key wins over FERROSA_* variable",
+      "status": "pending"
+    },
+    {
+      "id": "s6-docs-ferrosa-docs-t-5bc6a50a-ferrosa-ctl-query-describe-metrics-do-not-exist",
+      "title": "S6 docs | ferrosa-docs | t_5bc6a50a ferrosa-ctl query/describe/metrics do not exist",
+      "status": "pending"
+    },
+    {
+      "id": "s6-docs-ferrosa-docs-t-6e77191c-cql-protocol-version-wording",
+      "title": "S6 docs | ferrosa-docs | t_6e77191c CQL protocol version wording",
+      "status": "pending"
+    },
+    {
+      "id": "s6-docs-ferrosa-docs-t-2e1e9e0b-crate-count",
+      "title": "S6 docs | ferrosa-docs | t_2e1e9e0b crate count",
+      "status": "pending"
+    }
+  ]
+}

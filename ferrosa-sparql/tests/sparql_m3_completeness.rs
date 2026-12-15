@@ -624,3 +624,129 @@ async fn select_xml_escapes_special_characters_in_literals() {
         "raw unescaped '<'/'&'/'>' must not appear in the XML body (well-formedness): {xml}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// t_fc78d8d5 — FILTER on lang() / langMatches()
+// ---------------------------------------------------------------------------
+
+/// `lang()` and `langMatches()` read a literal's language tag.
+///
+/// Both fell into `eval_function`'s catch-all and evaluated to `Value::Null`, so
+/// `FILTER (lang(?l) = "es")` was false for every row and the query returned NOTHING
+/// — no error, no rows. `rdfs:label "Alicia"@es` must match; a plain literal and an
+/// `@en` literal must not.
+///
+/// RED as written: the first `assert_eq!` holds only once `F::Lang` returns the tag.
+#[tokio::test]
+async fn filter_on_lang_matches_language_tagged_literals() {
+    let (storage, wp, _dir) = setup();
+    let eng = engine(storage, wp);
+
+    eng.execute_update(
+        "INSERT DATA { \
+            <http://ex/alicia> <http://www.w3.org/2000/01/rdf-schema#label> \"Alicia\"@es . \
+            <http://ex/alice>  <http://www.w3.org/2000/01/rdf-schema#label> \"Alice\"@en . \
+            <http://ex/plain>  <http://www.w3.org/2000/01/rdf-schema#label> \"Plain\" }",
+        KS,
+    )
+    .await
+    .expect("seed labelled literals");
+
+    let mut spanish = select_values(
+        &eng,
+        "SELECT ?s WHERE { ?s <http://www.w3.org/2000/01/rdf-schema#label> ?l \
+         FILTER (lang(?l) = \"es\") }",
+        "s",
+    )
+    .await;
+    spanish.sort();
+    assert_eq!(
+        spanish,
+        vec!["http://ex/alicia".to_string()],
+        "only the @es literal matches lang() = \"es\""
+    );
+
+    // langMatches with a primary subtag also matches a regional tag.
+    let mut english = select_values(
+        &eng,
+        "SELECT ?s WHERE { ?s <http://www.w3.org/2000/01/rdf-schema#label> ?l \
+         FILTER (langMatches(lang(?l), \"en\")) }",
+        "s",
+    )
+    .await;
+    english.sort();
+    assert_eq!(
+        english,
+        vec!["http://ex/alice".to_string()],
+        "langMatches(lang(@en), en) selects the @en literal"
+    );
+
+    // A plain literal has the empty language tag, so `*` does not match it.
+    let starred = select_values(
+        &eng,
+        "SELECT ?s WHERE { ?s <http://www.w3.org/2000/01/rdf-schema#label> ?l \
+         FILTER (langMatches(lang(?l), \"*\")) }",
+        "s",
+    )
+    .await;
+    assert_eq!(
+        starred.len(),
+        2,
+        "langMatches(lang(*)) matches every TAGGED literal and none untagged, got {starred:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// t_ccf9070b — FILTER (?x IN (...))
+// ---------------------------------------------------------------------------
+
+/// `FILTER (?p IN (a, b, c))` selects the terms it lists, inside a `GRAPH`.
+///
+/// `Expression::In` had no arm and evaluated to `Value::Null`, so the filter matched
+/// nothing and the query returned no rows — silently, after the coverage updates.
+///
+/// RED as written: the first `assert_eq!` holds only once `In` is evaluated.
+#[tokio::test]
+async fn filter_in_selects_the_listed_terms() {
+    let (storage, wp, _dir) = setup();
+    let eng = engine(storage, wp);
+
+    eng.execute_update(
+        "INSERT DATA { \
+            <http://ex/ann>  <http://ex/pred> <http://ex/adult> . \
+            <http://ex/ann>  <http://ex/pred> <http://ex/other> . \
+            <http://ex/ann>  <http://ex/pred> <http://ex/likes> }",
+        KS,
+    )
+    .await
+    .expect("seed predicates");
+
+    let mut listed = select_values(
+        &eng,
+        "SELECT ?o WHERE { <http://ex/ann> <http://ex/pred> ?o \
+         FILTER (?o IN (<http://ex/adult>, <http://ex/likes>)) }",
+        "o",
+    )
+    .await;
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec!["http://ex/adult".to_string(), "http://ex/likes".to_string()],
+        "IN selects exactly the listed terms"
+    );
+
+    // The complement: a term not in the list is not selected.
+    let mut not_listed = select_values(
+        &eng,
+        "SELECT ?o WHERE { <http://ex/ann> <http://ex/pred> ?o \
+         FILTER (?o IN (<http://ex/adult>)) }",
+        "o",
+    )
+    .await;
+    not_listed.sort();
+    assert_eq!(
+        not_listed,
+        vec!["http://ex/adult".to_string()],
+        "IN selects only what it lists"
+    );
+}

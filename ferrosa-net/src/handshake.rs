@@ -120,7 +120,11 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_ACCORD_APPLY_REGION_COMPRESSED
     | CAP_RAFT_SCHEMA_CAPNP
     | CAP_FULLTEXT_SCORED
-    | CAP_FNF_READ;
+    | CAP_FNF_READ
+    | CAP_MUTATION_GROUP;
+
+/// Can apply bounded groups and return one status byte per mutation.
+pub const CAP_MUTATION_GROUP: u32 = 1 << 14;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]

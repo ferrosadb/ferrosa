@@ -284,9 +284,9 @@ pub fn render_prometheus() -> String {
         "# HELP ferrosa_net_lane_queue_capacity Last observed lane actor queue capacity by lane.\n",
     );
     output.push_str("# TYPE ferrosa_net_lane_queue_capacity gauge\n");
-    output.push_str("# HELP ferrosa_net_lane_stream_wait_seconds_total Total time callers waited for per-lane stream window capacity.\n");
+    output.push_str("# HELP ferrosa_net_lane_stream_wait_seconds_total Total time from before queue reservation to successful RPC dispatch, including retries.\n");
     output.push_str("# TYPE ferrosa_net_lane_stream_wait_seconds_total counter\n");
-    output.push_str("# HELP ferrosa_net_lane_stream_wait_seconds_max Maximum observed time a caller waited for per-lane stream window capacity.\n");
+    output.push_str("# HELP ferrosa_net_lane_stream_wait_seconds_max Maximum time from before queue reservation to successful RPC dispatch, including retries.\n");
     output.push_str("# TYPE ferrosa_net_lane_stream_wait_seconds_max gauge\n");
     output.push_str("# HELP ferrosa_net_lane_stream_capacity Configured max in-flight request/response RPCs per peer lane.\n");
     output.push_str("# TYPE ferrosa_net_lane_stream_capacity gauge\n");

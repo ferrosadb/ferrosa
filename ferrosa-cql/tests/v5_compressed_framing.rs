@@ -195,6 +195,100 @@ fn error_frames_on_a_compressed_connection_still_use_the_wide_header() {
     assert_eq!(&decoded.body[..], &body[..]);
 }
 
+fn snappy_v5_codec() -> CqlCodec {
+    let mut codec = CqlCodec::new(64 * 1024 * 1024);
+    codec.set_compression(Compression::Snappy);
+    codec.enable_v5_framing();
+    codec
+}
+
+/// The uncompressed-length field (bits 17..34) of the first segment's
+/// five-byte little-endian header.
+fn first_segment_uncompressed_len(wire: &[u8]) -> u64 {
+    let mut bits: u64 = 0;
+    for (i, &byte) in wire[..5].iter().enumerate() {
+        bits |= (byte as u64) << (8 * i);
+    }
+    (bits >> 17) & 0x1FFFF
+}
+
+/// Native protocol v5 defines no Snappy segment format (`native_protocol_v5.spec`
+/// §2.3.2: "the only compression available is lz4"), and the server refuses
+/// Snappy at a v5 STARTUP (`tests/handshake.rs`,
+/// `v5_startup_requesting_snappy_is_refused_as_the_reference_does`). A codec
+/// that is configured that way anyway sends its segments uncompressed
+/// (uncompressed length 0), which §2.3.2 allows on any compressed connection.
+///
+/// RED on main: the Snappy arm took `&compressed[4..]` of a block that has no
+/// length prefix, cutting its varint length and first data bytes, so the
+/// segment was corrupt and this decode failed with "Snappy decompression
+/// failed". The body is the shape of a response Snappy shrinks.
+#[test]
+fn a_snappy_configured_v5_codec_round_trips_a_compressible_response() {
+    let body: Vec<u8> = vec![b'B'; 500];
+    let frame = CqlFrame {
+        header: FrameHeader {
+            version: 0x85,
+            flags: 0,
+            stream_id: 12,
+            opcode: Opcode::Result,
+            length: body.len() as u32,
+        },
+        body: body.clone().into(),
+    };
+
+    let mut wire = BytesMut::new();
+    snappy_v5_codec().encode(frame, &mut wire).expect("encode");
+    let header_field = first_segment_uncompressed_len(&wire);
+
+    let decoded = snappy_v5_codec()
+        .decode(&mut wire)
+        .expect("the codec must decode its own v5 output")
+        .expect("complete frame");
+    assert!(wire.is_empty());
+    assert_eq!(decoded.header.stream_id, 12);
+    assert_eq!(&decoded.body[..], &body[..]);
+    assert_eq!(
+        header_field, 0,
+        "a Snappy-configured v5 segment must travel uncompressed"
+    );
+}
+
+/// A peer that sends a compressed segment on a Snappy-configured v5 codec is
+/// using a format v5 does not define; the decoder must say so rather than
+/// guess at a length prefix. The segment here is a genuine LZ4 one.
+#[test]
+fn a_snappy_configured_v5_codec_refuses_a_compressed_segment_by_name() {
+    let body: Vec<u8> = vec![b'C'; 500];
+    let frame = CqlFrame {
+        header: FrameHeader {
+            version: 0x85,
+            flags: 0,
+            stream_id: 13,
+            opcode: Opcode::Result,
+            length: body.len() as u32,
+        },
+        body: body.into(),
+    };
+    let mut wire = BytesMut::new();
+    compressed_v5_codec()
+        .encode(frame, &mut wire)
+        .expect("encode");
+    assert!(
+        first_segment_uncompressed_len(&wire) > 0,
+        "fixture must be compressed"
+    );
+
+    let err = snappy_v5_codec()
+        .decode(&mut wire)
+        .expect_err("a compressed segment on a Snappy v5 codec must be refused");
+    let message = format!("{err}");
+    assert!(
+        message.contains("defines only LZ4"),
+        "the refusal must name the v5 rule, got: {message}"
+    );
+}
+
 #[test]
 fn decodes_the_java_driver_setup_query_whose_envelope_flag_is_set() {
     // Issue #664. The driver's control connection fails at "step 3 (QUERY

@@ -477,7 +477,13 @@ class ProjectToolchainIdentity(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="lean-identity-")
         self.addCleanup(self.tmp.cleanup)
-        root = Path(self.tmp.name)
+        # The subprocess records the cwd the OS reports, which is the resolved
+        # path. On macOS a temp dir under /var is a symlink to /private/var, so
+        # the fixture's own spelling differs from what the tool records and every
+        # `assertEqual(self.observed(), [...str(self.backend)])` fails on the
+        # spelling rather than on the identity the test is about. Canonicalise
+        # once, here, so the comparison is like with like.
+        root = Path(self.tmp.name).resolve()
         self.repo = root / "repo"
         self.backend = root / "backend"
         tools = root / "bin"

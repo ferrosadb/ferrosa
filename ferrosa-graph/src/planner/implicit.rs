@@ -160,6 +160,15 @@ pub fn labels_needing_tables(
             set_clause,
             return_clause: _,
         } => builder.collect(patterns, set_clause)?,
+        // The MATCH binds the endpoints' labels; only the CREATE writes.
+        Statement::MatchCreate {
+            pattern, create, ..
+        } => {
+            for matched in pattern {
+                builder.bind_labels(matched);
+            }
+            builder.collect(create, &[])?
+        }
         // Reads, SET / REMOVE / DELETE, SUBSCRIBE and the orchestrator-owned
         // statements (FOREACH, CALL {}, UNWIND) never introduce a label: the
         // orchestrator re-enters with the inner update clause, so the hook that
@@ -521,6 +530,7 @@ fn column(name: &str, kind: ColumnKind, position: i32, column_type: &str) -> Col
         column_type: column_type.to_string(),
         clustering_order: ClusteringOrder::None,
         mask: None,
+        char_width: None,
     }
 }
 

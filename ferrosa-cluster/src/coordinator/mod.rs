@@ -175,23 +175,9 @@ pub struct ClusterCoordinator {
     pub(crate) streaming_fulltext: bool,
 }
 
-/// Whether a `FERROSA_BULK_STREAMING_*` env var leaves streaming enabled.
-///
-/// Shared by `streaming_range_reads` and `streaming_fulltext`: both opt OUT of
-/// streaming with the same grammar, and both default to ON when unset. Named
-/// for the grammar rather than for one of its callers — it used to be
-/// `streaming_range_reads_enabled`, which meant tightening the range-read
-/// opt-out would silently have changed how full-text search behaves.
-///
-/// Unrecognized values leave streaming ON. That fails safe, but it also means
-/// an operator who writes `False` or `no` has not opted out and is told
-/// nothing; the accepted spellings are exactly the ones matched here.
-fn bulk_streaming_enabled(value: Option<&str>) -> bool {
-    !matches!(
-        value.map(str::trim),
-        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
-    )
-}
+// The shared opt-out grammar (both switches), public in `crate::bulk_streaming`
+// so other crates honour the range-read switch without copying it.
+use crate::bulk_streaming::bulk_streaming_enabled;
 
 fn stream_request_id_seed(random: u32, local_node_id: u64) -> u32 {
     let node_mix = (local_node_id as u32) ^ ((local_node_id >> 32) as u32);
@@ -216,9 +202,9 @@ impl ClusterCoordinator {
         default_rf: usize,
         default_cl: ConsistencyLevel,
     ) -> Self {
-        let streaming_env = std::env::var("FERROSA_BULK_STREAMING_RANGE_READ").ok();
+        let streaming_env = std::env::var(crate::bulk_streaming::RANGE_READ_ENV).ok();
         let streaming_range_reads = bulk_streaming_enabled(streaming_env.as_deref());
-        let streaming_fulltext_env = std::env::var("FERROSA_BULK_STREAMING_FULLTEXT").ok();
+        let streaming_fulltext_env = std::env::var(crate::bulk_streaming::FULLTEXT_ENV).ok();
         let streaming_fulltext = bulk_streaming_enabled(streaming_fulltext_env.as_deref());
         // Report BOTH branches, matching the range-read flag below. The
         // fallback used to announce itself only when taken, so a node running

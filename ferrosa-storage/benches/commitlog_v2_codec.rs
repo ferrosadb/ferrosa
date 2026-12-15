@@ -36,7 +36,9 @@ const TS: i64 = 1_765_500_000_123_456;
 
 fn lab_mutation(n: u32) -> Mutation {
     let key = format!("key{n:07}").into_bytes();
-    let value: Vec<u8> = (0..100u8).map(|i| b'a' + (i + n as u8) % 26).collect();
+    let value: Vec<u8> = (0..100u8)
+        .map(|i| b'a' + ((u32::from(i) + n) % 26) as u8)
+        .collect();
     Mutation {
         mutation_id: *uuid_like(n),
         keyspace: "baselines".into(),

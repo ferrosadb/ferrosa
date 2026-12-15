@@ -264,6 +264,7 @@ fn create_social_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     person_cols.insert(
@@ -275,6 +276,7 @@ fn create_social_graph_schema(schema: &Schema) {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     person_cols.insert(
@@ -286,6 +288,7 @@ fn create_social_graph_schema(schema: &Schema) {
             column_type: "int".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 
@@ -322,6 +325,7 @@ fn create_social_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     knows_cols.insert(
@@ -333,6 +337,7 @@ fn create_social_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     knows_cols.insert(
@@ -344,6 +349,7 @@ fn create_social_graph_schema(schema: &Schema) {
             column_type: "int".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 
@@ -390,6 +396,7 @@ fn create_company_vertex_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     company_cols.insert(
@@ -401,6 +408,7 @@ fn create_company_vertex_schema(schema: &Schema) {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 
@@ -439,6 +447,7 @@ fn create_social_likes_edge_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     likes_cols.insert(
@@ -450,6 +459,7 @@ fn create_social_likes_edge_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     likes_cols.insert(
@@ -461,6 +471,7 @@ fn create_social_likes_edge_schema(schema: &Schema) {
             column_type: "int".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 
@@ -3865,6 +3876,7 @@ fn create_memory_graph_schema(schema: &Schema) {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     entity_cols.insert(
@@ -3876,6 +3888,7 @@ fn create_memory_graph_schema(schema: &Schema) {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 
@@ -3912,6 +3925,7 @@ fn create_memory_graph_schema(schema: &Schema) {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     edge_cols.insert(
@@ -3923,6 +3937,7 @@ fn create_memory_graph_schema(schema: &Schema) {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     edge_cols.insert(
@@ -3934,6 +3949,7 @@ fn create_memory_graph_schema(schema: &Schema) {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     edge_cols.insert(
@@ -3945,6 +3961,7 @@ fn create_memory_graph_schema(schema: &Schema) {
             column_type: "float".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 
@@ -4037,6 +4054,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     entity_cols.insert(
@@ -4048,6 +4066,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     entity_cols.insert(
@@ -4059,6 +4078,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     entity_cols.insert(
@@ -4070,6 +4090,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 
@@ -4105,6 +4126,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     edge_cols.insert(
@@ -4116,6 +4138,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     edge_cols.insert(
@@ -4127,6 +4150,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     edge_cols.insert(
@@ -4138,6 +4162,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     edge_cols.insert(
@@ -4149,6 +4174,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     edge_cols.insert(
@@ -4160,6 +4186,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "double".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     edge_cols.insert(
@@ -4171,6 +4198,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     edge_cols.insert(
@@ -4182,6 +4210,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "timestamp".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 
@@ -4225,6 +4254,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     co_cols.insert(
@@ -4236,6 +4266,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     co_cols.insert(
@@ -4247,6 +4278,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     co_cols.insert(
@@ -4258,6 +4290,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     co_cols.insert(
@@ -4269,6 +4302,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "float".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     co_cols.insert(
@@ -4280,6 +4314,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "timestamp".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     co_cols.insert(
@@ -4291,6 +4326,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "timestamp".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     co_cols.insert(
@@ -4302,6 +4338,7 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
             column_type: "timestamp".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 
@@ -5781,6 +5818,7 @@ fn temporal_vertex_fixture() -> (Arc<Schema>, Arc<StorageEngine>, TempDir) {
                             ClusteringOrder::None
                         },
                         mask: None,
+                        char_width: None,
                     },
                 )
             })
@@ -9373,6 +9411,7 @@ async fn graph_edge_table_without_endpoint_labels_is_rejected() {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     cols.insert(
@@ -9384,6 +9423,7 @@ async fn graph_edge_table_without_endpoint_labels_is_rejected() {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     let mut ext = HashMap::new();

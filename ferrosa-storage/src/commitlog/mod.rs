@@ -1067,9 +1067,47 @@ impl CommitLog {
     /// Creates a new commit log with the given configuration.
     ///
     /// Creates the log directory if it does not exist, allocates the first
-    /// segment, and starts the sync strategy.
+    /// segment, and starts the sync strategy. Nothing is replayed.
+    ///
+    /// The first segment id sorts above every segment file and every
+    /// checkpoint position already on disk (t_25fbffec). Restore-on-boot and
+    /// a boot that finds no segment file both land here on a data dir whose
+    /// checkpoint survives from the previous lifetime; a generation restarted
+    /// at segment 1 wrote positions that old checkpoint dominates, so the next
+    /// crash replay dropped every acknowledged write as already flushed.
     pub fn new(config: Config) -> ferrosa_common::Result<Self> {
-        Self::new_with_first_segment_id(config, 1)
+        let checkpoint = CommitLogCheckpoint::load(&config.checkpoint_dir)?;
+        let segment_files = Self::scan_segment_files(&config.log_dir)?;
+        let first_segment_id = Self::first_free_segment_id(&segment_files, &checkpoint)?;
+        if first_segment_id > 1 {
+            tracing::info!(
+                first_segment_id,
+                segment_files = segment_files.len(),
+                checkpointed_tables = checkpoint.len(),
+                "commitlog: new generation starts above the ids already on disk"
+            );
+        }
+        Self::new_with_first_segment_id(config, first_segment_id)
+    }
+
+    /// The first segment id above every id in `segment_files` and in
+    /// `checkpoint`, so a new generation's positions sort after anything a
+    /// checkpoint or a replay compares them with.
+    fn first_free_segment_id(
+        segment_files: &[(u64, PathBuf)],
+        checkpoint: &HashMap<TableId, CommitLogPosition>,
+    ) -> ferrosa_common::Result<u64> {
+        let highest = segment_files
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(checkpoint.values().map(|pos| pos.segment_id))
+            .max()
+            .unwrap_or(0);
+        highest.checked_add(1).ok_or_else(|| {
+            ferrosa_common::Error::InvalidData(format!(
+                "commitlog: segment id space exhausted (highest id on disk is {highest})"
+            ))
+        })
     }
 
     fn new_with_first_segment_id(
@@ -1328,14 +1366,7 @@ impl CommitLog {
         let segment_files = Self::scan_segment_files(&config.log_dir)?;
         // The new generation starts above every id on disk or in the
         // checkpoint, so its positions sort after anything replayed from.
-        let first_segment_id = segment_files
-            .last()
-            .map(|(id, _)| *id)
-            .into_iter()
-            .chain(checkpoint.values().map(|pos| pos.segment_id))
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let first_segment_id = Self::first_free_segment_id(&segment_files, &checkpoint)?;
         // The new log exists before replay so a replayed mutation can be
         // re-logged into it; see `ReplayRelog`.
         let log = Self::new_with_first_segment_id(config, first_segment_id)?;
@@ -3421,6 +3452,51 @@ mod tests {
             "fresh mutation written after reopen must survive crash replay"
         );
         assert_eq!(replayed[0].timestamp, fresh.timestamp);
+    }
+
+    /// t_25fbffec: `new` is what a boot without segment files and
+    /// restore-on-boot use, on a data dir whose checkpoint survives. A
+    /// generation restarted at segment 1 wrote positions the old checkpoint
+    /// dominates, and the next crash replay dropped them as already flushed.
+    #[test]
+    fn new_keeps_segment_ids_above_existing_checkpoint_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CommitLogConfig {
+            segment_size: 512,
+            ..CommitLogConfig::test_config(dir.path())
+        };
+        let table_id = TableId::new("test_ks", "test_table");
+        let cl = CommitLog::new(config.clone()).unwrap();
+        let mut last_pos = cl.append(&simple_mutation()).unwrap();
+        while last_pos.segment_id < 3 {
+            last_pos = cl.append(&simple_mutation()).unwrap();
+        }
+        cl.discard_completed(&table_id, last_pos).unwrap();
+        cl.shutdown().unwrap();
+        drop(cl);
+        for (id, path) in CommitLog::scan_segment_files(&config.log_dir).unwrap() {
+            assert!(id <= last_pos.segment_id, "only first-generation segments");
+            fs::remove_file(path).unwrap();
+        }
+
+        let cl2 = CommitLog::new(config.clone()).unwrap();
+        let fresh = Mutation {
+            mutation_id: [0x45; 16],
+            timestamp: 77_777,
+            ..simple_mutation()
+        };
+        let fresh_pos = cl2.append(&fresh).unwrap();
+        assert!(
+            fresh_pos > last_pos,
+            "a new generation must sort above the surviving checkpoint: \
+             fresh={fresh_pos:?} checkpoint={last_pos:?}"
+        );
+        // kill -9: no shutdown, no Drop.
+        std::mem::forget(cl2);
+
+        let (_cl3, replayed) = CommitLog::open_and_replay(config).unwrap();
+        assert_eq!(replayed.len(), 1, "the post-boot write survives the crash");
+        assert_eq!(replayed[0].mutation_id, fresh.mutation_id);
     }
 
     /// P0 regression: replay hands mutations to a volatile consumer (the

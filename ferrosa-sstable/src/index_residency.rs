@@ -5,8 +5,8 @@
 //!   the bit leave its scope (see `eviction`). Reservations are released only after the pages
 //!   they cover are unlocked or unmapped.
 //! Last revised: 2026-12-14
-//! Last changed: Cold locked pages are unlocked under budget pressure (CLOCK over an access
-//!   bitmap, drained with read_scope::quiesce), so one mapping cannot pin the budget forever.
+//! Last changed: Every `index_mapped` refusal is counted by cause, and a just-written
+//!   generation's mapping can be locked whole ahead of its reads from free budget (t_bdad08a4).
 //!
 //! An index component over the buffer limit (`FERROSA_SSTABLE_INDEX_BUFFER_MAX_BYTES`) is a
 //! demand-paged file mapping, and a read of it can page-fault to the device. A resident-only
@@ -31,7 +31,7 @@
 //! a relaxed store, cleared CLOCK-style by the evictor. An unlocked page is read on the blocking
 //! path again next time, which locks it again: the fallback is the hop.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -251,6 +251,27 @@ pub fn render_prometheus(out: &mut String) {
         "ferrosa_sstable_index_locked_bytes {}\n",
         locked_bytes()
     ));
+    out.push_str(
+        "# HELP ferrosa_sstable_index_mapped_refusals_total Resident-only reads whose first refusal was a mapped index read (handed off as index_mapped), by what the refused pages' history says: cold_mapping (no page of the generation ever locked, e.g. just written), first_touch, refused_before, unlocked, lock_refused, lock_disabled.\n\
+         # TYPE ferrosa_sstable_index_mapped_refusals_total counter\n",
+    );
+    for cause in MappedRefusalCause::ALL {
+        out.push_str(&format!(
+            "ferrosa_sstable_index_mapped_refusals_total{{cause=\"{}\"}} {}\n",
+            cause.name(),
+            mapped_refusals_total(cause)
+        ));
+    }
+    out.push_str(
+        "# HELP ferrosa_sstable_index_lock_ahead_total Mapped index components of generations this node just wrote (flush, compaction) locked before publication, by outcome. budget means the free index budget was short, so nothing was locked or evicted and the first reads lock their own pages on a blocking thread.\n\
+         # TYPE ferrosa_sstable_index_lock_ahead_total counter\n",
+    );
+    for (label, counter) in LOCK_AHEAD_LABELS.iter().zip(&LOCK_AHEAD) {
+        out.push_str(&format!(
+            "ferrosa_sstable_index_lock_ahead_total{{outcome=\"{label}\"}} {}\n",
+            counter.load(Ordering::Relaxed)
+        ));
+    }
     eviction::render_prometheus(out);
 }
 
@@ -274,6 +295,151 @@ impl PageLocking {
     }
 }
 
+/// Why an inline read of a mapped index was refused (`ReadRefusal::IndexMapped`): what the
+/// refused pages' history says, read with loads only on the refusal path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappedRefusalCause {
+    /// `FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT` is off, so no page is ever locked.
+    LockDisabled,
+    /// The last attempt to lock pages of this mapping was refused (budget, `RLIMIT_MEMLOCK`,
+    /// permission); see `ferrosa_sstable_index_page_lock_refused_total`.
+    LockRefused,
+    /// A page was locked once and has been unlocked since (cold-page eviction).
+    Unlocked,
+    /// An inline read was refused on a page before, and nothing has locked it since: the
+    /// blocking read that followed did not lock what the inline read needed, or a concurrent
+    /// first touch got there first.
+    RefusedBefore,
+    /// No page of this mapping has ever been locked: a generation nobody has read on a
+    /// blocking thread yet, typically one just written by flush or compaction.
+    ColdMapping,
+    /// Other pages of this mapping are locked, but not these, and no read was refused on them.
+    FirstTouch,
+}
+
+impl MappedRefusalCause {
+    /// Every cause, for one counter per cause.
+    pub const ALL: [Self; 6] = [
+        Self::LockDisabled,
+        Self::LockRefused,
+        Self::Unlocked,
+        Self::RefusedBefore,
+        Self::ColdMapping,
+        Self::FirstTouch,
+    ];
+
+    /// Stable label for metrics and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LockDisabled => "lock_disabled",
+            Self::LockRefused => "lock_refused",
+            Self::Unlocked => "unlocked",
+            Self::RefusedBefore => "refused_before",
+            Self::ColdMapping => "cold_mapping",
+            Self::FirstTouch => "first_touch",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::LockDisabled => 0,
+            Self::LockRefused => 1,
+            Self::Unlocked => 2,
+            Self::RefusedBefore => 3,
+            Self::ColdMapping => 4,
+            Self::FirstTouch => 5,
+        }
+    }
+}
+
+static MAPPED_REFUSALS: [AtomicU64; 6] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Resident-only reads whose first refusal was a mapped index read, by cause.
+pub fn mapped_refusals_total(cause: MappedRefusalCause) -> u64 {
+    MAPPED_REFUSALS[cause.index()].load(Ordering::Relaxed)
+}
+
+/// How locking a just-written generation's mapped index ahead of its reads ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockAhead {
+    /// Every page is locked; `bytes` were newly locked (and reserved).
+    Locked {
+        /// Bytes newly locked by this call.
+        bytes: u64,
+    },
+    /// Page locking is off (`FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT`).
+    Disabled,
+    /// The free index budget is short of `bytes`: nothing was locked and nothing was evicted.
+    /// The generation's first reads lock their pages on the blocking path, as before.
+    Budget {
+        /// Bytes the whole mapping needed.
+        bytes: u64,
+    },
+    /// `mlock` refused (counted in `ferrosa_sstable_index_page_lock_refused_total` too).
+    Refused(PageLockRefusal),
+}
+
+impl LockAhead {
+    /// Stable label for metrics and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Locked { .. } => "locked",
+            Self::Disabled => "disabled",
+            Self::Budget { .. } => "budget",
+            Self::Refused(reason) => reason.name(),
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Locked { .. } => 0,
+            Self::Disabled => 1,
+            Self::Budget { .. } => 2,
+            Self::Refused(PageLockRefusal::MemlockLimit) => 3,
+            Self::Refused(PageLockRefusal::Permission) => 4,
+            Self::Refused(
+                PageLockRefusal::Other | PageLockRefusal::Disabled | PageLockRefusal::Budget,
+            ) => 5,
+        }
+    }
+}
+
+/// Labels of the lock-ahead counter, in `LockAhead::index` order.
+const LOCK_AHEAD_LABELS: [&str; 6] = [
+    "locked",
+    "disabled",
+    "budget",
+    "memlock_limit",
+    "permission",
+    "other",
+];
+
+static LOCK_AHEAD: [AtomicU64; 6] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Mapped index components of just-written generations locked ahead of their reads, by
+/// outcome label (`locked`, `disabled`, `budget`, `memlock_limit`, `permission`, `other`);
+/// `None` for any other label.
+pub fn lock_ahead_total(outcome: &str) -> Option<u64> {
+    LOCK_AHEAD_LABELS
+        .iter()
+        .position(|label| *label == outcome)
+        .map(|i| LOCK_AHEAD[i].load(Ordering::Relaxed))
+}
+
 /// One bit per OS page of a mapping: set means locked resident. A bit is set only under the
 /// ledger lock after `mlock`, and cleared only under it by `eviction` before the drain.
 pub(crate) struct ResidentPages {
@@ -282,6 +448,18 @@ pub(crate) struct ResidentPages {
     /// inline path sets it with a relaxed load-then-store, so concurrent setters can lose each
     /// other's bits, which only makes a page look colder than it is.
     access: Box<[AtomicU64]>,
+    /// One bit per page: it has been locked at some point. Set with its `words` bit, never
+    /// cleared. Read only to name a refusal's cause.
+    ever_locked: Box<[AtomicU64]>,
+    /// One bit per page: an inline read was refused on it since it was last locked. Set on the
+    /// refusal path, cleared when the page is locked. Read only to name a refusal's cause.
+    refused: Box<[AtomicU64]>,
+    /// 0 while the last lock attempt on this mapping succeeded (or none was made); otherwise
+    /// `1 + PageLockRefusal::index` of the refusal.
+    lock_failed: AtomicU8,
+    /// Some page of this mapping has been locked since its reader finished opening it
+    /// ([`Self::opened`] clears what the opener's own reads locked).
+    any_locked: AtomicBool,
     len: u64,
     locking: PageLocking,
     /// The bytes locked so far, held from the budget. Taken only on the blocking path.
@@ -302,9 +480,14 @@ impl ResidentPages {
         let page = page_size() as u64;
         let pages = len.div_ceil(page);
         let words = usize::try_from(pages.div_ceil(64)).expect("mapping fits in memory");
+        let bitmap = || (0..words).map(|_| AtomicU64::new(0)).collect();
         Self {
-            words: (0..words).map(|_| AtomicU64::new(0)).collect(),
-            access: (0..words).map(|_| AtomicU64::new(0)).collect(),
+            words: bitmap(),
+            access: bitmap(),
+            ever_locked: bitmap(),
+            refused: bitmap(),
+            lock_failed: AtomicU8::new(0),
+            any_locked: AtomicBool::new(false),
             len,
             locking,
             ledger: Mutex::new(None),
@@ -324,15 +507,64 @@ impl ResidentPages {
         Some(((offset / page) as usize, ((end - 1) / page) as usize))
     }
 
-    /// Apply `visit(word, mask)` to every word of pages `first..=last`, stopping when it
-    /// returns false.
-    fn each_word(&self, first: usize, last: usize, mut visit: impl FnMut(&AtomicU64, u64) -> bool) {
+    /// Apply `visit(word index, mask)` to every bitmap word of pages `first..=last`, stopping
+    /// when it returns false.
+    fn each_mask(first: usize, last: usize, mut visit: impl FnMut(usize, u64) -> bool) {
         for w in first / 64..=last / 64 {
             let lo = if w == first / 64 { first % 64 } else { 0 };
             let hi = if w == last / 64 { last % 64 } else { 63 };
-            if !visit(&self.words[w], mask(lo, hi)) {
+            if !visit(w, mask(lo, hi)) {
                 return;
             }
+        }
+    }
+
+    /// Apply `visit(word, mask)` to every word of pages `first..=last`, stopping when it
+    /// returns false.
+    fn each_word(&self, first: usize, last: usize, mut visit: impl FnMut(&AtomicU64, u64) -> bool) {
+        Self::each_mask(first, last, |w, m| visit(&self.words[w], m));
+    }
+
+    /// Why an inline read of `[offset, offset + len)` was refused: the history of the pages it
+    /// spans that are not locked. Loads only; called on the refusal path, never on admission.
+    pub(crate) fn refusal_cause(&self, offset: u64, len: usize) -> MappedRefusalCause {
+        if !self.locking.enabled {
+            return MappedRefusalCause::LockDisabled;
+        }
+        if self.lock_failed.load(Ordering::Relaxed) != 0 {
+            return MappedRefusalCause::LockRefused;
+        }
+        let Some((first, last)) = self.span(offset, len) else {
+            return MappedRefusalCause::FirstTouch; // Unreachable: an empty span is admitted.
+        };
+        let (mut unlocked, mut refused) = (false, false);
+        Self::each_mask(first, last, |w, m| {
+            let missing = m & !self.words[w].load(Ordering::Relaxed);
+            unlocked |= missing & self.ever_locked[w].load(Ordering::Relaxed) != 0;
+            refused |= missing & self.refused[w].load(Ordering::Relaxed) != 0;
+            true
+        });
+        let any_locked = self.any_locked.load(Ordering::Relaxed);
+        match (unlocked, refused, any_locked) {
+            (true, _, _) => MappedRefusalCause::Unlocked,
+            (false, true, _) => MappedRefusalCause::RefusedBefore,
+            (false, false, false) => MappedRefusalCause::ColdMapping,
+            (false, false, true) => MappedRefusalCause::FirstTouch,
+        }
+    }
+
+    /// Remember that an inline read was refused on the pages of `[offset, offset + len)`.
+    /// Relaxed load-then-store, like the access bits: a lost bit only names a later refusal
+    /// `first_touch` instead of `refused_before`.
+    fn note_refused(&self, offset: u64, len: usize) {
+        if let Some((first, last)) = self.span(offset, len) {
+            Self::each_mask(first, last, |w, m| {
+                let seen = self.refused[w].load(Ordering::Relaxed);
+                if seen & m != m {
+                    self.refused[w].store(seen | m, Ordering::Relaxed);
+                }
+                true
+            });
         }
     }
 
@@ -409,13 +641,19 @@ impl ResidentPages {
             }
             let bytes = missing * page;
             if let Some(reservation) = self.locking.budget.reserve(bytes) {
-                self.lock_reserved(mapping, &mut ledger, reservation, first, last);
+                if let Err(reason) =
+                    self.lock_reserved(mapping, &mut ledger, reservation, first, last)
+                {
+                    // Counted and edge-logged by `refuse_lock`; the bits stay clear, so
+                    // inline reads of these pages keep the hop.
+                    debug_assert_ne!(reason, PageLockRefusal::Disabled);
+                }
                 return;
             }
             // The evictor takes ledgers (this one included), so release it first.
             drop(ledger);
             if attempt == 1 || eviction::evict_for(&self.locking, bytes) == 0 {
-                record_refusal(PageLockRefusal::Budget, bytes);
+                self.refuse_lock(PageLockRefusal::Budget, bytes);
                 return;
             }
         }
@@ -428,7 +666,7 @@ impl ResidentPages {
         reservation: IndexBufferReservation,
         first: usize,
         last: usize,
-    ) {
+    ) -> Result<u64, PageLockRefusal> {
         let page = page_size();
         let bytes = reservation.bytes();
         let start = first * page;
@@ -439,18 +677,65 @@ impl ResidentPages {
         if rc != 0 {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             drop(reservation);
-            record_refusal(PageLockRefusal::from_errno(errno), bytes);
-            return;
+            let reason = PageLockRefusal::from_errno(errno);
+            self.refuse_lock(reason, bytes);
+            return Err(reason);
         }
         match ledger.as_mut() {
             Some(held) => held.absorb(reservation),
             None => *ledger = Some(reservation),
         }
         record_locked(bytes);
-        self.each_word(first, last, |word, m| {
-            word.fetch_or(m, Ordering::Release);
+        self.lock_failed.store(0, Ordering::Relaxed);
+        self.any_locked.store(true, Ordering::Relaxed);
+        Self::each_mask(first, last, |w, m| {
+            self.ever_locked[w].fetch_or(m, Ordering::Relaxed);
+            self.refused[w].fetch_and(!m, Ordering::Relaxed);
+            self.words[w].fetch_or(m, Ordering::Release);
             true
         });
+        Ok(bytes)
+    }
+
+    /// The reader owning this mapping has finished opening it: the pages its own reads (the
+    /// footer, the root) locked do not make the generation one that reads have used.
+    pub(crate) fn opened(&self) {
+        self.any_locked.store(false, Ordering::Relaxed);
+    }
+
+    /// Lock every page of `mapping` before any read reaches it, taking only free budget: never
+    /// evicts another mapping's pages. Blocking path only: `mlock` faults in pages that are not
+    /// resident. Access bits stay clear, so pages no read uses are the first eviction victims.
+    pub(crate) fn lock_ahead(&self, mapping: &[u8]) -> LockAhead {
+        debug_assert_eq!(mapping.len() as u64, self.len);
+        ferrosa_common::read_scope::assert_may_block("mapped index lock ahead");
+        if !self.locking.enabled {
+            return LockAhead::Disabled;
+        }
+        let Some((first, last)) = self.span(0, mapping.len()) else {
+            return LockAhead::Locked { bytes: 0 };
+        };
+        let mut ledger = self.ledger.lock().expect("index page lock ledger poisoned");
+        let missing = self.missing_pages(first, last);
+        if missing == 0 {
+            return LockAhead::Locked { bytes: 0 };
+        }
+        let bytes = missing * page_size() as u64;
+        let Some(reservation) = self.locking.budget.reserve(bytes) else {
+            return LockAhead::Budget { bytes };
+        };
+        match self.lock_reserved(mapping, &mut ledger, reservation, first, last) {
+            Ok(bytes) => LockAhead::Locked { bytes },
+            Err(reason) => LockAhead::Refused(reason),
+        }
+    }
+
+    /// A lock of this mapping's pages was refused: counted and edge-logged process-wide, and
+    /// remembered here so the inline refusals that follow are named `lock_refused`.
+    fn refuse_lock(&self, reason: PageLockRefusal, bytes: u64) {
+        self.lock_failed
+            .store(1 + reason.index() as u8, Ordering::Relaxed);
+        record_refusal(reason, bytes);
     }
 
     /// Bytes this mapping holds locked (and reserved).
@@ -490,6 +775,8 @@ impl Drop for ResidentPages {
 #[cfg(test)]
 mod eviction_tests;
 #[cfg(test)]
+mod lock_ahead_tests;
+#[cfg(test)]
 mod memlock_tests;
 
 /// A demand-paged index mapping with its resident-page bitmap.
@@ -514,12 +801,33 @@ impl MappedIndex {
     /// Before touching `[offset, offset + len)`: inside a read scope, refuse unless every
     /// page is locked resident (and mark the pages used). Outside a scope, pass.
     pub(crate) fn admit(&self, offset: u64, len: usize) -> ferrosa_common::Result<()> {
-        if ferrosa_common::read_scope::active() && !self.resident.admit_inline(offset, len) {
-            return Err(ferrosa_common::read_scope::refuse(
-                ferrosa_common::read_scope::ReadRefusal::IndexMapped,
-            ));
+        use ferrosa_common::read_scope;
+        if read_scope::active() && !self.resident.admit_inline(offset, len) {
+            // The refusal path: the read is handed off anyway. Name the cause when this is
+            // the read's first refusal, the one its hand-off is counted under.
+            if read_scope::refused().is_none() {
+                let cause = self.resident.refusal_cause(offset, len);
+                MAPPED_REFUSALS[cause.index()].fetch_add(1, Ordering::Relaxed);
+            }
+            self.resident.note_refused(offset, len);
+            return Err(read_scope::refuse(read_scope::ReadRefusal::IndexMapped));
         }
         Ok(())
+    }
+
+    /// Lock the whole mapping ahead of reads (see [`ResidentPages::lock_ahead`]), counted by
+    /// outcome. A short budget is logged at debug: it is the designed fallback, and the counter
+    /// is what an operator watches.
+    pub(crate) fn lock_ahead(&self) -> LockAhead {
+        let outcome = self.resident.lock_ahead(&self.mmap);
+        LOCK_AHEAD[outcome.index()].fetch_add(1, Ordering::Relaxed);
+        if let LockAhead::Budget { bytes } = outcome {
+            tracing::debug!(
+                bytes,
+                "index of a new generation not locked ahead: the free index budget is short"
+            );
+        }
+        outcome
     }
 
     /// After a read of `[offset, offset + len)`: on the blocking path, lock what it touched.

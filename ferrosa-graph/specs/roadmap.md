@@ -16,9 +16,16 @@ Sourced from the FMEA gaps ([fmea.md](fmea.md)), the code review (no in-source
 
 ## Now (highest value)
 
-- **DETACH DELETE without an in-memory batch (t_70c8e6ae).** The incident-edge
-  batch is one atomic `write_batch(Vec<Mutation>)` per vertex; needs a spilled
-  atomic batch (in progress with the shared-rows workstream).
+- **MATCH ... CREATE gaps (t_fdc2d73f) and parallel relationships (t_fc6075a9).**
+  CREATE after MATCH writes relationships between matched nodes only; new
+  nodes, RETURN and shared-variable joins are refused, the statement is not one
+  atomic batch, and an edge table holds one relationship of a type per pair.
+- **Edge-table scans in DETACH DELETE.** A statement is one staged, spilled,
+  atomic batch (t_70c8e6ae, t_94d9dc03), but finding incident edges still streams
+  every edge table twice per group of 1024 vertices. Reading incident edges
+  through the adjacency index would make it proportional to the vertices'
+  degree. Plain `DELETE n` / `DELETE r` of several rows still writes row by row
+  and is not atomic across rows.
 - **Per-row SUBSCRIBE events (t_1fc4dce9).** Each SSE event carries a whole
   result; per-row events are a protocol decision.
 - **Scan allocation progress.** Empty property predicates avoid node/binding-map

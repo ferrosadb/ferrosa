@@ -1904,6 +1904,7 @@ mod tests {
             column_type: ty.to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         }
     }
 

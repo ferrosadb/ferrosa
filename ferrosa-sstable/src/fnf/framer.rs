@@ -85,7 +85,7 @@ impl Framer {
         config: FramerConfig,
         compression: crate::compression::Compression,
     ) -> Result<Self, FnfError> {
-        let packer = Packer::new(compression);
+        let packer = Packer::new(compression)?;
         let header = &Header {
             flags: packer.codec().flags(),
             ..*header
@@ -285,6 +285,26 @@ mod tests {
         }
         file.extend_from_slice(&framer.finish().unwrap());
         file
+    }
+
+    /// No `fnf` header flag names Snappy or Deflate (ferrosa only reads those
+    /// in Cassandra's BTI files), so a framer configured with either is
+    /// refused before it writes a header.
+    #[test]
+    fn a_framer_refuses_codecs_no_header_can_name() {
+        let config = FramerConfig {
+            frame_body: 1024,
+            stride: 4096,
+        };
+        for codec in [Compression::Snappy, Compression::Deflate] {
+            assert!(
+                matches!(
+                    Framer::with_compression(&header(), config, codec.clone()),
+                    Err(FnfError::ChainMisuse { .. })
+                ),
+                "{codec:?} must be refused"
+            );
+        }
     }
 
     /// Frame bodies are compressed on the SSTable compression pool, as BTI

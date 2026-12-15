@@ -436,20 +436,20 @@ async fn a_trigger_that_fires_itself_stops_at_the_depth_bound() {
     run(
         &c,
         &[
-            "CREATE FUNCTION again() RETURNS trigger AS $$ BEGIN INSERT INTO t (id, ck, name, score) VALUES (NEW.id, NEW.ck, NEW.name, 0); RETURN NULL; END $$ LANGUAGE plpgsql",
-            "CREATE TRIGGER again AFTER INSERT ON t FOR EACH ROW EXECUTE PROCEDURE again()",
+            // No primary key, so each re-insert is a new row rather than a duplicate key
+            // (23505, t_ffc81e6e), and only the depth bound stops the cascade.
+            "CREATE TABLE loopt (n integer)",
+            "CREATE FUNCTION again() RETURNS trigger AS $$ BEGIN INSERT INTO loopt (n) VALUES (NEW.n); RETURN NULL; END $$ LANGUAGE plpgsql",
+            "CREATE TRIGGER again AFTER INSERT ON loopt FOR EACH ROW EXECUTE PROCEDURE again()",
         ],
     )
     .await;
     let error = c
-        .batch_execute("INSERT INTO t (id, ck, name, score) VALUES ('loop', 1, 'x', 1)")
+        .batch_execute("INSERT INTO loopt (n) VALUES (1)")
         .await
         .expect_err("the cascade is bounded");
     assert_eq!(code(&error), "54001");
-    let rows = c
-        .query("SELECT ck FROM t WHERE id = 'loop'", &[])
-        .await
-        .expect("read");
+    let rows = c.query("SELECT n FROM loopt", &[]).await.expect("read");
     assert!(
         rows.is_empty(),
         "the whole cascade rolled back with the statement"

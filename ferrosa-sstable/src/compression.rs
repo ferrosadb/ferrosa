@@ -1,6 +1,7 @@
-//! Last revised: 2026-11-15
-//! Last changed: decompress enforces the caller's output bound via decompress_into.
-//! Correctness: Cursor parity, corruption, ordinal-remap and bounded-decode tests.
+//! Last revised: 2026-12-15
+//! Last changed: reads and writes Cassandra Snappy/Deflate chunks; accepts compaction's trailing empty chunk.
+//! Correctness: Cursor parity, corruption, ordinal-remap and bounded-decode tests;
+//! real Cassandra 5.0 Snappy, Deflate and compacted-LZ4 fixtures.
 
 //!
 //! Compression and CompressionInfo for SSTable data chunks.
@@ -13,6 +14,9 @@
 //! - **LZ4** (`lz4_flex`): Default. Fast compression/decompression.
 //! - **Zstd** (`zstd`): Better ratio, slightly slower.
 //! - **None**: Uncompressed. Uses CRC.db instead of CompressionInfo.db.
+//! - **Snappy** (`snap`) and **Deflate** (`flate2`): Cassandra's
+//!   `SnappyCompressor` / `DeflateCompressor`, read and written in BTI files.
+//!   `fnf` frames cannot name them.
 //!
 //! # CompressionInfo Format
 //!
@@ -37,6 +41,13 @@ pub enum Compression {
     Lz4,
     /// Zstd compression with configurable level.
     Zstd { level: i32 },
+    /// Cassandra's `SnappyCompressor`: each chunk is one raw Snappy block
+    /// (no framing). BTI only: no `fnf` frame header flag names it.
+    Snappy,
+    /// Cassandra's `DeflateCompressor`: each chunk is one zlib stream
+    /// (`java.util.zip.Deflater` with its default header and level). BTI
+    /// only, like [`Compression::Snappy`].
+    Deflate,
 }
 
 thread_local! {
@@ -94,6 +105,54 @@ thread_local! {
     /// call for call, while still allocating each table's backing `Box`
     /// only once.
     static LZ4_TABLES: RefCell<Option<Lz4Tables>> = const { RefCell::new(None) };
+
+    /// Per-thread Snappy encoder, reused so its hash table is allocated once
+    /// per compression thread rather than once per chunk.
+    static SNAPPY_ENCODER: RefCell<Option<snap::raw::Encoder>> = const { RefCell::new(None) };
+
+    /// Per-thread zlib stream at Cassandra's `Deflater` default level, `reset`
+    /// before each chunk so each chunk is an independent stream.
+    static DEFLATE_STREAM: RefCell<Option<flate2::Compress>> = const { RefCell::new(None) };
+}
+
+/// Upper bound on a zlib stream for `len` input bytes. zlib's own
+/// `compressBound` is `len + len/4096 + len/16384 + len/2^25 + 13`, wrapper
+/// included; the extra `5 * (len / 16383 + 1)` covers an encoder that falls
+/// back to stored blocks of at most 16 KiB (5 header bytes each) plus the
+/// 2-byte header and 4-byte Adler-32 trailer.
+fn deflate_bound(len: usize) -> usize {
+    len + (len >> 12) + (len >> 14) + (len >> 25) + 13 + 6 + 5 * (len / 16_383 + 1)
+}
+
+/// One zlib stream for `src` into `dst`; fails rather than truncating.
+fn compress_deflate_into(src: &[u8], dst: &mut [u8]) -> Result<usize> {
+    DEFLATE_STREAM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let stream =
+            slot.get_or_insert_with(|| flate2::Compress::new(flate2::Compression::default(), true));
+        stream.reset();
+        let status = stream
+            .compress(src, dst, flate2::FlushCompress::Finish)
+            .map_err(|e| Error::InvalidData(format!("Deflate compression failed: {e}")))?;
+        if status != flate2::Status::StreamEnd || stream.total_in() != src.len() as u64 {
+            return Err(Error::InvalidData(format!(
+                "Deflate compression of {} bytes did not finish within {} output bytes",
+                src.len(),
+                dst.len()
+            )));
+        }
+        Ok(stream.total_out() as usize)
+    })
+}
+
+/// One raw Snappy block for `src` into `dst`.
+fn compress_snappy_into(src: &[u8], dst: &mut [u8]) -> Result<usize> {
+    SNAPPY_ENCODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        slot.get_or_insert_with(snap::raw::Encoder::new)
+            .compress(src, dst)
+            .map_err(|e| Error::InvalidData(format!("Snappy compression failed: {e}")))
+    })
 }
 
 /// The two reusable LZ4 hash tables described on [`LZ4_TABLES`]. `small` is
@@ -153,6 +212,8 @@ impl Compression {
                 4 + lz4_flex::block::get_maximum_output_size(len)
             }
             Compression::Zstd { .. } => zstd::zstd_safe::compress_bound(len),
+            Compression::Snappy => snap::raw::max_compress_len(len),
+            Compression::Deflate => deflate_bound(len),
         }
     }
 
@@ -256,6 +317,8 @@ impl Compression {
                     Ok(output.pos())
                 })
             }
+            Compression::Snappy => compress_snappy_into(src, dst),
+            Compression::Deflate => compress_deflate_into(src, dst),
         }
     }
 
@@ -265,6 +328,12 @@ impl Compression {
             Compression::None => Ok(data.to_vec()),
             Compression::Lz4 => Ok(lz4_flex::compress_prepend_size(data)),
             Compression::Zstd { level } => zstd::encode_all(data, *level).map_err(Error::Io),
+            Compression::Snappy | Compression::Deflate => {
+                let mut out = vec![0u8; self.compress_bound(data.len())];
+                let written = self.compress_into(data, &mut out)?;
+                out.truncate(written);
+                Ok(out)
+            }
         }
     }
 
@@ -316,6 +385,8 @@ impl Compression {
                     .decompress_to_buffer(data, dst)
                     .map_err(Error::Io)
             }),
+            Self::Snappy => decompress_snappy_into(data, dst),
+            Self::Deflate => decompress_deflate_into(data, dst),
         }
     }
 
@@ -325,6 +396,8 @@ impl Compression {
             Compression::None => None,
             Compression::Lz4 => Some("LZ4Compressor"),
             Compression::Zstd { .. } => Some("ZstdCompressor"),
+            Compression::Snappy => Some("SnappyCompressor"),
+            Compression::Deflate => Some("DeflateCompressor"),
         }
     }
 
@@ -333,12 +406,46 @@ impl Compression {
         match name {
             "LZ4Compressor" => Ok(Compression::Lz4),
             "ZstdCompressor" => Ok(Compression::Zstd { level: 3 }),
-            "SnappyCompressor" | "DeflateCompressor" => {
-                Err(Error::UnsupportedCompression(name.into()))
-            }
+            "SnappyCompressor" => Ok(Compression::Snappy),
+            "DeflateCompressor" => Ok(Compression::Deflate),
             other => Err(Error::UnsupportedCompression(other.into())),
         }
     }
+}
+
+/// Decode one raw Snappy block into `dst`. The block's declared length is
+/// checked against `dst` before anything is written, so a corrupt or hostile
+/// header cannot size a buffer.
+fn decompress_snappy_into(data: &[u8], dst: &mut [u8]) -> Result<usize> {
+    let declared = snap::raw::decompress_len(data)
+        .map_err(|e| Error::InvalidData(format!("Snappy header unreadable: {e}")))?;
+    if declared > dst.len() {
+        return Err(Error::InvalidData(format!(
+            "Snappy block declares {declared} bytes, destination holds {}",
+            dst.len()
+        )));
+    }
+    snap::raw::Decoder::new()
+        .decompress(data, &mut dst[..declared])
+        .map_err(|e| Error::InvalidData(format!("Snappy decompression failed: {e}")))
+}
+
+/// Decode one zlib stream (Cassandra's `DeflateCompressor` chunk) into `dst`.
+/// The stream must end inside `dst`: one that still has output when `dst` is
+/// full is refused rather than truncated.
+fn decompress_deflate_into(data: &[u8], dst: &mut [u8]) -> Result<usize> {
+    let mut inflater = flate2::Decompress::new(true);
+    let status = inflater
+        .decompress(data, dst, flate2::FlushDecompress::Finish)
+        .map_err(|e| Error::InvalidData(format!("Deflate decompression failed: {e}")))?;
+    if status != flate2::Status::StreamEnd {
+        return Err(Error::InvalidData(format!(
+            "Deflate stream did not end within {} bytes ({status:?})",
+            dst.len()
+        )));
+    }
+    usize::try_from(inflater.total_out())
+        .map_err(|_| Error::InvalidData("Deflate output length overflows usize".into()))
 }
 
 /// Parsed CompressionInfo.db metadata.
@@ -440,7 +547,13 @@ impl CompressionInfo {
             } else {
                 1
             };
-        if usize::try_from(expected_chunk_count).ok() != Some(chunk_count) {
+        // Cassandra's compaction writer ends with one extra, empty chunk (a
+        // bare CRC32 of nothing); its own reader never addresses it, because
+        // chunks are found by position. Accept exactly that one extra offset
+        // and keep it, so the last data chunk's extent still ends where the
+        // writer ended it. `data_chunk_count` excludes it.
+        let data_chunks = usize::try_from(expected_chunk_count).ok();
+        if data_chunks != Some(chunk_count) && data_chunks.map(|n| n + 1) != Some(chunk_count) {
             return Err(Error::InvalidFormat(
                 "chunk count does not match data length and chunk length".into(),
             ));
@@ -468,6 +581,17 @@ impl CompressionInfo {
             data_length,
             chunk_offsets,
         })
+    }
+
+    /// Chunks that hold data: `data_length / chunk_length`, rounded up. Equal
+    /// to `chunk_offsets.len()` except for a Cassandra compaction output,
+    /// whose last offset starts an empty chunk no read addresses.
+    pub fn data_chunk_count(&self) -> usize {
+        let chunk_length = self.chunk_length.max(1) as u64;
+        let chunks = self.data_length.div_ceil(chunk_length);
+        usize::try_from(chunks)
+            .unwrap_or(usize::MAX)
+            .min(self.chunk_offsets.len())
     }
 
     /// Write CompressionInfo to a byte buffer.
@@ -712,8 +836,111 @@ mod tests {
             Compression::from_compressor_name("ZstdCompressor").unwrap(),
             Compression::Zstd { .. }
         ));
-        assert!(Compression::from_compressor_name("SnappyCompressor").is_err());
+        assert_eq!(
+            Compression::from_compressor_name("SnappyCompressor").unwrap(),
+            Compression::Snappy
+        );
+        assert_eq!(
+            Compression::from_compressor_name("DeflateCompressor").unwrap(),
+            Compression::Deflate
+        );
         assert!(Compression::from_compressor_name("Unknown").is_err());
+        for codec in [Compression::Snappy, Compression::Deflate] {
+            let name = codec.compressor_name().unwrap();
+            assert_eq!(Compression::from_compressor_name(name).unwrap(), codec);
+        }
+    }
+
+    /// Snappy and Deflate encode in the layout Cassandra's compressors write
+    /// (a raw Snappy block; a zlib stream), so the decoders and an
+    /// independent decoder both read them back. `compress_into` writes the
+    /// same bytes as `compress`, refuses a destination below
+    /// `compress_bound`, and the bound holds for incompressible input.
+    #[test]
+    fn snappy_and_deflate_encode_what_cassandra_reads() {
+        use std::io::Read;
+        let text = b"lorem ipsum dolor sit amet ".repeat(40);
+        let noise: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for codec in [Compression::Snappy, Compression::Deflate] {
+            for raw in [&b""[..], &text[..], &noise[..]] {
+                let compressed = codec.compress(raw).unwrap();
+                let independent = match codec {
+                    Compression::Snappy => snap::raw::Decoder::new()
+                        .decompress_vec(&compressed)
+                        .unwrap(),
+                    _ => {
+                        let mut out = Vec::new();
+                        flate2::read::ZlibDecoder::new(&compressed[..])
+                            .read_to_end(&mut out)
+                            .unwrap();
+                        out
+                    }
+                };
+                assert_eq!(independent, raw, "{codec:?}");
+                assert_eq!(codec.decompress(&compressed, raw.len()).unwrap(), raw);
+
+                let bound = codec.compress_bound(raw.len());
+                let mut dst = vec![0u8; bound];
+                let n = codec.compress_into(raw, &mut dst).unwrap();
+                assert_eq!(&dst[..n], &compressed[..], "{codec:?} into == compress");
+                let mut small = vec![0u8; bound - 1];
+                assert!(codec.compress_into(raw, &mut small).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn snappy_decodes_a_raw_block_and_refuses_one_larger_than_the_chunk() {
+        let raw = b"lorem ipsum dolor sit amet lorem ipsum dolor sit amet".repeat(4);
+        let block = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+
+        let mut out = vec![0u8; raw.len()];
+        assert_eq!(
+            Compression::Snappy
+                .decompress_into(&block, &mut out)
+                .unwrap(),
+            raw.len()
+        );
+        assert_eq!(out, raw);
+
+        let mut short = vec![0u8; raw.len() - 1];
+        assert!(Compression::Snappy
+            .decompress_into(&block, &mut short)
+            .is_err());
+        assert!(Compression::Snappy
+            .decompress_into(&block[..block.len() / 2], &mut out)
+            .is_err());
+        assert!(Compression::Snappy.decompress_into(&[], &mut out).is_err());
+    }
+
+    #[test]
+    fn deflate_decodes_a_zlib_stream_and_refuses_one_that_does_not_end() {
+        use std::io::Write;
+        let raw = b"lorem ipsum dolor sit amet lorem ipsum dolor sit amet".repeat(4);
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&raw).unwrap();
+        let stream = encoder.finish().unwrap();
+
+        let mut out = vec![0u8; raw.len()];
+        assert_eq!(
+            Compression::Deflate
+                .decompress_into(&stream, &mut out)
+                .unwrap(),
+            raw.len()
+        );
+        assert_eq!(out, raw);
+
+        let mut short = vec![0u8; raw.len() - 1];
+        assert!(Compression::Deflate
+            .decompress_into(&stream, &mut short)
+            .is_err());
+        assert!(Compression::Deflate
+            .decompress_into(&stream[..stream.len() / 2], &mut out)
+            .is_err());
+        assert!(Compression::Deflate.decompress_into(&[], &mut out).is_err());
     }
 
     // --- CompressionInfo round-trip ---
@@ -762,6 +989,36 @@ mod tests {
             malformed[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
             assert!(CompressionInfo::read(&malformed).is_err());
         }
+    }
+
+    /// Cassandra's compaction writer lists one more chunk offset than its
+    /// data needs: a trailing empty chunk (observed in the committed
+    /// `cassandra_lz4_compacted` and `cassandra_deflate` fixtures). One extra
+    /// is accepted and kept as the end of the last data chunk; it is never a
+    /// data chunk. Two extra, or one missing, is still malformed.
+    #[test]
+    fn compression_info_accepts_compactions_trailing_empty_chunk_only() {
+        let with_offsets = |offsets: Vec<u64>| {
+            CompressionInfo {
+                compression: Compression::Lz4,
+                chunk_length: 16,
+                max_compressed_size: 20,
+                data_length: 32,
+                chunk_offsets: offsets,
+            }
+            .write()
+            .unwrap()
+        };
+
+        let compacted = CompressionInfo::read(&with_offsets(vec![0, 24, 48])).unwrap();
+        assert_eq!(compacted.chunk_offsets, vec![0, 24, 48]);
+        assert_eq!(compacted.data_chunk_count(), 2);
+
+        let flushed = CompressionInfo::read(&with_offsets(vec![0, 24])).unwrap();
+        assert_eq!(flushed.data_chunk_count(), 2);
+
+        assert!(CompressionInfo::read(&with_offsets(vec![0, 24, 48, 52])).is_err());
+        assert!(CompressionInfo::read(&with_offsets(vec![0])).is_err());
     }
 
     #[test]

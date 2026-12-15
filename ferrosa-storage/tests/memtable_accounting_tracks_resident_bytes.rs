@@ -190,6 +190,9 @@ fn check_memtable(name: &str, new: fn() -> Box<dyn Memtable>) {
 #[test]
 fn accounted_size_tracks_resident_bytes() {
     check_memtable("skiplist", || Box::new(SkipListMemtable::new()));
+    check_memtable("skiplist with point index", || {
+        Box::new(SkipListMemtable::with_point_index(true))
+    });
     check_memtable("sharded btree", || {
         Box::new(ShardedBTreeMemtable::with_default_shards())
     });

@@ -507,10 +507,10 @@ struct Mode {
     compression: Option<Compression>,
 }
 
-/// v5 segments with Snappy are left out: the v5 protocol defines LZ4 only,
-/// and this codec cannot decode its own v5 Snappy output (forge task
-/// t_ce3cafd7; it fails the same way with and without read buffering).
-const MODES: [Mode; 5] = [
+/// The last mode is v5 with Snappy configured. The server refuses that at
+/// STARTUP (v5 defines LZ4 only); a codec configured that way sends its
+/// segments uncompressed, and must still round-trip (CQL-36, t_ce3cafd7).
+const MODES: [Mode; 6] = [
     Mode {
         v5: false,
         compression: None,
@@ -530,6 +530,10 @@ const MODES: [Mode; 5] = [
     Mode {
         v5: true,
         compression: Some(Compression::Lz4),
+    },
+    Mode {
+        v5: true,
+        compression: Some(Compression::Snappy),
     },
 ];
 

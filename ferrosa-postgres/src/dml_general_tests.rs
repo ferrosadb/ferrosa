@@ -96,6 +96,7 @@ fn jobs_meta() -> TableMetadata {
                 column_type: ty.to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
     }
@@ -617,6 +618,7 @@ fn defaults_meta() -> TableMetadata {
                 column_type: ty.to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             });
     }
     meta.extensions = HashMap::from([

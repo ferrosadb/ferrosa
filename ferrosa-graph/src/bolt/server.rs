@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use ferrosa_schema::auth::bootstrap::NO_ROLES_REFUSAL;
 use ferrosa_schema::auth::role::AuthContext;
 use ferrosa_schema::Schema;
 
@@ -23,6 +24,18 @@ use crate::error::GraphError;
 #[cfg(test)]
 #[path = "auto_index_tests.rs"]
 mod auto_index_tests;
+
+/// Say ONCE, at startup, that this listener cannot authenticate anyone when
+/// the node has no login role (ADR-024), as the PostgreSQL listener does. The
+/// per-connection refusal at HELLO names the cause to the client.
+fn log_unowned_posture(schema: &Schema, bind: SocketAddr) {
+    if !schema.login_roles_configured() {
+        tracing::warn!(
+            %bind,
+            "Bolt listener is bound and cannot authenticate anyone: {NO_ROLES_REFUSAL}"
+        );
+    }
+}
 
 /// Configuration for the Bolt server.
 #[derive(Debug, Clone)]
@@ -117,6 +130,7 @@ pub async fn start_bolt_server(
         tls = tls_acceptor.is_some(),
         "Bolt server listening"
     );
+    log_unowned_posture(&schema, config.bind_addr);
 
     let active_connections = Arc::new(AtomicUsize::new(0));
 
@@ -254,6 +268,14 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     match hello {
         BoltMessage::Hello { extra } => {
+            // ADR-024: a node with no login role refuses every login by name,
+            // at HELLO, with or without credentials. Never a password-less
+            // session, and never a later write refusal.
+            if !schema.login_roles_configured() {
+                tracing::info!("Bolt login refused: the node has no login role (ADR-024)");
+                send_message(&mut stream, &auth_failure_message(NO_ROLES_REFUSAL)).await?;
+                return Ok(());
+            }
             // Extract optional keyspace / database selection. Bolt 5 official
             // drivers send authentication in a subsequent LOGON message, not
             // necessarily in HELLO.
@@ -271,7 +293,8 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         .await
                 {
                     tracing::debug!(%e, "Bolt HELLO authentication failed");
-                    send_message(&mut stream, &auth_failure_message()).await?;
+                    send_message(&mut stream, &auth_failure_message("authentication failed"))
+                        .await?;
                     return Ok(());
                 }
             }
@@ -304,7 +327,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 authenticate_bolt_fields(&auth, &schema, config.auth_disabled, &mut state).await
             {
                 tracing::debug!(%e, "Bolt LOGON authentication failed");
-                send_message(&mut stream, &auth_failure_message()).await?;
+                send_message(&mut stream, &auth_failure_message("authentication failed")).await?;
                 return Ok(());
             }
             let success = BoltMessage::Success { metadata: vec![] };
@@ -469,7 +492,7 @@ async fn process_message_inner(
     match msg {
         BoltMessage::Begin { extra } => {
             if !state.authenticated {
-                return Ok(vec![auth_failure_message()]);
+                return Ok(vec![auth_failure_message("authentication failed")]);
             }
             if state.transaction.is_some() || state.pending_result.is_some() {
                 return Ok(vec![failure(
@@ -745,7 +768,7 @@ async fn process_message_inner(
 /// A Bolt `FAILURE` for an authentication error. Sending this (rather than just
 /// dropping the connection) is what makes a Bolt driver raise an auth error
 /// instead of a generic `SessionExpired` / `ServiceUnavailable`.
-fn auth_failure_message() -> BoltMessage {
+fn auth_failure_message(message: &str) -> BoltMessage {
     BoltMessage::Failure {
         metadata: vec![
             (
@@ -756,10 +779,7 @@ fn auth_failure_message() -> BoltMessage {
                 "neo4j_code".into(),
                 PackValue::String("Neo.ClientError.Security.Unauthorized".into()),
             ),
-            (
-                "message".into(),
-                PackValue::String("authentication failed".into()),
-            ),
+            ("message".into(), PackValue::String(message.into())),
         ],
     }
 }

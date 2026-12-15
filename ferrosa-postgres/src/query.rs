@@ -680,7 +680,7 @@ fn decode_param_text(type_oid: i32, raw: &[u8]) -> Result<SqlValue, ParamError> 
             .map_err(|_| bad("not a uuid")),
         // bytea: a `\x<hex>` string decodes to raw bytes.
         17 => decode_bytea_hex_text(s).ok_or_else(|| bad("not a hex-format bytea")),
-        1114 => parse_timestamp_text(s).ok_or_else(|| bad("not a timestamp")),
+        1114 => parse_timestamp_param_text(s).ok_or_else(|| bad("not a timestamp")),
         1184 => parse_timestamptz_text(s).ok_or_else(|| bad("not a timestamptz")),
         1186 => ferrosa_sql::parse_interval(s)
             .map(SqlValue::Interval)
@@ -698,6 +698,19 @@ fn decode_param_text(type_oid: i32, raw: &[u8]) -> Result<SqlValue, ParamError> 
             "42704",
             format!("parameter type OID {other} is not supported"),
         )),
+    }
+}
+
+/// A `timestamp` PARAMETER in text format (OID 1114): [`parse_timestamp_text`]'s
+/// forms, or either followed by a zone (`Z`, `±hh[:mm]`), which PostgreSQL
+/// drops for `timestamp`, keeping the wall clock (t_3af9adf9). A driver sends
+/// ISO 8601 this way. Text written into a `timestamp` column by a literal or a
+/// COPY cell keeps refusing an offset (PG-TSTZ-02, a documented choice).
+fn parse_timestamp_param_text(s: &str) -> Option<SqlValue> {
+    let s = s.trim();
+    match parse::sql_timestamp_wall_clock(s) {
+        Some(naive) => Some(SqlValue::Timestamp(naive.timestamp_micros())),
+        None => parse_timestamp_text(s),
     }
 }
 
@@ -1005,20 +1018,13 @@ pub fn encode_value(
     if v.is_null() {
         return Ok(None);
     }
-    // A `numeric`-declared column has NO binary codec
-    // (`pg_types::for_column_type(Numeric).binary == false`), and a computed
-    // column that PostgreSQL types as `numeric` (`sum(int8)`, `sum(numeric)`,
-    // `avg(int2|int4|int8|numeric)`) carries an `Int`/`Float` engine value, not
-    // a `Numeric`. Emitting those bytes under OID 1700 would hand the driver a
-    // value it decodes wrongly, so refuse LOUDLY (`0A000`,
-    // feature_not_supported) instead of mislabelling them. This is the same
-    // rule the `SqlValue::Numeric` arm below enforces for a numeric VALUE; here
-    // it is keyed on the DECLARED type, so a non-numeric value can no longer
-    // slip out under a numeric OID.
+    // A `numeric`-declared column is sent as PostgreSQL's `numeric_send`
+    // (t_fc9f020a), keyed on the DECLARED type: a computed column PostgreSQL
+    // types as `numeric` (`sum(int8)`, `avg(int4)`) carries an `Int`/`Float`
+    // engine value, which must go out as numeric bytes, never as int8/float8
+    // bytes under OID 1700.
     if col_type == ColumnType::Numeric {
-        return Err(EncodeError::unsupported(
-            "binary result format for numeric is not implemented",
-        ));
+        return encode_numeric_binary(v).map(Some);
     }
     Ok(match v {
         SqlValue::Null => None,
@@ -1051,13 +1057,12 @@ pub fn encode_value(
         SqlValue::Time(micros) => Some(micros.to_be_bytes().to_vec()),
         // inet (OID 869): the Postgres inet binary (family/bits/is_cidr/len/addr).
         SqlValue::Inet(ip) => Some(encode_inet_binary(ip)),
-        // Sending text bytes under binary format violates PostgreSQL's wire
-        // contract. Until numeric binary encoding is implemented, fail the
-        // statement instead of returning data the driver may misdecode.
+        // A numeric VALUE under a non-numeric declared type has no honest
+        // binary form under that type's OID; refuse rather than mislabel it.
         SqlValue::Numeric { .. } => {
-            return Err("binary result format for numeric is not supported"
-                .to_string()
-                .into());
+            return Err(EncodeError::unsupported(&format!(
+                "a numeric value cannot be sent in binary as {col_type:?}"
+            )));
         }
         // jsonb_send: version byte 0x01 then the PostgreSQL text form (D11, D26).
         SqlValue::Jsonb(doc) => Some(crate::jsonb_wire::render_binary(doc)?),
@@ -1424,13 +1429,78 @@ fn resolve_casts(
             }
         }
     }
+    // The `char(n)` widths of this relation, resolved BEFORE `select` is borrowed
+    // mutably for the filters.
+    let char_widths = char_widths_of(&select.from, schema, default_schema);
     if let Some(filter) = select.filter.as_mut() {
         resolve_casts_in_expr(filter, params, schema, default_schema)?;
+        pad_char_terms_in_expr(filter, &char_widths);
     }
     if let Some(having) = select.having.as_mut() {
         resolve_casts_in_expr(having, params, schema, default_schema)?;
+        pad_char_terms_in_expr(having, &char_widths);
     }
     Ok(())
+}
+
+/// The `char(n)` widths of `from`'s relation: column name -> declared width.
+fn char_widths_of(
+    from: &ferrosa_sql::ast::TableRef,
+    schema: &Schema,
+    default_schema: &str,
+) -> std::collections::HashMap<String, u32> {
+    let keyspace = from.schema.as_deref().unwrap_or(default_schema);
+    let snapshot = schema.snapshot();
+    snapshot
+        .tables
+        .get(&(keyspace.to_string(), from.table.clone()))
+        .map(|meta| {
+            meta.columns
+                .iter()
+                .filter_map(|(name, c)| c.char_width.map(|w| (name.clone(), w)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Pad a `char(n)` comparison literal to the column's declared width.
+///
+/// PostgreSQL's `bpchareq` strips trailing spaces before comparing, so
+/// `WHERE c = 'ab'` matches a `char(4)` column holding `'ab  '`. The SQL engine
+/// compares `Value`s and has no column metadata, so the padding has to happen
+/// here, where the relation and the schema are both known, or the query silently
+/// matches nothing (t_32ad6b5f).
+///
+/// Only a `char_width` column is padded; every other type is untouched, and a term
+/// that already fits is padded to the same value it would have been stored as.
+fn pad_char_terms_in_expr(expr: &mut Expr, char_widths: &std::collections::HashMap<String, u32>) {
+    use ferrosa_sql::{Operand, Term};
+    match expr {
+        Expr::Compare {
+            left: Operand::Column(column),
+            value,
+            ..
+        } => {
+            let Some(&width) = char_widths.get(&column.name) else {
+                return;
+            };
+            let Term::Literal(v) = value else { return };
+            if let ferrosa_sql::Value::Text(s) = v {
+                let len = s.chars().count();
+                if len <= width as usize {
+                    let mut padded = s.to_string();
+                    padded.extend(std::iter::repeat_n(' ', width as usize - len));
+                    *value = Term::Literal(ferrosa_sql::Value::Text(padded.into()));
+                }
+            }
+        }
+        Expr::Not(inner) => pad_char_terms_in_expr(inner, char_widths),
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            pad_char_terms_in_expr(l, char_widths);
+            pad_char_terms_in_expr(r, char_widths);
+        }
+        _ => {}
+    }
 }
 
 /// Resolve every `::regclass` cast inside a general expression (and its
@@ -1798,6 +1868,35 @@ pub(crate) fn encode_data_row(
     Ok(BackendMessage::DataRow { columns })
 }
 
+/// A non-NULL value of a `numeric`-declared column in PostgreSQL's binary
+/// `numeric` format. An `Int` is exact. A `Float` (an `avg` the engine computes
+/// in floating point, SQL-6) goes out as the decimal its text form shows, so
+/// the binary and text results agree; NaN and the infinities are numeric's own.
+fn encode_numeric_binary(v: &SqlValue) -> Result<Vec<u8>, EncodeError> {
+    let from_text = |text: &str| match parse_numeric_text(text) {
+        Some(SqlValue::Numeric { unscaled, scale }) => {
+            crate::numeric_wire::encode(&unscaled, scale).map_err(EncodeError::from)
+        }
+        _ => Err(EncodeError::from(format!("{text:?} is not a numeric"))),
+    };
+    match v {
+        SqlValue::Numeric { unscaled, scale } => {
+            crate::numeric_wire::encode(unscaled, *scale).map_err(EncodeError::from)
+        }
+        SqlValue::Int(i) => {
+            crate::numeric_wire::encode(&num_bigint::BigInt::from(*i), 0).map_err(EncodeError::from)
+        }
+        SqlValue::Float(f) => match crate::numeric_wire::encode_special(f.0) {
+            Some(bytes) => Ok(bytes),
+            None => from_text(&f.0.to_string()),
+        },
+        other => Err(EncodeError::unsupported(&format!(
+            "no binary numeric form for {}",
+            value_type_name(other)
+        ))),
+    }
+}
+
 /// Append one complete row, retaining prior output when encoding fails.
 pub(crate) fn encode_data_row_into(
     row: &Row,
@@ -1839,9 +1938,8 @@ fn encode_scalar_into(
 ) -> Result<(), EncodeError> {
     use bytes::BufMut;
     if format == 1 && ty == ColumnType::Numeric {
-        return Err(EncodeError::unsupported(
-            "binary result format for numeric is not implemented",
-        ));
+        out.extend_from_slice(&encode_numeric_binary(value)?);
+        return Ok(());
     }
     match (value, format == 1) {
         (SqlValue::Text(text), _) => out.extend_from_slice(text.as_bytes()),
@@ -3248,12 +3346,14 @@ pub(crate) fn text_to_sql_value(ty: &CqlType, text: &str) -> Result<SqlValue, Ba
             )),
             None => Err(invalid_timestamp_text("timestamp without time zone", text)),
         },
+        // `date` (`YYYY-MM-DD`) and `time` (`HH:MM:SS[.ffffff]`) text, the forms this front
+        // end renders; a COPY cell or an untyped literal arrives this way (t_522dfd58).
+        CqlType::Date => parse_date_text(trimmed).map_or_else(|| bad("date"), Ok),
+        CqlType::Time => parse_time_text(trimmed).map_or_else(|| bad("time"), Ok),
         // Types whose text form is NOT implemented here. Refused by name rather than guessed,
         // and deliberately not routed through the `42804` catch-all so the message says which
         // thing is missing instead of blaming the client's value.
-        CqlType::Date
-        | CqlType::Time
-        | CqlType::Duration
+        CqlType::Duration
         | CqlType::Varint
         | CqlType::List(_)
         | CqlType::Map(_, _)
@@ -3572,6 +3672,15 @@ pub(crate) async fn execute_insert(
         _ => None,
     };
     let mut claimed: std::collections::HashSet<Vec<SqlValue>> = std::collections::HashSet::new();
+    // A plain INSERT never overwrites: where the declared key is the storage key, a key
+    // that exists (committed, written earlier in this transaction, or proposed earlier in
+    // this statement) is a unique violation, as in PostgreSQL (t_ffc81e6e). A PK-less
+    // table's synthetic key is fresh per row, so it has nothing to check.
+    let refuse_duplicates = conflict.is_none()
+        && !meta
+            .partition_key
+            .iter()
+            .any(|c| is_synthetic_key_column(c));
     let mut affected: usize = 0;
     // The statement's own tag: one INSERT of N rows, not N INSERTs of one.
     let mut combined_returning: Option<QueryResult> = None;
@@ -3710,6 +3819,26 @@ pub(crate) async fn execute_insert(
 
         if let Err(error) = own_row(mvcc, txn.as_deref_mut(), meta.id, &pk_values).await {
             return vec![error];
+        }
+
+        if refuse_duplicates {
+            let row = ConflictKey {
+                pk: &pk_values,
+                ck: &ck_values,
+                proposed: &sql_values,
+            };
+            let found = refuse_duplicate_key(
+                engine,
+                schema,
+                meta,
+                ks,
+                &row,
+                &mut claimed,
+                txn.as_deref_mut(),
+            );
+            if let Err(error) = found {
+                return vec![error];
+            }
         }
 
         if let Some(action) = conflict {
@@ -3905,6 +4034,85 @@ fn conflict_action<'s>(
         ));
     }
     Ok(Some(&clause.action))
+}
+
+/// Refuse one proposed row of a plain `INSERT` whose key already exists, or that an
+/// earlier row of the same statement proposed. The existing row is read with
+/// [`read_current_row_for_update`], as `ON CONFLICT` reads it, so the read joins the
+/// read set a serializable COMMIT validates.
+fn refuse_duplicate_key(
+    engine: &StorageEngine,
+    schema: &Schema,
+    meta: &ferrosa_schema::TableMetadata,
+    ks: &str,
+    row: &ConflictKey<'_>,
+    claimed: &mut std::collections::HashSet<Vec<SqlValue>>,
+    txn: Option<&mut TxnWriteSet>,
+) -> Result<(), BackendMessage> {
+    let key = row
+        .pk
+        .iter()
+        .chain(row.ck)
+        .map(|v| crate::storage_provider::cql_to_value(v).map_err(|e| error_response("22000", &e)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let repeated = !claimed.insert(key.clone());
+    if !repeated {
+        let existing =
+            read_current_row_for_update(engine, schema, ks, &meta.name, row.pk, row.ck, txn, None)?;
+        if existing.is_none() {
+            return Ok(());
+        }
+    }
+    Err(unique_violation(ks, meta, &key))
+}
+
+/// PostgreSQL's `23505` for a duplicate primary key: the `<table>_pkey` constraint, and
+/// `Key (a, b)=(1, 2) already exists.` as the detail.
+fn unique_violation(
+    ks: &str,
+    meta: &ferrosa_schema::TableMetadata,
+    key: &[SqlValue],
+) -> BackendMessage {
+    let columns = crate::pg_key::storage_key_columns(meta);
+    let mut values = Vec::with_capacity(key.len());
+    for value in key {
+        match value_text(value) {
+            Ok(Some(text)) => values.push(text),
+            Ok(None) => values.push("null".to_string()),
+            Err(e) => {
+                return error_response(
+                    "XX000",
+                    &format!(
+                        "duplicate key in \"{}\": key has no text form: {e}",
+                        meta.name
+                    ),
+                )
+            }
+        }
+    }
+    let constraint = format!("{}_pkey", meta.name);
+    BackendMessage::ErrorResponse {
+        fields: vec![
+            (b'S', "ERROR".to_string()),
+            (b'V', "ERROR".to_string()),
+            (b'C', "23505".to_string()),
+            (
+                b'M',
+                format!("duplicate key value violates unique constraint \"{constraint}\""),
+            ),
+            (
+                b'D',
+                format!(
+                    "Key ({})=({}) already exists.",
+                    columns.join(", "),
+                    values.join(", ")
+                ),
+            ),
+            (b's', ks.to_string()),
+            (b't', meta.name.clone()),
+            (b'n', constraint),
+        ],
+    }
 }
 
 /// What one proposed row of an `INSERT ... ON CONFLICT` does.
@@ -4504,7 +4712,35 @@ fn resolve_dml_value<'a>(
         crate::pg_enum::check_value(&schema.snapshot(), meta, col_name, &sql_value)?;
     }
     let value = column_value_to_cql(meta, col_name, &sql_value, &cql_type, bound.jsonb_limits)?;
+    // `char(n)` is fixed width: pad here, at the ONE point every DML value is
+    // resolved, so a written value and a compared literal are the same value and
+    // `WHERE c = 'ab'` finds the stored `'ab  '` (t_32ad6b5f). Padding on read only
+    // would leave two representations of one value comparing differently, which is
+    // the defect the type exists to prevent. A longer value is refused, as
+    // PostgreSQL does, rather than silently truncated.
+    let value = pad_char_value(col_meta.char_width, value, col_name)?;
     Ok((col_meta, sql_value, value))
+}
+
+/// `char(n)` blank-padding, applied to every DML value (write and comparison).
+fn pad_char_value(
+    width: Option<u32>,
+    value: CqlValue,
+    col_name: &str,
+) -> Result<CqlValue, BackendMessage> {
+    let (Some(width), CqlValue::Text(s)) = (width, &value) else {
+        return Ok(value);
+    };
+    let len = s.chars().count();
+    if len > width as usize {
+        return Err(error_response(
+            "22001",
+            &format!("value too long for type character({width}) in column \"{col_name}\""),
+        ));
+    }
+    let mut padded = s.to_string();
+    padded.extend(std::iter::repeat_n(' ', width as usize - len));
+    Ok(CqlValue::Text(padded.into()))
 }
 
 /// One row a non-storage-key DML `WHERE` names: the storage key it is written by
@@ -6602,10 +6838,64 @@ fn value_column_type(v: &SqlValue) -> ColumnType {
 }
 
 /// The default output column name with no `AS` alias: the lowercased function
-/// name for a function call, else Postgres's `?column?`.
+/// name for a function call, the inner select's column name for a scalar
+/// subquery, else Postgres's `?column?`.
+///
+/// A subquery inherits the name of the column its inner select produces
+/// (t_176d4426): `SELECT (SELECT max(amount) FROM ro ...)` is named `max`, which is
+/// what psql and every typed client display, and what a driver reading by key
+/// looks up. Naming it `?column?` made the record addressable only by position.
 fn default_scalar_name(value: &ScalarValue) -> String {
     match value {
         ScalarValue::Func(name) => name.to_ascii_lowercase(),
+        ScalarValue::Subquery(stmt) => inner_column_name(stmt),
+        _ => "?column?".to_string(),
+    }
+}
+
+/// The name an inner select gives its first output column, which is the name an
+/// unaliased scalar subquery inherits. `SELECT *` has no expression to name, so it
+/// falls back to `?column?` as PostgreSQL does for a non-column expression.
+fn inner_column_name(stmt: &ferrosa_sql::ast::SelectStmt) -> String {
+    use ferrosa_sql::ast::{Projection, SelectItem};
+    let Projection::Items(items) = &stmt.projection else {
+        return "?column?".to_string();
+    };
+    let Some(first) = items.first() else {
+        return "?column?".to_string();
+    };
+    if let Some(alias) = first.alias() {
+        return alias.to_string();
+    }
+    match first {
+        SelectItem::Column { col, .. } => col.name.clone(),
+        SelectItem::Aggregate { func, .. } => aggregate_column_name(*func).to_string(),
+        SelectItem::Expr { expr, .. } => scalar_expr_name(expr),
+    }
+}
+
+/// PostgreSQL's name for an unaliased aggregate call.
+fn aggregate_column_name(func: ferrosa_sql::AggFunc) -> &'static str {
+    use ferrosa_sql::AggFunc;
+    match func {
+        AggFunc::Count => "count",
+        AggFunc::Sum => "sum",
+        AggFunc::Avg => "avg",
+        AggFunc::Min => "min",
+        AggFunc::Max => "max",
+    }
+}
+
+/// PostgreSQL's name for an unaliased scalar expression inside a subquery.
+fn scalar_expr_name(expr: &ferrosa_sql::ast::ScalarExpr) -> String {
+    use ferrosa_sql::ast::ScalarExpr;
+    match expr {
+        ScalarExpr::Column(c) => c.name.clone(),
+        ScalarExpr::Subquery(inner) => inner_column_name(inner),
+        ScalarExpr::Cast { expr, ty } => match &**expr {
+            ScalarExpr::Column(c) => c.name.clone(),
+            _ => ty.name.clone(),
+        },
         _ => "?column?".to_string(),
     }
 }
@@ -7737,10 +8027,20 @@ mod tests {
     }
 
     #[test]
-    fn numeric_binary_encoding_fails_instead_of_sending_text_bytes() {
+    fn numeric_binary_encoding_sends_numeric_send_bytes_not_text() {
         use num_bigint::BigInt;
+        // 123.45: PostgreSQL 16 `numeric_send` gives 0002 0000 0000 0002 007b 1194.
         let n = SqlValue::numeric(BigInt::from(12345), 2);
-        assert!(super::encode_value(1, ColumnType::Numeric, &n).is_err());
+        let bytes = super::encode_value(1, ColumnType::Numeric, &n)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bytes,
+            [0, 2, 0, 0, 0, 0, 0, 2, 0, 0x7b, 0x11, 0x94],
+            "{bytes:02x?}"
+        );
+        // A numeric value under a non-numeric declared type has no binary form.
+        assert!(super::encode_value(1, ColumnType::Int, &n).is_err());
     }
 
     #[test]
@@ -7960,24 +8260,24 @@ mod tests {
     }
 
     /// A type with no text form is refused by NAME rather than blamed on the client's value, so
-    /// the message says what is missing. Date/Time are not implemented for text input yet;
-    /// that is a documented gap, not a silent misread.
+    /// the message says what is missing. Duration has no text input yet; that is a
+    /// documented gap, not a silent misread. (Date and time gained one in t_522dfd58.)
     #[test]
     fn a_column_type_without_a_text_form_is_refused_by_name() {
         let limits = crate::jsonb_wire::test_limits();
         let err = value_to_cql(
-            &SqlValue::Text("2024-01-01".to_string().into()),
-            &CqlType::Date,
+            &SqlValue::Text("1 day".to_string().into()),
+            &CqlType::Duration,
             &limits,
         )
-        .expect_err("text into date is not implemented");
+        .expect_err("text into duration is not implemented");
         let dbg = format!("{err:?}");
         assert!(
             dbg.contains("0A000"),
             "unimplemented, not a value mismatch: {dbg}"
         );
         assert!(
-            dbg.contains("Date"),
+            dbg.contains("Duration"),
             "the message must name the type: {dbg}"
         );
     }
@@ -8367,6 +8667,7 @@ mod txn_buffer_tests {
             column_type: ty.to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         }
     }
 
@@ -9525,15 +9826,14 @@ mod txn_buffer_tests {
         engine.shutdown().unwrap();
     }
 
-    /// INVARIANT: duplicate keys WITHIN one statement resolve LAST-WRITE-WINS, and one
-    /// key writes one row.
+    /// INVARIANT: duplicate keys WITHIN one statement are a unique violation, and the
+    /// statement writes nothing.
     ///
-    /// Two VALUES tuples naming the same partition key are two writes to one row; the
-    /// row that survives is the LAST tuple's, and there is exactly one row for the key.
-    /// A bug that keyed the whole statement off row 0 -- or that left the FIRST value
-    /// in place -- would surface here as the wrong surviving value.
+    /// Two VALUES tuples naming the same primary key are refused with `23505`, as in
+    /// PostgreSQL (t_ffc81e6e). This test used to pin last-write-wins, the overwrite
+    /// that t_ffc81e6e removed.
     #[tokio::test]
-    async fn duplicate_keys_in_one_multi_row_insert_are_last_write_wins() {
+    async fn duplicate_keys_in_one_multi_row_insert_are_a_unique_violation() {
         let (_dir, engine, schema) = new_engine_and_schema().await;
 
         let msgs = execute_query(
@@ -9545,12 +9845,19 @@ mod txn_buffer_tests {
             None,
         )
         .await;
-        assert_eq!(command_tag(&msgs), "INSERT 0 2", "one statement, one count");
+        let code = msgs.iter().find_map(|m| match m {
+            BackendMessage::ErrorResponse { fields } => fields
+                .iter()
+                .find(|(tag, _)| *tag == b'C')
+                .map(|(_, code)| code.clone()),
+            _ => None,
+        });
+        assert_eq!(code.as_deref(), Some("23505"), "got: {msgs:?}");
 
         assert_eq!(
             read_kv(&engine, &schema, "dup").await,
-            vec![(Some("dup".to_string()), Some("second".to_string()))],
-            "one key is one row, and the LAST write wins"
+            vec![],
+            "a refused statement writes neither tuple"
         );
 
         engine.shutdown().unwrap();
@@ -11619,6 +11926,7 @@ mod scalar_subquery_tests {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         }
     }
 

@@ -83,6 +83,28 @@ pub(crate) struct StorageRuntimeTuning {
     /// (`FERROSA_SSTABLE_FORMAT`, `[storage] sstable_format`): `bti`, the
     /// default, or `fnf`.
     pub sstable_format: ferrosa_sstable::fnf::SstableFormat,
+    /// Build each new skiplist memtable with the hash point index
+    /// ([`MEMTABLE_POINT_INDEX_ENV`], `[storage] memtable_point_index`).
+    /// Read when a memtable is created, so a live memtable never changes mode.
+    pub memtable_point_index: bool,
+}
+
+/// `FERROSA_MEMTABLE_POINT_INDEX` (TOML `[storage] memtable_point_index`):
+/// build each new skiplist memtable with the token-keyed point index beside
+/// the skiplist (`memtable::point_index`). Off by default: it speeds point
+/// writes to existing partitions and point reads, and slows new-partition
+/// writes and scans (measured in `benches/memtable_put.rs`, see the crate
+/// README).
+pub(crate) const MEMTABLE_POINT_INDEX_ENV: &str = "FERROSA_MEMTABLE_POINT_INDEX";
+
+/// Resolve [`MEMTABLE_POINT_INDEX_ENV`]: unset or blank is off;
+/// `1/true/on/yes` and `0/false/off/no` are accepted; anything else is an
+/// error naming the variable.
+///
+/// # Errors
+/// The value is not a recognised boolean.
+pub(crate) fn resolve_memtable_point_index(raw: Option<&str>) -> Result<bool, String> {
+    ferrosa_common::tunable::resolve_bool(MEMTABLE_POINT_INDEX_ENV, raw, false)
 }
 
 /// SSTable compression defaults applied when a table schema does not select a
@@ -135,7 +157,7 @@ impl StorageRuntimeTuning {
     /// The settings from the environment. A flush or compaction knob that is
     /// set but malformed is an error naming the variable; the page-cache and
     /// compression selectors keep their documented log-and-default handling.
-    fn try_from_env() -> Result<Self, String> {
+    pub(crate) fn try_from_env() -> Result<Self, String> {
         let defaults = Self::default();
         Ok(Self {
             page_cache_enabled: match env::var("FERROSA_STORAGE_PAGE_CACHE") {
@@ -242,6 +264,9 @@ impl StorageRuntimeTuning {
                 env::var("FERROSA_SSTABLE_FORMAT"),
                 defaults.sstable_format,
             )?,
+            memtable_point_index: resolve_memtable_point_index(
+                ferrosa_common::tunable::env_text(MEMTABLE_POINT_INDEX_ENV)?.as_deref(),
+            )?,
         })
     }
 }
@@ -269,6 +294,7 @@ impl Default for StorageRuntimeTuning {
                 zstd_level: DEFAULT_SSTABLE_ZSTD_LEVEL,
             },
             sstable_format: ferrosa_sstable::fnf::SstableFormat::Bti,
+            memtable_point_index: false,
         }
     }
 }

@@ -2773,3 +2773,228 @@ async fn v4_and_v5_connections_work_on_same_server() {
     );
     assert_eq!(resp5.header.version, 0x85, "v5 response should be 0x85");
 }
+
+// ── STARTUP compression negotiation (t_205f7e06) ─────────────────────────
+
+/// A STARTUP envelope (always unframed) carrying `CQL_VERSION` and, when given,
+/// `COMPRESSION`.
+fn encode_startup_with_compression(version: u8, compression: Option<&str>) -> BytesMut {
+    let mut body = BytesMut::new();
+    let pairs: Vec<(&str, &str)> = std::iter::once(("CQL_VERSION", "3.0.0"))
+        .chain(compression.map(|c| ("COMPRESSION", c)))
+        .collect();
+    body.put_u16(pairs.len() as u16);
+    for (key, val) in pairs {
+        body.put_u16(key.len() as u16);
+        body.put_slice(key.as_bytes());
+        body.put_u16(val.len() as u16);
+        body.put_slice(val.as_bytes());
+    }
+    let header = FrameHeader {
+        version,
+        flags: 0,
+        stream_id: 0,
+        opcode: Opcode::Startup,
+        length: body.len() as u32,
+    };
+    let mut buf = BytesMut::new();
+    header.encode(&mut buf);
+    buf.extend_from_slice(&body);
+    buf
+}
+
+/// `[int code][string message]` of an ERROR body.
+fn decode_error_body(body: &[u8]) -> (u32, String) {
+    assert!(body.len() >= 6, "ERROR body too short: {body:?}");
+    let code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+    let len = u16::from_be_bytes([body[4], body[5]]) as usize;
+    let msg = String::from_utf8(body[6..6 + len].to_vec()).expect("utf8 error message");
+    (code, msg)
+}
+
+/// Native protocol v5 defines LZ4 as the only segment compression, and the
+/// reference server refuses `COMPRESSION: snappy` in a v5 STARTUP with a
+/// protocol error (code 0x000A):
+///
+/// * `doc/native_protocol_v5.spec` §2.3.1 lines 189-191, "Compression of the
+///   frames is dictated by the COMPRESSION option sent in the STARTUP message.
+///   Only LZ4 compression is currently supported for v5", and §2.3.2 lines
+///   211-212;
+/// * `src/java/org/apache/cassandra/transport/messages/StartupMessage.java`
+///   lines 96-97: `throw new ProtocolException("Snappy compression is not
+///   supported in protocol V5")`.
+///
+/// Both at Apache Cassandra `cassandra-5.0` commit
+/// ffe7f761b8a0bc170d7cacedc53c5e0607847d25, the commit `cassandra/README.md`
+/// vendors the CQL examples from.
+///
+/// RED on main: the server answered READY, enabled Snappy on v5 segments, and
+/// then sent every response Snappy shrank with four bytes cut from the front of
+/// the block (`&compressed[4..]` on a block with no length prefix), so no
+/// client could read it. It fails on the STARTUP reply, not on a missing symbol.
+#[tokio::test]
+async fn v5_startup_requesting_snappy_is_refused_as_the_reference_does() {
+    let (state, _dir) = setup_state();
+    let server = CqlServer::new(test_config(true), state);
+    let addr = server.start_background().await.unwrap();
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&encode_startup_with_compression(0x05, Some("snappy")))
+        .await
+        .unwrap();
+    let resp = read_frame(&mut stream).await;
+    assert_eq!(
+        resp.opcode,
+        Opcode::Error,
+        "a v5 STARTUP asking for Snappy must be refused, got {:?}",
+        resp.opcode
+    );
+    assert_eq!(resp.header.version, 0x85);
+    let (code, msg) = decode_error_body(&resp.body);
+    assert_eq!(code, 0x000A, "protocol error code, got 0x{code:04X}: {msg}");
+    assert!(
+        msg.contains("Snappy compression is not supported in protocol V5"),
+        "message must name the reason, got: {msg}"
+    );
+
+    // The refusal is specific to Snappy: LZ4 on v5 is still negotiated.
+    let mut lz4 = TcpStream::connect(addr).await.unwrap();
+    lz4.write_all(&encode_startup_with_compression(0x05, Some("lz4")))
+        .await
+        .unwrap();
+    let ready = read_frame(&mut lz4).await;
+    assert_eq!(ready.opcode, Opcode::Ready, "v5 + LZ4 must stay accepted");
+}
+
+/// Read a v4 envelope and undo per-envelope Snappy compression with an
+/// independent decoder (`snap::raw`, the raw block format the v4 spec's
+/// `snappy` names). Returns the frame and whether it arrived compressed.
+async fn read_v4_snappy_frame(stream: &mut TcpStream) -> (RawFrame, bool) {
+    let mut frame = read_frame(stream).await;
+    let compressed = frame.header.flags & COMPRESSION_FLAG != 0;
+    if compressed {
+        frame.body = snap::raw::Decoder::new()
+            .decompress_vec(&frame.body)
+            .expect("a compressed v4 body must be a valid raw Snappy block");
+    }
+    (frame, compressed)
+}
+
+/// Rows of a RESULT/Rows body whose columns are all simple types, each cell
+/// as its raw `[bytes]` value.
+fn decode_simple_rows(body: &[u8]) -> Vec<Vec<Option<Vec<u8>>>> {
+    use bytes::Buf;
+    let mut c = body;
+    assert_eq!(c.get_i32(), 2, "RESULT kind must be Rows");
+    let flags = c.get_i32();
+    let ncols = c.get_i32() as usize;
+    let skip_string = |c: &mut &[u8]| {
+        let n = c.get_u16() as usize;
+        c.advance(n);
+    };
+    if flags & 0x0002 != 0 {
+        let n = c.get_i32();
+        if n > 0 {
+            c.advance(n as usize);
+        }
+    }
+    if flags & 0x0004 == 0 {
+        let global = flags & 0x0001 != 0;
+        if global {
+            skip_string(&mut c);
+            skip_string(&mut c);
+        }
+        for _ in 0..ncols {
+            if !global {
+                skip_string(&mut c);
+                skip_string(&mut c);
+            }
+            skip_string(&mut c);
+            let ty = c.get_u16();
+            assert!(
+                ty < 0x0020,
+                "only simple column types expected, got 0x{ty:04X}"
+            );
+        }
+    }
+    let nrows = c.get_i32() as usize;
+    (0..nrows)
+        .map(|_| {
+            (0..ncols)
+                .map(|_| {
+                    let n = c.get_i32();
+                    (n >= 0).then(|| {
+                        let v = c[..n as usize].to_vec();
+                        c.advance(n as usize);
+                        v
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// v4 Snappy is per-envelope compression and stays supported: a client that
+/// negotiates it reads back the exact rows it wrote, through a Snappy decoder
+/// that is not ferrosa's own. The SELECT response must actually arrive
+/// compressed, or this would pass without exercising Snappy at all.
+#[tokio::test]
+async fn v4_snappy_round_trips_rows_through_an_independent_decoder() {
+    let (state, _dir) = setup_state();
+    let server = CqlServer::new(test_config(true), state);
+    let addr = server.start_background().await.unwrap();
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&encode_startup_with_compression(0x04, Some("snappy")))
+        .await
+        .unwrap();
+    let (ready, _) = read_v4_snappy_frame(&mut stream).await;
+    assert_eq!(ready.opcode, Opcode::Ready);
+
+    for ddl in [
+        "CREATE KEYSPACE snap_ks WITH replication = \
+         {'class': 'SimpleStrategy', 'replication_factor': '1'}",
+        "CREATE TABLE snap_ks.t (id int PRIMARY KEY, payload text)",
+    ] {
+        send_raw_frame(&mut stream, Opcode::Query, &encode_query_body(ddl)).await;
+        let (resp, _) = read_v4_snappy_frame(&mut stream).await;
+        assert_result(&resp);
+    }
+
+    let payload = |id: i32| format!("row-{id}-{}", "z".repeat(1500));
+    for id in 1..=3 {
+        let insert = format!(
+            "INSERT INTO snap_ks.t (id, payload) VALUES ({id}, '{}')",
+            payload(id)
+        );
+        send_raw_frame(&mut stream, Opcode::Query, &encode_query_body(&insert)).await;
+        let (resp, _) = read_v4_snappy_frame(&mut stream).await;
+        assert_result(&resp);
+    }
+
+    let select = encode_query_body("SELECT id, payload FROM snap_ks.t");
+    send_raw_frame(&mut stream, Opcode::Query, &select).await;
+    let (resp, compressed) = read_v4_snappy_frame(&mut stream).await;
+    assert_result(&resp);
+    assert!(
+        compressed,
+        "a ~4.5 KiB repetitive RESULT must be sent Snappy-compressed"
+    );
+
+    let mut rows: Vec<(i32, String)> = decode_simple_rows(&resp.body)
+        .into_iter()
+        .map(|row| {
+            let id = row[0].as_ref().expect("id");
+            let text = row[1].as_ref().expect("payload");
+            (
+                i32::from_be_bytes(id[..4].try_into().unwrap()),
+                String::from_utf8(text.clone()).unwrap(),
+            )
+        })
+        .collect();
+    rows.sort();
+    let expected: Vec<(i32, String)> = (1..=3).map(|id| (id, payload(id))).collect();
+    assert_eq!(rows, expected);
+}

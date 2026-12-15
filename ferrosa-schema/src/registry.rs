@@ -318,6 +318,27 @@ impl Schema {
             .and_then(|r| r.scram.clone())
     }
 
+    /// Whether any role on this node can authenticate: it may log in and
+    /// carries a stored SCRAM verifier.
+    ///
+    /// This is the node's unowned-node posture in one question (ADR-024).
+    /// `auth_enabled=false` skips BOTH role seeding and `system_auth` replay at
+    /// boot, so an unowned node answers `false`, and every login listener (the
+    /// PostgreSQL wire and Bolt) refuses each login by name with
+    /// [`crate::auth::bootstrap::NO_ROLES_REFUSAL`] instead of an unknown-role
+    /// error or a password-less session.
+    ///
+    /// The registry is the source of truth, not the config flag: a node whose
+    /// registry really does hold a login role (in-process tests, a node whose
+    /// roles were applied some other way) can authenticate, and saying
+    /// otherwise would be a lie the client can disprove.
+    pub fn login_roles_configured(&self) -> bool {
+        self.snapshot()
+            .roles
+            .values()
+            .any(|role| role.can_login && role.scram.is_some())
+    }
+
     /// Returns a reference to the configured `PasswordHasher`.
     ///
     /// Exposed for bootstrap helpers (e.g. `ferrosa_schema::auth::bootstrap`)
@@ -3108,6 +3129,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         let mut flags = HashSet::new();
@@ -3245,6 +3267,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             }],
             drop_columns: vec![],
             extensions: None,
@@ -3390,6 +3413,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         edge.columns.insert(
@@ -3401,6 +3425,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         edge.extensions
@@ -4276,6 +4301,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             }],
             drop_columns: vec![],
             extensions: None,

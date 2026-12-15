@@ -38,6 +38,48 @@ def core.cell.RefCell (T : Type _) : Type := sorry
 def core.cell.RefCell.new
   {T : Type _} : T → Result (core.cell.RefCell T) := sorry
 
+/-- [core::cell::RefMut]
+    Source: '/rustc/library/core/src/cell.rs', lines 2100:0-2100:37
+    Name pattern: [core::cell::RefMut]
+    Visibility: public -/
+@[rust_type "core::cell::RefMut" (mutRegions := #[0])]
+def core.cell.RefMut (T : Type _) : Type := sorry
+
+/-- [core::cell::{core::cell::RefCell<T>}::borrow_mut]:
+    Source: '/rustc/library/core/src/cell.rs', lines 1224:4-1224:51
+    Name pattern: [core::cell::{core::cell::RefCell<@T>}::borrow_mut]
+    Visibility: public -/
+@[rust_fun "core::cell::{core::cell::RefCell<@T>}::borrow_mut"]
+def core.cell.RefCell.borrow_mut
+  {T : Type _} :
+  core.cell.RefCell T → Result ((core.cell.RefMut T) × (core.cell.RefMut T
+    → Unit))
+  := sorry
+
+/-- [core::cell::{impl core::ops::deref::DerefMut<T> for core::cell::RefMut<'_0, T>}::deref_mut]:
+    Source: '/rustc/library/core/src/cell.rs', lines 2125:4-2125:37
+    Name pattern: [core::cell::{core::ops::deref::DerefMut<core::cell::RefMut<'0, @T>, @T>}::deref_mut]
+    Visibility: public -/
+@[rust_fun
+  "core::cell::{core::ops::deref::DerefMut<core::cell::RefMut<'0, @T>, @T>}::deref_mut"]
+def core.cell.RefMut.Insts.CoreOpsDerefDerefMut.deref_mut
+  {T : Type _} :
+  core.cell.RefMut T → Result (T × (T → core.cell.RefMut T) ×
+    (core.cell.RefMut T → core.cell.RefMut T))
+  := sorry
+
+/-- [core::convert::num::ptr_try_from_impls::{impl core::convert::TryFrom<u64, core::num::error::TryFromIntError> for usize}::try_from]:
+    Source: '/rustc/library/core/src/convert/num.rs', lines 341:12-341:68; this code is generated from a macro invocation at: '/rustc/library/core/src/convert/num.rs', lines 571:4-571:52
+    Name pattern: [core::convert::num::ptr_try_from_impls::{core::convert::TryFrom<usize, u64, core::num::error::TryFromIntError>}::try_from]
+    Visibility: public -/
+@[rust_fun
+  "core::convert::num::ptr_try_from_impls::{core::convert::TryFrom<usize, u64, core::num::error::TryFromIntError>}::try_from"]
+def Usize.Insts.CoreConvertTryFromU64TryFromIntError.try_from
+  :
+  Std.U64 → Result (core.result.Result Std.Usize
+    core.num.error.TryFromIntError)
+  := sorry
+
 /-- [core::fmt::{impl core::fmt::Display for &'_0 T}::fmt]:
     Source: '/rustc/library/core/src/fmt/mod.rs', lines 2872:12-2872:58; this code is generated from a macro invocation at: '/rustc/library/core/src/fmt/mod.rs', lines 2882:0-2882:83
     Name pattern: [core::fmt::{core::fmt::Display<&'0 @T>}::fmt]
@@ -77,6 +119,14 @@ def Str.Insts.CoreFmtDisplay : core.fmt.Display Str := {
   fmt := Str.Insts.CoreFmtDisplay.fmt
 }
 
+/-- Trait implementation: [core::fmt::num::imp::{impl core::fmt::Display for usize}]
+    Source: '/rustc/library/core/src/fmt/num.rs', lines 134:8-134:39; this code is generated from a macro invocation at: '/rustc/library/core/src/fmt/num.rs', lines 606:4-606:94
+    Name pattern: [core::fmt::Display<usize>] -/
+@[reducible, rust_trait_impl "core::fmt::Display<usize>"]
+def Usize.Insts.CoreFmtDisplay : core.fmt.Display Std.Usize := {
+  fmt := core.fmt.num.imp.DisplayUsize.fmt
+}
+
 /-- [core::hint::must_use]:
     Source: '/rustc/library/core/src/hint.rs', lines 613:0-613:39
     Name pattern: [core::hint::must_use]
@@ -100,6 +150,17 @@ def core.option.Option.ok_or_else
   {T : Type _} {E : Type _} {F : Type _} (opsfunctionFnOnceFTupleEInst :
   core.ops.function.FnOnce F Unit E) :
   Option T → F → Result (core.result.Result T E)
+  := sorry
+
+/-- [core::option::{core::option::Option<T>}::get_or_insert_with]:
+    Source: '/rustc/library/core/src/option.rs', lines 1807:4-1809:52
+    Name pattern: [core::option::{core::option::Option<@T>}::get_or_insert_with]
+    Visibility: public -/
+@[rust_fun "core::option::{core::option::Option<@T>}::get_or_insert_with"]
+def core.option.Option.get_or_insert_with
+  {T : Type _} {F : Type _} (opsfunctionFnOnceFTupleTInst :
+  core.ops.function.FnOnce F Unit T) :
+  Option T → F → Result (T × (T → Option T))
   := sorry
 
 /-- [core::str::{str}::len]:
@@ -152,6 +213,17 @@ def std.sys.thread_local.native.eager.Storage.get
 @[rust_type "std::thread::local::LocalKey"]
 def std.thread.local.LocalKey (T : Type _) : Type := sorry
 
+/-- [std::thread::local::{std::thread::local::LocalKey<T>}::with]:
+    Source: '/rustc/library/std/src/thread/local.rs', lines 423:4-425:27
+    Name pattern: [std::thread::local::{std::thread::local::LocalKey<@T>}::with]
+    Visibility: public -/
+@[rust_fun "std::thread::local::{std::thread::local::LocalKey<@T>}::with"]
+def std.thread.local.LocalKey.with
+  {T : Type _} {F : Type _} {R : Type _}
+  (coreopsfunctionFnOnceFTupleSharedTRInst : core.ops.function.FnOnce F T R) :
+  std.thread.local.LocalKey T → F → Result R
+  := sorry
+
 /-- Trait implementation: [alloc::boxed::convert::{impl core::convert::From<&'_1 str> for alloc::boxed::Box<(dyn core::error::Error + 'a)>}]
     Source: '/rustc/library/alloc/src/boxed/convert.rs', lines 631:0-631:57
     Name pattern: [core::convert::From<Box<@>, &'0 str>] -/
@@ -168,6 +240,25 @@ def Box.Insts.CoreConvertFromShared0Str : core.convert.From (Dyn (fun _dyn =>
 @[rust_fun "alloc::fmt::format"]
 def alloc.fmt.format : core.fmt.Arguments → Result String := sorry
 
+/-- [alloc::string::{impl core::convert::From<&'_0 str> for alloc::string::String}::from]:
+    Source: '/rustc/library/alloc/src/string.rs', lines 3185:4-3185:30
+    Name pattern: [alloc::string::{core::convert::From<alloc::string::String, &'0 str>}::from]
+    Visibility: public -/
+@[rust_fun
+  "alloc::string::{core::convert::From<alloc::string::String, &'0 str>}::from"]
+def alloc.string.String.Insts.CoreConvertFromShared0Str.from
+  : Str → Result String := sorry
+
+/-- Trait implementation: [alloc::string::{impl core::convert::From<&'_0 str> for alloc::string::String}]
+    Source: '/rustc/library/alloc/src/string.rs', lines 3180:0-3180:26
+    Name pattern: [core::convert::From<alloc::string::String, &'0 str>] -/
+@[reducible, rust_trait_impl
+  "core::convert::From<alloc::string::String, &'0 str>"]
+def alloc.string.String.Insts.CoreConvertFromShared0Str : core.convert.From
+  String Str := {
+  «from» := alloc.string.String.Insts.CoreConvertFromShared0Str.from
+}
+
 /-- [ferrosa_common::error::Error]
     Source: 'ferrosa-common/src/error.rs', lines 21:0-21:16
     Name pattern: [ferrosa_common::error::Error]
@@ -176,21 +267,261 @@ def alloc.fmt.format : core.fmt.Arguments → Result String := sorry
 def ferrosa_common.error.Error : Type := sorry
 
 /-- [ferrosa_common::error::{ferrosa_common::error::Error}::Io]:
-    Source: 'ferrosa-common/src/error.rs', lines 166:4-166:42
+    Source: 'ferrosa-common/src/error.rs', lines 183:4-183:42
     Name pattern: [ferrosa_common::error::{ferrosa_common::error::Error}::Io]
     Visibility: public -/
 @[rust_fun "ferrosa_common::error::{ferrosa_common::error::Error}::Io"]
 def ferrosa_common.error.Error.Io
   : core.io.error.Error → Result ferrosa_common.error.Error := sorry
 
+/-- [ferrosa_common::error::{ferrosa_common::error::Error}::InvalidData]:
+    Source: 'ferrosa-common/src/error.rs', lines 186:4-186:43
+    Name pattern: [ferrosa_common::error::{ferrosa_common::error::Error}::InvalidData]
+    Visibility: public -/
+@[rust_fun
+  "ferrosa_common::error::{ferrosa_common::error::Error}::InvalidData"]
+def ferrosa_common.error.Error.InvalidData
+  : String → Result ferrosa_common.error.Error := sorry
+
 /-- [ferrosa_common::error::{ferrosa_common::error::Error}::InvalidFormat]:
-    Source: 'ferrosa-common/src/error.rs', lines 172:4-172:45
+    Source: 'ferrosa-common/src/error.rs', lines 189:4-189:45
     Name pattern: [ferrosa_common::error::{ferrosa_common::error::Error}::InvalidFormat]
     Visibility: public -/
 @[rust_fun
   "ferrosa_common::error::{ferrosa_common::error::Error}::InvalidFormat"]
 def ferrosa_common.error.Error.InvalidFormat
   : String → Result ferrosa_common.error.Error := sorry
+
+/-- [flate2::Compression]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/lib.rs', lines 214:0-214:22
+    Name pattern: [flate2::Compression]
+    Visibility: public -/
+@[rust_type "flate2::Compression"]
+def flate2.Compression : Type := sorry
+
+/-- [flate2::{impl core::default::Default for flate2::Compression}::default]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/lib.rs', lines 250:4-250:31
+    Name pattern: [flate2::{core::default::Default<flate2::Compression>}::default]
+    Visibility: public -/
+@[rust_fun "flate2::{core::default::Default<flate2::Compression>}::default"]
+def flate2.Compression.Insts.CoreDefaultDefault.default
+  : Result flate2.Compression := sorry
+
+/-- [flate2::mem::Compress]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 22:0-22:19
+    Name pattern: [flate2::mem::Compress]
+    Visibility: public -/
+@[rust_type "flate2::mem::Compress"]
+def flate2.mem.Compress : Type := sorry
+
+/-- [flate2::mem::Decompress]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 39:0-39:21
+    Name pattern: [flate2::mem::Decompress]
+    Visibility: public -/
+@[rust_type "flate2::mem::Decompress"]
+def flate2.mem.Decompress : Type := sorry
+
+/-- [flate2::mem::FlushCompress]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 48:0-48:22
+    Name pattern: [flate2::mem::FlushCompress]
+    Visibility: public -/
+@[discriminant isize, rust_type "flate2::mem::FlushCompress"]
+inductive flate2.mem.FlushCompress where
+| None : flate2.mem.FlushCompress
+| Partial : flate2.mem.FlushCompress
+| Sync : flate2.mem.FlushCompress
+| Full : flate2.mem.FlushCompress
+| Finish : flate2.mem.FlushCompress
+
+/-- [flate2::mem::FlushDecompress]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 92:0-92:24
+    Name pattern: [flate2::mem::FlushDecompress]
+    Visibility: public -/
+@[discriminant isize [0,2,4], rust_type "flate2::mem::FlushDecompress"]
+inductive flate2.mem.FlushDecompress where
+| None : flate2.mem.FlushDecompress
+| Sync : flate2.mem.FlushDecompress
+| Finish : flate2.mem.FlushDecompress
+
+/-- [flate2::mem::DecompressError]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 124:0-124:26
+    Name pattern: [flate2::mem::DecompressError]
+    Visibility: public -/
+@[rust_type "flate2::mem::DecompressError"]
+def flate2.mem.DecompressError : Type := sorry
+
+/-- [flate2::mem::CompressError]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 154:0-154:24
+    Name pattern: [flate2::mem::CompressError]
+    Visibility: public -/
+@[rust_type "flate2::mem::CompressError"]
+def flate2.mem.CompressError : Type := sorry
+
+/-- [flate2::mem::Status]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 166:0-166:15
+    Name pattern: [flate2::mem::Status]
+    Visibility: public -/
+@[discriminant isize, rust_type "flate2::mem::Status"]
+inductive flate2.mem.Status where
+| Ok : flate2.mem.Status
+| BufError : flate2.mem.Status
+| StreamEnd : flate2.mem.Status
+
+/-- [flate2::mem::{impl core::cmp::PartialEq<flate2::mem::Status> for flate2::mem::Status}::eq]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 165:22-165:31
+    Name pattern: [flate2::mem::{core::cmp::PartialEq<flate2::mem::Status, flate2::mem::Status>}::eq]
+    Visibility: public -/
+@[rust_fun
+  "flate2::mem::{core::cmp::PartialEq<flate2::mem::Status, flate2::mem::Status>}::eq"]
+def flate2.mem.Status.Insts.CoreCmpPartialEqStatus.eq
+  : flate2.mem.Status → flate2.mem.Status → Result Bool := sorry
+
+/-- Trait implementation: [flate2::mem::{impl core::cmp::PartialEq<flate2::mem::Status> for flate2::mem::Status}]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 165:22-165:31
+    Name pattern: [core::cmp::PartialEq<flate2::mem::Status, flate2::mem::Status>] -/
+@[reducible, rust_trait_impl
+  "core::cmp::PartialEq<flate2::mem::Status, flate2::mem::Status>"]
+impl_def flate2.mem.Status.Insts.CoreCmpPartialEqStatus : core.cmp.PartialEq
+  flate2.mem.Status flate2.mem.Status := {
+  eq := flate2.mem.Status.Insts.CoreCmpPartialEqStatus.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    flate2.mem.Status.Insts.CoreCmpPartialEqStatus
+}
+
+/-- [flate2::mem::{impl core::fmt::Debug for flate2::mem::Status}::fmt]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 165:37-165:42
+    Name pattern: [flate2::mem::{core::fmt::Debug<flate2::mem::Status>}::fmt]
+    Visibility: public -/
+@[rust_fun "flate2::mem::{core::fmt::Debug<flate2::mem::Status>}::fmt"]
+def flate2.mem.Status.Insts.CoreFmtDebug.fmt
+  :
+  flate2.mem.Status → core.fmt.Formatter → Result ((core.result.Result Unit
+    core.fmt.Error) × core.fmt.Formatter)
+  := sorry
+
+/-- Trait implementation: [flate2::mem::{impl core::fmt::Debug for flate2::mem::Status}]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 165:37-165:42
+    Name pattern: [core::fmt::Debug<flate2::mem::Status>] -/
+@[reducible, rust_trait_impl "core::fmt::Debug<flate2::mem::Status>"]
+def flate2.mem.Status.Insts.CoreFmtDebug : core.fmt.Debug flate2.mem.Status
+  := {
+  fmt := flate2.mem.Status.Insts.CoreFmtDebug.fmt
+}
+
+/-- [flate2::mem::{flate2::mem::Compress}::new]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 198:4-198:65
+    Name pattern: [flate2::mem::{flate2::mem::Compress}::new]
+    Visibility: public -/
+@[rust_fun "flate2::mem::{flate2::mem::Compress}::new"]
+def flate2.mem.Compress.new
+  : flate2.Compression → Bool → Result flate2.mem.Compress := sorry
+
+/-- [flate2::mem::{flate2::mem::Compress}::total_in]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 256:4-256:33
+    Name pattern: [flate2::mem::{flate2::mem::Compress}::total_in]
+    Visibility: public -/
+@[rust_fun "flate2::mem::{flate2::mem::Compress}::total_in"]
+def flate2.mem.Compress.total_in
+  : flate2.mem.Compress → Result Std.U64 := sorry
+
+/-- [flate2::mem::{flate2::mem::Compress}::total_out]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 262:4-262:34
+    Name pattern: [flate2::mem::{flate2::mem::Compress}::total_out]
+    Visibility: public -/
+@[rust_fun "flate2::mem::{flate2::mem::Compress}::total_out"]
+def flate2.mem.Compress.total_out
+  : flate2.mem.Compress → Result Std.U64 := sorry
+
+/-- [flate2::mem::{flate2::mem::Compress}::reset]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 300:4-300:27
+    Name pattern: [flate2::mem::{flate2::mem::Compress}::reset]
+    Visibility: public -/
+@[rust_fun "flate2::mem::{flate2::mem::Compress}::reset"]
+def flate2.mem.Compress.reset
+  : flate2.mem.Compress → Result flate2.mem.Compress := sorry
+
+/-- [flate2::mem::{flate2::mem::Compress}::compress]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 349:4-354:38
+    Name pattern: [flate2::mem::{flate2::mem::Compress}::compress]
+    Visibility: public -/
+@[rust_fun "flate2::mem::{flate2::mem::Compress}::compress"]
+def flate2.mem.Compress.compress
+  :
+  flate2.mem.Compress → Slice Std.U8 → Slice Std.U8 →
+    flate2.mem.FlushCompress → Result ((core.result.Result flate2.mem.Status
+    flate2.mem.CompressError) × flate2.mem.Compress × (Slice Std.U8))
+  := sorry
+
+/-- [flate2::mem::{flate2::mem::Decompress}::new]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 403:4-403:47
+    Name pattern: [flate2::mem::{flate2::mem::Decompress}::new]
+    Visibility: public -/
+@[rust_fun "flate2::mem::{flate2::mem::Decompress}::new"]
+def flate2.mem.Decompress.new : Bool → Result flate2.mem.Decompress := sorry
+
+/-- [flate2::mem::{flate2::mem::Decompress}::total_out]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 458:4-458:34
+    Name pattern: [flate2::mem::{flate2::mem::Decompress}::total_out]
+    Visibility: public -/
+@[rust_fun "flate2::mem::{flate2::mem::Decompress}::total_out"]
+def flate2.mem.Decompress.total_out
+  : flate2.mem.Decompress → Result Std.U64 := sorry
+
+/-- [flate2::mem::{flate2::mem::Decompress}::decompress]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 484:4-489:40
+    Name pattern: [flate2::mem::{flate2::mem::Decompress}::decompress]
+    Visibility: public -/
+@[rust_fun "flate2::mem::{flate2::mem::Decompress}::decompress"]
+def flate2.mem.Decompress.decompress
+  :
+  flate2.mem.Decompress → Slice Std.U8 → Slice Std.U8 →
+    flate2.mem.FlushDecompress → Result ((core.result.Result
+    flate2.mem.Status flate2.mem.DecompressError) × flate2.mem.Decompress ×
+    (Slice Std.U8))
+  := sorry
+
+/-- [flate2::mem::{impl core::fmt::Display for flate2::mem::DecompressError}::fmt]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 598:4-598:56
+    Name pattern: [flate2::mem::{core::fmt::Display<flate2::mem::DecompressError>}::fmt]
+    Visibility: public -/
+@[rust_fun
+  "flate2::mem::{core::fmt::Display<flate2::mem::DecompressError>}::fmt"]
+def flate2.mem.DecompressError.Insts.CoreFmtDisplay.fmt
+  :
+  flate2.mem.DecompressError → core.fmt.Formatter → Result
+    ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := sorry
+
+/-- Trait implementation: [flate2::mem::{impl core::fmt::Display for flate2::mem::DecompressError}]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 597:0-597:37
+    Name pattern: [core::fmt::Display<flate2::mem::DecompressError>] -/
+@[reducible, rust_trait_impl
+  "core::fmt::Display<flate2::mem::DecompressError>"]
+def flate2.mem.DecompressError.Insts.CoreFmtDisplay : core.fmt.Display
+  flate2.mem.DecompressError := {
+  fmt := flate2.mem.DecompressError.Insts.CoreFmtDisplay.fmt
+}
+
+/-- [flate2::mem::{impl core::fmt::Display for flate2::mem::CompressError}::fmt]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 626:4-626:56
+    Name pattern: [flate2::mem::{core::fmt::Display<flate2::mem::CompressError>}::fmt]
+    Visibility: public -/
+@[rust_fun
+  "flate2::mem::{core::fmt::Display<flate2::mem::CompressError>}::fmt"]
+def flate2.mem.CompressError.Insts.CoreFmtDisplay.fmt
+  :
+  flate2.mem.CompressError → core.fmt.Formatter → Result
+    ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := sorry
+
+/-- Trait implementation: [flate2::mem::{impl core::fmt::Display for flate2::mem::CompressError}]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/flate2-1.1.9/src/mem.rs', lines 625:0-625:35
+    Name pattern: [core::fmt::Display<flate2::mem::CompressError>] -/
+@[reducible, rust_trait_impl "core::fmt::Display<flate2::mem::CompressError>"]
+def flate2.mem.CompressError.Insts.CoreFmtDisplay : core.fmt.Display
+  flate2.mem.CompressError := {
+  fmt := flate2.mem.CompressError.Insts.CoreFmtDisplay.fmt
+}
 
 /-- [lz4_flex::block::hashtable::HashTable4K]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/lz4_flex-0.14.0/src/block/hashtable.rs', lines 110:0-110:22
@@ -219,6 +550,130 @@ inductive lz4_flex.block.compress.CompressTable where
   lz4_flex.block.hashtable.HashTable4K →
   lz4_flex.block.compress.CompressTable
 
+/-- [snap::compress::Encoder]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/compress.rs', lines 67:0-67:18
+    Name pattern: [snap::compress::Encoder]
+    Visibility: public -/
+@[rust_type "snap::compress::Encoder"]
+def snap.compress.Encoder : Type := sorry
+
+/-- [snap::compress::{snap::compress::Encoder}::new]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/compress.rs', lines 80:4-80:27
+    Name pattern: [snap::compress::{snap::compress::Encoder}::new]
+    Visibility: public -/
+@[rust_fun "snap::compress::{snap::compress::Encoder}::new"]
+def snap.compress.Encoder.new : Result snap.compress.Encoder := sorry
+
+/-- [snap::compress::{snap::compress::Encoder}::{impl core::ops::function::FnOnce<(), snap::compress::Encoder> for snap::compress::{snap::compress::Encoder}::new}::call_once]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/compress.rs', lines 80:4-80:27
+    Name pattern: [snap::compress::{snap::compress::Encoder}::{core::ops::function::FnOnce<@, (), snap::compress::Encoder>}::call_once]
+    Visibility: public -/
+@[rust_fun
+  "snap::compress::{snap::compress::Encoder}::{core::ops::function::FnOnce<@, (), snap::compress::Encoder>}::call_once"]
+def P.Insts.CoreOpsFunctionFnOnceTupleEncoder.call_once
+  :
+  Result snap.compress.Encoder → Unit → Result snap.compress.Encoder
+  := sorry
+
+/-- Trait implementation: [snap::compress::{snap::compress::Encoder}::{impl core::ops::function::FnOnce<(), snap::compress::Encoder> for snap::compress::{snap::compress::Encoder}::new}]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/compress.rs', lines 80:4-80:27
+    Name pattern: [core::ops::function::FnOnce<@, (), snap::compress::Encoder>] -/
+@[reducible, rust_trait_impl
+  "core::ops::function::FnOnce<@, (), snap::compress::Encoder>"]
+def P.Insts.CoreOpsFunctionFnOnceTupleEncoder : core.ops.function.FnOnce
+  (Result snap.compress.Encoder) Unit snap.compress.Encoder := {
+  call_once := P.Insts.CoreOpsFunctionFnOnceTupleEncoder.call_once
+}
+
+/-- [snap::error::Error]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/error.rs', lines 72:0-72:14
+    Name pattern: [snap::error::Error]
+    Visibility: public -/
+@[discriminant isize, rust_type "snap::error::Error"]
+inductive snap.error.Error where
+| TooBig : Std.U64 → Std.U64 → snap.error.Error
+| BufferTooSmall : Std.U64 → Std.U64 → snap.error.Error
+| Empty : snap.error.Error
+| Header : snap.error.Error
+| HeaderMismatch : Std.U64 → Std.U64 → snap.error.Error
+| Literal : Std.U64 → Std.U64 → Std.U64 → snap.error.Error
+| CopyRead : Std.U64 → Std.U64 → snap.error.Error
+| CopyWrite : Std.U64 → Std.U64 → snap.error.Error
+| Offset : Std.U64 → Std.U64 → snap.error.Error
+| StreamHeader : Std.U8 → snap.error.Error
+| StreamHeaderMismatch : alloc.vec.Vec Std.U8 → snap.error.Error
+| UnsupportedChunkType : Std.U8 → snap.error.Error
+| UnsupportedChunkLength : Std.U64 → Bool → snap.error.Error
+| Checksum : Std.U32 → Std.U32 → snap.error.Error
+
+/-- [snap::compress::{snap::compress::Encoder}::compress]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/compress.rs', lines 99:4-103:22
+    Name pattern: [snap::compress::{snap::compress::Encoder}::compress]
+    Visibility: public -/
+@[rust_fun "snap::compress::{snap::compress::Encoder}::compress"]
+def snap.compress.Encoder.compress
+  :
+  snap.compress.Encoder → Slice Std.U8 → Slice Std.U8 → Result
+    ((core.result.Result Std.Usize snap.error.Error) × snap.compress.Encoder
+    × (Slice Std.U8))
+  := sorry
+
+/-- [snap::decompress::decompress_len]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/decompress.rs', lines 30:0-30:52
+    Name pattern: [snap::decompress::decompress_len]
+    Visibility: public -/
+@[rust_fun "snap::decompress::decompress_len"]
+def snap.decompress.decompress_len
+  :
+  Slice Std.U8 → Result (core.result.Result Std.Usize snap.error.Error)
+  := sorry
+
+/-- [snap::decompress::Decoder]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/decompress.rs', lines 46:0-46:18
+    Name pattern: [snap::decompress::Decoder]
+    Visibility: public -/
+@[rust_type "snap::decompress::Decoder"]
+def snap.decompress.Decoder : Type := sorry
+
+/-- [snap::decompress::{snap::decompress::Decoder}::new]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/decompress.rs', lines 53:4-53:27
+    Name pattern: [snap::decompress::{snap::decompress::Decoder}::new]
+    Visibility: public -/
+@[rust_fun "snap::decompress::{snap::decompress::Decoder}::new"]
+def snap.decompress.Decoder.new : Result snap.decompress.Decoder := sorry
+
+/-- [snap::decompress::{snap::decompress::Decoder}::decompress]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/decompress.rs', lines 75:4-79:22
+    Name pattern: [snap::decompress::{snap::decompress::Decoder}::decompress]
+    Visibility: public -/
+@[rust_fun "snap::decompress::{snap::decompress::Decoder}::decompress"]
+def snap.decompress.Decoder.decompress
+  :
+  snap.decompress.Decoder → Slice Std.U8 → Slice Std.U8 → Result
+    ((core.result.Result Std.Usize snap.error.Error) × snap.decompress.Decoder
+    × (Slice Std.U8))
+  := sorry
+
+/-- [snap::error::{impl core::fmt::Display for snap::error::Error}::fmt]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/error.rs', lines 250:4-250:60
+    Name pattern: [snap::error::{core::fmt::Display<snap::error::Error>}::fmt]
+    Visibility: public -/
+@[rust_fun "snap::error::{core::fmt::Display<snap::error::Error>}::fmt"]
+def snap.error.Error.Insts.CoreFmtDisplay.fmt
+  :
+  snap.error.Error → core.fmt.Formatter → Result ((core.result.Result Unit
+    core.fmt.Error) × core.fmt.Formatter)
+  := sorry
+
+/-- Trait implementation: [snap::error::{impl core::fmt::Display for snap::error::Error}]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/snap-1.1.1/src/error.rs', lines 249:0-249:27
+    Name pattern: [core::fmt::Display<snap::error::Error>] -/
+@[reducible, rust_trait_impl "core::fmt::Display<snap::error::Error>"]
+def snap.error.Error.Insts.CoreFmtDisplay : core.fmt.Display snap.error.Error
+  := {
+  fmt := snap.error.Error.Insts.CoreFmtDisplay.fmt
+}
+
 /-- [zstd::bulk::decompressor::Decompressor]
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/zstd-0.14.3/src/bulk/decompressor.rs', lines 11:0-11:27
     Name pattern: [zstd::bulk::decompressor::Decompressor]
@@ -241,38 +696,50 @@ def zstd_safe.CCtx : Type := sorry
 def zstd_safe.get_error_name : Std.Usize → Result Str := sorry
 
 /-- [ferrosa_sstable::compression::Compression]
-    Source: 'ferrosa-sstable/src/compression.rs', lines 33:0-40:1
+    Source: 'ferrosa-sstable/src/compression.rs', lines 37:0-51:1
     Visibility: public -/
 @[discriminant isize]
 inductive compression.Compression where
 | None : compression.Compression
 | Lz4 : compression.Compression
 | Zstd : Std.I32 → compression.Compression
+| Snappy : compression.Compression
+| Deflate : compression.Compression
 
 /-- [ferrosa_sstable::compression::ZSTD_DCTX::{const}::{closure}]
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[reducible]
 def compression.ZSTD_DCTX.const.closure := Unit
 
 /-- [ferrosa_sstable::compression::ZSTD_CCTX::{const}::{closure}]
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[reducible]
 def compression.ZSTD_CCTX.const.closure := Unit
 
 /-- [ferrosa_sstable::compression::LZ4_TABLES::{const}::{closure}]
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[reducible]
 def compression.LZ4_TABLES.const.closure := Unit
 
+/-- [ferrosa_sstable::compression::SNAPPY_ENCODER::{const}::{closure}]
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+@[reducible]
+def compression.SNAPPY_ENCODER.const.closure := Unit
+
+/-- [ferrosa_sstable::compression::DEFLATE_STREAM::{const}::{closure}]
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+@[reducible]
+def compression.DEFLATE_STREAM.const.closure := Unit
+
 /-- [ferrosa_sstable::compression::ZSTD_DCTX::__RUST_STD_INTERNAL_INIT]
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 58:8-58:51; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 58:8-58:51; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[global_simps, irreducible]
 def compression.ZSTD_DCTX.__RUST_STD_INTERNAL_INIT
   : Result (core.cell.RefCell (Option zstd.bulk.decompressor.Decompressor)) :=
   core.cell.RefCell.new none
 
 /-- [ferrosa_sstable::compression::ZSTD_DCTX::{const}::{closure}::__RUST_STD_INTERNAL_VAL]
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 66:24-67:102; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 66:24-67:102; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[global_simps, irreducible]
 def compression.ZSTD_DCTX.const.closure.__RUST_STD_INTERNAL_VAL
   :
@@ -282,7 +749,7 @@ def compression.ZSTD_DCTX.const.closure.__RUST_STD_INTERNAL_VAL
   sorry
 
 /-- [ferrosa_sstable::compression::ZSTD_DCTX::{const}::{impl core::ops::function::Fn<(core::option::Option<&'_2 mut core::option::Option<core::cell::RefCell<core::option::Option<zstd::bulk::decompressor::Decompressor<'_0>>>>>,), *const core::cell::RefCell<core::option::Option<zstd::bulk::decompressor::Decompressor<'_1>>>> for ferrosa_sstable::compression::ZSTD_DCTX::{const}::{closure}<'_0, '_1>}::call]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def
   compression.ZSTD_DCTX.const.closure.Insts.CoreOpsFunctionFnTupleOptionMut2OptionRefCellOptionDecompressorRawPtrConstRefCellOptionDecompressor.call
   (c : compression.ZSTD_DCTX.const.closure)
@@ -295,7 +762,7 @@ def
   sorry
 
 /-- [ferrosa_sstable::compression::ZSTD_DCTX::{const}::{impl core::ops::function::FnMut<(core::option::Option<&'_2 mut core::option::Option<core::cell::RefCell<core::option::Option<zstd::bulk::decompressor::Decompressor<'_0>>>>>,), *const core::cell::RefCell<core::option::Option<zstd::bulk::decompressor::Decompressor<'_1>>>> for ferrosa_sstable::compression::ZSTD_DCTX::{const}::{closure}<'_0, '_1>}::call_mut]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def
   compression.ZSTD_DCTX.const.closure.Insts.CoreOpsFunctionFnMutTupleOptionMut2OptionRefCellOptionDecompressorRawPtrConstRefCellOptionDecompressor.call_mut
   (state : compression.ZSTD_DCTX.const.closure)
@@ -309,7 +776,7 @@ def
   sorry
 
 /-- [ferrosa_sstable::compression::ZSTD_DCTX::{const}::{impl core::ops::function::FnOnce<(core::option::Option<&'_2 mut core::option::Option<core::cell::RefCell<core::option::Option<zstd::bulk::decompressor::Decompressor<'_0>>>>>,), *const core::cell::RefCell<core::option::Option<zstd::bulk::decompressor::Decompressor<'_1>>>> for ferrosa_sstable::compression::ZSTD_DCTX::{const}::{closure}<'_0, '_1>}::call_once]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def
   compression.ZSTD_DCTX.const.closure.Insts.CoreOpsFunctionFnOnceTupleOptionMut2OptionRefCellOptionDecompressorRawPtrConstRefCellOptionDecompressor.call_once
   (c : compression.ZSTD_DCTX.const.closure)
@@ -322,7 +789,7 @@ def
   sorry
 
 /-- [ferrosa_sstable::compression::ZSTD_DCTX::{const}::{closure}::{as_fn}]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def compression.ZSTD_DCTX.const.closure.as_fn
   (arg1 : Option (Option (core.cell.RefCell (Option
   zstd.bulk.decompressor.Decompressor)))) :
@@ -333,14 +800,14 @@ def compression.ZSTD_DCTX.const.closure.as_fn
   sorry
 
 /-- [ferrosa_sstable::compression::ZSTD_CCTX::__RUST_STD_INTERNAL_INIT]
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 58:8-58:51; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 58:8-58:51; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[global_simps, irreducible]
 def compression.ZSTD_CCTX.__RUST_STD_INTERNAL_INIT
   : Result (core.cell.RefCell (Option (Std.I32 × zstd_safe.CCtx))) :=
   core.cell.RefCell.new none
 
 /-- [ferrosa_sstable::compression::ZSTD_CCTX::{const}::{closure}::__RUST_STD_INTERNAL_VAL]
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 66:24-67:102; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 66:24-67:102; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[global_simps, irreducible]
 def compression.ZSTD_CCTX.const.closure.__RUST_STD_INTERNAL_VAL
   :
@@ -350,7 +817,7 @@ def compression.ZSTD_CCTX.const.closure.__RUST_STD_INTERNAL_VAL
   sorry
 
 /-- [ferrosa_sstable::compression::ZSTD_CCTX::{const}::{impl core::ops::function::Fn<(core::option::Option<&'_2 mut core::option::Option<core::cell::RefCell<core::option::Option<(i32, zstd_safe::CCtx<'_0>)>>>>,), *const core::cell::RefCell<core::option::Option<(i32, zstd_safe::CCtx<'_1>)>>> for ferrosa_sstable::compression::ZSTD_CCTX::{const}::{closure}<'_0, '_1>}::call]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def
   compression.ZSTD_CCTX.const.closure.Insts.CoreOpsFunctionFnTupleOptionMut2OptionRefCellOptionPairI32CCtxRawPtrConstRefCellOptionPairI32CCtx.call
   (c : compression.ZSTD_CCTX.const.closure)
@@ -363,7 +830,7 @@ def
   sorry
 
 /-- [ferrosa_sstable::compression::ZSTD_CCTX::{const}::{impl core::ops::function::FnMut<(core::option::Option<&'_2 mut core::option::Option<core::cell::RefCell<core::option::Option<(i32, zstd_safe::CCtx<'_0>)>>>>,), *const core::cell::RefCell<core::option::Option<(i32, zstd_safe::CCtx<'_1>)>>> for ferrosa_sstable::compression::ZSTD_CCTX::{const}::{closure}<'_0, '_1>}::call_mut]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def
   compression.ZSTD_CCTX.const.closure.Insts.CoreOpsFunctionFnMutTupleOptionMut2OptionRefCellOptionPairI32CCtxRawPtrConstRefCellOptionPairI32CCtx.call_mut
   (state : compression.ZSTD_CCTX.const.closure)
@@ -376,7 +843,7 @@ def
   sorry
 
 /-- [ferrosa_sstable::compression::ZSTD_CCTX::{const}::{impl core::ops::function::FnOnce<(core::option::Option<&'_2 mut core::option::Option<core::cell::RefCell<core::option::Option<(i32, zstd_safe::CCtx<'_0>)>>>>,), *const core::cell::RefCell<core::option::Option<(i32, zstd_safe::CCtx<'_1>)>>> for ferrosa_sstable::compression::ZSTD_CCTX::{const}::{closure}<'_0, '_1>}::call_once]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def
   compression.ZSTD_CCTX.const.closure.Insts.CoreOpsFunctionFnOnceTupleOptionMut2OptionRefCellOptionPairI32CCtxRawPtrConstRefCellOptionPairI32CCtx.call_once
   (c : compression.ZSTD_CCTX.const.closure)
@@ -389,7 +856,7 @@ def
   sorry
 
 /-- [ferrosa_sstable::compression::ZSTD_CCTX::{const}::{closure}::{as_fn}]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def compression.ZSTD_CCTX.const.closure.as_fn
   (arg1 : Option (Option (core.cell.RefCell (Option (Std.I32 ×
   zstd_safe.CCtx))))) :
@@ -400,20 +867,20 @@ def compression.ZSTD_CCTX.const.closure.as_fn
   sorry
 
 /-- [ferrosa_sstable::compression::Lz4Tables]
-    Source: 'ferrosa-sstable/src/compression.rs', lines 105:0-108:1 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 164:0-167:1 -/
 structure compression.Lz4Tables where
   small : lz4_flex.block.compress.CompressTable
   large : lz4_flex.block.compress.CompressTable
 
 /-- [ferrosa_sstable::compression::LZ4_TABLES::__RUST_STD_INTERNAL_INIT]
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 58:8-58:51; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 58:8-58:51; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[global_simps, irreducible]
 def compression.LZ4_TABLES.__RUST_STD_INTERNAL_INIT
   : Result (core.cell.RefCell (Option compression.Lz4Tables)) :=
   core.cell.RefCell.new none
 
 /-- [ferrosa_sstable::compression::LZ4_TABLES::{const}::{closure}::__RUST_STD_INTERNAL_VAL]
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 66:24-67:102; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 66:24-67:102; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[global_simps, irreducible]
 def compression.LZ4_TABLES.const.closure.__RUST_STD_INTERNAL_VAL
   :
@@ -424,7 +891,7 @@ def compression.LZ4_TABLES.const.closure.__RUST_STD_INTERNAL_VAL
   std.sys.thread_local.native.eager.Storage.new rc
 
 /-- [ferrosa_sstable::compression::LZ4_TABLES::{const}::{impl core::ops::function::Fn<(core::option::Option<&'_0 mut core::option::Option<core::cell::RefCell<core::option::Option<ferrosa_sstable::compression::Lz4Tables>>>>,), *const core::cell::RefCell<core::option::Option<ferrosa_sstable::compression::Lz4Tables>>> for ferrosa_sstable::compression::LZ4_TABLES::{const}::{closure}}::call]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def
   compression.LZ4_TABLES.const.closure.Insts.CoreOpsFunctionFnTupleOptionMut0OptionRefCellOptionLz4TablesRawPtrConstRefCellOptionLz4Tables.call
   (c : compression.LZ4_TABLES.const.closure)
@@ -438,7 +905,7 @@ def
   ok (p, tupled_args)
 
 /-- [ferrosa_sstable::compression::LZ4_TABLES::{const}::{impl core::ops::function::FnMut<(core::option::Option<&'_0 mut core::option::Option<core::cell::RefCell<core::option::Option<ferrosa_sstable::compression::Lz4Tables>>>>,), *const core::cell::RefCell<core::option::Option<ferrosa_sstable::compression::Lz4Tables>>> for ferrosa_sstable::compression::LZ4_TABLES::{const}::{closure}}::call_mut]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def
   compression.LZ4_TABLES.const.closure.Insts.CoreOpsFunctionFnMutTupleOptionMut0OptionRefCellOptionLz4TablesRawPtrConstRefCellOptionLz4Tables.call_mut
   (state : compression.LZ4_TABLES.const.closure)
@@ -453,7 +920,7 @@ def
   ok (p, args1, state)
 
 /-- [ferrosa_sstable::compression::LZ4_TABLES::{const}::{impl core::ops::function::FnOnce<(core::option::Option<&'_0 mut core::option::Option<core::cell::RefCell<core::option::Option<ferrosa_sstable::compression::Lz4Tables>>>>,), *const core::cell::RefCell<core::option::Option<ferrosa_sstable::compression::Lz4Tables>>> for ferrosa_sstable::compression::LZ4_TABLES::{const}::{closure}}::call_once]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def
   compression.LZ4_TABLES.const.closure.Insts.CoreOpsFunctionFnOnceTupleOptionMut0OptionRefCellOptionLz4TablesRawPtrConstRefCellOptionLz4Tables.call_once
   (c : compression.LZ4_TABLES.const.closure)
@@ -467,7 +934,7 @@ def
   ok (p, o1)
 
 /-- [ferrosa_sstable::compression::LZ4_TABLES::{const}::{closure}::{as_fn}]:
-    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 def compression.LZ4_TABLES.const.closure.as_fn
   (arg1 : Option (Option (core.cell.RefCell (Option compression.Lz4Tables)))) :
   Result ((ConstRawPtr (core.cell.RefCell (Option compression.Lz4Tables))) ×
@@ -476,8 +943,150 @@ def compression.LZ4_TABLES.const.closure.as_fn
   compression.LZ4_TABLES.const.closure.Insts.CoreOpsFunctionFnOnceTupleOptionMut0OptionRefCellOptionLz4TablesRawPtrConstRefCellOptionLz4Tables.call_once
     () arg1
 
+/-- [ferrosa_sstable::compression::SNAPPY_ENCODER::__RUST_STD_INTERNAL_INIT]
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 58:8-58:51; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+@[global_simps, irreducible]
+def compression.SNAPPY_ENCODER.__RUST_STD_INTERNAL_INIT
+  : Result (core.cell.RefCell (Option snap.compress.Encoder)) :=
+  core.cell.RefCell.new none
+
+/-- [ferrosa_sstable::compression::SNAPPY_ENCODER::{const}::{closure}::__RUST_STD_INTERNAL_VAL]
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 66:24-67:102; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+@[global_simps, irreducible]
+def compression.SNAPPY_ENCODER.const.closure.__RUST_STD_INTERNAL_VAL
+  :
+  Result (std.sys.thread_local.native.eager.Storage (core.cell.RefCell (Option
+    snap.compress.Encoder)))
+  := do
+  let rc ← compression.SNAPPY_ENCODER.__RUST_STD_INTERNAL_INIT
+  std.sys.thread_local.native.eager.Storage.new rc
+
+/-- [ferrosa_sstable::compression::SNAPPY_ENCODER::{const}::{impl core::ops::function::Fn<(core::option::Option<&'_0 mut core::option::Option<core::cell::RefCell<core::option::Option<snap::compress::Encoder>>>>,), *const core::cell::RefCell<core::option::Option<snap::compress::Encoder>>> for ferrosa_sstable::compression::SNAPPY_ENCODER::{const}::{closure}}::call]:
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+def
+  compression.SNAPPY_ENCODER.const.closure.Insts.CoreOpsFunctionFnTupleOptionMut0OptionRefCellOptionEncoderRawPtrConstRefCellOptionEncoder.call
+  (c : compression.SNAPPY_ENCODER.const.closure)
+  (tupled_args : Option (Option (core.cell.RefCell (Option
+  snap.compress.Encoder)))) :
+  Result ((ConstRawPtr (core.cell.RefCell (Option snap.compress.Encoder))) ×
+    (Option (Option (core.cell.RefCell (Option snap.compress.Encoder)))))
+  := do
+  let s ← compression.SNAPPY_ENCODER.const.closure.__RUST_STD_INTERNAL_VAL
+  let p ← std.sys.thread_local.native.eager.Storage.get s
+  ok (p, tupled_args)
+
+/-- [ferrosa_sstable::compression::SNAPPY_ENCODER::{const}::{impl core::ops::function::FnMut<(core::option::Option<&'_0 mut core::option::Option<core::cell::RefCell<core::option::Option<snap::compress::Encoder>>>>,), *const core::cell::RefCell<core::option::Option<snap::compress::Encoder>>> for ferrosa_sstable::compression::SNAPPY_ENCODER::{const}::{closure}}::call_mut]:
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+def
+  compression.SNAPPY_ENCODER.const.closure.Insts.CoreOpsFunctionFnMutTupleOptionMut0OptionRefCellOptionEncoderRawPtrConstRefCellOptionEncoder.call_mut
+  (state : compression.SNAPPY_ENCODER.const.closure)
+  (args : Option (Option (core.cell.RefCell (Option snap.compress.Encoder)))) :
+  Result ((ConstRawPtr (core.cell.RefCell (Option snap.compress.Encoder))) ×
+    (Option (Option (core.cell.RefCell (Option snap.compress.Encoder)))) ×
+    compression.SNAPPY_ENCODER.const.closure)
+  := do
+  let (p, args1) ←
+    compression.SNAPPY_ENCODER.const.closure.Insts.CoreOpsFunctionFnTupleOptionMut0OptionRefCellOptionEncoderRawPtrConstRefCellOptionEncoder.call
+      state args
+  ok (p, args1, state)
+
+/-- [ferrosa_sstable::compression::SNAPPY_ENCODER::{const}::{impl core::ops::function::FnOnce<(core::option::Option<&'_0 mut core::option::Option<core::cell::RefCell<core::option::Option<snap::compress::Encoder>>>>,), *const core::cell::RefCell<core::option::Option<snap::compress::Encoder>>> for ferrosa_sstable::compression::SNAPPY_ENCODER::{const}::{closure}}::call_once]:
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+def
+  compression.SNAPPY_ENCODER.const.closure.Insts.CoreOpsFunctionFnOnceTupleOptionMut0OptionRefCellOptionEncoderRawPtrConstRefCellOptionEncoder.call_once
+  (c : compression.SNAPPY_ENCODER.const.closure)
+  (o : Option (Option (core.cell.RefCell (Option snap.compress.Encoder)))) :
+  Result ((ConstRawPtr (core.cell.RefCell (Option snap.compress.Encoder))) ×
+    (Option (Option (core.cell.RefCell (Option snap.compress.Encoder)))))
+  := do
+  let (p, o1, _) ←
+    compression.SNAPPY_ENCODER.const.closure.Insts.CoreOpsFunctionFnMutTupleOptionMut0OptionRefCellOptionEncoderRawPtrConstRefCellOptionEncoder.call_mut
+      c o
+  ok (p, o1)
+
+/-- [ferrosa_sstable::compression::SNAPPY_ENCODER::{const}::{closure}::{as_fn}]:
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+def compression.SNAPPY_ENCODER.const.closure.as_fn
+  (arg1 : Option (Option (core.cell.RefCell (Option snap.compress.Encoder)))) :
+  Result ((ConstRawPtr (core.cell.RefCell (Option snap.compress.Encoder))) ×
+    (Option (Option (core.cell.RefCell (Option snap.compress.Encoder)))))
+  := do
+  compression.SNAPPY_ENCODER.const.closure.Insts.CoreOpsFunctionFnOnceTupleOptionMut0OptionRefCellOptionEncoderRawPtrConstRefCellOptionEncoder.call_once
+    () arg1
+
+/-- [ferrosa_sstable::compression::DEFLATE_STREAM::__RUST_STD_INTERNAL_INIT]
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 58:8-58:51; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+@[global_simps, irreducible]
+def compression.DEFLATE_STREAM.__RUST_STD_INTERNAL_INIT
+  : Result (core.cell.RefCell (Option flate2.mem.Compress)) :=
+  core.cell.RefCell.new none
+
+/-- [ferrosa_sstable::compression::DEFLATE_STREAM::{const}::{closure}::__RUST_STD_INTERNAL_VAL]
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 66:24-67:102; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+@[global_simps, irreducible]
+def compression.DEFLATE_STREAM.const.closure.__RUST_STD_INTERNAL_VAL
+  :
+  Result (std.sys.thread_local.native.eager.Storage (core.cell.RefCell (Option
+    flate2.mem.Compress)))
+  := do
+  let rc ← compression.DEFLATE_STREAM.__RUST_STD_INTERNAL_INIT
+  std.sys.thread_local.native.eager.Storage.new rc
+
+/-- [ferrosa_sstable::compression::DEFLATE_STREAM::{const}::{impl core::ops::function::Fn<(core::option::Option<&'_0 mut core::option::Option<core::cell::RefCell<core::option::Option<flate2::mem::Compress>>>>,), *const core::cell::RefCell<core::option::Option<flate2::mem::Compress>>> for ferrosa_sstable::compression::DEFLATE_STREAM::{const}::{closure}}::call]:
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+def
+  compression.DEFLATE_STREAM.const.closure.Insts.CoreOpsFunctionFnTupleOptionMut0OptionRefCellOptionCompressRawPtrConstRefCellOptionCompress.call
+  (c : compression.DEFLATE_STREAM.const.closure)
+  (tupled_args : Option (Option (core.cell.RefCell (Option
+  flate2.mem.Compress)))) :
+  Result ((ConstRawPtr (core.cell.RefCell (Option flate2.mem.Compress))) ×
+    (Option (Option (core.cell.RefCell (Option flate2.mem.Compress)))))
+  := do
+  let s ← compression.DEFLATE_STREAM.const.closure.__RUST_STD_INTERNAL_VAL
+  let p ← std.sys.thread_local.native.eager.Storage.get s
+  ok (p, tupled_args)
+
+/-- [ferrosa_sstable::compression::DEFLATE_STREAM::{const}::{impl core::ops::function::FnMut<(core::option::Option<&'_0 mut core::option::Option<core::cell::RefCell<core::option::Option<flate2::mem::Compress>>>>,), *const core::cell::RefCell<core::option::Option<flate2::mem::Compress>>> for ferrosa_sstable::compression::DEFLATE_STREAM::{const}::{closure}}::call_mut]:
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+def
+  compression.DEFLATE_STREAM.const.closure.Insts.CoreOpsFunctionFnMutTupleOptionMut0OptionRefCellOptionCompressRawPtrConstRefCellOptionCompress.call_mut
+  (state : compression.DEFLATE_STREAM.const.closure)
+  (args : Option (Option (core.cell.RefCell (Option flate2.mem.Compress)))) :
+  Result ((ConstRawPtr (core.cell.RefCell (Option flate2.mem.Compress))) ×
+    (Option (Option (core.cell.RefCell (Option flate2.mem.Compress)))) ×
+    compression.DEFLATE_STREAM.const.closure)
+  := do
+  let (p, args1) ←
+    compression.DEFLATE_STREAM.const.closure.Insts.CoreOpsFunctionFnTupleOptionMut0OptionRefCellOptionCompressRawPtrConstRefCellOptionCompress.call
+      state args
+  ok (p, args1, state)
+
+/-- [ferrosa_sstable::compression::DEFLATE_STREAM::{const}::{impl core::ops::function::FnOnce<(core::option::Option<&'_0 mut core::option::Option<core::cell::RefCell<core::option::Option<flate2::mem::Compress>>>>,), *const core::cell::RefCell<core::option::Option<flate2::mem::Compress>>> for ferrosa_sstable::compression::DEFLATE_STREAM::{const}::{closure}}::call_once]:
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+def
+  compression.DEFLATE_STREAM.const.closure.Insts.CoreOpsFunctionFnOnceTupleOptionMut0OptionRefCellOptionCompressRawPtrConstRefCellOptionCompress.call_once
+  (c : compression.DEFLATE_STREAM.const.closure)
+  (o : Option (Option (core.cell.RefCell (Option flate2.mem.Compress)))) :
+  Result ((ConstRawPtr (core.cell.RefCell (Option flate2.mem.Compress))) ×
+    (Option (Option (core.cell.RefCell (Option flate2.mem.Compress)))))
+  := do
+  let (p, o1, _) ←
+    compression.DEFLATE_STREAM.const.closure.Insts.CoreOpsFunctionFnMutTupleOptionMut0OptionRefCellOptionCompressRawPtrConstRefCellOptionCompress.call_mut
+      c o
+  ok (p, o1)
+
+/-- [ferrosa_sstable::compression::DEFLATE_STREAM::{const}::{closure}::{as_fn}]:
+    Source: '/rustc/library/std/src/sys/thread_local/native/mod.rs', lines 63:20-69:21; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+def compression.DEFLATE_STREAM.const.closure.as_fn
+  (arg1 : Option (Option (core.cell.RefCell (Option flate2.mem.Compress)))) :
+  Result ((ConstRawPtr (core.cell.RefCell (Option flate2.mem.Compress))) ×
+    (Option (Option (core.cell.RefCell (Option flate2.mem.Compress)))))
+  := do
+  compression.DEFLATE_STREAM.const.closure.Insts.CoreOpsFunctionFnOnceTupleOptionMut0OptionRefCellOptionCompressRawPtrConstRefCellOptionCompress.call_once
+    () arg1
+
 /-- [ferrosa_sstable::compression::ZSTD_DCTX]
-    Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[global_simps, irreducible]
 def compression.ZSTD_DCTX
   :
@@ -487,7 +1096,7 @@ def compression.ZSTD_DCTX
   sorry
 
 /-- [ferrosa_sstable::compression::ZSTD_CCTX]
-    Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[global_simps, irreducible]
 def compression.ZSTD_CCTX
   :
@@ -497,7 +1106,7 @@ def compression.ZSTD_CCTX
   sorry
 
 /-- [ferrosa_sstable::compression::LZ4_TABLES]
-    Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 42:0-97:1 -/
+    Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
 @[global_simps, irreducible]
 def compression.LZ4_TABLES
   :
@@ -506,13 +1115,495 @@ def compression.LZ4_TABLES
   :=
   sorry
 
+/-- [ferrosa_sstable::compression::SNAPPY_ENCODER]
+    Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+@[global_simps, irreducible]
+def compression.SNAPPY_ENCODER
+  :
+  Result (std.thread.local.LocalKey (core.cell.RefCell (Option
+    snap.compress.Encoder)))
+  :=
+  sorry
+
+/-- [ferrosa_sstable::compression::DEFLATE_STREAM]
+    Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'ferrosa-sstable/src/compression.rs', lines 53:0-116:1 -/
+@[global_simps, irreducible]
+def compression.DEFLATE_STREAM
+  :
+  Result (std.thread.local.LocalKey (core.cell.RefCell (Option
+    flate2.mem.Compress)))
+  :=
+  sorry
+
+/-- [ferrosa_sstable::compression::deflate_bound]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 123:0-125:1 -/
+def compression.deflate_bound (len : Std.Usize) : Result Std.Usize := do
+  let i ← len >>> 12#i32
+  let i1 ← len + i
+  let i2 ← len >>> 14#i32
+  let i3 ← i1 + i2
+  let i4 ← len >>> 25#i32
+  let i5 ← i3 + i4
+  let i6 ← i5 + 13#usize
+  let i7 ← i6 + 6#usize
+  let i8 ← len / 16383#usize
+  let i9 ← i8 + 1#usize
+  let i10 ← 5#usize * i9
+  i7 + i10
+
+/-- [ferrosa_sstable::compression::compress_deflate_into::{closure}::{closure#1}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 136:21-136:87 -/
+@[reducible]
+def compression.compress_deflate_into.closure.closure_1 := Unit
+
+/-- [ferrosa_sstable::compression::compress_deflate_into::{closure}::{impl core::ops::function::FnOnce<(flate2::mem::CompressError,), ferrosa_common::error::Error> for ferrosa_sstable::compression::compress_deflate_into::{closure}::{closure#1}}::call_once]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 136:21-136:87 -/
+def
+  compression.compress_deflate_into.closure.closure_1.Insts.CoreOpsFunctionFnOnceTupleCompressErrorError.call_once
+  (c : compression.compress_deflate_into.closure.closure_1)
+  (tupled_args : flate2.mem.CompressError) :
+  Result ferrosa_common.error.Error
+  := do
+  let a ←
+    core.fmt.rt.Argument.new_display
+      flate2.mem.CompressError.Insts.CoreFmtDisplay tupled_args
+  let a1 ←
+    core.fmt.Arguments.new
+      (Array.make 31#usize [
+        28#u8, 68#u8, 101#u8, 102#u8, 108#u8, 97#u8, 116#u8, 101#u8, 32#u8,
+        99#u8, 111#u8, 109#u8, 112#u8, 114#u8, 101#u8, 115#u8, 115#u8, 105#u8,
+        111#u8, 110#u8, 32#u8, 102#u8, 97#u8, 105#u8, 108#u8, 101#u8, 100#u8,
+        58#u8, 32#u8, 192#u8, 0#u8
+        ]) (Array.make 1#usize [ a ])
+  let s ← alloc.fmt.format a1
+  let s1 ← core.hint.must_use s
+  ferrosa_common.error.Error.InvalidData s1
+
+/-- Trait implementation: [ferrosa_sstable::compression::compress_deflate_into::{closure}::{impl core::ops::function::FnOnce<(flate2::mem::CompressError,), ferrosa_common::error::Error> for ferrosa_sstable::compression::compress_deflate_into::{closure}::{closure#1}}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 136:21-136:87 -/
+@[reducible]
+def
+  compression.compress_deflate_into.closure.closure_1.Insts.CoreOpsFunctionFnOnceTupleCompressErrorError
+  : core.ops.function.FnOnce
+  compression.compress_deflate_into.closure.closure_1 flate2.mem.CompressError
+  ferrosa_common.error.Error := {
+  call_once :=
+    compression.compress_deflate_into.closure.closure_1.Insts.CoreOpsFunctionFnOnceTupleCompressErrorError.call_once
+}
+
+/-- [ferrosa_sstable::compression::compress_deflate_into::{closure}::{closure}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 132:36-132:98 -/
+@[reducible]
+def compression.compress_deflate_into.closure.closure := Unit
+
+/-- [ferrosa_sstable::compression::compress_deflate_into::{closure}::{impl core::ops::function::FnOnce<(), flate2::mem::Compress> for ferrosa_sstable::compression::compress_deflate_into::{closure}::{closure}}::call_once]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 132:36-132:98 -/
+def
+  compression.compress_deflate_into.closure.closure.Insts.CoreOpsFunctionFnOnceTupleCompress.call_once
+  (c : compression.compress_deflate_into.closure.closure) (_ : Unit) :
+  Result flate2.mem.Compress
+  := do
+  let c1 ← flate2.Compression.Insts.CoreDefaultDefault.default
+  flate2.mem.Compress.new c1 true
+
+/-- Trait implementation: [ferrosa_sstable::compression::compress_deflate_into::{closure}::{impl core::ops::function::FnOnce<(), flate2::mem::Compress> for ferrosa_sstable::compression::compress_deflate_into::{closure}::{closure}}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 132:36-132:98 -/
+@[reducible]
+def
+  compression.compress_deflate_into.closure.closure.Insts.CoreOpsFunctionFnOnceTupleCompress
+  : core.ops.function.FnOnce compression.compress_deflate_into.closure.closure
+  Unit flate2.mem.Compress := {
+  call_once :=
+    compression.compress_deflate_into.closure.closure.Insts.CoreOpsFunctionFnOnceTupleCompress.call_once
+}
+
+/-- [ferrosa_sstable::compression::compress_deflate_into::{closure}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 129:24-145:5 -/
+def compression.compress_deflate_into.closure := Slice Std.U8 × Slice Std.U8
+
+/-- [ferrosa_sstable::compression::compress_deflate_into::{impl core::ops::function::FnOnce<(&'_2 core::cell::RefCell<core::option::Option<flate2::mem::Compress>>,), core::result::Result<usize, ferrosa_common::error::Error>> for ferrosa_sstable::compression::compress_deflate_into::{closure}<'_0, '_1>}::call_once]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 129:24-145:5 -/
+def
+  compression.compress_deflate_into.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RefCellOptionCompressResultUsizeError.call_once
+  (c : compression.compress_deflate_into.closure)
+  (tupled_args : core.cell.RefCell (Option flate2.mem.Compress)) :
+  Result ((core.result.Result Std.Usize ferrosa_common.error.Error) ×
+    compression.compress_deflate_into.closure)
+  := do
+  sorry
+
+/-- Trait implementation: [ferrosa_sstable::compression::compress_deflate_into::{impl core::ops::function::FnOnce<(&'_2 core::cell::RefCell<core::option::Option<flate2::mem::Compress>>,), core::result::Result<usize, ferrosa_common::error::Error>> for ferrosa_sstable::compression::compress_deflate_into::{closure}<'_0, '_1>}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 129:24-145:5 -/
+@[reducible]
+def
+  compression.compress_deflate_into.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RefCellOptionCompressResultUsizeError
+  : core.ops.function.FnOnce compression.compress_deflate_into.closure
+  (core.cell.RefCell (Option flate2.mem.Compress)) (core.result.Result
+  Std.Usize ferrosa_common.error.Error) := {
+  call_once :=
+    compression.compress_deflate_into.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RefCellOptionCompressResultUsizeError.call_once
+}
+
+/-- [ferrosa_sstable::compression::compress_deflate_into]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 128:0-146:1 -/
+def compression.compress_deflate_into
+  (src : Slice Std.U8) (dst : Slice Std.U8) :
+  Result ((core.result.Result Std.Usize ferrosa_common.error.Error) × (Slice
+    Std.U8))
+  := do
+  let lk ← compression.DEFLATE_STREAM
+  let (r, c) ←
+    std.thread.local.LocalKey.with
+      compression.compress_deflate_into.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RefCellOptionCompressResultUsizeError
+      lk (src, dst)
+  let (_, dst1) := c
+  ok (r, dst1)
+
+/-- [ferrosa_sstable::compression::compress_snappy_into::{closure}::{closure}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 154:21-154:86 -/
+@[reducible]
+def compression.compress_snappy_into.closure.closure := Unit
+
+/-- [ferrosa_sstable::compression::compress_snappy_into::{closure}::{impl core::ops::function::FnOnce<(snap::error::Error,), ferrosa_common::error::Error> for ferrosa_sstable::compression::compress_snappy_into::{closure}::{closure}}::call_once]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 154:21-154:86 -/
+def
+  compression.compress_snappy_into.closure.closure.Insts.CoreOpsFunctionFnOnceTupleErrorError.call_once
+  (c : compression.compress_snappy_into.closure.closure)
+  (tupled_args : snap.error.Error) :
+  Result ferrosa_common.error.Error
+  := do
+  let a ←
+    core.fmt.rt.Argument.new_display snap.error.Error.Insts.CoreFmtDisplay
+      tupled_args
+  let a1 ←
+    core.fmt.Arguments.new
+      (Array.make 30#usize [
+        27#u8, 83#u8, 110#u8, 97#u8, 112#u8, 112#u8, 121#u8, 32#u8, 99#u8,
+        111#u8, 109#u8, 112#u8, 114#u8, 101#u8, 115#u8, 115#u8, 105#u8, 111#u8,
+        110#u8, 32#u8, 102#u8, 97#u8, 105#u8, 108#u8, 101#u8, 100#u8, 58#u8,
+        32#u8, 192#u8, 0#u8
+        ]) (Array.make 1#usize [ a ])
+  let s ← alloc.fmt.format a1
+  let s1 ← core.hint.must_use s
+  ferrosa_common.error.Error.InvalidData s1
+
+/-- Trait implementation: [ferrosa_sstable::compression::compress_snappy_into::{closure}::{impl core::ops::function::FnOnce<(snap::error::Error,), ferrosa_common::error::Error> for ferrosa_sstable::compression::compress_snappy_into::{closure}::{closure}}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 154:21-154:86 -/
+@[reducible]
+def
+  compression.compress_snappy_into.closure.closure.Insts.CoreOpsFunctionFnOnceTupleErrorError
+  : core.ops.function.FnOnce compression.compress_snappy_into.closure.closure
+  snap.error.Error ferrosa_common.error.Error := {
+  call_once :=
+    compression.compress_snappy_into.closure.closure.Insts.CoreOpsFunctionFnOnceTupleErrorError.call_once
+}
+
+/-- [ferrosa_sstable::compression::compress_snappy_into::{closure}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 150:24-155:5 -/
+def compression.compress_snappy_into.closure := Slice Std.U8 × Slice Std.U8
+
+/-- [ferrosa_sstable::compression::compress_snappy_into::{impl core::ops::function::FnOnce<(&'_2 core::cell::RefCell<core::option::Option<snap::compress::Encoder>>,), core::result::Result<usize, ferrosa_common::error::Error>> for ferrosa_sstable::compression::compress_snappy_into::{closure}<'_0, '_1>}::call_once]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 150:24-155:5 -/
+def
+  compression.compress_snappy_into.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RefCellOptionEncoderResultUsizeError.call_once
+  :
+  compression.compress_snappy_into.closure → core.cell.RefCell (Option
+    snap.compress.Encoder) → Result ((core.result.Result Std.Usize
+    ferrosa_common.error.Error) × compression.compress_snappy_into.closure)
+  := sorry
+
+/-- Trait implementation: [ferrosa_sstable::compression::compress_snappy_into::{impl core::ops::function::FnOnce<(&'_2 core::cell::RefCell<core::option::Option<snap::compress::Encoder>>,), core::result::Result<usize, ferrosa_common::error::Error>> for ferrosa_sstable::compression::compress_snappy_into::{closure}<'_0, '_1>}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 150:24-155:5 -/
+@[reducible]
+def
+  compression.compress_snappy_into.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RefCellOptionEncoderResultUsizeError
+  : core.ops.function.FnOnce compression.compress_snappy_into.closure
+  (core.cell.RefCell (Option snap.compress.Encoder)) (core.result.Result
+  Std.Usize ferrosa_common.error.Error) := {
+  call_once :=
+    compression.compress_snappy_into.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RefCellOptionEncoderResultUsizeError.call_once
+}
+
+/-- [ferrosa_sstable::compression::compress_snappy_into]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 149:0-156:1 -/
+def compression.compress_snappy_into
+  (src : Slice Std.U8) (dst : Slice Std.U8) :
+  Result ((core.result.Result Std.Usize ferrosa_common.error.Error) × (Slice
+    Std.U8))
+  := do
+  let lk ← compression.SNAPPY_ENCODER
+  let (r, c) ←
+    std.thread.local.LocalKey.with
+      compression.compress_snappy_into.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RefCellOptionEncoderResultUsizeError
+      lk (src, dst)
+  let (_, dst1) := c
+  ok (r, dst1)
+
 /-- [ferrosa_sstable::compression::zstd_error]:
-    Source: 'ferrosa-sstable/src/compression.rs', lines 131:0-133:1 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 190:0-192:1 -/
 def compression.zstd_error
   : Std.Usize → Result ferrosa_common.error.Error := sorry
 
+/-- [ferrosa_sstable::compression::decompress_snappy_into::{closure#1}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 430:17-430:84 -/
+@[reducible]
+def compression.decompress_snappy_into.closure_1 := Unit
+
+/-- [ferrosa_sstable::compression::decompress_snappy_into::{impl core::ops::function::FnOnce<(snap::error::Error,), ferrosa_common::error::Error> for ferrosa_sstable::compression::decompress_snappy_into::{closure#1}}::call_once]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 430:17-430:84 -/
+def
+  compression.decompress_snappy_into.closure_1.Insts.CoreOpsFunctionFnOnceTupleErrorError.call_once
+  (c : compression.decompress_snappy_into.closure_1)
+  (tupled_args : snap.error.Error) :
+  Result ferrosa_common.error.Error
+  := do
+  let a ←
+    core.fmt.rt.Argument.new_display snap.error.Error.Insts.CoreFmtDisplay
+      tupled_args
+  let a1 ←
+    core.fmt.Arguments.new
+      (Array.make 32#usize [
+        29#u8, 83#u8, 110#u8, 97#u8, 112#u8, 112#u8, 121#u8, 32#u8, 100#u8,
+        101#u8, 99#u8, 111#u8, 109#u8, 112#u8, 114#u8, 101#u8, 115#u8, 115#u8,
+        105#u8, 111#u8, 110#u8, 32#u8, 102#u8, 97#u8, 105#u8, 108#u8, 101#u8,
+        100#u8, 58#u8, 32#u8, 192#u8, 0#u8
+        ]) (Array.make 1#usize [ a ])
+  let s ← alloc.fmt.format a1
+  let s1 ← core.hint.must_use s
+  ferrosa_common.error.Error.InvalidData s1
+
+/-- Trait implementation: [ferrosa_sstable::compression::decompress_snappy_into::{impl core::ops::function::FnOnce<(snap::error::Error,), ferrosa_common::error::Error> for ferrosa_sstable::compression::decompress_snappy_into::{closure#1}}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 430:17-430:84 -/
+@[reducible]
+def
+  compression.decompress_snappy_into.closure_1.Insts.CoreOpsFunctionFnOnceTupleErrorError
+  : core.ops.function.FnOnce compression.decompress_snappy_into.closure_1
+  snap.error.Error ferrosa_common.error.Error := {
+  call_once :=
+    compression.decompress_snappy_into.closure_1.Insts.CoreOpsFunctionFnOnceTupleErrorError.call_once
+}
+
+/-- [ferrosa_sstable::compression::decompress_snappy_into::{closure}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 421:17-421:81 -/
+@[reducible]
+def compression.decompress_snappy_into.closure := Unit
+
+/-- [ferrosa_sstable::compression::decompress_snappy_into::{impl core::ops::function::FnOnce<(snap::error::Error,), ferrosa_common::error::Error> for ferrosa_sstable::compression::decompress_snappy_into::{closure}}::call_once]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 421:17-421:81 -/
+def
+  compression.decompress_snappy_into.closure.Insts.CoreOpsFunctionFnOnceTupleErrorError.call_once
+  (c : compression.decompress_snappy_into.closure)
+  (tupled_args : snap.error.Error) :
+  Result ferrosa_common.error.Error
+  := do
+  let a ←
+    core.fmt.rt.Argument.new_display snap.error.Error.Insts.CoreFmtDisplay
+      tupled_args
+  let a1 ←
+    core.fmt.Arguments.new
+      (Array.make 29#usize [
+        26#u8, 83#u8, 110#u8, 97#u8, 112#u8, 112#u8, 121#u8, 32#u8, 104#u8,
+        101#u8, 97#u8, 100#u8, 101#u8, 114#u8, 32#u8, 117#u8, 110#u8, 114#u8,
+        101#u8, 97#u8, 100#u8, 97#u8, 98#u8, 108#u8, 101#u8, 58#u8, 32#u8,
+        192#u8, 0#u8
+        ]) (Array.make 1#usize [ a ])
+  let s ← alloc.fmt.format a1
+  let s1 ← core.hint.must_use s
+  ferrosa_common.error.Error.InvalidData s1
+
+/-- Trait implementation: [ferrosa_sstable::compression::decompress_snappy_into::{impl core::ops::function::FnOnce<(snap::error::Error,), ferrosa_common::error::Error> for ferrosa_sstable::compression::decompress_snappy_into::{closure}}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 421:17-421:81 -/
+@[reducible]
+def
+  compression.decompress_snappy_into.closure.Insts.CoreOpsFunctionFnOnceTupleErrorError
+  : core.ops.function.FnOnce compression.decompress_snappy_into.closure
+  snap.error.Error ferrosa_common.error.Error := {
+  call_once :=
+    compression.decompress_snappy_into.closure.Insts.CoreOpsFunctionFnOnceTupleErrorError.call_once
+}
+
+/-- [ferrosa_sstable::compression::decompress_snappy_into]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 419:0-431:1 -/
+def compression.decompress_snappy_into
+  (data : Slice Std.U8) (dst : Slice Std.U8) :
+  Result ((core.result.Result Std.Usize ferrosa_common.error.Error) × (Slice
+    Std.U8))
+  := do
+  let r ← snap.decompress.decompress_len data
+  let r1 ←
+    core.result.Result.map_err
+      compression.decompress_snappy_into.closure.Insts.CoreOpsFunctionFnOnceTupleErrorError
+      r ()
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r1
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let i := Slice.len dst
+    if val > i
+    then
+      let i1 := Slice.len dst
+      let a ← core.fmt.rt.Argument.new_display Usize.Insts.CoreFmtDisplay val
+      let a1 ← core.fmt.rt.Argument.new_display Usize.Insts.CoreFmtDisplay i1
+      let a2 ←
+        core.fmt.Arguments.new
+          (Array.make 53#usize [
+            22#u8, 83#u8, 110#u8, 97#u8, 112#u8, 112#u8, 121#u8, 32#u8, 98#u8,
+            108#u8, 111#u8, 99#u8, 107#u8, 32#u8, 100#u8, 101#u8, 99#u8,
+            108#u8, 97#u8, 114#u8, 101#u8, 115#u8, 32#u8, 192#u8, 26#u8, 32#u8,
+            98#u8, 121#u8, 116#u8, 101#u8, 115#u8, 44#u8, 32#u8, 100#u8,
+            101#u8, 115#u8, 116#u8, 105#u8, 110#u8, 97#u8, 116#u8, 105#u8,
+            111#u8, 110#u8, 32#u8, 104#u8, 111#u8, 108#u8, 100#u8, 115#u8,
+            32#u8, 192#u8, 0#u8
+            ]) (Array.make 2#usize [ a, a1 ])
+      let s ← alloc.fmt.format a2
+      let s1 ← core.hint.must_use s
+      let e ← ferrosa_common.error.Error.InvalidData s1
+      ok (core.result.Result.Err e, dst)
+    else
+      let d ← snap.decompress.Decoder.new
+      let (s, index_mut_back) ←
+        core.slice.index.Slice.index_mut
+          (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8) dst
+          { «end» := val }
+      let (r2, _, s1) ← snap.decompress.Decoder.decompress d data s
+      let r3 ←
+        core.result.Result.map_err
+          compression.decompress_snappy_into.closure_1.Insts.CoreOpsFunctionFnOnceTupleErrorError
+          r2 ()
+      let dst1 := index_mut_back s1
+      ok (r3, dst1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r2 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Std.Usize (core.convert.FromSame ferrosa_common.error.Error) residual
+    ok (r2, dst)
+
+/-- [ferrosa_sstable::compression::decompress_deflate_into::{closure#1}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 448:17-448:87 -/
+@[reducible]
+def compression.decompress_deflate_into.closure_1 := Unit
+
+/-- [ferrosa_sstable::compression::decompress_deflate_into::{impl core::ops::function::FnOnce<(core::num::error::TryFromIntError,), ferrosa_common::error::Error> for ferrosa_sstable::compression::decompress_deflate_into::{closure#1}}::call_once]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 448:17-448:87 -/
+def
+  compression.decompress_deflate_into.closure_1.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError.call_once
+  (c : compression.decompress_deflate_into.closure_1)
+  (tupled_args : core.num.error.TryFromIntError) :
+  Result ferrosa_common.error.Error
+  := do
+  let s ←
+    core.convert.IntoFrom.into
+      alloc.string.String.Insts.CoreConvertFromShared0Str (toStr
+      "Deflate output length overflows usize")
+  ferrosa_common.error.Error.InvalidData s
+
+/-- Trait implementation: [ferrosa_sstable::compression::decompress_deflate_into::{impl core::ops::function::FnOnce<(core::num::error::TryFromIntError,), ferrosa_common::error::Error> for ferrosa_sstable::compression::decompress_deflate_into::{closure#1}}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 448:17-448:87 -/
+@[reducible]
+def
+  compression.decompress_deflate_into.closure_1.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError
+  : core.ops.function.FnOnce compression.decompress_deflate_into.closure_1
+  core.num.error.TryFromIntError ferrosa_common.error.Error := {
+  call_once :=
+    compression.decompress_deflate_into.closure_1.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError.call_once
+}
+
+/-- [ferrosa_sstable::compression::decompress_deflate_into::{closure}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 440:17-440:85 -/
+@[reducible]
+def compression.decompress_deflate_into.closure := Unit
+
+/-- [ferrosa_sstable::compression::decompress_deflate_into::{impl core::ops::function::FnOnce<(flate2::mem::DecompressError,), ferrosa_common::error::Error> for ferrosa_sstable::compression::decompress_deflate_into::{closure}}::call_once]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 440:17-440:85 -/
+def
+  compression.decompress_deflate_into.closure.Insts.CoreOpsFunctionFnOnceTupleDecompressErrorError.call_once
+  (c : compression.decompress_deflate_into.closure)
+  (tupled_args : flate2.mem.DecompressError) :
+  Result ferrosa_common.error.Error
+  := do
+  let a ←
+    core.fmt.rt.Argument.new_display
+      flate2.mem.DecompressError.Insts.CoreFmtDisplay tupled_args
+  let a1 ←
+    core.fmt.Arguments.new
+      (Array.make 33#usize [
+        30#u8, 68#u8, 101#u8, 102#u8, 108#u8, 97#u8, 116#u8, 101#u8, 32#u8,
+        100#u8, 101#u8, 99#u8, 111#u8, 109#u8, 112#u8, 114#u8, 101#u8, 115#u8,
+        115#u8, 105#u8, 111#u8, 110#u8, 32#u8, 102#u8, 97#u8, 105#u8, 108#u8,
+        101#u8, 100#u8, 58#u8, 32#u8, 192#u8, 0#u8
+        ]) (Array.make 1#usize [ a ])
+  let s ← alloc.fmt.format a1
+  let s1 ← core.hint.must_use s
+  ferrosa_common.error.Error.InvalidData s1
+
+/-- Trait implementation: [ferrosa_sstable::compression::decompress_deflate_into::{impl core::ops::function::FnOnce<(flate2::mem::DecompressError,), ferrosa_common::error::Error> for ferrosa_sstable::compression::decompress_deflate_into::{closure}}]
+    Source: 'ferrosa-sstable/src/compression.rs', lines 440:17-440:85 -/
+@[reducible]
+def
+  compression.decompress_deflate_into.closure.Insts.CoreOpsFunctionFnOnceTupleDecompressErrorError
+  : core.ops.function.FnOnce compression.decompress_deflate_into.closure
+  flate2.mem.DecompressError ferrosa_common.error.Error := {
+  call_once :=
+    compression.decompress_deflate_into.closure.Insts.CoreOpsFunctionFnOnceTupleDecompressErrorError.call_once
+}
+
+/-- [ferrosa_sstable::compression::decompress_deflate_into]:
+    Source: 'ferrosa-sstable/src/compression.rs', lines 436:0-449:1 -/
+def compression.decompress_deflate_into
+  (data : Slice Std.U8) (dst : Slice Std.U8) :
+  Result ((core.result.Result Std.Usize ferrosa_common.error.Error) × (Slice
+    Std.U8))
+  := do
+  let inflater ← flate2.mem.Decompress.new true
+  let (r, inflater1, dst1) ←
+    flate2.mem.Decompress.decompress inflater data dst
+      flate2.mem.FlushDecompress.Finish
+  let r1 ←
+    core.result.Result.map_err
+      compression.decompress_deflate_into.closure.Insts.CoreOpsFunctionFnOnceTupleDecompressErrorError
+      r ()
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r1
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let b ←
+      core.cmp.PartialEq.ne.trait_default
+        flate2.mem.Status.Insts.CoreCmpPartialEqStatus val
+        flate2.mem.Status.StreamEnd
+    if b
+    then
+      let i := Slice.len dst1
+      let a ← core.fmt.rt.Argument.new_display Usize.Insts.CoreFmtDisplay i
+      let a1 ←
+        core.fmt.rt.Argument.new_debug flate2.mem.Status.Insts.CoreFmtDebug val
+      let a2 ←
+        core.fmt.Arguments.new
+          (Array.make 49#usize [
+            34#u8, 68#u8, 101#u8, 102#u8, 108#u8, 97#u8, 116#u8, 101#u8, 32#u8,
+            115#u8, 116#u8, 114#u8, 101#u8, 97#u8, 109#u8, 32#u8, 100#u8,
+            105#u8, 100#u8, 32#u8, 110#u8, 111#u8, 116#u8, 32#u8, 101#u8,
+            110#u8, 100#u8, 32#u8, 119#u8, 105#u8, 116#u8, 104#u8, 105#u8,
+            110#u8, 32#u8, 192#u8, 8#u8, 32#u8, 98#u8, 121#u8, 116#u8, 101#u8,
+            115#u8, 32#u8, 40#u8, 192#u8, 1#u8, 41#u8, 0#u8
+            ]) (Array.make 2#usize [ a, a1 ])
+      let s ← alloc.fmt.format a2
+      let s1 ← core.hint.must_use s
+      let e ← ferrosa_common.error.Error.InvalidData s1
+      ok (core.result.Result.Err e, dst1)
+    else
+      let i ← flate2.mem.Decompress.total_out inflater1
+      let r2 ← Usize.Insts.CoreConvertTryFromU64TryFromIntError.try_from i
+      let r3 ←
+        core.result.Result.map_err
+          compression.decompress_deflate_into.closure_1.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError
+          r2 ()
+      ok (r3, dst1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r2 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Std.Usize (core.convert.FromSame ferrosa_common.error.Error) residual
+    ok (r2, dst1)
+
 /-- [ferrosa_sstable::compression::CompressionInfo]
-    Source: 'ferrosa-sstable/src/compression.rs', lines 346:0-357:1
+    Source: 'ferrosa-sstable/src/compression.rs', lines 453:0-464:1
     Visibility: public -/
 structure compression.CompressionInfo where
   compression : compression.Compression
@@ -522,12 +1613,12 @@ structure compression.CompressionInfo where
   chunk_offsets : alloc.vec.Vec Std.U64
 
 /-- [ferrosa_sstable::compression::take_bytes::{closure#1}]
-    Source: 'ferrosa-sstable/src/compression.rs', lines 498:20-498:73 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 622:20-622:73 -/
 @[reducible]
 def compression.take_bytes.closure_1 := Str
 
 /-- [ferrosa_sstable::compression::take_bytes::{impl core::ops::function::FnOnce<(), ferrosa_common::error::Error> for ferrosa_sstable::compression::take_bytes::{closure#1}<'_0, '_1>}::call_once]:
-    Source: 'ferrosa-sstable/src/compression.rs', lines 498:20-498:73 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 622:20-622:73 -/
 def
   compression.take_bytes.closure_1.Insts.CoreOpsFunctionFnOnceTupleError.call_once
   (c : compression.take_bytes.closure_1) (_ : Unit) :
@@ -547,7 +1638,7 @@ def
   ferrosa_common.error.Error.InvalidFormat s1
 
 /-- Trait implementation: [ferrosa_sstable::compression::take_bytes::{impl core::ops::function::FnOnce<(), ferrosa_common::error::Error> for ferrosa_sstable::compression::take_bytes::{closure#1}<'_0, '_1>}]
-    Source: 'ferrosa-sstable/src/compression.rs', lines 498:20-498:73 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 622:20-622:73 -/
 @[reducible]
 def compression.take_bytes.closure_1.Insts.CoreOpsFunctionFnOnceTupleError :
   core.ops.function.FnOnce compression.take_bytes.closure_1 Unit
@@ -557,12 +1648,12 @@ def compression.take_bytes.closure_1.Insts.CoreOpsFunctionFnOnceTupleError :
 }
 
 /-- [ferrosa_sstable::compression::take_bytes::{closure}]
-    Source: 'ferrosa-sstable/src/compression.rs', lines 495:20-495:85 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 619:20-619:85 -/
 @[reducible]
 def compression.take_bytes.closure := Str
 
 /-- [ferrosa_sstable::compression::take_bytes::{impl core::ops::function::FnOnce<(), ferrosa_common::error::Error> for ferrosa_sstable::compression::take_bytes::{closure}<'_0, '_1>}::call_once]:
-    Source: 'ferrosa-sstable/src/compression.rs', lines 495:20-495:85 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 619:20-619:85 -/
 def
   compression.take_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleError.call_once
   (c : compression.take_bytes.closure) (_ : Unit) :
@@ -583,7 +1674,7 @@ def
   ferrosa_common.error.Error.InvalidFormat s1
 
 /-- Trait implementation: [ferrosa_sstable::compression::take_bytes::{impl core::ops::function::FnOnce<(), ferrosa_common::error::Error> for ferrosa_sstable::compression::take_bytes::{closure}<'_0, '_1>}]
-    Source: 'ferrosa-sstable/src/compression.rs', lines 495:20-495:85 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 619:20-619:85 -/
 @[reducible]
 def compression.take_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleError :
   core.ops.function.FnOnce compression.take_bytes.closure Unit
@@ -593,7 +1684,7 @@ def compression.take_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleError :
 }
 
 /-- [ferrosa_sstable::compression::take_bytes]:
-    Source: 'ferrosa-sstable/src/compression.rs', lines 492:0-501:1 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 616:0-625:1 -/
 def compression.take_bytes
   (data : Slice Std.U8) (pos : Std.Usize) (len : Std.Usize) (field : Str) :
   Result ((core.result.Result (Slice Std.U8) ferrosa_common.error.Error) ×
@@ -632,12 +1723,12 @@ def compression.take_bytes
     ok (r1, pos)
 
 /-- [ferrosa_sstable::compression::take_array::{closure}]
-    Source: 'ferrosa-sstable/src/compression.rs', lines 506:17-506:71 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 630:17-630:71 -/
 @[reducible]
 def compression.take_array.closure (N : Std.Usize) := Str
 
 /-- [ferrosa_sstable::compression::take_array::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), ferrosa_common::error::Error> for ferrosa_sstable::compression::take_array::{closure}<'_0, '_1, N>}::call_once]:
-    Source: 'ferrosa-sstable/src/compression.rs', lines 506:17-506:71 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 630:17-630:71 -/
 def
   compression.take_array.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError.call_once
   {N : Std.Usize} (c : compression.take_array.closure N)
@@ -658,7 +1749,7 @@ def
   ferrosa_common.error.Error.InvalidFormat s1
 
 /-- Trait implementation: [ferrosa_sstable::compression::take_array::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), ferrosa_common::error::Error> for ferrosa_sstable::compression::take_array::{closure}<'_0, '_1, N>}]
-    Source: 'ferrosa-sstable/src/compression.rs', lines 506:17-506:71 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 630:17-630:71 -/
 @[reducible]
 def
   compression.take_array.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError
@@ -669,7 +1760,7 @@ def
 }
 
 /-- [ferrosa_sstable::compression::take_array]:
-    Source: 'ferrosa-sstable/src/compression.rs', lines 503:0-507:1 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 627:0-631:1 -/
 def compression.take_array
   (N : Std.Usize) (data : Slice Std.U8) (pos : Std.Usize) (field : Str) :
   Result ((core.result.Result (Array Std.U8 N) ferrosa_common.error.Error) ×
@@ -694,7 +1785,7 @@ def compression.take_array
     ok (r1, pos1)
 
 /-- [ferrosa_sstable::compression::write_compression_info_header]:
-    Source: 'ferrosa-sstable/src/compression.rs', lines 520:0-536:1 -/
+    Source: 'ferrosa-sstable/src/compression.rs', lines 644:0-660:1 -/
 def compression.write_compression_info_header
   (compressor_name : Str) (chunk_length : Std.Usize)
   (max_compressed_size : Std.Usize) (data_length : Std.U64)

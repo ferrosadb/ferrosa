@@ -39,6 +39,7 @@ mod lock;
 pub mod messages;
 mod mvcc;
 pub mod notify;
+mod numeric_wire;
 mod pg_array;
 mod pg_constraint;
 mod pg_default;

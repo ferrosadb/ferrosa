@@ -81,19 +81,52 @@ log "starting the 3-node production overlay (${compose[*]})"
 
 # ── readiness over HTTPS ───────────────────────────────────────────────────
 # node:host-port pairs (docker-compose.yml publishes 9090/9091/9092).
+#
+# `/readyz` distinguishes WHY a node is not ready: a `503` carries
+# `waiting_for: "raft_leader"` while formation is still electing, and only a
+# genuinely broken node reports `consensus_runtime`, `background_tasks`,
+# `waiting_for: "listeners"` or unreadable commit-log mutations. The loop must
+# keep that distinction. `curl -sf` alone throws it away: it fails on any
+# non-2xx and prints nothing, so a cluster that is still legitimately electing
+# looks exactly like one whose consensus runtime died, and both surface only as
+# "did not report ready within N seconds". On a loaded runner that turns a
+# correct fail-loud formation report into a red job for an unrelated PR.
+#
+# So: wait out `raft_leader` (progress is still possible), and fail at once,
+# naming the reason, for anything else. A node that already said what is broken
+# must not be waited on for the whole budget.
 deadline=$((SECONDS + ready_secs))
 for pair in node1:9090 node2:9091 node3:9092; do
     node="${pair%%:*}"
     port="${pair##*:}"
-    until curl -sf --max-time 5 --cacert .compose-tls/ca.crt \
-        "https://127.0.0.1:${port}/readyz" >/dev/null; do
+    while true; do
+        body="$(curl -s --max-time 5 --cacert .compose-tls/ca.crt \
+            -w '\n%{http_code}' "https://127.0.0.1:${port}/readyz" 2>/dev/null || true)"
+        status="${body##*$'\n'}"
+        payload="${body%$'\n'*}"
+        if [[ "$status" == "200" ]]; then
+            break
+        fi
         state="$("$runtime" inspect -f '{{.State.Status}}' "${project}-${node}-1" 2>/dev/null || echo missing)"
         if [[ "$state" == "exited" || "$state" == "missing" ]]; then
             log "ERROR: $node is $state before becoming ready"
             exit 1
         fi
+        # Anything the node names that is NOT "still electing" is a fault it will
+        # not recover from by waiting: report it now, with its own words.
+        waiting_for="$(printf '%s' "$payload" | sed -n 's/.*"waiting_for":[[:space:]]*"\([^"]*\)".*/\1/p')"
+        if [[ -n "$waiting_for" && "$waiting_for" != "raft_leader" ]]; then
+            log "ERROR: $node reported not ready: waiting_for=${waiting_for} (HTTP ${status})"
+            log "       $payload"
+            exit 1
+        fi
         if ((SECONDS >= deadline)); then
-            log "ERROR: $node did not report ready over HTTPS within ${ready_secs}s"
+            if [[ "$waiting_for" == "raft_leader" ]]; then
+                log "ERROR: $node was still forming (waiting_for=raft_leader) after ${ready_secs}s;"
+                log "       formation did not complete within the readiness budget on this runner"
+            else
+                log "ERROR: $node did not report ready over HTTPS within ${ready_secs}s (last HTTP ${status:-none})"
+            fi
             exit 1
         fi
         sleep 3

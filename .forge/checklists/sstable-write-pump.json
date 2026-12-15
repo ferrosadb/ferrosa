@@ -1,0 +1,921 @@
+{
+  "name": "sstable-write-pump",
+  "created": "2026-09-26T00:00:00Z",
+  "updated": "2026-09-27T01:35:39.051884Z",
+  "source_skill": "compile-project",
+  "schema_version": 3,
+  "source_plan": "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md",
+  "parallel_policy": "worktree_required",
+  "batch_verification": [
+    {
+      "batch": 1,
+      "command": "frg run --tee -- cargo test -p ferrosa-sstable && frg run --tee -- cargo test -p ferrosa-storage && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings"
+    },
+    {
+      "batch": 2,
+      "command": "frg run --tee -- cargo test -p ferrosa-sstable && frg run --tee -- cargo test -p ferrosa-storage && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings"
+    },
+    {
+      "batch": 3,
+      "command": "frg run --tee -- cargo test -p ferrosa-sstable && frg run --tee -- cargo test -p ferrosa-storage && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings"
+    },
+    {
+      "batch": 4,
+      "command": "frg run --tee -- cargo fmt --check && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo test --workspace"
+    },
+    {
+      "batch": 5,
+      "command": "frg run --tee -- cargo fmt --check && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo test --workspace"
+    },
+    {
+      "batch": 6,
+      "command": "frg run --tee -- cargo fmt --check && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo test --workspace"
+    },
+    {
+      "batch": 7,
+      "command": "frg run --tee -- cargo fmt --check && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo test --workspace"
+    }
+  ],
+  "items": [
+    {
+      "id": "T-001",
+      "title": "Compaction promote — fsync table dir before any input unlink",
+      "status": "completed",
+      "completed_at": "2026-09-26T18:39:55.315844Z",
+      "notes": "COST: 258267 tokens, 128 tool calls, ~33 min (Sonnet worker)",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage promote_dir_fsync_",
+        "frg run --tee -- cargo test -p ferrosa-storage compaction"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-001-compaction-promote-fsync-table-dir-before-any-input-unlink"
+      ],
+      "goalRef": "G-no-silent-loss",
+      "goalSummary": "No acknowledged write is lost or served wrong by SSTable publication",
+      "itemContribution": "Close F20: rename durable before inputs unlinked",
+      "basePriority": 95,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-010",
+      "title": "Flush publication — verify on .tmp, quarantine on failure, sweep stale .tmp",
+      "status": "completed",
+      "completed_at": "2026-09-26T20:36:49.702940Z",
+      "notes": "COST: 398319 tokens, 185 tool calls, ~125 min (Sonnet worker)",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage publication_verify_",
+        "frg run --tee -- cargo test -p ferrosa-storage flush"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-010-flush-publication-verify-on-tmp-quarantine-on-failure-sweep-stale-tmp"
+      ],
+      "goalRef": "G-no-silent-loss",
+      "goalSummary": "No acknowledged write is lost or served wrong by SSTable publication",
+      "itemContribution": "Close F13: refused flush never under live names",
+      "basePriority": 90,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-011",
+      "title": "SSTable source checksums — Digest.crc32 and CRC.db, verified on read",
+      "status": "completed",
+      "completed_at": "2026-09-26T20:27:21.454200Z",
+      "notes": "COST: 588418 tokens, 462 tool calls, ~113 min (Sonnet worker)",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable checksum_",
+        "frg run --tee -- cargo test -p ferrosa-sstable",
+        "frg run --tee -- cargo test -p ferrosa-storage flush"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-011-sstable-source-checksums-digest-crc32-and-crc-db-verified-on-read"
+      ],
+      "goalRef": "G-no-silent-loss",
+      "goalSummary": "No acknowledged write is lost or served wrong by SSTable publication",
+      "itemContribution": "Close F14: uncompressed Data.db checksummed",
+      "basePriority": 88,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-020",
+      "title": "Compaction cancel harness — CancelPoint hook, crash twin, oracle, invariant checker",
+      "status": "in_progress",
+      "notes": "Orchestrator re-verified after rebase onto fresh main (7966e5a3; resolved executor.rs vs #449 purge refactor): harness 3, crash_sweep 16 default / 26 known-open-window, compaction 163, clippy+fmt clean. Ready to merge after T-091.",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage cancel_harness_",
+        "frg run --tee -- cargo test -p ferrosa-storage cancel_crash_sweep_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-020-compaction-cancel-harness-cancelpoint-hook-crash-twin-oracle-invariant-checker"
+      ],
+      "goalRef": "G-cancel-safe-compaction",
+      "goalSummary": "Compaction can be cancelled or crash at any step without corrupt or missing data",
+      "itemContribution": "Test harness for invariants I1-I6",
+      "basePriority": 85,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-030",
+      "title": "Pump primitives — aligned buffers, BoundedRing, PumpConfig",
+      "status": "completed",
+      "completed_at": "2026-09-26T18:28:36.782146Z",
+      "notes": "COST: 240616 tokens, 86 tool calls, ~19 min (Sonnet worker)",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable pump_primitives_",
+        "frg run --tee -- cargo test -p ferrosa-sstable direct"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-030-pump-primitives-aligned-buffers-boundedring-pumpconfig"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Aligned, non-growing building blocks",
+      "basePriority": 80,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-031",
+      "title": "DIO alignment probe (STATX_DIOALIGN)",
+      "status": "in_progress",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable dio_align_",
+        "frg run --tee -- cargo check -p ferrosa-sstable --target x86_64-unknown-linux-musl"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-031-dio-alignment-probe-statx-dioalign"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Per-file block size, floor 4096",
+      "basePriority": 70,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-035",
+      "title": "Writer test oracle — frozen legacy writer and golden corpus",
+      "status": "completed",
+      "completed_at": "2026-09-26T20:03:24.166779Z",
+      "notes": "COST: 381856 tokens, 140 tool calls, ~87 min (Sonnet worker)",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable oracle_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-035-writer-test-oracle-frozen-legacy-writer-and-golden-corpus"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Byte-identity oracle before writer changes (F4)",
+      "basePriority": 85,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-036",
+      "title": "Compression::compress_into for every codec",
+      "status": "in_progress",
+      "notes": "COST: 338,140 tokens, 160 tool calls, 72 min (Sonnet). Done f4a227c9: compress_into_ 10, compression 18, oracle 4, sstable 384; clippy clean. Zstd byte-identical via reused zstd_safe CCtx; LZ4 one alloc/call (lz4_flex limitation) -> board task filed, resolve in T-038. Branched from fresh integration 839131ae: merge after T-091 gate.",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable compress_into_",
+        "frg run --tee -- cargo test -p ferrosa-sstable compression"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-036-compression-compress-into-for-every-codec"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Pre-allocated compression output",
+      "basePriority": 70,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-080",
+      "title": "Flush encode outside tables.read()",
+      "status": "pending",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage flush_lock_",
+        "frg run --tee -- cargo test -p ferrosa-storage flush"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-080-flush-encode-outside-tables-read"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "A hung device stalls one table, not the node (F16)",
+      "basePriority": 40,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-012",
+      "title": "Digest verification on published bytes, unconditional in flush and compaction",
+      "status": "in_progress",
+      "notes": "COST: 401,465 tokens, 265 tool calls, 105 min (Sonnet). Done 8c808e75: digest_verify_ 6, publication_verify_ 3, checksum_ 22, clippy clean; ferrosa-ctl digest_verify_ tests NOT yet run (orchestrator to run at merge).",
+      "depends_on": [
+        "T-010",
+        "T-011"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage digest_verify_",
+        "frg run --tee -- cargo test -p ferrosa-storage publication_verify_",
+        "frg run --tee -- cargo test -p ferrosa-storage compaction"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-012-digest-verification-on-published-bytes-unconditional-in-flush-and-compaction"
+      ],
+      "goalRef": "G-no-silent-loss",
+      "goalSummary": "No acknowledged write is lost or served wrong by SSTable publication",
+      "itemContribution": "Close F15; detect content faults before source release",
+      "basePriority": 88,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-021",
+      "title": "CompactionCancel token, check points, shutdown sets tokens before join",
+      "status": "in_progress",
+      "notes": "COST: 493,594 tokens, 219 tool calls, 88 min (Sonnet). Done bfc158ad: CancelToken in ferrosa-common, checks through BeforePromote, crossbeam executor queues + select!, shutdown cancels before join; cancel_token_ 11, harness 3, sweep 16, common 8, clippy clean. FMEA ST-33.",
+      "depends_on": [
+        "T-020"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage cancel_token_",
+        "frg run --tee -- cargo test -p ferrosa-storage cancel_harness_",
+        "frg run --tee -- cargo test -p ferrosa-storage compaction"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-021-compactioncancel-token-check-points-shutdown-sets-tokens-before-join"
+      ],
+      "goalRef": "G-cancel-safe-compaction",
+      "goalSummary": "Compaction can be cancelled or crash at any step without corrupt or missing data",
+      "itemContribution": "Cancellable compaction within a latency bound",
+      "basePriority": 92,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-032",
+      "title": "SegmentSink seam, test sinks, depth-0 AlignedPump replacing DirectWriter internals",
+      "status": "in_progress",
+      "notes": "COST: 388,126 tokens, 134 tool calls, 45 min (Sonnet). Done: SegmentSink/FileSink/AlignedPump depth-0 + Recording/Faulty/Gate sinks; DirectWriter wraps pump; pump_sync_ 12, direct 32, oracle 4, sstable 396; clippy clean both feature sets. API pub(crate) until T-033/T-038. Based on sp/T-031 (fresh).",
+      "depends_on": [
+        "T-030",
+        "T-031"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable pump_sync_",
+        "frg run --tee -- cargo test -p ferrosa-sstable direct"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-032-segmentsink-seam-test-sinks-depth-0-alignedpump-replacing-directwriter-internals"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Synchronous aligned pump with fault seams",
+      "basePriority": 78,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-037",
+      "title": "Row encoding — generic RowSink, size-then-write, no per-row allocation",
+      "status": "in_progress",
+      "notes": "COST: 510,082 tokens, 240 tool calls, 125 min (Sonnet). Done: zero allocs per add_row; complex cells NOT path-ordered for fresh rows (row-bridge collection.rs:145) -> reusable sort scratch; top_level_args made allocation-free. row_encode_ 3, oracle 4, writer 36, sstable 355, clippy clean. Trie/bloom per-partition allocation remains (T-081).",
+      "depends_on": [
+        "T-035"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable row_encode_",
+        "frg run --tee -- cargo test -p ferrosa-sstable oracle_",
+        "frg run --tee -- cargo test -p ferrosa-sstable writer"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-037-row-encoding-generic-rowsink-size-then-write-no-per-row-allocation"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Remove the row_body Vec without a new buffer",
+      "basePriority": 75,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-022",
+      "title": "Replacement record, commit protocol, rollback under the record",
+      "status": "in_progress",
+      "notes": "Fix round (343,113 tokens, 164 calls, 57 min): gen reserved before intent write (advance_gen_past), single record write, closes t_cb6fa288; all crash windows flipped closed (AfterPromote, SidecarBuild, BeforeSwap, AfterSwap, RetireInput(0)); known-open-window feature deleted; sweep 26/26, reconcile 5, commit 4, compaction 191, clippy --all-features clean. At merge: fold beb2c3cf (evict signature fix) into T-023.",
+      "depends_on": [
+        "T-001"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage compaction_commit_",
+        "frg run --tee -- cargo test -p ferrosa-storage cancel_",
+        "frg run --tee -- cargo test -p ferrosa-storage compaction"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-022-replacement-record-commit-protocol-rollback-under-the-record"
+      ],
+      "goalRef": "G-cancel-safe-compaction",
+      "goalSummary": "Compaction can be cancelled or crash at any step without corrupt or missing data",
+      "itemContribution": "One durable commit point; no orphan outputs (F21)",
+      "basePriority": 98,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-028",
+      "title": "Compaction retry backoff and pause after three digest failures",
+      "status": "pending",
+      "depends_on": [
+        "T-012",
+        "T-021"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage compaction_backoff_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-028-compaction-retry-backoff-and-pause-after-three-digest-failures"
+      ],
+      "goalRef": "G-no-silent-loss",
+      "goalSummary": "No acknowledged write is lost or served wrong by SSTable publication",
+      "itemContribution": "Repeated digest failures pause instead of looping",
+      "basePriority": 60,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-033",
+      "title": "Flusher over ownership channels, error channel, watchdog, AbortHandle, metrics",
+      "status": "in_progress",
+      "notes": "At merge after T-021: swap pump.rs AbortSignal/NeverAbort shim for ferrosa_common::CancelToken.",
+      "depends_on": [
+        "T-032"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable pump_async_",
+        "frg run --tee -- cargo test -p ferrosa-sstable pump_sync_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-033-flusher-over-ownership-channels-error-channel-watchdog-aborthandle-metrics"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Overlap I/O with compute; never hang (F6, F17)",
+      "basePriority": 78,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-023",
+      "title": "Startup reconciliation from replacement records; .promote-* sweep",
+      "status": "pending",
+      "notes": "From T-020: add a per-component hook inside promote_compaction_output so window B (.promote-* mid-rename debris) is exercised by the crash sweep.",
+      "depends_on": [
+        "T-022"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage compaction_reconcile_",
+        "frg run --tee -- cargo test -p ferrosa-storage cancel_crash_sweep_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-023-startup-reconciliation-from-replacement-records-promote-sweep"
+      ],
+      "goalRef": "G-cancel-safe-compaction",
+      "goalSummary": "Compaction can be cancelled or crash at any step without corrupt or missing data",
+      "itemContribution": "Exactly one of inputs/output after restart (F24)",
+      "basePriority": 97,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-024",
+      "title": "Atomic, loud input retirement including sidecars",
+      "status": "pending",
+      "notes": "Scope reduced by T-023: reconciliation retires the full input list, closing window E at per-generation granularity. Remaining T-024 scope: per-component atomicity within one generation (rename to .retired-<gen>/, fsync) + sidecar retirement.",
+      "depends_on": [
+        "T-022"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage compaction_retire_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-024-atomic-loud-input-retirement-including-sidecars"
+      ],
+      "goalRef": "G-cancel-safe-compaction",
+      "goalSummary": "Compaction can be cancelled or crash at any step without corrupt or missing data",
+      "itemContribution": "No half-deleted generations or leaked sidecars (F22)",
+      "basePriority": 70,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-034",
+      "title": "Pump concurrency proof — loom model and stress",
+      "status": "in_progress",
+      "notes": "COST: 548,543 tokens, 315 tool calls, 119 min (Sonnet). Done: loom model (feature-gated), full 11x4 fault matrix, 10k schedules in release, 64-pump stress, after() removed. FINDING: crossbeam park allocates ~1/park; strict test asserts <=2/park; FMEA ST-16 partially resolved.",
+      "depends_on": [
+        "T-033"
+      ],
+      "batch": 4,
+      "verification": [
+        "RUSTFLAGS=\"--cfg loom\" frg run --tee -- cargo test -p ferrosa-sstable --release pump_loom_",
+        "frg run --tee -- cargo test -p ferrosa-sstable --release pump_stress_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-034-pump-concurrency-proof-loom-model-and-stress"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Prove no deadlock or lost segment",
+      "basePriority": 65,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-038",
+      "title": "DataSink + ChunkCompressor + streamed CompressionInfo; remove Data.raw",
+      "status": "in_progress",
+      "notes": "LZ4: lz4_flex compress_into allocates per call (T-036). Pick a table-reusing LZ4 path here, byte-identical to the golden corpus.",
+      "depends_on": [
+        "T-011",
+        "T-033",
+        "T-035",
+        "T-036",
+        "T-037"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable data_sink_",
+        "frg run --tee -- cargo test -p ferrosa-sstable oracle_",
+        "frg run --tee -- cargo test -p ferrosa-sstable"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-038-datasink-chunkcompressor-streamed-compressioninfo-remove-data-raw"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Uncompressed via direct pump; single-pass compressed path",
+      "basePriority": 85,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-025",
+      "title": "Cancel sources — DROP/TRUNCATE, disk reserve, operator stop",
+      "status": "pending",
+      "notes": "From T-021: replace the executor's result-queue-full sleep(10ms) retry loop with a blocking crossbeam send/select on shutdown+cancel (D7: no sleep polling); also wire TableDropped/Truncated/Operator/DiskReserve reasons (only Shutdown has a caller).",
+      "depends_on": [
+        "T-021",
+        "T-023"
+      ],
+      "batch": 5,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage cancel_source_",
+        "frg run --tee -- cargo test -p ferrosa-ctl compaction"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-025-cancel-sources-drop-truncate-disk-reserve-operator-stop"
+      ],
+      "goalRef": "G-cancel-safe-compaction",
+      "goalSummary": "Compaction can be cancelled or crash at any step without corrupt or missing data",
+      "itemContribution": "Every cancel source is safe",
+      "basePriority": 60,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-026",
+      "title": "S3 steps driven by the replacement record",
+      "status": "pending",
+      "notes": "From T-020: cover S3 + pinned legs of CS2 (mock object store), and fix the silent \"let _ = upload_mgr.submit(...).await\" in the engine.rs S3-delete enqueue loop.",
+      "depends_on": [
+        "T-023",
+        "T-024"
+      ],
+      "batch": 5,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage compaction_s3_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-026-s3-steps-driven-by-the-replacement-record"
+      ],
+      "goalRef": "G-cancel-safe-compaction",
+      "goalSummary": "Compaction can be cancelled or crash at any step without corrupt or missing data",
+      "itemContribution": "S3 manifest converges (I6)",
+      "basePriority": 62,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-039",
+      "title": "Writer callers, stale Data.raw sweep",
+      "status": "pending",
+      "depends_on": [
+        "T-038"
+      ],
+      "batch": 5,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage writer_callers_",
+        "frg run --tee -- cargo test -p ferrosa-storage flush",
+        "frg run --tee -- cargo test -p ferrosa-storage compaction"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-039-writer-callers-stale-data-raw-sweep"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Flush and compaction use the streaming writer",
+      "basePriority": 75,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-040",
+      "title": "All components through a depth-0 pump",
+      "status": "pending",
+      "depends_on": [
+        "T-038"
+      ],
+      "batch": 5,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable component_pump_",
+        "frg run --tee -- cargo test -p ferrosa-sstable oracle_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-040-all-components-through-a-depth-0-pump"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Every component bypasses the page cache",
+      "basePriority": 70,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-042",
+      "title": "Fuzz targets and mutation testing on offset arithmetic",
+      "status": "pending",
+      "depends_on": [
+        "T-038"
+      ],
+      "batch": 5,
+      "verification": [
+        "frg run --tee -- cargo mutants -p ferrosa-sstable --file ferrosa-sstable/src/pump.rs"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-042-fuzz-targets-and-mutation-testing-on-offset-arithmetic"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Tests have teeth on offsets (F4)",
+      "basePriority": 55,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-027",
+      "title": "Stateful model test and purge readiness",
+      "status": "pending",
+      "depends_on": [
+        "T-012",
+        "T-025",
+        "T-026"
+      ],
+      "batch": 6,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage --release compaction_model_",
+        "frg run --tee -- cargo test -p ferrosa-storage purge_readiness_",
+        "frg run --tee -- cargo test -p ferrosa-storage cancel_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-027-stateful-model-test-and-purge-readiness"
+      ],
+      "goalRef": "G-cancel-safe-compaction",
+      "goalSummary": "Compaction can be cancelled or crash at any step without corrupt or missing data",
+      "itemContribution": "Model-checked cancel/crash safety; gate for purge",
+      "basePriority": 85,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-041",
+      "title": "Backpressure chain tests (L9) and end-to-end E1-E5",
+      "status": "pending",
+      "depends_on": [
+        "T-039",
+        "T-040"
+      ],
+      "batch": 6,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable backpressure_",
+        "frg run --tee -- cargo test -p ferrosa-storage backpressure_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-041-backpressure-chain-tests-l9-and-end-to-end-e1-e5"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Every streaming path blocks instead of growing",
+      "basePriority": 60,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-043",
+      "title": "Stream D docs and workspace gate",
+      "status": "pending",
+      "depends_on": [
+        "T-034",
+        "T-039",
+        "T-040",
+        "T-041",
+        "T-042",
+        "T-044",
+        "T-045"
+      ],
+      "batch": 7,
+      "verification": [
+        "frg run --tee -- cargo fmt --check",
+        "frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings",
+        "frg run --tee -- cargo test --workspace",
+        "frg run --tee -- cargo build --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-043-stream-d-docs-and-workspace-gate"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Stream D ready for PR",
+      "basePriority": 60,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-050",
+      "title": "ferrosa-ctl sstable verify / salvage",
+      "status": "pending",
+      "depends_on": [
+        "T-012"
+      ],
+      "batch": 8,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-ctl sstable_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-050-ferrosa-ctl-sstable-verify-salvage"
+      ],
+      "goalRef": "G-recovery",
+      "goalSummary": "Every critical failure mode has a recovery source",
+      "itemContribution": "Operator verify and salvage (ladder step 6)",
+      "basePriority": 50,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-060",
+      "title": "R2 local retired-input grace",
+      "status": "pending",
+      "depends_on": [
+        "T-024"
+      ],
+      "batch": 8,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage retired_grace_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-060-r2-local-retired-input-grace"
+      ],
+      "goalRef": "G-recovery",
+      "goalSummary": "Every critical failure mode has a recovery source",
+      "itemContribution": "Undo for single-node/no-S3 compaction damage",
+      "basePriority": 55,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-061",
+      "title": "R3 digest over S3 upload stream; grace follows R2",
+      "status": "pending",
+      "depends_on": [
+        "T-012",
+        "T-026"
+      ],
+      "batch": 8,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage upload_digest_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-061-r3-digest-over-s3-upload-stream-grace-follows-r2"
+      ],
+      "goalRef": "G-recovery",
+      "goalSummary": "Every critical failure mode has a recovery source",
+      "itemContribution": "S3 never holds a born-corrupt copy",
+      "basePriority": 55,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-062",
+      "title": "R5 scrub as a self_heal issue kind",
+      "status": "pending",
+      "depends_on": [
+        "T-012"
+      ],
+      "batch": 8,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage scrub_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-062-r5-scrub-as-a-self-heal-issue-kind"
+      ],
+      "goalRef": "G-recovery",
+      "goalSummary": "Every critical failure mode has a recovery source",
+      "itemContribution": "Latent corruption found while a good copy exists",
+      "basePriority": 50,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-064",
+      "title": "R6 write-stall fence",
+      "status": "pending",
+      "depends_on": [
+        "T-033"
+      ],
+      "batch": 8,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage stall_fence_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-064-r6-write-stall-fence"
+      ],
+      "goalRef": "G-recovery",
+      "goalSummary": "Every critical failure mode has a recovery source",
+      "itemContribution": "Clients route away from a stuck device",
+      "basePriority": 45,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-081",
+      "title": "Rows.db / trie / bloom within the no-growth rule",
+      "status": "pending",
+      "depends_on": [
+        "T-040"
+      ],
+      "batch": 8,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable writer_bounded_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-081-rows-db-trie-bloom-within-the-no-growth-rule"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Writer memory fixed at open for any size",
+      "basePriority": 40,
+      "effort": "large",
+      "critical": false
+    },
+    {
+      "id": "T-063",
+      "title": "Recovery ladder in self_heal",
+      "status": "pending",
+      "depends_on": [
+        "T-050",
+        "T-060",
+        "T-061",
+        "T-062"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage recovery_ladder_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-063-recovery-ladder-in-self-heal"
+      ],
+      "goalRef": "G-recovery",
+      "goalSummary": "Every critical failure mode has a recovery source",
+      "itemContribution": "Automatic recovery from R1-R5",
+      "basePriority": 55,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-070",
+      "title": "Linux live run: O_DIRECT, LazyFS, dm-error, dm-delay, strace, fincore, S5 sweep",
+      "status": "pending",
+      "notes": "T-001 added promote_dir_fsync_lazyfs_crash_loses_neither_copy behind live-infra-tests as a documented STUB that panics (LazyFS harness not built). T-070 must build the LazyFS harness and replace the stub before the live run can pass.",
+      "depends_on": [
+        "T-043",
+        "T-027",
+        "T-045"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test --workspace --features live-infra-tests"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-070-linux-live-run-o-direct-lazyfs-dm-error-dm-delay-strace-fincore-s5-sweep"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Evidence on real devices; pick defaults",
+      "basePriority": 50,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-044",
+      "title": "Graceful client backpressure — pressure signal, soft-zone async delay, typed Overloaded",
+      "status": "pending",
+      "depends_on": [
+        "T-033"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage write_admission_",
+        "frg run --tee -- cargo test -p ferrosa-cql overloaded",
+        "frg run --tee -- cargo test -p ferrosa-common error"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-044-graceful-client-backpressure-pressure-signal-soft-zone-async-delay-typed-overloaded"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Clients slow down smoothly before OVERLOADED (D8)",
+      "basePriority": 70,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-045",
+      "title": "End-to-end wiring — prove flush, compaction and CQL writes go through the pump",
+      "status": "pending",
+      "depends_on": [
+        "T-039",
+        "T-040"
+      ],
+      "batch": 6,
+      "verification": [
+        "frg run -- cargo test -p ferrosa-storage wiring_",
+        "frg run -- cargo test -p ferrosa wiring_"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#t-045-end-to-end-wiring-prove-flush-compaction-and-cql-writes-go-through-the-pump"
+      ],
+      "goalRef": "G-write-pump",
+      "goalSummary": "All SSTable output streams through an aligned, bounded, backpressured write pump",
+      "itemContribution": "Proves every component from flush, compaction and CQL INSERT is pump-written (W1-W6)",
+      "basePriority": 80,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-091",
+      "title": "Test robustness — deterministic compaction wait, store smoke test vs CRC.db, poison-tolerant fsync probe",
+      "status": "in_progress",
+      "notes": "COST: 198,560 tokens, 135 tool calls, 92 min (Sonnet). Done 9a226809: storage full gate 1356 passed/0 failed; under load 16/16; clippy+fmt clean.",
+      "depends_on": [
+        "T-011",
+        "T-001"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run -- cargo test -p ferrosa-storage"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/sstable-write-pump/compiled-project-plan.md#integration-owner-decision-2026-09-26-overrides-the-stream-table-below"
+      ],
+      "goalRef": "G-no-silent-loss",
+      "goalSummary": "No acknowledged write is lost or served wrong by SSTable publication",
+      "itemContribution": "Full ferrosa-storage suite passes under load so the local CI gate is trustworthy",
+      "basePriority": 94,
+      "effort": "small",
+      "critical": true
+    }
+  ]
+}

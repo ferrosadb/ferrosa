@@ -9,7 +9,8 @@
 `ferrosa-sstable` owns the binary, on-disk SSTable format. It reads and writes
 the **BTI (Big Trie-Indexed)** format that is the default in Apache Cassandra
 5.x — trie-indexed partition/row indexes, delta-encoded rows against a
-serialization header, LZ4/Zstd compression, and a Cassandra-compatible bloom
+serialization header, LZ4/Zstd compression (plus Cassandra's Snappy and Deflate,
+in BTI files only), and a Cassandra-compatible bloom
 filter. All I/O is synchronous and routes through the `ReadAt`/`WriteAt` traits,
 so the same reader/writer logic runs over a local file (`FileReadAt`) or an S3
 object (`S3ReadAt`, which lives in `ferrosa-storage`) without a runtime
@@ -124,7 +125,7 @@ resolution beyond the serialization header, or cluster routing.
   flush and compaction publish) are memory-held like any other; before this
   they were opened as plain files, so lookups through a freshly flushed reader
   did positional file reads until the reader was reopened.
-- **Compression** — `Compression::{None, Lz4, Zstd { level }}` with per-chunk
+- **Compression** — `Compression::{None, Lz4, Zstd { level }, Snappy, Deflate}` with per-chunk
   CRC32 validation on read. `compress_bound(len)` / `compress_into(src, dst)`
   (T-036) compress into a caller-owned buffer instead of returning a fresh
   `Vec`, for the streaming writer's `ChunkCompressor` to reuse per chunk.
@@ -150,6 +151,24 @@ resolution beyond the serialization header, or cluster routing.
   `decompress_none_refuses_more_than_the_caller_allowed`,
   `decompress_refuses_a_payload_that_declares_more_than_the_caller_allowed`,
   and `decompress_zstd_refuses_more_than_the_caller_allowed`.
+
+  `Compression::{Snappy, Deflate}` decode Cassandra's `SnappyCompressor`
+  (one raw Snappy block per chunk, `snap::raw`) and `DeflateCompressor` (one
+  zlib stream per chunk, `flate2`) chunks, and encode them the same way:
+  Deflate at `java.util.zip.Deflater`'s default level, each chunk its own
+  stream. Both encoders reuse one per-thread context, and an independent
+  decoder (`snap::raw::Decoder`, `flate2::read::ZlibDecoder`) reads what they
+  write (`snappy_and_deflate_encode_what_cassandra_reads`,
+  `write_with_snappy_and_deflate_reads_back_every_partition`). `fnf` frames
+  cannot carry either: an `fnf` framer refuses both before writing a header,
+  and `ferrosa-storage` refuses a Snappy or Deflate table set to `fnf`. A
+  Snappy block whose declared length exceeds the destination, and a Deflate
+  stream that does not end inside it, are refused before or instead of being
+  truncated (`snappy_decodes_a_raw_block_and_refuses_one_larger_than_the_chunk`,
+  `deflate_decodes_a_zlib_stream_and_refuses_one_that_does_not_end`). Real
+  Cassandra 5.0 files for both, plus a compacted LZ4 file, are committed under
+  `tests/fixtures/cassandra_{snappy,deflate,lz4_compacted}` and read in
+  `tests/cassandra_compat.rs`.
 
   This is a per-call output bound, not a process-wide memory budget.
   The caller still determines the initial allocation size, and
@@ -372,7 +391,18 @@ local evidence does not establish an end-to-end throughput improvement.
   Cassandra *BTI* SSTable with collections via `SSTableReader` (its header has no
   Ferrosa byte — today collection/UDT imports read `Data.db` directly through
   `DataReader` with an explicit header). Tracked in t_83c4f093 / t_b7cec413.
-- **Snappy / Deflate compression** — only None / LZ4 / Zstd are supported.
+- **Snappy / Deflate in `fnf`** — both are read and written in BTI files,
+  but no `fnf` frame header flag names them, so an `fnf` framer refuses both.
+  Files ferrosa writes with them are checked with independent decoders, not
+  yet by loading them into Cassandra.
+- **Seeking through a Cassandra row-index trie** — point reads of real
+  Cassandra 5.0 partitions that carry a `Rows.db` row index work (forge
+  t_de515fd2: `row_index::RowIndexFormat::Cassandra` decodes Cassandra's
+  vint `TrieIndexEntry`, chosen per SSTable by
+  `StatsMetadata::row_index_format`), but the Cassandra trie itself (block
+  separators, not rows) is not walked: `get_clustering_row` and
+  `get_partition_limited_rows_from` scan the partition from its start, as they
+  do for a ferrosa file without a row index.
 
 ## How it works
 
@@ -459,7 +489,9 @@ counts them. Each `DataReader` adds what it normalised to the
 External: `crc32fast`, `crossbeam-channel` (the `depth >= 1` write pump's
 `full`/`free`/error channels and stall-watchdog `select!`, T-033 — D7), `libc`
 (O_DIRECT/`F_NOCACHE`/`posix_fadvise`/`pwritev` for `direct::DirectWriter` and
-`pump::FileSink`), `arc-swap` (published immutable cache slots), `lru`, `lz4_flex`, `memmap2`, `rayon`, `tracing` (loud
+`pump::FileSink`), `arc-swap` (published immutable cache slots), `flate2`
+(decodes Cassandra Deflate chunks), `lru`, `lz4_flex`, `memmap2`, `rayon`,
+`snap` (decodes Cassandra Snappy chunks), `tracing` (loud
 fallback logging), `zstd` (>= 0.14.3, resets reused stream contexts so an
 abandoned compression cannot leak into the next chunk). **No async runtime** — positional I/O is
 synchronous; S3 wrappers live in `ferrosa-storage`.
@@ -698,7 +730,11 @@ serialization.
 
 `CompressionInfo::read` rejects negative signed fields, non-positive chunk
 lengths, inconsistent chunk counts, and offset lists that are not zero-based
-and strictly increasing. It validates the encoded option/offset extents before
+and strictly increasing. One extra offset is accepted: Cassandra's compaction
+writer ends with an empty chunk (no payload, CRC32 of nothing) that its own
+reader never addresses. The offset is kept as the end of the last data chunk,
+and `CompressionInfo::data_chunk_count()` (used for cache warming and
+residency) excludes it. It validates the encoded option/offset extents before
 walking them or allocating the offset vector. The `fuzz/` package keeps
 `sstable_offsets` and `checksum_parsing` targets seeded from the checked-in
 golden SSTables; the offset target pairs mutated metadata with the golden
@@ -945,6 +981,36 @@ with the pages still locked, and
 `ferrosa_sstable_index_page_unlock_drain_timeouts_total` counts it, with a WARN
 on the edges.
 
+### Why a mapped read was refused, and locking new generations ahead (t_bdad08a4)
+
+Every resident-only read whose first refusal is a mapped index read is counted
+in `ferrosa_sstable_index_mapped_refusals_total{cause}`. The cause is read from
+the refused pages' history on the refusal path only (the gate stays loads):
+
+| cause | meaning |
+|---|---|
+| `cold_mapping` | no read has locked a page of this generation yet (the footer and root its opener read do not count) |
+| `first_touch` | other pages are locked; these never were |
+| `refused_before` | an inline read was refused on these pages and nothing locked them since |
+| `unlocked` | these pages were locked and cold-page eviction unlocked them |
+| `lock_refused` | the last lock of this mapping's pages was refused (budget, `RLIMIT_MEMLOCK`, permission) |
+| `lock_disabled` | page locking is off |
+
+After #743 the remaining ~2% of `index_mapped` hand-offs had no lock refusal
+behind them. The cause is new generations: flush and compaction outputs are
+seeded into the reader pool before publication, so their first reads find the
+reader resident and the index unlocked. `SSTableReader::lock_index_ahead` locks
+a demand-paged `Partitions.db`/`Rows.db` whole before publication. It is called
+from the storage crate's pre-publication warm, behind the same switches
+(`FERROSA_SSTABLE_WARM`, the per-table warm switch, and
+`FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT`). It reserves only free index budget:
+when the budget is short it locks nothing and evicts nothing, and the first
+reads lock their own pages on a blocking thread as before. The pages' access
+bits stay clear, so pages no read uses are the first eviction victims. Outcomes
+are counted in `ferrosa_sstable_index_lock_ahead_total{outcome}` (`locked`,
+`disabled`, `budget`, `memlock_limit`, `permission`, `other`); an `mlock`
+failure is also a `page_lock_refused` with its usual edge WARN.
+
 The `memlock_limit` and `permission` refusals are tested against the real
 kernel: `index_residency::memlock_tests` re-runs the test binary as a child
 that lowers its own `RLIMIT_MEMLOCK`. A limit below the range gives `ENOMEM`
@@ -1043,3 +1109,11 @@ memory and file-backed; plus damage, missing-footer and cut-file cases.
 
 New dependency: `crc32c` (CRC32C, Castagnoli). BTI keeps CRC32 through
 `crc32fast`, which is what Cassandra writes.
+## Projected reads keep every cell's liveness (t_f78d3899)
+
+`next_partition_projected` decodes the cells in `wanted` whole. Every other cell
+is decoded for its metadata only (flags, timestamp, TTL, local deletion time,
+complex path) and its value bytes are skipped (`DataReader::read_cell_elided`);
+the row holds it with an empty value. A projected row therefore merges and
+answers `Row::is_visible_at` exactly as the full row does. Consumers must decode
+only the wanted ordinals (`ferrosa_row_bridge::projected_storage_to_table`).

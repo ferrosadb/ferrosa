@@ -94,6 +94,10 @@ Other callers of `authenticate` still verify every login.
   `Schema::check_login_rate_limit` / `record_login_failure` / `complete_login`
   (t_e1c819ad), so a lockout is shared across protocols; `complete_login` also
   refuses `NOLOGIN` roles, whose SCRAM verifier is stored all the same.
+  `Schema::login_roles_configured()` answers whether any role can log in, and
+  `auth::bootstrap::NO_ROLES_REFUSAL` is the text every login listener
+  (PostgreSQL wire, Bolt) refuses with when none can (ADR-024). Both live here so
+  the listeners share one decision.
   Fresh installs do not create the historical `cassandra/cassandra` account.
   A legacy `cassandra` superuser is created only when the secrets provider
   supplies an explicit `superuser_password` (`FERROSA_SUPERUSER_PASSWORD` for
@@ -109,7 +113,9 @@ Other callers of `authenticate` still verify every login.
   where they apply) and `system_schema.columns` reports `position = -1` for
   regular and static columns, as Cassandra does (t_cd650102). Without `flags`
   the python driver read every table as compact static and dropped its
-  clustering key.
+  clustering key. A tuple column reports `frozen<tuple<...>>` at any depth
+  (t_9bc4db01). A vector column still reports `blob` for scylla 0.15
+  clients; whether to report `vector<...>` is pending decision t_ed765f58.
 - **Audit** ([`audit/`](src/audit)) — `AuditSink` trait, `LogAuditSink`,
   `SystemTableAuditSink`, `CompositeSink` fan-out, `TestAuditSink`, and a typed
   `AuditEventKind` enum.

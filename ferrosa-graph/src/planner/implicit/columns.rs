@@ -15,6 +15,7 @@ pub fn columns_needing_declarations(
 ) -> Result<BTreeMap<String, Vec<ColumnMetadata>>> {
     let (patterns, assignments, include_inline) = match statement {
         Statement::Create { patterns, .. } => (patterns.as_slice(), &[][..], true),
+        Statement::MatchCreate { create, .. } => (create.as_slice(), &[][..], true),
         Statement::Merge {
             patterns,
             set_clause,
