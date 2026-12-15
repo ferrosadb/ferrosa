@@ -243,7 +243,7 @@ impl DetachSpill {
                 sort_dirs: Vec::new(),
                 stage: WriteSetStage::with_threshold(&unused, u64::MAX),
                 sorter: ExternalSorter::new(&unused, EntryOrder::new(), u64::MAX),
-                edge_sorter: ExternalSorter::new(unused, EdgeOrder, u64::MAX),
+                edge_sorter: ExternalSorter::new(unused, EdgeOrder::opaque(), u64::MAX),
             });
         };
         let threshold = config.spill_threshold_bytes;
@@ -253,7 +253,7 @@ impl DetachSpill {
         Ok(Self {
             stage: WriteSetStage::with_threshold(stage_dir.path(), threshold),
             sorter: ExternalSorter::new(sort_dir.path(), EntryOrder::new(), threshold),
-            edge_sorter: ExternalSorter::new(edge_dir.path(), EdgeOrder, threshold),
+            edge_sorter: ExternalSorter::new(edge_dir.path(), EdgeOrder::opaque(), threshold),
             _stage_dir: Some(stage_dir),
             sort_dirs: vec![sort_dir, edge_dir],
         })
@@ -309,18 +309,27 @@ impl EdgeRecord {
     }
 }
 
-/// Byte order over the edge row's identity: it only has to group duplicates.
+/// An order over the edge row's identity. It only has to group duplicates, so
+/// the clustering key is compared as opaque bytes, through the comparator every
+/// clustering comparison goes through.
 #[derive(Clone)]
-struct EdgeOrder;
+struct EdgeOrder {
+    clustering: ClusteringComparator,
+}
+
+impl EdgeOrder {
+    fn opaque() -> Self {
+        Self {
+            clustering: ClusteringComparator::from_types(["blob"]),
+        }
+    }
+}
 
 impl SpillOrder<EdgeRecord> for EdgeOrder {
     fn compare(&self, a: &EdgeRecord, b: &EdgeRecord) -> Ordering {
-        (&a.keyspace, &a.table, &a.key, &a.clustering).cmp(&(
-            &b.keyspace,
-            &b.table,
-            &b.key,
-            &b.clustering,
-        ))
+        (&a.keyspace, &a.table, &a.key)
+            .cmp(&(&b.keyspace, &b.table, &b.key))
+            .then_with(|| self.clustering.compare(&a.clustering, &b.clustering))
     }
 }
 
