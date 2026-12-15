@@ -1041,14 +1041,17 @@ impl Parser {
             }
             "character" | "char" => {
                 // `character varying[(n)]` is varchar. Bare `character[(n)]` /
-                // `char[(n)]` is PostgreSQL's fixed-length, blank-padded `bpchar`;
-                // ferrosa stores it as `varchar(n)` — UTF-8 text with NO blank
-                // padding. A deliberate, documented deviation: pgbench's
-                // `filler char(84)` is the motivating case and never reads it back.
+                // `char[(n)]` is PostgreSQL's fixed-width, blank-padded `bpchar`,
+                // and it is a DIFFERENT type: a value is padded to n on write and on
+                // read, so `'ab'` and `'ab  '` are one value and a longer value is an
+                // error. It used to be parsed as `Varchar(n)` with the width dropped,
+                // which made the column indistinguishable from `text` (t_32ad6b5f).
                 if self.peek_is_kw("VARYING") {
                     self.next();
+                    Ok(PgType::Varchar(self.optional_length()?))
+                } else {
+                    Ok(PgType::Char(self.optional_length()?))
                 }
-                Ok(PgType::Varchar(self.optional_length()?))
             }
             "timestamp" | "time" => self.parse_temporal(&first),
             _ => self.parse_simple_type(&first),

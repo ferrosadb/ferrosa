@@ -8163,6 +8163,7 @@ mod tests {
             column_type: column_type.to_string(),
             clustering_order,
             mask: None,
+            char_width: None,
         }
     }
 

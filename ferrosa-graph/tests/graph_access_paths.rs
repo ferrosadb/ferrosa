@@ -93,6 +93,7 @@ impl Fixture {
                     column_type: ty.into(),
                     clustering_order: ClusteringOrder::None,
                     mask: None,
+                    char_width: None,
                 },
             )
         })

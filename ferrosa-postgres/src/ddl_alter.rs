@@ -287,6 +287,7 @@ fn add_column(
         column_type: column_type.to_string(),
         clustering_order: ClusteringOrder::None,
         mask: None,
+        char_width: None,
     };
     // The working copy sees the column for the plan's later actions; the update adds it.
     plan.meta

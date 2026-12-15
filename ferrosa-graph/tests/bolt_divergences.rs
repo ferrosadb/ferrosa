@@ -121,6 +121,7 @@ fn column(name: &str, kind: ColumnKind, column_type: &str) -> ColumnMetadata {
         column_type: column_type.to_string(),
         clustering_order: ClusteringOrder::None,
         mask: None,
+        char_width: None,
     }
 }
 

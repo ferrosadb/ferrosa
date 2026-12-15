@@ -1429,13 +1429,78 @@ fn resolve_casts(
             }
         }
     }
+    // The `char(n)` widths of this relation, resolved BEFORE `select` is borrowed
+    // mutably for the filters.
+    let char_widths = char_widths_of(&select.from, schema, default_schema);
     if let Some(filter) = select.filter.as_mut() {
         resolve_casts_in_expr(filter, params, schema, default_schema)?;
+        pad_char_terms_in_expr(filter, &char_widths);
     }
     if let Some(having) = select.having.as_mut() {
         resolve_casts_in_expr(having, params, schema, default_schema)?;
+        pad_char_terms_in_expr(having, &char_widths);
     }
     Ok(())
+}
+
+/// The `char(n)` widths of `from`'s relation: column name -> declared width.
+fn char_widths_of(
+    from: &ferrosa_sql::ast::TableRef,
+    schema: &Schema,
+    default_schema: &str,
+) -> std::collections::HashMap<String, u32> {
+    let keyspace = from.schema.as_deref().unwrap_or(default_schema);
+    let snapshot = schema.snapshot();
+    snapshot
+        .tables
+        .get(&(keyspace.to_string(), from.table.clone()))
+        .map(|meta| {
+            meta.columns
+                .iter()
+                .filter_map(|(name, c)| c.char_width.map(|w| (name.clone(), w)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Pad a `char(n)` comparison literal to the column's declared width.
+///
+/// PostgreSQL's `bpchareq` strips trailing spaces before comparing, so
+/// `WHERE c = 'ab'` matches a `char(4)` column holding `'ab  '`. The SQL engine
+/// compares `Value`s and has no column metadata, so the padding has to happen
+/// here, where the relation and the schema are both known, or the query silently
+/// matches nothing (t_32ad6b5f).
+///
+/// Only a `char_width` column is padded; every other type is untouched, and a term
+/// that already fits is padded to the same value it would have been stored as.
+fn pad_char_terms_in_expr(expr: &mut Expr, char_widths: &std::collections::HashMap<String, u32>) {
+    use ferrosa_sql::{Operand, Term};
+    match expr {
+        Expr::Compare {
+            left: Operand::Column(column),
+            value,
+            ..
+        } => {
+            let Some(&width) = char_widths.get(&column.name) else {
+                return;
+            };
+            let Term::Literal(v) = value else { return };
+            if let ferrosa_sql::Value::Text(s) = v {
+                let len = s.chars().count();
+                if len <= width as usize {
+                    let mut padded = s.to_string();
+                    padded.extend(std::iter::repeat_n(' ', width as usize - len));
+                    *value = Term::Literal(ferrosa_sql::Value::Text(padded.into()));
+                }
+            }
+        }
+        Expr::Not(inner) => pad_char_terms_in_expr(inner, char_widths),
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            pad_char_terms_in_expr(l, char_widths);
+            pad_char_terms_in_expr(r, char_widths);
+        }
+        _ => {}
+    }
 }
 
 /// Resolve every `::regclass` cast inside a general expression (and its
@@ -4647,7 +4712,35 @@ fn resolve_dml_value<'a>(
         crate::pg_enum::check_value(&schema.snapshot(), meta, col_name, &sql_value)?;
     }
     let value = column_value_to_cql(meta, col_name, &sql_value, &cql_type, bound.jsonb_limits)?;
+    // `char(n)` is fixed width: pad here, at the ONE point every DML value is
+    // resolved, so a written value and a compared literal are the same value and
+    // `WHERE c = 'ab'` finds the stored `'ab  '` (t_32ad6b5f). Padding on read only
+    // would leave two representations of one value comparing differently, which is
+    // the defect the type exists to prevent. A longer value is refused, as
+    // PostgreSQL does, rather than silently truncated.
+    let value = pad_char_value(col_meta.char_width, value, col_name)?;
     Ok((col_meta, sql_value, value))
+}
+
+/// `char(n)` blank-padding, applied to every DML value (write and comparison).
+fn pad_char_value(
+    width: Option<u32>,
+    value: CqlValue,
+    col_name: &str,
+) -> Result<CqlValue, BackendMessage> {
+    let (Some(width), CqlValue::Text(s)) = (width, &value) else {
+        return Ok(value);
+    };
+    let len = s.chars().count();
+    if len > width as usize {
+        return Err(error_response(
+            "22001",
+            &format!("value too long for type character({width}) in column \"{col_name}\""),
+        ));
+    }
+    let mut padded = s.to_string();
+    padded.extend(std::iter::repeat_n(' ', width as usize - len));
+    Ok(CqlValue::Text(padded.into()))
 }
 
 /// One row a non-storage-key DML `WHERE` names: the storage key it is written by
@@ -8574,6 +8667,7 @@ mod txn_buffer_tests {
             column_type: ty.to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         }
     }
 
@@ -11832,6 +11926,7 @@ mod scalar_subquery_tests {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         }
     }
 

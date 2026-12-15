@@ -1930,3 +1930,74 @@ async fn a_scalar_subquery_is_named_after_the_inner_column() {
         .expect("aliased scalar subquery");
     assert_eq!(rows[0].columns()[0].name(), "peak");
 }
+
+/// t_32ad6b5f — `char(n)` is blank-padded to n on read, and on write.
+///
+/// PostgreSQL stores and returns `character(n)` blank-padded to n: `'ab'` in a
+/// `char(4)` column reads back `'ab  '`. Ferrosa stored `char(n)` as `varchar(n)`
+/// and dropped `n` entirely at DDL, so the column was indistinguishable from
+/// `text` and `'ab'` read back `'ab'`.
+///
+/// This is option B: the declared width is recorded, and padding is applied on
+/// BOTH write and read, so a stored value and a returned value agree — `'ab'` and
+/// `'ab  '` therefore compare and index the same way, which is the whole point of a
+/// fixed-width type.
+///
+/// RED as written: the read-back is `ab`, not `ab  `.
+#[tokio::test]
+async fn a_char_column_is_blank_padded_to_its_declared_width() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE rch (id int PRIMARY KEY, c char(4))")
+        .await
+        .expect("CREATE TABLE rch");
+    fx.client
+        .batch_execute("INSERT INTO rch (id, c) VALUES (1, 'ab')")
+        .await
+        .expect("insert short value");
+
+    let rows = fx
+        .client
+        .query("SELECT c FROM rch WHERE id = 1", &[])
+        .await
+        .expect("read back");
+    assert_eq!(
+        rows[0].get::<_, Option<String>>(0).as_deref(),
+        Some("ab  "),
+        "char(4) blank-pads a short value to its declared width"
+    );
+
+    // A value that already fills the width is unchanged, and an over-long value is
+    // an error in PostgreSQL rather than a silent truncation.
+    fx.client
+        .batch_execute("INSERT INTO rch (id, c) VALUES (2, 'abcd')")
+        .await
+        .expect("insert exact-width value");
+    let rows = fx
+        .client
+        .query("SELECT c FROM rch WHERE id = 2", &[])
+        .await
+        .expect("read back exact");
+    assert_eq!(rows[0].get::<_, Option<String>>(0).as_deref(), Some("abcd"));
+
+    let too_long = fx
+        .client
+        .batch_execute("INSERT INTO rch (id, c) VALUES (3, 'abcde')")
+        .await;
+    assert!(
+        too_long.is_err(),
+        "a value longer than char(n) is refused, not silently truncated"
+    );
+
+    // Equality is judged on the padded value: 'ab' matches the stored 'ab  '.
+    let rows = fx
+        .client
+        .query("SELECT id FROM rch WHERE c = 'ab'", &[])
+        .await
+        .expect("compare short literal");
+    assert_eq!(
+        rows.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(),
+        vec![1],
+        "comparing against the unpadded literal still finds the padded row"
+    );
+}

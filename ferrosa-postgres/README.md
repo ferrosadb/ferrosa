@@ -718,7 +718,14 @@ the first column as partition key and the rest as ascending clustering columns.
 Types go through `pg_types::cql_type_for_pg_name`; an unmapped type is `42704`
 naming it; `json`/`jsonb` create a CQL `jsonb` column (T-161a, D11).
 `varchar(n)` and `numeric(p,s)` store as unbounded `text`/`decimal`: the length
-and precision are not enforced. An existing table is `42P07`, or a success
+and precision are not enforced. `char(n)` / `character(n)` is different and IS
+enforced (t_32ad6b5f): it parses to its own `PgType::Char`, the declared width is
+recorded on `ColumnMetadata::char_width`, and a value is blank-padded to that width
+on write AND on read, so `'ab'` and `'ab  '` are one value — comparing a `char(4)`
+column with `'ab'` matches the stored `'ab  '`, as PostgreSQL's `bpchareq` does. A
+value longer than `n` is `22001`, never silently truncated. Bare `char` is
+`char(1)`. The field is `Option` and `#[serde(default)]`, so a schema persisted
+before it existed loads unchanged with no width, and no migration is needed. An existing table is `42P07`, or a success
 under `IF NOT EXISTS` with no NOTICE (there is no `NoticeResponse`). A missing
 keyspace is `3F000`; DDL in a transaction block is `25001`; a context without a
 `ddl` executor refuses `0A000`. Unsupported clauses keep their `0A000` names.

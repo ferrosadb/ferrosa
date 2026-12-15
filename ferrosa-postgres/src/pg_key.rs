@@ -97,6 +97,7 @@ mod tests {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         }
     }
 

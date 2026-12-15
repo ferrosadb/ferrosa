@@ -1,0 +1,61 @@
+{
+  "name": "global-index-streaming-correctness",
+  "created": "2026-09-10T02:36:45.273866Z",
+  "updated": "2026-09-10T02:53:47.512311Z",
+  "items": [
+    {
+      "id": "make-legacy-cap-regression-test-use-10-001-real-base-rows-and-keep-index-result-cap-contract-explicit",
+      "title": "Make legacy cap regression test use 10,001 real base rows and keep INDEX_RESULT_CAP contract explicit",
+      "status": "completed",
+      "completed_at": "2026-09-10T02:53:47.019102Z"
+    },
+    {
+      "id": "route-cql-multi-index-intersection-reads-through-streaming-apis-without-capped-materializing-index-read",
+      "title": "Route CQL multi-index intersection reads through streaming APIs without capped materializing index_read",
+      "status": "completed",
+      "completed_at": "2026-09-10T02:53:47.076467Z"
+    },
+    {
+      "id": "propagate-replica-errors-from-coordinator-range-legacy-index-and-full-text-paths-instead-of-returning-ok-partial-results",
+      "title": "Propagate replica errors from coordinator range, legacy-index, and full-text paths instead of returning Ok partial results",
+      "status": "completed",
+      "completed_at": "2026-09-10T02:53:47.137152Z"
+    },
+    {
+      "id": "make-storage-and-coordinator-stream-failures-observable-base-row-read-errors-and-unknown-table-errors-must-surface",
+      "title": "Make storage and coordinator stream failures observable: base-row read errors and unknown-table errors must surface",
+      "status": "completed",
+      "completed_at": "2026-09-10T02:53:47.200318Z"
+    },
+    {
+      "id": "add-coordinator-stream-tests-for-slow-and-failing-replicas",
+      "title": "Add coordinator stream tests for slow and failing replicas",
+      "status": "completed",
+      "completed_at": "2026-09-10T02:53:47.263082Z"
+    },
+    {
+      "id": "add-cql-indexed-count-test-above-10-000-matching-rows-without-materializing-all-rows",
+      "title": "Add CQL indexed COUNT test above 10,000 matching rows without materializing all rows",
+      "status": "completed",
+      "completed_at": "2026-09-10T02:53:47.325078Z"
+    },
+    {
+      "id": "add-cql-indexed-limit-early-stop-test-proving-producer-stops-after-the-requested-limit",
+      "title": "Add CQL indexed LIMIT early-stop test proving producer stops after the requested limit",
+      "status": "completed",
+      "completed_at": "2026-09-10T02:53:47.388832Z"
+    },
+    {
+      "id": "remove-empty-index-full-scan-fallback-and-fail-loudly-when-the-declared-index-yields-no-rows",
+      "title": "Remove empty-index full-scan fallback and fail loudly when the declared index yields no rows",
+      "status": "completed",
+      "completed_at": "2026-09-10T02:53:47.452631Z"
+    },
+    {
+      "id": "audit-stream-ownership-and-backpressure-so-count-limit-do-not-accumulate-all-rows",
+      "title": "Audit stream ownership and backpressure so COUNT/LIMIT do not accumulate all_rows",
+      "status": "completed",
+      "completed_at": "2026-09-10T02:53:47.512311Z"
+    }
+  ]
+}

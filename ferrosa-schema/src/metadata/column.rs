@@ -17,6 +17,16 @@ pub struct ColumnMetadata {
     pub clustering_order: ClusteringOrder,
     /// Optional dynamic data masking configuration.
     pub mask: Option<ColumnMask>,
+    /// Declared fixed width for PostgreSQL's `char(n)` / `character(n)`.
+    ///
+    /// `None` for every other type, and for a table created before this field
+    /// existed — `#[serde(default)]` makes an absent value deserialize to `None`,
+    /// so an old persisted schema loads unchanged and does not need a migration.
+    /// A value here means the column is blank-padded to this many characters on
+    /// write AND on read, so a stored value and a returned value agree and
+    /// `'ab'` compares equal to `'ab  '`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_width: Option<u32>,
 }
 
 /// The kind of a column within a table's schema.
@@ -65,6 +75,7 @@ mod tests {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         };
 
         assert_eq!(col.name, "user_id");
@@ -87,6 +98,7 @@ mod tests {
                 function_name: "mask_default".to_string(),
                 arguments: vec![],
             }),
+            char_width: None,
         };
 
         assert!(col.mask.is_some());
@@ -157,6 +169,7 @@ mod tests {
                 function_name: "mask_default".to_string(),
                 arguments: vec![],
             }),
+            char_width: None,
         };
 
         let json = serde_json::to_string(&col).expect("serialize");
@@ -201,6 +214,7 @@ mod tests {
             column_type: "int".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         };
 
         let cloned = col.clone();

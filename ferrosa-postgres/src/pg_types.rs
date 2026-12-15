@@ -397,7 +397,12 @@ pub fn cql_type_for_pg_name(name: &str) -> Result<CqlType, PgTypeError> {
         "int2" | "smallint" => Ok(CqlType::Smallint),
         "int4" | "int" | "integer" => Ok(CqlType::Int),
         "int8" | "bigint" => Ok(CqlType::Bigint),
-        "text" | "varchar" | "character varying" => Ok(CqlType::Varchar),
+        // `bpchar` is PostgreSQL's `char(n)`: stored as CQL text, with the declared
+        // width carried separately on `ColumnMetadata::char_width` (the type name
+        // cannot express it).
+        "text" | "varchar" | "character varying" | "bpchar" | "character" | "char" => {
+            Ok(CqlType::Varchar)
+        }
         "bool" | "boolean" => Ok(CqlType::Boolean),
         "float4" | "real" => Ok(CqlType::Float),
         "float8" | "double precision" => Ok(CqlType::Double),

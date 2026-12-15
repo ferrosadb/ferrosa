@@ -1033,6 +1033,7 @@ mod tests {
             column_type: column_type.to_string(),
             clustering_order,
             mask,
+            char_width: None,
         }
     }
 

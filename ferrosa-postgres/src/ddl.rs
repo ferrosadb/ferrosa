@@ -1116,6 +1116,7 @@ pub(crate) fn plan_create_table(
                 column_type: column_type.to_string(),
                 clustering_order,
                 mask: None,
+                char_width: pg_char_width(def.ty),
             },
         );
     }
@@ -1280,6 +1281,18 @@ fn scalar_cql_type_string(def: &ColumnDef) -> Result<&'static str, BackendMessag
     })
 }
 
+/// The declared fixed width of `char(n)` / `character(n)`, else `None`.
+///
+/// Bare `char` is `char(1)` in PostgreSQL, so it records width 1 rather than `None`;
+/// the distinction between "no width" and "width 1" is exactly what makes a
+/// `char` column pad and a `varchar`/`text` column not.
+fn pg_char_width(ty: PgType) -> Option<u32> {
+    match ty {
+        PgType::Char(width) => Some(width.unwrap_or(1)),
+        _ => None,
+    }
+}
+
 /// The canonical Postgres `typname` of a parsed column type.
 fn pg_type_name(ty: PgType) -> &'static str {
     match ty {
@@ -1292,6 +1305,10 @@ fn pg_type_name(ty: PgType) -> &'static str {
         PgType::Boolean => "bool",
         PgType::Text => "text",
         PgType::Varchar(_) => "varchar",
+        // `char(n)` keeps its own name so `cql_type_for_pg_name` resolves it to
+        // text, exactly as `varchar` does; the WIDTH is carried separately, by
+        // `pg_char_width`, because a type name cannot express it.
+        PgType::Char(_) => "bpchar",
         PgType::Bytea => "bytea",
         PgType::Uuid => "uuid",
         PgType::Timestamp => "timestamp",

@@ -13399,6 +13399,7 @@ async fn route_create_table(
                 column_type: type_str,
                 clustering_order,
                 mask: None,
+                char_width: None,
             },
         );
     }
@@ -13691,6 +13692,7 @@ fn create_cascade_tables_if_needed(
                     column_type: "timestamp".to_string(),
                     clustering_order: SchemaClusteringOrder::Desc,
                     mask: None,
+                    char_width: None,
                 },
             );
         }
@@ -13706,6 +13708,7 @@ fn create_cascade_tables_if_needed(
                     column_type: "double".to_string(),
                     clustering_order: SchemaClusteringOrder::None,
                     mask: None,
+                    char_width: None,
                 },
             );
         }
@@ -13853,6 +13856,7 @@ async fn route_alter_table(
             column_type: cql_type_name_to_string(type_name),
             clustering_order: SchemaClusteringOrder::None,
             mask: None,
+            char_width: None,
         })
         .collect();
 
@@ -36367,6 +36371,7 @@ mod tests {
                     column_type: "text".to_string(),
                     clustering_order: ferrosa_schema::ClusteringOrder::None,
                     mask: None,
+                    char_width: None,
                 },
             );
         }
@@ -36510,6 +36515,7 @@ mod tests {
                     column_type: "text".to_string(),
                     clustering_order: ferrosa_schema::ClusteringOrder::None,
                     mask: None,
+                    char_width: None,
                 },
             );
         }
@@ -36601,6 +36607,7 @@ mod tests {
             column_type: ty.to_string(),
             clustering_order: SchemaClusteringOrder::None,
             mask: None,
+            char_width: None,
         };
         // Declared order: id(pk), title(1), abstract(2), embedding(3).
         // Name-sorted regular storage order is abstract(0), embedding(1),
@@ -41798,6 +41805,7 @@ mod tests {
                     position: 0,
                     clustering_order: ClusteringOrder::Asc,
                     mask: None,
+                    char_width: None,
                 },
             );
         }

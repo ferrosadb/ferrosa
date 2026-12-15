@@ -117,6 +117,7 @@ fn build_edge_table_metadata(keyspace: &str, table: &str, label: &str) -> TableM
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     columns.insert(
@@ -128,6 +129,7 @@ fn build_edge_table_metadata(keyspace: &str, table: &str, label: &str) -> TableM
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     columns.insert(
@@ -139,6 +141,7 @@ fn build_edge_table_metadata(keyspace: &str, table: &str, label: &str) -> TableM
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     columns.insert(
@@ -150,6 +153,7 @@ fn build_edge_table_metadata(keyspace: &str, table: &str, label: &str) -> TableM
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     columns.insert(
@@ -161,6 +165,7 @@ fn build_edge_table_metadata(keyspace: &str, table: &str, label: &str) -> TableM
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     columns.insert(
@@ -172,6 +177,7 @@ fn build_edge_table_metadata(keyspace: &str, table: &str, label: &str) -> TableM
             column_type: "float".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     let mut extensions = HashMap::new();
