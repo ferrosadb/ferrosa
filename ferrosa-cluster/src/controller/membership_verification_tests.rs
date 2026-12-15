@@ -268,6 +268,7 @@ async fn verification_membership_late_initial_five_publish_complete_routing() {
 /// replication reply meanwhile, so a 700 ms fsync is enough to trip
 /// CheckQuorum (0.75 x 800 ms) and step the leader down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[serial_test::serial(sled_global_lock)]
 async fn a_slow_raft_fsync_does_not_cost_the_leader_its_leadership() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("openraft=info,ferrosa_cluster::raft=info")
@@ -392,6 +393,133 @@ async fn a_slow_raft_fsync_does_not_cost_the_leader_its_leadership() {
         "leader quorum contact went {worst_quorum_ack_ms} ms stale (election timeout {ELECTION_TIMEOUT_MAX_MS} ms)"
     );
     assert!(ok > 0, "no write completed in {RUN:?}");
+}
+
+/// A leader confirms its leadership while a log fsync holds the disk.
+///
+/// The deterministic form of the CI failure of the test above ("not enough
+/// for a quorum", with `Raft lane timeout` on AppendEntries). sled guards every
+/// tree in the process with one lock whose read side a flush holds for the
+/// whole fsync (see `SledFlushStall`). While a writer keeps the cores
+/// appending, this holds that lock for 1.5 s, as one slow fsync would. A
+/// leadership check is a heartbeat round through the leader's core to a
+/// quorum of follower cores, none of which needs the disk, so every check must
+/// still answer within the election timeout. RED before the fix: every core
+/// awaited its append's `apply_batch`, which waited for the flush, so the
+/// checks failed or took the whole stall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[serial_test::serial(sled_global_lock)]
+async fn the_leader_confirms_leadership_while_a_log_fsync_holds_the_disk() {
+    const STALL: Duration = Duration::from_millis(1500);
+    const ELECTION_TIMEOUT_MAX_MS: u64 = 800;
+    let mut nodes = Vec::new();
+    for id in 41..=43 {
+        nodes.push(Node::start_with(Uuid::from_u128(id), 3, true).await);
+    }
+    mesh(&nodes).await;
+    for n in &nodes {
+        n.transition((**n.controller.connected_peers.load()).clone());
+    }
+    assert!(wait_ready(&nodes, 3).await, "three nodes must be ready");
+    let leader_id = nodes[0]
+        .controller
+        .raft()
+        .unwrap()
+        .current_leader()
+        .await
+        .unwrap();
+    let leader = nodes
+        .iter()
+        .find(|n| uuid_to_node_id(n.id) == leader_id)
+        .unwrap();
+    let raft = leader.controller.raft().unwrap();
+    let info = leader
+        .controller
+        .token_ring()
+        .unwrap()
+        .get_node(leader_id)
+        .unwrap()
+        .clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let writer = {
+        let (raft, schema) = (raft.clone(), leader.controller.schema.clone());
+        let (stop, writes) = (stop.clone(), writes.clone());
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let cmd = crate::raft::RaftCommand {
+                    op: crate::raft::RaftOp::UpdateNodeInfo(info.clone()),
+                    schema_version: schema.snapshot().version,
+                };
+                let written = tokio::time::timeout(Duration::from_secs(10), raft.client_write(cmd))
+                    .await
+                    .expect("client_write did not return in 10 s");
+                written.expect("client_write failed");
+                writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+    };
+    // Bounded wait until the cores are appending.
+    for _ in 0..500 {
+        if writes.load(std::sync::atomic::Ordering::Relaxed) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        writes.load(std::sync::atomic::Ordering::Relaxed) >= 3,
+        "precondition: the writer must be committing before the stall"
+    );
+
+    let stall = crate::raft::log_store::SledFlushStall::begin();
+    let start = tokio::time::Instant::now();
+    let mut checks = Vec::new();
+    while start.elapsed() < STALL {
+        let t = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), raft.get_read_log_id()).await;
+        checks.push((
+            t.elapsed(),
+            match outcome {
+                Ok(Ok(_)) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("get_read_log_id did not return in 5 s".to_string()),
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(stall);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let writer_result = tokio::time::timeout(Duration::from_secs(15), writer).await;
+    for node in &nodes {
+        tokio::time::timeout(Duration::from_secs(10), node.controller.shutdown())
+            .await
+            .expect("controller shutdown hung");
+        node.server.shutdown(Duration::from_millis(50)).await;
+    }
+    let worst = checks.iter().map(|(d, _)| *d).max().unwrap_or_default();
+    let errors: Vec<_> = checks.iter().filter_map(|(_, e)| e.clone()).collect();
+    println!(
+        "stall {STALL:?}: {} leadership checks, worst {worst:?}, errors {errors:?}",
+        checks.len()
+    );
+    assert!(
+        checks.len() >= 5,
+        "only {} leadership checks completed in a {STALL:?} stall: each took {:?}",
+        checks.len(),
+        checks.iter().map(|(d, _)| *d).collect::<Vec<_>>()
+    );
+    assert!(
+        errors.is_empty(),
+        "the leader could not confirm its leadership while a log fsync held the disk: {errors:?}"
+    );
+    assert!(
+        worst < Duration::from_millis(ELECTION_TIMEOUT_MAX_MS),
+        "a leadership check took {worst:?} while a log fsync held the disk, beyond the \
+         {ELECTION_TIMEOUT_MAX_MS} ms election timeout"
+    );
+    writer_result
+        .expect("the writer did not stop within 15 s of the stall ending")
+        .expect("writer task");
 }
 
 /// What a leader loss on a slow disk looked like from the two survivors.
@@ -558,6 +686,7 @@ async fn slow_vote_election(first: u128, fsync: Duration, run: Duration) -> Slow
 /// built. That is this harness's timing envelope (production runs 3000 ms),
 /// pinned by `an_election_completes_when_the_vote_save_fits_the_vote_deadline`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[serial_test::serial(sled_global_lock)]
 async fn a_slow_vote_save_does_not_stall_the_raft_core() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("openraft=info,ferrosa_cluster::raft=info")
@@ -591,6 +720,7 @@ async fn a_slow_vote_save_does_not_stall_the_raft_core() {
 /// is durable, must still let an election finish. A 250 ms save fits inside
 /// the 400 ms a candidate waits for a grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[serial_test::serial(sled_global_lock)]
 async fn an_election_completes_when_the_vote_save_fits_the_vote_deadline() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("openraft=info,ferrosa_cluster::raft=info")

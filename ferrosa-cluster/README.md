@@ -515,7 +515,15 @@ build; the codec's own cost is its delta against `none`.
   inspection/reset tooling. Log appends AND vote saves (`save_vote_flushed`)
   report durability through one group-flush thread (`raft-log-flush`), never on
   the Raft core loop; the openraft fork holds replies until what they claim is
-  on disk (CL-95). A vote fsync longer than `raft_election_timeout_min_ms`
+  on disk (CL-95). That thread is also the only one that writes the log
+  (CL-103): `append` stores its entries in an in-memory staged map, readable at
+  once, and queues the sled `apply_batch`; `save_committed`, vote saves,
+  `truncate` and `purge` queue their writes the same way (truncate and purge
+  wait for theirs to run). sled guards every tree in the process with one lock
+  whose read side a flush holds for the whole fsync, and `apply_batch` needs
+  its write side, so a core that wrote the log itself waited out every fsync.
+  A failed log write poisons the store: every later append, vote and truncate
+  fails, and openraft stops. A vote fsync longer than `raft_election_timeout_min_ms`
   fails every election, so keep that timeout well above the disk's worst
   fsync. A node is now visibly a candidate, naming no leader, for the whole
   vote fsync of each election it runs; the core used to hide that by blocking
