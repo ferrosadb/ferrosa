@@ -1057,6 +1057,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         TableMetadata {
@@ -1436,6 +1437,7 @@ mod tests {
                     column_type: "text".to_string(),
                     clustering_order: ClusteringOrder::None,
                     mask: None,
+                    char_width: None,
                 }],
                 drop_columns: vec![],
                 extensions: None,
@@ -1776,6 +1778,7 @@ mod tests {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         };
         let mut columns = IndexMap::new();
         columns.insert("k".to_string(), column("k", ColumnKind::PartitionKey));

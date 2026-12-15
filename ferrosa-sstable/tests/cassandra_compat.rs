@@ -806,29 +806,46 @@ fn ferrosa_projected_read_over_complex_column() {
     writer.add_partition(&partition).unwrap();
     let output = writer.finish().unwrap();
 
+    // A projected read keeps every cell's metadata, so row visibility is decided
+    // from the whole row (t_f78d3899), and elides the value of each cell outside
+    // the projection to empty bytes.
+    let elided: &[u8] = &[];
+
     // Project only the scalar column (ordinal 1): the list complex framing must
-    // be skipped without drift.
+    // be skipped without drift, its element kept with its path and no value.
     let mut reader = DataReader::new(&output.data, &header, 0);
     let p = reader
         .read_partition_projected(&[1])
         .unwrap()
         .expect("partition");
     let cells = &p.rows[0].cells;
-    assert_eq!(cells.len(), 1, "only the projected scalar column");
-    assert_eq!(cells[0].0, 1);
-    assert_eq!(cells[0].1.value.as_deref(), Some(&42i32.to_be_bytes()[..]));
+    assert_eq!(
+        cells.len(),
+        2,
+        "the projected scalar and the elided list element"
+    );
+    assert_eq!(cells[0].0, 0);
+    assert_eq!(cells[0].1.path.as_deref(), Some(&lp[..]));
+    assert_eq!(cells[0].1.value.as_deref(), Some(elided));
+    assert_eq!(cells[0].1.timestamp, ts);
+    assert_eq!(cells[1].0, 1);
+    assert_eq!(cells[1].1.value.as_deref(), Some(&42i32.to_be_bytes()[..]));
 
-    // Project only the list column (ordinal 0): its element cell comes back.
+    // Project only the list column (ordinal 0): its element cell comes back, and
+    // the scalar is elided.
     let mut reader = DataReader::new(&output.data, &header, 0);
     let p = reader
         .read_partition_projected(&[0])
         .unwrap()
         .expect("partition");
     let cells = &p.rows[0].cells;
-    assert_eq!(cells.len(), 1, "one list element");
+    assert_eq!(cells.len(), 2, "the list element and the elided scalar");
     assert_eq!(cells[0].0, 0);
     assert_eq!(cells[0].1.path.as_deref(), Some(&lp[..]));
     assert_eq!(cells[0].1.value.as_deref(), Some(&99i32.to_be_bytes()[..]));
+    assert_eq!(cells[1].0, 1);
+    assert_eq!(cells[1].1.value.as_deref(), Some(elided));
+    assert_eq!(cells[1].1.timestamp, ts);
 }
 
 #[test]

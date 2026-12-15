@@ -242,6 +242,7 @@ mod tests {
                 column_type: "int".into(),
                 clustering_order: ferrosa_schema::ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         let (k, v) = check_extension("positive", sql);

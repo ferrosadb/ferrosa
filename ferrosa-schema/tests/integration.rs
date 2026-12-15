@@ -73,6 +73,7 @@ fn test_table(keyspace: &str, name: &str) -> TableMetadata {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     TableMetadata {

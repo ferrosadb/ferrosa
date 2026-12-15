@@ -1,0 +1,3274 @@
+{
+  "name": "jsonb",
+  "created": "2026-09-28T00:00:00Z",
+  "updated": "2026-10-15T19:08:19.122932Z",
+  "source_skill": "compile-project",
+  "schema_version": 3,
+  "source_plan": "ferrosa-suite/specs/jsonb/compiled-project-plan.md",
+  "parallel_policy": "worktree_required",
+  "batch_verification": [
+    {
+      "batch": 1,
+      "command": "frg run --tee -- cargo test -p ferrosa-cluster -p ferrosa-common -p ferrosa-cql -p ferrosa-flight -p ferrosa-graph -p ferrosa-index-builder -p ferrosa-postgres -p ferrosa-row-bridge -p ferrosa-schema -p ferrosa-sparql -p ferrosa-sql -p ferrosa-storage -p ferrosa-udf && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 2,
+      "command": "frg run --tee -- cargo test -p ferrosa -p ferrosa-common -p ferrosa-cql -p ferrosa-flight -p ferrosa-graph -p ferrosa-jsonb -p ferrosa-net -p ferrosa-row-bridge -p ferrosa-schema -p ferrosa-sql && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 3,
+      "command": "frg run --tee -- cargo test -p ferrosa-cluster -p ferrosa-cql -p ferrosa-graph -p ferrosa-jsonb -p ferrosa-net -p ferrosa-postgres && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 4,
+      "command": "frg run --tee -- cargo test -p ferrosa-cluster -p ferrosa-cql -p ferrosa-graph -p ferrosa-jsonb -p ferrosa-net -p ferrosa-postgres && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 5,
+      "command": "frg run --tee -- cargo test -p ferrosa -p ferrosa-cluster -p ferrosa-cql -p ferrosa-jsonb -p ferrosa-net && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 6,
+      "command": "frg run --tee -- cargo test -p ferrosa-jsonb && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 7,
+      "command": "frg run --tee -- cargo test -p ferrosa-jsonb && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 8,
+      "command": "frg run --tee -- cargo test -p ferrosa-common -p ferrosa-jsonb && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 9,
+      "command": "frg run --tee -- cargo test -p ferrosa-flight -p ferrosa-graph -p ferrosa-jepsen -p ferrosa-jsonb -p ferrosa-row-bridge -p ferrosa-schema -p ferrosa-sparql -p ferrosa-sql -p ferrosa-sstable -p ferrosa-storage -p ferrosa-udf && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 10,
+      "command": "frg run --tee -- cargo test -p ferrosa -p ferrosa-cluster -p ferrosa-flight -p ferrosa-graph -p ferrosa-index -p ferrosa-jsonb -p ferrosa-postgres -p ferrosa-row-bridge -p ferrosa-schema -p ferrosa-sparql -p ferrosa-sql -p ferrosa-storage -p ferrosa-udf && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 11,
+      "command": "frg run --tee -- cargo test -p ferrosa-cluster -p ferrosa-cql -p ferrosa-flight -p ferrosa-graph -p ferrosa-postgres -p ferrosa-schema -p ferrosa-sparql -p ferrosa-sql && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 12,
+      "command": "frg run --tee -- cargo test -p ferrosa-cluster -p ferrosa-cql -p ferrosa-ctl -p ferrosa-postgres -p ferrosa-schema -p ferrosa-sql && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 13,
+      "command": "frg run --tee -- cargo test -p ferrosa-cluster -p ferrosa-cql -p ferrosa-postgres -p ferrosa-sql && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 14,
+      "command": "frg run --tee -- cargo test -p ferrosa-cluster -p ferrosa-cql -p ferrosa-postgres -p ferrosa-sql && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 15,
+      "command": "frg run --tee -- cargo test -p ferrosa-cluster -p ferrosa-cql -p ferrosa-postgres -p ferrosa-sql && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 16,
+      "command": "frg run --tee -- cargo test -p ferrosa -p ferrosa-cql -p ferrosa-postgres && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 17,
+      "command": "frg run --tee -- cargo test -p ferrosa -p ferrosa-cql && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 18,
+      "command": "frg run --tee -- cargo test -p ferrosa -p ferrosa-cql && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 19,
+      "command": "frg run --tee -- cargo test -p ferrosa-cql -p ferrosa-jepsen -p ferrosa-schema && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 20,
+      "command": "frg run --tee -- cargo test -p ferrosa-cql -p ferrosa-index && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 21,
+      "command": "frg run --tee -- cargo test -p ferrosa-index-builder -p ferrosa-storage && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    },
+    {
+      "batch": 22,
+      "command": "frg run --tee -- cargo test --workspace && frg run --tee -- cargo build --all-targets && frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings && frg run --tee -- cargo fmt --check"
+    }
+  ],
+  "items": [
+    {
+      "id": "T-102",
+      "title": "ferrosa-jsonb — canonical Variant v1 encoder, builder and bigdecimal primitive 63",
+      "status": "in_progress",
+      "notes": "Board: t_c84be10d In progress on branch jsonb/T-102.",
+      "depends_on": [
+        "T-101"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_canonical_bytes_golden_v1",
+        "frg run --tee -- cargo test -p ferrosa-jsonb variant_primitive_table_does_not_assign_63",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_builder_rejects_unbalanced_and_oversize",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-102-ferrosa-jsonb-canonical-variant-v1-encoder-builder-and-bigdecimal-primitive-63",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.2 (envelope 0xF1, rules C1-C11)",
+        "ferrosa-suite/specs/jsonb/components.md K1 JsonbBuilder",
+        "ferrosa-suite/specs/jsonb/decisions.md D4"
+      ],
+      "claimed_by": "external:jsonb/T-102",
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "canonical Variant v1 encoder, builder and bigdecimal primitive 63",
+      "basePriority": 90,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-022",
+      "title": "Type registry — one CQL name table in ferrosa-common (R5.3 layer 1)",
+      "status": "pending",
+      "notes": "D24 PG-first slice packet: priority raised so it comes first in ready order. Dispatch after t_b7f16a86 lands on feat/jsonb (both edit ferrosa-cql bridge.rs and router.rs).",
+      "depends_on": [
+        "T-020"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-common type_names_round_trip_every_scalar",
+        "frg run --tee -- cargo test -p ferrosa-common type_names_consumers_agree",
+        "frg run --tee -- cargo clippy -p ferrosa-common --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-022-type-registry-one-cql-name-table-in-ferrosa-common-r53-layer-1",
+        "ferrosa-suite/specs/jsonb/dsm.md F3",
+        "ferrosa-suite/specs/jsonb/dsm.md R4 layer 1",
+        "ferrosa-suite/specs/jsonb/research/type-threading-map.md"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "one CQL name table in ferrosa-common (R5.3 layer 1)",
+      "basePriority": 99,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-130",
+      "title": "PG DDL — parse CREATE TABLE with PG types and PRIMARY KEY; refuse out-of-scope clauses by name",
+      "status": "completed",
+      "completed_at": "2026-10-15T19:08:19.015271Z",
+      "notes": "T-130 reconciled as ALREADY IMPLEMENTED on origin/main (9e32e82a); no code written. Landed by 4c5edd3b 'feat(sql): parse PG CREATE TABLE subset [T-130]' (ancestor of origin/main). Declared verification run verbatim on a clean worktree off origin/main: (1) cargo test -p ferrosa-sql pg_ddl_parse_create_table_ecto_subset -> passed=1 failed=0 skipped=0, exit 0; (2) cargo test -p ferrosa-sql pg_ddl_out_of_scope_clause_named_in_error -> passed=1 failed=0 skipped=0, exit 0; (3) cargo clippy -p ferrosa-sql --all-targets -- -D warnings -> exit 0, 0 warnings; (4) cargo test -p ferrosa-postgres -> passed=445 failed=0 skipped=0, exit 0. Contract pinned by the tests: pg_ddl_parse_create_table_ecto_subset asserts CREATE TABLE IF NOT EXISTS with quoted idents, PRIMARY KEY (id) and column (type, not_null) pairs for uuid/varchar(255)/jsonb/numeric(10,2)/timestamp(0)/bigint/double precision; pg_ddl_out_of_scope_clause_named_in_error asserts ParseError::UnsupportedClause and that the message NAMES the clause (CHECK, SERIAL, DEFAULT, schema), not a generic failure (Display: \"{name} is not supported in CREATE TABLE (D10)\"). Per-clause variant tests at parser.rs:3324-3390 pin each name exactly. Dependency T-029 is completed. Test line numbers on origin/main are parser.rs:3023 and :3112 (the 2053/2142 in the dispatch row refer to the stale primary checkout c87fcf34, 835 commits behind).",
+      "depends_on": [
+        "T-029"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sql pg_ddl_parse_create_table_ecto_subset",
+        "frg run --tee -- cargo test -p ferrosa-sql pg_ddl_out_of_scope_clause_named_in_error",
+        "frg run --tee -- cargo clippy -p ferrosa-sql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-postgres"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-130-pg-ddl-parse-create-table-with-pg-types-and-primary-key-refuse-out-of-scope-clauses-by-name",
+        "ferrosa-suite/specs/jsonb/decisions.md D10",
+        "ferrosa-suite/specs/jsonb/components.md K20",
+        "ferrosa-suite/specs/jsonb/overview.md WP-D"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "parse CREATE TABLE with PG types and PRIMARY KEY; refuse out-of-scope clauses by name",
+      "basePriority": 99,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-103",
+      "title": "ferrosa-jsonb — streaming parser: depth pre-scan, duplicate keys (D6b), bounded working set",
+      "status": "pending",
+      "notes": "Board: t_2b779a2c, t_414388d5 D24 PG-first slice packet: priority raised so it comes first in ready order.",
+      "depends_on": [
+        "T-102"
+      ],
+      "batch": 5,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_parse_rejects_lone_surrogate_bom_nan_trailing",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_depth_prescan_ignores_brackets_in_strings",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_duplicate_key_last_wins_increments_metric",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_duplicate_key_strict_mode_is_error",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_parse_peak_allocation_bound",
+        "frg run --tee -- cargo test -p ferrosa-jsonb fuzz_jsonb_parse_text",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-103-ferrosa-jsonb-streaming-parser-depth-pre-scan-duplicate-keys-d6b-bounded-working-set",
+        "ferrosa-suite/specs/jsonb/components.md K1 parse_text",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.3 parse",
+        "ferrosa-suite/specs/jsonb/decisions.md D6b",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D5, JB-T7"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "streaming parser: depth pre-scan, duplicate keys (D6b), bounded working set",
+      "basePriority": 98,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-104",
+      "title": "ferrosa-jsonb — validator against hard ceilings and checked zero-copy reader",
+      "status": "pending",
+      "notes": "Board: t_0a0b7a9e D24 PG-first slice packet: priority raised so it comes first in ready order.",
+      "depends_on": [
+        "T-102"
+      ],
+      "batch": 5,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb fuzz_jsonb_validate_rejects_noncanonical",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_unknown_envelope_fails_loud",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_validate_ignores_tunable_limits",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_read_accepts_all_prior_golden_cells",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-104-ferrosa-jsonb-validator-against-hard-ceilings-and-checked-zero-copy-reader",
+        "ferrosa-suite/specs/jsonb/components.md K1 validate, K2",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.2",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-T1",
+        "ferrosa-suite/specs/jsonb/threat-model.md §5 G3"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "validator against hard ceilings and checked zero-copy reader",
+      "basePriority": 98,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-023",
+      "title": "Postgres — pg_types module keyed on CqlType replaces tables #3-#5 (R5.3 layer 2)",
+      "status": "pending",
+      "notes": "Board: t_cd417149 D24 PG-first slice packet: priority raised so it comes first in ready order.",
+      "depends_on": [
+        "T-022",
+        "T-015"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_types_float_double_agree_everywhere",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_types_round_trip_every_entry",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-023-postgres-pgtypes-module-keyed-on-cqltype-replaces-tables-3-5-r53-layer-2",
+        "ferrosa-suite/specs/jsonb/dsm.md R4 layer 2",
+        "ferrosa-suite/specs/jsonb/dsm.md F3 (drift)",
+        "ferrosa-suite/specs/jsonb/todo-scan.md catalog.rs:61-64"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "pg_types module keyed on CqlType replaces tables #3-#5 (R5.3 layer 2)",
+      "basePriority": 98,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-105",
+      "title": "ferrosa-jsonb — canonical and normalized text printers v1 with output budget",
+      "status": "pending",
+      "notes": "Board: t_ed9ea539 D24 PG-first slice packet: priority raised so it comes first in ready order.",
+      "depends_on": [
+        "T-104"
+      ],
+      "batch": 6,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_canonical_text_golden_v1",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_normalized_text_golden_v1",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_print_keeps_scale",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_print_output_budget_enforced",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-105-ferrosa-jsonb-canonical-and-normalized-text-printers-v1-with-output-budget",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.4",
+        "ferrosa-suite/specs/jsonb/components.md K4",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D4, JB-T6"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "canonical and normalized text printers v1 with output budget",
+      "basePriority": 98,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-132a",
+      "title": "PG DDL — execute CREATE TABLE [IF NOT EXISTS] through the schema API (D24 slice part of T-132)",
+      "status": "pending",
+      "notes": "Split from T-132 by D24. D24 PG-first slice packet.",
+      "depends_on": [
+        "T-130",
+        "T-023"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_ddl_create_table_round_trip_catalog",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_ddl_create_table_key_mapping_and_if_not_exists",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-132a-pg-ddl-execute-create-table-if-not-exists-through-the-schema-api-d24-slice-part-of-t-132",
+        "ferrosa-suite/specs/jsonb/decisions.md D24",
+        "ferrosa-suite/specs/jsonb/decisions.md D10",
+        "ferrosa-suite/specs/jsonb/dsm.md R4 layer 2 (#12)"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "execute CREATE TABLE [IF NOT EXISTS] through the schema API",
+      "basePriority": 98,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-106",
+      "title": "ferrosa-jsonb — D18/D18a total order, value Eq, normalized Hash and Debug, validating serde",
+      "status": "pending",
+      "notes": "D24 PG-first slice packet: priority raised so it comes first in ready order.",
+      "depends_on": [
+        "T-105"
+      ],
+      "batch": 7,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_order_total_antisymmetric_transitive",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_eq_ord_hash_agree",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_eq_implies_hash_eq_across_scales",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_debug_is_injective_and_untruncated",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_object_order_uses_pg_key_order",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_sort_large_vec_does_not_panic",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_serde_validates_and_bounds_size",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-106-ferrosa-jsonb-d18d18a-total-order-value-eq-normalized-hash-and-debug-validating-serde",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.5",
+        "ferrosa-suite/specs/jsonb/components.md K5",
+        "ferrosa-suite/specs/jsonb/decisions.md D18, D18a, D2a"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "D18/D18a total order, value Eq, normalized Hash and Debug, validating serde",
+      "basePriority": 98,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-150",
+      "title": "Type threading — CqlType::Jsonb and CqlValue::Jsonb with D18 Ord and the jsonb name entry",
+      "status": "pending",
+      "notes": "D24 PG-first slice packet: priority raised so it comes first in ready order.",
+      "depends_on": [
+        "T-106",
+        "T-022"
+      ],
+      "batch": 8,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-common cqlvalue_cmp_jsonb_is_not_always_equal",
+        "frg run --tee -- cargo test -p ferrosa-common type_names_jsonb_and_poc_alias",
+        "frg run --tee -- cargo clippy -p ferrosa-common --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-150-type-threading-cqltypejsonb-and-cqlvaluejsonb-with-d18-ord-and-the-jsonb-name-entry",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.7",
+        "ferrosa-suite/specs/jsonb/components.md K11",
+        "ferrosa-suite/specs/jsonb/dsm.md F1, R1"
+      ],
+      "goalRef": "G-type",
+      "goalSummary": "jsonb threaded through the type system, storage codec and schema rules",
+      "itemContribution": "CqlType::Jsonb and CqlValue::Jsonb with D18 Ord and the jsonb name entry",
+      "basePriority": 99,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-151",
+      "title": "Row-bridge — top-level jsonb cell codec with full validation and CorruptJsonb",
+      "status": "pending",
+      "notes": "D24 PG-first slice packet: priority raised so it comes first in ready order.",
+      "depends_on": [
+        "T-150",
+        "T-034"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-row-bridge rowbridge_jsonb_corrupt_cell_is_error",
+        "frg run --tee -- cargo test -p ferrosa-row-bridge mixed_version_read_of_future_envelope_is_error_not_null",
+        "frg run --tee -- cargo clippy -p ferrosa-row-bridge --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-151-row-bridge-top-level-jsonb-cell-codec-with-full-validation-and-corruptjsonb",
+        "ferrosa-suite/specs/jsonb/components.md K12",
+        "ferrosa-suite/specs/jsonb/data-flow.md §2.2 #24, #24a",
+        "ferrosa-suite/specs/jsonb/data-flow.md §4"
+      ],
+      "goalRef": "G-type",
+      "goalSummary": "jsonb threaded through the type system, storage codec and schema rules",
+      "itemContribution": "top-level jsonb cell codec with full validation and CorruptJsonb",
+      "basePriority": 97,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-154a",
+      "title": "Schema — jsonb refused in key positions; set, map-key and vector of jsonb refused (T-154 rules without the ledger)",
+      "status": "pending",
+      "notes": "Split from T-154 by D24. D24 PG-first slice packet.",
+      "depends_on": [
+        "T-150",
+        "T-027"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-schema jsonb_nested_in_key_is_refused",
+        "frg run --tee -- cargo test -p ferrosa-schema alter_type_add_jsonb_to_key_udt_is_refused",
+        "frg run --tee -- cargo test -p ferrosa-schema set_or_map_key_jsonb_rejected_on_every_path",
+        "frg run --tee -- cargo clippy -p ferrosa-schema --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-154a-schema-jsonb-refused-in-key-positions-set-map-key-and-vector-of-jsonb-refused-t-154-rules-without-the-ledger",
+        "ferrosa-suite/specs/jsonb/decisions.md D24",
+        "ferrosa-suite/specs/jsonb/components.md K13",
+        "ferrosa-suite/specs/jsonb/decisions.md D3, D21, D15a",
+        "ferrosa-suite/specs/jsonb/dsm.md R6.5 (one packet for registry edits)"
+      ],
+      "goalRef": "G-type",
+      "goalSummary": "jsonb threaded through the type system, storage codec and schema rules",
+      "itemContribution": "jsonb refused in key positions; set, map-key and vector of jsonb refused",
+      "basePriority": 97,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-160",
+      "title": "SQL engine — Value and ColumnType gain Jsonb, Json, JsonPath and TextArray; jsonb spill sizing",
+      "status": "pending",
+      "notes": "Board: t_f16cbbff D24 PG-first slice packet: priority raised so it comes first in ready order.",
+      "depends_on": [
+        "T-150",
+        "T-130"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sql sql_group_by_jsonb_scale_insensitive",
+        "frg run --tee -- cargo test -p ferrosa-sql sql_order_by_jsonb_never_equal_fallback",
+        "frg run --tee -- cargo test -p ferrosa-sql sql_spill_round_trip_bigdecimal_jsonb",
+        "frg run --tee -- cargo clippy -p ferrosa-sql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-postgres"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-160-sql-engine-value-and-columntype-gain-jsonb-json-jsonpath-and-textarray-jsonb-spill-sizing",
+        "ferrosa-suite/specs/jsonb/components.md K19, K19d"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "Value and ColumnType gain Jsonb, Json, JsonPath and TextArray; jsonb spill sizing",
+      "basePriority": 97,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-300",
+      "title": "Interim jsonb DDL gate — allowed on a standalone node only, refused loudly in every other deployment mode until the D15a ledger (D24)",
+      "status": "pending",
+      "notes": "New packet from D24. D24 PG-first slice packet.",
+      "depends_on": [
+        "T-154a"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster jsonb_ddl_permitted_only_standalone",
+        "frg run --tee -- cargo test -p ferrosa-schema jsonb_schema_change_refused_at_apply_outside_standalone",
+        "frg run --tee -- cargo test -p ferrosa-cluster leaving_standalone_refused_while_jsonb_exists",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster -p ferrosa-schema -p ferrosa --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-300-interim-jsonb-ddl-gate-allowed-on-a-standalone-node-only-refused-loudly-in-every-other-deployment-mode-until-the-d15a-ledger-d24",
+        "ferrosa-suite/specs/jsonb/decisions.md D24"
+      ],
+      "goalRef": "G-type",
+      "goalSummary": "jsonb threaded through the type system, storage codec and schema rules",
+      "itemContribution": "single-node jsonb DDL allowed, every other deployment mode refused until the D15a ledger",
+      "basePriority": 97,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-161a",
+      "title": "PG wire — jsonb (OID 3802) text and binary formats, parameter decode and describe, catalog row (D24 slice part of T-161)",
+      "status": "pending",
+      "notes": "Split from T-161 by D24. D24 PG-first slice packet.",
+      "depends_on": [
+        "T-160",
+        "T-023",
+        "T-132a",
+        "T-151",
+        "T-103",
+        "T-015"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_jsonb_wire_version_byte_rules",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_invalid_jsonb_param_is_22p02_not_null",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_jsonb_describe_reports_3802",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_jsonb_literal_and_text_param_round_trip",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-161a-pg-wire-jsonb-oid-3802-text-and-binary-formats-parameter-decode-and-describe-catalog-row-d24-slice-part-of-t-161",
+        "ferrosa-suite/specs/jsonb/decisions.md D24",
+        "ferrosa-suite/specs/jsonb/decisions.md D11",
+        "ferrosa-suite/specs/jsonb/components.md K20",
+        "ferrosa-suite/specs/jsonb/data-flow.md §2.1 #11, #12"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "jsonb OID 3802 in text and binary formats, parameter decode and describe, catalog row",
+      "basePriority": 98,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-301",
+      "title": "PG-first slice acceptance — tokio-postgres end to end and the postgres:16 differential oracle over jsonb DDL, INSERT and SELECT (D24)",
+      "status": "pending",
+      "notes": "New packet from D24. D24 PG-first slice packet.",
+      "depends_on": [
+        "T-161a",
+        "T-300"
+      ],
+      "batch": 11,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_jsonb_slice_end_to_end_single_node",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_jsonb_ddl_refused_outside_standalone_is_0a000",
+        "frg run --tee -- cargo test -p ferrosa-postgres --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-301-pg-first-slice-acceptance-tokio-postgres-end-to-end-and-the-postgres16-differential-oracle-over-jsonb-ddl-insert-and-select-d24",
+        "ferrosa-suite/specs/jsonb/decisions.md D24"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "prove the slice end to end and against postgres:16",
+      "basePriority": 99,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-001",
+      "title": "UDF — enforce StoreLimits from external config on every Store (D23)",
+      "status": "in_progress",
+      "notes": "Board: t_ca6021b6 In flight on local branch fix/udf-store-limits (.claude/worktrees/agent-a1f843d7fe08e2ba6); not re-planned. Complete when merged.",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-udf udf_store_limits_every_path",
+        "frg run --tee -- cargo clippy -p ferrosa-udf --all-targets -- -D warnings",
+        "frg run --tee -- cargo check -p ferrosa-cql --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-001-udf-enforce-storelimits-from-external-config-on-every-store-d23",
+        "ferrosa-suite/specs/jsonb/decisions.md D23",
+        "ferrosa-suite/specs/jsonb/components.md K23",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-E1"
+      ],
+      "claimed_by": "external:fix/udf-store-limits",
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "enforce StoreLimits from external config on every Store (D23)",
+      "basePriority": 95,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-002",
+      "title": "CQL — conditional updates fail closed without SELECT (D22)",
+      "status": "in_progress",
+      "notes": "Board: t_9d641778 In flight on local branch fix/lwt-fail-closed-select (.claude/worktrees/agent-a6c0e607f67846788); not re-planned. Complete when merged.",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql conditional_routes_require_select",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-002-cql-conditional-updates-fail-closed-without-select-d22",
+        "ferrosa-suite/specs/jsonb/decisions.md D22",
+        "ferrosa-suite/specs/jsonb/components.md K18",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-I2"
+      ],
+      "claimed_by": "external:fix/lwt-fail-closed-select",
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "conditional updates fail closed without SELECT (D22)",
+      "basePriority": 95,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-003",
+      "title": "Bolt — bound PackStream nesting depth before auth",
+      "status": "in_progress",
+      "notes": "Board: t_edfe90f9 In flight on local branch fix/bolt-packstream-depth (.claude/worktrees/agent-a82471d3e3be900a4); not re-planned. Complete when merged.",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-graph bolt_hello_deep_nesting_rejected_before_auth",
+        "frg run --tee -- cargo clippy -p ferrosa-graph --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-003-bolt-bound-packstream-nesting-depth-before-auth",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D0",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-53"
+      ],
+      "claimed_by": "external:fix/bolt-packstream-depth",
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "bound PackStream nesting depth before auth",
+      "basePriority": 95,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-012",
+      "title": "Graph — non-literal property values fail loud instead of storing empty bytes",
+      "status": "completed",
+      "notes": "Board: t_bfb0f2da Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-graph graph_non_literal_property_is_typed_error",
+        "frg run --tee -- cargo clippy -p ferrosa-graph --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-012-graph-non-literal-property-values-fail-loud-instead-of-storing-empty-bytes",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-50",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M10"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "non-literal property values fail loud instead of storing empty bytes",
+      "basePriority": 88,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-015",
+      "title": "Postgres — parameter decode errors are 22P02, unknown OIDs are refused",
+      "status": "completed",
+      "notes": "Board: t_52021d2b Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_param_parse_failure_is_22p02_not_null",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_param_unknown_oid_is_refused",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-015-postgres-parameter-decode-errors-are-22p02-unknown-oids-are-refused",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-42",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-T12"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "parameter decode errors are 22P02, unknown OIDs are refused",
+      "basePriority": 88,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-016",
+      "title": "Flight — DoPut never omits a column of an unsupported type",
+      "status": "completed",
+      "notes": "Board: t_f112e39f Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-flight flight_put_unsupported_column_fails_loud",
+        "frg run --tee -- cargo clippy -p ferrosa-flight --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-016-flight-doput-never-omits-a-column-of-an-unsupported-type",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-65",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-T4"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "DoPut never omits a column of an unsupported type",
+      "basePriority": 85,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-020",
+      "title": "Common — exhaustive CqlValue/CqlType/DataType matches and a no-wildcard test (R5.1)",
+      "status": "completed",
+      "notes": "Board: t_6c821792 Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-common cqlvalue_cmp_has_no_equal_wildcard",
+        "frg run --tee -- cargo test -p ferrosa-common no_wildcard_default_for_new_variant",
+        "frg run --tee -- cargo clippy -p ferrosa-common --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-020-common-exhaustive-cqlvaluecqltypedatatype-matches-and-a-no-wildcard-test-r51",
+        "ferrosa-suite/specs/jsonb/dsm.md F4",
+        "ferrosa-suite/specs/jsonb/dsm.md R5.1",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M3",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.7"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "exhaustive CqlValue/CqlType/DataType matches and a no-wildcard test (R5.1)",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-025",
+      "title": "CI — serde_json feature guard, arrow-free guard, wider driver-smoke filter",
+      "status": "completed",
+      "notes": "Board: t_22836031 Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- bash scripts/ci/guard-serde-json-features.sh",
+        "frg run --tee -- bash scripts/ci/guard-arrow-free.sh ferrosa-common"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-025-ci-serdejson-feature-guard-arrow-free-guard-wider-driver-smoke-filter",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M8, M12",
+        "ferrosa-suite/specs/jsonb/dsm.md R2"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "serde_json feature guard, arrow-free guard, wider driver-smoke filter",
+      "basePriority": 72,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-027",
+      "title": "Index — a replicated CREATE INDEX builds on every receiving node",
+      "status": "completed",
+      "notes": "Board: t_1f2741a0 Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster replicated_create_index_builds_on_receiving_node",
+        "frg run --tee -- cargo test -p ferrosa-cluster --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-027-index-a-replicated-create-index-builds-on-every-receiving-node",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-70"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "a replicated CREATE INDEX builds on every receiving node",
+      "basePriority": 92,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-028",
+      "title": "Index — CREATE INDEX covers rows still in the memtable",
+      "status": "pending",
+      "notes": "Board: t_6534b49e",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage create_index_covers_memtable_resident_rows",
+        "frg run --tee -- cargo test -p ferrosa-storage create_index_during_concurrent_writes_no_false_negatives",
+        "frg run --tee -- cargo clippy -p ferrosa-storage --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-028-index-create-index-covers-rows-still-in-the-memtable",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-71"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "CREATE INDEX covers rows still in the memtable",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-029",
+      "title": "SQL executor — prove blocking operators spill by resident bytes (verify t_50d99192)",
+      "status": "completed",
+      "notes": "Board: t_50d99192 Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sql sql_sort_spills_past_budget",
+        "frg run --tee -- cargo test -p ferrosa-sql sql_hash_aggregate_and_join_spill_past_budget",
+        "frg run --tee -- cargo clippy -p ferrosa-sql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-postgres"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-029-sql-executor-prove-blocking-operators-spill-by-resident-bytes-verify-t50d99192",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-43",
+        "ferrosa-suite/specs/jsonb/components.md K19d",
+        "ferrosa-suite/specs/jsonb/overview.md WP-F current state"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "prove blocking operators spill by resident bytes (verify t_50d99192)",
+      "basePriority": 84,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-032",
+      "title": "Remote index builder — authenticate callers and issue job ids from the engine",
+      "status": "completed",
+      "notes": "Board: t_d22cd4c0 Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-index-builder index_builder_rejects_unauthenticated_request",
+        "frg run --tee -- cargo test -p ferrosa-index-builder index_builder_rejects_caller_supplied_paths",
+        "frg run --tee -- cargo clippy -p ferrosa-index-builder --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-032-remote-index-builder-authenticate-callers-and-issue-job-ids-from-the-engine",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-T3",
+        "ferrosa-suite/specs/jsonb/threat-model.md §5 G5"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "authenticate callers and issue job ids from the engine",
+      "basePriority": 90,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-033",
+      "title": "SPARQL — exact decimal and integer comparison in FILTER",
+      "status": "pending",
+      "notes": "Board: t_a9adf192",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sparql sparql_filter_exact_integer_equality",
+        "frg run --tee -- cargo test -p ferrosa-sparql sparql_filter_decimal_order_40_digits",
+        "frg run --tee -- cargo clippy -p ferrosa-sparql --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-033-sparql-exact-decimal-and-integer-comparison-in-filter",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-57",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md H4, M7"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "exact decimal and integer comparison in FILTER",
+      "basePriority": 82,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-034",
+      "title": "Row-bridge — a corrupt collection element is an error, not None",
+      "status": "completed",
+      "notes": "Board: t_170d3fa5 Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-row-bridge collection_corrupt_element_is_error_not_none",
+        "frg run --tee -- cargo clippy -p ferrosa-row-bridge --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-034-row-bridge-a-corrupt-collection-element-is-an-error-not-none",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-78",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-T8"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "a corrupt collection element is an error, not None",
+      "basePriority": 80,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-035",
+      "title": "CQL — DISTINCT keys rows by value, not by Debug text",
+      "status": "pending",
+      "notes": "Board: t_2ee4d264",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql distinct_keys_by_value_not_debug",
+        "frg run --tee -- cargo test -p ferrosa-cql cqlvalue_hash_consistent_with_eq",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-035-cql-distinct-keys-rows-by-value-not-by-debug-text",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-11",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-I3"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "DISTINCT keys rows by value, not by Debug text",
+      "basePriority": 82,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-120",
+      "title": "Ledger gate — confirm deployed clusters negotiate internode features (T13)",
+      "status": "pending",
+      "notes": "Board: t_d00cc465",
+      "batch": 1,
+      "verification": [
+        "frg task get t_d00cc465"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-120-ledger-gate-confirm-deployed-clusters-negotiate-internode-features-t13",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.8 Open verification (T13)"
+      ],
+      "goalRef": "G-rollout",
+      "goalSummary": "Safe mixed-version rollout of jsonb behind a Raft capability ledger",
+      "itemContribution": "confirm deployed clusters negotiate internode features (T13)",
+      "basePriority": 78,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-200",
+      "title": "SPARQL — rdf_triples object key carries term kind, datatype and language (D13b, D13c)",
+      "status": "pending",
+      "notes": "Board: t_16b6495f, t_3f288bd5",
+      "batch": 1,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sparql rdf_key_separates_datatype_lang_and_kind",
+        "frg run --tee -- cargo test -p ferrosa-sparql rdf_key_object_too_long_is_refused",
+        "frg run --tee -- cargo clippy -p ferrosa-sparql --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-200-sparql-rdftriples-object-key-carries-term-kind-datatype-and-language-d13b-d13c",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.11 SPARQL table key",
+        "ferrosa-suite/specs/jsonb/components.md K22 Key",
+        "ferrosa-suite/specs/jsonb/decisions.md D13b, D13c"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "rdf_triples object key carries term kind, datatype and language (D13b, D13c)",
+      "basePriority": 80,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-010",
+      "title": "Bolt — allocate PackStream containers by bytes present, not declared count",
+      "status": "pending",
+      "notes": "Board: t_3e665492",
+      "depends_on": [
+        "T-003"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-graph bolt_packstream_declared_count_does_not_preallocate",
+        "frg run --tee -- cargo clippy -p ferrosa-graph --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-010-bolt-allocate-packstream-containers-by-bytes-present-not-declared-count",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D0b"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "allocate PackStream containers by bytes present, not declared count",
+      "basePriority": 88,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-100",
+      "title": "ferrosa-jsonb — crate scaffold, error types, Limits and hard ceilings",
+      "status": "completed",
+      "notes": "Board: t_4968932b Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "depends_on": [
+        "T-025"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_limits_tunable_above_hard_ceiling_refuses_startup",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_limits_zero_refuses_startup",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_limits_above_commitlog_segment_refuses_startup",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_limits_toml_wins_over_env",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings",
+        "frg run --tee -- bash scripts/ci/guard-arrow-free.sh ferrosa-common ferrosa-jsonb"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-100-ferrosa-jsonb-crate-scaffold-error-types-limits-and-hard-ceilings",
+        "ferrosa-suite/specs/jsonb/components.md K1 (Limits, HardCeilings, errors)",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.3 limits",
+        "ferrosa-suite/specs/jsonb/decisions.md D14, D14b, D14d"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "crate scaffold, error types, Limits and hard ceilings",
+      "basePriority": 90,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-121",
+      "title": "Ledger — RAFT_CAPABILITY_LEDGER_V1 handshake feature and capability-set extension",
+      "status": "pending",
+      "depends_on": [
+        "T-120"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-net ledger_handshake_negotiates_feature_with_new_peer",
+        "frg run --tee -- cargo test -p ferrosa-net ledger_handshake_old_peer_sees_no_feature",
+        "frg run --tee -- cargo clippy -p ferrosa-net --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-121-ledger-raftcapabilityledgerv1-handshake-feature-and-capability-set-extension",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.8 bootstrap 1, enforcement 1",
+        "ferrosa-suite/specs/jsonb/components.md K14"
+      ],
+      "goalRef": "G-rollout",
+      "goalSummary": "Safe mixed-version rollout of jsonb behind a Raft capability ledger",
+      "itemContribution": "RAFT_CAPABILITY_LEDGER_V1 handshake feature and capability-set extension",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-140",
+      "title": "Arrow — upgrade ferrosa-flight to arrow, arrow-flight and parquet-variant =60.0.0 with tonic 0.14",
+      "status": "pending",
+      "notes": "D24: hold until T-150 and T-160 are merged; the Cargo.lock rule would otherwise stall the PG-first slice.",
+      "depends_on": [
+        "T-016",
+        "T-025"
+      ],
+      "batch": 2,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-flight flight_existing_rpc_matrix_after_arrow60",
+        "frg run --tee -- cargo test -p ferrosa-flight --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-flight --all-targets -- -D warnings",
+        "frg run --tee -- bash scripts/ci/guard-arrow-free.sh ferrosa-common ferrosa-jsonb",
+        "frg run --tee -- cargo clippy --workspace --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-140-arrow-upgrade-ferrosa-flight-to-arrow-arrow-flight-and-parquet-variant-6000-with-tonic-014",
+        "ferrosa-suite/specs/jsonb/dsm.md F6, R3",
+        "ferrosa-suite/specs/jsonb/decisions.md D5a"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "upgrade ferrosa-flight to arrow, arrow-flight and parquet-variant =60.0.0 with tonic 0.14",
+      "basePriority": 70,
+      "effort": "large",
+      "critical": false
+    },
+    {
+      "id": "T-011",
+      "title": "Bolt — refuse every message other than LOGON before authentication",
+      "status": "pending",
+      "notes": "Board: t_e7452246",
+      "depends_on": [
+        "T-010"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-graph bolt_run_before_logon_is_refused",
+        "frg run --tee -- cargo clippy -p ferrosa-graph --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-011-bolt-refuse-every-message-other-than-logon-before-authentication",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-E3",
+        "ferrosa-suite/specs/jsonb/threat-model.md §5 G10"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "refuse every message other than LOGON before authentication",
+      "basePriority": 86,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-013",
+      "title": "Graph — extract cell_codec from expand.rs with typed errors (R5.4)",
+      "status": "pending",
+      "notes": "Board: t_b677b388",
+      "depends_on": [
+        "T-022",
+        "T-012"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-graph graph_cell_codec_round_trips_every_supported_type",
+        "frg run --tee -- cargo test -p ferrosa-graph graph_cell_codec_unknown_type_is_typed_error",
+        "frg run --tee -- cargo clippy -p ferrosa-graph --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-013-graph-extract-cellcodec-from-expandrs-with-typed-errors-r54",
+        "ferrosa-suite/specs/jsonb/dsm.md R4 (graph tables #10, #11)",
+        "ferrosa-suite/specs/jsonb/dsm.md R5.4",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-51"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "extract cell_codec from expand.rs with typed errors (R5.4)",
+      "basePriority": 84,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-017",
+      "title": "CQL — cell decode and wire encode are exhaustive and loud (R5.1 CQL sites)",
+      "status": "pending",
+      "notes": "Board: t_ae641cc7, t_6c821792",
+      "depends_on": [
+        "T-020",
+        "T-022"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql cql_cell_decode_short_cell_is_error",
+        "frg run --tee -- cargo test -p ferrosa-cql cql_cell_decode_duration_not_blob",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-017-cql-cell-decode-and-wire-encode-are-exhaustive-and-loud-r51-cql-sites",
+        "ferrosa-suite/specs/jsonb/dsm.md F4",
+        "ferrosa-suite/specs/jsonb/dsm.md R5.1",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M3",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-18"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "cell decode and wire encode are exhaustive and loud (R5.1 CQL sites)",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-024",
+      "title": "CQL — function registry with overload resolution (R5.2)",
+      "status": "pending",
+      "depends_on": [
+        "T-022"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql function_registry_parity_existing_builtins",
+        "frg run --tee -- cargo test -p ferrosa-cql function_registry_overload_by_argument_type",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-024-cql-function-registry-with-overload-resolution-r52",
+        "ferrosa-suite/specs/jsonb/dsm.md R5.2",
+        "ferrosa-suite/specs/jsonb/components.md K16",
+        "ferrosa-suite/specs/jsonb/decisions.md D8, T5"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "function registry with overload resolution (R5.2)",
+      "basePriority": 84,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-101",
+      "title": "ferrosa-jsonb — exact Number with scale, D14a digit caps on the lexeme",
+      "status": "completed",
+      "notes": "Board: t_f0eb51ab Completed on the integration branch feat/jsonb (recorded during the D24 re-sequencing).",
+      "depends_on": [
+        "T-100"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_number_boundaries_round_trip",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_number_digit_caps_at_boundary",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_number_scale_follows_pg_numeric",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_number_f64_shortest_round_trip",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-101-ferrosa-jsonb-exact-number-with-scale-d14a-digit-caps-on-the-lexeme",
+        "ferrosa-suite/specs/jsonb/components.md K3",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.2 C9",
+        "ferrosa-suite/specs/jsonb/data-flow.md §2.1 #2, #3, #3a, #6, #7",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D2"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "exact Number with scale, D14a digit caps on the lexeme",
+      "basePriority": 92,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-122",
+      "title": "Ledger — appended RaftOp variants, CapabilityLedger state and FRS1 snapshot frame",
+      "status": "pending",
+      "notes": "Board: t_67aa61ae",
+      "depends_on": [
+        "T-121",
+        "T-027"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster snapshot_install_preserves_feature_gates",
+        "frg run --tee -- cargo test -p ferrosa-cluster snapshot_without_gate_fields_after_open_is_loud",
+        "frg run --tee -- cargo test -p ferrosa-cluster ledger_never_enabled_while_a_member_lacks_feature",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-122-ledger-appended-raftop-variants-capabilityledger-state-and-frs1-snapshot-frame",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.8 replicated state, bootstrap 2-4",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-27"
+      ],
+      "goalRef": "G-rollout",
+      "goalSummary": "Safe mixed-version rollout of jsonb behind a Raft capability ledger",
+      "itemContribution": "appended RaftOp variants, CapabilityLedger state and FRS1 snapshot frame",
+      "basePriority": 88,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-126",
+      "title": "Internode — mutual TLS and a challenge-based PSK before gates are used in production",
+      "status": "pending",
+      "notes": "Board: t_b6c820f4",
+      "depends_on": [
+        "T-121"
+      ],
+      "batch": 3,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-net internode_mutual_tls_rejects_unknown_client_cert",
+        "frg run --tee -- cargo test -p ferrosa-net internode_psk_replay_is_refused",
+        "frg run --tee -- cargo clippy -p ferrosa-net --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-126-internode-mutual-tls-and-a-challenge-based-psk-before-gates-are-used-in-production",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-T2",
+        "ferrosa-suite/specs/jsonb/threat-model.md §5 G4"
+      ],
+      "goalRef": "G-rollout",
+      "goalSummary": "Safe mixed-version rollout of jsonb behind a Raft capability ledger",
+      "itemContribution": "mutual TLS and a challenge-based PSK before gates are used in production",
+      "basePriority": 76,
+      "effort": "large",
+      "critical": false
+    },
+    {
+      "id": "T-014",
+      "title": "Graph — ORDER BY compares numbers exactly and never maps mixed kinds to Equal",
+      "status": "pending",
+      "notes": "Board: t_9f8e435d",
+      "depends_on": [
+        "T-013"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-graph graph_order_by_large_integers_exact",
+        "frg run --tee -- cargo test -p ferrosa-graph graph_compare_json_values_is_total",
+        "frg run --tee -- cargo clippy -p ferrosa-graph --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-014-graph-order-by-compares-numbers-exactly-and-never-maps-mixed-kinds-to-equal",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-52",
+        "ferrosa-suite/specs/jsonb/dsm.md F1 notes"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "ORDER BY compares numbers exactly and never maps mixed kinds to Equal",
+      "basePriority": 82,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-018",
+      "title": "CQL — MIN/MAX use the type comparator, SUM/AVG stay exact",
+      "status": "pending",
+      "notes": "Board: t_aef7608f",
+      "depends_on": [
+        "T-017"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql cql_min_max_uses_type_comparator",
+        "frg run --tee -- cargo test -p ferrosa-cql cql_sum_decimal_varint_exact",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-018-cql-minmax-use-the-type-comparator-sumavg-stay-exact",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-38",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M11"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "MIN/MAX use the type comparator, SUM/AVG stay exact",
+      "basePriority": 86,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-026",
+      "title": "Fuzz — cargo-fuzz target over Bolt PackStream decode",
+      "status": "pending",
+      "notes": "Board: t_1a4b48ac",
+      "depends_on": [
+        "T-011"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-graph packstream_decode_fuzz_corpus_bounded",
+        "frg run --tee -- cargo clippy -p ferrosa-graph --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-026-fuzz-cargo-fuzz-target-over-bolt-packstream-decode",
+        "ferrosa-suite/specs/jsonb/threat-model.md §5 G2",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M12"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "cargo-fuzz target over Bolt PackStream decode",
+      "basePriority": 70,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-031",
+      "title": "CQL — per-request timeout with cancellation",
+      "status": "pending",
+      "notes": "Board: t_28f713c2",
+      "depends_on": [
+        "T-024"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql cql_request_timeout_cancels_filtered_scan",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-031-cql-per-request-timeout-with-cancellation",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D11, JB-D14"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "per-request timeout with cancellation",
+      "basePriority": 80,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-123",
+      "title": "Ledger — gate opening with apply-time re-check at the log index",
+      "status": "pending",
+      "depends_on": [
+        "T-122"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster jsonb_ddl_before_gate_entry_is_refused_at_apply",
+        "frg run --tee -- cargo test -p ferrosa-cluster gate_check_is_deterministic_on_log_replay",
+        "frg run --tee -- cargo test -p ferrosa-cluster gate_refusal_does_not_halt_state_machine",
+        "frg run --tee -- cargo test -p ferrosa-cluster join_mid_gate_keeps_gate_closed_or_refuses_join",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-123-ledger-gate-opening-with-apply-time-re-check-at-the-log-index",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.8 opening a gate, DDL check API"
+      ],
+      "goalRef": "G-rollout",
+      "goalSummary": "Safe mixed-version rollout of jsonb behind a Raft capability ledger",
+      "itemContribution": "gate opening with apply-time re-check at the log index",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-124",
+      "title": "Ledger — bind capability claims to the authenticated peer",
+      "status": "pending",
+      "notes": "Board: t_91e7ffbc",
+      "depends_on": [
+        "T-122"
+      ],
+      "batch": 4,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster publish_capabilities_for_other_host_is_refused",
+        "frg run --tee -- cargo test -p ferrosa-cluster gate_open_requires_live_handshake_attestation",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-124-ledger-bind-capability-claims-to-the-authenticated-peer",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-S1",
+        "ferrosa-suite/specs/jsonb/threat-model.md §5 G4"
+      ],
+      "goalRef": "G-rollout",
+      "goalSummary": "Safe mixed-version rollout of jsonb behind a Raft capability ledger",
+      "itemContribution": "bind capability claims to the authenticated peer",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-019",
+      "title": "CQL — decimal and varint literals parse exactly, never through f64",
+      "status": "pending",
+      "notes": "Board: t_9f7d30c6",
+      "depends_on": [
+        "T-018"
+      ],
+      "batch": 5,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql cql_decimal_literal_40_digits_exact",
+        "frg run --tee -- cargo test -p ferrosa-cql cql_bigint_literal_out_of_range_is_error",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-019-cql-decimal-and-varint-literals-parse-exactly-never-through-f64",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M7",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-36"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "decimal and varint literals parse exactly, never through f64",
+      "basePriority": 82,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-125",
+      "title": "Ledger — peer-side enforcement, startup refusal and restore refusal once a gate is open",
+      "status": "pending",
+      "depends_on": [
+        "T-123",
+        "T-124"
+      ],
+      "batch": 5,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster node_without_jsonb_cap_refused_after_gate_open",
+        "frg run --tee -- cargo test -p ferrosa-cluster restore_jsonb_schema_into_closed_gate_is_refused",
+        "frg run --tee -- cargo test -p ferrosa-cluster --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-125-ledger-peer-side-enforcement-startup-refusal-and-restore-refusal-once-a-gate-is-open",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.8 enforcement 1-4"
+      ],
+      "goalRef": "G-rollout",
+      "goalSummary": "Safe mixed-version rollout of jsonb behind a Raft capability ledger",
+      "itemContribution": "peer-side enforcement, startup refusal and restore refusal once a gate is open",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-112",
+      "title": "ferrosa-jsonb — export helpers: Variant pair out, bigdecimal and depth-128 detection",
+      "status": "pending",
+      "depends_on": [
+        "T-104"
+      ],
+      "batch": 6,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_export_detects_bigdecimal_and_depth",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-112-ferrosa-jsonb-export-helpers-variant-pair-out-bigdecimal-and-depth-128-detection",
+        "ferrosa-suite/specs/jsonb/components.md K10",
+        "ferrosa-suite/specs/jsonb/decisions.md D17"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "export helpers: Variant pair out, bigdecimal and depth-128 detection",
+      "basePriority": 60,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-107",
+      "title": "ferrosa-jsonb — query operators, containment with a comparison budget, SRF cursors",
+      "status": "pending",
+      "notes": "Board: t_28f37450",
+      "depends_on": [
+        "T-106"
+      ],
+      "batch": 8,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_ops_containment_edge_shapes",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_ops_contains_comparison_budget",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_srf_cursor_streams_without_materializing",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-107-ferrosa-jsonb-query-operators-containment-with-a-comparison-budget-srf-cursors",
+        "ferrosa-suite/specs/jsonb/components.md K6",
+        "ferrosa-suite/specs/jsonb/architecture.md §4",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D7"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "query operators, containment with a comparison budget, SRF cursors",
+      "basePriority": 86,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-109",
+      "title": "ferrosa-jsonb — mutation: set, insert, concat, delete key/index/path with PG semantics",
+      "status": "pending",
+      "depends_on": [
+        "T-106"
+      ],
+      "batch": 8,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_mutate_matches_pg_semantics_table",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_mutate_result_obeys_limits",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-109-ferrosa-jsonb-mutation-set-insert-concat-delete-keyindexpath-with-pg-semantics",
+        "ferrosa-suite/specs/jsonb/architecture.md §4 (mutation semantics)",
+        "ferrosa-suite/specs/jsonb/components.md K8"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "mutation: set, insert, concat, delete key/index/path with PG semantics",
+      "basePriority": 84,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-108",
+      "title": "ferrosa-jsonb — SQL/JSON path subset: iterative parser, streaming eval, budgets",
+      "status": "pending",
+      "notes": "Board: t_28f37450",
+      "depends_on": [
+        "T-107"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_path_unsupported_constructs_are_typed_errors",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_path_nested_parens_do_not_overflow",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_path_output_byte_budget",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-108-ferrosa-jsonb-sqljson-path-subset-iterative-parser-streaming-eval-budgets",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.6",
+        "ferrosa-suite/specs/jsonb/components.md K7",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D8, JB-D10"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "SQL/JSON path subset: iterative parser, streaming eval, budgets",
+      "basePriority": 84,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-110",
+      "title": "ferrosa-jsonb — versioned pure update op (OpVersion 1) with golden (op, base) corpus",
+      "status": "pending",
+      "notes": "Board: t_6da92d21",
+      "depends_on": [
+        "T-109"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_op_golden_corpus_v1",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_op_previous_release_corpus",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_op_apply_is_deterministic_across_threads",
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_op_unknown_version_fails_loud",
+        "frg run --tee -- cargo test -p ferrosa-jsonb fuzz_jsonb_op_decode",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-110-ferrosa-jsonb-versioned-pure-update-op-opversion-1-with-golden-op-base-corpus",
+        "ferrosa-suite/specs/jsonb/components.md K8a",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.13 items 1-3",
+        "ferrosa-suite/specs/jsonb/decisions.md D7b, D7c"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "versioned pure update op (OpVersion 1) with golden (op, base) corpus",
+      "basePriority": 90,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-111",
+      "title": "ferrosa-jsonb — index terms: order-preserving scalar_key and capped inverted terms",
+      "status": "pending",
+      "notes": "Board: t_e3b6849b, t_0ddfabce",
+      "depends_on": [
+        "T-107"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb scalar_key_order_matches_d18",
+        "frg run --tee -- cargo test -p ferrosa-jsonb inverted_candidates_superset_of_scan",
+        "frg run --tee -- cargo test -p ferrosa-jsonb inverted_terms_byte_caps",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-111-ferrosa-jsonb-index-terms-order-preserving-scalarkey-and-capped-inverted-terms",
+        "ferrosa-suite/specs/jsonb/components.md K9",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.12",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D12"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "index terms: order-preserving scalar_key and capped inverted terms",
+      "basePriority": 82,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-153",
+      "title": "Storage — external sort counts jsonb by encoded length and spills",
+      "status": "pending",
+      "depends_on": [
+        "T-150"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage order_by_over_large_jsonb_spills",
+        "frg run --tee -- cargo clippy -p ferrosa-storage --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-153-storage-external-sort-counts-jsonb-by-encoded-length-and-spills",
+        "ferrosa-suite/specs/jsonb/components.md K27",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M13"
+      ],
+      "goalRef": "G-type",
+      "goalSummary": "jsonb threaded through the type system, storage codec and schema rules",
+      "itemContribution": "external sort counts jsonb by encoded length and spills",
+      "basePriority": 78,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-156",
+      "title": "SSTable importer — refuse the POC JsonbType marshal class",
+      "status": "pending",
+      "depends_on": [
+        "T-150"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sstable sstable_import_refuses_poc_jsonb_class",
+        "frg run --tee -- cargo clippy -p ferrosa-sstable --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-156-sstable-importer-refuse-the-poc-jsonbtype-marshal-class",
+        "ferrosa-suite/specs/jsonb/components.md K28",
+        "ferrosa-suite/specs/jsonb/decisions.md D20"
+      ],
+      "goalRef": "G-type",
+      "goalSummary": "jsonb threaded through the type system, storage codec and schema rules",
+      "itemContribution": "refuse the POC JsonbType marshal class",
+      "basePriority": 55,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-157",
+      "title": "Jepsen harness — jsonb support in the CQL session client",
+      "status": "pending",
+      "depends_on": [
+        "T-150"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jepsen jepsen_cql_session_jsonb_round_trip",
+        "frg run --tee -- cargo clippy -p ferrosa-jepsen --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-157-jepsen-harness-jsonb-support-in-the-cql-session-client",
+        "ferrosa-suite/specs/jsonb/components.md K29"
+      ],
+      "goalRef": "G-verify",
+      "goalSummary": "End-to-end, live-infra and fault evidence that jsonb is correct",
+      "itemContribution": "jsonb support in the CQL session client",
+      "basePriority": 55,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-190",
+      "title": "Bolt read — jsonb as Map/List/scalar, dotted navigation, D12a float rule",
+      "status": "pending",
+      "notes": "Board: t_680a5bad",
+      "depends_on": [
+        "T-013",
+        "T-014",
+        "T-150",
+        "T-011",
+        "T-105",
+        "T-026"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-graph bolt_float_rule_numeric_not_textual",
+        "frg run --tee -- cargo test -p ferrosa-graph bolt_integral_float_round_trip_kind",
+        "frg run --tee -- cargo test -p ferrosa-graph graph_decode_jsonb_is_structured",
+        "frg run --tee -- cargo test -p ferrosa-graph bolt_opt_in_session_returns_inexact_as_string",
+        "frg run --tee -- cargo clippy -p ferrosa-graph --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-190-bolt-read-jsonb-as-maplistscalar-dotted-navigation-d12a-float-rule",
+        "ferrosa-suite/specs/jsonb/decisions.md D12, D12a",
+        "ferrosa-suite/specs/jsonb/components.md K21",
+        "ferrosa-suite/specs/jsonb/data-flow.md §2.3 #35"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "jsonb as Map/List/scalar, dotted navigation, D12a float rule",
+      "basePriority": 82,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-201",
+      "title": "SPARQL — rdf:JSON literals as jsonb: versioned SHA-256 key, object_jsonb, collision refusal",
+      "status": "pending",
+      "notes": "Board: t_07437a3f, t_896bf918",
+      "depends_on": [
+        "T-200",
+        "T-150",
+        "T-105"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sparql rdf_json_hash_is_versioned_and_golden",
+        "frg run --tee -- cargo test -p ferrosa-sparql rdf_json_forced_hash_collision_both_triples_survive",
+        "frg run --tee -- cargo test -p ferrosa-sparql rdf_json_delete_under_collision_removes_only_target",
+        "frg run --tee -- cargo test -p ferrosa-sparql sparql_rdf_json_insert_value_equal_is_noop",
+        "frg run --tee -- cargo clippy -p ferrosa-sparql --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-201-sparql-rdfjson-literals-as-jsonb-versioned-sha-256-key-objectjsonb-collision-refusal",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.11 SPARQL",
+        "ferrosa-suite/specs/jsonb/components.md K22",
+        "ferrosa-suite/specs/jsonb/decisions.md D13a, D13b"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "rdf:JSON literals as jsonb: versioned SHA-256 key, object_jsonb, collision refusal",
+      "basePriority": 84,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-210",
+      "title": "UDF — WIT ferrosa:udf@0.3.0 with jsonb-val (canonical text), validated on return",
+      "status": "pending",
+      "depends_on": [
+        "T-001",
+        "T-150"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-udf udf_jsonb_val_round_trip",
+        "frg run --tee -- cargo test -p ferrosa-udf udf_returning_oversized_jsonb_is_limit_error",
+        "frg run --tee -- cargo clippy -p ferrosa-udf --all-targets -- -D warnings",
+        "frg run --tee -- cargo check -p ferrosa-cql --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-210-udf-wit-ferrosaudf030-with-jsonb-val-canonical-text-validated-on-return",
+        "ferrosa-suite/specs/jsonb/decisions.md D16",
+        "ferrosa-suite/specs/jsonb/components.md K23"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "WIT ferrosa:udf@0.3.0 with jsonb-val (canonical text), validated on return",
+      "basePriority": 74,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-220",
+      "title": "Flight — export jsonb as arrow.parquet.variant; refuse bigdecimal or depth > 128 before the first batch",
+      "status": "pending",
+      "notes": "Board: t_e30bd8b0",
+      "depends_on": [
+        "T-140",
+        "T-150",
+        "T-112"
+      ],
+      "batch": 9,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-flight flight_bigdecimal_detected_before_first_batch",
+        "frg run --tee -- cargo test -p ferrosa-flight flight_jsonb_as_text_for_view_incapable_clients",
+        "frg run --tee -- cargo test -p ferrosa-flight flight_bigdecimal_string_opt_in_recorded",
+        "frg run --tee -- cargo clippy -p ferrosa-flight --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-220-flight-export-jsonb-as-arrowparquetvariant-refuse-bigdecimal-or-depth-128-before-the-first-batch",
+        "ferrosa-suite/specs/jsonb/decisions.md D17",
+        "ferrosa-suite/specs/jsonb/components.md K24"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "export jsonb as arrow.parquet.variant; refuse bigdecimal or depth > 128 before the first batch",
+      "basePriority": 70,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-113",
+      "title": "ferrosa-jsonb — every operation at depth 1000 on a 256 KiB stack (M6)",
+      "status": "pending",
+      "notes": "Board: t_b63c1aab",
+      "depends_on": [
+        "T-108",
+        "T-110",
+        "T-111"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jsonb jsonb_every_op_depth_1000_on_256kib_stack",
+        "frg run --tee -- cargo clippy -p ferrosa-jsonb --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-113-ferrosa-jsonb-every-operation-at-depth-1000-on-a-256-kib-stack-m6",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.3 (256 KiB acceptance)",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M6"
+      ],
+      "goalRef": "G-core",
+      "goalSummary": "One exact, canonical, fail-loud jsonb value model in ferrosa-jsonb",
+      "itemContribution": "every operation at depth 1000 on a 256 KiB stack (M6)",
+      "basePriority": 80,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-131",
+      "title": "PG DDL — parse DROP TABLE, ALTER TABLE ADD/DROP COLUMN, CREATE/DROP INDEX incl. expression and GIN targets",
+      "status": "pending",
+      "depends_on": [
+        "T-130",
+        "T-160"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sql pg_ddl_parse_alter_drop_index_forms",
+        "frg run --tee -- cargo clippy -p ferrosa-sql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-postgres"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-131-pg-ddl-parse-drop-table-alter-table-adddrop-column-createdrop-index-incl-expression-and-gin-targets",
+        "ferrosa-suite/specs/jsonb/decisions.md D10",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.10"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "parse DROP TABLE, ALTER TABLE ADD/DROP COLUMN, CREATE/DROP INDEX incl. expression and GIN targets",
+      "basePriority": 84,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-152",
+      "title": "Row-bridge — jsonb nested in list, map value, tuple and UDT with value-equality semantics (D21, D2a)",
+      "status": "pending",
+      "notes": "Board: t_218ef604",
+      "depends_on": [
+        "T-151"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-row-bridge frozen_collection_jsonb_equality_by_value",
+        "frg run --tee -- cargo test -p ferrosa-row-bridge collection_assembly_with_jsonb_dedups_by_value",
+        "frg run --tee -- cargo test -p ferrosa-row-bridge list_remove_by_value_jsonb_scale_insensitive",
+        "frg run --tee -- cargo test -p ferrosa-row-bridge frozen_jsonb_collection_repair_converges",
+        "frg run --tee -- cargo clippy -p ferrosa-row-bridge --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-152-row-bridge-jsonb-nested-in-list-map-value-tuple-and-udt-with-value-equality-semantics-d21-d2a",
+        "ferrosa-suite/specs/jsonb/decisions.md D21, D2a",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.5 value-equality sites",
+        "ferrosa-suite/specs/jsonb/components.md K12",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M15"
+      ],
+      "goalRef": "G-type",
+      "goalSummary": "jsonb threaded through the type system, storage codec and schema rules",
+      "itemContribution": "jsonb nested in list, map value, tuple and UDT with value-equality semantics (D21, D2a)",
+      "basePriority": 88,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-180",
+      "title": "Accord op frame — FRJBOP1 encode/decode; Mutation::deserialize refuses known frame magic",
+      "status": "pending",
+      "depends_on": [
+        "T-110"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage op_frame_never_decodes_as_raw_mutation",
+        "frg run --tee -- cargo test -p ferrosa-storage op_frame_round_trip",
+        "frg run --tee -- cargo clippy -p ferrosa-storage --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-180-accord-op-frame-frjbop1-encodedecode-mutationdeserialize-refuses-known-frame-magic",
+        "ferrosa-suite/specs/jsonb/components.md K18a",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.13 item 3",
+        "ferrosa-suite/specs/jsonb/threat-model.md §5 G11"
+      ],
+      "goalRef": "G-txn",
+      "goalSummary": "Transactional path updates agreed as deterministic ops under Accord",
+      "itemContribution": "FRJBOP1 encode/decode; Mutation::deserialize refuses known frame magic",
+      "basePriority": 86,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-191",
+      "title": "Cypher — lexer keeps decimal text; map and list literals write jsonb",
+      "status": "pending",
+      "notes": "Board: t_bfb0f2da",
+      "depends_on": [
+        "T-190",
+        "T-012"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-graph graph_create_map_literal_into_jsonb_not_empty",
+        "frg run --tee -- cargo test -p ferrosa-graph cypher_decimal_literal_exact_round_trip",
+        "frg run --tee -- cargo clippy -p ferrosa-graph --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-191-cypher-lexer-keeps-decimal-text-map-and-list-literals-write-jsonb",
+        "ferrosa-suite/specs/jsonb/decisions.md D12, D12a",
+        "ferrosa-suite/specs/jsonb/data-flow.md §2.1 #13, #15"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "lexer keeps decimal text; map and list literals write jsonb",
+      "basePriority": 80,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-202",
+      "title": "SPARQL — seven jsonb extension functions with exact xsd:integer/xsd:decimal results",
+      "status": "pending",
+      "depends_on": [
+        "T-201",
+        "T-033",
+        "T-108"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sparql sparql_filter_exact_decimal_from_jsonb",
+        "frg run --tee -- cargo test -p ferrosa-sparql sparql_jsonb_function_bad_argument_is_typed_error",
+        "frg run --tee -- cargo clippy -p ferrosa-sparql --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-202-sparql-seven-jsonb-extension-functions-with-exact-xsdintegerxsddecimal-results",
+        "ferrosa-suite/specs/jsonb/decisions.md D13",
+        "ferrosa-suite/specs/jsonb/components.md K22"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "seven jsonb extension functions with exact xsd:integer/xsd:decimal results",
+      "basePriority": 74,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-211",
+      "title": "UDF — 0.2.0 compatibility shim refuses jsonb loudly; AssemblyScript discriminant",
+      "status": "pending",
+      "depends_on": [
+        "T-210"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-udf udf_v0_2_component_with_jsonb_arg_is_abi_too_old",
+        "frg run --tee -- cargo test -p ferrosa-udf asc_udf_with_jsonb_arg_requires_jsonb_discriminant",
+        "frg run --tee -- cargo clippy -p ferrosa-udf --all-targets -- -D warnings",
+        "frg run --tee -- cargo check -p ferrosa-cql --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-211-udf-020-compatibility-shim-refuses-jsonb-loudly-assemblyscript-discriminant",
+        "ferrosa-suite/specs/jsonb/decisions.md D16",
+        "ferrosa-suite/specs/jsonb/components.md K23"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "0.2.0 compatibility shim refuses jsonb loudly; AssemblyScript discriminant",
+      "basePriority": 66,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-221",
+      "title": "Flight — validated DoPut of Variant through a typed bound mutation path",
+      "status": "pending",
+      "depends_on": [
+        "T-220"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-flight flight_put_foreign_variant_reencoded_or_refused",
+        "frg run --tee -- cargo test -p ferrosa-flight flight_put_refuses_primitive_63_from_foreign_variant",
+        "frg run --tee -- cargo test -p ferrosa-flight flight_put_jsonb_column_is_written",
+        "frg run --tee -- cargo clippy -p ferrosa-flight --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-221-flight-validated-doput-of-variant-through-a-typed-bound-mutation-path",
+        "ferrosa-suite/specs/jsonb/components.md K24",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-T4",
+        "ferrosa-suite/specs/jsonb/data-flow.md §2.1 #19"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "validated DoPut of Variant through a typed bound mutation path",
+      "basePriority": 66,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-230",
+      "title": "Index core — jsonb IndexType tags 8/9, extractor stage before add_row, ElementId in postings",
+      "status": "pending",
+      "depends_on": [
+        "T-111",
+        "T-150",
+        "T-028"
+      ],
+      "batch": 10,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-index jsonb_index_same_results_before_and_after_flush",
+        "frg run --tee -- cargo test -p ferrosa-index older_builder_rejects_jsonb_index_tags",
+        "frg run --tee -- cargo clippy -p ferrosa-index --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-index-builder"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-230-index-core-jsonb-indextype-tags-89-extractor-stage-before-addrow-elementid-in-postings",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.12",
+        "ferrosa-suite/specs/jsonb/components.md K25, K27"
+      ],
+      "goalRef": "G-index",
+      "goalSummary": "Path and inverted jsonb indexes over top-level and nested values",
+      "itemContribution": "jsonb IndexType tags 8/9, extractor stage before add_row, ElementId in postings",
+      "basePriority": 84,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-030",
+      "title": "Postgres — statement_timeout with cancellation",
+      "status": "pending",
+      "notes": "Board: t_28f713c2",
+      "depends_on": [
+        "T-023",
+        "T-161a"
+      ],
+      "batch": 11,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_statement_timeout_cancels_long_query",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_statement_timeout_default_from_config",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-030-postgres-statementtimeout-with-cancellation",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D11",
+        "ferrosa-suite/specs/jsonb/threat-model.md §5 G8"
+      ],
+      "goalRef": "G-prereq",
+      "goalSummary": "Remove the live bugs, silent fallbacks and hotspot coupling jsonb would inherit",
+      "itemContribution": "statement_timeout with cancellation",
+      "basePriority": 82,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-155",
+      "title": "Schema — system_schema reports text; true type in system_ferrosa_schema.column_types (D6a)",
+      "status": "pending",
+      "notes": "Board: t_4d151a77",
+      "depends_on": [
+        "T-300"
+      ],
+      "batch": 11,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-schema system_schema_columns_type_text_for_jsonb",
+        "frg run --tee -- cargo test -p ferrosa-schema column_types_table_tracks_ddl",
+        "frg run --tee -- cargo test -p ferrosa-schema --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-schema --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-155-schema-systemschema-reports-text-true-type-in-systemferrosaschemacolumntypes-d6a",
+        "ferrosa-suite/specs/jsonb/decisions.md D6a",
+        "ferrosa-suite/specs/jsonb/components.md K13"
+      ],
+      "goalRef": "G-type",
+      "goalSummary": "jsonb threaded through the type system, storage codec and schema rules",
+      "itemContribution": "system_schema reports text; true type in system_ferrosa_schema.column_types (D6a)",
+      "basePriority": 88,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-162",
+      "title": "SQL — expression grammar: jsonb operators, casts and function calls in SELECT, WHERE, SET, ORDER BY, HAVING",
+      "status": "pending",
+      "depends_on": [
+        "T-160",
+        "T-131"
+      ],
+      "batch": 11,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sql sql_parse_jsonb_operator_precedence",
+        "frg run --tee -- cargo test -p ferrosa-sql sql_parse_expression_positions",
+        "frg run --tee -- cargo clippy -p ferrosa-sql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-postgres"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-162-sql-expression-grammar-jsonb-operators-casts-and-function-calls-in-select-where-set-order-by-having",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.10.1",
+        "ferrosa-suite/specs/jsonb/components.md K19a grammar"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "expression grammar: jsonb operators, casts and function calls in SELECT, WHERE, SET, ORDER BY, HAVING",
+      "basePriority": 88,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-170",
+      "title": "CQL wire — jsonb bound as varchar text, returned as canonical text, prepared metadata varchar (D6)",
+      "status": "pending",
+      "depends_on": [
+        "T-150",
+        "T-300",
+        "T-031"
+      ],
+      "batch": 11,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql cql_result_jsonb_is_canonical_text",
+        "frg run --tee -- cargo test -p ferrosa-cql cql_bound_invalid_json_is_invalid_with_offset",
+        "frg run --tee -- cargo test -p ferrosa-cql cql_bound_scalar_text_into_jsonb_documents_type",
+        "frg run --tee -- cargo test -p ferrosa-cql cql_table_option_strict_duplicate_keys",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-170-cql-wire-jsonb-bound-as-varchar-text-returned-as-canonical-text-prepared-metadata-varchar-d6",
+        "ferrosa-suite/specs/jsonb/decisions.md D6",
+        "ferrosa-suite/specs/jsonb/components.md K15",
+        "ferrosa-suite/specs/jsonb/data-flow.md §2.3 #30"
+      ],
+      "goalRef": "G-cql",
+      "goalSummary": "CQL jsonb with POC functions, JSON statements and driver-safe metadata",
+      "itemContribution": "jsonb bound as varchar text, returned as canonical text, prepared metadata varchar (D6)",
+      "basePriority": 88,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-181",
+      "title": "Accord — PreAcceptV3 and RecoverOkV2 messages carrying the write set (D7c)",
+      "status": "pending",
+      "notes": "Board: t_3bbab945",
+      "depends_on": [
+        "T-180",
+        "T-121"
+      ],
+      "batch": 11,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster accord_preaccept_v3_round_trip",
+        "frg run --tee -- cargo test -p ferrosa-cluster accord_non_op_txn_uses_v2",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-181-accord-preacceptv3-and-recoverokv2-messages-carrying-the-write-set-d7c",
+        "ferrosa-suite/specs/jsonb/decisions.md D7c",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.13 item 4",
+        "ferrosa-suite/specs/jsonb/components.md K18a"
+      ],
+      "goalRef": "G-txn",
+      "goalSummary": "Transactional path updates agreed as deterministic ops under Accord",
+      "itemContribution": "PreAcceptV3 and RecoverOkV2 messages carrying the write set (D7c)",
+      "basePriority": 88,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-193",
+      "title": "Graph HTTP — keep the 128-level body limit; accept deeper jsonb as a string parameter (D14c)",
+      "status": "pending",
+      "notes": "Board: t_fcec44ec",
+      "depends_on": [
+        "T-191"
+      ],
+      "batch": 11,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-graph graph_http_depth_129_body_refused_string_param_accepted",
+        "frg run --tee -- cargo test -p ferrosa-graph bolt_return_depth_1000_jsonb_property",
+        "frg run --tee -- cargo clippy -p ferrosa-graph --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-193-graph-http-keep-the-128-level-body-limit-accept-deeper-jsonb-as-a-string-parameter-d14c",
+        "ferrosa-suite/specs/jsonb/decisions.md D14c",
+        "ferrosa-suite/specs/jsonb/data-flow.md §2.1 #9a"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "keep the 128-level body limit; accept deeper jsonb as a string parameter (D14c)",
+      "basePriority": 66,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-203",
+      "title": "SPARQL re-key window — dual-layout reads merged by timestamp; writes tombstone the legacy key",
+      "status": "pending",
+      "notes": "Board: t_354478fe",
+      "depends_on": [
+        "T-202"
+      ],
+      "batch": 11,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sparql rdf_bound_object_lookup_during_rekey_returns_all",
+        "frg run --tee -- cargo test -p ferrosa-sparql rdf_scan_during_rekey_merges_layouts",
+        "frg run --tee -- cargo test -p ferrosa-sparql rdf_insert_during_rekey_tombstones_legacy",
+        "frg run --tee -- cargo clippy -p ferrosa-sparql --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-203-sparql-re-key-window-dual-layout-reads-merged-by-timestamp-writes-tombstone-the-legacy-key",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.11 migration",
+        "ferrosa-suite/specs/jsonb/components.md K22 Read, Write",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-100"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "dual-layout reads merged by timestamp; writes tombstone the legacy key",
+      "basePriority": 86,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-222",
+      "title": "Flight — differential oracle against arrow-rs parquet-variant on extension-free values",
+      "status": "pending",
+      "depends_on": [
+        "T-220",
+        "T-221"
+      ],
+      "batch": 11,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-flight jsonb_extension_free_output_passes_variant_oracle",
+        "frg run --tee -- cargo clippy -p ferrosa-flight --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-222-flight-differential-oracle-against-arrow-rs-parquet-variant-on-extension-free-values",
+        "ferrosa-suite/specs/jsonb/decisions.md D5a",
+        "ferrosa-suite/specs/jsonb/dsm.md R2"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "differential oracle against arrow-rs parquet-variant on extension-free values",
+      "basePriority": 64,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-132b",
+      "title": "PG DDL — execute DROP TABLE and ALTER TABLE ADD/DROP COLUMN (remainder of T-132)",
+      "status": "pending",
+      "notes": "Split from T-132 by D24.",
+      "depends_on": [
+        "T-132a",
+        "T-131",
+        "T-030"
+      ],
+      "batch": 12,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_ddl_alter_add_drop_column",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_ddl_drop_table_if_exists",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-132b-pg-ddl-execute-drop-table-and-alter-table-adddrop-column-remainder-of-t-132",
+        "ferrosa-suite/specs/jsonb/decisions.md D24",
+        "ferrosa-suite/specs/jsonb/decisions.md D10",
+        "ferrosa-suite/specs/jsonb/dsm.md R4 layer 2 (#12)"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "execute DROP TABLE and ALTER TABLE ADD/DROP COLUMN through the schema API",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-154b",
+      "title": "Schema — jsonb DDL requires the ferrosa.jsonb.v1 capability gate at propose and apply; replaces T-300's standalone-only rule",
+      "status": "pending",
+      "notes": "Split from T-154 by D24.",
+      "depends_on": [
+        "T-155",
+        "T-125"
+      ],
+      "batch": 12,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-schema jsonb_ddl_refused_while_gate_closed",
+        "frg run --tee -- cargo test -p ferrosa-cluster jsonb_ddl_allowed_in_cluster_once_gate_open",
+        "frg run --tee -- cargo clippy -p ferrosa-schema -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-154b-schema-jsonb-ddl-requires-the-ferrosajsonbv1-capability-gate-at-propose-and-apply-replaces-t-300s-standalone-only-rule",
+        "ferrosa-suite/specs/jsonb/decisions.md D24",
+        "ferrosa-suite/specs/jsonb/components.md K13",
+        "ferrosa-suite/specs/jsonb/decisions.md D3, D21, D15a",
+        "ferrosa-suite/specs/jsonb/dsm.md R6.5 (one packet for registry edits)"
+      ],
+      "goalRef": "G-type",
+      "goalSummary": "jsonb threaded through the type system, storage codec and schema rules",
+      "itemContribution": "jsonb DDL requires the ferrosa.jsonb.v1 capability gate; replaces the standalone-only rule",
+      "basePriority": 90,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-163",
+      "title": "SQL — compiled non-recursive scalar expression evaluator over the jsonb core",
+      "status": "pending",
+      "depends_on": [
+        "T-162",
+        "T-107",
+        "T-109",
+        "T-108"
+      ],
+      "batch": 12,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sql pg_oracle_jsonb_mutation_functions",
+        "frg run --tee -- cargo test -p ferrosa-sql pg_oracle_jsonb_path_subset",
+        "frg run --tee -- cargo test -p ferrosa-sql pg_get_text_keeps_scale",
+        "frg run --tee -- cargo test -p ferrosa-sql sql_expr_eval_depth_bounded",
+        "frg run --tee -- cargo test -p ferrosa-sql --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-sql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-postgres"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-163-sql-compiled-non-recursive-scalar-expression-evaluator-over-the-jsonb-core",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.10.1",
+        "ferrosa-suite/specs/jsonb/components.md K19a"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "compiled non-recursive scalar expression evaluator over the jsonb core",
+      "basePriority": 90,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-171",
+      "title": "CQL DDL — jsonb type and the quoted POC custom-class alias (D20)",
+      "status": "pending",
+      "depends_on": [
+        "T-150",
+        "T-170"
+      ],
+      "batch": 12,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql cql_ddl_poc_jsonb_class_alias",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-171-cql-ddl-jsonb-type-and-the-quoted-poc-custom-class-alias-d20",
+        "ferrosa-suite/specs/jsonb/decisions.md D20",
+        "ferrosa-suite/specs/jsonb/components.md K15"
+      ],
+      "goalRef": "G-cql",
+      "goalSummary": "CQL jsonb with POC functions, JSON statements and driver-safe metadata",
+      "itemContribution": "jsonb type and the quoted POC custom-class alias (D20)",
+      "basePriority": 76,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-173",
+      "title": "CQL functions — the POC jsonb functions (14 names, 16 overloads) plus path_query and path_exists",
+      "status": "pending",
+      "depends_on": [
+        "T-024",
+        "T-170",
+        "T-108"
+      ],
+      "batch": 12,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql cql_jsonb_functions_match_poc_semantics_corpus",
+        "frg run --tee -- cargo test -p ferrosa-cql jsonb_get_untyped_bind_marker_is_rejected_or_typed",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-173-cql-functions-the-poc-jsonb-functions-14-names-16-overloads-plus-pathquery-and-pathexists",
+        "ferrosa-suite/specs/jsonb/decisions.md D8, T5",
+        "ferrosa-suite/specs/jsonb/components.md K16"
+      ],
+      "goalRef": "G-cql",
+      "goalSummary": "CQL jsonb with POC functions, JSON statements and driver-safe metadata",
+      "itemContribution": "the POC jsonb functions (14 names, 16 overloads) plus path_query and path_exists",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-182",
+      "title": "Accord — per-transaction op store outside the protocol log, fsynced before PreAcceptOK (D7c)",
+      "status": "pending",
+      "notes": "Board: t_3bbab945",
+      "depends_on": [
+        "T-181"
+      ],
+      "batch": 12,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster op_store_survives_restart_before_apply",
+        "frg run --tee -- cargo test -p ferrosa-cluster op_store_fsync_failure_refuses_preaccept",
+        "frg run --tee -- cargo test -p ferrosa-cluster protocol_log_stays_write_free",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-182-accord-per-transaction-op-store-outside-the-protocol-log-fsynced-before-preacceptok-d7c",
+        "ferrosa-suite/specs/jsonb/decisions.md D7c",
+        "ferrosa-suite/specs/jsonb/components.md K18a OpStore"
+      ],
+      "goalRef": "G-txn",
+      "goalSummary": "Transactional path updates agreed as deterministic ops under Accord",
+      "itemContribution": "per-transaction op store outside the protocol log, fsynced before PreAcceptOK (D7c)",
+      "basePriority": 88,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-204",
+      "title": "SPARQL migration tool — whole-store online re-key with checkpoints, resume and a report",
+      "status": "pending",
+      "notes": "Board: t_354478fe",
+      "depends_on": [
+        "T-203"
+      ],
+      "batch": 12,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-ctl rdf_rekey_crash_at_every_step",
+        "frg run --tee -- cargo test -p ferrosa-ctl rdf_json_migration_resume_counts_are_exact",
+        "frg run --tee -- cargo test -p ferrosa-ctl rdf_json_migration_leaves_invalid_rows_untouched",
+        "frg run --tee -- cargo test -p ferrosa-ctl rdf_rekey_reports_length_truncated_rows",
+        "frg run --tee -- cargo test -p ferrosa-ctl rdf_rekey_report_states_undetectable_collapse",
+        "frg run --tee -- cargo test -p ferrosa-ctl rdf_rekey_complete_switches_format",
+        "frg run --tee -- cargo clippy -p ferrosa-ctl --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-204-sparql-migration-tool-whole-store-online-re-key-with-checkpoints-resume-and-a-report",
+        "ferrosa-suite/specs/jsonb/components.md K22 Migration",
+        "ferrosa-suite/specs/jsonb/decisions.md D13b"
+      ],
+      "goalRef": "G-endpoints",
+      "goalSummary": "Bolt, SPARQL, UDF and Flight expose jsonb in their native idiom",
+      "itemContribution": "whole-store online re-key with checkpoints, resume and a report",
+      "basePriority": 84,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-133",
+      "title": "PG DDL — execute CREATE/DROP INDEX on plain columns through the CQL index path",
+      "status": "pending",
+      "depends_on": [
+        "T-132b",
+        "T-027"
+      ],
+      "batch": 13,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_ddl_create_index_plain_column",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_ddl_create_index_expression_refused_until_jsonb_indexes",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-133-pg-ddl-execute-createdrop-index-on-plain-columns-through-the-cql-index-path",
+        "ferrosa-suite/specs/jsonb/decisions.md D9 (PG CREATE INDEX)",
+        "ferrosa-suite/specs/jsonb/decisions.md D10"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "execute CREATE/DROP INDEX on plain columns through the CQL index path",
+      "basePriority": 74,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-164",
+      "title": "SQL planner — FROM items with lateral scope and pushdown rules",
+      "status": "pending",
+      "depends_on": [
+        "T-163"
+      ],
+      "batch": 13,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sql sql_plan_lateral_scope_resolution",
+        "frg run --tee -- cargo test -p ferrosa-sql sql_plan_srf_v1_restrictions_refused_by_name",
+        "frg run --tee -- cargo clippy -p ferrosa-sql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-postgres"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-164-sql-planner-from-items-with-lateral-scope-and-pushdown-rules",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.10.2",
+        "ferrosa-suite/specs/jsonb/components.md K19c"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "FROM items with lateral scope and pushdown rules",
+      "basePriority": 86,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-172",
+      "title": "CQL — server-side DESCRIBE that shows jsonb (D6a)",
+      "status": "pending",
+      "notes": "Board: t_fca28809",
+      "depends_on": [
+        "T-155",
+        "T-171"
+      ],
+      "batch": 13,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql server_describe_shows_jsonb",
+        "frg run --tee -- cargo test -p ferrosa-cql --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-172-cql-server-side-describe-that-shows-jsonb-d6a",
+        "ferrosa-suite/specs/jsonb/decisions.md D6a",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-110"
+      ],
+      "goalRef": "G-cql",
+      "goalSummary": "CQL jsonb with POC functions, JSON statements and driver-safe metadata",
+      "itemContribution": "server-side DESCRIBE that shows jsonb (D6a)",
+      "basePriority": 84,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-183",
+      "title": "Accord coordinator — forced read vote, op pre-evaluation, base digest, finalize_no_write on Refused",
+      "status": "pending",
+      "depends_on": [
+        "T-182"
+      ],
+      "batch": 13,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster derived_update_limit_error_finalizes_no_write",
+        "frg run --tee -- cargo test -p ferrosa-cluster derived_update_refused_on_replica_divergence",
+        "frg run --tee -- cargo test -p ferrosa-cluster op_limits_snapshot_used_on_replicas",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-183-accord-coordinator-forced-read-vote-op-pre-evaluation-base-digest-finalizenowrite-on-refused",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.13 items 5-6",
+        "ferrosa-suite/specs/jsonb/components.md K18a Coordinator"
+      ],
+      "goalRef": "G-txn",
+      "goalSummary": "Transactional path updates agreed as deterministic ops under Accord",
+      "itemContribution": "forced read vote, op pre-evaluation, base digest, finalize_no_write on Refused",
+      "basePriority": 88,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-161b",
+      "title": "PG wire — json (114) and jsonpath (4072) input and cast types, a json column reports jsonb, Postgrex round trip (remainder of T-161)",
+      "status": "pending",
+      "notes": "Split from T-161 by D24.",
+      "depends_on": [
+        "T-161a",
+        "T-133"
+      ],
+      "batch": 14,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_json_jsonpath_wire_version_byte_rules",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_json_column_reports_jsonb",
+        "frg run --tee -- cargo test -p ferrosa-postgres --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-161b-pg-wire-json-114-and-jsonpath-4072-input-and-cast-types-a-json-column-reports-jsonb-postgrex-round-trip-remainder-of-t-161",
+        "ferrosa-suite/specs/jsonb/decisions.md D24",
+        "ferrosa-suite/specs/jsonb/decisions.md D11",
+        "ferrosa-suite/specs/jsonb/components.md K20",
+        "ferrosa-suite/specs/jsonb/data-flow.md §2.1 #11, #12"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "json 114 and jsonpath 4072 wire formats and catalog rows; Postgrex round trip",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-165",
+      "title": "SQL — streaming lateral_srf and project_set operators with the six jsonb SRFs",
+      "status": "pending",
+      "notes": "Board: t_28f713c2",
+      "depends_on": [
+        "T-164",
+        "T-030"
+      ],
+      "batch": 14,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sql pg_jsonb_array_elements_spills_not_capped",
+        "frg run --tee -- cargo test -p ferrosa-sql pg_srf_select_list_project_set",
+        "frg run --tee -- cargo test -p ferrosa-sql pg_oracle_jsonb_srfs",
+        "frg run --tee -- cargo clippy -p ferrosa-sql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-postgres"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-165-sql-streaming-lateralsrf-and-projectset-operators-with-the-six-jsonb-srfs",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.10.2",
+        "ferrosa-suite/specs/jsonb/components.md K19b",
+        "ferrosa-suite/specs/jsonb/data-flow.md §2.3 #34"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "streaming lateral_srf and project_set operators with the six jsonb SRFs",
+      "basePriority": 88,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-174",
+      "title": "CQL — function-call WHERE left-hand side with ALLOW FILTERING; LWT IF on jsonb by value",
+      "status": "pending",
+      "depends_on": [
+        "T-173",
+        "T-172"
+      ],
+      "batch": 14,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql cql_where_jsonb_function_requires_allow_filtering",
+        "frg run --tee -- cargo test -p ferrosa-cql lwt_if_on_jsonb_compares_by_value",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-174-cql-function-call-where-left-hand-side-with-allow-filtering-lwt-if-on-jsonb-by-value",
+        "ferrosa-suite/specs/jsonb/decisions.md D8",
+        "ferrosa-suite/specs/jsonb/components.md K16",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-40"
+      ],
+      "goalRef": "G-cql",
+      "goalSummary": "CQL jsonb with POC functions, JSON statements and driver-safe metadata",
+      "itemContribution": "function-call WHERE left-hand side with ALLOW FILTERING; LWT IF on jsonb by value",
+      "basePriority": 84,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-184",
+      "title": "Accord replica apply — base-digest check: refuse, repair from quorum, then apply (D7c)",
+      "status": "pending",
+      "notes": "Board: t_cd0b13cd",
+      "depends_on": [
+        "T-183"
+      ],
+      "batch": 14,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster derived_update_base_divergence_refused",
+        "frg run --tee -- cargo test -p ferrosa-cluster derived_update_divergent_replica_repairs_then_applies",
+        "frg run --tee -- cargo test -p ferrosa-cluster unknown_op_version_on_replica_fails_loud",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-184-accord-replica-apply-base-digest-check-refuse-repair-from-quorum-then-apply-d7c",
+        "ferrosa-suite/specs/jsonb/decisions.md D7c",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.13 items 6-7",
+        "ferrosa-suite/specs/jsonb/components.md K18a Replica apply"
+      ],
+      "goalRef": "G-txn",
+      "goalSummary": "Transactional path updates agreed as deterministic ops under Accord",
+      "itemContribution": "base-digest check: refuse, repair from quorum, then apply (D7c)",
+      "basePriority": 90,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-166",
+      "title": "SQL — derived UPDATE SET classification; autocommit path updates refused with 0A000",
+      "status": "pending",
+      "depends_on": [
+        "T-165"
+      ],
+      "batch": 15,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-sql pg_autocommit_path_update_is_0a000",
+        "frg run --tee -- cargo test -p ferrosa-sql pg_derived_update_classified_by_column_reference",
+        "frg run --tee -- cargo clippy -p ferrosa-sql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-postgres"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-166-sql-derived-update-set-classification-autocommit-path-updates-refused-with-0a000",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.10.1 UPDATE SET",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-T11"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "derived UPDATE SET classification; autocommit path updates refused with 0A000",
+      "basePriority": 82,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-167",
+      "title": "PG — jsonb functions used by Ecto and Postgrex, with bounded aggregates",
+      "status": "pending",
+      "depends_on": [
+        "T-163",
+        "T-161b"
+      ],
+      "batch": 15,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_jsonb_build_object_in_insert_values",
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_jsonb_agg_fails_at_size_limit",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-167-pg-jsonb-functions-used-by-ecto-and-postgrex-with-bounded-aggregates",
+        "ferrosa-suite/specs/jsonb/decisions.md D11",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D15"
+      ],
+      "goalRef": "G-pg",
+      "goalSummary": "Postgres jsonb, json and jsonpath with DDL, operators, expressions and SRFs",
+      "itemContribution": "jsonb functions used by Ecto and Postgrex, with bounded aggregates",
+      "basePriority": 74,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-175",
+      "title": "CQL — SELECT JSON, INSERT JSON and fromJson with exact numbers and raw jsonb embedding (D19)",
+      "status": "pending",
+      "depends_on": [
+        "T-174",
+        "T-019"
+      ],
+      "batch": 15,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql select_json_embeds_40_digit_jsonb_number",
+        "frg run --tee -- cargo test -p ferrosa-cql insert_json_numeric_members_exact_or_range_error",
+        "frg run --tee -- cargo test -p ferrosa-cql select_json_depth_1000_document",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-175-cql-select-json-insert-json-and-fromjson-with-exact-numbers-and-raw-jsonb-embedding-d19",
+        "ferrosa-suite/specs/jsonb/decisions.md D19",
+        "ferrosa-suite/specs/jsonb/components.md K17",
+        "ferrosa-suite/specs/jsonb/todo-scan.md (12+ encode_rows sites)",
+        "ferrosa-suite/specs/jsonb/specs/todo/cql-corpus-foundation-gaps.md"
+      ],
+      "goalRef": "G-cql",
+      "goalSummary": "CQL jsonb with POC functions, JSON statements and driver-safe metadata",
+      "itemContribution": "SELECT JSON, INSERT JSON and fromJson with exact numbers and raw jsonb embedding (D19)",
+      "basePriority": 80,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-185",
+      "title": "Accord recovery — re-execute the stored op; cross-replica determinism check",
+      "status": "pending",
+      "notes": "Board: t_6da92d21",
+      "depends_on": [
+        "T-184"
+      ],
+      "batch": 15,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cluster derived_update_coordinator_killed_between_read_and_apply",
+        "frg run --tee -- cargo test -p ferrosa-cluster op_apply_cross_replica_byte_identical",
+        "frg run --tee -- cargo clippy -p ferrosa-cluster --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-185-accord-recovery-re-execute-the-stored-op-cross-replica-determinism-check",
+        "ferrosa-suite/specs/jsonb/decisions.md D7b, D7c",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.13 item 4"
+      ],
+      "goalRef": "G-txn",
+      "goalSummary": "Transactional path updates agreed as deterministic ops under Accord",
+      "itemContribution": "re-execute the stored op; cross-replica determinism check",
+      "basePriority": 90,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-176",
+      "title": "CQL — value-equality sweep: CONTAINS, IF on frozen collections, remaining M15 sites",
+      "status": "pending",
+      "notes": "Board: t_218ef604",
+      "depends_on": [
+        "T-175",
+        "T-152"
+      ],
+      "batch": 16,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql value_equality_sweep_one_vs_one_point_zero",
+        "frg run --tee -- cargo test -p ferrosa-cql lwt_if_frozen_list_scale_insensitive",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-176-cql-value-equality-sweep-contains-if-on-frozen-collections-remaining-m15-sites",
+        "ferrosa-suite/specs/jsonb/correctness-hazards.md M15",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.5 value-equality sites"
+      ],
+      "goalRef": "G-cql",
+      "goalSummary": "CQL jsonb with POC functions, JSON statements and driver-safe metadata",
+      "itemContribution": "value-equality sweep: CONTAINS, IF on frozen collections, remaining M15 sites",
+      "basePriority": 80,
+      "effort": "small",
+      "critical": true
+    },
+    {
+      "id": "T-187",
+      "title": "PG BEGIN ... COMMIT derived updates emit ops and force the read vote",
+      "status": "pending",
+      "depends_on": [
+        "T-166",
+        "T-185",
+        "T-167"
+      ],
+      "batch": 16,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_txn_with_jsonb_op_runs_read_vote",
+        "frg run --tee -- cargo test -p ferrosa-postgres --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-187-pg-begin-commit-derived-updates-emit-ops-and-force-the-read-vote",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.10.1 UPDATE SET",
+        "ferrosa-suite/specs/jsonb/decisions.md D7c"
+      ],
+      "goalRef": "G-txn",
+      "goalSummary": "Transactional path updates agreed as deterministic ops under Accord",
+      "itemContribution": "PG BEGIN ... COMMIT derived updates emit ops and force the read vote",
+      "basePriority": 86,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-241",
+      "title": "Depth 1000 — every adapter walker on a 2 MiB stack (M6 outside the core)",
+      "status": "pending",
+      "notes": "Board: t_fcec44ec, t_b63c1aab",
+      "depends_on": [
+        "T-175",
+        "T-193",
+        "T-152",
+        "T-202"
+      ],
+      "batch": 16,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa jsonb_depth_1000_every_adapter_on_2mib_stack",
+        "frg run --tee -- cargo clippy -p ferrosa --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-241-depth-1000-every-adapter-walker-on-a-2-mib-stack-m6-outside-the-core",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-91",
+        "ferrosa-suite/specs/jsonb/threat-model.md JB-D1"
+      ],
+      "goalRef": "G-verify",
+      "goalSummary": "End-to-end, live-infra and fault evidence that jsonb is correct",
+      "itemContribution": "every adapter walker on a 2 MiB stack (M6 outside the core)",
+      "basePriority": 80,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-177",
+      "title": "CQL — derived-update classification (D7a forms), refusal outside a transaction, op compilation",
+      "status": "pending",
+      "notes": "Board: t_fd0c3cba",
+      "depends_on": [
+        "T-002",
+        "T-110",
+        "T-176"
+      ],
+      "batch": 17,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql derived_forms_outside_txn_are_refused",
+        "frg run --tee -- cargo test -p ferrosa-cql collection_add_on_jsonb_is_typed_error",
+        "frg run --tee -- cargo test -p ferrosa-cql refused_derived_update_leaves_document_unchanged",
+        "frg run --tee -- cargo test -p ferrosa-cql derived_classifier_rhs_column_reference",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-177-cql-derived-update-classification-d7a-forms-refusal-outside-a-transaction-op-compilation",
+        "ferrosa-suite/specs/jsonb/decisions.md D7, D7a",
+        "ferrosa-suite/specs/jsonb/components.md K18",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.9"
+      ],
+      "goalRef": "G-txn",
+      "goalSummary": "Transactional path updates agreed as deterministic ops under Accord",
+      "itemContribution": "derived-update classification (D7a forms), refusal outside a transaction, op compilation",
+      "basePriority": 90,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-240",
+      "title": "Cross-endpoint round trip — one document through six endpoints, scale on every render path",
+      "status": "pending",
+      "depends_on": [
+        "T-175",
+        "T-187",
+        "T-191",
+        "T-202",
+        "T-210",
+        "T-221",
+        "T-167"
+      ],
+      "batch": 17,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa jsonb_cross_endpoint_round_trip_matrix",
+        "frg run --tee -- cargo test -p ferrosa scale_survives_every_render_path",
+        "frg run --tee -- cargo clippy -p ferrosa --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-240-cross-endpoint-round-trip-one-document-through-six-endpoints-scale-on-every-render-path",
+        "ferrosa-suite/specs/jsonb/overview.md success criteria",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-106"
+      ],
+      "goalRef": "G-verify",
+      "goalSummary": "End-to-end, live-infra and fault evidence that jsonb is correct",
+      "itemContribution": "one document through six endpoints, scale on every render path",
+      "basePriority": 78,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-186",
+      "title": "CQL path updates end to end over the op transport",
+      "status": "pending",
+      "depends_on": [
+        "T-177",
+        "T-185"
+      ],
+      "batch": 18,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql concurrent_jsonb_set_distinct_keys_all_present",
+        "frg run --tee -- cargo test -p ferrosa-cql nonidempotent_derived_retry_documented",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-186-cql-path-updates-end-to-end-over-the-op-transport",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.16 sequence",
+        "ferrosa-suite/specs/jsonb/components.md K18, K18a"
+      ],
+      "goalRef": "G-txn",
+      "goalSummary": "Transactional path updates agreed as deterministic ops under Accord",
+      "itemContribution": "CQL path updates end to end over the op transport",
+      "basePriority": 88,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-242",
+      "title": "Live-infra — driver matrix and limits on a real cluster",
+      "status": "pending",
+      "depends_on": [
+        "T-155",
+        "T-190",
+        "T-240"
+      ],
+      "batch": 18,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-242-live-infra-driver-matrix-and-limits-on-a-real-cluster",
+        "ferrosa-suite/specs/jsonb/overview.md success criteria"
+      ],
+      "goalRef": "G-verify",
+      "goalSummary": "End-to-end, live-infra and fault evidence that jsonb is correct",
+      "itemContribution": "driver matrix and limits on a real cluster",
+      "basePriority": 72,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-244",
+      "title": "Documentation — per-endpoint divergences, limits, LWW and path-update semantics",
+      "status": "pending",
+      "notes": "Board: t_f5a3a2b6",
+      "depends_on": [
+        "T-240"
+      ],
+      "batch": 18,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa jsonb_docs_divergence_table_complete",
+        "frg run --tee -- cargo clippy -p ferrosa --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-244-documentation-per-endpoint-divergences-limits-lww-and-path-update-semantics",
+        "ferrosa-suite/specs/jsonb/overview.md divergences table",
+        "ferrosa-suite/specs/jsonb/todo-scan.md required mitigations 4"
+      ],
+      "goalRef": "G-verify",
+      "goalSummary": "End-to-end, live-infra and fault evidence that jsonb is correct",
+      "itemContribution": "per-endpoint divergences, limits, LWW and path-update semantics",
+      "basePriority": 60,
+      "effort": "small",
+      "critical": false
+    },
+    {
+      "id": "T-231",
+      "title": "Path index — CREATE INDEX on an extracted scalar, shared key normalizer, planner rules",
+      "status": "pending",
+      "depends_on": [
+        "T-230",
+        "T-174",
+        "T-027",
+        "T-186",
+        "T-155",
+        "T-154b"
+      ],
+      "batch": 19,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-cql expression_index_key_matches_only_identical_form",
+        "frg run --tee -- cargo test -p ferrosa-cql path_index_not_used_for_container_range",
+        "frg run --tee -- cargo test -p ferrosa-cql path_index_query_matches_scan",
+        "frg run --tee -- cargo clippy -p ferrosa-cql --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-flight"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-231-path-index-create-index-on-an-extracted-scalar-shared-key-normalizer-planner-rules",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.12",
+        "ferrosa-suite/specs/jsonb/components.md K16, K25"
+      ],
+      "goalRef": "G-index",
+      "goalSummary": "Path and inverted jsonb indexes over top-level and nested values",
+      "itemContribution": "CREATE INDEX on an extracted scalar, shared key normalizer, planner rules",
+      "basePriority": 84,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-243",
+      "title": "Jepsen-style — jsonb_path_update workload and whole-value LWW semantics",
+      "status": "pending",
+      "notes": "Board: t_f90fad9c",
+      "depends_on": [
+        "T-186",
+        "T-187",
+        "T-157"
+      ],
+      "batch": 19,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-jepsen mixed_plain_and_txn_jsonb_writes_behaviour",
+        "frg run --tee -- cargo test -p ferrosa-jepsen jsonb_whole_value_lww_is_documented",
+        "frg run --tee -- cargo test -p ferrosa-jepsen --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-jepsen --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-243-jepsen-style-jsonbpathupdate-workload-and-whole-value-lww-semantics",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-80..FM-83",
+        "ferrosa-suite/specs/jsonb/overview.md success criteria"
+      ],
+      "goalRef": "G-verify",
+      "goalSummary": "End-to-end, live-infra and fault evidence that jsonb is correct",
+      "itemContribution": "jsonb_path_update workload and whole-value LWW semantics",
+      "basePriority": 80,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-232",
+      "title": "Inverted containment index — postings for @>, ?, ?|, ?& and CQL function forms, with recheck",
+      "status": "pending",
+      "notes": "Board: t_0ddfabce, t_e3b6849b",
+      "depends_on": [
+        "T-231",
+        "T-230"
+      ],
+      "batch": 20,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-index inverted_index_edge_shapes",
+        "frg run --tee -- cargo test -p ferrosa-index inverted_index_query_matches_scan",
+        "frg run --tee -- cargo clippy -p ferrosa-index --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-index-builder"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-232-inverted-containment-index-postings-for-and-cql-function-forms-with-recheck",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.12",
+        "ferrosa-suite/specs/jsonb/components.md K25"
+      ],
+      "goalRef": "G-index",
+      "goalSummary": "Path and inverted jsonb indexes over top-level and nested values",
+      "itemContribution": "postings for @>, ?, ?|, ?& and CQL function forms, with recheck",
+      "basePriority": 82,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-233",
+      "title": "Index — posting-cap admission in engine apply for every edge; cap recorded per index",
+      "status": "pending",
+      "notes": "Board: t_884f9a04",
+      "depends_on": [
+        "T-232",
+        "T-186"
+      ],
+      "batch": 21,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-storage posting_cap_enforced_for_every_edge",
+        "frg run --tee -- cargo test -p ferrosa-storage posting_cap_create_index_race",
+        "frg run --tee -- cargo test -p ferrosa-storage backfill_over_cap_fails_naming_key",
+        "frg run --tee -- cargo test -p ferrosa-storage derived_update_index_cap_error_is_clean",
+        "frg run --tee -- cargo clippy -p ferrosa-storage --all-targets -- -D warnings",
+        "frg run --tee -- cargo build --workspace --all-targets"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-233-index-posting-cap-admission-in-engine-apply-for-every-edge-cap-recorded-per-index",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.14",
+        "ferrosa-suite/specs/jsonb/components.md K27",
+        "ferrosa-suite/specs/jsonb/fmea.md FM-73"
+      ],
+      "goalRef": "G-index",
+      "goalSummary": "Path and inverted jsonb indexes over top-level and nested values",
+      "itemContribution": "posting-cap admission in engine apply for every edge; cap recorded per index",
+      "basePriority": 84,
+      "effort": "medium",
+      "critical": true
+    },
+    {
+      "id": "T-235",
+      "title": "Remote builder — build path and inverted jsonb indexes with the recorded cap",
+      "status": "pending",
+      "depends_on": [
+        "T-232",
+        "T-032"
+      ],
+      "batch": 21,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-index-builder remote_builder_with_lower_term_cap_builds_same_index",
+        "frg run --tee -- cargo clippy -p ferrosa-index-builder --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-235-remote-builder-build-path-and-inverted-jsonb-indexes-with-the-recorded-cap",
+        "ferrosa-suite/specs/jsonb/components.md K26"
+      ],
+      "goalRef": "G-index",
+      "goalSummary": "Path and inverted jsonb indexes over top-level and nested values",
+      "itemContribution": "build path and inverted jsonb indexes with the recorded cap",
+      "basePriority": 72,
+      "effort": "medium",
+      "critical": false
+    },
+    {
+      "id": "T-234",
+      "title": "Nested index targets (D9a) — element-level retraction and the per-row cap under blind appends",
+      "status": "pending",
+      "notes": "Board: t_cb2d9822",
+      "depends_on": [
+        "T-233",
+        "T-152",
+        "T-232",
+        "T-231"
+      ],
+      "batch": 22,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-index nested_index_replace_one_element_keeps_others",
+        "frg run --tee -- cargo test -p ferrosa-index nested_index_remove_by_value_retracts_by_identity",
+        "frg run --tee -- cargo test -p ferrosa-index nested_append_over_row_cap_is_refused",
+        "frg run --tee -- cargo test -p ferrosa-index nested_index_element_writes_during_create_index",
+        "frg run --tee -- cargo test -p ferrosa-index nested_expression_key_normalization",
+        "frg run --tee -- cargo test -p ferrosa-index --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-index --all-targets -- -D warnings",
+        "frg run --tee -- cargo test -p ferrosa-index-builder"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-234-nested-index-targets-d9a-element-level-retraction-and-the-per-row-cap-under-blind-appends",
+        "ferrosa-suite/specs/jsonb/decisions.md D9a",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.12",
+        "ferrosa-suite/specs/jsonb/components.md K25"
+      ],
+      "goalRef": "G-index",
+      "goalSummary": "Path and inverted jsonb indexes over top-level and nested values",
+      "itemContribution": "element-level retraction and the per-row cap under blind appends",
+      "basePriority": 82,
+      "effort": "large",
+      "critical": true
+    },
+    {
+      "id": "T-236",
+      "title": "PG indexes — expression ((doc->>'k')) and USING gin through PG DDL; planner uses them",
+      "status": "pending",
+      "depends_on": [
+        "T-233",
+        "T-133",
+        "T-165",
+        "T-187"
+      ],
+      "batch": 22,
+      "verification": [
+        "frg run --tee -- cargo test -p ferrosa-postgres pg_expression_index_used_for_get_text_equality",
+        "frg run --tee -- cargo test -p ferrosa-postgres --features live-infra-tests --no-run",
+        "frg run --tee -- cargo clippy -p ferrosa-postgres --all-targets -- -D warnings"
+      ],
+      "source_refs": [
+        "ferrosa-suite/specs/jsonb/compiled-project-plan.md#t-236-pg-indexes-expression-doc-k-and-using-gin-through-pg-ddl-planner-uses-them",
+        "ferrosa-suite/specs/jsonb/decisions.md D9, D10",
+        "ferrosa-suite/specs/jsonb/architecture.md §3.15 sequence"
+      ],
+      "goalRef": "G-index",
+      "goalSummary": "Path and inverted jsonb indexes over top-level and nested values",
+      "itemContribution": "expression ((doc->>'k')) and USING gin through PG DDL; planner uses them",
+      "basePriority": 76,
+      "effort": "medium",
+      "critical": false
+    }
+  ]
+}

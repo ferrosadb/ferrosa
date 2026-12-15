@@ -437,6 +437,8 @@ fn io_functions(typname: &str) -> Option<[String; 4]> {
             | "json"
             | "jsonpath"
             | "interval"
+            // `pg_sleep`'s result type (t_f0ec1444): void_send, void_recv, void_out, void_in.
+            | "void"
     );
     let sep = match (plain, underscored) {
         (true, _) => "",
@@ -1040,6 +1042,7 @@ mod tests {
             column_type: ty.to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         }
     }
 

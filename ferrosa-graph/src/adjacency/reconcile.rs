@@ -1346,6 +1346,7 @@ mod tests {
                 column_type: "blob".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -1357,6 +1358,7 @@ mod tests {
                 column_type: "blob".to_string(),
                 clustering_order: ClusteringOrder::Asc,
                 mask: None,
+                char_width: None,
             },
         );
 

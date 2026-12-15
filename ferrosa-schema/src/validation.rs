@@ -141,6 +141,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -152,6 +153,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         TableMetadata {

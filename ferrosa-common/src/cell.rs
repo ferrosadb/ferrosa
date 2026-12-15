@@ -151,6 +151,20 @@ impl CellValue {
     pub fn is_expiring(&self) -> bool {
         self.value.is_some() && self.ttl != NO_TTL
     }
+
+    /// Replace the payload of a live or expiring cell with an empty value,
+    /// keeping every piece of reconciliation and liveness metadata
+    /// (timestamp, TTL, local deletion time, path). A tombstone is unchanged.
+    ///
+    /// A projected read returns cells outside its projection in this form: the
+    /// row's visibility and the cross-source merge still see them, but their
+    /// bytes are never read. Such a cell's value is not data and must never be
+    /// presented to a client; readers emit only the columns they projected.
+    pub fn elide_value(&mut self) {
+        if self.value.is_some() {
+            self.value = Some(CellBytes::default());
+        }
+    }
 }
 
 #[cfg(test)]

@@ -149,7 +149,7 @@ pub struct WcoJoinPlan {
 pub const MAX_VAR_HOPS: u32 = 10;
 
 /// Physical execution plan.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum PhysicalPlan {
     /// Expand from an anchor through a sequence of hops.
@@ -198,6 +198,18 @@ pub enum PhysicalPlan {
         creates: Vec<CreateOp>,
         /// Optional RETURN clause for projecting the created nodes.
         return_clause: Option<ReturnClause>,
+    },
+    /// `MATCH ... CREATE (a)-[:R]->(b)`: one relationship per matched row.
+    CreateRelationships {
+        /// One expand per comma-separated MATCH pattern; the executor combines
+        /// their rows.
+        parts: Vec<PhysicalPlan>,
+        /// The MATCH's WHERE, evaluated on each combined row.
+        filter: Option<Expr>,
+        /// The relationships written for every row.
+        rels: Vec<RelCreate>,
+        /// The vertex table of every endpoint variable.
+        endpoint_tables: HashMap<String, ResolvedTable>,
     },
     /// Update properties on matched nodes/rels.
     SetProperties {
@@ -396,6 +408,11 @@ pub fn plan(logical: LogicalPlan) -> Result<PhysicalPlan> {
             patterns,
             return_clause,
         } => plan_create(patterns, &logical.bindings, return_clause.as_ref()),
+        Statement::MatchCreate {
+            pattern,
+            where_clause,
+            create,
+        } => plan_match_create(pattern, where_clause, create, &logical.bindings),
         Statement::Set {
             pattern,
             where_clause,
@@ -1430,6 +1447,234 @@ fn detect_cyclic_pattern(
 }
 
 /// Plan a MATCH statement: find anchor and build hops.
+/// One relationship a `MATCH ... CREATE` writes for every matched row.
+#[derive(Debug, Clone)]
+pub struct RelCreate {
+    /// The MATCH variable bound to the source node.
+    pub src_var: String,
+    /// The MATCH variable bound to the target node.
+    pub dst_var: String,
+    /// The edge table the relationship type resolved to.
+    pub edge: ResolvedTable,
+    /// Relationship properties, evaluated against each matched row.
+    pub props: PropMap,
+}
+
+/// The source and target variables of one `(a)-[:R]->(b)` CREATE path, in
+/// storage direction.
+fn rel_create_endpoints(elements: &[Pattern]) -> Result<(&Pattern, &Pattern, &Pattern)> {
+    let [left, rel @ Pattern::Rel {
+        direction,
+        length_range: None,
+        ..
+    }, right] = elements
+    else {
+        return Err(GraphError::Validation(
+            "CREATE after MATCH supports one relationship between two matched nodes per \
+             pattern, e.g. `MATCH (a:L {k: 1}), (b:L {k: 2}) CREATE (a)-[:R]->(b)`"
+                .to_string(),
+        ));
+    };
+    match direction {
+        Direction::Out => Ok((left, rel, right)),
+        Direction::In => Ok((right, rel, left)),
+        Direction::Both => Err(GraphError::Validation(
+            "CREATE needs a directed relationship: use -> or <-".to_string(),
+        )),
+    }
+}
+
+/// The variable of a CREATE endpoint, which must be a bare node the MATCH bound.
+fn matched_endpoint(
+    endpoint: &Pattern,
+    matched_vars: &[String],
+    bindings: &HashMap<String, ResolvedTable>,
+) -> Result<String> {
+    let Pattern::Node {
+        var: Some(var),
+        label,
+        props,
+    } = endpoint
+    else {
+        return Err(GraphError::Validation(
+            "CREATE after MATCH can only connect nodes the MATCH bound; creating a new \
+             node here is not supported"
+                .to_string(),
+        ));
+    };
+    let bound = bindings
+        .get(var)
+        .filter(|table| table.graph_type == "vertex" && matched_vars.contains(var));
+    let Some(bound) = bound else {
+        return Err(GraphError::Validation(format!(
+            "CREATE after MATCH: '{var}' is not a node the MATCH bound; creating a new node \
+             here is not supported"
+        )));
+    };
+    let relabelled = label
+        .as_ref()
+        .is_some_and(|label| !label.eq_ignore_ascii_case(&bound.label));
+    if !props.is_empty() || relabelled {
+        return Err(GraphError::Validation(format!(
+            "CREATE after MATCH: '{var}' is already bound; refer to it as ({var})"
+        )));
+    }
+    Ok(var.clone())
+}
+
+/// Resolve one `(a)-[:R {..}]->(b)` CREATE pattern against the MATCH.
+fn plan_rel_create(
+    pattern: &Pattern,
+    matched_vars: &[String],
+    bindings: &HashMap<String, ResolvedTable>,
+) -> Result<RelCreate> {
+    let Pattern::Path(elements) = pattern else {
+        return Err(GraphError::Validation(
+            "CREATE after MATCH writes relationships; a standalone node pattern here is \
+             not supported"
+                .to_string(),
+        ));
+    };
+    let (src, rel, dst) = rel_create_endpoints(elements)?;
+    let Pattern::Rel {
+        var,
+        rel_type: Some(rel_type),
+        props,
+        ..
+    } = rel
+    else {
+        return Err(GraphError::Validation(
+            "CREATE needs exactly one relationship type, e.g. -[:R]->".to_string(),
+        ));
+    };
+    let edge = var
+        .as_ref()
+        .and_then(|var| bindings.get(var))
+        .or_else(|| bindings.get(&format!(":{rel_type}")))
+        .filter(|table| table.graph_type == "edge")
+        .cloned()
+        .ok_or_else(|| {
+            GraphError::Validation(format!(
+                "CREATE relationship type '{rel_type}' has no edge table"
+            ))
+        })?;
+    Ok(RelCreate {
+        src_var: matched_endpoint(src, matched_vars, bindings)?,
+        dst_var: matched_endpoint(dst, matched_vars, bindings)?,
+        edge,
+        props: props.clone(),
+    })
+}
+
+/// Plan `MATCH <patterns> [WHERE ..] CREATE <relationships>` (t_80d4e74a).
+///
+/// Each comma-separated MATCH pattern is planned on its own and the executor
+/// combines their rows (a product), then keeps the rows the WHERE accepts.
+/// Patterns may not share a variable: joining them on it is not implemented
+/// and fails loud.
+fn plan_match_create(
+    patterns: &[Pattern],
+    where_clause: &Option<Expr>,
+    create: &[Pattern],
+    bindings: &HashMap<String, ResolvedTable>,
+) -> Result<PhysicalPlan> {
+    let mut matched_vars: Vec<String> = Vec::new();
+    let mut parts = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let mut vars = Vec::new();
+        collect_pattern_vars(pattern, &mut vars);
+        if let Some(shared) = vars.iter().find(|v| matched_vars.contains(v)) {
+            return Err(GraphError::Validation(format!(
+                "MATCH ... CREATE: '{shared}' appears in two comma-separated patterns; \
+                 joining patterns on a shared variable is not supported here"
+            )));
+        }
+        let bind_clause = ReturnClause {
+            distinct: false,
+            items: vars
+                .iter()
+                .map(|v| crate::parser::ReturnItem {
+                    expr: Expr::Var(v.clone()),
+                    alias: None,
+                })
+                .collect(),
+            order_by: vec![],
+            limit: None,
+        };
+        parts.push(plan_match(
+            std::slice::from_ref(pattern),
+            bindings,
+            Vec::new(),
+            bind_clause,
+        )?);
+        matched_vars.extend(vars);
+    }
+    let rels = create
+        .iter()
+        .map(|pattern| plan_rel_create(pattern, &matched_vars, bindings))
+        .collect::<Result<Vec<_>>>()?;
+    let endpoint_tables = rels
+        .iter()
+        .flat_map(|rel| [&rel.src_var, &rel.dst_var])
+        .filter_map(|var| bindings.get(var).map(|table| (var.clone(), table.clone())))
+        .collect();
+    Ok(PhysicalPlan::CreateRelationships {
+        parts,
+        filter: where_clause.clone(),
+        rels,
+        endpoint_tables,
+    })
+}
+
+/// Whether `pattern` is a node whose variable resolved to a table.
+fn is_bound_node(
+    pattern: &Pattern,
+    bindings: &std::collections::HashMap<String, ResolvedTable>,
+) -> bool {
+    matches!(pattern, Pattern::Node { var: Some(var), .. } if bindings.contains_key(var))
+}
+
+/// A path is anchored on its first node. When that node has no table (`()` or
+/// an unlabelled `(a)`) but the last one does, as in `()-[:R]->(b:L {..})`,
+/// the same path read from its other end is anchored: reverse the elements and
+/// flip every relationship's direction (t_4620c815). `None` when the path is
+/// already anchored at its start or has no bound end to start from.
+fn reversed_toward_bound_end(
+    elements: &[&Pattern],
+    bindings: &std::collections::HashMap<String, ResolvedTable>,
+) -> Option<Vec<Pattern>> {
+    let (first, last) = (elements.first()?, elements.last()?);
+    let has_rel = elements.iter().any(|p| matches!(p, Pattern::Rel { .. }));
+    if !has_rel || is_bound_node(first, bindings) || !is_bound_node(last, bindings) {
+        return None;
+    }
+    let reversed = elements
+        .iter()
+        .rev()
+        .map(|pattern| match pattern {
+            Pattern::Rel {
+                var,
+                rel_type,
+                direction,
+                props,
+                length_range,
+            } => Pattern::Rel {
+                var: var.clone(),
+                rel_type: rel_type.clone(),
+                direction: match direction {
+                    Direction::Out => Direction::In,
+                    Direction::In => Direction::Out,
+                    Direction::Both => Direction::Both,
+                },
+                props: props.clone(),
+                length_range: *length_range,
+            },
+            other => (*other).clone(),
+        })
+        .collect();
+    Some(reversed)
+}
+
 fn plan_match(
     patterns: &[Pattern],
     bindings: &std::collections::HashMap<String, ResolvedTable>,
@@ -1445,6 +1690,11 @@ fn plan_match(
         }
     } else {
         patterns.iter().collect()
+    };
+    let reversed = reversed_toward_bound_end(&elements, bindings);
+    let elements: Vec<&Pattern> = match &reversed {
+        Some(reversed) => reversed.iter().collect(),
+        None => elements,
     };
 
     // Check for cyclic patterns suitable for WCO join before building Expand.

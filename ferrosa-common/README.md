@@ -210,7 +210,7 @@ back:
 | Schema | `TableSchema`, `ColumnDefinition`, `PinConfig`, `fixed_width_for_marshal_type`, `validate_cell_bytes`, `validate_clustering_shape` |
 | Geometry | `Geometry`, `marshal_wkb`, `parse_wkb` |
 | TimeUUID keys | `timeuuid::v1_timeuuid`, `timeuuid::SYNTHETIC_KEY_COLUMN`, `timeuuid::is_reserved_column_name`, `timeuuid::UUID_EPOCH_OFFSET` |
-| Dates and times | `temporal::{Date, Time, DateTime, now, MIN_YEAR, MAX_YEAR}`, `temporal::parse::{date, time, naive_datetime, datetime_with_offset, rfc3339, first_naive_datetime, formats, SQL_TIMESTAMP}` |
+| Dates and times | `temporal::{Date, Time, DateTime, now, MIN_YEAR, MAX_YEAR}`, `temporal::parse::{date, time, naive_datetime, datetime_with_offset, rfc3339, first_naive_datetime, sql_timestamp_wall_clock, formats, SQL_TIMESTAMP}` (`sql_timestamp_wall_clock`: SQL `timestamp` input, a zone accepted and dropped as PostgreSQL does) |
 | Spawning | `TaskPool` |
 | Cancellation | `CancelToken`, `CancelReason`, `Cancelled` |
 
@@ -461,3 +461,9 @@ under: still resident-only, but with no budget and allowed to wait for
 memtable locks (`waits_for_locks()`). `TaskPool` blocking stats now include
 `wait_nanos_total` and `wait_nanos_max` (cancelled waits included), exported as
 `ferrosa_blocking_pool_wait_seconds_total` / `_max`.
+## Value-elided cells (t_f78d3899)
+
+`CellValue::elide_value` keeps a live cell's timestamp, TTL, local deletion time
+and path and replaces its value with an empty one. Projected SSTable reads use it
+for cells outside the projection so row visibility is judged on the whole row.
+The empty value is not data and is never decoded for a client.

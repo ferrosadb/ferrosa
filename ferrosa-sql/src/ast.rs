@@ -429,6 +429,13 @@ pub enum PgType {
     Text,
     /// `varchar[(n)]` / `character varying[(n)]`.
     Varchar(Option<u32>),
+    /// `char[(n)]` / `character[(n)]` — PostgreSQL's fixed-width, blank-padded
+    /// `bpchar`. Distinct from `Varchar` because the two differ in behaviour, not
+    /// only in spelling: a `char(n)` value is padded to `n` on write and read, so
+    /// `'ab'` and `'ab  '` are the same value, and a longer value is an error.
+    ///
+    /// `None` is bare `char`, which PostgreSQL treats as `char(1)`.
+    Char(Option<u32>),
     Bytea,
     Uuid,
     /// `timestamp [(p)] [without time zone]`.
@@ -458,6 +465,7 @@ impl PgType {
             | PgType::Boolean
             | PgType::Text
             | PgType::Varchar(_)
+            | PgType::Char(_)
             | PgType::Bytea
             | PgType::Uuid
             | PgType::Timestamp

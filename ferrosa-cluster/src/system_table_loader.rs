@@ -1129,6 +1129,7 @@ mod tests {
                 column_type: "uuid".into(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         writer

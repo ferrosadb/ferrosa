@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-storage
 status: implemented
-last_updated: 2026-10-09
+last_updated: 2026-12-12
 executive_summary: >
   The single-node storage engine and durable substrate of the platform:
   memtable, write-ahead commit log, flush to BTI SSTables, S3 write-behind
@@ -191,6 +191,12 @@ Results, quarantine handling, fast-fail counters and pool recency are unchanged.
    is dead, the last fsync failed, or the oldest unsynced write is older than
    `sync_stall_deadline` (2 s). A crash therefore loses at most that window of
    acknowledged writes (`max_delay`, 10 ms, while healthy). See FMEA ST-71.
+   "A crash" includes a plain process kill: the acknowledged entry is still in
+   the in-process segment buffer until the timer writes it (measured 4 to
+   30 ms on macOS; FMEA ST-1, decision t_19e2541a). Replay skips an entry its
+   table's checkpoint dominates, so every new log generation (`CommitLog::new`
+   and `open_and_replay_*` alike) starts above every segment file and
+   checkpoint position on disk (FMEA ST-115).
 5. **Index registration is replay-safe and complete for live rows.** Repeating
    the same index declaration preserves the active memtable index and its
    unflushed postings; a conflicting column position or index type fails loud

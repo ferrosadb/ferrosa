@@ -105,6 +105,15 @@ pub fn generate_random_password() -> String {
         .collect()
 }
 
+/// Operator-facing text for the unowned-node posture (ADR-024): a node with no
+/// login role ([`crate::Schema::login_roles_configured`] is false) refuses every
+/// login with this message, on every login listener (PostgreSQL wire, Bolt).
+/// One constant, so the startup logs and the wire refusals cannot drift apart.
+pub const NO_ROLES_REFUSAL: &str =
+    "no roles are configured on this node, so no login can authenticate: \
+     enable CQL auth (FERROSA_AUTH_ENABLED=true) to seed the login roles, then set \
+     FERROSA_SEED_ADMIN_PASSWORD to choose the administrator password";
+
 /// Configuration for `seed_default_roles_with_config`.
 pub struct SeedConfig {
     /// Explicit admin password. `None` = generate random (production) or use

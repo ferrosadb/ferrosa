@@ -96,6 +96,29 @@ fn eval_expr(expr: &Expression, bindings: &HashMap<String, Binding>) -> Value {
             Value::Boolean(!v)
         }
 
+        // `IN` is `=` against each listed term, so it reuses the same equality the
+        // `Equal` arm uses and cannot disagree with it (t_ccf9070b). It had no arm
+        // and fell through to `Value::Null`, which is not a match: an IN filter
+        // selected nothing, silently.
+        //
+        // SRFI-1 error semantics: an unbound operand is an ERROR, and SPARQL's
+        // `IN` is defined as `?x = t1 || ?x = t2 || ...`, so UNKNOWN propagates
+        // only when no term is equal. Evaluating against the bindings directly
+        // keeps that: no term equal and any operand UNKNOWN gives UNKNOWN, which
+        // `eval_filter` then treats as false.
+        Expression::In(operand, terms) => {
+            let value = eval_expr(operand, bindings);
+            if matches!(value, Value::Null) {
+                Value::Null
+            } else {
+                Value::Boolean(
+                    terms
+                        .iter()
+                        .any(|term| values_equal(&value, &eval_expr(term, bindings))),
+                )
+            }
+        }
+
         Expression::Bound(var) => Value::Boolean(bindings.contains_key(var.as_str())),
 
         Expression::Literal(lit) => literal_to_value(lit),
@@ -190,6 +213,49 @@ fn eval_function(
             .to_float()
             .map(|n| Value::Float(n.round()))
             .unwrap_or(Value::Null),
+        // LANG(x): the language tag of a literal, or the empty string for a literal
+        // with none; UNKNOWN for a non-literal. Read from the BINDING, not from the
+        // coerced `Value`: `binding_to_value` maps a literal to its scalar, which
+        // carries no tag, so `lang()` on the coerced value could only ever be empty.
+        // It used to fall through to `_ => Value::Null`, which made
+        // `FILTER (lang(?l) = "es")` false for every row and returned no rows
+        // (t_fc78d8d5).
+        F::Lang => match args.first() {
+            Some(Expression::Variable(var)) => match bindings.get(var.as_str()) {
+                Some(binding) if binding.scalar_value().is_some() => {
+                    Value::String(binding.lang().unwrap_or("").to_string())
+                }
+                // A bound non-literal (a URI, a blank node, a quoted triple) has no
+                // language tag and `lang()` of it is UNKNOWN, not "".
+                Some(_) => Value::Null,
+                None => Value::Null,
+            },
+            // A literal written inline has its tag in the term.
+            Some(Expression::Literal(lit)) => {
+                Value::String(lit.language().map(str::to_owned).unwrap_or_default())
+            }
+            _ => Value::Null,
+        },
+        // LANGMATCHES(tag, range), per SPARQL 1.1 §17.4.3: a `*` range matches any
+        // non-empty tag, otherwise the tag matches when it IS the range or begins
+        // with it followed by `-`. Case-insensitive, because language tags are.
+        F::LangMatches => {
+            let tag = arg0();
+            let range = args
+                .get(1)
+                .map(|a| eval_expr(a, bindings))
+                .unwrap_or(Value::Null);
+            let (Some(tag), Some(range)) = (tag.as_string(), range.as_string()) else {
+                return Value::Null;
+            };
+            if range == "*" {
+                Value::Boolean(!tag.is_empty())
+            } else {
+                let tag = tag.to_ascii_lowercase();
+                let range = range.to_ascii_lowercase();
+                Value::Boolean(tag == range || tag.starts_with(&format!("{range}-")))
+            }
+        }
         _ => Value::Null,
     }
 }
@@ -527,5 +593,118 @@ mod tests {
         );
         // NULL = "val" → false
         assert!(!eval_filter(&expr, &b));
+    }
+
+    /// t_fc78d8d5 — `lang()` and `langMatches()` must read a literal's language tag.
+    ///
+    /// Both fell into `eval_function`'s catch-all and evaluated to `Value::Null`, so
+    /// `FILTER (lang(?l) = "es")` was false for every row and the query returned
+    /// NOTHING — a silent wrong answer. `rdfs:label "Alicia"@es` should match; a
+    /// plain literal and an `@en` literal should not.
+    ///
+    /// RED as written: the first assertion holds only once `F::Lang` returns the tag.
+    #[test]
+    fn lang_and_lang_matches_read_the_language_tag() {
+        use spargebra::algebra::Function as F;
+        use spargebra::term::Variable;
+        let mut b: HashMap<String, Binding> = HashMap::new();
+        b.insert(
+            "l".into(),
+            Binding::literal("Alicia", None, Some("es".into())),
+        );
+        b.insert("p".into(), Binding::literal("Alice", None, None));
+        b.insert(
+            "e".into(),
+            Binding::literal("Alice", None, Some("en-GB".into())),
+        );
+        let var = || Expression::Variable(Variable::new_unchecked("l"));
+        let pvar = || Expression::Variable(Variable::new_unchecked("p"));
+        let evar = || Expression::Variable(Variable::new_unchecked("e"));
+
+        // lang(?l) = "es"
+        let e = Expression::Equal(
+            Box::new(Expression::FunctionCall(F::Lang, vec![var()])),
+            Box::new(Expression::Literal(Literal::new_simple_literal("es"))),
+        );
+        assert!(eval_filter(&e, &b), "lang(@es) is \"es\"");
+
+        // A plain literal has the empty language tag.
+        let e = Expression::Equal(
+            Box::new(Expression::FunctionCall(F::Lang, vec![pvar()])),
+            Box::new(Expression::Literal(Literal::new_simple_literal(""))),
+        );
+        assert!(eval_filter(&e, &b), "lang(plain) is the empty tag");
+
+        // langMatches("en-GB", "en") is true: the tag's primary subtag matches.
+        let e = Expression::FunctionCall(
+            F::LangMatches,
+            vec![
+                Expression::FunctionCall(F::Lang, vec![evar()]),
+                Expression::Literal(Literal::new_simple_literal("en")),
+            ],
+        );
+        assert!(eval_filter(&e, &b), "en-GB matches en");
+
+        // langMatches("en-GB", "es") is false.
+        let e = Expression::FunctionCall(
+            F::LangMatches,
+            vec![
+                Expression::FunctionCall(F::Lang, vec![evar()]),
+                Expression::Literal(Literal::new_simple_literal("es")),
+            ],
+        );
+        assert!(!eval_filter(&e, &b), "en-GB does not match es");
+    }
+
+    /// t_ccf9070b — `FILTER (?p IN (a, b, c))` must match any listed term.
+    ///
+    /// `Expression::In` had no arm and fell into the catch-all, evaluating to
+    /// `Value::Null`. Under three-valued logic that is not a match, so an IN filter
+    /// selected NOTHING — and in `GRAPH <g> { ... FILTER (?p IN (...)) }` it returned
+    /// no rows after the coverage updates, with no error.
+    ///
+    /// RED as written: the first assertion holds only once `In` is evaluated.
+    #[test]
+    fn an_in_filter_matches_any_listed_term() {
+        use spargebra::term::{Literal, NamedNode, Variable};
+        let mut b: HashMap<String, Binding> = HashMap::new();
+        b.insert("p".into(), Binding::uri("http://ex/adult"));
+        b.insert("q".into(), Binding::uri("http://ex/other"));
+        let var = |n: &str| Expression::Variable(Variable::new_unchecked(n));
+        let uri = |u: &str| Expression::NamedNode(NamedNode::new_unchecked(u));
+        let listed = || {
+            vec![
+                uri("http://ex/adult"),
+                uri("http://ex/age"),
+                uri("http://ex/likes"),
+            ]
+        };
+
+        assert!(
+            eval_filter(&Expression::In(Box::new(var("p")), listed()), &b),
+            "a term in the list matches"
+        );
+        assert!(
+            !eval_filter(&Expression::In(Box::new(var("q")), listed()), &b),
+            "a term not in the list does not match"
+        );
+        // An unbound variable is UNKNOWN, not false-by-accident.
+        assert!(
+            !eval_filter(&Expression::In(Box::new(var("missing")), listed()), &b),
+            "an unbound operand does not match"
+        );
+        // A literal list works too (the common `?s IN (1, 2)` shape).
+        let mut b2: HashMap<String, Binding> = HashMap::new();
+        b2.insert("n".into(), Binding::literal("2", None, None));
+        let nums = || {
+            vec![
+                Expression::Literal(Literal::new_simple_literal("1")),
+                Expression::Literal(Literal::new_simple_literal("2")),
+            ]
+        };
+        assert!(
+            eval_filter(&Expression::In(Box::new(var("n")), nums()), &b2),
+            "a literal in the list matches"
+        );
     }
 }

@@ -674,6 +674,13 @@ pub fn term_to_cql_value(term: &Term, target: &CqlType) -> Result<CqlValue, CqlE
             "bind markers not supported in non-prepared queries".into(),
         )),
 
+        // `connection::apply_unset_values` drops or refuses every unset value
+        // before routing (t_55203bf0). Reaching here means a path skipped it:
+        // refuse rather than write a null the client never sent.
+        Term::Unset => Err(CqlError::Invalid(
+            "an unset value reached a write path that cannot leave the column untouched".into(),
+        )),
+
         Term::InList(_) => Err(CqlError::Invalid(
             "IN list not supported in this context".into(),
         )),
@@ -931,6 +938,33 @@ pub fn cql_type_display_name(t: &CqlType) -> String {
     ferrosa_common::cql_type::names::display_name(t)
 }
 
+/// A UDT field's type as Cassandra writes it in `system_schema.types`
+/// `field_types` (t_cdc02e9c).
+///
+/// Every field of a user type is frozen, so each collection, tuple and user
+/// type is written `frozen<...>`, nested ones included:
+/// `frozen<set<text>>`, `frozen<map<text, frozen<list<int>>>>`. A user type in
+/// `owner_keyspace` is named without its keyspace (`frozen<address>`), one in
+/// another keyspace with it. Scalars and vectors are written as they are.
+pub fn udt_field_type_name(t: &CqlType, owner_keyspace: &str) -> String {
+    let inner = |t: &CqlType| udt_field_type_name(t, owner_keyspace);
+    match t {
+        CqlType::List(e) => format!("frozen<list<{}>>", inner(e)),
+        CqlType::Set(e) => format!("frozen<set<{}>>", inner(e)),
+        CqlType::Map(k, v) => format!("frozen<map<{}, {}>>", inner(k), inner(v)),
+        CqlType::Tuple(es) => {
+            let es: Vec<String> = es.iter().map(inner).collect();
+            format!("frozen<tuple<{}>>", es.join(", "))
+        }
+        CqlType::Udt { keyspace, name, .. } if keyspace == owner_keyspace => {
+            format!("frozen<{name}>")
+        }
+        CqlType::Udt { keyspace, name, .. } => format!("frozen<{keyspace}.{name}>"),
+        CqlType::Vector(e, dim) => format!("vector<{}, {dim}>", inner(e)),
+        other => cql_type_display_name(other),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Function 2: parse_cql_type  (moved to ferrosa-row-bridge — D10 decoupling)
 // ---------------------------------------------------------------------------
@@ -1023,7 +1057,13 @@ pub fn resolve_type_name(
                     fields: udt.fields,
                 });
             }
-            Err(CqlError::Invalid(format!("unknown type: '{name}'")))
+            // Cassandra's wording, with the keyspace the name resolved in.
+            let qualified = if name.contains('.') {
+                name.clone()
+            } else {
+                format!("{keyspace}.{name}")
+            };
+            Err(CqlError::Invalid(format!("Unknown type {qualified}")))
         }
         CqlTypeName::Frozen(inner) => {
             // frozen is a storage hint, not a separate type

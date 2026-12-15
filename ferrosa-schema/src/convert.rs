@@ -486,6 +486,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -497,6 +498,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
 
@@ -539,6 +541,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
 
@@ -593,6 +596,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         let params = TableParams {
@@ -655,6 +659,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -666,6 +671,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -677,6 +683,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -688,6 +695,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -699,6 +707,7 @@ mod tests {
                 column_type: "int".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
 
@@ -738,6 +747,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -749,6 +759,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -760,6 +771,7 @@ mod tests {
                 column_type: "timestamp".to_string(),
                 clustering_order: ClusteringOrder::Desc,
                 mask: None,
+                char_width: None,
             },
         );
 

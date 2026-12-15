@@ -781,6 +781,7 @@ async fn verification_membership_sequential_three_four_five_preserves_rf5_canary
                 column_type: "blob".into(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         ),
         (
@@ -792,6 +793,7 @@ async fn verification_membership_sequential_three_four_five_preserves_rf5_canary
                 column_type: "text".into(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         ),
     ]);

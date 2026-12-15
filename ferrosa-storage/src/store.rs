@@ -3125,6 +3125,63 @@ pub fn range_scan_resumes_total() -> u64 {
     RANGE_SCAN_RESUMES_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a local range-scan producer has ever been admitted to a slot, and
+/// how long it has actually held one (t_4b7d9c72).
+///
+/// A consumer waiting on [`Store::range_iter_projected_fragmented`] cannot tell
+/// two states apart from the stream alone: a producer whose walk is wedged, and
+/// a producer that is still queued for admission behind a slower scan. They
+/// differ in exactly one way — whether the producer has ever been given a slot —
+/// and on a loaded runner the second is common. Reporting the second as "the
+/// source produced no fragment" is a false accusation that gets the budget
+/// widened until the detector stops firing.
+///
+/// The supervisor updates this around each admission; the stream carries a clone
+/// so a consumer can ask which starvation it is looking at.
+#[derive(Clone, Debug, Default)]
+pub struct ScanAdmission {
+    admitted_runs: Arc<std::sync::atomic::AtomicU64>,
+    slot_micros: Arc<std::sync::atomic::AtomicU64>,
+    queued_micros: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ScanAdmission {
+    /// Runs of this producer that were granted a slot. Zero means it has never
+    /// been scheduled, so nothing has been asked of its walk yet.
+    pub fn admitted_runs(&self) -> u64 {
+        self.admitted_runs
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Total microseconds this producer has held a scheduler slot — its own
+    /// service time, excluding every microsecond it spent queued.
+    pub fn slot_micros(&self) -> u64 {
+        self.slot_micros.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Total microseconds this producer has spent waiting for admission.
+    pub fn queued_micros(&self) -> u64 {
+        self.queued_micros
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether a budget that expired without a fragment expired because this
+    /// producer was never scheduled, rather than because its walk is stuck.
+    ///
+    /// True when the producer has held a slot for less than half the budget it
+    /// was given, i.e. most of that budget was queue wait. A producer that did
+    /// hold its slot and produced nothing is not starved — it is wedged, and the
+    /// fail-loud error is the correct report.
+    pub fn starved_rather_than_wedged(&self, budget: std::time::Duration) -> bool {
+        self.slot_micros() < budget.as_micros() as u64 / 2
+    }
+}
+
+/// The local engine stream for one coordinated scan, with the admission record
+/// that lets a consumer distinguish a starved producer from a wedged one.
+pub type LocalScanStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = Result<Arc<Partition>>> + Send>>;
+
 /// Run a [`RangeScan`] through the bounded scheduler pool, pausing it while its
 /// consumer is not reading and resuming it when the consumer makes room.
 ///
@@ -3135,9 +3192,20 @@ pub fn range_scan_resumes_total() -> u64 {
 /// fair queue). Every admission keeps two properties: cancellation while
 /// queued (the consumer dropped the stream) and fail-loud overload. A producer
 /// panic is delivered as an error, never as a short stream.
+#[cfg(test)]
 fn spawn_resumable_range_scan<S: PausableScan>(
     tx: tokio::sync::mpsc::Sender<Result<Arc<Partition>>>,
     scan: S,
+) {
+    spawn_resumable_range_scan_with_admission(tx, scan, ScanAdmission::default())
+}
+
+/// [`spawn_resumable_range_scan`], recording each admission into `admission` so
+/// a consumer can tell queue wait from a wedged walk (t_4b7d9c72).
+fn spawn_resumable_range_scan_with_admission<S: PausableScan>(
+    tx: tokio::sync::mpsc::Sender<Result<Arc<Partition>>>,
+    scan: S,
+    admission: ScanAdmission,
 ) {
     tokio::spawn(async move {
         let mut scan = scan;
@@ -3157,18 +3225,52 @@ fn spawn_resumable_range_scan<S: PausableScan>(
                 }
             };
             let pool = ferrosa_sched::global_pool();
+            // Time spent here and not yet admitted is queue wait, not service
+            // time. Recording both is what lets the consumer name which
+            // starvation it hit (t_4b7d9c72).
+            let run_started = std::time::Instant::now();
+            let queued_at = std::time::Instant::now();
             let outcome = match ticket.take() {
                 None => {
-                    pool.execute_scan(
-                        ferrosa_sched::SchedClass::Bulk,
-                        ferrosa_sched::DEFAULT_SCAN_CHUNK_BUDGET,
-                        cancel,
-                        produce,
-                    )
-                    .await
+                    let ran = pool
+                        .execute_scan(
+                            ferrosa_sched::SchedClass::Bulk,
+                            ferrosa_sched::DEFAULT_SCAN_CHUNK_BUDGET,
+                            cancel,
+                            produce,
+                        )
+                        .await;
+                    admission.queued_micros.fetch_add(
+                        queued_at.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    ran
                 }
-                Some(next) => pool.resume_scan(next, cancel, produce).await,
+                Some(next) => {
+                    let ran = pool.resume_scan(next, cancel, produce).await;
+                    admission.queued_micros.fetch_add(
+                        queued_at.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    ran
+                }
             };
+            // `Ran` means the producer held a slot and ran; the time between the
+            // admission return and this point IS its service time only when it
+            // ran, so subtract the queue wait that precedes admission. A cancelled
+            // or shed request held no slot at all and must not count as admitted.
+            if matches!(outcome, Ok(ferrosa_sched::ScanOutcome::Ran(_))) {
+                admission
+                    .admitted_runs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Service time is everything this run spent after admission.
+                let queue_micros = queued_at.elapsed().as_micros() as u64;
+                let total_micros = run_started.elapsed().as_micros() as u64;
+                admission.slot_micros.fetch_add(
+                    total_micros.saturating_sub(queue_micros),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             let (back, stopped, next_ticket) = match outcome {
                 Ok(ferrosa_sched::ScanOutcome::Ran(Some(stopped))) => stopped,
                 Ok(ferrosa_sched::ScanOutcome::Ran(None))
@@ -8110,8 +8212,9 @@ impl<F: FlushTarget> TableStore<F> {
     }
 
     /// Projection-aware variant of `range_iter`. SSTable cells
-    /// whose ordinals are NOT in `wanted` are byte-skipped via
-    /// `DataReader::read_cell_skip` — saves one syscall + one heap
+    /// whose ordinals are NOT in `wanted` keep their liveness metadata and
+    /// have their values skipped (`DataReader::read_cell_elided`, so row
+    /// visibility is judged on the whole row) — saves one syscall + one heap
     /// alloc + the value-byte memcpy per skipped cell. Memtable
     /// partitions retain their full cells (already in memory).
     ///
@@ -8156,6 +8259,28 @@ impl<F: FlushTarget> TableStore<F> {
         fragment_rows: Option<usize>,
         start: Option<&DecoratedKey>,
         end: Option<&DecoratedKey>,
+    ) -> std::pin::Pin<Box<dyn futures::stream::Stream<Item = Result<Arc<Partition>>> + Send>>
+    where
+        F: Send + Sync + 'static,
+    {
+        self.range_scan_stream_with_admission(
+            wanted,
+            partition_limit,
+            fragment_rows,
+            start,
+            end,
+            ScanAdmission::default(),
+        )
+    }
+
+    fn range_scan_stream_with_admission(
+        &self,
+        wanted: Option<Vec<u16>>,
+        partition_limit: Option<usize>,
+        fragment_rows: Option<usize>,
+        start: Option<&DecoratedKey>,
+        end: Option<&DecoratedKey>,
+        admission: ScanAdmission,
     ) -> std::pin::Pin<Box<dyn futures::stream::Stream<Item = Result<Arc<Partition>>> + Send>>
     where
         F: Send + Sync + 'static,
@@ -8217,11 +8342,38 @@ impl<F: FlushTarget> TableStore<F> {
             resumes: 0,
             table_delete,
         };
-        spawn_resumable_range_scan(tx, scan);
+        spawn_resumable_range_scan_with_admission(tx, scan, admission.clone());
 
         Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         }))
+    }
+
+    /// [`Self::range_iter_projected_fragmented`], returning the producer's
+    /// admission record alongside the stream so a consumer can tell a starved
+    /// producer from a wedged one (t_4b7d9c72).
+    ///
+    /// The record is cloneable and safe to read at any time; it is written only
+    /// by the supervisor task around each admission.
+    pub fn range_iter_projected_fragmented_with_admission(
+        &self,
+        wanted: Vec<u16>,
+        start: Option<&DecoratedKey>,
+        end: Option<&DecoratedKey>,
+    ) -> (LocalScanStream, ScanAdmission)
+    where
+        F: Send + Sync + 'static,
+    {
+        let admission = ScanAdmission::default();
+        let stream = self.range_scan_stream_with_admission(
+            Some(wanted),
+            None,
+            Some(crate::range_merger::rows_per_fragment()),
+            start,
+            end,
+            admission.clone(),
+        );
+        (stream, admission)
     }
 
     /// ADR-020 lazy range iterator. Returns an async `Stream` that
@@ -14620,10 +14772,15 @@ mod tests {
             .unwrap();
 
         // Then the reader decodes legacy physical ordinal 1 and exposes it as ordinal 0.
+        // Column b keeps its metadata with its value elided.
         let row = &partition.rows[0];
-        assert_eq!(row.cells.len(), 1);
+        assert_eq!(row.cells.len(), 2);
         assert_eq!(row.cells[0].0, 0);
         assert_eq!(row.cells[0].1.value.as_deref(), Some(b"aye".as_slice()));
+        assert_eq!(
+            (row.cells[1].0, row.cells[1].1.value.as_deref()),
+            (1, Some(b"".as_slice()))
+        );
         assert!(
             futures::StreamExt::next(&mut stream).await.is_none(),
             "expected exactly one partition"

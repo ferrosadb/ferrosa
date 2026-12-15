@@ -38,6 +38,16 @@ matching environment variables, then supplies these config objects to the HTTP
 and Bolt servers. Bolt uses the resolved Graph HTTP host with its separately
 resolved port.
 
+**Login on a node with no login role (ADR-024).** When the schema registry has
+no role that can log in (`Schema::login_roles_configured()` is false, which is
+every node booted with auth disabled), Bolt refuses each HELLO by name, with or
+without credentials: a `FAILURE` with code
+`Neo.ClientError.Security.Unauthorized` and the shared
+`ferrosa_schema::auth::bootstrap::NO_ROLES_REFUSAL` text, then the connection
+closes. The listener logs the same text once at startup. The graph HTTP
+endpoint does not follow this yet: with `auth_disabled` it runs every request
+as a superuser (an open owner question).
+
 ## Repeated HTTP requests
 
 The graph client keeps sending HTTP Basic credentials on each request.
@@ -96,7 +106,8 @@ use those same stored endpoint keys.
 
 - **Cypher parser** — lexer + recursive-descent parser (`parser/`) covering
   `MATCH` / `OPTIONAL MATCH`, `WHERE`, `WITH` pipelines, `RETURN` (DISTINCT,
-  `ORDER BY`, `LIMIT`), `CREATE` / `SET` / `REMOVE` / `DELETE` / `DETACH DELETE`,
+  `ORDER BY`, `LIMIT`), `CREATE` / `MATCH ... CREATE (a)-[:R]->(b)` / `SET` /
+  `REMOVE` / `DELETE` / `DETACH DELETE`,
   `MERGE`, `UNWIND`, `UNION [ALL]`, `FOREACH`, correlated `CALL {}` subqueries,
   `SUBSCRIBE` / `UNSUBSCRIBE`, variable-length paths `[*min..max]`, pattern
   predicates/comprehensions, list comprehensions, and map projections.
@@ -261,7 +272,11 @@ use those same stored endpoint keys.
 ## How it works
 
 A query flows: **parse → bind params → validate + authorize → logical plan →
-physical plan → execute**. Every query in a keyspace that touches edges first
+physical plan → execute**. Right after parsing, every anonymous labelled node
+such as `(:L {k: 1})` gets an internal variable (`planner::anonymous`), so the
+planners resolve its table exactly as for `(n:L {k: 1})`. A path whose
+first node has no table but whose last one does (`()-[:R]->(b:L {k: 1})`) is
+planned from its last node, read in reverse. Every query in a keyspace that touches edges first
 awaits `GraphEngine::ensure_adjacency_ready`: once per process and keyspace it
 lazily creates `system_graph_<ks>.adjacency`, registers the
 `AdjacencyIndexObserver` and (if configured) starts the background
@@ -470,7 +485,11 @@ stops at the first owned relationship. A foreign tenant's matching UUID does not
 prohibit deletion of this vertex.
 
 `DETACH DELETE` streams declared edge tables and deletes exact incident edge
-and vertex rows in one atomic batch, preserving sibling rows. The batch is
+and vertex rows in one atomic batch per statement, whatever number of vertices
+it matched (`DetachBatch`, t_94d9dc03): the vertices are grouped 1024 at a time
+(`TARGETS_PER_SCAN`), each group costs two passes over every edge table, and
+nothing is written before the single commit, so a failed or timed-out statement
+deletes nothing. Sibling rows are preserved. The batch is
 staged and spills past the spill threshold (`expand/detach_delete.rs`; counters
 `detach_delete_spilled_batches` / `detach_delete_in_memory_batches`); in Cluster
 mode the batchlog still holds it in memory (t_1ce56235, logged at WARN). Shared adjacency entries

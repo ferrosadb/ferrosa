@@ -115,6 +115,11 @@ fn serialize_term_into(term: &Term, buf: &mut Vec<u8>) {
         Term::Null => {
             buf.push(0x07);
         }
+        // `connection::apply_unset_values` removes or refuses every unset value
+        // before routing; the tag only keeps it distinct from null.
+        Term::Unset => {
+            buf.push(0x12);
+        }
         Term::BindMarker(name) => {
             buf.push(0x08);
             match name {

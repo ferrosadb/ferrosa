@@ -112,6 +112,7 @@ fn column(name: &str, kind: ColumnKind, position: i32, column_type: &str) -> Col
         column_type: column_type.to_string(),
         clustering_order: ClusteringOrder::None,
         mask: None,
+        char_width: None,
     }
 }
 

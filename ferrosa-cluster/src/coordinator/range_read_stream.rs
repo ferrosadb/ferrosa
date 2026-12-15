@@ -174,17 +174,61 @@ pub(crate) async fn next_fragment_bounded<S>(
 where
     S: futures::Stream<Item = Result<Partition, ClusterError>> + Unpin,
 {
+    next_fragment_bounded_with_admission(stream, context, None).await
+}
+
+/// [`next_fragment_bounded`], for a LOCAL engine stream whose producer records
+/// its admissions (t_4b7d9c72).
+///
+/// The budget wraps `stream.next()`, and for a local stream that future includes
+/// the scheduler's whole admission queue: the producer only starts producing
+/// once admitted. On a loaded runner a scan legitimately queued behind a slower
+/// scan therefore burns the same budget as a scan whose walk is wedged. Reporting
+/// the first as "the source produced no fragment" is a false accusation about the
+/// source, and it is the CI flake this names — #499 and #500 red at exactly
+/// 30.24 s and 30.60 s on a test file byte-identical to main.
+///
+/// When the producer's own record says it spent most of the budget queued rather
+/// than holding a slot, the error says so and stays RETRYABLE: nothing about the
+/// source is wrong, the node was busy. A producer that did hold its slot and
+/// produced nothing is genuinely wedged, and keeps the fail-loud unproductive
+/// report. Neither case is silenced; the difference is which condition is named.
+pub(crate) async fn next_fragment_bounded_with_admission<S>(
+    stream: &mut S,
+    context: &str,
+    admission: Option<&ferrosa_storage::store::ScanAdmission>,
+) -> Option<Result<Partition, ClusterError>>
+where
+    S: futures::Stream<Item = Result<Partition, ClusterError>> + Unpin,
+{
     let budget = merge_source_fragment_timeout();
     match tokio::time::timeout(budget, stream.next()).await {
         // A timeout becomes an ERROR ITEM, the same shape as an upstream error,
         // so every caller's existing error arm reports it -- no caller can
         // accidentally treat the wedge as a clean end-of-stream.
-        Err(_elapsed) => Some(Err(ClusterError::Internal(format!(
-            "streaming range read: a {context} source produced no fragment within {}ms; \
-             failing loudly rather than waiting forever (one silent source must not stall \
-             the scan)",
-            budget.as_millis()
-        )))),
+        Err(_elapsed) => {
+            if let Some(admission) = admission {
+                if admission.starved_rather_than_wedged(budget) {
+                    return Some(Err(ClusterError::from(
+                        crate::error::ClusterErrorKind::Overloaded(format!(
+                            "streaming range read: a {context} source was still queued for \
+                             scan admission after {}ms (it has held a slot for {}us across {} \
+                             run(s), so this is scheduler starvation under load, not a stuck \
+                             walk); retry, the source itself is healthy",
+                            budget.as_millis(),
+                            admission.slot_micros(),
+                            admission.admitted_runs()
+                        )),
+                    )));
+                }
+            }
+            Some(Err(ClusterError::Internal(format!(
+                "streaming range read: a {context} source produced no fragment within {}ms; \
+                 failing loudly rather than waiting forever (one silent source must not stall \
+                 the scan)",
+                budget.as_millis()
+            ))))
+        }
         Ok(item) => item,
     }
 }
@@ -960,6 +1004,10 @@ async fn merge_local_and_single_remote_whole_streams(
 /// `O(K)` rows — a wide partition is never buffered whole.
 struct FragmentCursor<S> {
     stream: S,
+    /// For a LOCAL engine stream, its producer's admission record: whether it was
+    /// ever granted a slot, and how long it held one. `None` for a remote source,
+    /// which carries its own watchdog (t_4b7d9c72).
+    admission: Option<ferrosa_storage::store::ScanAdmission>,
     /// The peeked-but-not-yet-consumed next fragment. `None` once primed and
     /// exhausted.
     peeked: Option<Partition>,
@@ -981,6 +1029,7 @@ where
     fn new(stream: S) -> Self {
         Self {
             stream,
+            admission: None,
             peeked: None,
             primed: false,
             done: false,
@@ -1001,7 +1050,13 @@ where
         if self.primed || self.done {
             return Ok(());
         }
-        match next_fragment_bounded(&mut self.stream, "fragment-merge").await {
+        match next_fragment_bounded_with_admission(
+            &mut self.stream,
+            "fragment-merge",
+            self.admission.as_ref(),
+        )
+        .await
+        {
             None => self.done = true,
             Some(Err(e)) => return Err(e),
             Some(Ok(p)) => self.peeked = Some(p),
@@ -1028,6 +1083,7 @@ where
         );
         FragmentCursor {
             stream: Box::pin(self.stream),
+            admission: self.admission,
             peeked: None,
             primed: false,
             done: false,
@@ -1172,26 +1228,35 @@ async fn merge_local_and_single_remote_fragmented(
             return;
         }
     };
-    let local_stream: ClusterPartitionStream = if let Some(wanted) = projected_regular_ordinals {
-        Box::pin(
-            storage
-                .range_iter_projected_fragmented(&table_id, wanted, None, None)
-                .map(|item| {
+    // The local engine stream carries its producer's admission record, so a
+    // budget that expires while the scan is still QUEUED is reported as
+    // scheduler starvation rather than as an unproductive source (t_4b7d9c72).
+    let (local_stream, admission): (ClusterPartitionStream, _) =
+        if let Some(wanted) = projected_regular_ordinals {
+            let (stream, admission) = storage
+                .range_iter_projected_fragmented_with_admission(&table_id, wanted, None, None);
+            (
+                Box::pin(stream.map(|item| {
                     item.map_err(ClusterError::Storage)
                         .map(Arc::unwrap_or_clone)
-                }),
-        )
-    } else {
-        Box::pin(
-            storage
-                .range_iter_fragmented(&table_id, None, None)
-                .map(|item| {
-                    item.map_err(ClusterError::Storage)
-                        .map(Arc::unwrap_or_clone)
-                }),
-        )
-    };
-    let local = FragmentCursor::new(local_stream);
+                })),
+                admission,
+            )
+        } else {
+            (
+                Box::pin(
+                    storage
+                        .range_iter_fragmented(&table_id, None, None)
+                        .map(|item| {
+                            item.map_err(ClusterError::Storage)
+                                .map(Arc::unwrap_or_clone)
+                        }),
+                ),
+                None,
+            )
+        };
+    let mut local = FragmentCursor::new(local_stream);
+    local.admission = admission;
     let remote = FragmentCursor::new(remote_stream);
     let k = super::stream_request_handler::stream_chunk_row_cap();
     run_fragment_merge(local, remote, k, out_tx, order).await;
@@ -3698,6 +3763,77 @@ mod tests {
         assert!(
             msg.contains("produced no fragment"),
             "the error must name the condition so a live failure is legible, got: {msg}"
+        );
+    }
+
+    /// t_4b7d9c72 — a source starved BEFORE it was ever polled must not be
+    /// reported as a source that "produced no fragment".
+    ///
+    /// `next_fragment_bounded` wraps `stream.next()`. For a LOCAL engine stream
+    /// that future is not "pull one fragment": it is the whole admission queue
+    /// plus the pull, because the producer task only starts producing once the
+    /// scheduler admits it (`spawn_resumable_range_scan` -> `execute_scan`). On a
+    /// loaded CI runner a scan that is legitimately queued behind a slower scan
+    /// therefore burns the same budget as a scan whose walk is wedged, and the
+    /// merge names it "produced no fragment within 30000ms". That is the flake:
+    /// #499 and #500 red at exactly 30.24 s and 30.60 s with the test file
+    /// byte-identical to main.
+    ///
+    /// The consumer's contract is that the error names the condition. "A source
+    /// produced no fragment" is a claim about the SOURCE; a source that has not
+    /// been scheduled yet has not produced nothing, it has not been asked. The
+    /// two must read differently, or the detector cannot be trusted and the
+    /// budget gets widened until it stops firing.
+    ///
+    /// RED as written: the starved source reports "produced no fragment", so the
+    /// assertion on the message fails. It fails on the BEHAVIOUR of the current
+    /// code, not on a symbol this change adds.
+    #[tokio::test]
+    async fn a_source_starved_before_it_was_polled_is_not_reported_as_wedged() {
+        set_merge_source_fragment_timeout_for_test(Duration::from_millis(150));
+        // A source that has produced nothing because it was never scheduled: it
+        // is still waiting for an admission slot when the budget expires. The
+        // scheduler's fair queue is what supplies that delay in production; a
+        // `pending` head is the same observable shape to the merge, which is
+        // what makes it the right fixture here.
+        let starved: BoxedFragmentStream = Box::pin(futures::stream::once(async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(partition(b"late"))
+        }));
+        // The producer's own record: it has never been admitted, so every
+        // microsecond of the budget was queue wait.
+        let admission = ferrosa_storage::store::ScanAdmission::default();
+        let mut cursor = FragmentCursor::new(starved);
+        cursor.admission = Some(admission);
+        let (out_tx, mut out_rx) = mpsc::channel(STREAM_RECEIVER_BUFFER);
+        let cursors = vec![cursor.boxed()];
+        let merge = tokio::spawn(async move {
+            run_fragment_merge_nway(
+                cursors,
+                4096,
+                out_tx,
+                ferrosa_common::ClusteringComparator::from_types(["blob"]),
+            )
+            .await;
+        });
+
+        let mut delivered = Vec::new();
+        while let Some(item) = out_rx.recv().await {
+            delivered.push(item);
+        }
+        merge.await.unwrap();
+
+        let err = delivered
+            .iter()
+            .find_map(|item| item.as_ref().err())
+            .expect("a source that never delivered must surface as an error, not a short scan");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("produced no fragment"),
+            "a source that was never scheduled did not 'produce no fragment' -- it was not \
+             asked. Reporting queue wait as an unproductive source is what makes a loaded \
+             runner indistinguishable from a wedged walk, and is why the budget gets widened \
+             until the detector stops firing (t_4b7d9c72). Got: {msg}"
         );
     }
 

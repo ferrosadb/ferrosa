@@ -2739,7 +2739,7 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
     ) -> Result<Option<crate::types::Row>> {
         if let Some(buffered) = self.pop_resorted() {
             return Ok(buffered.map(|mut row| {
-                row.cells.retain(|(idx, _)| wanted.contains(idx));
+                row.elide_values_outside(wanted);
                 row
             }));
         }
@@ -2840,8 +2840,9 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
     }
 
     /// Yield the next partition decoding only the cells whose
-    /// ordinals are in `wanted`. Cells outside the projection are
-    /// byte-skipped via `DataReader::read_cell_skip` — saves one
+    /// ordinals are in `wanted`. Cells outside the projection keep their
+    /// liveness metadata and have their value bytes skipped
+    /// (`DataReader::read_cell_elided`, t_f78d3899) — saves one
     /// syscall, one heap alloc, and the value-byte memcpy per
     /// skipped cell. Used by the CQL projection fast path so a
     /// `SELECT a, b FROM t` on a wide table (especially with
@@ -6085,9 +6086,9 @@ mod tests {
 
     /// ADR-020 projection-aware decode: `next_partition_projected`
     /// returns the same partition keys + same row count + same
-    /// clustering keys as the full path, but `cells` contains only
-    /// the cells the caller named in `wanted`. Cells outside the
-    /// projection are byte-skipped via `read_cell_skip`.
+    /// clustering keys as the full path, and the same cells with every
+    /// value outside `wanted` elided: liveness metadata is kept, the
+    /// value bytes are never read.
     #[test]
     fn next_partition_projected_filters_cells_to_wanted_set() {
         let header = test_header();
@@ -6140,28 +6141,22 @@ mod tests {
             assert_eq!(p.rows.len(), f.rows.len(), "row count matches");
             for (fr, pr) in f.rows.iter().zip(p.rows.iter()) {
                 assert_eq!(pr.clustering, fr.clustering, "clustering matches");
-                // Projected: only column 0 cells should remain.
-                let proj_col_ids: Vec<u16> = pr.cells.iter().map(|(c, _)| *c).collect();
-                assert!(
-                    proj_col_ids.iter().all(|c| wanted.contains(c)),
-                    "projected row only has wanted cells: {proj_col_ids:?}"
-                );
-                // Full had column 0; ensure projection didn't drop it.
-                let full_has_col0 = fr.cells.iter().any(|(c, _)| *c == 0);
-                let proj_has_col0 = pr.cells.iter().any(|(c, _)| *c == 0);
-                assert_eq!(proj_has_col0, full_has_col0, "column 0 presence preserved");
+                let mut expected = crate::types::Row::clone(fr);
+                expected.elide_values_outside(&wanted);
+                assert_eq!(**pr, expected, "projection elides values outside wanted");
             }
         }
 
-        // Empty projection = no cells.
+        // Empty projection = every value elided, every cell kept.
         let mut iter_empty = reader.partitions_iter().expect("partitions_iter (empty)");
-        if let Some(p) = iter_empty
+        let p = iter_empty
             .next_partition_projected(&[])
             .expect("next empty projection")
-        {
-            for r in &p.rows {
-                assert!(r.cells.is_empty(), "empty projection leaves cells empty");
-            }
+            .expect("first partition");
+        for (r, fr) in p.rows.iter().zip(full[0].rows.iter()) {
+            let mut expected = crate::types::Row::clone(fr);
+            expected.elide_values_outside(&[]);
+            assert_eq!(**r, expected, "empty projection elides every value");
         }
     }
 

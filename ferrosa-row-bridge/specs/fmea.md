@@ -12,6 +12,7 @@ severities are high.
 
 | ID | Failure mode | Effect | S | O | D | RPN | Mitigation / status |
 |----|--------------|--------|---|---|---|-----|---------------------|
+| RB-PV (t_f78d3899) | **A projected scan's rows hold value-elided cells** (empty values for unread columns); decoding one as its column type fails (`int requires 4 bytes`) or yields a wrong empty value. | A projected SELECT errors or returns a fabricated empty value | 7 | 3 | 2 | 42 | **Mitigated.** `projected_storage_to_table` maps every ordinal outside the projection to `usize::MAX`, which every decoder skips; ferrosa-cql uses it on every projected stream. `the_projected_mapping_skips_value_elided_cells` (negative control: the full mapping errors). |
 | RB-1 | Encoder divergence — a front-end encodes a row differently than the shared codec | Rows written by one front-end read back wrong/invisible via the other (silent corruption) | 10 | 2 | 6 | 120 | **Structural**: both front-ends call this crate; no second encoder exists (D10). Reinforced by the Postgres differential oracle (PG write → CQL read agree). |
 | RB-2 | Cells emitted out of storage-column-index order | SSTable reader misreads cells → parse drift → row data loss | 10 | 1 | 7 | 70 | `build_row` sorts cells by index before returning; documented invariant. |
 | RB-3 | NULL written as a live empty cell instead of a tombstone | Reads return `""`/`0` instead of NULL | 7 | 2 | 4 | 56 | `build_row`/`build_delete_row` emit tombstones for `Null`; covered by the PG NULL differential case. |
