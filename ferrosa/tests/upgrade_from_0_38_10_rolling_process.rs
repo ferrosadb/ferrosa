@@ -121,4 +121,3 @@ fn upgrade_0_38_10_three_node_rolling_keeps_data_raft_and_refuses_lossy_ddl() {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
-

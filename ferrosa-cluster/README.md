@@ -735,7 +735,7 @@ build; the codec's own cost is its delta against `none`.
   whole-partition merge used by `LIMIT N` + partition-key reads, which bypasses
   the cursor entirely.
 - `coordinator/range_read_stream.rs` — the fragment merge does not trust a
-  replica's row order (CL-103, t_f8252859). It pairs equal clustering keys by
+  replica's row order (CL-104, t_f8252859). It pairs equal clustering keys by
   walking every source in the table's typed order, and a 0.38.10 replica
   (installer 0.8.5) streams raw byte order, which differs for signed,
   floating-point, decimal and multi-column keys: during a rolling upgrade the
