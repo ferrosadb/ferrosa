@@ -508,6 +508,25 @@ pub struct ResetCounts {
     pub backup_path: Option<PathBuf>,
 }
 
+/// A tagged log entry whose format byte this build does not know: written by
+/// a newer build. Refused, never read as one of the known layouts.
+#[derive(Debug)]
+struct UnsupportedEntryFormat(u8);
+
+impl std::fmt::Display for UnsupportedEntryFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unsupported entry format version {}; this build reads {} and {}",
+            self.0,
+            super::entry_frame::FORMAT_PRE_CHAR_WIDTH,
+            super::entry_frame::FORMAT_CHAR_WIDTH
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedEntryFormat {}
+
 /// A persisted log entry whose bytes no decode path understands —
 /// written by a build with an incompatible wire layout.
 ///
@@ -1184,61 +1203,70 @@ impl SledLogStore {
     /// `0x31 0x45 0x52 0x46`), a value above 800 million.  No real
     /// cluster reaches this.  We use the four magic bytes as a
     /// definitive "current-format" marker.
-    const ENTRY_MAGIC: [u8; 4] = *b"FRE1";
+    const ENTRY_MAGIC: [u8; 4] = super::entry_frame::ENTRY_MAGIC;
 
-    /// Tag for the current entry format (after the magic).  Bumping
-    /// this signals a forward-compatible payload schema change.
-    const ENTRY_FORMAT_VERSION: u8 = 1;
-
+    /// Frame `entry` as `FRE1` + format byte + bincode.
+    ///
+    /// The body is written in v0.41.4's layout (format `1`) whenever that
+    /// loses nothing, so a node rolled back to v0.41.4 reads it; only an entry
+    /// with a `char(n)` column is written in the `char_width` layout
+    /// (format `2`), which v0.41.4 refuses by name rather than misreads.
     fn serialize_entry(entry: &Entry<FerrosRaftConfig>) -> Result<Vec<u8>, StorageIOError<u64>> {
-        let payload =
-            bincode::serialize(entry).map_err(|e| StorageIOError::write_logs(to_any_error(e)))?;
-        let mut out = Vec::with_capacity(payload.len() + 5);
+        use ferrosa_schema::metadata::column::char_width_wire::ColumnLayout;
+        let (payload, layout) = crate::config::cluster_config_wire::serialize_compatible(entry)
+            .map_err(|e| StorageIOError::write_logs(to_any_error(e)))?;
+        let format = super::entry_frame::format_byte(layout == ColumnLayout::CharWidth);
+        let mut out = Vec::with_capacity(payload.len() + super::entry_frame::TAGGED_HEADER_LEN);
         out.extend_from_slice(&Self::ENTRY_MAGIC);
-        out.push(Self::ENTRY_FORMAT_VERSION);
+        out.push(format);
         out.extend_from_slice(&payload);
         Ok(out)
     }
 
-    /// [`Self::deserialize_entry_layout`], also reading entries written in
-    /// the ferrosa 0.35.x `ClusterConfig` layout (see
-    /// [`crate::config::cluster_config_wire`]).
+    /// Decode a stored entry in the layout its frame names.
+    ///
+    /// - format `2`: the `char_width` layout, and nothing else.
+    /// - format `1`: v0.41.4's layout; then 0.35.x's (whose entries carry the
+    ///   same byte); then, logged loudly, the `char_width` layout, which only
+    ///   unreleased builds between `char_width` landing and this fix wrote
+    ///   under format `1`.
+    /// - any other format byte: refused by name.
+    /// - no magic: a bare pre-Sprint-1 entry, every layout newest first.
+    ///
+    /// When no layout reads, the error is the expected layout's (the first).
     fn deserialize_entry(bytes: &[u8]) -> Result<Entry<FerrosRaftConfig>, StorageIOError<u64>> {
-        crate::config::cluster_config_wire::decode_with_legacy_fallback("raft log entry", || {
-            Self::deserialize_entry_layout(bytes)
-        })
+        use super::entry_frame::{classify, EntryFrame, TAGGED_HEADER_LEN};
+        use crate::config::cluster_config_wire::{decode_in_layouts, RecordLayout};
+        const WHAT: &str = "raft log entry";
+        let tagged_body = || {
+            crate::config::cluster_config_wire::deserialize_bounded(&bytes[TAGGED_HEADER_LEN..])
+                .map_err(|e| StorageIOError::read_logs(to_any_error(e)))
+        };
+        match classify(bytes) {
+            EntryFrame::CharWidth => decode_in_layouts(WHAT, &[RecordLayout::Current], tagged_body),
+            EntryFrame::PreCharWidth => decode_in_layouts(
+                WHAT,
+                &[
+                    RecordLayout::PreCharWidth,
+                    RecordLayout::V035,
+                    RecordLayout::Current,
+                ],
+                tagged_body,
+            ),
+            EntryFrame::Unsupported(format) => Err(StorageIOError::read_logs(to_any_error(
+                UnsupportedEntryFormat(format),
+            ))),
+            EntryFrame::Bare => decode_in_layouts(WHAT, &RecordLayout::UNTAGGED_ORDER, || {
+                Self::deserialize_bare_entry(bytes)
+            }),
+        }
     }
 
-    fn deserialize_entry_layout(
+    /// A bare bincoded `Entry` (no frame), with a fall-through to the
+    /// pre-UpdateNodeInfo schema for entries written by older ferrosa builds.
+    fn deserialize_bare_entry(
         bytes: &[u8],
     ) -> Result<Entry<FerrosRaftConfig>, StorageIOError<u64>> {
-        // Tagged path: bytes start with FRE1 + version byte.
-        if bytes.len() >= 5 && bytes[..4] == Self::ENTRY_MAGIC {
-            let version = bytes[4];
-            if version != Self::ENTRY_FORMAT_VERSION {
-                // Unknown format version — fail loud.
-                #[derive(Debug)]
-                struct UnsupportedVersion(String);
-                impl std::fmt::Display for UnsupportedVersion {
-                    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str(&self.0)
-                    }
-                }
-                impl std::error::Error for UnsupportedVersion {}
-                return Err(StorageIOError::read_logs(to_any_error(UnsupportedVersion(
-                    format!(
-                        "unsupported entry format version {version}; expected {}",
-                        Self::ENTRY_FORMAT_VERSION
-                    ),
-                ))));
-            }
-            return crate::config::cluster_config_wire::deserialize_bounded(&bytes[5..])
-                .map_err(|e| StorageIOError::read_logs(to_any_error(e)));
-        }
-
-        // Legacy path: bare bincoded Entry, with a fall-through to the
-        // pre-UpdateNodeInfo schema for entries written by older
-        // ferrosa builds.
         match crate::config::cluster_config_wire::deserialize_bounded(bytes) {
             Ok(entry) => Ok(entry),
             Err(current_err) => {
@@ -2308,8 +2336,9 @@ mod tests {
         );
         assert_eq!(
             bytes[4],
-            SledLogStore::ENTRY_FORMAT_VERSION,
-            "fifth byte is the format version tag",
+            crate::raft::entry_frame::FORMAT_PRE_CHAR_WIDTH,
+            "fifth byte is the format tag; an entry with no char(n) column keeps \
+             v0.41.4's layout, so it is format 1",
         );
         let decoded = SledLogStore::deserialize_entry(&bytes).unwrap();
         match decoded.payload {
@@ -3313,7 +3342,7 @@ mod tests {
                     "golden raft log entry {i} (index {}) no longer decodes — this \
                      change altered the persisted raft log wire format and will brick \
                      existing clusters on upgrade. Either restore wire compatibility \
-                     or bump ENTRY_FORMAT_VERSION with a migration path. Error: {e}",
+                     or add a format byte in raft::entry_frame with a decode path for the old one. Error: {e}",
                     expected[i].log_id.index
                 )
             });
@@ -3471,3 +3500,7 @@ mod tests {
 #[cfg(test)]
 #[path = "wire_compat/log_entry_tests.rs"]
 mod log_entry_wire_compat_tests;
+
+#[cfg(test)]
+#[path = "wire_compat/char_width_log_entry_tests.rs"]
+mod char_width_log_entry_wire_compat_tests;

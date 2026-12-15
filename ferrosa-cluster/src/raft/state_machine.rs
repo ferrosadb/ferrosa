@@ -373,8 +373,12 @@ struct SnapshotExtension {
 }
 
 /// Encode a snapshot: `SnapshotData` followed by its [`SnapshotExtension`].
+///
+/// `SnapshotData` is written in v0.41.4's column layout unless some column
+/// carries `char_width`, so a follower or rolled-back node on v0.41.4 restores
+/// it; [`decode_snapshot`] reads either.
 fn encode_snapshot(data: &SnapshotData) -> bincode::Result<Vec<u8>> {
-    let mut bytes = bincode::serialize(data)?;
+    let (mut bytes, _layout) = crate::config::cluster_config_wire::serialize_compatible(data)?;
     let ext = SnapshotExtension {
         bootstrap_complete: data.state.bootstrap_complete.clone(),
     };

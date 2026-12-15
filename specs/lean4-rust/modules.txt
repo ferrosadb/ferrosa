@@ -25,6 +25,7 @@
 
 Storage   ferrosa-storage   src/count.rs       ferrosa_storage::count::*
 Sstable   ferrosa-sstable   src/compression.rs ferrosa_sstable::compression::*
+RaftFrame ferrosa-cluster   src/raft/entry_frame.rs ferrosa_cluster::raft::entry_frame::*
 
 # `ferrosa-view` is not here yet, and the reason is worth writing down because the obvious guess is
 # wrong: the memory ceiling is no longer what stops it. With its five derived `Deserialize` impls

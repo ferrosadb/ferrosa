@@ -81,19 +81,15 @@ where
             format!("{handler}: Raft is not ready on this node (not initialised)"),
         );
     };
-    // A 0.35.x peer encodes ClusterConfig with an extra byte; read either.
-    let req: Req =
-        match crate::config::cluster_config_wire::decode_with_legacy_fallback(handler, || {
-            crate::config::cluster_config_wire::deserialize_bounded(bytes)
-        }) {
-            Ok(req) => req,
-            Err(e) => {
-                return HandlerOutcome::fail(
-                    RemoteFailureKind::RequestDecodeFailed,
-                    format!("{handler}: request failed to deserialize: {e}"),
-                )
-            }
-        };
+    let req: Req = match decode_raft_rpc_request(handler, bytes) {
+        Ok(req) => req,
+        Err(e) => {
+            return HandlerOutcome::fail(
+                RemoteFailureKind::RequestDecodeFailed,
+                format!("{handler}: request failed to deserialize: {e}"),
+            )
+        }
+    };
     let resp = match call(raft, req).await {
         Ok(resp) => resp,
         Err(e) => {
@@ -110,6 +106,18 @@ where
             format!("{handler}: response failed to serialize: {e}"),
         ),
     }
+}
+
+/// Decode a Raft RPC request body (`AppendEntries`, `InstallSnapshot`, `Vote`)
+/// in any layout a peer may still send: a 0.35.x peer encodes `ClusterConfig`
+/// with an extra byte.
+pub(crate) fn decode_raft_rpc_request<Req: serde::de::DeserializeOwned>(
+    handler: &str,
+    bytes: &[u8],
+) -> bincode::Result<Req> {
+    crate::config::cluster_config_wire::decode_with_legacy_fallback(handler, || {
+        crate::config::cluster_config_wire::deserialize_bounded(bytes)
+    })
 }
 
 /// Decode a data-path request body, or the typed failure that answers it.
