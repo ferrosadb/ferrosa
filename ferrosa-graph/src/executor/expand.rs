@@ -4268,15 +4268,15 @@ async fn execute_create(
             table_metadata_for(Some(schema), &op.table.keyspace, &op.table.table)
         });
         let (key, row, hex_key) = create_row_from_schema(op, meta.as_ref(), timestamp)?;
-        // Kept for the RETURN projection below: the write consumes `row`.
-        let row_for_projection = row.clone();
+        // Shared with the RETURN projection below, so the row is not copied.
+        let row = Arc::new(row);
 
         let adjacency = explicit_adjacency_for(schema, &table_id, &key, &row, timestamp);
         write_path
             .write(
                 &table_id,
                 &key,
-                Arc::new(row),
+                Arc::clone(&row),
                 timestamp,
                 graph_write_consistency(),
                 &strategy,
@@ -4292,9 +4292,9 @@ async fn execute_create(
                     key: key.clone(),
                     deletion: ferrosa_sstable::types::DeletionTime::LIVE,
                     static_row: None,
-                    rows: vec![std::sync::Arc::new(row_for_projection.clone())],
+                    rows: vec![Arc::clone(&row)],
                 };
-                row_to_json(meta, &part, &row_for_projection)
+                row_to_json(meta, &part, &row)
             }
             None => serde_json::Value::Null,
         };
