@@ -80,5 +80,16 @@ def raft_forward_encoding.choose_encoding
       else ok raft_forward_encoding.ForwardEncoding.Bincode
     else ok raft_forward_encoding.ForwardEncoding.Bincode
 
+/-- [ferrosa_cluster::raft_forward_encoding::member_reads_char_width]:
+    Source: 'ferrosa-cluster/src/raft_forward_encoding.rs', lines 86:0-91:1
+    Visibility: public -/
+def raft_forward_encoding.member_reads_char_width
+  (member_capabilities : Option Std.U32) : Result Bool := do
+  match member_capabilities with
+  | none => ok false
+  | some capabilities =>
+    let i ← raft_forward_encoding.CAP_RAFT_SCHEMA_CHAR_WIDTH
+    raft_forward_encoding.has_all capabilities i
+
 end ferrosa_cluster
 end

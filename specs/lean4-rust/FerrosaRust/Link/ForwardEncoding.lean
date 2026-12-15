@@ -98,4 +98,41 @@ theorem new_leader_gets_a_width_framed :
     choose_encoding (some 32896#u32) true true = ok ForwardEncoding.Capnp := by
   rw [choose_encoding_spec]; rfl
 
+/-! ### The cluster gate for a `char(n)` width (CL-102)
+
+`member_reads_char_width` is the per-member half of `ddl_path::require_members_read_char_width`:
+a DDL carrying a width is proposed only when every other Raft member answers `true`. -/
+
+/-- `member_reads_char_width`, stated without the monad. -/
+theorem member_reads_char_width_spec (caps : Option U32) :
+    member_reads_char_width caps =
+      ok (match caps with
+          | none => false
+          | some c => decide ((c &&& 32768#u32) = 32768#u32)) := by
+  unfold member_reads_char_width
+  cases caps <;> simp [char_width_bit, has_all_spec]
+
+/-- A member never seen to advertise anything is not assumed to read a width. -/
+theorem unknown_member_does_not_read_a_width :
+    member_reads_char_width none = ok false := by
+  rw [member_reads_char_width_spec]
+
+/-- A member that reads a width advertised the width bit: the gate admits nobody else. -/
+theorem a_width_reader_advertised_the_bit (c : U32)
+    (h : member_reads_char_width (some c) = ok true) :
+    (c &&& 32768#u32) = 32768#u32 := by
+  rw [member_reads_char_width_spec] at h
+  simpa using h
+
+/-- 0.38.10's `LOCAL_CAPABILITIES` is bits 0..=5 and 7..=11 (4031), never the width bit: it is
+refused. -/
+theorem v0_38_10_member_does_not_read_a_width :
+    member_reads_char_width (some 4031#u32) = ok false := by
+  rw [member_reads_char_width_spec]; rfl
+
+/-- v0.41.4 / v0.41.5 (frame bit, no width bit) are refused too. -/
+theorem frame_bit_alone_does_not_read_a_width :
+    member_reads_char_width (some 128#u32) = ok false := by
+  rw [member_reads_char_width_spec]; rfl
+
 end FerrosaRust.ForwardEncoding

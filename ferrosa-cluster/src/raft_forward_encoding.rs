@@ -72,9 +72,42 @@ pub fn choose_encoding(
     ForwardEncoding::Capnp
 }
 
+/// Whether a Raft member that advertised `member_capabilities` reads a schema
+/// entry whose columns carry a `char_width` (`None`: never seen to advertise
+/// anything, so it does not).
+///
+/// This is the per-member half of the cluster gate in
+/// `ddl_path::require_members_read_char_width` (CL-102): such a DDL is
+/// proposed only when every other member answers `true`. A member that cannot
+/// read the width either fails every AppendEntries after the entry (0.38.10
+/// as a follower: Raft stops committing) or, as leader, commits the table
+/// without it (0.38.10 over the JSON forward). Only this build advertises the
+/// bit, so v0.41.4 and v0.41.5 members are refused too.
+pub fn member_reads_char_width(member_capabilities: Option<u32>) -> bool {
+    match member_capabilities {
+        Some(capabilities) => has_all(capabilities, CAP_RAFT_SCHEMA_CHAR_WIDTH),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member reads a width exactly when it advertised the width bit; an
+    /// unknown member does not, and the frame bit alone (v0.41.4, v0.41.5)
+    /// is not enough.
+    #[test]
+    fn only_a_member_advertising_the_width_bit_reads_a_width() {
+        assert!(!member_reads_char_width(None));
+        assert!(!member_reads_char_width(Some(0)));
+        assert!(!member_reads_char_width(Some(OLD_LEADER)));
+        assert!(member_reads_char_width(Some(NEW_LEADER)));
+        assert!(member_reads_char_width(Some(CAP_RAFT_SCHEMA_CHAR_WIDTH)));
+        assert!(member_reads_char_width(Some(
+            ferrosa_net::handshake::LOCAL_CAPABILITIES
+        )));
+    }
 
     const OLD_LEADER: u32 = CAP_RAFT_SCHEMA_CAPNP;
     const NEW_LEADER: u32 = CAP_RAFT_SCHEMA_CAPNP | CAP_RAFT_SCHEMA_CHAR_WIDTH;

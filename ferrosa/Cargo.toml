@@ -169,6 +169,11 @@ alloc-probe = ["ferrosa-common/alloc-probe"]
 # and the profile-use build, so their `-C metadata` agree; enabling it on one
 # side only is the defect that silently un-optimizes a build.
 pgo-bench = []
+# Test-only: compiles the tests that need infrastructure this tree does not
+# build (repo test policy). Today: `tests/upgrade_from_0_38_10_process.rs`,
+# which needs the ferrosa binary ferrosa-installer 0.8.5 ships
+# (FERROSA_TEST_UPGRADE_FROM_BIN). Enables nothing in the binary.
+live-infra-tests = []
 
 # Optional OTel dependencies, gated behind the `otel` feature.
 [dependencies.tracing-opentelemetry]

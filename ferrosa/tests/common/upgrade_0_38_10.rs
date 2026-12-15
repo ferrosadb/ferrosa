@@ -1,0 +1,1040 @@
+// Shared by `upgrade_from_0_38_10_process.rs` and the parked
+// `upgrade_from_0_38_10_rolling_process.rs.pending`, which pull it in with
+// `include!` (plain comments only: an included file cannot carry inner
+// attributes or `//!` docs). The including file declares `mod common;`.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::ports::PortAllocator;
+
+/// Where the 0.38.10 binary is.
+const OLD_BIN_ENV: &str = "FERROSA_TEST_UPGRADE_FROM_BIN";
+/// What `ferrosa --version` prints for the binary 0.8.5 ships.
+const OLD_VERSION: &str = "0.38.10-nightly";
+
+/// Throwaway credentials for a throwaway data dir; seeded on first start.
+const ADMIN: &str = "ferrosa_admin";
+const ADMIN_PASSWORD: &str = "upgrade-test-admin";
+const READER: &str = "upgrade_reader";
+const READER_PASSWORD: &str = "upgrade-test-reader";
+
+const CQL_LISTEN_BUDGET: Duration = Duration::from_secs(180);
+const DDL_BUDGET: Duration = Duration::from_secs(120);
+const STOP_BUDGET: Duration = Duration::from_secs(90);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+
+// ── binaries ──────────────────────────────────────────────────────────────────
+
+fn old_bin() -> PathBuf {
+    let path = std::env::var_os(OLD_BIN_ENV).map(PathBuf::from).unwrap_or_else(|| {
+        panic!(
+            "{OLD_BIN_ENV} is not set. This test upgrades a data directory written by the ferrosa \
+             that ferrosa-installer 0.8.5 ships. Download it and point {OLD_BIN_ENV} at the \
+             extracted `ferrosa`:\n  gh release download v2026.12.04.0602 -R ferrosadb/ferrosa \
+             -p 'ferrosa-v2026.12.04.0602-<target>.tar.gz'\n  tar -xzf ferrosa-v2026.12.04.0602-*.tar.gz"
+        )
+    });
+    let out = Command::new(&path)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("{OLD_BIN_ENV}={}: cannot run it: {e}", path.display()));
+    let version = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        version.contains(OLD_VERSION),
+        "{OLD_BIN_ENV}={} reports {version:?}; this test needs ferrosa {OLD_VERSION} \
+         (v2026.12.04.0602), the build 0.8.5 ships",
+        path.display()
+    );
+    path
+}
+
+fn new_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ferrosa"))
+}
+
+// ── nodes ─────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+struct Ports {
+    cql: u16,
+    web: u16,
+    internode: u16,
+    graph: u16,
+    bolt: u16,
+    pg: u16,
+    sparql: u16,
+    flight: u16,
+}
+
+fn alloc_ports(alloc: &mut PortAllocator) -> Ports {
+    Ports {
+        cql: alloc.get(),
+        web: alloc.get(),
+        internode: alloc.get(),
+        graph: alloc.get(),
+        bolt: alloc.get(),
+        pg: alloc.get(),
+        sparql: alloc.get(),
+        flight: alloc.get(),
+    }
+}
+
+/// One node: a data directory that outlives the processes run on it.
+struct Node {
+    index: usize,
+    data_dir: PathBuf,
+    ports: Ports,
+    host_id: String,
+    seed: Option<u16>,
+    child: Option<Child>,
+    /// Which binary the running process is.
+    running: &'static str,
+}
+
+impl Node {
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.data_dir.join("node.log")).unwrap_or_default()
+    }
+
+    fn start(&mut self, bin: &Path, label: &'static str, extra: &[(&str, String)]) {
+        assert!(
+            self.child.is_none(),
+            "node {} is already running",
+            self.index
+        );
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.data_dir.join("node.log"))
+            .expect("open node log");
+        let stderr = log.try_clone().expect("clone log handle");
+        let p = self.ports;
+        let mut cmd = Command::new(bin);
+        cmd.env("RUST_MIN_STACK", "33554432")
+            .env("RUST_LOG", "info")
+            .env("FERROSA_AUTH_ENABLED", "true")
+            .env("FERROSA_SEED_ADMIN_PASSWORD", ADMIN_PASSWORD)
+            .env("FERROSA_DATA_DIR", &self.data_dir)
+            .env("FERROSA_CLUSTER_NAME", "upgrade-0-38-10")
+            .env("FERROSA_HOST_ID", &self.host_id)
+            .env("FERROSA_CQL_BIND", format!("127.0.0.1:{}", p.cql))
+            .env("FERROSA_WEB_BIND", format!("127.0.0.1:{}", p.web))
+            .env(
+                "FERROSA_INTERNODE_BIND",
+                format!("127.0.0.1:{}", p.internode),
+            )
+            .env(
+                "FERROSA_INTERNODE_BROADCAST",
+                format!("127.0.0.1:{}", p.internode),
+            )
+            .env("FERROSA_GRAPH_BIND", format!("127.0.0.1:{}", p.graph))
+            .env("FERROSA_BOLT_PORT", p.bolt.to_string())
+            .env("FERROSA_POSTGRES_BIND", format!("127.0.0.1:{}", p.pg))
+            .env("FERROSA_SPARQL_BIND", format!("127.0.0.1:{}", p.sparql))
+            .env("FERROSA_FLIGHT_BIND", format!("127.0.0.1:{}", p.flight))
+            // Flushes happen when this test says so (a TERM), never on a timer.
+            .env("FERROSA_FLUSH_INTERVAL_SECS", "3600")
+            // Small, so the old Raft group takes a snapshot.
+            .env("FERROSA_RAFT_SNAPSHOT_LOGS", "10")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(stderr));
+        if let Some(seed) = self.seed {
+            cmd.env("FERROSA_SEED", format!("127.0.0.1:{seed}"));
+        }
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        self.child = Some(cmd.spawn().expect("spawn ferrosa node"));
+        self.running = label;
+    }
+
+    /// Stop with `signal` (`TERM` flushes memtables, `KILL` leaves the commit
+    /// log to replay) and wait for the process to exit.
+    fn stop(&mut self, signal: &str) {
+        let mut child = self.child.take().expect("node is running");
+        let status = Command::new("kill")
+            .args(["-s", signal, &child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(
+            status.success(),
+            "kill -s {signal} node {} failed",
+            self.index
+        );
+        let deadline = Instant::now() + STOP_BUDGET;
+        loop {
+            if child.try_wait().expect("try_wait").is_some() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node {} did not exit within {STOP_BUDGET:?} of SIG{signal}\n{}",
+                self.index,
+                tail(&self.log(), 40)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn wait_cql(&mut self) {
+        let deadline = Instant::now() + CQL_LISTEN_BUDGET;
+        loop {
+            if let Some(status) = self
+                .child
+                .as_mut()
+                .expect("node is running")
+                .try_wait()
+                .expect("try_wait")
+            {
+                panic!(
+                    "node {} ({}) exited before CQL answered: {status}\n{}",
+                    self.index,
+                    self.running,
+                    tail(&self.log(), 60)
+                );
+            }
+            if let Ok(mut s) = cql_connect(self.ports.cql, ADMIN, ADMIN_PASSWORD) {
+                if cql_query(&mut s, "SELECT release_version FROM system.local", CL_ONE).is_ok() {
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node {} ({}) CQL never answered within {CQL_LISTEN_BUDGET:?}\n{}",
+                self.index,
+                self.running,
+                tail(&self.log(), 60)
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn cql(&self) -> TcpStream {
+        cql_connect(self.ports.cql, ADMIN, ADMIN_PASSWORD).unwrap_or_else(|e| {
+            panic!(
+                "node {} CQL connect: {e}\n{}",
+                self.index,
+                tail(&self.log(), 40)
+            )
+        })
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // Best-effort teardown of a child this test spawned and still owns; a
+        // kill of an already-exited child fails and there is nothing to stop.
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn host_id(index: usize) -> String {
+    let d = 0x11u8 * (index as u8 + 1);
+    format!(
+        "{d:02x}{d:02x}{d:02x}{d:02x}-{d:02x}{d:02x}-{d:02x}{d:02x}-\
+         {d:02x}{d:02x}-{d:02x}{d:02x}{d:02x}{d:02x}{d:02x}{d:02x}"
+    )
+}
+
+fn make_nodes(root: &Path, count: usize) -> Vec<Node> {
+    let mut alloc = PortAllocator::new();
+    let ports: Vec<Ports> = (0..count).map(|_| alloc_ports(&mut alloc)).collect();
+    (0..count)
+        .map(|i| {
+            let data_dir = root.join(format!("n{i}"));
+            std::fs::create_dir_all(&data_dir).expect("node data dir");
+            Node {
+                index: i,
+                data_dir,
+                ports: ports[i],
+                host_id: host_id(i),
+                // Node 0 founds the cluster; the others seed off it, and node 0
+                // seeds off node 1 when it restarts so it rejoins.
+                seed: (count > 1 && i > 0).then_some(ports[0].internode),
+                child: None,
+                running: "",
+            }
+        })
+        .collect()
+}
+
+// ── a minimal authenticating CQL v4 client ────────────────────────────────────
+
+const OP_ERROR: u8 = 0x00;
+const OP_STARTUP: u8 = 0x01;
+const OP_READY: u8 = 0x02;
+const OP_AUTHENTICATE: u8 = 0x03;
+const OP_QUERY: u8 = 0x07;
+const OP_RESULT: u8 = 0x08;
+const OP_AUTH_RESPONSE: u8 = 0x0F;
+const OP_AUTH_SUCCESS: u8 = 0x10;
+
+const CL_ONE: u16 = 0x0001;
+const CL_QUORUM: u16 = 0x0004;
+const CL_ALL: u16 = 0x0005;
+
+fn frame(opcode: u8, body: &[u8]) -> Vec<u8> {
+    let mut buf = vec![0x04, 0x00, 0x00, 0x00, opcode];
+    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(body);
+    buf
+}
+
+fn read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut header = [0u8; 9];
+    stream.read_exact(&mut header)?;
+    let len = u32::from_be_bytes(header[5..9].try_into().expect("4 bytes")) as usize;
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    Ok((header[4], body))
+}
+
+fn cql_connect(port: u16, user: &str, password: &str) -> std::io::Result<TcpStream> {
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(FRAME_TIMEOUT))?;
+    let mut body = Vec::new();
+    body.extend_from_slice(&1u16.to_be_bytes());
+    for s in ["CQL_VERSION", "3.0.0"] {
+        body.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        body.extend_from_slice(s.as_bytes());
+    }
+    stream.write_all(&frame(OP_STARTUP, &body))?;
+    let (op, body) = read_frame(&mut stream)?;
+    match op {
+        OP_READY => Ok(stream),
+        OP_AUTHENTICATE => {
+            let token = format!("\0{user}\0{password}");
+            let mut auth = Vec::new();
+            auth.extend_from_slice(&(token.len() as i32).to_be_bytes());
+            auth.extend_from_slice(token.as_bytes());
+            stream.write_all(&frame(OP_AUTH_RESPONSE, &auth))?;
+            let (op, body) = read_frame(&mut stream)?;
+            if op == OP_AUTH_SUCCESS {
+                Ok(stream)
+            } else {
+                Err(std::io::Error::other(format!(
+                    "login as {user} answered opcode {op:#x}: {}",
+                    decode_error(&body)
+                )))
+            }
+        }
+        _ => Err(std::io::Error::other(format!(
+            "STARTUP answered opcode {op:#x}: {}",
+            decode_error(&body)
+        ))),
+    }
+}
+
+fn decode_error(body: &[u8]) -> String {
+    if body.len() < 6 {
+        return format!("malformed error body: {body:?}");
+    }
+    let code = i32::from_be_bytes(body[0..4].try_into().expect("4 bytes"));
+    let len = u16::from_be_bytes(body[4..6].try_into().expect("2 bytes")) as usize;
+    let msg = body
+        .get(6..6 + len)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("<invalid utf8>");
+    format!("0x{code:04x} {msg}")
+}
+
+fn cql_query(stream: &mut TcpStream, query: &str, cl: u16) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(query.len() as i32).to_be_bytes());
+    body.extend_from_slice(query.as_bytes());
+    body.extend_from_slice(&cl.to_be_bytes());
+    body.push(0);
+    stream
+        .write_all(&frame(OP_QUERY, &body))
+        .map_err(|e| format!("send failed: {e}"))?;
+    match read_frame(stream) {
+        Ok((OP_RESULT, body)) => Ok(body),
+        Ok((OP_ERROR, body)) => Err(decode_error(&body)),
+        Ok((op, _)) => Err(format!("unexpected opcode {op:#x}")),
+        Err(e) => Err(format!("no answer within {FRAME_TIMEOUT:?}: {e}")),
+    }
+}
+
+/// Run a statement, panicking with the node's log on error.
+fn exec(node: &Node, stream: &mut TcpStream, q: &str) -> Vec<u8> {
+    cql_query(stream, q, CL_QUORUM).unwrap_or_else(|e| {
+        panic!(
+            "node {} ({}) refused `{q}`: {e}\n{}",
+            node.index,
+            node.running,
+            tail(&node.log(), 40)
+        )
+    })
+}
+
+/// Run a DDL, retrying only while the cluster is still forming.
+fn exec_ddl(node: &Node, stream: &mut TcpStream, q: &str) {
+    let deadline = Instant::now() + DDL_BUDGET;
+    loop {
+        match cql_query(stream, q, CL_QUORUM) {
+            Ok(_) => return,
+            Err(e) if e.contains("formation") || e.contains("no Raft leader") => {
+                assert!(
+                    Instant::now() < deadline,
+                    "node {} never took `{q}`: {e}\n{}",
+                    node.index,
+                    tail(&node.log(), 60)
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => panic!(
+                "node {} ({}) refused `{q}`: {e}\n{}",
+                node.index,
+                node.running,
+                tail(&node.log(), 60)
+            ),
+        }
+    }
+}
+
+// ── RESULT/Rows decoding ──────────────────────────────────────────────────────
+
+type Cell = Option<Vec<u8>>;
+
+fn take<'a>(body: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], String> {
+    let out = body
+        .get(*pos..*pos + n)
+        .ok_or_else(|| format!("RESULT body truncated at {pos}"))?;
+    *pos += n;
+    Ok(out)
+}
+
+fn read_i32(body: &[u8], pos: &mut usize) -> Result<i32, String> {
+    Ok(i32::from_be_bytes(
+        take(body, pos, 4)?.try_into().expect("4 bytes"),
+    ))
+}
+
+fn read_u16(body: &[u8], pos: &mut usize) -> Result<u16, String> {
+    Ok(u16::from_be_bytes(
+        take(body, pos, 2)?.try_into().expect("2 bytes"),
+    ))
+}
+
+fn skip_string(body: &[u8], pos: &mut usize) -> Result<(), String> {
+    let len = read_u16(body, pos)? as usize;
+    take(body, pos, len).map(|_| ())
+}
+
+/// Skip one `[option]` type spec. Bounded by the frame: every branch consumes
+/// bytes, and nesting is limited by `depth`.
+fn skip_type(body: &[u8], pos: &mut usize, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Err("type spec nested deeper than 16".into());
+    }
+    match read_u16(body, pos)? {
+        0x0000 => skip_string(body, pos),
+        0x0020 | 0x0022 => skip_type(body, pos, depth + 1),
+        0x0021 => {
+            skip_type(body, pos, depth + 1)?;
+            skip_type(body, pos, depth + 1)
+        }
+        0x0030 => {
+            skip_string(body, pos)?;
+            skip_string(body, pos)?;
+            let n = read_u16(body, pos)?;
+            for _ in 0..n {
+                skip_string(body, pos)?;
+                skip_type(body, pos, depth + 1)?;
+            }
+            Ok(())
+        }
+        0x0031 => {
+            let n = read_u16(body, pos)?;
+            for _ in 0..n {
+                skip_type(body, pos, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The rows of a RESULT/Rows body as raw cells. A paged answer is refused:
+/// the test reads whole small tables, so a page boundary would hide rows.
+fn rows(body: &[u8]) -> Result<Vec<Vec<Cell>>, String> {
+    let mut pos = 0;
+    let kind = read_i32(body, &mut pos)?;
+    if kind != 0x0002 {
+        return Err(format!("expected a Rows result, got kind {kind:#x}"));
+    }
+    let flags = read_i32(body, &mut pos)?;
+    let columns = read_i32(body, &mut pos)? as usize;
+    if flags & 0x0002 != 0 {
+        return Err("the answer was paged; this reader needs whole results".into());
+    }
+    if flags & 0x0004 == 0 {
+        let global = flags & 0x0001 != 0;
+        if global {
+            skip_string(body, &mut pos)?;
+            skip_string(body, &mut pos)?;
+        }
+        for _ in 0..columns {
+            if !global {
+                skip_string(body, &mut pos)?;
+                skip_string(body, &mut pos)?;
+            }
+            skip_string(body, &mut pos)?;
+            skip_type(body, &mut pos, 0)?;
+        }
+    }
+    let count = read_i32(body, &mut pos)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut row = Vec::with_capacity(columns);
+        for _ in 0..columns {
+            let len = read_i32(body, &mut pos)?;
+            row.push(if len < 0 {
+                None
+            } else {
+                Some(take(body, &mut pos, len as usize)?.to_vec())
+            });
+        }
+        out.push(row);
+    }
+    if pos != body.len() {
+        return Err(format!(
+            "{} trailing bytes after the rows",
+            body.len() - pos
+        ));
+    }
+    Ok(out)
+}
+
+fn text(cell: &Cell) -> String {
+    String::from_utf8(cell.clone().expect("non-null text")).expect("utf8 text")
+}
+
+fn int(cell: &Cell) -> i32 {
+    i32::from_be_bytes(
+        cell.as_deref()
+            .expect("non-null int")
+            .try_into()
+            .expect("4 bytes"),
+    )
+}
+
+fn bigint(cell: &Cell) -> i64 {
+    i64::from_be_bytes(
+        cell.as_deref()
+            .expect("non-null bigint")
+            .try_into()
+            .expect("8 bytes"),
+    )
+}
+
+// ── the workload ──────────────────────────────────────────────────────────────
+
+/// The schema: every shape ferrosa-memory's DDL uses (composite partition key,
+/// DESC clustering, vector, graph extensions, phonetic and vector indexes),
+/// plus a UDT, every collection, a counter, a static column, ALTER ADD, and a
+/// signed clustering key (0.38.10 orders clustering bytes, this build orders
+/// typed values).
+fn schema(rf: usize) -> Vec<String> {
+    vec![
+        format!(
+            "CREATE KEYSPACE IF NOT EXISTS upg WITH replication = \
+             {{'class':'SimpleStrategy','replication_factor':{rf}}}"
+        ),
+        "CREATE TYPE IF NOT EXISTS upg.addr (street text, zip int, tags set<text>)".into(),
+        "CREATE TABLE IF NOT EXISTS upg.kv (k int PRIMARY KEY, v text, n bigint, f double, b boolean, u uuid)".into(),
+        "CREATE TABLE IF NOT EXISTS upg.coll (k int PRIMARY KEY, s set<text>, m map<text,int>, l list<int>, a frozen<addr>)".into(),
+        "CREATE TABLE IF NOT EXISTS upg.ts (p text, t timeuuid, v int, PRIMARY KEY (p, t)) WITH CLUSTERING ORDER BY (t DESC)".into(),
+        "CREATE TABLE IF NOT EXISTS upg.vec (k int PRIMARY KEY, name text, e vector<float, 4>)".into(),
+        "CREATE TABLE IF NOT EXISTS upg.cnt (k int PRIMARY KEY, c counter)".into(),
+        "CREATE TABLE IF NOT EXISTS upg.stat (p int, c int, s text static, v text, PRIMARY KEY (p, c))".into(),
+        "CREATE TABLE IF NOT EXISTS upg.ord (p int, c int, v text, PRIMARY KEY (p, c))".into(),
+        "CREATE TABLE IF NOT EXISTS upg.mem_like (session_id uuid, tenant_id uuid, fold_id timeuuid, \
+         depth int, fold_summary text, emb vector<float, 4>, created_at timestamp, \
+         PRIMARY KEY ((session_id, tenant_id), fold_id)) WITH CLUSTERING ORDER BY (fold_id DESC)".into(),
+        "ALTER TABLE upg.mem_like WITH extensions = {'graph.type': 'vertex', 'graph.label': 'Fold'}".into(),
+        "ALTER TABLE upg.kv ADD extra text".into(),
+        "CREATE INDEX IF NOT EXISTS kv_v_idx ON upg.kv (v)".into(),
+        "CREATE INDEX IF NOT EXISTS vec_name_phon ON upg.vec (name) USING 'phonetic' \
+         WITH OPTIONS = {'algorithm': 'double_metaphone'}".into(),
+        "CREATE INDEX IF NOT EXISTS vec_e_hnsw ON upg.vec (e) USING 'vector' \
+         WITH OPTIONS = {'method': 'hnsw', 'metric': 'cosine', 'dimensions': '4'}".into(),
+        format!("CREATE ROLE IF NOT EXISTS {READER} WITH PASSWORD = '{READER_PASSWORD}' AND LOGIN = true"),
+        format!("GRANT SELECT ON KEYSPACE upg TO {READER}"),
+    ]
+}
+
+fn timeuuid(i: i32) -> String {
+    format!("{i:08x}-0000-1000-8000-000000000001")
+}
+
+/// Rows `base..base+20`, plus element-level collection updates and deletes.
+fn write_rows(node: &Node, s: &mut TcpStream, base: i32) {
+    for i in base..base + 20 {
+        let b = i % 2 == 0;
+        exec(
+            node,
+            s,
+            &format!(
+                "INSERT INTO upg.kv (k, v, n, f, b, u, extra) VALUES ({i}, 'v{}', {}, {i}.5, {b}, \
+             00000000-0000-0000-0000-{i:012x}, 'x{i}')",
+                i % 5,
+                i64::from(i) * 1_000_000_007
+            ),
+        );
+        exec(node, s, &format!(
+            "INSERT INTO upg.coll (k, s, m, l, a) VALUES ({i}, {{'a{i}','b'}}, {{'k{i}': {i}, 'z': 0}}, \
+             [{i}, {}, {i}], {{street: 's{i}', zip: {i}, tags: {{'t{i}'}}}})",
+            i + 1
+        ));
+        exec(
+            node,
+            s,
+            &format!(
+                "INSERT INTO upg.ts (p, t, v) VALUES ('p{}', {}, {i})",
+                i % 3,
+                timeuuid(i)
+            ),
+        );
+        exec(
+            node,
+            s,
+            &format!(
+            "INSERT INTO upg.vec (k, name, e) VALUES ({i}, 'Smith{}', [{i}.0, 1.0, 0.5, {}.25])",
+            i % 4,
+            i % 3
+        ),
+        );
+        exec(
+            node,
+            s,
+            &format!("UPDATE upg.cnt SET c = c + {} WHERE k = {}", i + 1, i % 5),
+        );
+        exec(
+            node,
+            s,
+            &format!(
+                "INSERT INTO upg.stat (p, c, s, v) VALUES ({}, {i}, 'static{}-{base}', 'v{i}')",
+                i % 4,
+                i % 4
+            ),
+        );
+        // Two signed keys per row, disjoint sets: -10..10, and -9500..9500
+        // step 1000 (every one at least 490 away from the first set).
+        for c in [i - base - 10, (i - base - 10) * 1000 + 500] {
+            exec(
+                node,
+                s,
+                &format!("INSERT INTO upg.ord (p, c, v) VALUES ({base}, {c}, 'o{c}')"),
+            );
+        }
+        exec(node, s, &format!(
+            "INSERT INTO upg.mem_like (session_id, tenant_id, fold_id, depth, fold_summary, emb, created_at) \
+             VALUES (11111111-1111-1111-1111-111111111111, 22222222-2222-2222-2222-222222222222, {}, {}, \
+             'summary {i}', [0.1, 0.2, {i}.0, 0.4], {})",
+            timeuuid(i),
+            i % 3,
+            1_700_000_000_000_i64 + i64::from(i)
+        ));
+    }
+    exec(
+        node,
+        s,
+        &format!(
+            "UPDATE upg.coll SET l = l + [99], s = s - {{'b'}}, m['added'] = 7 WHERE k = {base}"
+        ),
+    );
+    exec(
+        node,
+        s,
+        &format!("DELETE m['z'] FROM upg.coll WHERE k = {}", base + 1),
+    );
+    exec(
+        node,
+        s,
+        &format!("DELETE FROM upg.kv WHERE k = {}", base + 2),
+    );
+}
+
+/// Every value the workload wrote, by query, rows sorted by their cell bytes
+/// (row ORDER is checked separately: 0.38.10 orders clustering bytewise).
+const SNAPSHOT_QUERIES: &[&str] = &[
+    "SELECT k, v, n, f, b, u, extra FROM upg.kv",
+    "SELECT k, s, m, l, a FROM upg.coll",
+    "SELECT p, t, v FROM upg.ts",
+    "SELECT k, name, e FROM upg.vec",
+    "SELECT k, c FROM upg.cnt",
+    "SELECT p, c, s, v FROM upg.stat",
+    "SELECT p, c, v FROM upg.ord",
+    "SELECT session_id, tenant_id, fold_id, depth, fold_summary, emb, created_at FROM upg.mem_like",
+    "SELECT k FROM upg.kv WHERE v = 'v3'",
+    "SELECT k FROM upg.vec WHERE name = 'Smith1'",
+];
+
+type Snapshot = BTreeMap<&'static str, Vec<Vec<Cell>>>;
+
+/// How long a just-restarted node may refuse a read while it reconnects to
+/// the other replicas. Only the two LOUD refusals that window produces are
+/// waited out: "unknown peer" (the read is not served below its level) and a
+/// read timeout (the client is told nothing was read). Neither returns a
+/// wrong value, and a client sees the same window after any restart. Every
+/// refusal is printed, so the window stays visible; any other error, and any
+/// wrong value, fails at once.
+const RECONNECT_BUDGET: Duration = Duration::from_secs(60);
+
+fn is_reconnect_window_refusal(error: &str) -> bool {
+    error.contains("unknown peer") || error.contains("read timeout")
+}
+
+fn query_after_reconnect(node: &Node, s: &mut TcpStream, q: &str, cl: u16) -> Vec<u8> {
+    let started = Instant::now();
+    let deadline = started + RECONNECT_BUDGET;
+    let mut refusals = 0u32;
+    loop {
+        match cql_query(s, q, cl) {
+            Ok(body) => {
+                if refusals > 0 {
+                    eprintln!(
+                        "node {} ({}) `{q}`: served after {refusals} reconnect-window \
+                         refusals over {:?}",
+                        node.index,
+                        node.running,
+                        started.elapsed()
+                    );
+                }
+                return body;
+            }
+            Err(e) if is_reconnect_window_refusal(&e) && Instant::now() < deadline => {
+                refusals += 1;
+                if refusals == 1 {
+                    eprintln!(
+                        "node {} ({}) `{q}`: refused, waiting: {e}",
+                        node.index, node.running
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => panic!(
+                "node {} ({}) `{q}`: {e}\n{}",
+                node.index,
+                node.running,
+                tail(&node.log(), 40)
+            ),
+        }
+    }
+}
+
+fn snapshot(node: &Node, cl: u16) -> Snapshot {
+    let mut s = node.cql();
+    SNAPSHOT_QUERIES
+        .iter()
+        .map(|q| {
+            let body = query_after_reconnect(node, &mut s, q, cl);
+            let mut r = rows(&body).unwrap_or_else(|e| panic!("node {} `{q}`: {e}", node.index));
+            r.sort();
+            (*q, r)
+        })
+        .collect()
+}
+
+/// Spot checks of decoded values against what the workload wrote, so the
+/// snapshot comparison is anchored to the input and not only to itself.
+fn assert_written_values(snap: &Snapshot, bases: &[i32]) {
+    let kv = &snap[SNAPSHOT_QUERIES[0]];
+    let expected_kv = bases.len() * 19; // 20 per phase, one deleted
+    assert_eq!(kv.len(), expected_kv, "upg.kv row count");
+    for base in bases {
+        let k = base + 7;
+        let row = kv
+            .iter()
+            .find(|r| int(&r[0]) == k)
+            .unwrap_or_else(|| panic!("upg.kv k={k} is missing"));
+        assert_eq!(text(&row[1]), format!("v{}", k % 5), "upg.kv k={k} v");
+        assert_eq!(
+            bigint(&row[2]),
+            i64::from(k) * 1_000_000_007,
+            "upg.kv k={k} n"
+        );
+        assert_eq!(text(&row[6]), format!("x{k}"), "upg.kv k={k} extra");
+        assert!(
+            kv.iter().all(|r| int(&r[0]) != base + 2),
+            "upg.kv k={} was deleted and must stay deleted",
+            base + 2
+        );
+    }
+    let cnt = &snap[SNAPSHOT_QUERIES[4]];
+    for row in cnt {
+        let k = int(&row[0]);
+        let want: i64 = bases
+            .iter()
+            .flat_map(|b| *b..b + 20)
+            .filter(|i| i % 5 == k)
+            .map(|i| i64::from(i) + 1)
+            .sum();
+        assert_eq!(bigint(&row[1]), want, "counter upg.cnt k={k}");
+    }
+    assert_eq!(
+        snap[SNAPSHOT_QUERIES[6]].len(),
+        bases.len() * 40,
+        "upg.ord rows"
+    );
+}
+
+fn assert_same_values(before: &Snapshot, after: &Snapshot, what: &str) {
+    for q in SNAPSHOT_QUERIES {
+        let lost: Vec<&Vec<Cell>> = before[q].iter().filter(|r| !after[q].contains(r)).collect();
+        let gained: Vec<&Vec<Cell>> = after[q].iter().filter(|r| !before[q].contains(r)).collect();
+        assert!(
+            before[q] == after[q],
+            "{what}: `{q}` no longer returns the values the old build wrote \
+             ({} rows before, {} after)\n  rows lost: {lost:?}\n  rows gained: {gained:?}",
+            before[q].len(),
+            after[q].len()
+        );
+    }
+}
+
+/// This build orders a signed clustering key by value.
+fn assert_typed_clustering_order(node: &Node, base: i32) {
+    let mut s = node.cql();
+    let body = exec(
+        node,
+        &mut s,
+        &format!("SELECT c FROM upg.ord WHERE p = {base}"),
+    );
+    let got: Vec<i32> = rows(&body)
+        .expect("rows")
+        .iter()
+        .map(|r| int(&r[0]))
+        .collect();
+    let mut want = got.clone();
+    want.sort();
+    assert_eq!(
+        got, want,
+        "node {} must return upg.ord in value order",
+        node.index
+    );
+    assert!(
+        got.iter().any(|c| *c < 0),
+        "the ordering fixture must hold negative keys"
+    );
+}
+
+/// New DDL and a write through `node`, read back through `reader`.
+fn ddl_and_write(node: &Node, reader: &Node, tag: &str) {
+    let mut s = node.cql();
+    exec_ddl(
+        node,
+        &mut s,
+        &format!("CREATE TABLE upg.after_{tag} (k int PRIMARY KEY, v text)"),
+    );
+    exec_ddl(
+        node,
+        &mut s,
+        &format!("ALTER TABLE upg.kv ADD col_{tag} int"),
+    );
+    exec(
+        node,
+        &mut s,
+        &format!("INSERT INTO upg.after_{tag} (k, v) VALUES (1, 'new-{tag}')"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut r = reader.cql();
+    loop {
+        match cql_query(
+            &mut r,
+            &format!("SELECT v FROM upg.after_{tag} WHERE k = 1"),
+            CL_QUORUM,
+        )
+        .and_then(|b| rows(&b))
+        {
+            Ok(rows) if rows.len() == 1 => {
+                assert_eq!(text(&rows[0][0]), format!("new-{tag}"));
+                return;
+            }
+            other => assert!(
+                Instant::now() < deadline,
+                "node {} never read upg.after_{tag} written through node {}: {other:?}\n{}",
+                reader.index,
+                node.index,
+                tail(&reader.log(), 40)
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+// ── PostgreSQL wire ───────────────────────────────────────────────────────────
+
+/// Run `sql` over the PostgreSQL wire as the admin; rows as text cells.
+fn pg(port: u16, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let (client, connection) = tokio_postgres::Config::new()
+            .host("127.0.0.1")
+            .port(port)
+            .user(ADMIN)
+            .password(ADMIN_PASSWORD)
+            .dbname("ferrosa")
+            .ssl_mode(tokio_postgres::config::SslMode::Disable)
+            .connect(tokio_postgres::NoTls)
+            .await
+            .map_err(|e| format!("pg connect: {e:?}"))?;
+        let conn = tokio::spawn(connection);
+        let out = client
+            .simple_query(sql)
+            .await
+            .map_err(|e| match e.as_db_error() {
+                Some(db) => format!("SQLSTATE {} {}", db.code().code(), db.message()),
+                None => format!("{e:?}"),
+            });
+        drop(client);
+        // The connection task ends when the client is dropped; its own error,
+        // if any, is not what this helper reports.
+        let _ = conn.await;
+        let msgs = out?;
+        Ok(msgs
+            .iter()
+            .filter_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(row) => Some(
+                    (0..row.len())
+                        .map(|i| row.get(i).map(str::to_string))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect())
+    })
+}
+
+// ── data-dir evidence ─────────────────────────────────────────────────────────
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The old build flushed the workload tables to SSTables.
+fn assert_has_sstables(node: &Node) {
+    let dir = node.data_dir.join("sstables").join("upg.kv");
+    assert!(
+        files_under(&dir)
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with("Data.db")),
+        "precondition: node {} has no upg.kv SSTable under {}",
+        node.index,
+        dir.display()
+    );
+}
+
+/// Rows were left only in the commit log.
+fn assert_commit_log_holds_rows(node: &Node) {
+    let segs: Vec<u64> = files_under(&node.data_dir.join("commitlog"))
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "log"))
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .collect();
+    assert!(
+        segs.iter().any(|len| *len > 1024),
+        "precondition: node {} has no commit-log segment holding rows: {segs:?}",
+        node.index
+    );
+}
+
+/// The old Raft group took a snapshot (FERROSA_RAFT_SNAPSHOT_LOGS = 10).
+fn assert_raft_snapshot(node: &Node) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if files_under(&node.data_dir.join("raft")).iter().any(|p| {
+            p.file_name()
+                .is_some_and(|n| n == "state-machine.snapshot.bin")
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "precondition: node {} wrote no Raft snapshot",
+            node.index
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn tail(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+
+/// The width of a PostgreSQL `char(n)` column through `node`.
+fn char_table_ddl(node: &Node, table: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    pg(
+        node.ports.pg,
+        &format!("CREATE TABLE {table} (id int PRIMARY KEY, c char(4))"),
+    )
+}
+
+/// While any node runs 0.38.10, a `char(n)` column cannot be replicated
+/// without losing its width or stalling the old followers, so it must be
+/// refused by name, nothing created, and Raft must keep committing.
+fn assert_char_width_ddl_refused_while_mixed(nodes: &[Node], step: &str) {
+    for node in nodes.iter().filter(|n| n.running == "this build") {
+        let table = format!("cw_{step}_{}", node.index);
+        let result = char_table_ddl(node, &table);
+        let err = match result {
+            Err(e) => e,
+            Ok(_) => panic!(
+                "{step}: node {} committed `{table}` with a char(4) column while a 0.38.10 node is \
+                 in the cluster; that node cannot carry the width (it is dropped, or the Raft log \
+                 stalls), so the DDL must be refused",
+                node.index
+            ),
+        };
+        assert!(
+            err.contains("char(n)") && err.contains("upgrade"),
+            "{step}: node {} must name the reason it refused `{table}`, got: {err}",
+            node.index
+        );
+        for reader in nodes {
+            let read = pg(reader.ports.pg, &format!("SELECT id FROM {table}"));
+            assert!(
+                read.as_ref().is_err_and(|e| e.contains("42P01")),
+                "{step}: a refused `{table}` must not exist anywhere; node {} answered {read:?}",
+                reader.index
+            );
+        }
+    }
+    // Raft still commits: plain DDL through every node, old and new.
+    for node in nodes {
+        let reader = &nodes[(node.index + 1) % nodes.len()];
+        ddl_and_write(node, reader, &format!("{step}_{}", node.index));
+    }
+}
+
