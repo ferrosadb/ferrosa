@@ -4356,15 +4356,16 @@ fn lwt_keyspace_table(
 
 /// Columns (name + type) to include in a `[applied]=false` LWT result set.
 ///
-/// For a generic `IF`, these are the IF-condition columns. For `INSERT IF NOT
-/// EXISTS` (and any path whose statement carries no explicit conditions), all
-/// table columns are returned (the Cassandra contract returns the full
-/// conflicting row). Returns an empty list when `lwt.applied` (no row needed).
+/// Chosen by [`not_applied_columns`]: the IF-condition columns for a generic
+/// `IF`, the whole row for `IF [NOT] EXISTS`, and none when there is no
+/// current row. Returns an empty list when `lwt.applied` (no row needed).
 fn lwt_condition_columns(
     state: &SharedState,
     ks: &str,
     table: &str,
     lwt: &crate::accord_router::LwtResult,
+    conditions: &[IfCondition],
+    row_exists: bool,
 ) -> Result<Vec<(String, CqlType)>, CqlError> {
     if lwt.applied {
         return Ok(Vec::new());
@@ -4376,8 +4377,11 @@ fn lwt_condition_columns(
         .ok_or_else(|| CqlError::Invalid(format!("table {ks}.{table} not found")))?;
 
     let mut cols = Vec::new();
-    for name in table_meta.columns.keys() {
-        let col_meta = &table_meta.columns[name];
+    for i in not_applied_columns(table_meta, conditions, row_exists)? {
+        let (name, col_meta) = table_meta
+            .columns
+            .get_index(i)
+            .expect("not_applied_columns returns indices into the table's columns");
         let cql_type = resolve_col_type(&col_meta.column_type, ks, &state.schema)?;
         cols.push((name.clone(), cql_type));
     }
@@ -4657,11 +4661,38 @@ async fn route_lwt_via_accord(
         driver = driver.with_condition_gate(gate);
         // Stash the error cell so the post-run match can surface a decode failure
         // rather than reporting a bogus [applied]=false.
-        return finish_lwt_via_accord(state, &ks, &table, &clustering, driver, Some(gate_err))
-            .await;
+        return finish_lwt_via_accord(
+            state,
+            &ks,
+            &table,
+            &clustering,
+            statement_if_conditions(stmt),
+            driver,
+            Some(gate_err),
+        )
+        .await;
     }
 
-    finish_lwt_via_accord(state, &ks, &table, &clustering, driver, None).await
+    finish_lwt_via_accord(
+        state,
+        &ks,
+        &table,
+        &clustering,
+        statement_if_conditions(stmt),
+        driver,
+        None,
+    )
+    .await
+}
+
+/// The column conditions of a conditional UPDATE or DELETE; empty for every
+/// other statement (an INSERT's only condition is `IF NOT EXISTS`).
+fn statement_if_conditions(stmt: &Statement) -> &[IfCondition] {
+    match stmt {
+        Statement::Update(s) => &s.if_conditions,
+        Statement::Delete(s) => &s.if_conditions,
+        _ => &[],
+    }
 }
 
 /// Select the Accord participant replicas for a single-key LWT.
@@ -4712,6 +4743,7 @@ async fn finish_lwt_via_accord(
     ks: &str,
     table: &str,
     clustering: &[u8],
+    conditions: &[IfCondition],
     mut driver: ferrosa_cluster::accord::AccordCoordinatorDriver,
     gate_err: Option<Arc<std::sync::Mutex<Option<CqlError>>>>,
 ) -> Result<RouteResult, CqlError> {
@@ -4736,7 +4768,7 @@ async fn finish_lwt_via_accord(
                 applied: true,
                 current_values: HashMap::new(),
             };
-            let cond_cols = lwt_condition_columns(state, ks, table, &lwt)?;
+            let cond_cols = lwt_condition_columns(state, ks, table, &lwt, &[], false)?;
             let result = crate::accord_router::encode_lwt_result(&lwt, ks, table, &cond_cols);
             Ok(RouteResult::Result(result))
         }
@@ -4751,11 +4783,12 @@ async fn finish_lwt_via_accord(
             };
             let agreed =
                 decode_agreed_row_to_map(&state.schema, ks, table, clustering, agreed_bytes)?;
+            let row_exists = agreed.is_some();
             let lwt = crate::accord_router::LwtResult {
                 applied: false,
                 current_values: agreed.unwrap_or_default(),
             };
-            let cond_cols = lwt_condition_columns(state, ks, table, &lwt)?;
+            let cond_cols = lwt_condition_columns(state, ks, table, &lwt, conditions, row_exists)?;
             let result = crate::accord_router::encode_lwt_result(&lwt, ks, table, &cond_cols);
             Ok(RouteResult::Result(result))
         }
@@ -6179,8 +6212,26 @@ async fn route_select(
                 .engine
                 .read_persisted_types()
                 .map_err(|e| CqlError::ServerError(format!("read system_schema.types: {e}")))?;
+            // WHERE equality on the key columns, as system_schema.columns does
+            // (t_cdc02e9c: the route used to answer every type in every
+            // keyspace, whatever the WHERE clause).
             let rows: Vec<Vec<Option<CqlValue>>> = stored
                 .into_iter()
+                .filter(|udt| {
+                    s.where_clauses.iter().all(|wc| {
+                        let crate::ast::Term::StringLiteral(val) = &wc.value else {
+                            return true;
+                        };
+                        if wc.op != crate::ast::ComparisonOp::Eq {
+                            return true;
+                        }
+                        match wc.column.as_str() {
+                            "keyspace_name" => udt.keyspace_name == *val,
+                            "type_name" => udt.type_name == *val,
+                            _ => true,
+                        }
+                    })
+                })
                 .map(|udt| {
                     let field_names: Vec<CqlValue> = udt
                         .fields
@@ -6191,7 +6242,8 @@ async fn route_select(
                         .fields
                         .iter()
                         .map(|(_, t)| {
-                            CqlValue::Text(bridge::cql_type_display_name(t).to_string().into())
+                            let name = bridge::udt_field_type_name(t, &udt.keyspace_name);
+                            CqlValue::Text(name.into())
                         })
                         .collect();
                     vec![
@@ -6202,13 +6254,14 @@ async fn route_select(
                     ]
                 })
                 .collect();
-            Ok(result::encode_rows(
+            apply_system_select(
+                &s.columns,
                 &col_names,
                 &col_types,
+                &rows,
                 "system_schema",
                 "types",
-                &rows,
-            ))
+            )
         }
         ("system_schema", "indexes") => {
             // Dogfooding step 4: serve from the persisted `system_schema.indexes`
@@ -6682,15 +6735,13 @@ async fn route_prepared_select_fast_inner(
         return Some(Err(e));
     }
     let snap = state.schema.snapshot();
-    let table_meta = match snap.tables.get(&(ks.to_string(), s.table.clone())) {
-        Some(table_meta) => table_meta,
-        None => {
-            return Some(Err(CqlError::Invalid(format!(
-                "table {}.{} not found",
-                ks, s.table
-            ))));
-        }
-    };
+    // Only a storage table can take this path. A table absent from the
+    // snapshot is either synthesized by the general SELECT path (the
+    // `system_schema` tables, virtual tables) or genuinely missing; the general
+    // path serves the first and reports the second, so it owns both answers.
+    // Failing here made every prepared `system_schema` read "not found"
+    // (t_1bb1ac67) while the same unprepared SELECT returned its rows.
+    let table_meta = snap.tables.get(&(ks.to_string(), s.table.clone()))?;
     if s.where_clauses.len() != table_meta.partition_key.len() {
         return None;
     }
@@ -8895,6 +8946,10 @@ async fn route_select_user_table_inner(
                                 });
                         let wanted = projection_storage_ordinals_for_select_scan(s, table_meta)
                             .expect("full partition-key projection is always projectable");
+                        let projected_mapping = ferrosa_row_bridge::projected_storage_to_table(
+                            &storage_to_table,
+                            &wanted,
+                        );
                         let stream = state
                             .write_path
                             .load()
@@ -8915,7 +8970,7 @@ async fn route_select_user_table_inner(
                                 all_col_types: &all_col_types,
                                 pk_indices: &pk_indices,
                                 ck_indices: &ck_indices,
-                                storage_to_table: &storage_to_table,
+                                storage_to_table: &projected_mapping,
                                 clustering_order: &clustering_order,
                             },
                         )
@@ -8963,6 +9018,14 @@ async fn route_select_user_table_inner(
                         // an unprojected cell).
                         let scan_projection =
                             projection_storage_ordinals_for_select_scan(s, table_meta);
+                        // A projected scan's unselected cells carry no value.
+                        let scan_mapping = match &scan_projection {
+                            Some(wanted) => ferrosa_row_bridge::projected_storage_to_table(
+                                &storage_to_table,
+                                wanted,
+                            ),
+                            None => storage_to_table.to_vec(),
+                        };
 
                         let stream = if let Some(wanted) = scan_projection {
                             state
@@ -8998,7 +9061,7 @@ async fn route_select_user_table_inner(
                                 all_col_types: &all_col_types,
                                 pk_indices: &pk_indices,
                                 ck_indices: &ck_indices,
-                                storage_to_table: &storage_to_table,
+                                storage_to_table: &scan_mapping,
                                 clustering_order: &clustering_order,
                             },
                             progress.remaining_limit(),
@@ -9253,6 +9316,17 @@ async fn route_select_user_table_inner(
                             } else {
                                 None
                             };
+                            // Rows of a projected scan carry no value for an
+                            // unprojected cell; decode only the projection.
+                            let projected_mapping = |wanted: &Option<Vec<u16>>| match wanted {
+                                Some(wanted) => ferrosa_row_bridge::projected_storage_to_table(
+                                    &storage_to_table,
+                                    wanted,
+                                ),
+                                None => storage_to_table.to_vec(),
+                            };
+                            let stream_mapping = projected_mapping(&projection_wanted);
+                            let count_mapping = projected_mapping(&count_projection_wanted);
                             // Projected full-scan stream. When the query only needs
                             // a subset of regular cells (e.g. `SELECT DISTINCT
                             // <partition-key column>`), route through the streaming,
@@ -9440,7 +9514,7 @@ async fn route_select_user_table_inner(
                                     all_col_types: &all_col_types,
                                     pk_indices: &pk_indices,
                                     ck_indices: &ck_indices,
-                                    storage_to_table: &storage_to_table,
+                                    storage_to_table: &count_mapping,
                                     clustering_order: &clustering_order,
                                 };
                                 let predicate_context = SelectPredicateContext {
@@ -9521,7 +9595,7 @@ async fn route_select_user_table_inner(
                                         all_col_types: &all_col_types,
                                         pk_indices: &pk_indices,
                                         ck_indices: &ck_indices,
-                                        storage_to_table: &storage_to_table,
+                                        storage_to_table: &stream_mapping,
                                         clustering_order: &clustering_order,
                                     },
                                 )
@@ -10553,6 +10627,7 @@ pub async fn route_prepared_insert_fast_taking(
             .tables
             .get(&(ks.to_string(), s.table.clone()))
             .ok_or_else(|| CqlError::Invalid(format!("table {}.{} not found", ks, s.table)))?;
+        refuse_insert_into_counter_table(table_meta)?;
 
         let mut pk_vals: Vec<(i32, CqlValue)> = Vec::new();
         let mut ck_vals: Vec<(i32, CqlValue)> = Vec::new();
@@ -10850,6 +10925,7 @@ async fn route_insert(
         .tables
         .get(&(ks.to_string(), s.table.clone()))
         .ok_or_else(|| CqlError::Invalid(format!("table {}.{} not found", ks, s.table)))?;
+    refuse_insert_into_counter_table(table_meta)?;
 
     // Convert terms to CqlValues using target column types
     let mut pk_vals: Vec<(i32, CqlValue)> = Vec::new();
@@ -10949,6 +11025,7 @@ async fn route_insert(
                 table_meta,
                 &state.schema,
                 Some(existing.as_slice()),
+                &[],
             );
         }
     }
@@ -10969,7 +11046,7 @@ async fn route_insert(
     state.table_access_tracker.record_write(ks, &s.table);
     if s.if_not_exists {
         // Insert was applied — return [applied] = true
-        encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None)
+        encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None, &[])
     } else {
         Ok(result::encode_void())
     }
@@ -11114,6 +11191,39 @@ fn authorize_conditional_statement(
     check_write_permission(state, ctx, ks, table, true)
 }
 
+/// The table columns a not-applied conditional result shows, as indices into
+/// `table_meta.columns` (FMEA CQL-37, t_05ab006c). Cassandra's rules:
+/// - no current row: none, so the result is `[applied]=false` alone;
+/// - `IF EXISTS` / `IF NOT EXISTS` (no column conditions): the whole row;
+/// - `IF <col> ...`: the conditioned columns, once each, in IF-clause order.
+///
+/// A condition on a column the table lacks is refused, never skipped.
+fn not_applied_columns(
+    table_meta: &TableMetadata,
+    conditions: &[IfCondition],
+    row_exists: bool,
+) -> Result<Vec<usize>, CqlError> {
+    if !row_exists {
+        return Ok(Vec::new());
+    }
+    if conditions.is_empty() {
+        return Ok((0..table_meta.columns.len()).collect());
+    }
+    let mut shown: Vec<usize> = Vec::with_capacity(conditions.len());
+    for c in conditions {
+        let i = table_meta.columns.get_index_of(&c.column).ok_or_else(|| {
+            CqlError::Invalid(format!(
+                "Undefined column name {} in IF condition",
+                c.column
+            ))
+        })?;
+        if !shown.contains(&i) {
+            shown.push(i);
+        }
+    }
+    Ok(shown)
+}
+
 /// Encode a lightweight-transaction `[applied]` result.
 ///
 /// Cassandra semantics:
@@ -11121,8 +11231,8 @@ fn authorize_conditional_statement(
 ///   column. No table columns are appended — strictly-typed drivers
 ///   deserialize an applied conditional as `(bool,)`.
 /// - **Not applied** (`applied=false`): `[applied]=false` plus the current
-///   values of the conflicting row (`existing_row`), so the caller can see why
-///   the condition failed.
+///   values of the columns [`not_applied_columns`] picks from the conflicting
+///   row (`existing_row`), so the caller can see why the condition failed.
 fn encode_lwt_applied(
     applied: bool,
     keyspace: &str,
@@ -11130,6 +11240,7 @@ fn encode_lwt_applied(
     table_meta: &TableMetadata,
     schema: &Schema,
     existing_row: Option<&[Option<CqlValue>]>,
+    conditions: &[IfCondition],
 ) -> Result<BytesMut, CqlError> {
     if applied {
         return Ok(result::encode_rows(
@@ -11145,7 +11256,11 @@ fn encode_lwt_applied(
     let mut col_types = vec![CqlType::Boolean];
     let mut row: Vec<Option<CqlValue>> = vec![Some(CqlValue::Boolean(false))];
 
-    for (i, (name, cm)) in table_meta.columns.iter().enumerate() {
+    for i in not_applied_columns(table_meta, conditions, existing_row.is_some())? {
+        let (name, cm) = table_meta
+            .columns
+            .get_index(i)
+            .expect("not_applied_columns returns indices into the table's columns");
         col_names.push(name.clone());
         // An unresolvable column type is an error, never silently a blob.
         let cql_type = resolve_col_type(&cm.column_type, keyspace, schema)?;
@@ -11258,6 +11373,7 @@ async fn eval_local_condition(
         target.table_meta,
         &state.schema,
         existing.as_deref(),
+        conditions,
     )?))
 }
 
@@ -11824,7 +11940,7 @@ async fn route_update(
         .await?;
     state.table_access_tracker.record_write(ks, &s.table);
     if conditional {
-        return encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None);
+        return encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None, &[]);
     }
     Ok(result::encode_void())
 }
@@ -12002,23 +12118,16 @@ async fn route_delete(
         &state.schema,
     )?;
 
-    // Build delete column indices (empty = row-level delete).
-    // MapElement targets are treated as whole-column deletes for now —
-    // the storage layer tombstones the column, which is safe (if broader
-    // than strictly necessary).
-    let delete_columns: Vec<u16> = s
-        .columns
-        .iter()
-        .map(|target| {
-            let col_name = target.column_name();
-            table_meta.storage_column_index(col_name).ok_or_else(|| {
-                CqlError::Invalid(format!("column '{}' not found in storage schema", col_name))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
+    // No targets is a row tombstone; a `m[k]` target tombstones one element.
+    let row = build_delete_mutation(
+        table_meta,
+        ks,
+        &state.schema,
+        &s.columns,
+        &ck_values,
+        timestamp,
+    )?;
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
-    let row = bridge::build_delete_row(&delete_columns, &ck_values, timestamp);
     let table_id = TableId::new(ks, &s.table);
     let strategy = keyspace_strategy(&state.schema, ks);
 
@@ -12059,7 +12168,7 @@ async fn route_delete(
         .await?;
     state.table_access_tracker.record_write(ks, &s.table);
     if conditional {
-        return encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None);
+        return encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None, &[]);
     }
     Ok(result::encode_void())
 }
@@ -12278,6 +12387,7 @@ fn materialize_insert(
         .tables
         .get(&(ks.to_string(), s.table.clone()))
         .ok_or_else(|| CqlError::Invalid(format!("table {}.{} not found", ks, s.table)))?;
+    refuse_insert_into_counter_table(table_meta)?;
 
     let timestamp = using_timestamp_as_i64(&s.using_timestamp)?.unwrap_or(batch_timestamp);
 
@@ -12691,22 +12801,142 @@ fn materialize_delete(
         &state.schema,
     )?;
 
-    let delete_columns: Vec<u16> = s
-        .columns
-        .iter()
-        .map(|target| {
-            let col_name = target.column_name();
-            table_meta.storage_column_index(col_name).ok_or_else(|| {
-                CqlError::Invalid(format!("column '{}' not found in storage schema", col_name))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
+    let row = build_delete_mutation(
+        table_meta,
+        ks,
+        &state.schema,
+        &s.columns,
+        &ck_values,
+        timestamp,
+    )?;
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
-    let row = bridge::build_delete_row(&delete_columns, &ck_values, timestamp);
     let table_id = TableId::new(ks, &s.table);
 
     Ok((table_id, decorated_key, row, timestamp))
+}
+
+/// The storage row a DELETE writes (forge t_9f4fed77).
+///
+/// No targets is a row (or partition) tombstone. A whole-column target
+/// tombstones that column. A `m[k]` target on a non-frozen map writes one
+/// element tombstone at the key's cell path: the same cell `m = m - {k}`
+/// writes, so the other entries survive, across a flush too. It used to be
+/// mapped to a whole-column tombstone, which deleted every entry of the map.
+///
+/// The row carries no primary-key liveness either way, like a whole-column
+/// delete. (A row holding only cell tombstones is still returned by a SELECT;
+/// that read-path bug is t_f4c04ec6.)
+fn build_delete_mutation(
+    table_meta: &TableMetadata,
+    ks: &str,
+    schema: &Schema,
+    targets: &[DeleteTarget],
+    ck_values: &[CqlValue],
+    timestamp: i64,
+) -> Result<ferrosa_sstable::types::Row, CqlError> {
+    let mut whole_columns: Vec<u16> = Vec::with_capacity(targets.len());
+    let mut element_cells: Vec<(u16, ferrosa_common::CellValue)> = Vec::new();
+    for target in targets {
+        let col_name = target.column_name();
+        let col_idx = table_meta.storage_column_index(col_name).ok_or_else(|| {
+            CqlError::Invalid(format!("column '{}' not found in storage schema", col_name))
+        })?;
+        match target {
+            DeleteTarget::Column(_) => whole_columns.push(col_idx),
+            DeleteTarget::MapElement { column, key } => {
+                let cells = map_element_tombstones(table_meta, ks, schema, column, key, timestamp)?;
+                element_cells.extend(cells.into_iter().map(|c| (col_idx, c)));
+            }
+        }
+    }
+    if element_cells.is_empty() {
+        return Ok(bridge::build_delete_row(
+            &whole_columns,
+            ck_values,
+            timestamp,
+        ));
+    }
+    // An element-only delete must not become the row tombstone that
+    // `build_delete_row(&[])` means, so start from an empty live row.
+    let mut row = if whole_columns.is_empty() {
+        bridge::build_row(&[], ck_values, timestamp, None)
+    } else {
+        bridge::build_delete_row(&whole_columns, ck_values, timestamp)
+    };
+    row.deletion = ferrosa_sstable::types::DeletionTime::LIVE;
+    row.primary_key_liveness = ferrosa_sstable::types::LivenessInfo::NONE;
+    row.cells.extend(element_cells);
+    row.cells.sort_by_key(|(idx, _)| *idx);
+    debug_assert!(
+        row.cells.iter().all(|(_, c)| c.is_tombstone()),
+        "a DELETE row carries only tombstones"
+    );
+    Ok(row)
+}
+
+/// The element tombstone for `DELETE column[key]`, or a refusal naming why the
+/// column has no deletable element.
+fn map_element_tombstones(
+    table_meta: &TableMetadata,
+    ks: &str,
+    schema: &Schema,
+    column: &str,
+    key: &Term,
+    timestamp: i64,
+) -> Result<Vec<ferrosa_common::CellValue>, CqlError> {
+    let col_meta = table_meta
+        .columns
+        .get(column)
+        .ok_or_else(|| CqlError::Invalid(format!("unknown column: {}", column)))?;
+    let cql_type = resolve_col_type(&col_meta.column_type, ks, schema)?;
+    let frozen = !storage_column_is_multicell(table_meta, column);
+    match cql_type {
+        CqlType::Map(key_type, _) if !frozen => {
+            let key_value = bridge::term_to_cql_value(key, &key_type)?;
+            crate::collection_cells::build_collection_cells(
+                crate::collection_cells::CollectionOp::Sub,
+                &CqlValue::Set(vec![key_value]),
+                timestamp,
+            )
+            .map_err(|e| CqlError::ServerError(format!("map element delete: {}", e.reason)))
+        }
+        CqlType::Map(_, _) => Err(CqlError::Invalid(format!(
+            "cannot delete an element of frozen map column '{column}': a frozen value is \
+             replaced whole, so delete or overwrite the column instead"
+        ))),
+        CqlType::List(_) => Err(CqlError::Invalid(format!(
+            "deleting a list element by index (DELETE {column}[i]) is not supported yet; \
+             remove by value with UPDATE ... SET {column} = {column} - [v]"
+        ))),
+        CqlType::Ascii
+        | CqlType::Bigint
+        | CqlType::Blob
+        | CqlType::Boolean
+        | CqlType::Counter
+        | CqlType::Decimal
+        | CqlType::Double
+        | CqlType::Float
+        | CqlType::Int
+        | CqlType::Timestamp
+        | CqlType::Uuid
+        | CqlType::Varchar
+        | CqlType::Varint
+        | CqlType::Timeuuid
+        | CqlType::Inet
+        | CqlType::Date
+        | CqlType::Time
+        | CqlType::Smallint
+        | CqlType::Tinyint
+        | CqlType::Duration
+        | CqlType::Set(_)
+        | CqlType::Tuple(_)
+        | CqlType::Jsonb
+        | CqlType::Udt { .. }
+        | CqlType::Vector(_, _) => Err(CqlError::Invalid(format!(
+            "column '{column}' is not a map or list: an element delete ({column}[...]) \
+             applies only to a map"
+        ))),
+    }
 }
 
 // ── DDL: path selection ──────────────────────────────────────────────────
@@ -13118,6 +13348,55 @@ pub async fn fnf_unreadable_nodes(state: &SharedState) -> Option<String> {
     fnf_unreadable_by(&seen)
 }
 
+/// The refusal Cassandra gives an INSERT on a counter table (t_09812803).
+const COUNTER_INSERT_REFUSED: &str =
+    "INSERT statements are not allowed on counter tables, use UPDATE instead";
+
+fn column_is_counter(column: &ColumnMetadata) -> bool {
+    matches!(
+        bridge::parse_cql_type(&column.column_type),
+        Ok(CqlType::Counter)
+    )
+}
+
+/// Refuse an INSERT into a counter table, as Cassandra does (t_09812803).
+///
+/// A counter changes only by `UPDATE ... SET c = c + n`; an INSERT has no
+/// delta semantics, and ferrosa used to store it as one more counted row.
+/// Every INSERT path checks this: `route_insert`, the prepared fast path
+/// `route_prepared_insert_fast`, and `materialize_insert` for BATCH.
+fn refuse_insert_into_counter_table(table: &TableMetadata) -> Result<(), CqlError> {
+    if table.columns.values().any(column_is_counter) {
+        return Err(CqlError::Invalid(COUNTER_INSERT_REFUSED.to_string()));
+    }
+    Ok(())
+}
+
+/// Cassandra's counter-table shape rules for CREATE TABLE (t_09812803): a
+/// key column cannot be a counter, and when one non-key column is a counter
+/// every non-key column must be.
+fn validate_counter_columns(columns: &IndexMap<String, ColumnMetadata>) -> Result<(), CqlError> {
+    if let Some(key) = columns.values().find(|c| {
+        matches!(c.kind, ColumnKind::PartitionKey | ColumnKind::Clustering) && column_is_counter(c)
+    }) {
+        return Err(CqlError::Invalid(format!(
+            "counter type is not supported for PRIMARY KEY column '{}'",
+            key.name
+        )));
+    }
+    let non_key: Vec<&ColumnMetadata> = columns
+        .values()
+        .filter(|c| matches!(c.kind, ColumnKind::Regular | ColumnKind::Static))
+        .collect();
+    let counters = non_key.iter().filter(|c| column_is_counter(c)).count();
+    if counters > 0 && counters < non_key.len() {
+        return Err(CqlError::Invalid(
+            "Cannot mix counter and non counter columns in the same table".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn route_create_table(
     state: &SharedState,
     ctx: &RequestContext<'_>,
@@ -13151,6 +13430,8 @@ async fn route_create_table(
             &[ks, &s.name],
         ));
     }
+
+    refuse_unknown_column_types(&s.columns, ks, &state.schema)?;
 
     // Build column metadata
     let mut columns = IndexMap::new();
@@ -13188,9 +13469,11 @@ async fn route_create_table(
                 column_type: type_str,
                 clustering_order,
                 mask: None,
+                char_width: None,
             },
         );
     }
+    validate_counter_columns(&columns)?;
 
     let table_meta = TableMetadata {
         keyspace: ks.to_string(),
@@ -13479,6 +13762,7 @@ fn create_cascade_tables_if_needed(
                     column_type: "timestamp".to_string(),
                     clustering_order: SchemaClusteringOrder::Desc,
                     mask: None,
+                    char_width: None,
                 },
             );
         }
@@ -13494,6 +13778,7 @@ fn create_cascade_tables_if_needed(
                     column_type: "double".to_string(),
                     clustering_order: SchemaClusteringOrder::None,
                     mask: None,
+                    char_width: None,
                 },
             );
         }
@@ -13630,6 +13915,7 @@ async fn route_alter_table(
         ));
     }
 
+    refuse_unknown_column_types(&s.add_columns, ks, &state.schema)?;
     let add_columns: Vec<ColumnMetadata> = s
         .add_columns
         .iter()
@@ -13640,6 +13926,7 @@ async fn route_alter_table(
             column_type: cql_type_name_to_string(type_name),
             clustering_order: SchemaClusteringOrder::None,
             mask: None,
+            char_width: None,
         })
         .collect();
 
@@ -15900,8 +16187,10 @@ fn build_column_info(
                 alias,
                 args,
             } => {
-                let builtin_display_name = alias.clone().unwrap_or_else(|| name.to_lowercase());
                 let fn_lower = name.to_lowercase();
+                let builtin_display_name = alias
+                    .clone()
+                    .unwrap_or_else(|| builtin_call_column_name(&fn_lower, args));
                 let (display_name, cql_type) = match fn_lower.as_str() {
                     // COUNT(*) column name must be "count" (not "system.count")
                     // to match Cassandra driver expectations. The alias takes
@@ -15936,42 +16225,8 @@ fn build_column_info(
                                     ))
                                 })?;
                                 let arg_type = resolve_col_type(&col.column_type, ks, schema)?;
-                                if fn_lower == "avg" {
-                                    // avg always returns Double (matches Cassandra for
-                                    // non-decimal types; close enough for now).
-                                    match arg_type {
-                                        CqlType::Float => CqlType::Float,
-                                        CqlType::Ascii
-                                        | CqlType::Bigint
-                                        | CqlType::Blob
-                                        | CqlType::Boolean
-                                        | CqlType::Counter
-                                        | CqlType::Decimal
-                                        | CqlType::Double
-                                        | CqlType::Int
-                                        | CqlType::Timestamp
-                                        | CqlType::Uuid
-                                        | CqlType::Varchar
-                                        | CqlType::Varint
-                                        | CqlType::Timeuuid
-                                        | CqlType::Inet
-                                        | CqlType::Date
-                                        | CqlType::Time
-                                        | CqlType::Smallint
-                                        | CqlType::Tinyint
-                                        | CqlType::Duration
-                                        | CqlType::List(_)
-                                        | CqlType::Map(_, _)
-                                        | CqlType::Set(_)
-                                        | CqlType::Tuple(_)
-                                        | CqlType::Jsonb
-                                        | CqlType::Udt { .. }
-                                        | CqlType::Vector(_, _) => CqlType::Double,
-                                    }
-                                } else {
-                                    // min, max, sum return the same type as the column.
-                                    arg_type
-                                }
+                                // The type the value is encoded as (t_c8e4a581).
+                                builtin_aggregate_result_type(&arg_type)
                             } else {
                                 CqlType::Double
                             }
@@ -16040,11 +16295,7 @@ pub(crate) fn resolve_aggregate_argument_type(
         ))
     })?;
     let arg_type = resolve_col_type(&col.column_type, ks, schema)?;
-    Ok(match (call.kind, arg_type) {
-        (AggregateKind::Avg, CqlType::Float) => CqlType::Float,
-        (AggregateKind::Avg, _) => CqlType::Double,
-        (_, arg_type) => arg_type,
-    })
+    Ok(builtin_aggregate_result_type(&arg_type))
 }
 
 /// Extract partition key values from WHERE clauses, in PK column order.
@@ -17464,6 +17715,22 @@ fn apply_system_select(
     ))
 }
 
+/// The result-column name of a built-in function call with no alias.
+///
+/// Cassandra names `writetime(c)`, `ttl(c)` by their call text, so a driver
+/// reading the row by name finds `writetime(c)` (t_fd1c60ec). `count` stays
+/// `count`; the other built-ins keep the bare lowercase name they had.
+pub(crate) fn builtin_call_column_name(fn_lower: &str, args: &[Term]) -> String {
+    debug_assert_eq!(fn_lower, fn_lower.to_lowercase(), "caller lowercases");
+    match (fn_lower, args) {
+        ("writetime" | "ttl", [arg]) => match extract_column_name(arg) {
+            Ok(col) => format!("{fn_lower}({col})"),
+            Err(_) => fn_lower.to_string(),
+        },
+        _ => fn_lower.to_string(),
+    }
+}
+
 /// Extract a column name from a `Term` that should reference a column.
 ///
 /// In the `parse_term` codepath, bare identifiers in function arguments are
@@ -17516,44 +17783,94 @@ fn cql_value_to_f64(val: &CqlValue) -> Option<f64> {
     }
 }
 
-/// Build the result [`CqlValue`] for a built-in aggregate (`avg`, `sum`,
-/// `min`, `max`) given the source column type.
+/// The result type of a built-in `avg`/`sum`/`min`/`max`, by argument type.
 ///
-/// `avg` and `sum` on integer types still return `Double` for consistency
-/// with Cassandra semantics (CQL `avg(int)` returns `int`, but returning
-/// `Double` avoids truncation and matches driver expectations for
-/// analytics queries).  If more precise Cassandra-compat semantics are
-/// needed later, this can be refined per-type.
-fn f64_to_cql_aggregate(val: f64, col_type: &CqlType) -> CqlValue {
-    match col_type {
-        CqlType::Tinyint => CqlValue::Tinyint(val as i8),
-        CqlType::Smallint => CqlValue::Smallint(val as i16),
-        CqlType::Int => CqlValue::Int(val as i32),
-        CqlType::Bigint | CqlType::Counter => CqlValue::Bigint(val as i64),
-        CqlType::Float => CqlValue::Float((val as f32).to_bits()),
-        // Default to Double for any other numeric or unknown type.
-        CqlType::Ascii
-        | CqlType::Blob
-        | CqlType::Boolean
-        | CqlType::Decimal
-        | CqlType::Double
-        | CqlType::Timestamp
-        | CqlType::Uuid
-        | CqlType::Varchar
-        | CqlType::Varint
-        | CqlType::Timeuuid
-        | CqlType::Inet
-        | CqlType::Date
-        | CqlType::Time
-        | CqlType::Duration
-        | CqlType::List(_)
-        | CqlType::Map(_, _)
-        | CqlType::Set(_)
-        | CqlType::Tuple(_)
-        | CqlType::Jsonb
-        | CqlType::Udt { .. }
-        | CqlType::Vector(_, _) => CqlValue::Double(val.to_bits()),
+/// The one table both the ROWS/PREPARED metadata
+/// ([`builtin_aggregate_result_type`]) and the value bytes
+/// ([`f64_to_cql_aggregate`]) are derived from, so the declared type and the
+/// encoded value cannot disagree again (t_c8e4a581: `avg(int)` was declared
+/// `double` and sent as 4 int bytes, and no strict driver could decode the
+/// row). Integer types keep their type, as in Cassandra 5.0, where `avg(int)`
+/// is an `int` and truncates; `float` stays `float`. Every other argument type
+/// is folded and sent as `double`: for `decimal`/`varint` that diverges from
+/// Cassandra, which keeps the exact type (the f64 fold is t_aef7608f).
+#[derive(Clone, Copy)]
+enum BuiltinAggregateResult {
+    Tinyint,
+    Smallint,
+    Int,
+    Bigint,
+    Float,
+    Double,
+}
+
+impl BuiltinAggregateResult {
+    fn for_argument(arg_type: &CqlType) -> Self {
+        match arg_type {
+            CqlType::Tinyint => Self::Tinyint,
+            CqlType::Smallint => Self::Smallint,
+            CqlType::Int => Self::Int,
+            CqlType::Bigint | CqlType::Counter => Self::Bigint,
+            CqlType::Float => Self::Float,
+            CqlType::Ascii
+            | CqlType::Blob
+            | CqlType::Boolean
+            | CqlType::Decimal
+            | CqlType::Double
+            | CqlType::Timestamp
+            | CqlType::Uuid
+            | CqlType::Varchar
+            | CqlType::Varint
+            | CqlType::Timeuuid
+            | CqlType::Inet
+            | CqlType::Date
+            | CqlType::Time
+            | CqlType::Duration
+            | CqlType::List(_)
+            | CqlType::Map(_, _)
+            | CqlType::Set(_)
+            | CqlType::Tuple(_)
+            | CqlType::Jsonb
+            | CqlType::Udt { .. }
+            | CqlType::Vector(_, _) => Self::Double,
+        }
     }
+
+    fn cql_type(self) -> CqlType {
+        match self {
+            Self::Tinyint => CqlType::Tinyint,
+            Self::Smallint => CqlType::Smallint,
+            Self::Int => CqlType::Int,
+            Self::Bigint => CqlType::Bigint,
+            Self::Float => CqlType::Float,
+            Self::Double => CqlType::Double,
+        }
+    }
+
+    /// Integer results truncate toward zero, as Cassandra's integer `avg` does.
+    fn encode(self, val: f64) -> CqlValue {
+        match self {
+            Self::Tinyint => CqlValue::Tinyint(val as i8),
+            Self::Smallint => CqlValue::Smallint(val as i16),
+            Self::Int => CqlValue::Int(val as i32),
+            Self::Bigint => CqlValue::Bigint(val as i64),
+            Self::Float => CqlValue::Float((val as f32).to_bits()),
+            Self::Double => CqlValue::Double(val.to_bits()),
+        }
+    }
+}
+
+/// The declared result type of a built-in `avg`/`sum`/`min`/`max` over a
+/// column of `arg_type`: exactly the type [`f64_to_cql_aggregate`] encodes.
+pub(crate) fn builtin_aggregate_result_type(arg_type: &CqlType) -> CqlType {
+    BuiltinAggregateResult::for_argument(arg_type).cql_type()
+}
+
+/// Build the result [`CqlValue`] for a built-in aggregate (`avg`, `sum`,
+/// `min`, `max`) given the source column type; typed by
+/// [`builtin_aggregate_result_type`].
+fn f64_to_cql_aggregate(val: f64, col_type: &CqlType) -> CqlValue {
+    BuiltinAggregateResult::for_argument(col_type).encode(val)
 }
 
 /// Compute a built-in aggregate (`avg`, `min`, `max`, `sum`) over a column.
@@ -17940,6 +18257,21 @@ fn parse_permissions(perm_strings: &[String]) -> Result<HashSet<Permission>, Cql
 ///
 /// Wrapper around `bridge::parse_cql_type_in_keyspace` that provides
 /// the keyspace and schema needed to resolve user-defined type names.
+/// Refuse a column whose type names neither a built-in type nor a user type
+/// that exists in `ks` (CQL-36). Without this, CREATE TABLE and ALTER TABLE
+/// ADD stored the type name as an opaque string, so `x notatype` created a
+/// table Cassandra refuses with "Unknown type ks.notatype".
+fn refuse_unknown_column_types(
+    columns: &[(String, CqlTypeName)],
+    ks: &str,
+    schema: &Schema,
+) -> Result<(), CqlError> {
+    for (_, type_name) in columns {
+        bridge::resolve_type_name(type_name, ks, schema)?;
+    }
+    Ok(())
+}
+
 fn resolve_col_type(col_type: &str, ks: &str, schema: &Schema) -> Result<CqlType, CqlError> {
     bridge::parse_cql_type_in_keyspace(col_type, ks, schema)
 }
@@ -35250,6 +35582,7 @@ mod tests {
                 Some(CqlValue::Int(1)),
                 Some(CqlValue::Text(LWT_SECRET.into())),
             ]),
+            &[],
         )
         .unwrap();
         assert_eq!(failed, expected_false);
@@ -36204,6 +36537,7 @@ mod tests {
                     column_type: "text".to_string(),
                     clustering_order: ferrosa_schema::ClusteringOrder::None,
                     mask: None,
+                    char_width: None,
                 },
             );
         }
@@ -36347,6 +36681,7 @@ mod tests {
                     column_type: "text".to_string(),
                     clustering_order: ferrosa_schema::ClusteringOrder::None,
                     mask: None,
+                    char_width: None,
                 },
             );
         }
@@ -36438,6 +36773,7 @@ mod tests {
             column_type: ty.to_string(),
             clustering_order: SchemaClusteringOrder::None,
             mask: None,
+            char_width: None,
         };
         // Declared order: id(pk), title(1), abstract(2), embedding(3).
         // Name-sorted regular storage order is abstract(0), embedding(1),
@@ -39171,6 +39507,70 @@ mod tests {
         );
     }
 
+    /// A projected scan (`SELECT k, a`) decodes only `a`'s values, but row 1's
+    /// primary-key liveness has expired and only `b` (not selected) keeps it
+    /// alive. It must still be returned, from SSTables, unpaged and paged; and
+    /// the unselected `b` cells, whose values the projection never read, must
+    /// not be decoded as data (an empty int would fail the read).
+    #[tokio::test]
+    async fn a_projected_scan_keeps_rows_alive_through_unselected_columns() {
+        let (state, _dir) = setup();
+        let auth = dev_auth();
+        let ks = Some("projvis".to_string());
+        let ctx = paging_ctx(&auth, &ks, None, None);
+        for cql in [
+            "CREATE KEYSPACE projvis WITH replication = \
+             {'class': 'SimpleStrategy', 'replication_factor': 1}",
+            "CREATE TABLE projvis.t (k int PRIMARY KEY, a int, b int)",
+            // Row 1: `b` without TTL, then a newer write whose primary-key
+            // marker and `a` expire. Only the unselected `b` keeps it alive.
+            "INSERT INTO projvis.t (k, b) VALUES (1, 20)",
+            "INSERT INTO projvis.t (k, a) VALUES (1, 10) USING TTL 1",
+            "INSERT INTO projvis.t (k, a, b) VALUES (2, 30, 40)",
+            "INSERT INTO projvis.t (k, a) VALUES (3, 50) USING TTL 1",
+        ] {
+            run_ddl(&state, &ctx, cql).await;
+        }
+        state
+            .engine
+            .flush(&ferrosa_storage::TableId::new("projvis", "t"))
+            .expect("flush projvis.t");
+        // Row 1's marker and `a`, and all of row 3, expire.
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+
+        let expected = vec![
+            vec![Some(CqlValue::Int(1)), None],
+            vec![Some(CqlValue::Int(2)), Some(CqlValue::Int(30))],
+        ];
+        let select = match crate::parser::parse("SELECT k, a FROM projvis.t").unwrap() {
+            Statement::Select(s) => s,
+            other => panic!("expected select, got {other:?}"),
+        };
+        let mut unpaged = route_select_raw(&state, &ctx, &select).await.unwrap().rows;
+        unpaged.sort_by(|x, y| x[0].cmp(&y[0]));
+        assert_eq!(unpaged, expected, "unpaged projected scan");
+
+        let mut paged: Vec<_> = walk_pages(&state, &auth, &ks, "SELECT k, a FROM projvis.t", 1, 10)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        paged.sort_by(|x, y| x[0].cmp(&y[0]));
+        assert_eq!(paged, expected, "paged projected scan");
+
+        // A projected COUNT reads only the predicate column; `b` stays unread.
+        let count = match crate::parser::parse(
+            "SELECT COUNT(*) FROM projvis.t WHERE a = 30 ALLOW FILTERING",
+        )
+        .unwrap()
+        {
+            Statement::Select(s) => s,
+            other => panic!("expected select, got {other:?}"),
+        };
+        let rows = route_select_raw(&state, &ctx, &count).await.unwrap().rows;
+        assert_eq!(rows, vec![vec![Some(CqlValue::Bigint(1))]]);
+    }
+
     /// Setup: keyspace `ks_name` + a clustered table `ks_name.wide (pk int,
     /// ck int, v int, PRIMARY KEY (pk, ck))` populated with `rows_per` rows in
     /// each of the partitions listed in `pks`.
@@ -41571,6 +41971,7 @@ mod tests {
                     position: 0,
                     clustering_order: ClusteringOrder::Asc,
                     mask: None,
+                    char_width: None,
                 },
             );
         }

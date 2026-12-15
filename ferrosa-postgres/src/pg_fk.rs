@@ -367,6 +367,7 @@ mod tests {
             column_type: "int".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         }
     }
 

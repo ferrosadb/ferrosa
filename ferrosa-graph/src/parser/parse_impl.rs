@@ -442,10 +442,27 @@ impl<'input> Parser<'input> {
             TokenKind::Keyword(Keyword::Merge) => {
                 self.parse_match_then_merge(pattern, where_clause, tok.span)
             }
+            // `MATCH ... CREATE ...` — write relationships between matched nodes.
+            TokenKind::Keyword(Keyword::Create) => {
+                self.lexer.next_token()?;
+                let create = self.parse_pattern_list()?;
+                let next = self.lexer.peek()?.clone();
+                if next.kind == TokenKind::Keyword(Keyword::Return) {
+                    return Err(ParseError::new(
+                        "RETURN after MATCH ... CREATE is not supported".to_string(),
+                        next.span,
+                    ));
+                }
+                Ok(Statement::MatchCreate {
+                    pattern,
+                    where_clause,
+                    create,
+                })
+            }
             _ => Err(ParseError::new(
                 format!(
-                    "expected RETURN, OPTIONAL MATCH, WITH, SET, MERGE, REMOVE, DELETE, \
-                     DETACH DELETE, or CALL after MATCH, got {:?}",
+                    "expected RETURN, OPTIONAL MATCH, WITH, SET, MERGE, CREATE, REMOVE, \
+                     DELETE, DETACH DELETE, or CALL after MATCH, got {:?}",
                     tok.kind
                 ),
                 tok.span,

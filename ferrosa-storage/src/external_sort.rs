@@ -165,7 +165,7 @@ fn cql_value_heap_bytes(v: &CqlValue) -> usize {
     }
 }
 
-/// A row this sorter can spill: serializable (runs are length-prefixed JSON) and
+/// A row this sorter can spill: serializable (runs are length-prefixed CBOR) and
 /// able to report the memory it retains while buffered.
 ///
 /// Implemented for the CQL result [`Row`]; other engines (e.g. the graph
@@ -212,17 +212,17 @@ fn io_error(msg: String) -> Error {
     Error::Io(std::io::Error::other(msg))
 }
 
-/// Serialize one row to `w` as a length-prefixed JSON record: `[u32 LE len][json]`.
+/// The largest spill record a reader accepts and a writer produces.
+///
+/// A record is one row. The bound exists so a corrupt length prefix is refused
+/// before anything is allocated for it: the prefix is read from disk and is not
+/// trusted. A row this large is refused when it is written, so a reader never
+/// meets a valid record it must refuse.
+pub const MAX_SPILL_RECORD_BYTES: usize = 1 << 30;
+
+/// Serialize one row to `w` as a length-prefixed record: `[u32 LE len][CBOR]`.
 fn write_row<W: Write, T: SpillRow>(w: &mut W, row: &T) -> Result<()> {
-    let bytes = serde_json::to_vec(row)
-        .map_err(|e| Error::InvalidFormat(format!("external sort: encode row: {e}")))?;
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| Error::InvalidFormat("external sort: row exceeds 4 GiB".into()))?;
-    w.write_all(&len.to_le_bytes())
-        .map_err(|e| io_error(format!("external sort: write run len: {e}")))?;
-    w.write_all(&bytes)
-        .map_err(|e| io_error(format!("external sort: write run row: {e}")))?;
-    Ok(())
+    write_spill_record(w, row).map_err(|e| Error::InvalidFormat(format!("external sort: {e}")))
 }
 
 /// Read the next length-prefixed row from `r`, or `Ok(None)` at clean EOF.
@@ -230,22 +230,92 @@ fn write_row<W: Write, T: SpillRow>(w: &mut W, row: &T) -> Result<()> {
 /// A truncated record (EOF mid-row) is a corrupt run and fails loud — it is
 /// never treated as a clean end, because that would silently drop rows.
 fn read_row<R: Read, T: SpillRow>(r: &mut R) -> Result<Option<T>> {
+    read_spill_record(r).map_err(|e| io_error(format!("external sort: {e}")))
+}
+
+/// Write one length-prefixed spill record. Shared by every spilling operator
+/// (this sorter and ferrosa-sql's replay buffers), so one format and one bound
+/// hold everywhere.
+///
+/// # Errors
+///
+/// An encode failure, a record above [`MAX_SPILL_RECORD_BYTES`], or an I/O
+/// error, as text naming which.
+pub fn write_spill_record<W: Write, T: serde::Serialize>(
+    w: &mut W,
+    row: &T,
+) -> std::result::Result<(), String> {
+    let bytes = encode_spill_body(row)?;
+    if bytes.len() > MAX_SPILL_RECORD_BYTES {
+        return Err(format!(
+            "row of {} bytes exceeds the largest spill record ({MAX_SPILL_RECORD_BYTES} bytes)",
+            bytes.len()
+        ));
+    }
+    let len = u32::try_from(bytes.len()).map_err(|_| "row exceeds 4 GiB".to_string())?;
+    w.write_all(&len.to_le_bytes())
+        .map_err(|e| format!("write run len: {e}"))?;
+    w.write_all(&bytes)
+        .map_err(|e| format!("write run row: {e}"))
+}
+
+/// Read the next spill record, or `Ok(None)` at a clean end.
+///
+/// The length prefix is untrusted: one above [`MAX_SPILL_RECORD_BYTES`] is
+/// refused before any allocation, and the payload buffer grows only with the
+/// bytes actually read, so a prefix larger than the rest of the file costs no
+/// more than the file. A short payload is a truncated run and fails loud.
+///
+/// # Errors
+///
+/// A refused length, a truncated record, an undecodable body, or an I/O
+/// error, as text naming which.
+pub fn read_spill_record<R: Read, T: serde::de::DeserializeOwned>(
+    r: &mut R,
+) -> std::result::Result<Option<T>, String> {
     let mut len_buf = [0u8; 4];
     match r.read_exact(&mut len_buf) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(io_error(format!("external sort: read run len: {e}"))),
+        Err(e) => return Err(format!("read run len: {e}")),
     }
     let len = u32::from_le_bytes(len_buf) as usize;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).map_err(|e| {
-        io_error(format!(
-            "external sort: truncated run record (want {len} bytes): {e}"
-        ))
-    })?;
-    let row: T = serde_json::from_slice(&buf)
-        .map_err(|e| Error::InvalidFormat(format!("external sort: decode run row: {e}")))?;
-    Ok(Some(row))
+    if len > MAX_SPILL_RECORD_BYTES {
+        return Err(format!(
+            "corrupt run: record length {len} exceeds the largest spill record \
+             ({MAX_SPILL_RECORD_BYTES} bytes)"
+        ));
+    }
+    let mut buf = Vec::new();
+    let read = r
+        .by_ref()
+        .take(len as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read run row: {e}"))?;
+    if read != len {
+        return Err(format!(
+            "truncated run record (want {len} bytes, read {read})"
+        ));
+    }
+    decode_spill_body(&buf).map(Some)
+}
+
+/// A record body is CBOR. It was JSON, which writes NaN and both infinities as
+/// `null` and then cannot read them back as floats, so a sort or DISTINCT that
+/// spilled a NaN failed (t_ea719739). CBOR is self-describing like JSON, so
+/// row types that deserialize through `deserialize_any` (the graph executor's
+/// `serde_json::Value` rows) still decode, and it keeps every float exactly,
+/// -0.0 included.
+fn encode_spill_body<T: serde::Serialize>(row: &T) -> std::result::Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(row, &mut bytes).map_err(|e| format!("encode row: {e}"))?;
+    Ok(bytes)
+}
+
+fn decode_spill_body<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> std::result::Result<T, String> {
+    ciborium::from_reader(bytes).map_err(|e| format!("decode run row: {e}"))
 }
 
 /// A bounded-memory external sorter for CQL rows.
@@ -1048,6 +1118,20 @@ mod tests {
         assert!(
             format!("{err}").contains("truncated"),
             "expected truncated-run error, got {err}"
+        );
+    }
+
+    /// A run whose length prefix is corrupt must be refused before its claimed
+    /// length is allocated: `u32::MAX` would otherwise reserve 4 GiB for a record
+    /// that is three bytes long.
+    #[test]
+    fn a_corrupt_length_prefix_is_refused_without_allocating_it() {
+        let mut encoded = u32::MAX.to_le_bytes().to_vec();
+        encoded.extend_from_slice(&[1, 2, 3]);
+        let err = read_row::<_, Row>(&mut encoded.as_slice()).unwrap_err();
+        assert!(
+            format!("{err}").contains("exceeds the largest spill record"),
+            "expected the length to be refused, got {err}"
         );
     }
 

@@ -2805,6 +2805,7 @@ fn message_family_for_kind(kind: u16) -> MessageFamily {
         ) => MessageFamily::Raft,
         Ok(
             MsgType::MutationForward
+            | MsgType::MutationGroup
             | MsgType::MutationAck
             | MsgType::ReadRequest
             | MsgType::ReadResponse

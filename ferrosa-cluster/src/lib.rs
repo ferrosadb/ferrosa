@@ -7,6 +7,7 @@
 
 pub mod accord;
 pub mod addr_cache;
+pub mod bulk_streaming;
 pub mod config;
 pub mod consensus_health;
 pub mod consistency;

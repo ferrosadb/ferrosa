@@ -169,6 +169,17 @@ impl Row {
                 .iter()
                 .any(|(_, c)| c.timestamp > self.deletion.marked_for_delete_at)
     }
+
+    /// Elide the value of every cell whose column ordinal is not in `wanted`
+    /// ([`CellValue::elide_value`]). The cells stay, so [`Self::is_visible_at`]
+    /// and the cross-source merge give the same answer as for the whole row.
+    pub fn elide_values_outside(&mut self, wanted: &[u16]) {
+        for (column, cell) in &mut self.cells {
+            if !wanted.contains(column) {
+                cell.elide_value();
+            }
+        }
+    }
 }
 
 /// A deserialized partition from an SSTable.

@@ -138,6 +138,7 @@ fn writer_persists_table_creation() {
             column_type: "uuid".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 

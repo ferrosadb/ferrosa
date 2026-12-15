@@ -29,7 +29,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, Instrument, Level, Span};
 
 use crate::ast::{
-    AggregateKind, Assignment, Limit, SelectColumn, SelectStatement, Statement, Term,
+    AggregateKind, Assignment, DeleteTarget, IfCondition, InsertStatement, Limit, SelectColumn,
+    SelectStatement, Statement, Term, UpdateStatement, WhereClause,
 };
 use crate::auth::{
     encode_auth_success, encode_authenticate_response, parse_sasl_plain, MAX_AUTH_ATTEMPTS,
@@ -1489,7 +1490,13 @@ async fn handle_frame(
 ) -> HandleResult {
     match phase {
         ConnectionPhase::AwaitingStartup => match frame.header.opcode {
-            Opcode::Startup => handle_startup(phase, auth_disabled, &frame.body, negotiated),
+            Opcode::Startup => handle_startup(
+                phase,
+                auth_disabled,
+                frame.header.version,
+                &frame.body,
+                negotiated,
+            ),
             Opcode::Options => handle_options(),
             _ => {
                 let err = CqlError::Protocol(format!(
@@ -1579,6 +1586,7 @@ async fn handle_frame(
 fn handle_startup(
     phase: &mut ConnectionPhase,
     auth_disabled: bool,
+    protocol_version: u8,
     body: &Bytes,
     negotiated: &mut NegotiatedOptions,
 ) -> HandleResult {
@@ -1644,6 +1652,14 @@ fn handle_startup(
     // Validate and store the requested compression algorithm.
     if let Some(name) = compression_name {
         match Compression::from_protocol_name(&name) {
+            // v5 segments define LZ4 only, and the reference refuses Snappy
+            // here (Cassandra `StartupMessage.execute`; native_protocol_v5.spec
+            // §2.3.1). Nothing is committed: the phase stays AwaitingStartup.
+            Some(Compression::Snappy) if protocol_version >= VERSION_REQUEST => {
+                let err =
+                    CqlError::Protocol("Snappy compression is not supported in protocol V5".into());
+                return HandleResult::Reply(Opcode::Error, err.encode_body());
+            }
             Some(algo) => negotiated.pending_compression = Some(algo),
             None => {
                 let err = CqlError::Protocol(format!("unsupported compression algorithm: {name}"));
@@ -2383,7 +2399,19 @@ async fn handle_execute(
     // param-cache fast path has the same guard.
     // They take the bind values (a blob key moves into the partition key, not
     // a copy), and leave them untouched whenever they decline with `None`.
-    if let (Some(bound_terms), false) = (bound_terms.as_mut(), conn_txn.active()) {
+    //
+    // A bound "not set" value takes the generic path, where
+    // `apply_unset_values` drops the write it names (t_55203bf0); the fast
+    // paths bind every value as given. So the fast path is taken only when no
+    // value is UNSET AND the statement is not inside a transaction. The two
+    // guards are independent: `as_mut()` is what lets a fast path move a blob
+    // key into the partition key instead of copying it, and `has_unset` is what
+    // keeps an UNSET from being written as a null.
+    let has_unset = bound_terms
+        .as_ref()
+        .is_some_and(|terms| terms.contains(&Term::Unset));
+    if let (Some(bound_terms), false, false) = (bound_terms.as_mut(), conn_txn.active(), has_unset)
+    {
         let fast_result = match &plan.statement {
             Statement::Select(select) => {
                 crate::router::route_prepared_select_fast_cached_taking(
@@ -2873,7 +2901,19 @@ pub(crate) fn analyze_prepared_columns(
             }
         }
         Statement::Delete(d) => {
-            // DELETE syntactic order: USING TIMESTAMP, then WHERE, then IF.
+            // DELETE syntactic order: selection (`m[?]`), USING TIMESTAMP,
+            // then WHERE, then IF.
+            for target in &d.columns {
+                if let DeleteTarget::MapElement {
+                    column,
+                    key: Term::BindMarker(_),
+                } = target
+                {
+                    if let Some(cql_type) = resolve(column) {
+                        bound_columns.push(delete_element_bind_spec(column, cql_type));
+                    }
+                }
+            }
             if matches!(d.using_timestamp, Some(Term::BindMarker(_))) {
                 bound_columns.push(("[timestamp]".into(), CqlType::Bigint));
             }
@@ -3099,6 +3139,18 @@ fn system_schema_column_specs(table_ks: &str, table_name: &str) -> Vec<(String, 
 ///
 /// When the counts diverge, `handle_prepare` returns an `Invalid` error so
 /// the driver retries on a different node where the schema is current.
+/// The bound-column spec of a `DELETE column[?]` selection marker: the map's
+/// key type, or an `int` index for a list. Any other column type is refused at
+/// execution (`router::map_element_tombstones`); its spec is the column itself
+/// so the marker count and the specs stay equal (t_9f4fed77).
+fn delete_element_bind_spec(column: &str, cql_type: CqlType) -> (String, CqlType) {
+    match cql_type {
+        CqlType::Map(key, _) => (format!("key({column})"), *key),
+        CqlType::List(_) => (format!("idx({column})"), CqlType::Int),
+        other => (column.to_string(), other),
+    }
+}
+
 fn count_bind_markers(stmt: &Statement) -> usize {
     let is_bind = |t: &Term| matches!(t, Term::BindMarker(_));
     match transaction_scoped_inner(stmt) {
@@ -3162,7 +3214,13 @@ fn count_bind_markers(stmt: &Statement) -> usize {
             ts + ttl + set_count + where_count + if_count
         }
         Statement::Delete(d) => {
-            // DELETE syntactic order: USING TIMESTAMP, then WHERE, then IF.
+            // DELETE syntactic order: selection (`m[?]`), USING TIMESTAMP,
+            // then WHERE, then IF.
+            let selection = d
+                .columns
+                .iter()
+                .filter(|t| matches!(t, DeleteTarget::MapElement { key, .. } if is_bind(key)))
+                .count();
             let ts = d
                 .using_timestamp
                 .as_ref()
@@ -3174,7 +3232,7 @@ fn count_bind_markers(stmt: &Statement) -> usize {
                 .filter(|wc| is_bind(&wc.value))
                 .count();
             let if_count = d.if_conditions.iter().filter(|c| is_bind(&c.value)).count();
-            ts + where_count + if_count
+            selection + ts + where_count + if_count
         }
         _ => 0,
     }
@@ -3234,7 +3292,9 @@ fn build_result_columns(
                     )
                     .unwrap_or(CqlType::Varchar),
                     (_, None) => match call.argument.column_name() {
-                        Some(name) => resolve(name).unwrap_or(CqlType::Varchar),
+                        Some(name) => resolve(name)
+                            .map(|t| crate::router::builtin_aggregate_result_type(&t))
+                            .unwrap_or(CqlType::Varchar),
                         None => CqlType::Double,
                     },
                 };
@@ -3254,24 +3314,21 @@ fn build_result_columns(
                 // (e.g. COUNT(*) as varchar) fails with "can not unmarshal
                 // varchar into *int". Mirror build_column_info()'s typing.
                 let fn_lower = name.to_lowercase();
-                let display = alias.clone().unwrap_or_else(|| {
-                    if fn_lower == "count" {
-                        "count".to_string()
-                    } else {
-                        fn_lower.clone()
-                    }
-                });
+                let display = alias
+                    .clone()
+                    .unwrap_or_else(|| crate::router::builtin_call_column_name(&fn_lower, args));
                 let cql_type = match fn_lower.as_str() {
                     "count" | "writetime" | "token" => CqlType::Bigint,
                     "ttl" => CqlType::Int,
                     "now" | "totimestamp" | "todate" | "currenttimestamp" => CqlType::Timestamp,
                     "uuid" | "timeuuid" => CqlType::Uuid,
-                    "avg" => CqlType::Double,
-                    "min" | "max" | "sum" => args
+                    // The type the executed value is encoded as (t_c8e4a581).
+                    "avg" | "min" | "max" | "sum" => args
                         .first()
                         .and_then(|a| crate::router::extract_column_name(a).ok())
                         .and_then(|c| resolve(&c))
-                        .unwrap_or(CqlType::Varchar),
+                        .map(|t| crate::router::builtin_aggregate_result_type(&t))
+                        .unwrap_or(CqlType::Double),
                     _ => CqlType::Varchar,
                 };
                 result.push((display, cql_type));
@@ -3440,7 +3497,7 @@ pub(crate) fn substitute_bound_terms(
         substitute_select_limit(&mut select.limit, bound_terms, &mut substitution_idx)?;
     }
 
-    Ok(statement)
+    apply_unset_values(statement)
 }
 
 /// Resolve a prepared SELECT LIMIT marker to a positive literal.
@@ -3670,8 +3727,8 @@ fn decode_values_section(plan: &PreparedPlan, cursor: &mut &[u8]) -> Result<Vec<
             return Err(CqlError::Protocol("EXECUTE: truncated value length".into()));
         }
         let val_len = cursor.get_i32();
-        if val_len < 0 {
-            bound_terms.push(Term::Null);
+        if let Some(absent) = absent_value(val_len, "EXECUTE")? {
+            bound_terms.push(absent);
         } else {
             let val_len = val_len as usize;
             if cursor.remaining() < val_len {
@@ -3710,8 +3767,8 @@ fn substitute_batch_values(plan: &PreparedPlan, cursor: &mut &[u8]) -> Result<St
             return Err(CqlError::Protocol("BATCH: truncated value length".into()));
         }
         let val_len = cursor.get_i32();
-        if val_len < 0 {
-            bound_terms.push(Term::Null);
+        if let Some(absent) = absent_value(val_len, "BATCH")? {
+            bound_terms.push(absent);
         } else {
             let val_len = val_len as usize;
             if cursor.remaining() < val_len {
@@ -3730,10 +3787,124 @@ fn substitute_batch_values(plan: &PreparedPlan, cursor: &mut &[u8]) -> Result<St
     }
 
     let mut substitution_idx = 0usize;
-    Ok(substitute_in_statement(
+    apply_unset_values(substitute_in_statement(
         &plan.statement,
         &bound_terms,
         &mut substitution_idx,
+    ))
+}
+
+/// The `[value]` lengths that carry no bytes (native protocol v4 §3): -1 is
+/// null and -2 is "not set". Returns `None` for a length that carries bytes.
+/// Any other negative length is malformed and refused: reading it as null
+/// would write a null the client never sent.
+fn absent_value(len: i32, frame: &str) -> Result<Option<Term>, CqlError> {
+    match len {
+        -1 => Ok(Some(Term::Null)),
+        -2 => Ok(Some(Term::Unset)),
+        len if len < 0 => Err(CqlError::Protocol(format!(
+            "{frame}: invalid value length {len} (only -1 null and -2 unset are defined)"
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// Give bound "not set" values their meaning (t_55203bf0).
+///
+/// An unset INSERT value or SET assignment is not a write: it is dropped, so
+/// the stored cell is left as it was (Cassandra 5.0 behaviour). An unset
+/// `USING TIMESTAMP`/`TTL` means the clause is absent. Anywhere else (a key
+/// or other WHERE restriction, an IF condition, a map key, a SELECT) "not
+/// set" has no meaning and the statement is refused naming the column.
+///
+/// Before this, the decoder read length -2 as null, so a driver skipping a
+/// column with UNSET deleted the stored value.
+pub(crate) fn apply_unset_values(statement: Statement) -> Result<Statement, CqlError> {
+    match statement {
+        Statement::Insert(insert) => unset_in_insert(insert).map(Statement::Insert),
+        Statement::Update(update) => unset_in_update(update).map(Statement::Update),
+        Statement::InTransaction { txn_id, inner } => Ok(Statement::InTransaction {
+            txn_id,
+            inner: Box::new(apply_unset_values(*inner)?),
+        }),
+        other => {
+            refuse_unset_in(&other)?;
+            Ok(other)
+        }
+    }
+}
+
+fn unset_in_insert(mut insert: InsertStatement) -> Result<InsertStatement, CqlError> {
+    let (columns, values): (Vec<String>, Vec<Term>) = std::mem::take(&mut insert.columns)
+        .into_iter()
+        .zip(std::mem::take(&mut insert.values))
+        .filter(|(_, value)| *value != Term::Unset)
+        .unzip();
+    insert.columns = columns;
+    insert.values = values;
+    clear_unset_clause(&mut insert.using_timestamp);
+    clear_unset_clause(&mut insert.using_ttl);
+    Ok(insert)
+}
+
+fn unset_in_update(mut update: UpdateStatement) -> Result<UpdateStatement, CqlError> {
+    let mut kept = Vec::with_capacity(update.assignments.len());
+    for assignment in std::mem::take(&mut update.assignments) {
+        match &assignment {
+            Assignment::Simple { value, .. }
+            | Assignment::Add { value, .. }
+            | Assignment::Sub { value, .. }
+            | Assignment::Element { value, .. }
+                if *value == Term::Unset => {}
+            Assignment::Element { column, key, .. } if *key == Term::Unset => {
+                return Err(unset_refusal(column, "a collection element key"));
+            }
+            _ => kept.push(assignment),
+        }
+    }
+    update.assignments = kept;
+    clear_unset_clause(&mut update.using_timestamp);
+    clear_unset_clause(&mut update.using_ttl);
+    refuse_unset_restrictions(&update.where_clauses, &update.if_conditions)?;
+    Ok(update)
+}
+
+fn clear_unset_clause(clause: &mut Option<Term>) {
+    if clause.as_ref() == Some(&Term::Unset) {
+        *clause = None;
+    }
+}
+
+/// Refuse an unset value in a statement where none can be dropped.
+fn refuse_unset_in(statement: &Statement) -> Result<(), CqlError> {
+    match statement {
+        Statement::Select(select) => refuse_unset_restrictions(&select.where_clauses, &[]),
+        Statement::Delete(delete) => {
+            if delete.using_timestamp.as_ref() == Some(&Term::Unset) {
+                return Err(unset_refusal("USING TIMESTAMP", "a DELETE timestamp"));
+            }
+            refuse_unset_restrictions(&delete.where_clauses, &delete.if_conditions)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn refuse_unset_restrictions(
+    where_clauses: &[WhereClause],
+    if_conditions: &[IfCondition],
+) -> Result<(), CqlError> {
+    if let Some(wc) = where_clauses.iter().find(|wc| wc.value == Term::Unset) {
+        return Err(unset_refusal(&wc.column, "a WHERE restriction"));
+    }
+    if let Some(cond) = if_conditions.iter().find(|c| c.value == Term::Unset) {
+        return Err(unset_refusal(&cond.column, "an IF condition"));
+    }
+    Ok(())
+}
+
+fn unset_refusal(column: &str, role: &str) -> CqlError {
+    CqlError::Invalid(format!(
+        "Invalid unset value for column {column}: an unset value cannot be {role}"
     ))
 }
 
@@ -3796,7 +3967,14 @@ pub(crate) fn substitute_in_statement(
         }
         Statement::Delete(d) => {
             let mut d = d.clone();
-            // DELETE syntactic order: USING TIMESTAMP, then WHERE, then IF.
+            // DELETE syntactic order: selection (`m[?]`), USING TIMESTAMP,
+            // then WHERE, then IF. Must match `count_bind_markers` and
+            // `analyze_prepared_columns` (t_9f4fed77).
+            for target in &mut d.columns {
+                if let DeleteTarget::MapElement { key, .. } = target {
+                    substitute_in_term(key, terms, idx);
+                }
+            }
             if let Some(t) = d.using_timestamp.as_mut() {
                 substitute_in_term(t, terms, idx);
             }
@@ -4591,7 +4769,13 @@ mod tests {
 
         let mut phase = ConnectionPhase::AwaitingStartup;
         let mut pending = NegotiatedOptions::default();
-        let result = handle_startup(&mut phase, true, &body.freeze(), &mut pending);
+        let result = handle_startup(
+            &mut phase,
+            true,
+            VERSION_REQUEST,
+            &body.freeze(),
+            &mut pending,
+        );
         assert!(matches!(result, HandleResult::Reply(Opcode::Ready, _)));
         assert_eq!(pending.pending_compression, Some(Compression::Lz4));
     }
@@ -4617,9 +4801,54 @@ mod tests {
 
         let mut phase = ConnectionPhase::AwaitingStartup;
         let mut pending = NegotiatedOptions::default();
-        let result = handle_startup(&mut phase, true, &body.freeze(), &mut pending);
+        let result = handle_startup(
+            &mut phase,
+            true,
+            VERSION_REQUEST,
+            &body.freeze(),
+            &mut pending,
+        );
         assert!(matches!(result, HandleResult::Reply(Opcode::Error, _)));
         assert!(pending.pending_compression.is_none());
+    }
+
+    fn startup_body_with_compression(name: &str) -> Bytes {
+        let mut body = BytesMut::new();
+        body.put_u16(2);
+        for (key, val) in [("CQL_VERSION", "3.0.0"), ("COMPRESSION", name)] {
+            body.put_u16(key.len() as u16);
+            body.put_slice(key.as_bytes());
+            body.put_u16(val.len() as u16);
+            body.put_slice(val.as_bytes());
+        }
+        body.freeze()
+    }
+
+    /// A refused v5 Snappy STARTUP commits nothing: no pending compression and
+    /// the connection still awaits STARTUP (CQL-36).
+    #[test]
+    fn v5_snappy_startup_is_refused_and_commits_nothing() {
+        let mut phase = ConnectionPhase::AwaitingStartup;
+        let mut pending = NegotiatedOptions::default();
+        let body = startup_body_with_compression("snappy");
+        let result = handle_startup(&mut phase, true, VERSION_REQUEST, &body, &mut pending);
+        let HandleResult::Reply(Opcode::Error, err) = result else {
+            panic!("expected an ERROR reply");
+        };
+        assert_eq!(&err[..4], &0x000Au32.to_be_bytes(), "protocol error code");
+        assert!(pending.pending_compression.is_none());
+        assert!(matches!(phase, ConnectionPhase::AwaitingStartup));
+    }
+
+    /// v4 keeps per-envelope Snappy.
+    #[test]
+    fn v4_snappy_startup_is_accepted() {
+        let mut phase = ConnectionPhase::AwaitingStartup;
+        let mut pending = NegotiatedOptions::default();
+        let body = startup_body_with_compression("snappy");
+        let result = handle_startup(&mut phase, true, 0x04, &body, &mut pending);
+        assert!(matches!(result, HandleResult::Reply(Opcode::Ready, _)));
+        assert_eq!(pending.pending_compression, Some(Compression::Snappy));
     }
 
     // -----------------------------------------------------------------------

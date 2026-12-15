@@ -19,6 +19,30 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/lean_gap_bootstrap.py"
 
 
+def job_count_is_visible_in_makeflags():
+    """Whether this host's GNU make records the job count in `MAKEFLAGS`.
+
+    The fixture asserts `-j4` reaches the recursive make through `MAKEFLAGS`. GNU
+    make 4.x writes `-j4` there; 3.81 (Apple's, and anything before 4.0) writes
+    `-j` plus jobserver descriptors instead, so the job count is present in the
+    build but not as a string this assertion can see. CI runs ubuntu-24.04 (make
+    4.3), which is the host the assertion is written for.
+
+    Probed, following `scripts/lean_gap_report.scope_available`: run a throwaway
+    make and read what it reports, rather than sniffing a version string.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        makefile = Path(tmp) / "Makefile"
+        makefile.write_text('all:\n\t@printf \'%s\\n\' "$(MAKEFLAGS)"\n')
+        try:
+            proc = subprocess.run(
+                ["make", "-C", tmp, "-j4"], capture_output=True, text=True, timeout=20
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return proc.returncode == 0 and "-j4" in proc.stdout
+
+
 class BootstrapBuildGraph(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -83,7 +107,15 @@ class BootstrapBuildGraph(unittest.TestCase):
                       (self.charon/'charon-ml/src/CharonVersion.ml').read_text())
         self.assertEqual((self.charon/'bin/charon').read_text(), 'charon')
         self.assertEqual((self.charon/'bin/charon-driver').read_text(), 'driver')
-        self.assertIn('-j4', (self.root/'make-flags').read_text())
+        recorded = (self.root / "make-flags").read_text()
+        if job_count_is_visible_in_makeflags():
+            self.assertIn("-j4", recorded)
+        else:
+            # This host's make does not put the job count in MAKEFLAGS. Assert the
+            # part that IS observable -- a parallel build was requested -- rather
+            # than skipping the whole test, so the rest of its assertions still
+            # hold here.
+            self.assertIn("-j", recorded)
 
     def test_explicit_required_targets_are_a_positive_control(self):
         result = self.run_build(['make', '-C', str(self.charon), '-j4',

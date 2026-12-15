@@ -65,6 +65,7 @@ pub fn adjacency_table_metadata(user_keyspace: &str) -> TableMetadata {
             column_type: "blob".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
     columns.insert(
@@ -76,6 +77,7 @@ pub fn adjacency_table_metadata(user_keyspace: &str) -> TableMetadata {
             column_type: "tinyint".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     columns.insert(
@@ -87,6 +89,7 @@ pub fn adjacency_table_metadata(user_keyspace: &str) -> TableMetadata {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     columns.insert(
@@ -98,6 +101,7 @@ pub fn adjacency_table_metadata(user_keyspace: &str) -> TableMetadata {
             column_type: "blob".to_string(),
             clustering_order: ClusteringOrder::Asc,
             mask: None,
+            char_width: None,
         },
     );
     columns.insert(
@@ -109,6 +113,7 @@ pub fn adjacency_table_metadata(user_keyspace: &str) -> TableMetadata {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     );
 

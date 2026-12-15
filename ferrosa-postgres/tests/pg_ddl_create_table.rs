@@ -1370,59 +1370,634 @@ async fn derived_columns_advertise_the_oid_their_bytes_carry() {
     assert_eq!(row.get::<_, i64>(3), 60, "sum");
 }
 
-/// I6b — where PostgreSQL's result type is `numeric` (`sum(int8)`,
-/// `sum(numeric)`, and every `avg` over an integer/numeric argument) the engine
-/// has no numeric-valued result and the PG wire layer has no binary numeric
-/// codec (`pg_types::for_column_type(Numeric).binary == false`). The front end
-/// MUST fail loud (`0A000`, feature_not_supported) on the DECLARED numeric type
-/// rather than hand the driver `int`/`float` bytes under OID 1700, which it would
-/// decode as garbage. A silent wrong type is the one outcome that is not
-/// acceptable, so the refusal is asserted through a real client, which requests
-/// binary results — the format where the mislabelling would otherwise happen.
+/// The raw bytes of a result column, whatever its type: what a binary-format
+/// client receives before it decodes anything.
+struct RawBytes(Vec<u8>);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for RawBytes {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(RawBytes(raw.to_vec()))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}
+
+/// A parameter sent in TEXT format under whatever type the statement declares,
+/// as a driver that sends every parameter as text does.
+#[derive(Debug)]
+struct TextParam(&'static str);
+
+impl tokio_postgres::types::ToSql for TextParam {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &Type) -> tokio_postgres::types::Format {
+        tokio_postgres::types::Format::Text
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// I6b / t_fc9f020a — a `numeric` result is sent in binary as PostgreSQL's
+/// `numeric_send` bytes: a numeric column, and the aggregates PostgreSQL types
+/// as `numeric` (`sum(bigint)`, `avg(integer)`), whose engine values are an
+/// integer and a float. tokio-postgres asks for every result column in binary.
+/// The expected bytes were taken from PostgreSQL 16 (`numeric_send(x)`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn numeric_typed_aggregates_fail_loud_instead_of_mislabelling_bytes() {
+async fn numeric_results_are_sent_in_binary_as_postgresql_does() {
     let fx = start().await;
     fx.client
-        .batch_execute("CREATE TABLE numagg (aid bigint, aval integer)")
+        .batch_execute("CREATE TABLE numagg (aid bigint, aval integer, amount numeric)")
         .await
         .expect("a PK-less CREATE TABLE executes");
     fx.client
-        .batch_execute("INSERT INTO numagg (aid, aval) VALUES (1, 10), (2, 20), (3, 30)")
+        .batch_execute(
+            "INSERT INTO numagg (aid, aval, amount) VALUES (1, 10, 0), (2, 20, 1.5), \
+             (3, 30, -12345.678), (4, 40, 0.00000123), (5, 50, 10000), (6, 60, NULL)",
+        )
         .await
         .expect("rows land");
 
-    // `sum(bigint)` -> numeric in PostgreSQL, never int8 bytes under OID 1700.
-    let err = fx
+    let rows = fx
         .client
-        .query("SELECT sum(aid) FROM numagg", &[])
+        .query("SELECT amount FROM numagg ORDER BY aid", &[])
         .await
-        .expect_err("sum(bigint) types as numeric, which this front end cannot encode");
-    assert_numeric_refused(&err, "sum(bigint)");
+        .expect("a numeric column is readable in binary");
+    let got: Vec<Option<String>> = rows
+        .iter()
+        .map(|r| r.get::<_, Option<RawBytes>>(0).map(|b| hex(&b.0)))
+        .collect();
+    let want = [
+        Some("0000000000000000"),
+        Some("000200000000000100011388"),
+        Some("0003000140000003000109291a7c"),
+        Some("0001fffe00000008007b"),
+        Some("00010001000000000001"),
+        None,
+    ];
+    assert_eq!(got, want.map(|w| w.map(str::to_string)), "numeric column");
 
-    // `avg(integer)` -> numeric in PostgreSQL: also refused.
-    let err = fx
-        .client
-        .query("SELECT avg(aval) FROM numagg", &[])
-        .await
-        .expect_err("avg(integer) types as numeric, which this front end cannot encode");
-    assert_numeric_refused(&err, "avg(integer)");
+    // 1 + ... + 6 = 21.
+    let sum = numeric_result(&fx, "SELECT sum(aid) FROM numagg").await;
+    assert_eq!(hex(&sum), "00010000000000000015", "sum(bigint)");
+    // avg(10..60) = 35. PostgreSQL sends 00010000000000100023: display scale 16
+    // (35.0000000000000000). The engine computes avg in floating point and shows
+    // it as 35 (t_a64dd303), so the display scale (bytes 6..8) is not compared;
+    // the value is.
+    let avg = numeric_result(&fx, "SELECT avg(aval) FROM numagg").await;
+    let pg = "00010000000000100023";
+    assert_eq!(
+        (hex(&avg[..6]), hex(&avg[8..])),
+        (pg[..12].to_string(), pg[16..].to_string()),
+        "avg(integer): {}",
+        hex(&avg)
+    );
 }
 
-/// Assert the client surfaced the front end's fail-loud refusal: a server-side
-/// `ErrorResponse` with SQLSTATE `0A000` whose message names `numeric`.
-fn assert_numeric_refused(err: &tokio_postgres::Error, what: &str) {
+/// The one value of a one-column, one-row query whose column is `numeric`.
+async fn numeric_result(fx: &Fixture, sql: &str) -> Vec<u8> {
+    let row = fx
+        .client
+        .query_one(sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert_eq!(row.columns()[0].type_(), &Type::NUMERIC, "{sql}");
+    row.get::<_, RawBytes>(0).0
+}
+
+/// t_3af9adf9 — a `timestamp` parameter in text format may be ISO 8601: a `T`
+/// separator and a zone. PostgreSQL reads the wall clock and ignores the zone
+/// for `timestamp` (checked on PostgreSQL 16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_iso_8601_timestamp_parameter_is_accepted() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE stamps (id bigint, at timestamp)")
+        .await
+        .expect("a PK-less CREATE TABLE executes");
+    let insert = fx
+        .client
+        .prepare_typed(
+            "INSERT INTO stamps (id, at) VALUES ($1, $2)",
+            &[Type::INT8, Type::TIMESTAMP],
+        )
+        .await
+        .expect("the INSERT prepares");
+    let cases = [
+        ("2024-02-29T01:02:03.500Z", "2024-02-29 01:02:03.5"),
+        ("2026-12-11 10:00:00+00", "2026-12-11 10:00:00"),
+        ("2026-12-11T10:00:00+05:30", "2026-12-11 10:00:00"),
+        ("2026-12-11T10:00:00", "2026-12-11 10:00:00"),
+    ];
+    for (id, (text, _)) in cases.iter().enumerate() {
+        fx.client
+            .execute(&insert, &[&(id as i64), &TextParam(text)])
+            .await
+            .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    }
+    let shown: Vec<String> = fx
+        .client
+        .simple_query("SELECT at FROM stamps ORDER BY id")
+        .await
+        .expect("the rows read back")
+        .into_iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, cases.map(|(_, s)| s));
+}
+
+/// t_f0ec1444 — `pg_sleep(seconds)` sleeps, then returns `void` (OID 2278): a
+/// non-NULL value whose text and binary forms are both empty. It is strict, so
+/// `pg_sleep(NULL)` is NULL; a negative or NaN duration returns at once
+/// (checked on PostgreSQL 16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pg_sleep_sleeps_and_returns_void() {
+    let fx = start().await;
+    let began = std::time::Instant::now();
+    let row = fx
+        .client
+        .query_one("SELECT pg_sleep(0.2)", &[])
+        .await
+        .expect("pg_sleep runs");
+    assert!(
+        began.elapsed() >= Duration::from_millis(200),
+        "pg_sleep(0.2) returned after {:?}",
+        began.elapsed()
+    );
+    assert_eq!(row.columns()[0].name(), "pg_sleep");
+    assert_eq!(row.columns()[0].type_().oid(), 2278, "void");
+    let value = row.get::<_, Option<RawBytes>>(0).expect("void is not NULL");
+    assert!(value.0.is_empty(), "void has no bytes: {:?}", value.0);
+
+    let shown: Vec<Option<String>> = fx
+        .client
+        .simple_query("SELECT pg_sleep(-1), pg_sleep('NaN'), pg_sleep(NULL)")
+        .await
+        .expect("pg_sleep runs in text")
+        .into_iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => {
+                Some((0..3).map(|i| r.get(i).map(str::to_string)).collect())
+            }
+            _ => None,
+        })
+        .expect("one row");
+    assert_eq!(shown, [Some(String::new()), Some(String::new()), None]);
+}
+
+/// The text of each column of the first row a simple query returns.
+async fn first_row_text(fx: &Fixture, sql: &str) -> Vec<Option<String>> {
+    fx.client
+        .simple_query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        .into_iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => {
+                Some((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{sql}: no row"))
+}
+
+/// t_522dfd58 — `date` and `time` values arrive as TEXT (an untyped literal, a
+/// COPY cell) and compare with an untyped literal, as PostgreSQL reads them. The
+/// smoke's COPY into a table with a date column failed with `no text form is
+/// implemented for column type Date`, leaving the table empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn date_and_time_text_round_trips_through_insert_copy_and_where() {
+    use futures::SinkExt;
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE days (id bigint, d date, t time, ts timestamp)")
+        .await
+        .expect("a PK-less CREATE TABLE executes");
+    fx.client
+        .batch_execute(
+            "INSERT INTO days (id, d, t, ts) VALUES \
+             (1, '2024-02-29', '10:30:00.25', '2024-02-29 01:02:03')",
+        )
+        .await
+        .expect("an untyped date/time literal is stored");
+    let sink = fx
+        .client
+        .copy_in("COPY days (id, d, t, ts) FROM STDIN")
+        .await
+        .expect("COPY starts");
+    let mut sink = Box::pin(sink);
+    sink.send(bytes::Bytes::from_static(
+        b"2\t2025-07-15\t23:59:59\t2025-07-15 12:00:00\n",
+    ))
+    .await
+    .expect("COPY payload is sent");
+    let copied = sink
+        .as_mut()
+        .finish()
+        .await
+        .expect("COPY of date/time text lands");
+    assert_eq!(copied, 1);
+
+    assert_eq!(
+        first_row_text(&fx, "SELECT d, t, ts FROM days WHERE id = 1").await,
+        [
+            Some("2024-02-29".to_string()),
+            Some("10:30:00.25".to_string()),
+            Some("2024-02-29 01:02:03".to_string()),
+        ]
+    );
+    assert_eq!(
+        first_row_text(
+            &fx,
+            "SELECT count(*) FROM days WHERE d >= '2025-07-10' AND d <= '2025-07-20'"
+        )
+        .await,
+        [Some("1".to_string())]
+    );
+}
+
+/// The SQLSTATE, message, detail and constraint of a statement that must fail.
+fn db_error<T: std::fmt::Debug>(
+    what: &str,
+    result: Result<T, tokio_postgres::Error>,
+) -> [Option<String>; 4] {
+    let err = result.expect_err(what);
     let db = err
         .as_db_error()
-        .unwrap_or_else(|| panic!("{what}: expected a server ErrorResponse, got {err:?}"));
+        .unwrap_or_else(|| panic!("{what}: not a server error: {err:?}"));
+    [
+        Some(db.code().code().to_string()),
+        Some(db.message().to_string()),
+        db.detail().map(str::to_string),
+        db.constraint().map(str::to_string),
+    ]
+}
+
+/// The `[code, message, detail, constraint]` PostgreSQL 17 sends for a duplicate key.
+fn unique_violation(table: &str, key: &str) -> [Option<String>; 4] {
+    [
+        Some("23505".to_string()),
+        Some(format!(
+            "duplicate key value violates unique constraint \"{table}_pkey\""
+        )),
+        Some(format!("Key {key} already exists.")),
+        Some(format!("{table}_pkey")),
+    ]
+}
+
+/// t_ffc81e6e — an INSERT whose primary key already exists raises 23505 and
+/// leaves the row as it was. A plain INSERT used to overwrite it, which loses
+/// data for any client that relies on first-writer-wins. Expected errors and
+/// rows are PostgreSQL 17's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inserting_an_existing_primary_key_is_a_unique_violation() {
+    use futures::SinkExt;
+    let fx = start().await;
+    for sql in [
+        "CREATE TABLE cov_kv (k text PRIMARY KEY, v integer DEFAULT 0, note text)",
+        "INSERT INTO cov_kv (k, v) VALUES ('a', 1)",
+        "CREATE TABLE ck2 (a integer, b integer, v integer, PRIMARY KEY (a, b))",
+        "INSERT INTO ck2 (a, b, v) VALUES (1, 1, 1), (1, 2, 2)",
+        "CREATE TABLE nokey (x integer)",
+    ] {
+        fx.client
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let v_of = |k: &'static str| {
+        let sql = format!("SELECT count(*), max(v) FROM cov_kv WHERE k = '{k}'");
+        let fx = &fx;
+        async move { first_row_text(fx, &sql).await }
+    };
+    let row = |n: &str, v: Option<&str>| vec![Some(n.to_string()), v.map(str::to_string)];
+
+    let dup = fx
+        .client
+        .batch_execute("INSERT INTO cov_kv (k, v) VALUES ('a', 9)")
+        .await;
     assert_eq!(
-        db.code(),
-        &tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED,
-        "{what}: the refusal must be 0A000 (feature_not_supported), not {:?}: {err}",
-        db.code()
+        db_error("a second 'a'", dup),
+        unique_violation("cov_kv", "(k)=(a)")
     );
+    assert_eq!(v_of("a").await, row("1", Some("1")), "the first row stands");
+
+    // A statement is all or nothing: the fresh 'c' is not written either.
+    let mixed = fx
+        .client
+        .batch_execute("INSERT INTO cov_kv (k, v) VALUES ('c', 3), ('a', 5)")
+        .await;
+    assert_eq!(
+        db_error("'c' then 'a'", mixed),
+        unique_violation("cov_kv", "(k)=(a)")
+    );
+    assert_eq!(v_of("c").await, row("0", None));
+    assert_eq!(v_of("a").await, row("1", Some("1")));
+
+    // A key repeated inside one statement conflicts with itself.
+    let twice = fx
+        .client
+        .batch_execute("INSERT INTO cov_kv (k, v) VALUES ('b', 1), ('b', 2)")
+        .await;
+    assert_eq!(
+        db_error("'b' twice", twice),
+        unique_violation("cov_kv", "(k)=(b)")
+    );
+    assert_eq!(v_of("b").await, row("0", None));
+
+    // A composite key names every column.
+    let composite = fx
+        .client
+        .batch_execute("INSERT INTO ck2 (a, b, v) VALUES (1, 2, 9)")
+        .await;
+    assert_eq!(
+        db_error("(1, 2) again", composite),
+        unique_violation("ck2", "(a, b)=(1, 2)")
+    );
+    assert_eq!(
+        first_row_text(&fx, "SELECT v FROM ck2 WHERE a = 1 AND b = 2").await,
+        [Some("2".to_string())]
+    );
+
+    // COPY is an INSERT too.
+    let sink = fx
+        .client
+        .copy_in("COPY cov_kv (k, v) FROM STDIN")
+        .await
+        .expect("COPY starts");
+    let mut sink = Box::pin(sink);
+    sink.send(bytes::Bytes::from_static(b"a\t7\n"))
+        .await
+        .expect("COPY payload is sent");
+    let copied = sink.as_mut().finish().await;
+    assert_eq!(
+        db_error("COPY of 'a'", copied),
+        unique_violation("cov_kv", "(k)=(a)")
+    );
+    assert_eq!(v_of("a").await, row("1", Some("1")));
+
+    // Not a conflict: ON CONFLICT takes the row, a deleted key is free again, and
+    // a table with no primary key keeps duplicates.
+    for sql in [
+        "INSERT INTO cov_kv (k, v) VALUES ('a', 100) ON CONFLICT (k) DO NOTHING",
+        "INSERT INTO cov_kv (k, v) VALUES ('d', 4)",
+        "DELETE FROM cov_kv WHERE k = 'd'",
+        "INSERT INTO cov_kv (k, v) VALUES ('d', 5)",
+        "INSERT INTO nokey (x) VALUES (1), (1)",
+        "INSERT INTO nokey (x) VALUES (1)",
+    ] {
+        fx.client
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert_eq!(v_of("a").await, row("1", Some("1")));
+    assert_eq!(v_of("d").await, row("1", Some("5")));
+    assert_eq!(
+        first_row_text(&fx, "SELECT count(*) FROM nokey").await,
+        [Some("3".to_string())]
+    );
+}
+
+/// t_f18876d4 — a `numeric` column compares with an integer, bigint, float or
+/// another numeric BY VALUE.
+///
+/// PostgreSQL has one numeric comparison domain, so `WHERE n = 1` matches a row
+/// whose `numeric` holds `1`, and `WHERE n > 2` excludes `1.99`. Ferrosa's
+/// `Value::sql_cmp` had no `Numeric`/`Int` or `Numeric`/`Float` arm, so both were
+/// UNKNOWN, the predicate was false, and the query returned NO ROWS — a silent
+/// wrong answer rather than an error.
+///
+/// RED as written: every `assert_eq!(rows, …)` below holds only once the two arms
+/// exist. It fails on the VALUES the caller reads back, at the wire, not on a
+/// missing symbol.
+#[tokio::test]
+async fn a_numeric_column_compares_with_an_integer_by_value() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE nn (id int PRIMARY KEY, n numeric)")
+        .await
+        .expect("CREATE TABLE nn executes");
+    fx.client
+        .batch_execute("INSERT INTO nn (id, n) VALUES (1, 1.00), (2, 1.99), (3, 2.00), (4, 500.25)")
+        .await
+        .expect("seed nn");
+
+    let ids = |rows: Vec<tokio_postgres::Row>| -> Vec<i32> {
+        let mut v: Vec<i32> = rows.iter().map(|r| r.get::<_, i32>(0)).collect();
+        v.sort_unstable();
+        v
+    };
+
+    // Equality against an integer literal.
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n = 1", &[])
+        .await
+        .expect("n = 1");
+    assert_eq!(ids(rows), vec![1], "numeric 1.00 equals the integer 1");
+
+    // Ordering against an integer literal.
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n > 2", &[])
+        .await
+        .expect("n > 2");
+    // 2.00 is NOT greater than 2: a numeric with the same value compares Equal,
+    // so only 500.25 matches. (This expectation was wrong on the first write, and
+    // the code was right.)
+    assert_eq!(ids(rows), vec![4], "only 500.25 exceeds 2");
+
+    // Ordering against a float literal: 1.99 < 2.0, and the float must not be
+    // rounded into equality with it.
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n < 2.0", &[])
+        .await
+        .expect("n < 2.0");
+    assert_eq!(ids(rows), vec![1, 2]);
+
+    // Against a negative float, and against a bigint beyond f64's exact range.
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n > -0.5", &[])
+        .await
+        .expect("n > -0.5");
+    assert_eq!(ids(rows), vec![1, 2, 3, 4]);
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n < 9007199254740993", &[])
+        .await
+        .expect("n < 2^53+1");
+    assert_eq!(
+        ids(rows),
+        vec![1, 2, 3, 4],
+        "a bigint beyond 2^53 must not be rounded down into the rows' range"
+    );
+
+    // A numeric compared with a numeric still works, and the column's own
+    // declared scale does not change the comparison.
+    let rows = fx
+        .client
+        .query("SELECT id FROM nn WHERE n = 2.00", &[])
+        .await
+        .expect("n = 2.00");
+    assert_eq!(ids(rows), vec![3]);
+}
+
+/// t_176d4426 — a scalar subquery's output column is named after the inner
+/// select's column, not `?column?`.
+///
+/// PostgreSQL names `(SELECT max(amount) FROM ro ...)` as `max`, because the
+/// subquery's output column already has that name and an unaliased expression
+/// inherits it. Ferrosa named it `?column?`, so a driver reading the record by key
+/// — which is how psql and every typed client display it — saw the wrong name.
+///
+/// RED as written: the `columns[0].name` assertion fails, and it fails on the value
+/// the caller reads back, not on a symbol this change adds.
+#[tokio::test]
+async fn a_scalar_subquery_is_named_after_the_inner_column() {
+    let fx = start().await;
+    fx.client
+        .batch_execute(
+            "CREATE TABLE ro (id integer PRIMARY KEY, customer_id integer, amount numeric)",
+        )
+        .await
+        .expect("CREATE TABLE ro");
+    fx.client
+        .batch_execute("INSERT INTO ro (id, customer_id, amount) VALUES (13, 3, 42.00)")
+        .await
+        .expect("seed ro");
+
+    let rows = fx
+        .client
+        .query(
+            "SELECT (SELECT max(amount) FROM ro o WHERE o.customer_id = 3)",
+            &[],
+        )
+        .await
+        .expect("scalar subquery");
+    let columns = rows[0].columns();
+    assert_eq!(
+        columns[0].name(),
+        "max",
+        "an unaliased scalar subquery inherits the inner select's column name"
+    );
+
+    // The value is still the aggregate's. Read through `CAST(... AS text)` so the
+    // assertion is about the number, not about tokio-postgres' numeric decoder.
+    let rows = fx
+        .client
+        .query(
+            "SELECT CAST((SELECT max(amount) FROM ro o WHERE o.customer_id = 3) AS text)",
+            &[],
+        )
+        .await
+        .expect("scalar subquery as text");
+    assert_eq!(
+        rows[0].get::<_, Option<String>>(0).as_deref(),
+        Some("42"),
+        "max(amount) is 42.00"
+    );
+
+    // An explicit alias still wins.
+    let rows = fx
+        .client
+        .query(
+            "SELECT (SELECT max(amount) FROM ro o WHERE o.customer_id = 3) AS peak",
+            &[],
+        )
+        .await
+        .expect("aliased scalar subquery");
+    assert_eq!(rows[0].columns()[0].name(), "peak");
+}
+
+/// t_32ad6b5f — `char(n)` is blank-padded to n on read, and on write.
+///
+/// PostgreSQL stores and returns `character(n)` blank-padded to n: `'ab'` in a
+/// `char(4)` column reads back `'ab  '`. Ferrosa stored `char(n)` as `varchar(n)`
+/// and dropped `n` entirely at DDL, so the column was indistinguishable from
+/// `text` and `'ab'` read back `'ab'`.
+///
+/// This is option B: the declared width is recorded, and padding is applied on
+/// BOTH write and read, so a stored value and a returned value agree — `'ab'` and
+/// `'ab  '` therefore compare and index the same way, which is the whole point of a
+/// fixed-width type.
+///
+/// RED as written: the read-back is `ab`, not `ab  `.
+#[tokio::test]
+async fn a_char_column_is_blank_padded_to_its_declared_width() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE rch (id int PRIMARY KEY, c char(4))")
+        .await
+        .expect("CREATE TABLE rch");
+    fx.client
+        .batch_execute("INSERT INTO rch (id, c) VALUES (1, 'ab')")
+        .await
+        .expect("insert short value");
+
+    let rows = fx
+        .client
+        .query("SELECT c FROM rch WHERE id = 1", &[])
+        .await
+        .expect("read back");
+    assert_eq!(
+        rows[0].get::<_, Option<String>>(0).as_deref(),
+        Some("ab  "),
+        "char(4) blank-pads a short value to its declared width"
+    );
+
+    // A value that already fills the width is unchanged, and an over-long value is
+    // an error in PostgreSQL rather than a silent truncation.
+    fx.client
+        .batch_execute("INSERT INTO rch (id, c) VALUES (2, 'abcd')")
+        .await
+        .expect("insert exact-width value");
+    let rows = fx
+        .client
+        .query("SELECT c FROM rch WHERE id = 2", &[])
+        .await
+        .expect("read back exact");
+    assert_eq!(rows[0].get::<_, Option<String>>(0).as_deref(), Some("abcd"));
+
+    let too_long = fx
+        .client
+        .batch_execute("INSERT INTO rch (id, c) VALUES (3, 'abcde')")
+        .await;
     assert!(
-        db.message().contains("numeric"),
-        "{what}: the refusal must name the type it cannot encode: {}",
-        db.message()
+        too_long.is_err(),
+        "a value longer than char(n) is refused, not silently truncated"
+    );
+
+    // Equality is judged on the padded value: 'ab' matches the stored 'ab  '.
+    let rows = fx
+        .client
+        .query("SELECT id FROM rch WHERE c = 'ab'", &[])
+        .await
+        .expect("compare short literal");
+    assert_eq!(
+        rows.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(),
+        vec![1],
+        "comparing against the unpadded literal still finds the padded row"
     );
 }

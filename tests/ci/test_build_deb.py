@@ -22,6 +22,23 @@ SCRIPT = REPO_ROOT / ".github" / "scripts" / "build-deb.sh"
 GLIBC_ELF = shutil.which("true")
 
 
+def deb_tooling_available():
+    """Whether this host can build and inspect a .deb at all.
+
+    The script shells out to `dpkg-deb --build --root-owner-group`, and the tests
+    read the result back with `dpkg-deb -f` and `-c`. Those are Debian tooling: a
+    macOS host has neither, and the script's own output is "dpkg-deb: command not
+    found" rather than a verdict about the packaging logic.
+
+    Probed, not assumed, following `scripts/lean_gap_report.scope_available`: the
+    tests above stay meaningful on the Linux runner CI uses, and this host skips
+    them with a reason rather than reporting a red that says nothing about the
+    code. `objdump` is required too -- the script reads the GLIBC_ requirement
+    from the binaries with it.
+    """
+    return all(shutil.which(tool) for tool in ("dpkg-deb", "objdump"))
+
+
 def glibc_requirement(path):
     out = subprocess.run(["objdump", "-T", path], capture_output=True, text=True, check=True).stdout
     versions = set(re.findall(r"GLIBC_(\d+\.\d+)", out))
@@ -45,6 +62,11 @@ def field(deb, name):
     return subprocess.run(["dpkg-deb", "-f", str(deb), name], capture_output=True, text=True, check=True).stdout.strip()
 
 
+@unittest.skipUnless(
+    deb_tooling_available(),
+    "needs dpkg-deb and objdump; this host builds no .deb, so the packaging logic "
+    "is untested here rather than broken",
+)
 class BuildDeb(unittest.TestCase):
     def test_the_deb_depends_on_the_glibc_its_binary_needs(self):
         proc, deb = build("99.0")

@@ -3355,6 +3355,7 @@ fn bootstrap_streaming_produces_mutations_for_remote_nodes() {
                 position: 0,
                 clustering_order: ferrosa_schema::ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
             "val".into() => ferrosa_schema::ColumnMetadata {
                 name: "val".into(),
@@ -3363,6 +3364,7 @@ fn bootstrap_streaming_produces_mutations_for_remote_nodes() {
                 position: 0,
                 clustering_order: ferrosa_schema::ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         },
         partition_key: vec!["pk".into()],
@@ -3554,6 +3556,7 @@ fn schema_snapshot_includes_user_tables_for_bootstrap() {
                     position: 0,
                     clustering_order: ferrosa_schema::ClusteringOrder::None,
                     mask: None,
+                    char_width: None,
                 },
             },
             partition_key: vec!["pk".into()],
@@ -5199,6 +5202,7 @@ fn switchover_kv_table(with_extra: bool) -> ferrosa_schema::metadata::table::Tab
         column_type: "text".to_string(),
         clustering_order: ClusteringOrder::None,
         mask: None,
+        char_width: None,
     };
     let mut columns = indexmap::IndexMap::new();
     columns.insert("k".to_string(), column("k", ColumnKind::PartitionKey));
@@ -6782,6 +6786,7 @@ fn install_jsonb_table(schema: &Schema) {
         column_type: ty.to_string(),
         clustering_order: ClusteringOrder::None,
         mask: None,
+        char_width: None,
     };
     let mut columns = indexmap::IndexMap::new();
     columns.insert(

@@ -1,13 +1,13 @@
 ---
 crate: ferrosa-sstable
 status: implemented
-last_updated: 2026-12-14
+last_updated: 2026-12-15
 executive_summary: >
   The Cassandra-compatible BTI (Big Trie-Indexed) SSTable reader and writer —
   the engine's on-disk data layer. Reads and writes the 8-component BTI format
   over synchronous, backing-store-agnostic ReadAt/WriteAt positional I/O traits,
   with trie-indexed partition/row indexes, delta-encoded rows, LZ4/Zstd
-  compression, a Cassandra-compatible bloom filter, and source checksums
+  compression (plus Cassandra Snappy/Deflate in BTI files), a Cassandra-compatible bloom filter, and source checksums
   (Digest.crc32 for every table, CRC.db for uncompressed tables, T-011). BTI
   only; legacy Big-format reading, range tombstones, and complex columns are
   out of scope.
@@ -42,7 +42,8 @@ async/S3 wrapper (`S3ReadAt`) deliberately lives one layer up in
 | Legacy Big format (`*-big-*`) read | **Out of scope** (deferred, ADR-004) |
 | Range tombstone markers | **Deferred** — writer does not emit, reader skips |
 | Complex columns (collections/UDT/tuple/frozen) | **Deferred** in Data.db codec |
-| Compression | None / LZ4 / Zstd (Snappy/Deflate not supported) |
+| Compression | None / LZ4 / Zstd / Snappy / Deflate, read and written. `fnf` frames carry only LZ4 / Zstd and refuse the other two. Cassandra compaction output's trailing empty chunk is accepted and never read |
+| Point lookup of a Cassandra partition with a `Rows.db` row index | Implemented (t_de515fd2) — Rows.db entries are decoded in ferrosa's fixed-width layout or Cassandra's vint `TrieIndexEntry`, chosen per SSTable from StatsMetadata (`row_index_format`). Clustering seeks in a Cassandra file scan from the partition start; its separator trie is not walked |
 | Source checksums (Digest.crc32, CRC.db) | Implemented (T-011) — writer always computes, reader verification is opt-in via `load_digest`/`load_crc_table` |
 
 ## Module map
@@ -470,6 +471,16 @@ skipped when busy), the victims' bits are cleared (`SeqCst`), then
 `munlock` runs and the reservation is released in part. On a drain timeout
 (`FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS`, default 1000) the bits are
 set again and nothing is unlocked. The lock is then tried once more.
+
+Refusal causes and lock-ahead (t_bdad08a4): `ResidentPages` also keeps an
+`ever_locked` and a `refused` bit per page, a per-mapping `lock_failed` code and
+an `any_locked` flag that `ReadAt::opened` clears once the reader has finished
+opening the component. `MappedIndex::admit` names the cause of a read's first
+refusal (`refusal_cause`, loads only, refusal path only) and counts it in
+`ferrosa_sstable_index_mapped_refusals_total{cause}`. `ReadAt::lock_ahead`
+(a mapped `FileReadAt` only) reserves the whole mapping's missing pages from
+free budget, never evicting, and locks them with access bits clear;
+`SSTableReader::lock_index_ahead` applies it to `Partitions.db` and `Rows.db`.
 
 ## Point-read ownership
 

@@ -448,6 +448,23 @@ build; the codec's own cost is its delta against `none`.
   `ddl_path` apply, and all three delegate to
   `StorageEngine::register_index_in_engine` — the resolver the restart reload
   uses — so the wiring cannot drift between the paths again.
+- **A scan's inactivity budget measures service time, not queue wait**
+  (`t_4b7d9c72`). `next_fragment_bounded` wraps `stream.next()`, and for a LOCAL
+  engine stream that future spans the scheduler's admission queue: the producer
+  produces only once `spawn_resumable_range_scan` is admitted. Without a record
+  of admission, a scan legitimately queued behind a slower scan burns the same
+  budget as a scan whose walk is wedged, and the merge reports "produced no
+  fragment within 30000ms" — the load-dependent CI red at exactly 30.2-30.6 s.
+  The producer therefore records its admissions (`ScanAdmission`: admitted runs,
+  slot time, queue time) and the local stream carries that record to the merge.
+  When the budget expires with the producer holding a slot for under half of it,
+  the error names SCHEDULER STARVATION and is retryable (`Overloaded`); a
+  producer that held its slot and produced nothing keeps the fail-loud
+  unproductive report. The budget is not widened in either case: the detector is
+  re-aimed at the condition it can actually distinguish. Regression:
+  `coordinator::range_read_stream::tests::a_source_starved_before_it_was_polled_is_not_reported_as_wedged`
+  (negative control: disabling the admission probe restores the unproductive
+  message).
 - **A DDL proposal is bounded, and an unconfirmed one fails loud and
   retryable.** `ddl_path::execute_via_raft` awaits `raft.client_write` under the
   same 5 s `DDL_AGREEMENT_TIMEOUT` every other wait on that path uses. openraft
@@ -1658,3 +1675,12 @@ by maximum score per doc key, sorts score descending with a doc-key tie-break,
 and applies the global LIMIT. Peers that do not advertise the capability fail
 cleanly instead of receiving an unknown message type. The legacy key-only
 `fulltext_search` API and streaming path remain available.
+
+## The bulk-streaming kill switches (t_73e930d3)
+
+`bulk_streaming` owns the `FERROSA_BULK_STREAMING_*` grammar
+(`bulk_streaming_enabled`, `RANGE_READ_ENV`, `FULLTEXT_ENV`,
+`range_reads_from_env`). `WritePath::streaming_range_reads()` says whether this
+node serves range scans through the streaming path; with
+`FERROSA_BULK_STREAMING_RANGE_READ=0` every `range_read_*stream*` entry point,
+projected and unprojected, refuses rather than return a partial scan.

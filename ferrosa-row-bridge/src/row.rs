@@ -227,6 +227,30 @@ where
     Ok(key.key.into_bytes())
 }
 
+/// The storage-to-table column mapping for rows of a projected scan.
+///
+/// A projected scan (`range_iter_projected*`, `range_read_projected_stream_*`)
+/// returns every cell of a row so visibility is decided on the whole row, but
+/// only the cells whose ordinal is in `wanted` carry their value; the others
+/// hold an elided (empty) value. Decoding those as data would present an
+/// empty value, or fail on a fixed-width type. This mapping keeps only the
+/// `wanted` ordinals; every other ordinal maps past the end of the table's
+/// columns, which every decoder here skips.
+pub fn projected_storage_to_table(storage_to_table: &[usize], wanted: &[u16]) -> Vec<usize> {
+    storage_to_table
+        .iter()
+        .enumerate()
+        .map(|(storage_idx, &table_idx)| {
+            let wanted_here = u16::try_from(storage_idx).is_ok_and(|idx| wanted.contains(&idx));
+            if wanted_here {
+                table_idx
+            } else {
+                usize::MAX
+            }
+        })
+        .collect()
+}
+
 fn read_now_secs() -> i32 {
     i32::try_from(
         SystemTime::now()
@@ -1128,6 +1152,40 @@ mod tests {
             static_row: None,
             rows: vec![Arc::new(row)],
         }
+    }
+
+    /// A projected scan's unwanted cells carry an elided (empty) value. With
+    /// the full mapping an elided int fails the read; the projected mapping
+    /// skips it and still decodes the wanted column.
+    #[test]
+    fn the_projected_mapping_skips_value_elided_cells() {
+        let mut elided = CellValue::live(encode_value(&CqlValue::Int(7)), 1000);
+        elided.elide_value();
+        let wanted = CellValue::live(encode_value(&CqlValue::Int(9)), 1000);
+        let partition = single_row_partition(vec![(0, wanted), (1, elided)]);
+        let names: Vec<String> = ["k", "a", "b"].map(String::from).to_vec();
+        let types = [CqlType::Int, CqlType::Int, CqlType::Int];
+        let full = [1, 2];
+        assert!(
+            partition_to_rows_with_storage_mapping(&partition, &names, &types, &[0], &[], &full)
+                .is_err(),
+            "an elided int is not data"
+        );
+        let projected = projected_storage_to_table(&full, &[0]);
+        assert_eq!(projected, vec![1, usize::MAX]);
+        let rows = partition_to_rows_with_storage_mapping(
+            &partition,
+            &names,
+            &types,
+            &[0],
+            &[],
+            &projected,
+        )
+        .expect("projected decode");
+        assert_eq!(
+            rows,
+            vec![vec![Some(CqlValue::Int(1)), Some(CqlValue::Int(9)), None]]
+        );
     }
 
     #[test]

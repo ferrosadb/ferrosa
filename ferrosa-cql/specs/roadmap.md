@@ -24,6 +24,10 @@ real backlog is structural and security-shaped.
   bytes (large payloads boxed), `SchemaError` 104 → 56, `RowDecodeError`
   104 → 8; wire codes/messages pinned by `tests/error_wire_golden.rs`, sizes
   by `*_is_small` tests and the workspace `large-error-threshold`.
+- **v5 Snappy refused at STARTUP (2026-12-14, t_205f7e06, CQL-36).** v5
+  segments define LZ4 only; a v5 STARTUP asking for Snappy now gets the
+  reference's protocol error instead of READY followed by corrupt segments.
+  v4 Snappy is unchanged and pinned at the wire.
 - **Boxed-newtype errors (2026-12-12, t_6e068600).** `CqlError`,
   `SchemaError`, `ClusterError`, `ferrosa_common::Error` and `NetError` are
   each `struct E(Box<EKind>)`: 8 bytes, with `Result<(), E>` 8 bytes and

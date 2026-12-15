@@ -51,6 +51,7 @@ fn col(name: &str, kind: ColumnKind, ty: &str) -> ColumnMetadata {
             ClusteringOrder::None
         },
         mask: None,
+        char_width: None,
     }
 }
 

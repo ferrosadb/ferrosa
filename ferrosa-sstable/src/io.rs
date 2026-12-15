@@ -120,6 +120,18 @@ pub trait ReadAt {
     /// Returns the total length of the underlying data.
     fn len(&self) -> Result<u64>;
 
+    /// The reader that owns this component has finished opening it. A demand-paged index
+    /// mapping forgets that the opener's own reads locked pages, so a refused inline read of a
+    /// generation no read has used yet is named `cold_mapping`. A no-op for every other reader.
+    fn opened(&self) {}
+
+    /// Lock every page of a demand-paged index mapping before any read reaches it, from free
+    /// index budget only (see [`crate::index_residency::LockAhead`]). `None` for every other
+    /// reader. Blocking: may fault pages in; never call inside a read scope.
+    fn lock_ahead(&self) -> Option<crate::index_residency::LockAhead> {
+        None
+    }
+
     /// Returns true if the underlying data is empty.
     fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
@@ -174,6 +186,12 @@ impl<T: ReadAt + ?Sized> ReadAt for &T {
     }
     fn validate_range(&self, offset: u64, len: usize) -> Result<()> {
         (**self).validate_range(offset, len)
+    }
+    fn opened(&self) {
+        (**self).opened();
+    }
+    fn lock_ahead(&self) -> Option<crate::index_residency::LockAhead> {
+        (**self).lock_ahead()
     }
 }
 
@@ -958,6 +976,19 @@ impl ReadAt for FileReadAt {
             return reader.read_at_sparse(buf, offset);
         }
         self.read_at(buf, offset)
+    }
+
+    fn opened(&self) {
+        if let FileReadAtInner::Mmap { mapped, .. } = &self.inner {
+            mapped.resident.opened();
+        }
+    }
+
+    fn lock_ahead(&self) -> Option<crate::index_residency::LockAhead> {
+        match &self.inner {
+            FileReadAtInner::Mmap { mapped, .. } => Some(mapped.lock_ahead()),
+            _ => None,
+        }
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {

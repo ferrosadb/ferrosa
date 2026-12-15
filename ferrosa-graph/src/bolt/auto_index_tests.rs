@@ -404,6 +404,7 @@ async fn bolt_first_access_after_adding_a_scalar_column_creates_its_index() {
                     column_type: "bigint".into(),
                     clustering_order: ferrosa_schema::ClusteringOrder::None,
                     mask: None,
+                    char_width: None,
                 }],
                 drop_columns: vec![],
                 extensions: None,

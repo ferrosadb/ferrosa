@@ -71,6 +71,17 @@ struct CopyPlan {
     format_code: u8,
 }
 
+/// Which protocol opened the COPY, which decides how the exchange ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    /// A simple `Query`: the reply ends with `ReadyForQuery`.
+    Simple,
+    /// `Execute` of a prepared COPY: the reply ends at `CommandComplete` (or the error), and the
+    /// client's `Sync` brings `ReadyForQuery`. After an error the session skips to that `Sync`, as
+    /// for any failed extended-protocol message.
+    Extended,
+}
+
 /// Run the whole exchange: plan, acknowledge, consume, insert, report.
 ///
 /// # Errors
@@ -84,6 +95,66 @@ pub(crate) async fn drive<St>(
     ctx: &QueryContext,
     session: &mut Session,
     stmt: &CopyFromStdinStmt,
+) -> std::io::Result<()>
+where
+    St: AsyncRead + AsyncWrite + Unpin,
+{
+    run(
+        stream,
+        frames,
+        read_buf,
+        ctx,
+        session,
+        stmt,
+        Protocol::Simple,
+    )
+    .await
+}
+
+/// [`drive`] for a COPY opened by an extended-protocol `Execute` (t_9fa8d05e).
+pub(crate) async fn drive_extended<St>(
+    stream: &mut St,
+    frames: &mut BytesMut,
+    read_buf: &mut [u8],
+    ctx: &QueryContext,
+    session: &mut Session,
+    stmt: &CopyFromStdinStmt,
+) -> std::io::Result<()>
+where
+    St: AsyncRead + AsyncWrite + Unpin,
+{
+    run(
+        stream,
+        frames,
+        read_buf,
+        ctx,
+        session,
+        stmt,
+        Protocol::Extended,
+    )
+    .await
+}
+
+/// End the exchange as its protocol requires: `ReadyForQuery` for a simple Query; for an
+/// extended `Execute`, nothing (the client's `Sync` answers), and after an error the session
+/// skips to that `Sync`.
+fn finish_reply(out: &mut BytesMut, session: &mut Session, protocol: Protocol, failed: bool) {
+    match protocol {
+        Protocol::Simple => BackendMessage::ReadyForQuery(session.txn_status()).encode(out),
+        Protocol::Extended if failed => session.mark_error(),
+        Protocol::Extended => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run<St>(
+    stream: &mut St,
+    frames: &mut BytesMut,
+    read_buf: &mut [u8],
+    ctx: &QueryContext,
+    session: &mut Session,
+    stmt: &CopyFromStdinStmt,
+    protocol: Protocol,
 ) -> std::io::Result<()>
 where
     St: AsyncRead + AsyncWrite + Unpin,
@@ -102,7 +173,7 @@ where
         Ok(plan) => plan,
         Err(refusal) => {
             refusal.encode(&mut out);
-            BackendMessage::ReadyForQuery(session.txn_status()).encode(&mut out);
+            finish_reply(&mut out, session, protocol, true);
             stream.write_all(&out).await?;
             return Ok(());
         }
@@ -182,6 +253,11 @@ where
                 }
                 break;
             }
+            // PostgreSQL ignores Flush and Sync during copy-in: a client library may send them
+            // without noticing that the statement it just sent was a COPY (a driver's `copy_in`
+            // sends `Bind`/`Execute`/`Sync` before the payload).
+            Ok(Some(FrontendMessage::Sync)) => {}
+            Ok(Some(FrontendMessage::Unknown { tag: b'H', .. })) => {}
             Ok(Some(FrontendMessage::CopyFail { message })) => {
                 failure = Some(query::error_response(
                     "57014",
@@ -216,6 +292,7 @@ where
         }
     }
 
+    let mut failed = failure.is_some();
     match failure {
         Some(err) => {
             // Fail loud, never silent. Inside a transaction an error ABORTS the block (PG
@@ -247,12 +324,15 @@ where
                         tag: format!("COPY {inserted}"),
                     }
                     .encode(&mut out),
-                    Err(err) => err.encode(&mut out),
+                    Err(err) => {
+                        err.encode(&mut out);
+                        failed = true;
+                    }
                 }
             }
         }
     }
-    BackendMessage::ReadyForQuery(session.txn_status()).encode(&mut out);
+    finish_reply(&mut out, session, protocol, failed);
     stream.write_all(&out).await?;
     Ok(())
 }

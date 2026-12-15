@@ -40,15 +40,17 @@ Sourced from in-code fail-loud `0A000`/preview gaps, the FMEA
   `min`/`max`⇒the argument type. Both the `RowDescription` OID and the `DataRow` bytes come
   from that one derivation, so they agree by construction. Where the RESULT type is `numeric`
   the engine has no numeric-valued result yet and the wire layer has no binary numeric codec
-  (`pg_types`), so `query::encode_value` now refuses the DECLARED `numeric` column
-  (`0A000`, `feature_not_supported`) rather than emit `int`/`float` bytes under OID 1700 —
-  fail loud beats a silent wrong type. Tests:
+  (`pg_types`), so `query::encode_value` refused the DECLARED `numeric` column
+  (`0A000`, `feature_not_supported`) rather than emit `int`/`float` bytes under OID 1700.
+  Binary numeric results have since landed (t_fc9f020a, `numeric_wire`): the declared
+  `numeric` column is encoded as `numeric_send` whatever the engine value. Tests:
   `pg_ddl_create_table::count_star_is_reported_and_encoded_as_int8`,
   `derived_columns_advertise_the_oid_their_bytes_carry` (sum⇒int8, read `i64`),
-  `numeric_typed_aggregates_fail_loud_instead_of_mislabelling_bytes` (sum(bigint)/avg(int)
-  ⇒ `0A000`); `ferrosa_sql` `plan::tests::derived_aggregate_column_types_match_postgres_on_both_paths`.
+  `numeric_results_are_sent_in_binary_as_postgresql_does` (sum(bigint)/avg(int) and a numeric
+  column, PostgreSQL's bytes); `ferrosa_sql` `plan::tests::derived_aggregate_column_types_match_postgres_on_both_paths`.
   **Residual:** the exact numeric accumulator is FMEA SQL-6 (integer sums still accumulate in
-  `i64`); binary numeric is still roadmap Next.
+  `i64`); binary numeric PARAMETERS are still roadmap Next, and avg's display scale is
+  t_a64dd303.
 - **The `SELECT` read path consults the cluster (FMEA PG-READ-01).** `produce_scan` opened
   `StorageEngine::range_iter` on this node's local `TableStore` and never fanned a scan across
   the ring, so a read was complete only while the keyspace was replicated to every node it

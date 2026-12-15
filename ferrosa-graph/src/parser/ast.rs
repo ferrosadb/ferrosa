@@ -329,6 +329,13 @@ pub enum Statement {
         patterns: Vec<Pattern>,
         return_clause: Option<ReturnClause>,
     },
+    /// `MATCH pattern [WHERE expr] CREATE (a)-[:R {..}]->(b), ...`: one
+    /// relationship per matched row, between nodes the MATCH bound.
+    MatchCreate {
+        pattern: Vec<Pattern>,
+        where_clause: Option<Expr>,
+        create: Vec<Pattern>,
+    },
     /// `MATCH pattern [WHERE expr] SET assignments [RETURN ...]`
     ///
     /// The `RETURN` is optional and projects over the rows the `MATCH` selected

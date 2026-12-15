@@ -24,6 +24,10 @@ exist in the source — the gaps below come from code review, not grep.
   node still uses documented `ferrosa_admin` / `ferrosa_user` credentials and
   must not be exposed to untrusted networks.
 
+- **Report `vector<...>` in `system_schema.columns`** (FMEA SC-T9bc4db01,
+  decision t_ed765f58). Blocked on moving the scylla 0.15 clients
+  (ferrosa-memory, ferrosa-dbaas) to a driver that parses vector metadata.
+
 ## Next
 
 - **Enforce StorageEngine registration after `apply_snapshot`** (FMEA SC-3).

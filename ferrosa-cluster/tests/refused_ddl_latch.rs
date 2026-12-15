@@ -64,6 +64,7 @@ fn column(name: &str, kind: ColumnKind, ty: &str) -> (String, ColumnMetadata) {
             column_type: ty.to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         },
     )
 }

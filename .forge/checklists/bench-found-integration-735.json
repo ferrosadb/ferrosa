@@ -1,0 +1,1158 @@
+{
+  "name": "bench-found-integration-735",
+  "created": "2026-11-21T00:00:00Z",
+  "updated": "2026-12-15T01:04:52.283931Z",
+  "schema_version": 2,
+  "items": [
+    {
+      "id": "f1-flake-pg-upsert-40001",
+      "title": "Flake | pg | t_5d73c2a0 an autocommit upsert surfaces 40001 under load",
+      "status": "completed",
+      "completed_at": "2026-12-14T17:38:55.464010Z",
+      "notes": "332e1fdd8 on fix/bench-found-integration (base 6df9f71f2). Confirmed a correctness bug, not only a flake: the contract is that an autocommit statement never surfaces 40001.\n\nMechanism: the retry budget was a constant 20 attempts. A loss is a commit by another writer on the same key, so refusal probability = ((N-1)/N)^A. Measured on base, 16 clients x 40 statements on ONE key: 170 of 640 refused, all counted exhausted, 5443 retries, 453 recoveries (0.266 measured vs 0.275 predicted). At 4x40 it refused 1 of 160.\n\nFix: budget grows 8 attempts per observed loss from a floor of 20, hard stop 4096. A caller-set cap stays exact (with_max_attempts is test-only and does not grow), so the existing the_attempt_cap_is_honoured test is unchanged.\n\nRed at the wire: sixteen_clients_on_one_hot_key_never_surface_40001 (16x10, one key, asserts every statement succeeds AND every increment lands exactly once). Before: 28 of 160 refused in 15.9s. After: green 3/3 in 8-12s. Negative control: growth disabled -> 25 of 160 refused.\n\nLean: specs/lean4/Ferrosa/Sql/AutocommitRetry.lean, 4 theorems + a ledger (3 met, 1 red for the missing refinement proof). No sorry; propext and Quot.sound only. Corpus 127 -> 128 red, Export.lean expectedAreas 29 -> 30, Outline placed_module_count 86 -> 87, nonDefects 9 -> 10.\n\nGates: ferrosa-postgres lib 517/0/0; pg_update_predicates_cluster 12 passed; red-ledger green; fmt and clippy -D warnings clean; Lean corpus builds; harness ALL PASS 750 cases.",
+      "batch": 1,
+      "verification": [
+        "cargo test -p ferrosa-postgres --test pg_update_predicates_cluster",
+        "run under saturated host load (N parallel lanes) and require a stable verdict"
+      ]
+    },
+    {
+      "id": "f2-flake-cluster-range-scan-30s",
+      "title": "Flake | cluster | t_4b7d9c72 range_scan_multi_replica_paging quorum scan stalls 30 s under CI load",
+      "status": "completed",
+      "completed_at": "2026-12-14T18:18:51.355332Z",
+      "notes": "6ae9c7654. The task's own diagnosis held, and one part of it was wrong.\n\nMECHANISM (confirmed, not the timeout): next_fragment_bounded wraps stream.next(), and for a LOCAL engine stream that future spans the scheduler admission queue, because the producer only produces once spawn_resumable_range_scan is admitted. So the 30s budget measured queue wait too. A scan queued behind a slower scan looked exactly like a wedged walk and was reported as 'a source produced no fragment within 30000ms' -- the exact CI message at 30.24s/30.60s.\n\nWHY WIDENING IS NOT THE FIX: widening only moves the threshold, which makes a starved scan report a wedged walk instead. The subject of the comparison was wrong.\n\nFIX: ScanAdmission (admitted runs, slot micros, queued micros) recorded by the supervisor, carried by the local stream via FragmentCursor to the merge. Budget expiry with slot time under half the budget -> Overloaded 'still queued for scan admission', retryable. Held the slot and produced nothing -> unchanged fail-loud unproductive report. The budget is unchanged in both cases.\n\nRED at the merge seam: a_source_starved_before_it_was_polled_is_not_reported_as_wedged. Before: 'produced no fragment within 150ms'. After: green. Negative control: probe disabled -> message returns and the test fails.\n\nLEAN: specs/lean4/Ferrosa/Sql/ScanStarvation.lean -- starvation and an unproductive walk are disjoint; a never-scheduled producer is always starved; widening only moves the threshold. No sorry; propext and Quot.sound only. Corpus 128 -> 129 red.\n\nGATES: ferrosa-storage + ferrosa-cluster lib 4354/0/0; red-ledger 8 passed; fmt and clippy -D warnings clean; Lean corpus builds; harness ALL PASS 750 cases.\n\nRESIDUAL (recorded as CL-19b): queue-wait share is per producer, not per pool, so a pool saturated by OTHER scans is reported through this producer's record. NOT DONE: the test file's own 30s consumer budgets at range_scan_multi_replica_paging.rs:726/743/1350 are unchanged -- they are the test's own guard and now have a correctly-named error to surface.\n\nAlso NOT the fix, and worth naming: the task proposed 'give the binary its own runner' as option 1. That hides the starvation rather than naming it, and the acceptance criterion 'a future PR touching only ferrosa-cql cannot red this cluster test' is satisfied by the error being attributable, which this delivers.",
+      "batch": 1,
+      "verification": [
+        "cargo test -p ferrosa-cluster --test range_scan_multi_replica_paging"
+      ]
+    },
+    {
+      "id": "f3-flake-ci-hard-timeouts",
+      "title": "Flake | ci | t_3d04d118 hard timeouts calibrated below real runner latency (formation 30 s, PG Jepsen 5 s, stall 30 s)",
+      "status": "completed",
+      "completed_at": "2026-12-14T18:30:39.350794Z",
+      "notes": "a2adcd8b8. Scoped to the readiness loop, deliberately.\n\nWHAT WAS IN SCOPE AND FIXED: scripts/secure-compose-smoke.sh's readiness loop used 'curl -sf', which fails on any non-2xx and prints nothing, discarding the 'waiting_for' the probe already returns. A node still electing (waiting_for=raft_leader) and a node whose consensus runtime died were indistinguishable, and the only reportable outcome was 'did not report ready within Ns'. Now: raft_leader is waited out; any other waiting_for fails on the FIRST poll and prints the node's own words; on expiry the message distinguishes 'was still forming' from a last HTTP status. Budgets unchanged.\n\nRED, both directions: a_forming_node_is_not_reported_as_a_failure and a_broken_node_fails_before_the_budget_is_spent, plus two behavioural tests that extract the loop and run it against a stubbed /readyz. Negative control: all four fail on the previous script.\n\nLEAN: ReadyzVerdict.lean -- the two states demand opposite policies; a fault needs no further poll; the classification is total and disjoint; a bare timeout cannot express either verdict. No sorry. Corpus 129 -> 130.\n\nNOT DONE, and split out rather than absorbed:\n1. The PG Jepsen 5s READ_DEP_WAIT_TIMEOUT against an ~8s fault pause (section B of the task). That is t_1ba6ccc8, a different mechanism in accord, and it needs its own red. Filed, not done here.\n2. The ferrosa-cluster 30s stall assertion (section C) is f2, already fixed in 6ae9c7654 by re-aiming the detector.\n3. The formation deadline itself. It is already a REPORT, not a verdict (t_9c219a2b): the node counts it, logs ERROR, degrades, and keeps waiting -- it does NOT stop formation. Raising it is not needed and would hide the report.\n4. tests/ci has 17 PRE-EXISTING red tests on base (verified by stashing). Filed as t_faa37027. Because of them the directory cannot be a green gate; g1 must name files, not count a directory.\n\nSO: 2 of the task's 3 sections were separate mechanisms, handled as f2 and t_1ba6ccc8. This item closes the one that was actually in the readiness script.",
+      "batch": 1,
+      "verification": [
+        "the affected job's own run: line, executed verbatim"
+      ]
+    },
+    {
+      "id": "r1-replay-cql-lane",
+      "title": "Replay | cql lane | 10 commits (S1 t_25fbffec, t_55203bf0, t_7c6be59d; S2 t_c8e4a581, t_09812803, t_e3ba3c8b, t_05ab006c, t_9bc4db01, t_cdc02e9c, t_fd1c60ec)",
+      "status": "completed",
+      "completed_at": "2026-12-14T19:12:08.913476Z",
+      "notes": "10/10 replayed onto 881c50546.\n\nCONFLICT NOTES:\n- Spec front-matter (fmea last_updated, roadmap sections) conflicted on 8 of 10 commits. All were HEAD-newer; took HEAD each time. A reusable resolver made this mechanical.\n- ferrosa-cql/src/connection.rs (t_55203bf0): a GENUINE code conflict, not additive. HEAD had changed the fast path to bound_terms.as_mut() so a blob key moves into the partition key rather than copying; the lane added has_unset to skip the fast path for an UNSET value. Composed both guards. Taking either side alone loses something: theirs would copy the blob key again, HEAD would write an UNSET as a null.\n- ferrosa-cql/src/router.rs (t_09812803): both sides added distinct functions at the same anchor. Kept both, but the naive concatenation dropped HEAD's closing brace for fnf_unreadable_nodes. Caught by the compiler (unclosed delimiter), not by eye. Restored it.\n- 4 storage/schema commits in this lane (t_25fbffec, t_7c6be59d, t_9bc4db01) also touched storage specs; same HEAD-newer resolution.\n\nTESTS, all green on the new base:\n- ferrosa-cql lib 1453/0/0\n- unset_binds_wire 8, counter_table_rules_wire 5, unknown_column_type_wire 4, lwt_not_applied_columns_wire 3\n- writetime_ttl_column_names_wire, system_schema_tuple_types_wire, system_schema_udt_field_types_wire, aggregate_result_types_wire also replayed.\n\nThe composed UNSET guard is the one thing here that a mechanical resolution would have got wrong twice over, in opposite directions. It is worth a second reader.",
+      "depends_on": [
+        "f1-flake-pg-upsert-40001",
+        "f2-flake-cluster-range-scan-30s",
+        "f3-flake-ci-hard-timeouts"
+      ],
+      "batch": 2,
+      "verification": [
+        "cargo test -p ferrosa-cql",
+        "cargo test -p ferrosa-storage",
+        "cargo clippy -p ferrosa-cql --all-features -- -D warnings"
+      ]
+    },
+    {
+      "id": "r2-replay-pg-lane",
+      "title": "Replay | pg lane | 12 commits (S1 t_ffc81e6e; S4 t_d816293c; plus 10 divergences fixes t_f78d3899, t_99993d51, t_ea719739, t_6b8bf03d, t_73e930d3, t_9fa8d05e, t_fc9f020a, t_3af9adf9, t_f0ec1444)",
+      "status": "completed",
+      "completed_at": "2026-12-14T18:59:37.150988Z",
+      "notes": "ADDENDUM: two replayed commits in this lane's blast radius had an UNCLEAN clippy gate at their own revision -- order_total.rs (t_99993d51) and detach_delete_batch.rs (t_94d9dc03) each failed 'clippy -D warnings' with result_large_err. Both fixed by following the crate's existing #![allow(clippy::result_large_err)] convention on sibling test targets. Consequence for g1: it must run clippy --all-targets across every touched crate, not just the lib, or this class stays invisible.",
+      "depends_on": [
+        "f1-flake-pg-upsert-40001",
+        "f2-flake-cluster-range-scan-30s",
+        "f3-flake-ci-hard-timeouts"
+      ],
+      "batch": 2,
+      "verification": [
+        "cargo test -p ferrosa-postgres",
+        "cargo test -p ferrosa-sql",
+        "cargo test -p ferrosa-storage"
+      ]
+    },
+    {
+      "id": "r3-replay-graph-lane",
+      "title": "Replay | graph lane | 7 commits (S1 t_94d9dc03, t_9f4fed77; S4 t_4fdfeb33, t_4620c815, t_80d4e74a, t_7ee4ab54, t_1bb1ac67)",
+      "status": "completed",
+      "completed_at": "2026-12-14T19:24:03.199464Z",
+      "notes": "7/7 replayed onto 881c50546.\n\nCommits: 444014240 t_1bb1ac67, fb17372f6 t_4fdfeb33, ffedd6eb9 t_4620c815, bb1ccb860 t_94d9dc03, 5a43a4db2 t_80d4e74a, cf744928d t_7ee4ab54, plus the collection DELETE (t_9f4fed77) whose cql half arrived last.\n\nOnly one conflict: ferrosa-cql/src/connection.rs, an import-list union (HEAD added IfCondition/InsertStatement/UpdateStatement/WhereClause; the lane added DeleteTarget). The auto-merge had already produced the correct alphabetised union; verified before marking resolved.\n\nGATES: ferrosa-graph lib 516/0/0; ferrosa-cql lib 1453/0/0; collection_element_delete_wire 8 passed.",
+      "depends_on": [
+        "f1-flake-pg-upsert-40001",
+        "f2-flake-cluster-range-scan-30s",
+        "f3-flake-ci-hard-timeouts"
+      ],
+      "batch": 2,
+      "verification": [
+        "cargo test -p ferrosa-graph",
+        "cargo test -p ferrosa-cql"
+      ]
+    },
+    {
+      "id": "s2-1-numeric-vs-int-literal",
+      "title": "S2 wrong answer | pg | t_f18876d4 numeric compared with an integer literal matches no rows",
+      "status": "completed",
+      "completed_at": "2026-12-14T20:06:10.435039Z",
+      "notes": "401839c44. ferrosa-sql.\n\nRoot cause confirmed as recorded: Value::sql_cmp had no Numeric/Int or Numeric/Float arm, so both were UNKNOWN and the predicate matched nothing. PostgreSQL has one numeric comparison domain.\n\nFix: both arms added, BY VALUE and EXACT. Int widens to the numeric it is (not through f64). Float compared via exact binary decomposition (mantissa * 2^exp), so 0.1::numeric != the f64 nearest 0.1 and a bigint past 2^53 is not rounded into equality.\n\nThe existing unit test had CERTIFIED the defect: it asserted Numeric(1) vs Int(1) == None. Rewritten to the correct contract with the assertion strengthened.\n\nRed: unit (both negative controls restore None) + wire a_numeric_column_compares_with_an_integer_by_value (negative control: n = 1 returns []).\n\nTwo of my own errors: the first float arm scaled one side only (2.00 compared Less than 2.0); and my wire test wrongly expected n > 2 to include 2.00. The second was my expectation, not the code.\n\nLean: NumericCompare.lean, 4 theorems, no sorry. The antisymmetry theorem was DROPPED rather than weakened -- core Lean has no compare antisymmetry lemma -- and the provable property that carries the fix was stated instead. Corpus 130 -> 131.\n\nGates: sql lib 270/0/0; pg_ddl_create_table 28; ledger 8; fmt and clippy clean.",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-2-sparql-not-exists",
+      "title": "S2 wrong answer | sparql | t_451e5b0a FILTER NOT EXISTS ignored, every row returned",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-3-sparql-from-graph",
+      "title": "S2 wrong answer | sparql | t_680e039c FROM <graph> ignored, reads the empty default graph",
+      "status": "completed",
+      "completed_at": "2026-12-15T01:04:52.283931Z",
+      "notes": "cfec5b90d. plan_query matched Query::Select { .. } without reading dataset, so FROM was discarded and the plan scanned the DEFAULT graph -> empty result, no error. The inconsistency was the defect: protocol::validate already refuses the equivalent default-graph-uri BY NAME.\n\nNow refused by name for SELECT/ASK/CONSTRUCT/DESCRIBE. A multi-graph dataset (FROM = union, FROM NAMED = named set) is a feature and stays NOT DONE; the refusal says so.\n\nRed: a_from_dataset_clause_is_refused_by_name_not_ignored. Before: the plan was built and the assertion failed with the plan's own debug output showing a PredicateScan against the requested graph while the query had named a different dataset.\n\nGates: sparql lib 99/0/0; clippy and fmt clean.",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-4-sparql-sequence-path",
+      "title": "S2 wrong answer | sparql | t_f893ca03 sequence path from a bound subject ignores the subject",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-5-sparql-lang-matches",
+      "title": "S2 wrong answer | sparql | t_fc78d8d5 FILTER on lang()/langMatches() matches no rows",
+      "status": "completed",
+      "completed_at": "2026-12-14T20:06:10.797451Z",
+      "notes": "fbe9ab68a. ferrosa-sparql.\n\nRoot cause: Expression::Exists AND F::Lang / F::LangMatches all fell into eval_function's catch-all and evaluated to Value::Null. For lang() that made FILTER (lang(?l) = \"es\") false for every row -> no rows, no error.\n\nFix: F::Lang reads the BINDING (binding_to_value drops the tag, so the coerced Value could only ever be empty); a bound non-literal is UNKNOWN not \"\"; an inline literal takes its tag from the term. F::LangMatches implements SPARQL 1.1 17.4.3: \"*\" matches any non-empty tag, else exact-or-prefix-followed-by-dash, case-insensitive.\n\nRed: unit lang_and_lang_matches_read_the_language_tag (negative control: deleting the F::Lang arm restores the failure) + wire filter_on_lang_matches_language_tagged_literals (@es only, langMatches en only the @en, \"*\" exactly the two tagged).\n\nNOT FIXED HERE -- still open in this batch: t_451e5b0a FILTER NOT EXISTS (same catch-all, different arm), t_680e039c FROM, t_f893ca03 sequence path, t_ccf9070b FILTER IN in GRAPH.\n\nGates: sparql lib 97/0/0; sparql_m3_completeness 15; fmt and clippy clean.\n\nNo Lean module for this one: the defect is a missing match arm in a term evaluator, and the corpus has no SPARQL expression model to attach a theorem to. Stating an unrelated theorem would be worse than none.",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-6-sparql-filter-in-graph",
+      "title": "S2 wrong answer | sparql | t_ccf9070b FILTER (?p IN (...)) in GRAPH returns wrong rows",
+      "status": "completed",
+      "completed_at": "2026-12-15T01:04:52.123359Z",
+      "notes": "f4d12ef0e. Expression::In had no arm and fell to Value::Null -> NOT a match -> no rows. Defined as ?x = t1 || ?x = t2 || ..., so it now reuses the same values_equal the Equal arm uses and cannot disagree with =. Unbound operand is UNKNOWN and propagates only when no term is equal.\n\nRed: unit an_in_filter_matches_any_listed_term (listed IRI matches, unlisted does not, unbound does not, literal list works); negative control deletes the arm. Wire: filter_in_selects_the_listed_terms (three seeded predicates; IN with two returns those two).\n\nGates: sparql lib 98/0/0; m3 file 16; clippy and fmt clean.",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-7-graph-create-return-null",
+      "title": "S2 wrong answer | graph | t_743d269f CREATE ... RETURN m.title returns null for properties just written",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-8-graph-synthetic-status-row",
+      "title": "S2 wrong answer | graph | t_04660ccf CREATE/MERGE answer a synthetic status row and ignore RETURN",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-9-graph-undefined-variable",
+      "title": "S2 wrong answer | graph | t_0d25fb0d undefined variable and type error answered instead of refused",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-10-pg-numeric-scale",
+      "title": "S2 wrong answer | pg | t_9052e1a2 numeric(p,s) text output drops the declared scale",
+      "status": "pending",
+      "notes": "render_numeric_text (ferrosa-postgres/src/query.rs:377) renders the stored scale, not the declared one.",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-11-pg-char-n-pad",
+      "title": "S2 wrong answer | pg | t_32ad6b5f char(n) not blank-padded on read",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-12-graph-bolt-node-map",
+      "title": "S2 wrong answer | graph | t_e8dd505a Bolt RETURN n sends a map with __ferrosa_* keys instead of a Node",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-13-pg-subquery-column-name",
+      "title": "S2 wrong answer | pg | t_176d4426 scalar subquery column named ?column?",
+      "status": "completed",
+      "completed_at": "2026-12-14T20:15:30.237725Z",
+      "notes": "d1f253d7c. A scalar subquery inherited ?column? instead of the inner select's output name. Fixed in default_scalar_name: resolve the Subquery to its inner first column (alias, else column name, else the aggregate's PostgreSQL name), recursing through nested subqueries and casts. SELECT * and unnameable expressions keep ?column?, as PostgreSQL does.\n\nRed at the wire: a_scalar_subquery_is_named_after_the_inner_column. Before: left ?column? / right max. Asserts the name, the value (42, read via CAST AS text so the assertion is about the number not the driver's numeric decoder) AND that an explicit AS peak still wins. Negative control restores the failure.\n\nGates: pg lib 521/0/0; pg_ddl_create_table 29; clippy and fmt clean.",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s2-14-graph-count-distinct-name",
+      "title": "S2 wrong answer | graph | t_682cddd9 count(DISTINCT p) column named count(p)",
+      "status": "completed",
+      "completed_at": "2026-12-14T20:21:09.742061Z",
+      "notes": "34253fd28. expr_to_column_name unwrapped Expr::Distinct, so count(DISTINCT p) named itself count(p). Modifier now survives naming; alias still wins.\n\nVALUE WAS ALREADY CORRECT: AggState::seen applies DISTINCT via a HashSet. The task left that open ('the value cannot be judged yet') -- it is now answered: DISTINCT is applied, not only dropped from the name.\n\nWHY IT SURVIVED: count_property_nulls_filters_and_distinct_keep_their_semantics already ran count(DISTINCT n.pk) but asserted only rows, never the column name. Extended to assert the name against the query's own RETURN text; with the fix reverted it fails left [count(n.pk)] / right [count(DISTINCT n.pk)].\n\nUnit red + negative control. Also fixed detach_delete_batch.rs (from t_94d9dc03) failing clippy -D warnings with result_large_err; the crate's other test targets carry the allow. That is the SECOND replayed lane commit with an unclean clippy gate (first: order_total.rs from t_99993d51) -- noted on r2, and g1 must run clippy --all-targets, not just the lib.\n\nGates: graph lib 517/0/0; graph_access_paths 12; detach_delete_batch 3; clippy and fmt clean.",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 3,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s3-1-cql-per-ip-cap",
+      "title": "S3 security | cql | t_b2c3465b FERROSA_CQL_MAX_CONNECTIONS_PER_IP not enforced",
+      "status": "pending",
+      "notes": "DECIDED 2026-12-12 (Ben): two settings. The handshake cap stays; a new established-connection cap defaults to off. Resolve the waiting gate on bench-found-bugs with this reason before starting.",
+      "depends_on": [
+        "r1-replay-cql-lane"
+      ],
+      "batch": 3
+    },
+    {
+      "id": "s3-2-web-restore-404-path",
+      "title": "S3 security | web | t_8b4e9e9b /api/restore 404 leaks the absolute store path",
+      "status": "pending",
+      "notes": "Fix, tests and docs are complete in t_8b4e9e9b-restore-404-no-store-path.patch (cut against af53cc851). Re-apply on 6df9f71f2, re-run the red, then run the two suites the lane never ran: full ferrosa-storage and the ferrosa web:: suite.",
+      "depends_on": [
+        "r1-replay-cql-lane"
+      ],
+      "batch": 3
+    },
+    {
+      "id": "s3-3-cql-auth-warn",
+      "title": "S3 security | cql | t_228a6628 FERROSA_AUTH_WARN=true still refuses a failed login",
+      "status": "pending",
+      "notes": "DECIDED 2026-12-12 (Ben): docs fix. Warn mode covers authorization only. The ferrosa commit corrects PROFILE.md wording and pins that a wrong password is refused under AUTH_WARN; the getting-started page rides with the S6 ferrosa-docs change.",
+      "depends_on": [
+        "r1-replay-cql-lane"
+      ],
+      "batch": 3
+    },
+    {
+      "id": "s4-1-cql-static-only-update",
+      "title": "S4 valid op refused | cql | t_9098a444 UPDATE of only a static column fails with internal error",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-2-pg-smoke-divergences",
+      "title": "S4 valid op refused | pg | t_522dfd58 count DISTINCT, LIKE, nested aggregates, date_trunc/extract, GROUP BY alias, rank",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-3-cql-begin-transaction",
+      "title": "S4 valid op refused | cql | t_2eede485 getting-started BEGIN TRANSACTION transfer refused",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-4-cql-delete-clustering-range",
+      "title": "S4 valid op refused | cql | t_3ddb1624 DELETE with a clustering range refused",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-5-cql-list-prepend-index-set",
+      "title": "S4 valid op refused | cql | t_d5e4fea4 list prepend and list index set refused",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-6-pg-insert-no-column-list",
+      "title": "S4 valid op refused | pg | t_2118a508 INSERT without a column list is a parse error",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-7-pg-show-parameter",
+      "title": "S4 valid op refused | pg | t_fcba204e SHOW <parameter> is a parse error",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-8-pg-information-schema",
+      "title": "S4 valid op refused | pg | t_e6d5712a information_schema.columns does not exist",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-9-pg-nonreserved-keyword-column",
+      "title": "S4 valid op refused | pg | t_a765529b non-reserved keyword cannot name a column",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-10-graph-return-after-delete",
+      "title": "S4 valid op refused | graph | t_1611643c DELETE/DETACH DELETE/REMOVE cannot be followed by RETURN",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-11-graph-match-no-label",
+      "title": "S4 valid op refused | graph | t_b713db84 MATCH (n) with no label refused",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s4-12-cql-token-function",
+      "title": "S4 valid op refused | cql | t_bef13221 SELECT token(k) unknown function",
+      "status": "pending",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 4,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-1-pg-union",
+      "title": "S5 missing syntax | pg | t_da76734c UNION/INTERSECT/EXCEPT",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-2-pg-derived-table",
+      "title": "S5 missing syntax | pg | t_78dad230 derived table in FROM",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-3-pg-full-outer-join",
+      "title": "S5 missing syntax | pg | t_cfeb7eae FULL OUTER JOIN and NULLS FIRST/LAST",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-4-pg-jsonb-contains",
+      "title": "S5 missing syntax | pg | t_3088a662 jsonb @> and ?",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-5-pg-array-ops",
+      "title": "S5 missing syntax | pg | t_c93b0e23 array subscript, = ANY, ||, array_length, cardinality",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-6-pg-aggregate-filter",
+      "title": "S5 missing syntax | pg | t_b31ea3ce aggregate FILTER (WHERE)",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-7-pg-substring-position",
+      "title": "S5 missing syntax | pg | t_e67f2c81 substring(x FROM a FOR b) / position(a IN b)",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-8-pg-with-recursive",
+      "title": "S5 missing syntax | pg | t_78caffbf WITH RECURSIVE",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-9-pg-pgvector",
+      "title": "S5 missing syntax | pg | t_0ad62b8a pgvector surface (extension, vector(n), distance operators)",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-10-cql-vector-similarity",
+      "title": "S5 missing syntax | cql | t_11093780 vector similarity literal, USING 'sai', ANN OF",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-11-cql-insert-json",
+      "title": "S5 missing syntax | cql | t_02029fe5 INSERT JSON / SELECT JSON",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-12-cql-group-by-partition-key",
+      "title": "S5 missing syntax | cql | t_52f39353 GROUP BY partition key",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-13-cql-wide-varint-literal",
+      "title": "S5 missing syntax | cql | t_12942127 integer literal wider than 64 bits for varint",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-14-cql-select-map-element",
+      "title": "S5 missing syntax | cql | t_1fd2eac5 SELECT m['y'] map element",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-15-cql-per-partition-limit",
+      "title": "S5 missing syntax | cql | t_3be63b56 PER PARTITION LIMIT",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-16-cql-system-schema-compaction",
+      "title": "S5 missing syntax | cql | t_d4160002 system_schema.tables compaction column",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-17-cql-cast-as-text",
+      "title": "S5 missing syntax | cql | t_284ed5bc CAST(x AS text)",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-18-cql-update-udt-field",
+      "title": "S5 missing syntax | cql | t_8e2d3214 UPDATE one non-frozen UDT field",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-19-graph-merge-on-create",
+      "title": "S5 missing syntax | graph | t_dfc35e5c MERGE ON CREATE SET / ON MATCH SET",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-20-graph-skip",
+      "title": "S5 missing syntax | graph | t_b9cec04c SKIP",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-21-graph-case-when",
+      "title": "S5 missing syntax | graph | t_fb166395 CASE WHEN",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-22-graph-starts-with",
+      "title": "S5 missing syntax | graph | t_9c6a443e STARTS WITH / ENDS WITH",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-23-graph-modulo",
+      "title": "S5 missing syntax | graph | t_58f8ef46 % modulo",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-24-graph-standard-functions",
+      "title": "S5 missing syntax | graph | t_640bf75e toBoolean, ceil, toUpper, labels, point, date, localtime",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-25-graph-unwind-after-with",
+      "title": "S5 missing syntax | graph | t_69464ad5 UNWIND after WITH",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-26-graph-set-merge-map",
+      "title": "S5 missing syntax | graph | t_cc8f6866 SET n += {map}",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-27-graph-regex-match",
+      "title": "S5 missing syntax | graph | t_def9eed8 =~ regex match",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-28-graph-shortestpath",
+      "title": "S5 missing syntax | graph | t_cc6b9243 shortestPath",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-29-graph-reduce",
+      "title": "S5 missing syntax | graph | t_375a053c reduce()",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-30-graph-count-pattern",
+      "title": "S5 missing syntax | graph | t_d1508a66 COUNT { pattern } subquery",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-31-graph-namespaced-functions",
+      "title": "S5 missing syntax | graph | t_e265826d point.distance, duration.between",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s5-32-graph-pattern-comprehension",
+      "title": "S5 missing syntax | graph | t_16cefebb incoming pattern comprehension",
+      "status": "pending",
+      "notes": "Feature-sized. A fail-loud refusal may land as the first half only if the commit subject, PR body and this item all say which half exists.",
+      "depends_on": [
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-10-graph-return-after-delete"
+      ],
+      "batch": 5,
+      "verification": [
+        "red at the real entry point asserting values, then a negative control that puts the old code back and fails"
+      ]
+    },
+    {
+      "id": "s6-1-superuser-password",
+      "title": "S6 docs | ferrosa-docs | t_654b94f8 FERROSA_SUPERUSER_PASSWORD vs FERROSA_SEED_ADMIN_PASSWORD",
+      "status": "pending",
+      "notes": "ferrosa-docs is currently on branch copy/memory-positioning; branch from that repo's main. Cross-repo: the PR links both.",
+      "depends_on": [
+        "r1-replay-cql-lane"
+      ],
+      "batch": 5,
+      "verification": [
+        "render the affected page",
+        "grep the repo for the claim being corrected"
+      ]
+    },
+    {
+      "id": "s6-2-toml-key-wins",
+      "title": "S6 docs | ferrosa-docs | t_00058a82 TOML key wins over FERROSA_* variable",
+      "status": "pending",
+      "notes": "ferrosa-docs is currently on branch copy/memory-positioning; branch from that repo's main. Cross-repo: the PR links both.",
+      "depends_on": [
+        "r1-replay-cql-lane"
+      ],
+      "batch": 5,
+      "verification": [
+        "render the affected page",
+        "grep the repo for the claim being corrected"
+      ]
+    },
+    {
+      "id": "s6-3-ctl-commands",
+      "title": "S6 docs | ferrosa-docs | t_5bc6a50a ferrosa-ctl query/describe/metrics do not exist",
+      "status": "pending",
+      "notes": "ferrosa-docs is currently on branch copy/memory-positioning; branch from that repo's main. Cross-repo: the PR links both.",
+      "depends_on": [
+        "r1-replay-cql-lane"
+      ],
+      "batch": 5,
+      "verification": [
+        "render the affected page",
+        "grep the repo for the claim being corrected"
+      ]
+    },
+    {
+      "id": "s6-4-cql-protocol-version",
+      "title": "S6 docs | ferrosa-docs | t_6e77191c CQL protocol version wording",
+      "status": "pending",
+      "notes": "ferrosa-docs is currently on branch copy/memory-positioning; branch from that repo's main. Cross-repo: the PR links both.",
+      "depends_on": [
+        "r1-replay-cql-lane"
+      ],
+      "batch": 5,
+      "verification": [
+        "render the affected page",
+        "grep the repo for the claim being corrected"
+      ]
+    },
+    {
+      "id": "s6-5-crate-count",
+      "title": "S6 docs | ferrosa-docs | t_2e1e9e0b crate count",
+      "status": "pending",
+      "notes": "ferrosa-docs is currently on branch copy/memory-positioning; branch from that repo's main. Cross-repo: the PR links both.",
+      "depends_on": [
+        "r1-replay-cql-lane"
+      ],
+      "batch": 5,
+      "verification": [
+        "render the affected page",
+        "grep the repo for the claim being corrected"
+      ]
+    },
+    {
+      "id": "g1-full-ci-mirror",
+      "title": "Gate | full CI mirror, one lane at a time",
+      "status": "pending",
+      "notes": "Gate on absence of failure: awk '{p+=$4; f+=$6}' over every '^test result' line and require f == 0. Never infer health from a success line.",
+      "depends_on": [
+        "s2-1-numeric-vs-int-literal",
+        "s2-2-sparql-not-exists",
+        "s2-3-sparql-from-graph",
+        "s2-4-sparql-sequence-path",
+        "s2-5-sparql-lang-matches",
+        "s2-6-sparql-filter-in-graph",
+        "s2-7-graph-create-return-null",
+        "s2-8-graph-synthetic-status-row",
+        "s2-9-graph-undefined-variable",
+        "s2-10-pg-numeric-scale",
+        "s2-11-pg-char-n-pad",
+        "s2-12-graph-bolt-node-map",
+        "s2-13-pg-subquery-column-name",
+        "s2-14-graph-count-distinct-name",
+        "s3-1-cql-per-ip-cap",
+        "s3-2-web-restore-404-path",
+        "s3-3-cql-auth-warn",
+        "s4-1-cql-static-only-update",
+        "s4-2-pg-smoke-divergences",
+        "s4-3-cql-begin-transaction",
+        "s4-4-cql-delete-clustering-range",
+        "s4-5-cql-list-prepend-index-set",
+        "s4-6-pg-insert-no-column-list",
+        "s4-7-pg-show-parameter",
+        "s4-8-pg-information-schema",
+        "s4-9-pg-nonreserved-keyword-column",
+        "s4-10-graph-return-after-delete",
+        "s4-11-graph-match-no-label",
+        "s4-12-cql-token-function",
+        "s5-1-pg-union",
+        "s5-2-pg-derived-table",
+        "s5-3-pg-full-outer-join",
+        "s5-4-pg-jsonb-contains",
+        "s5-5-pg-array-ops",
+        "s5-6-pg-aggregate-filter",
+        "s5-7-pg-substring-position",
+        "s5-8-pg-with-recursive",
+        "s5-9-pg-pgvector",
+        "s5-10-cql-vector-similarity",
+        "s5-11-cql-insert-json",
+        "s5-12-cql-group-by-partition-key",
+        "s5-13-cql-wide-varint-literal",
+        "s5-14-cql-select-map-element",
+        "s5-15-cql-per-partition-limit",
+        "s5-16-cql-system-schema-compaction",
+        "s5-17-cql-cast-as-text",
+        "s5-18-cql-update-udt-field",
+        "s5-19-graph-merge-on-create",
+        "s5-20-graph-skip",
+        "s5-21-graph-case-when",
+        "s5-22-graph-starts-with",
+        "s5-23-graph-modulo",
+        "s5-24-graph-standard-functions",
+        "s5-25-graph-unwind-after-with",
+        "s5-26-graph-set-merge-map",
+        "s5-27-graph-regex-match",
+        "s5-28-graph-shortestpath",
+        "s5-29-graph-reduce",
+        "s5-30-graph-count-pattern",
+        "s5-31-graph-namespaced-functions",
+        "s5-32-graph-pattern-comprehension",
+        "s6-1-superuser-password",
+        "s6-2-toml-key-wins",
+        "s6-3-ctl-commands",
+        "s6-4-cql-protocol-version",
+        "s6-5-crate-count"
+      ],
+      "batch": 6,
+      "verification": [
+        "fmt",
+        "clippy -D warnings on every touched crate",
+        "cargo doc -D warnings on every touched crate",
+        "cargo test --workspace",
+        "the Lean specs job",
+        "Nightly Elle Strict-Serializability"
+      ]
+    },
+    {
+      "id": "g2-followups-triage",
+      "title": "Gate | triage the 11 follow-ups found while fixing (t_f4c04ec6, t_fa0c1930, t_8fc88291, t_d664eed3, t_bf4e4647, t_f43fd5b0, t_aef7608f, t_e5f12ae6, t_d260b417, t_fd314e4f, t_a0573c04)",
+      "status": "pending",
+      "notes": "t_aef7608f is a silent wrong answer (CQL aggregates over bigint above 2^53 go through f64) and is therefore S2, not a follow-up: promote it into phase S2 rather than leaving it here.",
+      "depends_on": [
+        "r1-replay-cql-lane",
+        "r2-replay-pg-lane",
+        "r3-replay-graph-lane"
+      ],
+      "batch": 6
+    },
+    {
+      "id": "g3-open-pr",
+      "title": "Gate | open the integration PR against docs/fnf-vs-vortex-vs-bti",
+      "status": "pending",
+      "notes": "Record base SHA 6df9f71f2 in the body. GitHub retargets to main when 735 merges. Every row states test, fix and the crate README/specs in the same commit.",
+      "depends_on": [
+        "g1-full-ci-mirror",
+        "g2-followups-triage"
+      ],
+      "batch": 7
+    }
+  ]
+}

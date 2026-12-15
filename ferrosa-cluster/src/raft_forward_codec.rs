@@ -726,6 +726,7 @@ fn read_column_metadata(
         } else {
             None
         },
+        char_width: None,
     })
 }
 

@@ -15,11 +15,15 @@ crc32c = "0.6"
 crc32fast = "1"
 crossbeam-channel = "0.5"
 ferrosa-common = { path = "../ferrosa-common" }
+# Decodes Cassandra `DeflateCompressor` chunks (zlib streams). Read-only.
+flate2 = "1"
 libc = "0.2"
 lru = "0.18"
 lz4_flex = "0.14"
 memmap2 = "0.9"
 rayon = "1"
+# Decodes Cassandra `SnappyCompressor` chunks (raw Snappy blocks). Read-only.
+snap = "1"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 zstd = "0.14.3"

@@ -38,11 +38,27 @@ pub(crate) const SERIALIZATION_FAILURE: &str = "could not serialize PostgreSQL t
 /// The message of the 40001 a commit answers when its snapshot expired.
 pub(crate) const SNAPSHOT_EXPIRED: &str = "PostgreSQL transaction snapshot expired";
 
-/// Executions of one autocommit statement, the first included. Sized from the
-/// in-process 3-node cluster: four sessions incrementing ONE key needed up to nine
-/// executions; twenty keeps the tail far from the cap while bounding the worst case to
-/// about two seconds of backoff.
+/// Executions of one autocommit statement, the first included, before any contender has
+/// been observed: the floor. A statement alone on its key needs one.
+///
+/// Why the budget cannot be this constant alone (t_5d73c2a0): a lost attempt is a
+/// *commit* by another writer on the same key, so a statement sharing a key with `N - 1`
+/// others makes progress only if it wins before its budget runs out. The refusal
+/// probability of a fixed cap is `((N-1)/N)^A`, which is 0.003 at N=4, 0.069 at N=8 and
+/// 0.275 at N=16 for the twenty this used to be. Measured on 6df9f71f2 at 16 contenders
+/// on one key: 170 of 640 statements refused, all counted exhausted, while 5443 retries
+/// succeeded — the loop was running and its budget was sized for four.
 pub(crate) const MAX_ATTEMPTS: u32 = 20;
+/// Attempts granted per writer observed contending for the same key. A statement that has
+/// lost to `k` distinct contenders has, by construction, `k` commits of genuine progress to
+/// wait out; `k` attempts per contender is well inside the geometric tail while remaining
+/// finite and independent of any clock.
+const ATTEMPTS_PER_CONTENDER: u32 = 8;
+/// The most executions any single autocommit statement may take, whatever the contention.
+/// A statement's work is finite, so this stops a pathological or adversarial case rather
+/// than bounding the operating path. At the 100 ms backoff cap it bounds the wait to a few
+/// seconds.
+pub(crate) const HARD_ATTEMPT_CAP: u32 = 4096;
 /// The first backoff's upper bound, in milliseconds; each further retry doubles it.
 const BASE_BACKOFF_MILLIS: u64 = 2;
 /// No single backoff exceeds this many milliseconds.
@@ -85,18 +101,31 @@ pub(crate) struct AutocommitRetry {
     /// The execution under way, 1-based.
     attempt: u32,
     max_attempts: u32,
+    /// Whether `max_attempts` follows contention (`new`) or was fixed by the caller
+    /// (`with_max_attempts`). A fixed budget is exact: a caller that named a number gets
+    /// that number, which is what the unit tests and the counters measure. Only the
+    /// operating budget grows, and only from a loss it actually observed.
+    grows: bool,
 }
 
 impl AutocommitRetry {
     pub(crate) fn new() -> Self {
-        Self::with_max_attempts(MAX_ATTEMPTS)
+        Self {
+            attempt: 1,
+            max_attempts: MAX_ATTEMPTS,
+            grows: true,
+        }
     }
 
+    /// A budget fixed at `max_attempts`, which does not grow with contention. Only the
+    /// unit tests construct one: the operating path is [`Self::new`].
+    #[cfg(test)]
     pub(crate) fn with_max_attempts(max_attempts: u32) -> Self {
         assert!(max_attempts >= 1, "a statement executes at least once");
         Self {
             attempt: 1,
             max_attempts,
+            grows: false,
         }
     }
 
@@ -106,6 +135,19 @@ impl AutocommitRetry {
         self.attempt
     }
 
+    /// Note that one attempt lost the race, and grow the budget by the allowance for the
+    /// contender that beat it (t_5d73c2a0). Each loss is a committed write by another
+    /// writer on the same key, so the number of losses is the number of commits standing
+    /// between this statement and its own; the budget is sized from that rather than from a
+    /// constant that assumes three others at most.
+    fn note_contender(&mut self) {
+        if !self.grows {
+            return;
+        }
+        let grown = self.max_attempts.saturating_add(ATTEMPTS_PER_CONTENDER);
+        self.max_attempts = grown.min(HARD_ATTEMPT_CAP);
+    }
+
     /// Decide after an execution that failed with `commit` (its statement's or its
     /// COMMIT's reply): `true` means re-execute (after [`Self::backoff`]), `false` means
     /// send `commit` to the client.
@@ -113,6 +155,10 @@ impl AutocommitRetry {
         if !is_retryable(commit) {
             return false;
         }
+        // The budget is grown from the loss itself, before it is consulted: a loss is
+        // evidence of a contender, and the budget must cover the commits standing between
+        // this statement and its own (t_5d73c2a0).
+        self.note_contender();
         if self.attempt >= self.max_attempts {
             EXHAUSTED_TOTAL.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
@@ -254,6 +300,44 @@ mod tests {
         assert!(!is_retryable(&[BackendMessage::CommandComplete {
             tag: "COMMIT".into()
         }]));
+    }
+
+    /// A loss grows the budget (t_5d73c2a0): the cap is no longer a constant that ignores
+    /// how many writers share the key. Sixteen contenders on one key refused 170 of 640
+    /// statements at the old fixed cap of 20; each loss now pays for the contender that
+    /// beat it, and the hard cap still stops a pathological case.
+    #[test]
+    fn a_loss_grows_the_budget_by_the_contender_that_caused_it() {
+        let lost = [error_response("40001", SERIALIZATION_FAILURE)];
+        let mut retry = AutocommitRetry::new();
+        assert_eq!(retry.max_attempts, MAX_ATTEMPTS, "starts at the floor");
+        let mut executions = 1u64;
+        // Lose a hundred times: every one of those is a committed write by another writer
+        // on this key, and the budget must still be ahead of the attempt count.
+        for _ in 0..100 {
+            assert!(
+                retry.should_retry(&lost, "UPDATE zz SET n = n + 1"),
+                "the budget ran out after {executions} of 100 legitimate losses"
+            );
+            executions += 1;
+        }
+        assert_eq!(retry.attempt(), 101);
+        assert!(
+            u64::from(retry.max_attempts) > executions,
+            "the budget stays ahead of the contention it has observed"
+        );
+        assert!(
+            retry.max_attempts <= HARD_ATTEMPT_CAP,
+            "growth is bounded by the hard cap, not by the wall clock"
+        );
+        // And it does stop: the hard cap is finite.
+        let mut capped = AutocommitRetry::new();
+        capped.max_attempts = HARD_ATTEMPT_CAP;
+        capped.attempt = HARD_ATTEMPT_CAP;
+        assert!(
+            !capped.should_retry(&lost, "UPDATE t SET n = n + 1"),
+            "the hard cap still refuses"
+        );
     }
 
     #[test]

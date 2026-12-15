@@ -221,6 +221,8 @@ pub(crate) enum Func {
     Extract,
     /// `date_part('field', source)`: double precision.
     DatePart,
+    /// `pg_sleep(seconds)`: sleeps, returns `void`.
+    PgSleep,
 }
 
 /// Plan-time type of an expression. `None` is an untyped NULL or parameter,
@@ -1814,6 +1816,10 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
         "date_part" => {
             arity(2..=2)?;
             (Func::DatePart, Some(ColumnType::Float))
+        }
+        "pg_sleep" => {
+            arity(1..=1)?;
+            (Func::PgSleep, Some(ColumnType::Void))
         }
         "now" | "transaction_timestamp" | "statement_timestamp" | "current_timestamp" => {
             arity(0..=0)?;

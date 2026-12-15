@@ -18,7 +18,7 @@ use crate::compression::CompressionInfo;
 use crate::data::DataReader;
 use crate::io::{FixedLengthRead, ReadAt};
 use crate::partition_index::{PartitionIndex, PartitionLookup};
-use crate::row_index::{lookup_clustering_in_entry, RowIndex};
+use crate::row_index::{lookup_clustering_in_entry, read_entry_in, RowIndexFormat};
 use crate::statistics::{read_statistics, ClusteringRowOrder, SerializationHeader};
 use crate::types::Partition;
 #[cfg(test)]
@@ -592,7 +592,7 @@ struct CompressedSource<'a, 'b, R: ReadAt> {
 
 impl<R: ReadAt> crate::resident_cache::chunks::ChunkSource for CompressedSource<'_, '_, R> {
     fn chunk_count(&self) -> usize {
-        self.data.ci.chunk_offsets.len()
+        self.data.ci.data_chunk_count()
     }
     fn decoded_len(&self, _chunk: usize) -> usize {
         self.data.ci.chunk_length
@@ -1214,6 +1214,9 @@ pub struct SSTableReader<R: ReadAt> {
     partition_token_offsets: std::sync::OnceLock<std::sync::Arc<Vec<(i64, u64)>>>,
     /// Clustering-order version of this SSTable (t_8f93be9a).
     row_order: ClusteringRowOrder,
+    /// Layout of this SSTable's Rows.db entries: ferrosa's or Cassandra's
+    /// (t_de515fd2).
+    row_index_format: RowIndexFormat,
     /// The table's clustering order, ascending, from the header.
     clustering_cmp: ferrosa_common::ClusteringComparator,
     /// The order rows and row-index keys are ACTUALLY stored in:
@@ -1254,6 +1257,7 @@ impl<R: ReadAt> SSTableReader<R> {
             partition_offsets_incomplete: self.partition_offsets_incomplete,
             partition_token_offsets: self.partition_token_offsets,
             row_order: self.row_order,
+            row_index_format: self.row_index_format,
             clustering_cmp: self.clustering_cmp,
             stored_order: self.stored_order,
             write_time_bounds: self.write_time_bounds,
@@ -1281,6 +1285,7 @@ impl<R: ReadAt> SSTableReader<R> {
 
         let stats = read_statistics(&components.statistics)?;
         let row_order = stats.stats.clustering_row_order(&stats.header);
+        let row_index_format = stats.stats.row_index_format();
         let write_time_bounds = stats.write_time_bounds;
         let header = stats.header;
         let clustering_cmp =
@@ -1307,6 +1312,9 @@ impl<R: ReadAt> SSTableReader<R> {
         // Validate the immutable component at open, without a pass-through cache wrapper.
         components.rows.len()?;
         let rows = components.rows;
+        // What opening read (footer, root) is the opener's, not a read's.
+        partition_index.reader().opened();
+        rows.opened();
 
         Ok(SSTableReader {
             partition_index,
@@ -1328,6 +1336,7 @@ impl<R: ReadAt> SSTableReader<R> {
             partition_offsets_incomplete: AtomicBool::new(false),
             partition_token_offsets: std::sync::OnceLock::new(),
             row_order,
+            row_index_format,
             clustering_cmp,
             stored_order,
             write_time_bounds,
@@ -1555,6 +1564,17 @@ impl<R: ReadAt> SSTableReader<R> {
         }
     }
 
+    /// Lock this SSTable's demand-paged index components (`Partitions.db`, `Rows.db`) before it
+    /// serves reads, from free index budget only, so its first inline reads are not handed off
+    /// as `index_mapped`. For a generation this node just wrote, before publication. `None` for
+    /// a component that is not a mapping (buffered, positional or in memory). Blocking.
+    pub fn lock_index_ahead(&self) -> [Option<crate::index_residency::LockAhead>; 2] {
+        [
+            self.partition_index.reader().lock_ahead(),
+            self.rows.lock_ahead(),
+        ]
+    }
+
     fn resident_handle(&self) -> Option<&crate::resident_cache::chunks::CacheHandle> {
         if self.compression_info.is_some() || self.fnf.is_some() {
             self.decompressed_chunks.resident.as_ref()
@@ -1570,7 +1590,7 @@ impl<R: ReadAt> SSTableReader<R> {
             return file.directory.slots();
         }
         if let Some(ci) = &self.compression_info {
-            ci.chunk_offsets.len()
+            ci.data_chunk_count()
         } else if let Some(table) = &self.crc_table {
             table.crcs.len()
         } else {
@@ -1839,6 +1859,16 @@ impl<R: ReadAt> SSTableReader<R> {
         self.bloom_filter.is_present(h1, h2)
     }
 
+    /// Read the Rows.db entry a positive Partitions.db payload points at, in
+    /// this SSTable's row-index layout (ferrosa's or Cassandra's).
+    fn read_row_index_entry(
+        &self,
+        rows: &impl ReadAt,
+        position: u64,
+    ) -> Result<crate::row_index::RowIndexEntry> {
+        read_entry_in(rows, position, self.row_index_format)
+    }
+
     /// Partition-index lookup for a prepared key, reusing its encoding and
     /// filter hash.
     fn lookup_point_key(&self, key: &PointKey<'_>) -> Result<PartitionLookup> {
@@ -1863,10 +1893,9 @@ impl<R: ReadAt> SSTableReader<R> {
 
         let data_position = match lookup {
             PartitionLookup::RowIndex { position } => {
-                let entry = self
-                    .rows
-                    .with_read_session(|reader| RowIndex::read_entry(reader, position))?;
-                entry.data_position
+                self.rows
+                    .with_read_session(|reader| self.read_row_index_entry(reader, position))?
+                    .data_position
             }
             PartitionLookup::DataDirect { position } => position,
             PartitionLookup::NotFound => return Ok(None),
@@ -1952,7 +1981,8 @@ impl<R: ReadAt> SSTableReader<R> {
     ) -> Result<Option<Partition>> {
         let data_position = match self.lookup_point_key(key)? {
             PartitionLookup::RowIndex { position } => {
-                RowIndex::read_entry(&self.rows, position)?.data_position
+                self.read_row_index_entry(&self.rows, position)?
+                    .data_position
             }
             PartitionLookup::DataDirect { position } => position,
             PartitionLookup::NotFound => return Ok(None),
@@ -2018,8 +2048,20 @@ impl<R: ReadAt> SSTableReader<R> {
 
         let lookup = self.partition_index.lookup(key)?;
         let (data_position, row_index_position) = match lookup {
+            // A Cassandra row-index trie maps block separators, not rows: an
+            // exact lookup in it would miss rows that exist. Scan the
+            // partition from its start instead (forge t_de515fd2).
+            PartitionLookup::RowIndex { position }
+                if self.row_index_format == RowIndexFormat::Cassandra =>
+            {
+                (
+                    self.read_row_index_entry(&self.rows, position)?
+                        .data_position,
+                    None,
+                )
+            }
             PartitionLookup::RowIndex { position } => {
-                let entry = RowIndex::read_entry(&self.rows, position)?;
+                let entry = self.read_row_index_entry(&self.rows, position)?;
                 // The trie is keyed in the order the rows are stored in.
                 let mut probe = Vec::with_capacity(clustering.len() + 8);
                 self.stored_order.encode_sort_key(clustering, &mut probe);
@@ -2725,7 +2767,7 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
     ) -> Result<Option<crate::types::Row>> {
         if let Some(buffered) = self.pop_resorted() {
             return Ok(buffered.map(|mut row| {
-                row.cells.retain(|(idx, _)| wanted.contains(idx));
+                row.elide_values_outside(wanted);
                 row
             }));
         }
@@ -2826,8 +2868,9 @@ impl<'a, R: ReadAt> PartitionIter<'a, R> {
     }
 
     /// Yield the next partition decoding only the cells whose
-    /// ordinals are in `wanted`. Cells outside the projection are
-    /// byte-skipped via `DataReader::read_cell_skip` — saves one
+    /// ordinals are in `wanted`. Cells outside the projection keep their
+    /// liveness metadata and have their value bytes skipped
+    /// (`DataReader::read_cell_elided`, t_f78d3899) — saves one
     /// syscall, one heap alloc, and the value-byte memcpy per
     /// skipped cell. Used by the CQL projection fast path so a
     /// `SELECT a, b FROM t` on a wide table (especially with
@@ -4487,6 +4530,50 @@ mod tests {
         assert_eq!(native.stats().hits - after.hits, 1);
     }
 
+    /// A Cassandra compaction output lists one empty trailing chunk after its
+    /// 26 data chunks (`tests/fixtures/cassandra_lz4_compacted`). Warming and
+    /// residency count data chunks only: decoding that empty chunk as LZ4
+    /// fails, so counting it would turn every warm of such a file into a
+    /// failure.
+    #[test]
+    fn warming_a_cassandra_compaction_output_skips_its_empty_trailing_chunk() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/cassandra_lz4_compacted");
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        let mut reader = SSTableReader::open(SSTableComponents {
+            data: read("Data.db"),
+            partitions: read("Partitions.db"),
+            rows: read("Rows.db"),
+            filter: read("Filter.db"),
+            compression_info: Some(read("CompressionInfo.db")),
+            statistics: read("Statistics.db"),
+        })
+        .unwrap();
+        let ci = reader.compression_info.as_ref().unwrap();
+        assert_eq!(
+            (ci.chunk_offsets.len(), ci.data_chunk_count()),
+            (27, 26),
+            "the fixture must carry the trailing empty chunk to test anything"
+        );
+
+        let native = crate::resident_cache::ResidentCache::new(4 * 1024 * 1024).unwrap();
+        reader.decompressed_chunks.resident = Some(native.handle());
+        let report = reader.warm_resident_cache(&crate::resident_cache::WarmConfig {
+            enabled: true,
+            rate_bytes_per_sec: 1 << 40,
+            max_bytes: 1 << 40,
+            max_duration: std::time::Duration::from_secs(10),
+            span_bytes: 64 * 1024,
+        });
+        assert_eq!(
+            report.outcome,
+            crate::resident_cache::WarmOutcome::Complete,
+            "{report:?}"
+        );
+        assert_eq!((report.chunks, report.warmed_chunks), (26, 26));
+        assert_eq!(reader.resident_data_chunks(), (26, 26));
+    }
+
     #[test]
     fn point_reads_measure_data_db_once() {
         let (reader, data, dk) = mutable_compressed_reader();
@@ -6027,9 +6114,9 @@ mod tests {
 
     /// ADR-020 projection-aware decode: `next_partition_projected`
     /// returns the same partition keys + same row count + same
-    /// clustering keys as the full path, but `cells` contains only
-    /// the cells the caller named in `wanted`. Cells outside the
-    /// projection are byte-skipped via `read_cell_skip`.
+    /// clustering keys as the full path, and the same cells with every
+    /// value outside `wanted` elided: liveness metadata is kept, the
+    /// value bytes are never read.
     #[test]
     fn next_partition_projected_filters_cells_to_wanted_set() {
         let header = test_header();
@@ -6082,28 +6169,22 @@ mod tests {
             assert_eq!(p.rows.len(), f.rows.len(), "row count matches");
             for (fr, pr) in f.rows.iter().zip(p.rows.iter()) {
                 assert_eq!(pr.clustering, fr.clustering, "clustering matches");
-                // Projected: only column 0 cells should remain.
-                let proj_col_ids: Vec<u16> = pr.cells.iter().map(|(c, _)| *c).collect();
-                assert!(
-                    proj_col_ids.iter().all(|c| wanted.contains(c)),
-                    "projected row only has wanted cells: {proj_col_ids:?}"
-                );
-                // Full had column 0; ensure projection didn't drop it.
-                let full_has_col0 = fr.cells.iter().any(|(c, _)| *c == 0);
-                let proj_has_col0 = pr.cells.iter().any(|(c, _)| *c == 0);
-                assert_eq!(proj_has_col0, full_has_col0, "column 0 presence preserved");
+                let mut expected = crate::types::Row::clone(fr);
+                expected.elide_values_outside(&wanted);
+                assert_eq!(**pr, expected, "projection elides values outside wanted");
             }
         }
 
-        // Empty projection = no cells.
+        // Empty projection = every value elided, every cell kept.
         let mut iter_empty = reader.partitions_iter().expect("partitions_iter (empty)");
-        if let Some(p) = iter_empty
+        let p = iter_empty
             .next_partition_projected(&[])
             .expect("next empty projection")
-        {
-            for r in &p.rows {
-                assert!(r.cells.is_empty(), "empty projection leaves cells empty");
-            }
+            .expect("first partition");
+        for (r, fr) in p.rows.iter().zip(full[0].rows.iter()) {
+            let mut expected = crate::types::Row::clone(fr);
+            expected.elide_values_outside(&[]);
+            assert_eq!(**r, expected, "empty projection elides every value");
         }
     }
 

@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-storage
 status: implemented
-last_updated: 2026-10-09
+last_updated: 2026-12-12
 executive_summary: >
   The single-node storage engine and durable substrate of the platform:
   memtable, write-ahead commit log, flush to BTI SSTables, S3 write-behind
@@ -51,7 +51,7 @@ without changing the process environment. Digest verification is unconditional.
 |--------|----------------|
 | `engine` (`src/engine.rs`, ~18.8k LoC) | `StorageEngine` + `StorageEngineConfig`: composition root; write/read/range/batch API, registration, snapshot/PITR orchestration, maintenance |
 | `store` (`src/store.rs`, ~9.2k LoC) | `TableStore`: lock-free `ArcSwap<StoreView>` per table; flush serialization; reader-pool wiring; index/FTI sidecar flush; callback/async streaming global secondary-index reads; fail-loud bounded partition-keyed and geo index consults; secondary indexes on regular cells AND clustering-key components (`add_clustering_index`), live index removal (`remove_index`), incl. the partition-keyed consult `read_by_index_in_partition` (t_430c4188) |
-| `memtable/` | `Memtable` trait; `SkipListMemtable` (default; one skiplist walk per write; answers the table-tombstone probe from a flag until a truncate lands), `ShardedBTreeMemtable`; eager-index + vector-index hooks |
+| `memtable/` | `Memtable` trait; `SkipListMemtable` (default; one skiplist walk per new-partition write, an optional token-keyed point index (`point_index`, `[storage] memtable_point_index`, default off) for point puts and gets; answers the table-tombstone probe from a flag until a truncate lands), `ShardedBTreeMemtable`; eager-index + vector-index hooks |
 | `commitlog/` | Segmented WAL: `segment` (CAS alloc), `segment_v2` (v2 slot table, table registry, packed `(slot, offset)` word), `v2_codec` (pure fnf-framed section and entry codec), `v2_entry` (`Mutation` ↔ v2 entry), `sync` (Batch/Periodic/Group), `reader` (replay of v1 and v2; `reader/v2` quarantines failed v2 sections), `archiver` (S3/PITR), `cdc`, `checkpoint`, `manifest`. `[storage] commitlog_format` = `legacy` (default) / `fnf` picks the format new segments are written in |
 | `flush` | `FlushTarget` trait + `FileFlushTarget`/`InMemoryFlushTarget`; serialization-header construction |
 | `merge`, `range_merger` | Read-path cell-level LWW merge; streaming range/token-range merge |
@@ -191,6 +191,12 @@ Results, quarantine handling, fast-fail counters and pool recency are unchanged.
    is dead, the last fsync failed, or the oldest unsynced write is older than
    `sync_stall_deadline` (2 s). A crash therefore loses at most that window of
    acknowledged writes (`max_delay`, 10 ms, while healthy). See FMEA ST-71.
+   "A crash" includes a plain process kill: the acknowledged entry is still in
+   the in-process segment buffer until the timer writes it (measured 4 to
+   30 ms on macOS; FMEA ST-1, decision t_19e2541a). Replay skips an entry its
+   table's checkpoint dominates, so every new log generation (`CommitLog::new`
+   and `open_and_replay_*` alike) starts above every segment file and
+   checkpoint position on disk (FMEA ST-115).
 5. **Index registration is replay-safe and complete for live rows.** Repeating
    the same index declaration preserves the active memtable index and its
    unflushed postings; a conflicting column position or index type fails loud
@@ -930,3 +936,12 @@ readers), `compaction_input_cached` for the buffered mode. The cold source's
 fetches are added to `ferrosa_storage_compaction_scan_fetch_bytes_total`, and
 a cold already-open input is fetched about once per byte through the
 read-ahead window (FMEA ST-119).
+
+## Pre-publication index lock (2026-12-14)
+
+`TableStore::seed_new_reader` runs for flush and compaction outputs before
+the view install. Behind the warm switches it first calls
+`SSTableReader::lock_index_ahead` (ferrosa-sstable): a demand-paged
+`Partitions.db`/`Rows.db` is `mlock`ed whole from free index budget, nothing
+evicted, so the generation's first resident-only reads pass the mapped-index
+gate. Then it warms the data chunks, then seeds the reader pool.

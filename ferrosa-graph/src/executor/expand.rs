@@ -43,6 +43,7 @@ use crate::parser::{
 };
 use crate::planner::physical::{AggregateProjection, Anchor, CreateOp, Hop, MergeOp, PhysicalPlan};
 mod adjacency_write;
+mod create_rel;
 pub mod detach_delete;
 #[cfg(test)]
 use adjacency_write::is_transient_replica_lag;
@@ -549,6 +550,30 @@ fn execute_streaming_inner<'a>(
                     config,
                     start,
                     schema,
+                )
+                .await?,
+            )),
+            PhysicalPlan::CreateRelationships {
+                parts,
+                filter,
+                rels,
+                endpoint_tables,
+            } => Ok(produced(
+                create_rel::execute_match_create(
+                    parts,
+                    create_rel::MatchCreate {
+                        filter: filter.as_ref(),
+                        rels: &rels,
+                        endpoint_tables: &endpoint_tables,
+                    },
+                    ExpandCtx {
+                        write_path,
+                        keyspace,
+                        config,
+                        virtual_tables,
+                        schema,
+                        start,
+                    },
                 )
                 .await?,
             )),
@@ -6175,12 +6200,11 @@ async fn scoped_vertex_has_incident_edges(
     Ok(false)
 }
 
-/// Delete exact physical edge/vertex rows in one atomic batch. Neither legacy
-/// edges nor a clustered vertex may be reconstructed from a logical UUID alone.
-///
-/// The batch is staged and committed through
-/// [`GraphWrite::write_staged_batch`], never held as a `Vec<Mutation>`; see
-/// [`detach_delete`] for how it is built in bounded memory.
+/// DETACH DELETE one vertex in one atomic batch: the single-vertex form of
+/// [`detach_delete::DetachBatch`], kept for the executor's unit tests. Neither
+/// legacy edges nor a clustered vertex may be reconstructed from a logical
+/// UUID alone.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn delete_with_adjacency(
     write_path: &dyn GraphWrite,
@@ -6196,40 +6220,21 @@ async fn delete_with_adjacency(
     let schema = schema.ok_or_else(|| {
         GraphError::Validation("DETACH DELETE requires vertex and edge schema metadata".into())
     })?;
-    let meta = table_metadata_for(Some(schema), &vertex_table.keyspace, &vertex_table.table)
-        .ok_or_else(|| GraphError::Validation("DETACH DELETE vertex metadata is missing".into()))?;
-    let Some(logical_key) = read_vertex_endpoint(
+    let Some(target) = detach_delete::detach_target(
         write_path,
-        &meta,
+        schema,
         vertex_table,
-        vertex_key,
-        vertex_clustering,
+        vertex_key.clone(),
+        vertex_clustering.to_vec(),
     )
     .await?
     else {
         return Ok(0);
     };
-    let target = VertexDeleteTarget {
-        table: vertex_table,
-        meta: &meta,
-        key: vertex_key,
-        clustering: vertex_clustering,
-        logical_key: &logical_key,
-    };
-    let edges = graph_edge_tables(schema, keyspace);
-    let staged =
-        detach_delete::stage_detach_delete(write_path, schema, &edges, &target, timestamp, config)
-            .await?;
-    let edges_deleted = staged.edges_deleted;
-    write_path
-        .write_staged_batch(
-            staged.batch,
-            graph_write_consistency(),
-            strategy.replication_factor(),
-        )
-        .await
-        .map_err(GraphError::Storage)?;
-    Ok(edges_deleted)
+    let mut batch =
+        detach_delete::DetachBatch::new(write_path, schema, keyspace, timestamp, config)?;
+    batch.add(target).await?;
+    batch.commit(strategy).await
 }
 
 /// Probe the adjacency index for any **live** incident edge of `vertex_key`
@@ -6417,6 +6422,10 @@ async fn execute_delete(
     let mut matched =
         crate::executor::spill::spill_run(&columns, checked, config, "graph_delete_match").await?;
 
+    // Every DETACH DELETE vertex of the statement goes into ONE batch,
+    // committed after the loop: all or nothing (t_94d9dc03).
+    let mut detach_batch: Option<detach_delete::DetachBatch<'_>> = None;
+
     // For each matched vertex in the specified variables, write a tombstone.
     while let Some(row_values) = matched.next().await {
         let row_values = row_values?;
@@ -6480,23 +6489,26 @@ async fn execute_delete(
                 };
 
                 if detach && !is_edge_table {
-                    // DETACH DELETE: cascade through the adjacency index,
-                    // tombstoning every incident edge (both directions) and its
-                    // adjacency entries together with the vertex, atomically
-                    // (URS-QEC-D01/D03/D07).
-                    let edges_deleted = delete_with_adjacency(
-                        write_path,
-                        keyspace,
-                        &key,
-                        &clustering,
-                        &table_id,
-                        timestamp,
-                        &strategy,
-                        schema,
-                        config,
+                    // DETACH DELETE: every incident edge (both directions)
+                    // and its adjacency entries go with the vertex, in the
+                    // statement's one atomic batch (URS-QEC-D01/D03/D07).
+                    let schema = schema.ok_or_else(|| {
+                        GraphError::Validation(
+                            "DETACH DELETE requires vertex and edge schema metadata".into(),
+                        )
+                    })?;
+                    let target = detach_delete::detach_target(
+                        write_path, schema, &table_id, key, clustering,
                     )
                     .await?;
-                    stats.edges_deleted += edges_deleted;
+                    if target.is_some() && detach_batch.is_none() {
+                        detach_batch = Some(detach_delete::DetachBatch::new(
+                            write_path, schema, keyspace, timestamp, config,
+                        )?);
+                    }
+                    if let (Some(target), Some(batch)) = (target, detach_batch.as_mut()) {
+                        batch.add(target).await?;
+                    }
                     stats.vertices_deleted += 1;
                     continue;
                 }
@@ -6546,6 +6558,9 @@ async fn execute_delete(
         }
     }
 
+    if let Some(batch) = detach_batch {
+        stats.edges_deleted += batch.commit(&strategy).await?;
+    }
     stats.execution_ms = start.elapsed().as_millis() as u64;
 
     Ok(GraphResult {
@@ -7071,7 +7086,11 @@ pub(super) fn expr_to_column_name(expr: &Expr) -> String {
     match expr {
         Expr::Property { var, name } => format!("{var}.{name}"),
         Expr::Var(v) => v.clone(),
-        Expr::Distinct(inner) => expr_to_column_name(inner),
+        // `DISTINCT` is part of the name, as Neo4j reports it (t_682cddd9): a client
+        // reads a record BY KEY, so `count(DISTINCT p)` must be addressable under
+        // that key. Unwrapping the modifier here made the column `count(p)` and the
+        // row unreachable by the name the query wrote.
+        Expr::Distinct(inner) => format!("DISTINCT {}", expr_to_column_name(inner)),
         Expr::Function { name, args } => {
             let arg_str = if args.is_empty() {
                 "*".to_string()
@@ -8144,6 +8163,7 @@ mod tests {
             column_type: column_type.to_string(),
             clustering_order,
             mask: None,
+            char_width: None,
         }
     }
 
@@ -11470,6 +11490,49 @@ mod tests {
             detach_snapshot(&refusing.inner, src, dst).await,
             before,
             "a failed commit must leave every row as it was"
+        );
+    }
+}
+
+#[cfg(test)]
+mod distinct_column_name_tests {
+    use super::*;
+
+    /// t_682cddd9 — `count(DISTINCT p)` names its column `count(DISTINCT p)`.
+    ///
+    /// `expr_to_column_name` unwrapped `Expr::Distinct` before naming, so the column
+    /// came out `count(p)`. Neo4j keeps the keyword in the name, and a driver reads a
+    /// record BY KEY: a client asking for `count(DISTINCT p)` got nothing.
+    ///
+    /// RED as written: the first assertion holds only once `DISTINCT` survives naming.
+    #[test]
+    fn a_distinct_aggregate_keeps_the_keyword_in_its_column_name() {
+        use crate::parser::ast::Statement;
+        use crate::parser::parse;
+
+        let named = |q: &str| -> String {
+            let Statement::Match { return_clause, .. } = parse(q).expect("parse") else {
+                panic!("expected a MATCH");
+            };
+            let item = &return_clause.items[0];
+            column_name_for_item(item)
+        };
+
+        assert_eq!(
+            named("MATCH (p:Person)-[:ACTED_IN]->() RETURN count(DISTINCT p)"),
+            "count(DISTINCT p)",
+            "the keyword is part of the name, as Neo4j reports it"
+        );
+        // The non-distinct form is unchanged.
+        assert_eq!(
+            named("MATCH (p:Person) RETURN count(p)"),
+            "count(p)",
+            "a plain count keeps its plain name"
+        );
+        // An alias still wins over both.
+        assert_eq!(
+            named("MATCH (p:Person) RETURN count(DISTINCT p) AS actors"),
+            "actors"
         );
     }
 }

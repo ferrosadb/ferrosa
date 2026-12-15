@@ -109,6 +109,51 @@ impl HandlerRegistry {
         msg_type: MsgType,
         msg: Message,
     ) -> HandlerOutcome {
+        let msg = match msg {
+            Message::MutationGroup(items) if msg_type == MsgType::MutationGroup => {
+                let Some(handler) = self.handlers.read().get(&MsgType::MutationForward).cloned()
+                else {
+                    return HandlerOutcome::NoReply;
+                };
+                // Poll every member before waiting for a missing schema. The
+                // bounded join preserves positions without spawning per item.
+                let outcomes = futures::future::join_all(
+                    items
+                        .into_iter()
+                        .map(|item| handler.handle_outcome(from, Message::MutationForward(item))),
+                )
+                .await;
+                let mut statuses = bytes::BytesMut::with_capacity(outcomes.len());
+                for outcome in outcomes {
+                    match outcome {
+                        HandlerOutcome::Reply(Message::MutationAck(_)) => {
+                            statuses.extend_from_slice(&[1])
+                        }
+                        HandlerOutcome::NoReply => statuses.extend_from_slice(&[0]),
+                        HandlerOutcome::Fail { kind, detail } => {
+                            statuses.extend_from_slice(&[2]);
+                            if let Err(e) =
+                                crate::rpc::error_reply::RpcErrorReply::new(kind, &detail)
+                                    .encode(&mut statuses)
+                            {
+                                return HandlerOutcome::fail(
+                                    RemoteFailureKind::ResponseEncodeFailed,
+                                    e.to_string(),
+                                );
+                            }
+                        }
+                        HandlerOutcome::Reply(_) => {
+                            return HandlerOutcome::fail(
+                                RemoteFailureKind::HandlerFailed,
+                                "unexpected mutation reply",
+                            )
+                        }
+                    }
+                }
+                return HandlerOutcome::Reply(Message::MutationAck(statuses.freeze()));
+            }
+            other => other,
+        };
         let handler = self.handlers.read().get(&msg_type).cloned();
         match handler {
             Some(handler) => handler.handle_outcome(from, msg).await,
@@ -145,6 +190,50 @@ impl RpcHandler for PingHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn grouped_writes_ack_only_applied_items() {
+        use bytes::{Bytes, BytesMut};
+        struct Store(std::sync::Mutex<Vec<Bytes>>);
+        #[async_trait::async_trait]
+        impl RpcHandler for Store {
+            async fn handle(&self, _: PeerId, msg: Message) -> Option<Message> {
+                if let Message::MutationForward(b) = msg {
+                    if b.as_ref() == b"fail" {
+                        return None;
+                    }
+                    self.0.lock().unwrap().push(b);
+                    return Some(Message::MutationAck(Bytes::new()));
+                }
+                None
+            }
+        }
+        let r = HandlerRegistry::new();
+        let store = Arc::new(Store(Default::default()));
+        r.register(MsgType::MutationForward, store.clone());
+        let peer = (uuid::Uuid::new_v4(), "127.0.0.1:7000".parse().unwrap());
+        let mut buf = BytesMut::new();
+        Message::MutationGroup(vec![
+            Bytes::from_static(b"a"),
+            Bytes::from_static(b"fail"),
+            Bytes::from_static(b"z"),
+        ])
+        .encode(&mut buf)
+        .unwrap();
+        let mut wire = buf.freeze();
+        for end in 0..wire.len() {
+            assert!(Message::decode(MsgType::MutationGroup, &mut wire.slice(..end)).is_err());
+        }
+        let msg = Message::decode(MsgType::MutationGroup, &mut wire).unwrap();
+        assert_eq!(
+            r.dispatch(peer, MsgType::MutationGroup, msg).await,
+            Some(Message::MutationAck(Bytes::from_static(&[1, 0, 1])))
+        );
+        assert_eq!(
+            *store.0.lock().unwrap(),
+            vec![Bytes::from_static(b"a"), Bytes::from_static(b"z")]
+        );
+    }
 
     struct EchoPingHandler;
 

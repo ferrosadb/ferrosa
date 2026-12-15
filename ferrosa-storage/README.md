@@ -72,8 +72,18 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   `SkipListMemtable::get` answers the per-read table-tombstone probe from a
   flag, without a skiplist search, until a truncate writes the reserved key
   into that memtable. `SkipListMemtable::put` walks the skiplist once per
-  write, new partition or existing (`get_or_insert_with`, t_29273513);
-  `benches/memtable_put.rs` measures put cost at 1, 2 and 4 writer threads.
+  write that creates a partition (`get_or_insert_with`, t_29273513). An
+  optional token-keyed hash index beside the skiplist (`memtable/point_index.rs`,
+  t_dc47a388; `[storage] memtable_point_index` / `FERROSA_MEMTABLE_POINT_INDEX`,
+  default off, read once per new memtable) answers point puts and gets on
+  existing partitions, and gets of absent keys, without a walk. Measured on
+  `benches/memtable_put.rs` (200k partitions; medians of three interleaved
+  runs at 1/2/4 threads): existing-partition writes -42/-31/-30%, hot-key
+  writes -49/-27/-11%, point-read hits -57/-54/-45%, misses -91/-82/-75%;
+  new-partition writes +19/+25/+60% and full scans +51/+43/+42% per partition
+  (one more dependent load through the shared slot), and 554 -> 611 bytes per
+  one-cell partition, all charged to `size_bytes`. `benches/memtable_put.rs` measures put, point
+  get, scan and bytes per partition at 1, 2 and 4 threads.
   Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
   size accounting comes from the rows the merge touched, never a walk of the
   whole partition, so a write costs the same at any partition size
@@ -118,7 +128,13 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   unpublished range and their waiters, and the next flush rewrites the
   bytes (FMEA ST-115). Three sync strategies
   (`Batch`, `Periodic`, `Group`); **default is `Periodic`** → a bounded
-  durability window (see FMEA). Open-time replay re-logs every mutation it
+  durability window (see FMEA; a process kill loses it too, because an
+  acknowledged entry is still in the in-process segment buffer until the
+  timer writes it, ST-1). Every new log generation, `CommitLog::new` as much
+  as `open_and_replay_*`, starts above every segment file and checkpoint
+  position on disk, so a checkpoint from an earlier lifetime can never
+  dominate a later write (restore-on-boot lost writes that way, FMEA ST-115).
+  Open-time replay re-logs every mutation it
   keeps only in memory into the new log generation (`ReplayRelog`) and fsyncs
   it before deleting the old segment, so a second crash before the table
   flushes loses nothing (FMEA ST-78). Replay reports through a
@@ -810,7 +826,8 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   compaction (`compaction_*`) knobs, the inline read budget
   (`inline_read_*`), the index ceilings (`index_buffer_max_bytes`,
   `index_mmap_max_bytes`), the index budget (`index_buffer_budget_bytes`) and
-  the mapped-index page-lock switch (`index_mmap_lock_resident`) are settable under `[storage]` in the `ferrosa` TOML
+  the mapped-index page-lock switch (`index_mmap_lock_resident`) and the
+  memtable point-index switch (`memtable_point_index`) are settable under `[storage]` in the `ferrosa` TOML
   (full list with env names and defaults in `PROFILE.md`). A set-but-malformed
   value is an error naming the variable: `CompactionConfig::try_from_env`,
   `runtime_tuning::validate_env` (re-exported as `validate_tunable_env`) and the
@@ -1114,10 +1131,18 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   restore to the wrong moment, which is worse than refusing. Validation happens
   at startup, before any SSTable is downloaded.
 
-  > **The HTTP endpoint is not wired to this.** `POST /api/restore` validates a
-  > request and replies `202 "restart the node to complete restore"`, but it
-  > persists no intent, so restarting after calling it does **not** restore.
-  > The env-var path above is the only one that works today.
+  `POST /api/restore` persists the same intent as `{data_dir}/.restore-intent`
+  and replies `202`; the next boot applies it and clears the file.
+
+  A restore replaces the node's local state (FMEA ST-116): the `sstables`
+  tree, every `commitlog-*.log` and the commit-log checkpoint move to
+  `{data_dir}/pre-restore-<snapshot>-<unix_ms>/` (`restore/set_aside.rs`;
+  moved, not deleted, with a WARN naming the dir; nothing prunes these dirs
+  yet). Without a point in time the node serves exactly the snapshot, with no
+  replay; with one, it replays the archive from the snapshot boundary up to the
+  cutoff. A snapshot first gets the SSTables its own flush wrote into the live
+  manifest (`sync_sstables_to_s3`), and refuses after 30 attempts rather than
+  silently leaving them out.
 - **Quarantine + self-heal** (`quarantine.rs`, `self_heal/`) — malformed rows
   found at flush/replay are written to a durable `quarantine/*.jsonl` sidecar
   instead of crashing; the self-heal controller detects corrupt SSTables and
@@ -1288,7 +1313,8 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
 - **External merge sort** (`external_sort.rs`) — bounded-memory spilling sort of
   CQL result rows (`Vec<Option<CqlValue>>`) for the unbounded `ORDER BY` (no
   `LIMIT`) shape. `ExternalSorter` moves rows into a buffer, spills sorted runs to
-  disk (length-prefixed serde_json) once the threshold is crossed, then
+  disk (length-prefixed CBOR, which keeps NaN, the infinities and -0.0; a length prefix above `MAX_SPILL_RECORD_BYTES`,
+  1 GiB, is refused before anything is allocated for it) once the threshold is crossed, then
   cascade-merges runs in fixed fan-in passes (`MERGE_FANIN = 64`) into a final
   bounded k-way merge (`SortedRows`, `RowOrder`). Peak working set is
   `O(MERGE_FANIN)` — independent of the row count. Spill/merge I/O errors fail
@@ -1499,7 +1525,7 @@ oversized Ok, pinned so it cannot grow). `MutationError::Truncated` boxes its
 | Engine | `StorageEngine`, `StorageEngineConfig`, `new`/`open`, `register_table[_with_indexes]`, `add_index[_with_predicate]`, `add_btree_index` (declare an ordered BTree index over one column — the declaration half of `read_by_index_exists`), `add_clustering_index` (clustering-column indexes, t_430c4188), `shutdown` |
 | Write | `write`, `try_write_inline` (on `Arc<StorageEngine>`, returns `Applied`, untouched `NeedsBlockingThread { row, reason }` for known fsync/observer/rotation waits, or `NeedsObserverDispatch` if observers appeared during the write; consume that engine-bound receipt on a blocking thread before acknowledgment without repeating the source write; disk-space refresh and memtable contention remain synchronous; tests in `src/engine/inline_write_tests.rs`), `batch_write`, `write_atomic_batch`, `apply_batch`, `begin_batch`/`BatchTxn`/`BatchOp`, `replay_mutations` |
 | Read | `read`, `read_point` (one of the three point-read shapes, `PointRead`), `try_read_inline` (the same read under a resident-only scope: returns `Done` when memtables, pooled readers, memory-held indexes and cached chunks suffice within the `ReadBudget`, else `NeedsBlockingThread { reason }` before any file open, device read, held-lock wait or rehydration; a refusal is never counted as an SSTable read error, never quarantines and never enters the known-missing cache; the caller reruns `read_point` on a blocking thread; tests in `src/engine/inline_read_tests.rs`), `try_read_off_worker` (for a CPU-only refusal, on the coordinator's CPU read pool: the same resident-only read with no budget, waiting for a busy memtable partition's lock instead of refusing; it still refuses anything that needs I/O, and the caller moves that read to the I/O pool), `read_range`, `read_token_range[_bounded]`, `range_iter[_projected|_fragmented]`, `count_range`, streaming `read_by_index_each`/`read_by_index_stream` (global lookups visit postings incrementally), `read_by_index_exists` (whether ANY row carries an index posting for a key — stops at the first match, one lookup, never O(result); fails loud on an undeclared/not-current index), `read_by_index_in_partition` (keyed consult restricted to one partition and fail-loud bounded), `ann_search`, `fulltext_search`, `walk_token_range[_for_digest]` |
-| Warming | A flushed or compacted generation's data chunks are loaded into the resident cache before its view install (`TableStore::seed_new_reader` → `SSTableReader::warm_resident_cache`), so its first reads do not miss to the device; rate-capped, paused for foreground misses, skipped when it does not fit, bounded in time, every shortfall warn-logged and counted (`FERROSA_SSTABLE_WARM*`, see `ferrosa-sstable` README; FMEA ST-116). `set_sstable_warm_enabled(table, bool)` turns it off per table (tests of cold reads). Recovered and S3-rehydrated generations are not warmed. |
+| Warming | A flushed or compacted generation's data chunks are loaded into the resident cache before its view install (`TableStore::seed_new_reader` → `SSTableReader::warm_resident_cache`), so its first reads do not miss to the device; rate-capped, paused for foreground misses, skipped when it does not fit, bounded in time, every shortfall warn-logged and counted (`FERROSA_SSTABLE_WARM*`, see `ferrosa-sstable` README; FMEA ST-116). `set_sstable_warm_enabled(table, bool)` turns it off per table (tests of cold reads). Before the data chunks, a demand-paged index (`Partitions.db`/`Rows.db` over the buffer limit) is locked whole from free index budget (`SSTableReader::lock_index_ahead`), so the generation's first inline reads are not handed off as `index_mapped`; a short budget locks and evicts nothing (`ferrosa_sstable_index_lock_ahead_total`; FMEA ST-140). Recovered and S3-rehydrated generations are not warmed. |
 | Maintenance | `flush`, `flush_if_needed`, `flush_all`, `poll_compactions`, `truncate`, `sync_sstables_to_s3` |
 | Snapshot/PITR | `create_snapshot_with_store`, `open_from_snapshot_with_store`, `open_from_snapshot` (builds the object store from `config.object_store`; the restore-on-boot entry point), `list/delete_snapshot_with_store` |
 | Restore intent | `restore::RestoreIntent` (`from_env`, `from_vars`, `point_in_time_micros`, `already_applied`, `mark_applied`), `restore::parse_rfc3339_micros`, `ENV_RESTORE_SNAPSHOT` / `ENV_RESTORE_POINT_IN_TIME` / `ENV_RESTORE_FORCE` |
@@ -1737,6 +1763,8 @@ equivalent. Recognized names:
 | `LZ4Compressor`, `LZ4`, `lz4` | LZ4 |
 | `ZstdCompressor`, `Zstd`, `zstd`, `ZSTD` | Zstd (level from `compression.compression_level`/`compression.level`, else `FERROSA_SSTABLE_ZSTD_LEVEL`) |
 | `NoCompressor`, `NoopCompressor` | none |
+| `SnappyCompressor` | Snappy (BTI only; a table set to `fnf` is refused by name) |
+| `DeflateCompressor` | Deflate, zlib default level (BTI only, like Snappy) |
 | empty, `none`, `null`, `false` | none |
 | `compression.enabled` = `false`/`0` | none (checked first, wins over `compression.class`) |
 
@@ -2540,3 +2568,9 @@ Tests: `engine::tests::an_fnf_table_flushes_compacts_restarts_and_reads_back`,
 `changing_a_table_between_bti_and_fnf_keeps_every_row`,
 `write_options_take_the_data_file_format_from_the_table_then_the_node`,
 `runtime_tuning::tests::sstable_format_setting_names_bti_or_fnf_and_refuses_anything_else`.
+## Projected scans judge visibility on the whole row (t_f78d3899)
+
+`range_iter_projected` and `range_iter_projected_fragmented` return SSTable rows
+whose unwanted cells keep their liveness with empty values (see ferrosa-sstable),
+so a row kept alive only by an unread cell is returned, exactly as `range_iter`
+returns it. Evidence: `tests/projected_visibility.rs`.

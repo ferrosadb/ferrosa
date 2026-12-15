@@ -243,6 +243,7 @@ impl OfflineMigration {
                                 ClusteringOrder::None
                             },
                             mask: None,
+                            char_width: None,
                         },
                     )
                 })

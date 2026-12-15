@@ -167,6 +167,7 @@ fn statement_writes(statement: &Statement) -> bool {
         | Statement::Set { .. }
         | Statement::Remove { .. }
         | Statement::Delete { .. }
+        | Statement::MatchCreate { .. }
         | Statement::Merge { .. } => true,
         Statement::Unwind { write, .. } => write.as_deref().is_some_and(statement_writes),
         Statement::Union { arms, .. } => arms.iter().any(statement_writes),
@@ -359,6 +360,8 @@ fn statement_requires_adjacency(statement: &Statement) -> bool {
                 || where_clause.as_ref().is_some_and(expr_requires_adjacency)
         }
         Statement::Subscribe { inner, .. } => statement_requires_adjacency(inner),
+        // A relationship write always maintains the adjacency index.
+        Statement::MatchCreate { .. } => true,
         Statement::Unsubscribe { .. } => false,
         Statement::Merge {
             patterns,
@@ -1561,7 +1564,7 @@ impl GraphEngine {
         let deadline = transaction.as_ref().map_or(query_deadline, |tx| {
             query_deadline.min(tokio::time::Instant::from_std(tx.deadline))
         });
-        let statement = bind_statement_params(parse(query)?, params)?;
+        let statement = parse_named(query).and_then(|s| bind_statement_params(s, params))?;
         let subscription = matches!(statement, Statement::Subscribe { .. });
         let writing = statement_writes(&statement);
         if subscription && (transaction.is_some() || writing) {
@@ -2381,7 +2384,7 @@ impl GraphEngine {
 
     /// Explain a query: parse -> validate -> plan (return plan description).
     pub fn explain(&self, query: &str, keyspace: &str, auth: &AuthContext) -> Result<String> {
-        let statement = parse(query)?;
+        let statement = parse_named(query)?;
         let snap = self.schema.snapshot();
         let logical = validate(&snap, auth, keyspace, statement)?;
         let physical = plan(logical)?;
@@ -2400,7 +2403,7 @@ impl GraphEngine {
         Duration,
         bool,
     )> {
-        let statement = parse(query)?;
+        let statement = parse_named(query)?;
 
         // Verify this is actually a SUBSCRIBE statement.
         match &statement {
@@ -2745,6 +2748,14 @@ fn bind_assignments_params(
         .collect()
 }
 
+/// Parse `query` and give its anonymous labelled nodes internal variables, so
+/// every later stage resolves them like the named form (t_4fdfeb33, t_4620c815).
+fn parse_named(query: &str) -> Result<Statement> {
+    Ok(crate::planner::anonymous::name_anonymous_nodes(parse(
+        query,
+    )?))
+}
+
 fn bind_statement_params(
     statement: Statement,
     params: &HashMap<String, Value>,
@@ -2902,6 +2913,17 @@ fn bind_statement_params(
                 .map(|clause| bind_return_clause_params(clause, params))
                 .transpose()?,
         },
+        Statement::MatchCreate {
+            pattern,
+            where_clause,
+            create,
+        } => Statement::MatchCreate {
+            pattern: bind_patterns_params(pattern, params)?,
+            where_clause: where_clause
+                .map(|expr| bind_expr_params(expr, params))
+                .transpose()?,
+            create: bind_patterns_params(create, params)?,
+        },
         Statement::Unsubscribe { stream_id } => Statement::Unsubscribe { stream_id },
         Statement::Foreach { var, list, body } => Statement::Foreach {
             var,
@@ -2978,6 +3000,7 @@ fn statement_is_returning(stmt: &Statement) -> bool {
         Statement::CallSubquery { return_clause, .. } => return_clause.is_some(),
         Statement::Remove { .. }
         | Statement::Delete { .. }
+        | Statement::MatchCreate { .. }
         | Statement::Foreach { .. }
         | Statement::Subscribe { .. }
         | Statement::Unsubscribe { .. } => false,
@@ -3965,6 +3988,26 @@ fn format_plan(plan: &PhysicalPlan) -> String {
             out.push('}');
             out
         }
+        PhysicalPlan::CreateRelationships {
+            parts,
+            filter,
+            rels,
+            ..
+        } => {
+            let mut out = String::from("CreateRelationships {\n");
+            for part in parts {
+                out.push_str(&format!("  match: {}\n", format_plan(part)));
+            }
+            out.push_str(&format!("  filter: {:?}\n", filter));
+            for rel in rels {
+                out.push_str(&format!(
+                    "  create: ({})-[:{}]->({})\n",
+                    rel.src_var, rel.edge.label, rel.dst_var
+                ));
+            }
+            out.push('}');
+            out
+        }
         PhysicalPlan::DeleteNodes {
             expand,
             variables,
@@ -4289,6 +4332,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -4300,6 +4344,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::Asc,
                 mask: None,
+                char_width: None,
             },
         );
 
@@ -4667,6 +4712,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -4678,6 +4724,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -4689,6 +4736,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::Asc,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -4700,6 +4748,7 @@ mod tests {
                 column_type: "text".to_string(),
                 clustering_order: ClusteringOrder::Asc,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -4711,6 +4760,7 @@ mod tests {
                 column_type: "uuid".to_string(),
                 clustering_order: ClusteringOrder::Asc,
                 mask: None,
+                char_width: None,
             },
         );
         columns.insert(
@@ -4722,6 +4772,7 @@ mod tests {
                 column_type: "float".to_string(),
                 clustering_order: ClusteringOrder::None,
                 mask: None,
+                char_width: None,
             },
         );
 

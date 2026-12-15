@@ -87,7 +87,8 @@ latest change have not yet been measured.
   live `ferrosa-schema` role store via [`SchemaVerifierStore`]. Fail loud: an
   unknown role / bad proof never authenticates, and a `NOLOGIN` role is refused
   even with a valid proof.
-- **Unowned-node posture** (ADR-024) — a node with `auth_enabled=false` seeds and
+- **Unowned-node posture** (ADR-024; the decision and text live in `ferrosa-schema`,
+  shared with Bolt) — a node with `auth_enabled=false` seeds and
   replays no roles, so no login can authenticate. The listener stays bound and
   refuses every login by name — `FATAL` `28000` "no roles are configured on this
   node, so no login can authenticate: enable CQL auth
@@ -159,8 +160,18 @@ latest change have not yet been measured.
   typed by its use (mbx-cache's `CASE WHEN $5` is `bool`). The tag counts inserted plus
   updated rows; `RETURNING` reports those rows only. Refused: `ON CONSTRAINT`, a
   `WHERE` on the target or the update, and tables with triggers (`0A000`). Model
-  `specs/lean4/Ferrosa/Sql/Upsert.lean`; tests `tests/pg_on_conflict.rs`. A plain
-  INSERT of an existing key still overwrites it (no `23505`).
+  `specs/lean4/Ferrosa/Sql/Upsert.lean`; tests `tests/pg_on_conflict.rs`.
+- **A plain `INSERT` never overwrites (t_ffc81e6e)** — where the declared primary key is
+  the storage key, a proposed row whose key exists (committed, written earlier in the
+  transaction, or proposed earlier in the same statement) is refused with PostgreSQL's
+  `23505` (`duplicate key value violates unique constraint "<table>_pkey"`, detail
+  `Key (a, b)=(1, 2) already exists.`, constraint, schema and table fields), and the
+  statement writes nothing. The existing row is read with `read_current_row_for_update`,
+  as `ON CONFLICT` reads it. COPY FROM is checked the same way. A PK-less table's
+  synthetic key is fresh per row, so it keeps duplicates. Test:
+  `tests/pg_ddl_create_table.rs::inserting_an_existing_primary_key_is_a_unique_violation`.
+  Not checked: a key added later with `ALTER TABLE ADD PRIMARY KEY` that is not the
+  storage key (t_bf4e4647).
 - **`(VALUES …)` and `UNNEST(…) [WITH ORDINALITY]` as FROM items (items 5, 6)** — parsed
   and run by ferrosa-sql's general planner. Over the wire, mbx-cache's own statements work
   (`tests/pg_from_rows.rs`):
@@ -269,8 +280,14 @@ latest change have not yet been measured.
   so the front end discards that attempt and re-executes the whole statement on a fresh
   snapshot, as PostgreSQL's READ COMMITTED re-evaluates it. Replies are held until the
   attempt that commits, so the command tag and `RETURNING` rows are that attempt's.
-  Bounded: 20 executions, full-jitter exponential backoff (2 ms doubling, capped at
-  100 ms); exhaustion logs WARN and returns the last `40001`. Any IMPLICIT transaction
+  Bounded by the contention it observes, not by a constant: each lost attempt is a
+  committed write by another writer on the same key, so every loss grows the budget by
+  8 attempts from a floor of 20, up to a hard stop of 4096 executions (t_5d73c2a0). A
+  fixed cap of 20 refused 27% of the statements on a key shared by 16 writers, because
+  the refusal probability of a fixed cap `A` at `N` contenders is `((N-1)/N)^A` —
+  measured 170 of 640, against a predicted 0.275. Full-jitter exponential backoff
+  (2 ms doubling, capped at 100 ms); exhaustion logs WARN and returns the last `40001`.
+  Any IMPLICIT transaction
   (no `BEGIN`) records no read set: it is judged by the rows it writes, so
   `UPDATE t ... FROM UNNEST(...)` no longer loses to a concurrent `INSERT` of other rows
   into `t`, and a read-only implicit statement (a `SELECT`, including the streamed ones
@@ -284,7 +301,9 @@ latest change have not yet been measured.
   `ferrosa_pg_autocommit_recovered_total`, `ferrosa_pg_autocommit_retry_exhausted_total`.
   Tests: the hot-key upsert, `FROM UNNEST`, explicit-block and `RETURNING` tests in
   `tests/pg_update_predicates.rs` and `tests/pg_update_predicates_cluster.rs`;
-  `autocommit_retry::tests` (classification, the cap, backoff).
+  `autocommit_retry::tests` (classification, budget growth, backoff),
+  `sixteen_clients_on_one_hot_key_never_surface_40001` (16 writers, one key, zero
+  `40001`).
   A `SET` value may READ a column. `UPDATE t SET c = c + 1` (pgbench's `abalance = abalance + :delta`)
   reads the row's current value first — the committed storage image, with the open
   transaction's own buffered writes overlaid, so an earlier statement in the same
@@ -438,6 +457,11 @@ latest change have not yet been measured.
     does not honor it decodes the two bytes as an unknown escape (`22P04`) and the whole load fails
     at the client's `PQendcopy`. `copy_decode` recognises a lone `\.` line as end-of-data: it is
     never a row, and anything the client flushes after it is ignored.
+  - **Simple or extended protocol.** A `COPY` sent as a simple `Query` ends with
+    `ReadyForQuery`. A prepared one (`Parse`/`Bind`/`Execute`, what a driver's `copy_in` sends)
+    ends at `CommandComplete`; the client's `Sync` brings `ReadyForQuery`, and after an error
+    the session skips to that `Sync`. A `Sync` or `Flush` that arrives during copy-in is
+    ignored, as PostgreSQL ignores it (t_9fa8d05e).
   - **Acknowledged exactly once.** `CopyInResponse` is the single cue for the client to start
     streaming, so it is sent **once and only once**: the frame is written before the payload is
     read, and the reply buffer is emptied before the tail (`COPY n` / the error, plus
@@ -694,7 +718,14 @@ the first column as partition key and the rest as ascending clustering columns.
 Types go through `pg_types::cql_type_for_pg_name`; an unmapped type is `42704`
 naming it; `json`/`jsonb` create a CQL `jsonb` column (T-161a, D11).
 `varchar(n)` and `numeric(p,s)` store as unbounded `text`/`decimal`: the length
-and precision are not enforced. An existing table is `42P07`, or a success
+and precision are not enforced. `char(n)` / `character(n)` is different and IS
+enforced (t_32ad6b5f): it parses to its own `PgType::Char`, the declared width is
+recorded on `ColumnMetadata::char_width`, and a value is blank-padded to that width
+on write AND on read, so `'ab'` and `'ab  '` are one value — comparing a `char(4)`
+column with `'ab'` matches the stored `'ab  '`, as PostgreSQL's `bpchareq` does. A
+value longer than `n` is `22001`, never silently truncated. Bare `char` is
+`char(1)`. The field is `Option` and `#[serde(default)]`, so a schema persisted
+before it existed loads unchanged with no width, and no migration is needed. An existing table is `42P07`, or a success
 under `IF NOT EXISTS` with no NOTICE (there is no `NoticeResponse`). A missing
 keyspace is `3F000`; DDL in a transaction block is `25001`; a context without a
 `ddl` executor refuses `0A000`. Unsupported clauses keep their `0A000` names.

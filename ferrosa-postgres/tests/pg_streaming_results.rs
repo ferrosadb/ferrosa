@@ -137,6 +137,7 @@ fn column(name: &str, kind: ColumnKind, ty: &str, position: i32) -> ColumnMetada
         column_type: ty.to_string(),
         clustering_order: ClusteringOrder::None,
         mask: None,
+        char_width: None,
     }
 }
 

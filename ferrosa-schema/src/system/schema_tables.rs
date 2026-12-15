@@ -256,16 +256,49 @@ pub fn query_columns(snap: &SchemaSnapshot) -> Vec<ColumnRow> {
 ///   it as a phantom UDT (`Missing UDT: <ks>, varchar`), rejecting the whole
 ///   cluster-metadata fetch so no client can connect. Cassandra advertises `text`.
 ///   The replace covers nested forms (`set<varchar>`, `frozen<set<varchar>>`).
+/// - `tuple<...>` → `frozen<tuple<...>>` (t_9bc4db01): a tuple is always
+///   frozen, and Cassandra says so in its schema tables, nested ones included.
 ///
 /// Other types pass through unchanged.
 fn rewrite_unsupported_types(ty: &str) -> String {
     if ty.starts_with("vector<") {
         return "blob".to_string();
     }
-    if ty.contains("varchar") {
-        return ty.replace("varchar", "text");
+    freeze_tuples(&ty.replace("varchar", "text"))
+}
+
+/// Wrap every `tuple<...>` not already inside `frozen<...>` in `frozen<>`.
+///
+/// A type string with unbalanced `>` is returned with the tuples it could
+/// match wrapped and the rest untouched; it came from our own DDL, so this
+/// only renders, it never validates.
+fn freeze_tuples(ty: &str) -> String {
+    const TUPLE: &str = "tuple<";
+    const FROZEN: &str = "frozen<";
+    let mut out = String::with_capacity(ty.len() + 8);
+    // One entry per open `<`: did this level open a `frozen<` we added?
+    let mut opened_by_us: Vec<bool> = Vec::new();
+    let mut rest = ty;
+    while let Some(c) = rest.chars().next() {
+        if rest.starts_with(TUPLE) {
+            let already = out.ends_with(FROZEN);
+            if !already {
+                out.push_str(FROZEN);
+            }
+            out.push_str(TUPLE);
+            opened_by_us.push(!already);
+            rest = &rest[TUPLE.len()..];
+            continue;
+        }
+        out.push(c);
+        match c {
+            '<' => opened_by_us.push(false),
+            '>' if opened_by_us.pop() == Some(true) => out.push('>'),
+            _ => {}
+        }
+        rest = &rest[c.len_utf8()..];
     }
-    ty.to_string()
+    out
 }
 
 /// Virtual system table entries for `system_schema.tables`.
@@ -753,6 +786,7 @@ mod tests {
             column_type: "text".to_string(),
             clustering_order: ClusteringOrder::None,
             mask: None,
+            char_width: None,
         }
     }
 
@@ -947,6 +981,28 @@ mod tests {
         );
         assert_eq!(rewrite_unsupported_types("text"), "text");
         assert_eq!(rewrite_unsupported_types("int"), "int");
+    }
+
+    /// t_9bc4db01: a tuple is reported frozen, as Cassandra reports it, at any
+    /// depth, and an already-frozen tuple is not wrapped twice.
+    #[test]
+    fn tuples_are_reported_frozen() {
+        for (stored, reported) in [
+            ("tuple<int, text>", "frozen<tuple<int, text>>"),
+            ("frozen<tuple<int, text>>", "frozen<tuple<int, text>>"),
+            (
+                "list<tuple<int, varchar>>",
+                "list<frozen<tuple<int, text>>>",
+            ),
+            (
+                "map<text, tuple<int, tuple<text, int>>>",
+                "map<text, frozen<tuple<int, frozen<tuple<text, int>>>>>",
+            ),
+            ("frozen<list<int>>", "frozen<list<int>>"),
+            ("int", "int"),
+        ] {
+            assert_eq!(rewrite_unsupported_types(stored), reported, "{stored}");
+        }
     }
 
     /// Regression test: cqlsh expects `tokens` in system_schema.columns for

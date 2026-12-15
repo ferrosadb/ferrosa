@@ -42,7 +42,7 @@ same encode/decode without depending on this large crate.
 | `parser` | ~5.9k | Recursive-descent CQL parser → `Statement` AST |
 | `connection` | ~4.0k | Per-connection state machine, handshake, per-opcode dispatch, PREPARE variable metadata, subscription pump |
 | `bridge` | ~2.7k | `Term`↔`CqlValue`↔storage conversions, server-side fn eval, **row-codec re-export** |
-| `frame` | ~1.4k | CQL header/body codec, opcodes, LZ4/Snappy compression, streaming flag |
+| `frame` | ~1.4k | CQL header/body codec, opcodes, LZ4/Snappy compression (v4; v5 segments are LZ4 only, CQL-36), streaming flag |
 | `lexer` | ~1.4k | Hand-written CQL tokenizer |
 | `accord_router` | ~1.2k | LWT-on-Accord routing decisions + CAS execute-phase logic |
 | `local_lwt` | ~0.3k | Per-partition lock making standalone `IF` read-evaluate-write atomic |
@@ -296,6 +296,37 @@ See [data-flow.md](data-flow.md) for the sequence diagrams.
   connections that reconnect after a DDL can still receive the missed event.
   The forwarder is the sole replay path: each retained event is delivered at
   most once, preventing duplicate client metadata refreshes after index DDL.
+- **Bound "not set" values (v4+).** A `[value]` of length -2 decodes to
+  `Term::Unset`; -1 is null; any other negative length is a protocol error.
+  `connection::apply_unset_values` runs on every bound statement (QUERY with
+  values, EXECUTE, BATCH members) before routing: an unset INSERT value or SET
+  assignment is dropped so the stored cell is untouched, an unset
+  `USING TIMESTAMP`/`TTL` is absent, and an unset WHERE/IF value or map key is
+  refused naming the column. EXECUTE skips its fast paths when any value is
+  unset (FMEA CQL-33, t_55203bf0).
+- **Built-in aggregate result types.** `avg`/`sum`/`min`/`max` are typed in
+  ROWS and PREPARED metadata by `router::builtin_aggregate_result_type`, and
+  the value is encoded from that same table, so a driver can always decode by
+  the metadata (FMEA CQL-34, t_c8e4a581).
+- **Counter tables.** A table with a counter column is a counter table: its
+  non-key columns must all be counters, no key column may be one
+  (`validate_counter_columns`, CREATE TABLE), and every INSERT path refuses it
+  (`refuse_insert_into_counter_table`); counters change only by UPDATE
+  (FMEA CQL-35, t_09812803).
+- **Column types resolve at DDL time.** CREATE TABLE and ALTER TABLE ADD
+  resolve every column type (`refuse_unknown_column_types`) and refuse an
+  unknown one with `Unknown type ks.name` (FMEA CQL-36, t_e3ba3c8b).
+- **Not-applied LWT results.** `not_applied_columns` picks the columns a
+  failed conditional write shows, for the standalone and the Accord path:
+  none for a missing row, the whole row for `IF [NOT] EXISTS`, the
+  conditioned columns for `IF <col>` (FMEA CQL-37, t_05ab006c).
+- **Built-in call column names.** An unaliased `writetime(c)` / `ttl(c)` is
+  named by its call text through `router::builtin_call_column_name`, in the
+  execute path and the PREPARE metadata alike (FMEA CQL-39, t_fd1c60ec).
+- **system_schema.types.** Field types are rendered by
+  `bridge::udt_field_type_name` (every collection, tuple and user type
+  frozen), and the route filters and projects like system_schema.columns
+  (FMEA CQL-38, t_cdc02e9c).
 - Remaining v5-only features not yet complete are tracked in
   [roadmap.md](roadmap.md).
 

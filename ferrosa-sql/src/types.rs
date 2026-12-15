@@ -241,6 +241,28 @@ impl Value {
                 cmp_arrays(&a.items, &b.items)
             }
             (Value::Interval(a), Value::Interval(b)) => Some(a.cmp(b)),
+            // Numeric against an integer or a float compares BY VALUE (t_f18876d4).
+            // PostgreSQL has one numeric comparison domain, so `n = 1` matches a
+            // numeric holding 1. Reporting UNKNOWN made the predicate false and the
+            // query returned no rows. Exact where the operand is exact: `Int` is
+            // widened to the numeric it is, not through `f64`, so a value beyond
+            // 2^53 is not rounded into equality with its neighbour.
+            (Value::Numeric { unscaled, scale }, Value::Int(i)) => {
+                Some(cmp_numeric(unscaled, *scale, &BigInt::from(*i), 0))
+            }
+            (Value::Int(i), Value::Numeric { unscaled, scale }) => {
+                Some(cmp_numeric(&BigInt::from(*i), 0, unscaled, *scale))
+            }
+            // A float is compared through its exact binary value, not by rounding the
+            // numeric to `f64`: `BigDecimal::from_f64` is the exact rational the f64
+            // denotes, so 0.1 numeric and the f64 nearest 0.1 are NOT equal, which is
+            // what PostgreSQL says. NaN is UNKNOWN, as for every float comparison.
+            (Value::Numeric { unscaled, scale }, Value::Float(f)) => {
+                cmp_numeric_float(unscaled, *scale, f.0)
+            }
+            (Value::Float(f), Value::Numeric { unscaled, scale }) => {
+                cmp_numeric_float(unscaled, *scale, f.0).map(Ordering::reverse)
+            }
             // Cross-type and NULL are UNKNOWN. Listed by first operand so a new
             // `Value` variant is a compile error here, not a silent UNKNOWN.
             (
@@ -305,7 +327,7 @@ fn normalize_numeric(mut unscaled: BigInt, mut scale: i32) -> (BigInt, i32) {
 /// Compare two decimals by value by aligning their scales. The decimal with the
 /// SMALLER scale is multiplied up to the larger scale (`unscaled * 10^delta`),
 /// then the two unscaled integers are compared directly. All integer math.
-fn cmp_numeric(ua: &BigInt, sa: i32, ub: &BigInt, sb: i32) -> Ordering {
+pub(crate) fn cmp_numeric(ua: &BigInt, sa: i32, ub: &BigInt, sb: i32) -> Ordering {
     if sa == sb {
         return ua.cmp(ub);
     }
@@ -313,6 +335,90 @@ fn cmp_numeric(ua: &BigInt, sa: i32, ub: &BigInt, sb: i32) -> Ordering {
     let scaled_a = scale_up(ua, max_scale - sa);
     let scaled_b = scale_up(ub, max_scale - sb);
     scaled_a.cmp(&scaled_b)
+}
+
+/// Compare a `numeric` (`unscaled / 10^scale`) with an `f64`, exactly.
+///
+/// An `f64` is a rational `mantissa * 2^exponent`, so the comparison can be done in
+/// integers with no rounding on either side: scale the numeric by `10^scale` to get
+/// `unscaled`, and the float by its binary exponent to get an integer. Comparing
+/// `unscaled * 2^k` with `mantissa * 10^scale` is exact.
+///
+/// Doing it by rounding the numeric to `f64` instead would make `0.1::numeric` equal
+/// the float nearest 0.1 (it is not) and would round a value beyond 2^53 into equality
+/// with its neighbour — the same class of silent wrong answer as the missing arm this
+/// replaces. NaN is UNKNOWN, matching every other float comparison here.
+pub(crate) fn cmp_numeric_float(unscaled: &BigInt, scale: i32, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f.is_infinite() {
+        return Some(if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    // Exact decomposition: f = mantissa * 2^exp2 with mantissa an integer.
+    let (mantissa, exp2) = exact_binary(f);
+    let ten = BigInt::from(10);
+    // numeric = unscaled / 10^scale. Compare unscaled * 2^exp2 (as a rational over
+    // 10^scale) against mantissa. Bring both to a common integer:
+    //   numeric ⋚ f  ⟺  unscaled * 2^exp2 ⋚ mantissa * 10^scale
+    // A negative `exp2` divides on the left; move it to the right as a
+    // multiplication only after REDUCING the common power of two, or the two
+    // sides are compared at different scales. Concretely: write both sides over
+    // the common denominator `2^-exp2 * 10^scale` for `exp2 < 0, scale >= 0`:
+    //   unscaled            ⋚  mantissa * 10^scale * 2^-exp2   -- wrong, the left
+    //   is already divided. Instead compare
+    //   unscaled * 2^k      ⋚  mantissa * 10^scale            with k = -exp2,
+    // and REDUCE 2^k against `mantissa` first when it divides evenly.
+    // numeric = p / q with p = unscaled, q = 10^scale.  f = m * 2^e.
+    //   p/q ⋚ m*2^e   ⟺   p * 2^(-e) ⋚ m * q * 2^e
+    // Exactly one of the two powers is positive, so both sides are integers and
+    // nothing is rounded. Negative `scale` means the numeric is `p * 10^|scale|`.
+    let p = unscaled.clone();
+    let q = if scale >= 0 {
+        ten.pow(scale as u32)
+    } else {
+        BigInt::from(1)
+    };
+    let p = p * if scale < 0 {
+        ten.pow(scale.unsigned_abs())
+    } else {
+        BigInt::from(1)
+    };
+    let two = BigInt::from(2);
+    let left = if exp2 < 0 {
+        p * two.pow(exp2.unsigned_abs())
+    } else {
+        p
+    };
+    let right = if exp2 < 0 {
+        &mantissa * q
+    } else {
+        &mantissa * q * two.pow(exp2 as u32)
+    };
+    Some(left.cmp(&right))
+}
+
+/// `f` as `(mantissa, exp2)` with `f == mantissa * 2^exp2`, exactly. `f` must be
+/// finite and non-zero.
+fn exact_binary(f: f64) -> (BigInt, i32) {
+    let bits = f.to_bits();
+    let sign = if bits >> 63 == 0 { 1i64 } else { -1 };
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & 0xf_ffff_ffff_ffff;
+    let (mantissa, exp2) = if exponent_bits == 0 {
+        // Subnormal: no implicit leading bit.
+        (fraction as i64, -1074)
+    } else {
+        (
+            (fraction | 0x10_0000_0000_0000) as i64,
+            exponent_bits - 1075,
+        )
+    };
+    (BigInt::from(sign * mantissa), exp2)
 }
 
 /// Multiply `n` by `10^power` (power >= 0). A non-positive power returns `n`.
@@ -354,6 +460,10 @@ pub enum ColumnType {
     TextArray,
     /// A one-dimensional array of `ArrayElem` (`int8[]`, `jsonb[]`, `oid[]`, ...).
     Array(ArrayElem),
+    /// `void` (OID 2278): the result of a function that returns nothing
+    /// (`pg_sleep`). Its value is not NULL; its text and binary forms are both
+    /// empty. Carried as `Value::Text("")`.
+    Void,
     /// `oid` (OID 26): an unsigned 32-bit object identifier, carried as
     /// `Value::Int` in `[0, 2^32)`. Catalog OID columns use it; an `int4` cannot
     /// carry the synthetic OIDs at or above 2^31 (`Sql/Oid.lean`).
@@ -648,11 +758,41 @@ mod tests {
             Value::numeric(BigInt::from(12), -2).sql_cmp(&Value::numeric(BigInt::from(1199), 0)),
             Some(Ordering::Greater)
         );
-        // Cross-type / NULL is UNKNOWN.
+        // A numeric compared with an integer compares BY VALUE (t_f18876d4).
+        // PostgreSQL has one numeric comparison domain: `numeric = int` is the
+        // same question as `numeric = numeric`, so a row whose numeric holds 1
+        // matches `WHERE n = 1`. Reporting UNKNOWN here made the predicate false
+        // and the query returned no rows at all.
         assert_eq!(
             Value::numeric(BigInt::from(1), 0).sql_cmp(&Value::Int(1)),
-            None
+            Some(Ordering::Equal)
         );
+        assert_eq!(
+            Value::numeric(BigInt::from(199), 2).sql_cmp(&Value::Int(2)),
+            Some(Ordering::Less),
+            "1.99 < 2"
+        );
+        assert_eq!(
+            Value::Int(2).sql_cmp(&Value::numeric(BigInt::from(199), 2)),
+            Some(Ordering::Greater),
+            "the relation is symmetric"
+        );
+        // Against a float, exactly: 0.1 must not compare equal to the f64 nearest
+        // 0.1 through an int, and a bigint beyond 2^53 must not be rounded.
+        assert_eq!(
+            Value::numeric(BigInt::from(1), 1).sql_cmp(&Value::float(0.5)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            Value::Numeric {
+                unscaled: BigInt::from(9_007_199_254_740_993i64), // 2^53 + 1
+                scale: 0
+            }
+            .sql_cmp(&Value::float(9_007_199_254_740_992.0)), // 2^53 exactly
+            Some(Ordering::Greater),
+            "a bigint beyond f64's exact range must not be rounded into equality"
+        );
+        // NULL stays UNKNOWN: three-valued logic, not a comparison.
         assert_eq!(
             Value::numeric(BigInt::from(1), 0).sql_cmp(&Value::Null),
             None
