@@ -7,6 +7,7 @@
 pub mod eager_index;
 pub mod index;
 pub mod mem_index;
+mod mem_partition;
 #[cfg(feature = "skiplist-memtable")]
 mod point_index;
 pub mod sharded;
@@ -898,6 +899,149 @@ pub trait Memtable: Send + Sync {
     fn min_timestamp(&self) -> i64 {
         i64::MIN
     }
+
+    // ------------------------------------------------------------------
+    // Intent-named reads (t_2bc9b809). Every reader outside this module
+    // states WHAT it reads, so a backing can answer from its own row
+    // structure instead of handing out a whole `Partition`. The defaults
+    // below are built on `get`, `range_iter`, `for_each_partition`,
+    // `for_each_partition_cloned` and `snapshot`, and return exactly what
+    // those return.
+    // ------------------------------------------------------------------
+
+    /// The partition-level deletion of `key`, or `None` when the memtable holds
+    /// no partition for it. A table tombstone is read this way.
+    fn partition_deletion(&self, key: &DecoratedKey) -> Result<Option<DeletionTime>> {
+        Ok(self.get(key)?.map(|partition| partition.deletion))
+    }
+
+    /// The one row of `key` whose clustering key is exactly `clustering`,
+    /// with the partition's deletion and static row, as a partition holding at
+    /// most that row. `None` when the memtable holds nothing that bears on it:
+    /// no such row, a live partition deletion and no static row.
+    fn get_row(&self, key: &DecoratedKey, clustering: &[u8]) -> Result<Option<Partition>> {
+        Ok(self
+            .get(key)?
+            .and_then(|partition| partition_with_matching_clustering(&partition, clustering)))
+    }
+
+    /// The rows of `key` that `slice` selects, in clustering order, with the
+    /// partition's deletion and static row. `None` when the memtable holds no
+    /// partition for `key`.
+    fn read_slice(&self, key: &DecoratedKey, slice: RowSlice<'_>) -> Result<Option<Partition>> {
+        Ok(self
+            .get(key)?
+            .map(|partition| slice_partition(&partition, slice)))
+    }
+
+    /// Visit every partition in token order within `[start, end]`, borrowed,
+    /// until `visit` returns `false`. The read-only scan: see
+    /// [`Memtable::for_each_partition`] for why it must not hand out an `Arc`.
+    fn scan(
+        &self,
+        start: Option<&DecoratedKey>,
+        end: Option<&DecoratedKey>,
+        visit: &mut dyn FnMut(&Partition) -> bool,
+    ) {
+        self.for_each_partition(start, end, visit)
+    }
+
+    /// Every partition in token order within `[start, end]`, lazily, as a
+    /// source a range merge pulls from. See [`Memtable::range_iter`].
+    fn scan_sources<'a>(
+        &'a self,
+        start: Option<&DecoratedKey>,
+        end: Option<&DecoratedKey>,
+    ) -> Box<dyn Iterator<Item = Arc<Partition>> + Send + 'a> {
+        self.range_iter(start, end)
+    }
+
+    /// Visit every partition in token order, each an owned copy taken with
+    /// no lock held during `visit`: for a visitor that does real work per row.
+    /// See [`Memtable::for_each_partition_cloned`].
+    fn scan_owned(
+        &self,
+        start: Option<&DecoratedKey>,
+        end: Option<&DecoratedKey>,
+        visit: &mut dyn FnMut(&Partition),
+    ) {
+        self.for_each_partition_cloned(start, end, visit)
+    }
+
+    /// Every partition, rows in clustering order, partitions in token order,
+    /// owned: what a flush writes. See [`Memtable::snapshot`].
+    fn flush_rows(&self) -> Vec<Partition> {
+        self.snapshot()
+    }
+}
+
+/// Which rows of one partition a [`Memtable::read_slice`] selects.
+#[derive(Clone, Copy)]
+pub struct RowSlice<'a> {
+    /// Only rows whose clustering key sorts strictly after this one.
+    pub after: Option<&'a [u8]>,
+    /// At most this many rows; `0` selects every row and ignores `after`.
+    pub limit: usize,
+    /// The table's clustering order.
+    pub order: &'a ferrosa_common::ClusteringComparator,
+}
+
+impl<'a> RowSlice<'a> {
+    /// Every row of the partition.
+    pub fn all(order: &'a ferrosa_common::ClusteringComparator) -> Self {
+        Self {
+            after: None,
+            limit: 0,
+            order,
+        }
+    }
+}
+
+/// The rows of `partition` that `slice` selects, with its deletion and static
+/// row. Rows are shared, not copied.
+fn slice_partition(partition: &Partition, slice: RowSlice<'_>) -> Partition {
+    if slice.limit == 0 {
+        return partition.clone();
+    }
+    Partition {
+        key: partition.key.clone(),
+        deletion: partition.deletion,
+        static_row: partition.static_row.clone(),
+        rows: partition
+            .rows
+            .iter()
+            .filter(|row| {
+                slice
+                    .after
+                    .is_none_or(|after| slice.order.compare(&row.clustering, after).is_gt())
+            })
+            .take(slice.limit)
+            .cloned()
+            .collect(),
+    }
+}
+
+/// `partition` cut down to the row whose clustering key is `clustering`, or
+/// `None` when that leaves nothing a read must see.
+fn partition_with_matching_clustering(
+    partition: &Partition,
+    clustering: &[u8],
+) -> Option<Partition> {
+    let rows: Vec<Arc<Row>> = partition
+        .rows
+        .iter()
+        .filter(|row| row.clustering == clustering)
+        .map(Arc::clone)
+        .collect();
+    if rows.is_empty() && partition.deletion.is_live() && partition.static_row.is_none() {
+        return None;
+    }
+    Some(Partition {
+        key: partition.key.clone(),
+        deletion: partition.deletion,
+        static_row: partition.static_row.clone(),
+        rows,
+    })
 }
 
 /// The smallest timestamp a row carries: its cells, primary-key liveness and

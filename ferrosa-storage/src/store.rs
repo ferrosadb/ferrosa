@@ -2767,13 +2767,13 @@ impl<R: ReadAt + Send + Sync + 'static> OwnedMerger<R> {
             .as_deref()
             .map(|wanted| unsafe { &*(wanted as *const [u16]) });
 
-        let active_iter = view_ref.active.range_iter(start.as_ref(), end.as_ref());
+        let active_iter = view_ref.active.scan_sources(start.as_ref(), end.as_ref());
         // Every sealed memtable still being flushed is a source, as in the
         // other range producers.
         let flushing_iters: Vec<_> = view_ref
             .flushing
             .iter()
-            .map(|sealed| sealed.memtable.range_iter(start.as_ref(), end.as_ref()))
+            .map(|sealed| sealed.memtable.scan_sources(start.as_ref(), end.as_ref()))
             .collect();
         let merger = match wanted_ref {
             Some(wanted) => crate::range_merger::merger_for_projected_sources_with_mappings(
@@ -3748,55 +3748,6 @@ fn position_iter_at_token<R: ReadAt + Send + Sync + 'static>(
         iter.skip_to_next_partition()?;
     }
     Ok(())
-}
-
-fn partition_with_matching_clustering(
-    partition: &Partition,
-    clustering: &[u8],
-) -> Option<Partition> {
-    let rows: Vec<Arc<Row>> = partition
-        .rows
-        .iter()
-        .filter(|row| row.clustering == clustering)
-        .map(Arc::clone)
-        .collect();
-
-    if rows.is_empty() && partition.deletion.is_live() && partition.static_row.is_none() {
-        return None;
-    }
-
-    Some(Partition {
-        key: partition.key.clone(),
-        deletion: partition.deletion,
-        static_row: partition.static_row.clone(),
-        rows,
-    })
-}
-
-fn clone_partition_limited(
-    partition: &Partition,
-    start_clustering: Option<&[u8]>,
-    row_limit: usize,
-    order: &ferrosa_common::ClusteringComparator,
-) -> Partition {
-    if row_limit == 0 {
-        return partition.clone();
-    }
-
-    Partition {
-        key: partition.key.clone(),
-        deletion: partition.deletion,
-        static_row: partition.static_row.clone(),
-        rows: partition
-            .rows
-            .iter()
-            .filter(|row| {
-                start_clustering.is_none_or(|start| order.compare(&row.clustering, start).is_gt())
-            })
-            .take(row_limit)
-            .cloned()
-            .collect(),
-    }
 }
 
 /// Add one live row to a scalar memtable index using the same predicate and
@@ -5413,12 +5364,12 @@ impl<F: FlushTarget> TableStore<F> {
         let key = crate::table_tombstone::table_tombstone_key_ref();
         let mut best = DeletionTime::LIVE;
         let mut corrupt: Option<CorruptSstableId> = None;
-        if let Some(p) = guard.active.get(key)? {
-            best = crate::table_tombstone::newest_deletion(best, p.deletion);
+        if let Some(deletion) = guard.active.partition_deletion(key)? {
+            best = crate::table_tombstone::newest_deletion(best, deletion);
         }
         for sealed in guard.flushing.iter() {
-            if let Some(p) = sealed.memtable.get(key)? {
-                best = crate::table_tombstone::newest_deletion(best, p.deletion);
+            if let Some(deletion) = sealed.memtable.partition_deletion(key)? {
+                best = crate::table_tombstone::newest_deletion(best, deletion);
             }
         }
         let token = key.token.0;
@@ -5553,33 +5504,34 @@ impl<F: FlushTarget> TableStore<F> {
         let mut sstables_skipped_by_timestamp = 0u64;
         let mut sstables_unbounded = 0u64;
 
+        // The memtables' share of the read. Coverage observes the slice, which
+        // is the whole partition whenever coverage is tracked: a table without
+        // clustering columns holds at most one row per partition, and coverage
+        // requires no start bound.
+        let order = self.clustering_order();
+        let slice = crate::memtable::RowSlice {
+            after: start_clustering,
+            limit: row_limit,
+            order: &order,
+        };
+
         // Active memtable
-        if let Some(p) = guard.active.get(key)? {
+        if let Some(p) = guard.active.read_slice(key, slice)? {
             memtable_hits += 1;
             if let Some(coverage) = coverage.as_mut() {
                 coverage.observe(&p);
             }
-            sources.push(clone_partition_limited(
-                &p,
-                start_clustering,
-                row_limit,
-                &self.clustering_order(),
-            ));
+            sources.push(p);
         }
 
         // Flushing memtable
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            if let Some(p) = flushing.get(key)? {
+            if let Some(p) = flushing.read_slice(key, slice)? {
                 flushing_hits += 1;
                 if let Some(coverage) = coverage.as_mut() {
                     coverage.observe(&p);
                 }
-                sources.push(clone_partition_limited(
-                    &p,
-                    start_clustering,
-                    row_limit,
-                    &self.clustering_order(),
-                ));
+                sources.push(p);
             }
         }
 
@@ -5864,17 +5816,13 @@ impl<F: FlushTarget> TableStore<F> {
         let mut sources: Vec<Partition> = Vec::new();
         let mut corrupt: Option<CorruptSstableId> = None;
 
-        if let Some(p) = guard.active.get(key)? {
-            if let Some(filtered) = partition_with_matching_clustering(&p, clustering) {
-                sources.push(filtered);
-            }
+        if let Some(filtered) = guard.active.get_row(key, clustering)? {
+            sources.push(filtered);
         }
 
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            if let Some(p) = flushing.get(key)? {
-                if let Some(filtered) = partition_with_matching_clustering(&p, clustering) {
-                    sources.push(filtered);
-                }
+            if let Some(filtered) = flushing.get_row(key, clustering)? {
+                sources.push(filtered);
             }
         }
 
@@ -6084,22 +6032,23 @@ impl<F: FlushTarget> TableStore<F> {
         let mut partition_delete_at = ferrosa_sstable::types::DeletionTime::LIVE;
         let mut mem_row_iters: Vec<std::vec::IntoIter<Arc<Row>>> = Vec::new();
 
-        if let Some(partition) = guard.active.get(key)? {
+        let every_row = crate::memtable::RowSlice::all(&order);
+        if let Some(partition) = guard.active.read_slice(key, every_row)? {
             if partition.deletion.marked_for_delete_at > partition_delete_at.marked_for_delete_at {
                 partition_delete_at = partition.deletion;
             }
-            let mut rows = partition.rows.clone();
+            let mut rows = partition.rows;
             rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
             mem_row_iters.push(rows.into_iter());
         }
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            if let Some(partition) = flushing.get(key)? {
+            if let Some(partition) = flushing.read_slice(key, every_row)? {
                 if partition.deletion.marked_for_delete_at
                     > partition_delete_at.marked_for_delete_at
                 {
                     partition_delete_at = partition.deletion;
                 }
-                let mut rows = partition.rows.clone();
+                let mut rows = partition.rows;
                 rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
                 mem_row_iters.push(rows.into_iter());
             }
@@ -6790,7 +6739,7 @@ impl<F: FlushTarget> TableStore<F> {
         // "maybe a late write" — conservative in the safe direction, since a
         // write that lands during the snapshot also bumps it and forces the walk.
         let snapshot_epoch = old_active.write_epoch();
-        let mut partitions = old_active.snapshot();
+        let mut partitions = old_active.flush_rows();
         crate::metrics::observe_flush_phase(
             crate::metrics::FlushPhase::SnapshotMemtable,
             phase_start.elapsed(),
@@ -7499,7 +7448,7 @@ impl<F: FlushTarget> TableStore<F> {
         // Loaded once, and only if something actually needs replaying.
         let mut replay_ctx = None;
         if late_writer_drain_needed(old_active.as_ref(), snapshot_epoch) {
-            old_active.for_each_partition(None, None, &mut |p| {
+            old_active.scan(None, None, &mut |p| {
                 if !late_partition_needs_replay(&flushed_by_key, &expanded_keys, p) {
                     return true;
                 }
@@ -7751,7 +7700,7 @@ impl<F: FlushTarget> TableStore<F> {
             };
             let mut replay_ctx = None;
             let order = self.clustering_order();
-            old_active.for_each_partition(None, None, &mut |p| {
+            old_active.scan(None, None, &mut |p| {
                 let images = by_key.get(&p.key).map(Vec::as_slice).unwrap_or(&[]);
                 if !segmented_partition_needs_replay(images, p, &order) {
                     return true;
@@ -7975,7 +7924,7 @@ impl<F: FlushTarget> TableStore<F> {
         // check skips this walk entirely when nothing landed after the snapshot.
         let mut replay_ctx = None;
         if late_writer_drain_needed(old_active.as_ref(), snapshot_epoch) {
-            old_active.for_each_partition(None, None, &mut |p| {
+            old_active.scan(None, None, &mut |p| {
                 if !late_partition_needs_replay(&flushed_by_key, &expanded_keys, p) {
                     return true;
                 }
@@ -8112,14 +8061,14 @@ impl<F: FlushTarget> TableStore<F> {
         let end_owned = end.cloned();
         let active_iter = view
             .active
-            .range_iter(start_owned.as_ref(), end_owned.as_ref());
+            .scan_sources(start_owned.as_ref(), end_owned.as_ref());
         let flushing_iters: Vec<_> = view
             .flushing
             .iter()
             .map(|sealed| {
                 sealed
                     .memtable
-                    .range_iter(start_owned.as_ref(), end_owned.as_ref())
+                    .scan_sources(start_owned.as_ref(), end_owned.as_ref())
             })
             .collect();
         // Open readers for descriptors overlapping the key window (pooled).
@@ -8501,22 +8450,20 @@ impl<F: FlushTarget> TableStore<F> {
         // `Arc::make_mut` at refcount > 1 and copy-on-write the whole partition
         // while this scan holds it. Borrowing keeps the memtable sole owner; the
         // clone we take is the one this function already needs to return.
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if matched.len() >= limit {
-                    return false;
-                }
-                if in_range(p.key.token.0) {
-                    matched.push(p.clone());
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if matched.len() >= limit {
+                return false;
+            }
+            if in_range(p.key.token.0) {
+                matched.push(p.clone());
+            }
+            true
+        });
 
         // Flushing memtable (if any).
         if matched.len() < limit {
             for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-                for p in flushing.range_iter(None, None) {
+                for p in flushing.scan_sources(None, None) {
                     if matched.len() >= limit {
                         break;
                     }
@@ -8738,14 +8685,12 @@ impl<F: FlushTarget> TableStore<F> {
         // here: sealed/flushing memtables take no writes, so their `Arc`s are
         // free and stay as they are below.
         let mut mem_active: Vec<Arc<Partition>> = Vec::new();
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if in_range(p.key.token.0) {
-                    mem_active.push(Arc::new(p.clone()));
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if in_range(p.key.token.0) {
+                mem_active.push(Arc::new(p.clone()));
+            }
+            true
+        });
         mem_active.sort_by(|a, b| a.key.cmp(&b.key));
         vec_sources.push(PartitionSource::new(mem_active));
 
@@ -8753,7 +8698,7 @@ impl<F: FlushTarget> TableStore<F> {
         for sealed in guard.flushing.iter() {
             let mut mem_flushing: Vec<Arc<Partition>> = sealed
                 .memtable
-                .range_iter(None, None)
+                .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| in_range(p.key.token.0))
                 .collect();
             mem_flushing.sort_by(|a, b| a.key.cmp(&b.key));
@@ -9221,14 +9166,12 @@ impl<F: FlushTarget> TableStore<F> {
         // unshared `Arc`. Sealed memtables below take no writes, so their shared
         // `Arc`s are free.
         let mut mem_active: Vec<Arc<Partition>> = Vec::new();
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if p.key.token.0 >= start_token && p.key.token.0 < end_token {
-                    mem_active.push(Arc::new(p.clone()));
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if p.key.token.0 >= start_token && p.key.token.0 < end_token {
+                mem_active.push(Arc::new(p.clone()));
+            }
+            true
+        });
         mem_active.sort_by(|a, b| a.key.cmp(&b.key));
         vec_sources.push(PartitionSource::new(mem_active));
 
@@ -9236,7 +9179,7 @@ impl<F: FlushTarget> TableStore<F> {
         for sealed in guard.flushing.iter() {
             let mut mem_flushing_vec: Vec<Arc<Partition>> = sealed
                 .memtable
-                .range_iter(None, None)
+                .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| {
                     p.key.token.0 >= start_token && p.key.token.0 < end_token
                 })
@@ -9608,14 +9551,12 @@ impl<F: FlushTarget> TableStore<F> {
         // unshared `Arc`. Sealed memtables below take no writes, so their shared
         // `Arc`s are free.
         let mut mem_active: Vec<Arc<Partition>> = Vec::new();
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if p.key.token.0 >= start_token && p.key.token.0 < end_token {
-                    mem_active.push(Arc::new(p.clone()));
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if p.key.token.0 >= start_token && p.key.token.0 < end_token {
+                mem_active.push(Arc::new(p.clone()));
+            }
+            true
+        });
         mem_active.sort_by(|a, b| a.key.cmp(&b.key));
         vec_sources.push(PartitionSource::new(mem_active));
 
@@ -9623,7 +9564,7 @@ impl<F: FlushTarget> TableStore<F> {
         for sealed in guard.flushing.iter() {
             let mut mem_flushing_vec: Vec<Arc<Partition>> = sealed
                 .memtable
-                .range_iter(None, None)
+                .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| {
                     p.key.token.0 >= start_token && p.key.token.0 < end_token
                 })
@@ -11149,10 +11090,9 @@ impl<F: FlushTarget> TableStore<F> {
         // time, so the table is not materialized (I-4).
         guard
             .active
-            .for_each_partition_cloned(None, None, &mut |partition| add_partition(partition));
+            .scan_owned(None, None, &mut |partition| add_partition(partition));
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            flushing
-                .for_each_partition_cloned(None, None, &mut |partition| add_partition(partition));
+            flushing.scan_owned(None, None, &mut |partition| add_partition(partition));
         }
         drop(guard);
 
