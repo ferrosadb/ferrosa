@@ -43,7 +43,7 @@ async/S3 wrapper (`S3ReadAt`) deliberately lives one layer up in
 | Range tombstone markers | **Deferred** — writer does not emit, reader skips |
 | Complex columns (collections/UDT/tuple/frozen) | **Deferred** in Data.db codec |
 | Compression | Write: None / LZ4 / Zstd. Read: those plus Cassandra's Snappy and Deflate (read-only; encoding either is refused by name). Cassandra compaction output's trailing empty chunk is accepted and never read |
-| Point lookup of a Cassandra partition with a `Rows.db` row index | **Broken** — misses or errors for every codec; full scans read it correctly (forge t_de515fd2) |
+| Point lookup of a Cassandra partition with a `Rows.db` row index | Implemented (t_de515fd2) — Rows.db entries are decoded in ferrosa's fixed-width layout or Cassandra's vint `TrieIndexEntry`, chosen per SSTable from StatsMetadata (`row_index_format`). Clustering seeks in a Cassandra file scan from the partition start; its separator trie is not walked |
 | Source checksums (Digest.crc32, CRC.db) | Implemented (T-011) — writer always computes, reader verification is opt-in via `load_digest`/`load_crc_table` |
 
 ## Module map

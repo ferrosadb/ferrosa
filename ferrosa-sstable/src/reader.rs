@@ -18,7 +18,7 @@ use crate::compression::CompressionInfo;
 use crate::data::DataReader;
 use crate::io::{FixedLengthRead, ReadAt};
 use crate::partition_index::{PartitionIndex, PartitionLookup};
-use crate::row_index::{lookup_clustering_in_entry, RowIndex};
+use crate::row_index::{lookup_clustering_in_entry, read_entry_in, RowIndexFormat};
 use crate::statistics::{read_statistics, ClusteringRowOrder, SerializationHeader};
 use crate::types::Partition;
 #[cfg(test)]
@@ -1214,6 +1214,9 @@ pub struct SSTableReader<R: ReadAt> {
     partition_token_offsets: std::sync::OnceLock<std::sync::Arc<Vec<(i64, u64)>>>,
     /// Clustering-order version of this SSTable (t_8f93be9a).
     row_order: ClusteringRowOrder,
+    /// Layout of this SSTable's Rows.db entries: ferrosa's or Cassandra's
+    /// (t_de515fd2).
+    row_index_format: RowIndexFormat,
     /// The table's clustering order, ascending, from the header.
     clustering_cmp: ferrosa_common::ClusteringComparator,
     /// The order rows and row-index keys are ACTUALLY stored in:
@@ -1254,6 +1257,7 @@ impl<R: ReadAt> SSTableReader<R> {
             partition_offsets_incomplete: self.partition_offsets_incomplete,
             partition_token_offsets: self.partition_token_offsets,
             row_order: self.row_order,
+            row_index_format: self.row_index_format,
             clustering_cmp: self.clustering_cmp,
             stored_order: self.stored_order,
             write_time_bounds: self.write_time_bounds,
@@ -1281,6 +1285,7 @@ impl<R: ReadAt> SSTableReader<R> {
 
         let stats = read_statistics(&components.statistics)?;
         let row_order = stats.stats.clustering_row_order(&stats.header);
+        let row_index_format = stats.stats.row_index_format();
         let write_time_bounds = stats.write_time_bounds;
         let header = stats.header;
         let clustering_cmp =
@@ -1328,6 +1333,7 @@ impl<R: ReadAt> SSTableReader<R> {
             partition_offsets_incomplete: AtomicBool::new(false),
             partition_token_offsets: std::sync::OnceLock::new(),
             row_order,
+            row_index_format,
             clustering_cmp,
             stored_order,
             write_time_bounds,
@@ -1839,6 +1845,16 @@ impl<R: ReadAt> SSTableReader<R> {
         self.bloom_filter.is_present(h1, h2)
     }
 
+    /// Read the Rows.db entry a positive Partitions.db payload points at, in
+    /// this SSTable's row-index layout (ferrosa's or Cassandra's).
+    fn read_row_index_entry(
+        &self,
+        rows: &impl ReadAt,
+        position: u64,
+    ) -> Result<crate::row_index::RowIndexEntry> {
+        read_entry_in(rows, position, self.row_index_format)
+    }
+
     /// Partition-index lookup for a prepared key, reusing its encoding and
     /// filter hash.
     fn lookup_point_key(&self, key: &PointKey<'_>) -> Result<PartitionLookup> {
@@ -1863,10 +1879,9 @@ impl<R: ReadAt> SSTableReader<R> {
 
         let data_position = match lookup {
             PartitionLookup::RowIndex { position } => {
-                let entry = self
-                    .rows
-                    .with_read_session(|reader| RowIndex::read_entry(reader, position))?;
-                entry.data_position
+                self.rows
+                    .with_read_session(|reader| self.read_row_index_entry(reader, position))?
+                    .data_position
             }
             PartitionLookup::DataDirect { position } => position,
             PartitionLookup::NotFound => return Ok(None),
@@ -1952,7 +1967,8 @@ impl<R: ReadAt> SSTableReader<R> {
     ) -> Result<Option<Partition>> {
         let data_position = match self.lookup_point_key(key)? {
             PartitionLookup::RowIndex { position } => {
-                RowIndex::read_entry(&self.rows, position)?.data_position
+                self.read_row_index_entry(&self.rows, position)?
+                    .data_position
             }
             PartitionLookup::DataDirect { position } => position,
             PartitionLookup::NotFound => return Ok(None),
@@ -2018,8 +2034,20 @@ impl<R: ReadAt> SSTableReader<R> {
 
         let lookup = self.partition_index.lookup(key)?;
         let (data_position, row_index_position) = match lookup {
+            // A Cassandra row-index trie maps block separators, not rows: an
+            // exact lookup in it would miss rows that exist. Scan the
+            // partition from its start instead (forge t_de515fd2).
+            PartitionLookup::RowIndex { position }
+                if self.row_index_format == RowIndexFormat::Cassandra =>
+            {
+                (
+                    self.read_row_index_entry(&self.rows, position)?
+                        .data_position,
+                    None,
+                )
+            }
             PartitionLookup::RowIndex { position } => {
-                let entry = RowIndex::read_entry(&self.rows, position)?;
+                let entry = self.read_row_index_entry(&self.rows, position)?;
                 // The trie is keyed in the order the rows are stored in.
                 let mut probe = Vec::with_capacity(clustering.len() + 8);
                 self.stored_order.encode_sort_key(clustering, &mut probe);

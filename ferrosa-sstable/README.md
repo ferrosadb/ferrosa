@@ -389,9 +389,14 @@ local evidence does not establish an end-to-end throughput improvement.
   `SnappyCompressor` and `DeflateCompressor`) but writes only None / LZ4 /
   Zstd; encoding either returns `UnsupportedCompression` naming it, and an
   `fnf` framer refuses both before writing a header.
-- **Point lookup of row-indexed Cassandra partitions** — `get_partition`
-  misses or errors on real Cassandra 5.0 partitions that carry a `Rows.db` row
-  index, whatever the codec; full scans are correct (forge t_de515fd2).
+- **Seeking through a Cassandra row-index trie** — point reads of real
+  Cassandra 5.0 partitions that carry a `Rows.db` row index work (forge
+  t_de515fd2: `row_index::RowIndexFormat::Cassandra` decodes Cassandra's
+  vint `TrieIndexEntry`, chosen per SSTable by
+  `StatsMetadata::row_index_format`), but the Cassandra trie itself (block
+  separators, not rows) is not walked: `get_clustering_row` and
+  `get_partition_limited_rows_from` scan the partition from its start, as they
+  do for a ferrosa file without a row index.
 
 ## How it works
 

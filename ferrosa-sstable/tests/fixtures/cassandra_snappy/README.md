@@ -40,6 +40,6 @@ Two Cassandra behaviours the fixtures pin:
   4-byte chunk: no payload, then the CRC32 of nothing (`00000000`). Cassandra
   finds chunks by position, so it never reads that chunk.
 
-Each partition is about 20 KiB, so each carries a `Rows.db` row index. Point
-lookups of such partitions fail for every codec (forge t_de515fd2); the tests
-read these fixtures by full scan.
+Each partition is about 20 KiB, so each carries a `Rows.db` row index in
+Cassandra's layout. The tests read these fixtures by full scan and by point
+reads through that index (forge t_de515fd2).
