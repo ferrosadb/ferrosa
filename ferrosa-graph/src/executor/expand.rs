@@ -4255,6 +4255,10 @@ async fn execute_create(
     // Accumulate (var_name, hex_key) for each written node so that a RETURN
     // clause can project the created vertex IDs back to the caller.
     let mut var_keys: Vec<(Option<String>, String)> = Vec::with_capacity(creates.len());
+    // The row each vertex was written AS, so a RETURN of a property reports the value
+    // just written rather than null (t_743d269f). `row_to_json` is the one decoder, so
+    // a projected property and a later MATCH agree.
+    let mut var_rows: Vec<(Option<String>, serde_json::Value)> = Vec::with_capacity(creates.len());
 
     for op in creates {
         let table_id = TableId::new(&op.table.keyspace, &op.table.table);
@@ -4264,6 +4268,8 @@ async fn execute_create(
             table_metadata_for(Some(schema), &op.table.keyspace, &op.table.table)
         });
         let (key, row, hex_key) = create_row_from_schema(op, meta.as_ref(), timestamp)?;
+        // Kept for the RETURN projection below: the write consumes `row`.
+        let row_for_projection = row.clone();
 
         let adjacency = explicit_adjacency_for(schema, &table_id, &key, &row, timestamp);
         write_path
@@ -4278,46 +4284,89 @@ async fn execute_create(
             .await?;
         write_explicit_adjacency_entries(write_path, &table_id, adjacency, schema).await?;
         stats.vertices_written += 1;
+        // Project from the row as WRITTEN: build a one-row partition view so the
+        // existing decoder produces exactly what a read of this row would.
+        let projected = match meta.as_ref() {
+            Some(meta) => {
+                let part = ferrosa_sstable::types::Partition {
+                    key: key.clone(),
+                    deletion: ferrosa_sstable::types::DeletionTime::LIVE,
+                    static_row: None,
+                    rows: vec![std::sync::Arc::new(row_for_projection.clone())],
+                };
+                row_to_json(meta, &part, &row_for_projection)
+            }
+            None => serde_json::Value::Null,
+        };
+        var_rows.push((op.var.clone(), projected));
         var_keys.push((op.var.clone(), hex_key));
     }
 
     stats.execution_ms = start.elapsed().as_millis() as u64;
 
-    // If a RETURN clause was provided, project the created node IDs.
+    // If a RETURN clause was provided, project from the rows as WRITTEN.
     if let Some(rc) = return_clause {
         let columns = build_columns(rc);
-        // Build a single row: for each RETURN item, look up the hex key
-        // for the matching variable, or emit null if unresolved.
-        let row: Vec<serde_json::Value> = rc
-            .items
-            .iter()
-            .map(|item| {
-                if let crate::parser::Expr::Var(var_name) = &item.expr {
-                    var_keys
-                        .iter()
-                        .find(|(v, _)| v.as_deref() == Some(var_name.as_str()))
-                        .map(|(_, hex)| serde_json::Value::String(hex.clone()))
-                        .unwrap_or(serde_json::Value::Null)
-                } else {
-                    serde_json::Value::Null
-                }
-            })
-            .collect();
+        // One output row per written vertex, each RETURN item resolved against that
+        // vertex's own row: a bare variable is the node (its id), a property is the
+        // value just written. Resolving only `Expr::Var` here is what made
+        // `RETURN m.title` null (t_743d269f).
+        let mut rows: Vec<Vec<serde_json::Value>> = Vec::with_capacity(var_rows.len());
+        for (var, projected) in &var_rows {
+            let row: Vec<serde_json::Value> = rc
+                .items
+                .iter()
+                .map(|item| project_return_item(&item.expr, var.as_deref(), projected, &var_keys))
+                .collect();
+            rows.push(row);
+        }
         return Ok(GraphResult {
             columns,
-            rows: vec![row],
+            rows,
             stats,
         });
     }
 
+    // A write with no RETURN answers NO rows (t_04660ccf). The counts are in `stats`
+    // already; a synthetic row would put them in a record the caller never asked for
+    // and Neo4j never sends.
     Ok(GraphResult {
-        columns: vec!["status".to_string()],
-        rows: vec![vec![serde_json::Value::String(format!(
-            "created {} vertices",
-            stats.vertices_written
-        ))]],
+        columns: Vec::new(),
+        rows: Vec::new(),
         stats,
     })
+}
+
+/// Resolve one RETURN item against the row a vertex was written as.
+///
+/// `Expr::Var(v)` is the node itself, reported as its key; `Expr::Property { var, name }`
+/// is the property's value from the written row. Anything else is null, which is the
+/// existing behaviour for an expression this path cannot evaluate.
+fn project_return_item(
+    expr: &crate::parser::Expr,
+    writing_var: Option<&str>,
+    projected: &serde_json::Value,
+    var_keys: &[(Option<String>, String)],
+) -> serde_json::Value {
+    use crate::parser::Expr;
+    match expr {
+        Expr::Var(name) => var_keys
+            .iter()
+            .find(|(v, _)| v.as_deref() == Some(name.as_str()))
+            .map(|(_, hex)| serde_json::Value::String(hex.clone()))
+            .unwrap_or(serde_json::Value::Null),
+        Expr::Property { var, name } => {
+            // Only the vertex this row belongs to can answer a property.
+            if writing_var != Some(var.as_str()) {
+                return serde_json::Value::Null;
+            }
+            projected
+                .get(name)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        }
+        _ => serde_json::Value::Null,
+    }
 }
 
 /// Derive a deterministic content-addressed partition key from match-property bytes.
