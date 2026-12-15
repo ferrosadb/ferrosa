@@ -1,13 +1,16 @@
-//! PARKED (t_f8252859): the 3-node rolling upgrade from 0.38.10. Rename to `.rs` to run.
+//! The 3-node rolling upgrade from 0.38.10.
 //!
-//! RED on a real defect, not on the harness: once node 0 runs this build and nodes 1-2
-//! still run 0.38.10, `SELECT p, c, v FROM upg.ord` at CL=ALL through node 0 returns 120
-//! rows for 80 written, every extra row a duplicate of a written one. The 40 duplicates
-//! are exactly the rows with a NEGATIVE clustering key, whose bytewise order (0.38.10)
-//! differs from the typed order (this build), so the coordinator's replica merge does
-//! not line them up. Everything before that holds: the char(n) gate (CL-102) refuses
-//! the DDL by name on the upgraded node, nothing is created, and plain DDL through every
-//! node commits; with the gate reverted it fails on that assertion instead.
+//! Before t_f8252859 was fixed this was RED on a real defect, not on the harness: once
+//! node 0 runs this build and nodes 1-2 still run 0.38.10, `SELECT p, c, v FROM upg.ord`
+//! at CL=ALL through node 0 returned 120 rows for 80 written, every extra row a duplicate
+//! of a written one. The 40 duplicates were exactly the rows with a NEGATIVE clustering
+//! key: 0.38.10 streams a partition's rows in raw byte order, this build merges replica
+//! rows in typed order, so equal keys never met. The coordinator's replica merge now
+//! puts each replica's fragment into typed order before pairing
+//! (`TokenRowPuller::load_fragment`). Everything before that holds: the char(n) gate
+//! (CL-102) refuses the DDL by name on the upgraded node, nothing is created, and plain
+//! DDL through every node commits; with the gate reverted it fails on that assertion
+//! instead.
 //!
 //! See `upgrade_from_0_38_10_process.rs` for how to run it.
 

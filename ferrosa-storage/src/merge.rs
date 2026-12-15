@@ -153,6 +153,30 @@ pub fn ensure_partition_rows_sorted(partition: &mut Partition, order: &Clusterin
     sort_and_fold_rows(&mut partition.rows, order);
 }
 
+/// Put one source's rows into STRICT clustering order, folding same-key rows by
+/// cell-level LWW, and leave them untouched when they already are.
+///
+/// The coordinator's streaming replica merge pairs rows by walking every
+/// source in `order`, so a source must be strictly increasing in it: a source
+/// out of order makes equal keys miss each other (each is emitted twice), and a
+/// key repeated within one source is emitted twice too. A replica running a
+/// build older than clustering-order version 2 (0.38.10, t_f8252859) streams
+/// its rows in raw byte order, which differs from `order` for signed, varint,
+/// decimal, floating-point and multi-column keys.
+///
+/// Rows already in order cost one comparison each and are not moved or
+/// allocated. Returns whether it reordered.
+pub fn ensure_rows_strictly_ordered(
+    rows: &mut Vec<Arc<Row>>,
+    order: &ClusteringComparator,
+) -> bool {
+    if rows.is_sorted_by(|a, b| order.compare(&a.clustering, &b.clustering).is_lt()) {
+        return false;
+    }
+    sort_and_fold_rows(rows, order);
+    true
+}
+
 /// Merge two rows with the same clustering key using cell-level LWW.
 ///
 /// Public so the cluster repair crate's cross-source streaming
@@ -482,6 +506,106 @@ mod tests {
         ensure_partition_rows_sorted(&mut merged, &test_order());
         let again: Vec<Vec<u8>> = merged.rows.iter().map(|r| r.clustering.clone()).collect();
         assert_eq!(again, after, "re-sorting already-sorted rows is a no-op");
+    }
+
+    fn int_key(v: i32) -> Vec<u8> {
+        v.to_be_bytes().to_vec()
+    }
+
+    fn int_rows(keys: &[(i32, &[u8], i64)]) -> Vec<Arc<Row>> {
+        keys.iter()
+            .map(|&(k, v, ts)| {
+                Arc::new(make_row_with_clustering(
+                    &int_key(k),
+                    vec![make_cell(0, v, ts)],
+                    ts,
+                ))
+            })
+            .collect()
+    }
+
+    fn keys_of(rows: &[Arc<Row>]) -> Vec<i32> {
+        rows.iter()
+            .map(|r| i32::from_be_bytes(r.clustering.as_slice().try_into().unwrap()))
+            .collect()
+    }
+
+    /// t_f8252859: rows in raw byte order (how a pre-clustering-order-v2
+    /// replica streams a signed `int` key: `0, 2, -3, -1`) are put into typed
+    /// order.
+    #[test]
+    fn ensure_rows_strictly_ordered_puts_byte_ordered_signed_keys_in_typed_order() {
+        let order = ClusteringComparator::from_types(["int"]);
+        let mut rows = int_rows(&[(0, b"a", 1), (2, b"b", 1), (-3, b"c", 1), (-1, b"d", 1)]);
+        assert!(ensure_rows_strictly_ordered(&mut rows, &order));
+        assert_eq!(keys_of(&rows), [-3, -1, 0, 2]);
+    }
+
+    /// Rows already strictly in order are left exactly as they are: the same
+    /// allocations, nothing reported as reordered.
+    #[test]
+    fn ensure_rows_strictly_ordered_leaves_ordered_rows_untouched() {
+        let order = ClusteringComparator::from_types(["int"]);
+        let mut rows = int_rows(&[(-3, b"a", 1), (-1, b"b", 1), (0, b"c", 1), (2, b"d", 1)]);
+        let before: Vec<*const Row> = rows.iter().map(Arc::as_ptr).collect();
+        assert!(!ensure_rows_strictly_ordered(&mut rows, &order));
+        let after: Vec<*const Row> = rows.iter().map(Arc::as_ptr).collect();
+        assert_eq!(before, after);
+        let mut empty = Vec::new();
+        assert!(!ensure_rows_strictly_ordered(&mut empty, &order));
+    }
+
+    proptest::proptest! {
+        /// Ties the Rust to the Lean model in
+        /// `specs/lean4-rust/FerrosaRust/Link/RowOrderModel.lean`: the four
+        /// properties proved there, checked here over random signed `int`
+        /// keys in any order (raw byte order included), with repeats.
+        #[test]
+        fn ensure_rows_strictly_ordered_matches_the_lean_model(
+            input in proptest::collection::vec((-40i32..40, 1i64..20), 0..64)
+        ) {
+            let order = ClusteringComparator::from_types(["int"]);
+            let mut rows: Vec<Arc<Row>> = input
+                .iter()
+                .map(|&(k, ts)| {
+                    Arc::new(make_row_with_clustering(&int_key(k), vec![make_cell(0, b"v", ts)], ts))
+                })
+                .collect();
+            let was_ordered = input.windows(2).all(|w| w[0].0 < w[1].0);
+            let before: Vec<*const Row> = rows.iter().map(Arc::as_ptr).collect();
+            let reordered = ensure_rows_strictly_ordered(&mut rows, &order);
+            let out = keys_of(&rows);
+            // strictlyOrdered_ensure (and with it key_once).
+            proptest::prop_assert!(out.windows(2).all(|w| w[0] < w[1]), "not strict: {out:?}");
+            // keys_ensure: exactly the input's keys.
+            let mut want: Vec<i32> = input.iter().map(|&(k, _)| k).collect();
+            want.sort_unstable();
+            want.dedup();
+            proptest::prop_assert_eq!(&out, &want);
+            // newest_survives: each surviving row is the newest of its key.
+            for row in &rows {
+                let k = i32::from_be_bytes(row.clustering.as_slice().try_into().unwrap());
+                let newest = input.iter().filter(|e| e.0 == k).map(|e| e.1).max().unwrap();
+                proptest::prop_assert_eq!(row.cells[0].1.timestamp, newest);
+            }
+            // The fast path: rows already strictly ordered are not touched.
+            proptest::prop_assert_eq!(reordered, !was_ordered);
+            if was_ordered {
+                let after: Vec<*const Row> = rows.iter().map(Arc::as_ptr).collect();
+                proptest::prop_assert_eq!(before, after);
+            }
+        }
+    }
+
+    /// A key repeated within one source is folded to ONE row by cell-level
+    /// LWW, so the merge downstream never sees it twice.
+    #[test]
+    fn ensure_rows_strictly_ordered_folds_a_repeated_key_last_write_wins() {
+        let order = ClusteringComparator::from_types(["int"]);
+        let mut rows = int_rows(&[(1, b"old", 1), (-1, b"x", 1), (1, b"new", 9)]);
+        assert!(ensure_rows_strictly_ordered(&mut rows, &order));
+        assert_eq!(keys_of(&rows), [-1, 1]);
+        assert_eq!(rows[1].cells[0].1.value.as_deref(), Some(&b"new"[..]));
     }
 
     #[test]
