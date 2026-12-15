@@ -30,11 +30,10 @@ Sourced from in-code deferral notes (`data.rs`, `writer.rs`), the FMEA gaps
   `get_partition` misses or errors on real Cassandra 5.0 BTI partitions large
   enough to carry a `Rows.db` row index, for every codec; a full scan reads
   them correctly. Red first against `tests/fixtures/cassandra_snappy`.
-- **Writing Snappy / Deflate.** Reading both landed 2026-12-15; encoding is
-  refused by name. A table whose schema names `SnappyCompressor` or
-  `DeflateCompressor` still fails to open in `ferrosa-storage`
-  (`compression_from_schema`); decide whether to write those codecs or map
-  them to LZ4 visibly.
+- **Prove Cassandra reads ferrosa's Snappy / Deflate files.** Both codecs are
+  read and written as of 2026-12-15, checked against independent decoders.
+  Loading a ferrosa-written Snappy and Deflate SSTable into Cassandra 5.0
+  (`sstabledump` or `nodetool import`) would close the loop.
 - **`Lz4` chunk compression cannot reach zero allocations (T-036 finding).**
   `compress_into`'s `Lz4` arm calls `lz4_flex::block::compress_into`, which
   allocates a fresh boxed match-finding hash table every call — the pinned

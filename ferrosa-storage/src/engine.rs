@@ -359,13 +359,43 @@ pub(crate) fn write_options_for_schema(
         .filter(|bytes| *bytes > 0)
         .unwrap_or_else(|| ferrosa_sstable::WriteOptions::default().chunk_size);
 
+    let format = sstable_format_for_schema(schema)?;
+    refuse_codec_fnf_cannot_frame(schema, compression.as_ref(), format)?;
     Ok(ferrosa_sstable::WriteOptions {
         compression,
         chunk_size,
         verify_output,
-        format: sstable_format_for_schema(schema)?,
+        format,
         ..ferrosa_sstable::WriteOptions::default()
     })
+}
+
+/// `fnf` frame headers name only LZ4 and Zstd, so a table compressed with
+/// Snappy or Deflate cannot be written as `fnf`. Refused here, naming the
+/// table, so the operator sees it when the table's write options are built
+/// rather than as a failure inside a flush.
+fn refuse_codec_fnf_cannot_frame(
+    schema: &TableSchema,
+    compression: Option<&ferrosa_sstable::Compression>,
+    format: ferrosa_sstable::fnf::SstableFormat,
+) -> ferrosa_common::Result<()> {
+    let Some(
+        codec @ (ferrosa_sstable::Compression::Snappy | ferrosa_sstable::Compression::Deflate),
+    ) = compression
+    else {
+        return Ok(());
+    };
+    if format != ferrosa_sstable::fnf::SstableFormat::Fnf {
+        return Ok(());
+    }
+    Err(ferrosa_common::Error::UnsupportedCompression(format!(
+        "table {}.{} is compressed with {} and its SSTables are written as fnf, whose frames \
+         can name only LZ4 or Zstd; set the table's sstable_format to bti or its compression \
+         to LZ4Compressor or ZstdCompressor",
+        schema.keyspace,
+        schema.table,
+        codec.compressor_name().unwrap_or("an unnamed codec"),
+    )))
 }
 
 /// The data file format new SSTables of this table are written in: the
@@ -448,6 +478,10 @@ fn compression_from_schema(
         // the last dotted segment like the other names, so both the bare form
         // and `org.apache.cassandra.io.compress.NoCompressor` resolve.
         "NoCompressor" | "NoopCompressor" => Ok(None),
+        // Cassandra's other two codecs, written as Cassandra writes them, so a
+        // table created there keeps its codec here.
+        "SnappyCompressor" => Ok(Some(ferrosa_sstable::Compression::Snappy)),
+        "DeflateCompressor" => Ok(Some(ferrosa_sstable::Compression::Deflate)),
         "ZstdCompressor" | "Zstd" | "zstd" | "ZSTD" => {
             let level = schema
                 .extensions
@@ -19411,6 +19445,60 @@ mod tests {
                 .insert("compression.class".to_string(), class.to_string());
             let options = write_options_for_schema(&schema, true).unwrap();
             assert_eq!(options.compression, None, "class={class}");
+        }
+    }
+
+    /// A table created on Cassandra with `SnappyCompressor` or
+    /// `DeflateCompressor` keeps that codec here. RED before: both fell through
+    /// to `UnsupportedCompression`, so such a table could not be flushed.
+    #[test]
+    fn write_options_map_cassandra_snappy_and_deflate_classes() {
+        for (class, codec) in [
+            (
+                "org.apache.cassandra.io.compress.SnappyCompressor",
+                ferrosa_sstable::Compression::Snappy,
+            ),
+            ("SnappyCompressor", ferrosa_sstable::Compression::Snappy),
+            (
+                "org.apache.cassandra.io.compress.DeflateCompressor",
+                ferrosa_sstable::Compression::Deflate,
+            ),
+            ("DeflateCompressor", ferrosa_sstable::Compression::Deflate),
+        ] {
+            let mut schema = test_schema();
+            schema
+                .extensions
+                .insert("compression.class".to_string(), class.to_string());
+            schema.extensions.insert(
+                ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
+                "bti".to_string(),
+            );
+            let options = write_options_for_schema(&schema, true).unwrap();
+            assert_eq!(options.compression, Some(codec), "class={class}");
+        }
+    }
+
+    /// fnf frames have header flags only for LZ4 and Zstd, so a Snappy or
+    /// Deflate table set to `fnf` is refused when its write options are
+    /// built, naming the table, the codec and the format, instead of failing
+    /// inside a flush.
+    #[test]
+    fn write_options_refuse_snappy_and_deflate_for_fnf_tables() {
+        for class in ["SnappyCompressor", "DeflateCompressor"] {
+            let mut schema = test_schema();
+            schema
+                .extensions
+                .insert("compression.class".to_string(), class.to_string());
+            schema.extensions.insert(
+                ferrosa_common::schema::SSTABLE_FORMAT_EXTENSION.to_string(),
+                "fnf".to_string(),
+            );
+            let err = write_options_for_schema(&schema, true)
+                .unwrap_err()
+                .to_string();
+            for needle in [class, "fnf", schema.table.as_str()] {
+                assert!(err.contains(needle), "{needle} missing from: {err}");
+            }
         }
     }
 

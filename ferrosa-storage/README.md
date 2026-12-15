@@ -1737,6 +1737,8 @@ equivalent. Recognized names:
 | `LZ4Compressor`, `LZ4`, `lz4` | LZ4 |
 | `ZstdCompressor`, `Zstd`, `zstd`, `ZSTD` | Zstd (level from `compression.compression_level`/`compression.level`, else `FERROSA_SSTABLE_ZSTD_LEVEL`) |
 | `NoCompressor`, `NoopCompressor` | none |
+| `SnappyCompressor` | Snappy (BTI only; a table set to `fnf` is refused by name) |
+| `DeflateCompressor` | Deflate, zlib default level (BTI only, like Snappy) |
 | empty, `none`, `null`, `false` | none |
 | `compression.enabled` = `false`/`0` | none (checked first, wins over `compression.class`) |
 

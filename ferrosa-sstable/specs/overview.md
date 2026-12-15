@@ -7,7 +7,7 @@ executive_summary: >
   the engine's on-disk data layer. Reads and writes the 8-component BTI format
   over synchronous, backing-store-agnostic ReadAt/WriteAt positional I/O traits,
   with trie-indexed partition/row indexes, delta-encoded rows, LZ4/Zstd
-  compression (plus read-only Cassandra Snappy/Deflate), a Cassandra-compatible bloom filter, and source checksums
+  compression (plus Cassandra Snappy/Deflate in BTI files), a Cassandra-compatible bloom filter, and source checksums
   (Digest.crc32 for every table, CRC.db for uncompressed tables, T-011). BTI
   only; legacy Big-format reading, range tombstones, and complex columns are
   out of scope.
@@ -42,7 +42,7 @@ async/S3 wrapper (`S3ReadAt`) deliberately lives one layer up in
 | Legacy Big format (`*-big-*`) read | **Out of scope** (deferred, ADR-004) |
 | Range tombstone markers | **Deferred** — writer does not emit, reader skips |
 | Complex columns (collections/UDT/tuple/frozen) | **Deferred** in Data.db codec |
-| Compression | Write: None / LZ4 / Zstd. Read: those plus Cassandra's Snappy and Deflate (read-only; encoding either is refused by name). Cassandra compaction output's trailing empty chunk is accepted and never read |
+| Compression | None / LZ4 / Zstd / Snappy / Deflate, read and written. `fnf` frames carry only LZ4 / Zstd and refuse the other two. Cassandra compaction output's trailing empty chunk is accepted and never read |
 | Point lookup of a Cassandra partition with a `Rows.db` row index | **Broken** — misses or errors for every codec; full scans read it correctly (forge t_de515fd2) |
 | Source checksums (Digest.crc32, CRC.db) | Implemented (T-011) — writer always computes, reader verification is opt-in via `load_digest`/`load_crc_table` |
 
