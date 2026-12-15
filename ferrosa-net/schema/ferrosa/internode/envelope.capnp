@@ -750,6 +750,17 @@ struct FwdColumnMetadata {
   clusteringOrder @4 :FwdClusteringOrder;
   # Present (`hasMask()`) is `Some(ColumnMask)`; absent is `None`.
   mask @5 :FwdColumnMask;
+  # `ColumnMetadata::char_width` (a PostgreSQL `char(n)` width). Appended after
+  # v0.41.5. Present (`hasCharWidth()`) is `Some(value)`; absent is `None`, which
+  # is also what every frame from v0.41.5 and earlier reads as. Those builds'
+  # readers ignore this field, so a sender puts a width here only for a leader
+  # that advertised CAP_RAFT_SCHEMA_CHAR_WIDTH (ferrosa-net handshake.rs).
+  charWidth @6 :FwdOptionalUInt32;
+}
+
+struct FwdOptionalUInt32 {
+  # `Option<u32>` carried as a pointer: a NULL pointer (absent field) is `None`.
+  value @0 :UInt32;
 }
 
 struct FwdCachingParams {

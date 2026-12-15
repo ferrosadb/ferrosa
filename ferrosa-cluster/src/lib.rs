@@ -26,6 +26,7 @@ pub(crate) mod partition_state_fixture;
 pub mod raft;
 pub mod raft_forward;
 pub mod raft_forward_codec;
+pub mod raft_forward_encoding;
 pub mod rebalance;
 pub mod repair;
 #[cfg(test)]

@@ -174,6 +174,34 @@ pub fn is_framed_op(op: &RaftOp) -> bool {
     )
 }
 
+/// Whether any column `op` carries has a `ColumnMetadata::char_width`.
+///
+/// Only a leader that advertised
+/// [`ferrosa_net::handshake::CAP_RAFT_SCHEMA_CHAR_WIDTH`] reads the width from
+/// the frame, so this decides, with the leader's capabilities, whether a
+/// framed op may be sent as a frame
+/// ([`crate::raft_forward_encoding::choose_encoding`]). Every framed op is
+/// listed, so a new framed op that carries columns must be added here.
+pub fn carries_char_width(op: &RaftOp) -> bool {
+    match op {
+        RaftOp::CreateTable(table) => table.columns.values().any(|c| c.char_width.is_some()),
+        RaftOp::AlterTable { updates, .. } => {
+            updates.add_columns.iter().any(|c| c.char_width.is_some())
+        }
+        RaftOp::CreateKeyspace(_)
+        | RaftOp::DropKeyspace(_)
+        | RaftOp::DropTable { .. }
+        | RaftOp::AlterKeyspace { .. }
+        | RaftOp::JoinNode(_)
+        | RaftOp::UpdateNodeInfo(_)
+        | RaftOp::ApproveNode { .. }
+        | RaftOp::SetNodeState { .. }
+        | RaftOp::RecordBootstrapComplete { .. } => false,
+        // Not framed: these travel as bincode whatever this returns.
+        _ => false,
+    }
+}
+
 /// The name of `op` for a [`ForwardFrameError::NotFramed`] refusal.
 fn op_name(op: &RaftOp) -> &'static str {
     match op {
@@ -213,9 +241,12 @@ fn op_name(op: &RaftOp) -> &'static str {
 
 /// Encode `cmd` for a `Message::ClusterMembershipForward` body.
 ///
-/// Chooses the Cap'n Proto frame when `capnp_allowed` (the peer advertised
-/// [`ferrosa_net::handshake::CAP_RAFT_SCHEMA_CAPNP`]) **and** `cmd.op` is a framed
-/// op; otherwise emits the shipped bincode body. The receiver tells the two apart
+/// Chooses the Cap'n Proto frame when `capnp_allowed` **and** `cmd.op` is a
+/// framed op; otherwise emits the shipped bincode body. `capnp_allowed` is the
+/// caller's [`crate::raft_forward_encoding::choose_encoding`] verdict for the
+/// leader: it advertised [`ferrosa_net::handshake::CAP_RAFT_SCHEMA_CAPNP`], plus
+/// [`ferrosa_net::handshake::CAP_RAFT_SCHEMA_CHAR_WIDTH`] when a column carries a
+/// width. The frame writes every `char_width`; it does not check the leader. The receiver tells the two apart
 /// by the wire magic, so the same body shape works whether or not every member has
 /// upgraded.
 pub fn encode_forwarded_command(
@@ -450,7 +481,10 @@ fn write_column_metadata(column: &ColumnMetadata, mut builder: fwd_column_metada
     builder.set_column_type(column.column_type.as_str());
     builder.set_clustering_order(clustering_order_tag(column.clustering_order));
     if let Some(mask) = &column.mask {
-        write_column_mask(mask, builder.init_mask());
+        write_column_mask(mask, builder.reborrow().init_mask());
+    }
+    if let Some(width) = column.char_width {
+        builder.init_char_width().set_value(width);
     }
 }
 
@@ -734,7 +768,13 @@ fn read_column_metadata(
         } else {
             None
         },
-        char_width: None,
+        // Absent in every frame from v0.41.5 and earlier, whose schema has no
+        // such field: those senders could not carry a width at all.
+        char_width: if reader.has_char_width() {
+            Some(reader.get_char_width()?.get_value())
+        } else {
+            None
+        },
     })
 }
 
