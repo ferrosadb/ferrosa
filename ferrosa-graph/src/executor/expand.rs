@@ -3162,6 +3162,23 @@ pub(super) fn row_to_json(
         serde_json::Value::String(hex::encode(&row.clustering)),
     );
 
+    // The vertex's label, so a Bolt driver receives a NODE (tag 0x4E, with labels
+    // and properties) rather than a plain map that exposes the storage-internal keys
+    // (t_e8dd505a). `graph.label` is the table's declared label; an edge table has
+    // `graph.type = edge` and no vertex label.
+    if meta
+        .extensions
+        .get("graph.type")
+        .is_none_or(|ty| ty == "vertex")
+    {
+        if let Some(label) = meta.extensions.get("graph.label") {
+            map.insert(
+                "__ferrosa_labels".to_string(),
+                serde_json::Value::Array(vec![serde_json::Value::String(label.clone())]),
+            );
+        }
+    }
+
     if let Some(components) =
         decode_partition_components(partition.key.key.as_bytes(), meta.partition_key.len())
     {

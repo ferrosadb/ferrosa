@@ -715,3 +715,49 @@ async fn match_then_create_of_a_new_node_is_refused_and_writes_nothing() {
     assert_eq!(ints(&nodes), vec![1]);
     node.stop().await;
 }
+
+// ── t_e8dd505a: RETURN of a node is a Bolt Node, not a map ──────────────────
+
+/// `RETURN n` must send a Bolt Node (tag 0x4E): labels and properties, no
+/// storage-internal keys.
+///
+/// Ferrosa sent a plain map carrying `__ferrosa_clustering`, `__ferrosa_key` and
+/// `_id` — storage internals exposed as user properties, no labels, and no Node
+/// structure, so a driver cannot use the value as a node (`.labels`, `.element_id`).
+///
+/// RED as written: the value is a Map, not a Structure with tag 0x4E.
+#[tokio::test]
+async fn returning_a_node_sends_a_bolt_node_with_labels() {
+    let node = Node::start().await;
+    let mut client = node.client().await;
+    client
+        .ok("CREATE (:BenchRow {pk: 910001, bucket: 1})")
+        .await;
+
+    let rows = client.ok("MATCH (n:BenchRow {pk: 910001}) RETURN n").await;
+    assert_eq!(rows.len(), 1, "one node returned");
+    match rows[0].first() {
+        Some(PackValue::Structure { tag, fields }) => {
+            assert_eq!(*tag, 0x4E, "a Bolt Node is tag 0x4E");
+            // Neo4j's Node: [id, labels, properties].
+            let labels = &fields[1];
+            assert_eq!(
+                labels,
+                &PackValue::List(vec![PackValue::String("BenchRow".to_string())]),
+                "the node carries its label"
+            );
+            let props = &fields[2];
+            let props_text = format!("{props:?}");
+            assert!(
+                !props_text.contains("__ferrosa"),
+                "storage-internal keys must not be exposed as properties: {props_text}"
+            );
+            assert!(
+                !props_text.contains("_id"),
+                "the internal _id must not be exposed as a property: {props_text}"
+            );
+        }
+        other => panic!("RETURN n must be a Bolt Node structure, got {other:?}"),
+    }
+    node.stop().await;
+}
