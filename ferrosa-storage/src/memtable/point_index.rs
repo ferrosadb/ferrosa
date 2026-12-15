@@ -255,7 +255,10 @@ mod tests {
     use super::*;
 
     fn slot_for(key: &DecoratedKey) -> PartitionSlot {
-        Arc::new(RwLock::new(MemPartition::new(key.clone())))
+        Arc::new(RwLock::new(MemPartition::new(
+            key.clone(),
+            ferrosa_common::ClusteringComparator::legacy_bytewise(),
+        )))
     }
 
     fn key_with_token(token: i64, bytes: &[u8]) -> DecoratedKey {
