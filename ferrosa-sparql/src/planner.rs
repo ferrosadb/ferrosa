@@ -201,6 +201,27 @@ pub enum GraphQueryMode {
 
 /// Plan a SPARQL SELECT, ASK, CONSTRUCT, or DESCRIBE query.
 pub fn plan_query(query: &Query, scope: &TripleScope) -> Result<QueryPlan, SparqlError> {
+    // A `FROM`/`FROM NAMED` dataset clause names the graphs the query reads. This
+    // engine reads one graph per plan, chosen by the request (`TripleScope`), so a
+    // clause cannot be honoured — and ignoring it made `SELECT ?x FROM <g> WHERE …`
+    // scan the DEFAULT graph and return nothing (t_680e039c). The protocol layer
+    // already refuses the equivalent `default-graph-uri` override by name; refusing
+    // it here too is what makes the two request forms agree instead of answering the
+    // same question two different ways.
+    let dataset = match query {
+        Query::Select { dataset, .. }
+        | Query::Ask { dataset, .. }
+        | Query::Construct { dataset, .. }
+        | Query::Describe { dataset, .. } => dataset,
+    };
+    if dataset.is_some() {
+        return Err(SparqlError::Plan(
+            "a FROM / FROM NAMED dataset clause is not implemented; name the graph in \
+             the request (the `default-graph-uri` parameter is refused for the same \
+             reason) or use an explicit GRAPH pattern"
+                .into(),
+        ));
+    }
     match query {
         Query::Select {
             pattern, base_iri, ..
@@ -968,5 +989,51 @@ mod tests {
             !matches!(plan.ops[0].1, TripleOp::PropertyPath { .. }),
             "simple BGP should not produce PropertyPath op"
         );
+    }
+
+    /// t_680e039c — a `FROM <graph>` dataset clause must not be silently ignored.
+    ///
+    /// `plan_query` matched `Query::Select { .. }` without reading `dataset`, so
+    /// `SELECT ?name FROM <urn:cov> WHERE { ?p foaf:name ?name }` planned a scan of
+    /// the DEFAULT graph, found nothing there, and returned an empty result. The
+    /// protocol layer refuses the equivalent `default-graph-uri` override BY NAME
+    /// (`protocol::validate`), so the same request was refused one way and silently
+    /// answered the other — the inconsistency is the defect.
+    ///
+    /// RED as written: the plan is built and the scan runs against an empty graph, so
+    /// the `is_err` assertion fails. It fails on the behaviour, not on a symbol.
+    #[test]
+    fn a_from_dataset_clause_is_refused_by_name_not_ignored() {
+        let query = spargebra::SparqlParser::new()
+            .parse_query(
+                "PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
+                 SELECT ?name FROM <urn:cov> WHERE { ?p foaf:name ?name }",
+            )
+            .expect("spargebra parses a FROM clause");
+        let err = plan_query(&query, &TripleScope::new("default", "urn:cov"))
+            .expect_err("a FROM clause must be refused, never planned against the default graph");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("FROM"),
+            "the refusal names the clause it cannot honour: {msg}"
+        );
+
+        // A query with no FROM still plans normally.
+        let query = spargebra::SparqlParser::new()
+            .parse_query("SELECT ?s WHERE { ?s ?p ?o }")
+            .unwrap();
+        assert!(plan_query(&query, &TripleScope::new("default", "default")).is_ok());
+
+        // ASK and CONSTRUCT carry a dataset too and must refuse the same way.
+        for sql in [
+            "ASK FROM <urn:cov> WHERE { ?s ?p ?o }",
+            "CONSTRUCT { ?s ?p ?o } FROM <urn:cov> WHERE { ?s ?p ?o }",
+        ] {
+            let query = spargebra::SparqlParser::new().parse_query(sql).unwrap();
+            assert!(
+                plan_query(&query, &TripleScope::new("default", "urn:cov")).is_err(),
+                "{sql} must refuse the FROM clause too"
+            );
+        }
     }
 }
