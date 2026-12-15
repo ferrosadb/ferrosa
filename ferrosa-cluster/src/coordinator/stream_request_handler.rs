@@ -362,7 +362,8 @@ fn order_fragment_as_raw_bytes(
 
 /// The first bytes of a key, hex, for a log line.
 fn hex_prefix(bytes: &[u8]) -> String {
-    bytes.iter().take(16).map(|b| format!("{b:02x}")).collect()
+    let shown = &bytes[..bytes.len().min(16)];
+    shown.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Serve a streaming KEYED index read (`IndexReadInPartitionStreamRequest`)

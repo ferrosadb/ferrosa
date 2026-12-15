@@ -555,44 +555,53 @@ mod tests {
         assert!(!ensure_rows_strictly_ordered(&mut empty, &order));
     }
 
-    proptest::proptest! {
-        /// Ties the Rust to the Lean model in
-        /// `specs/lean4-rust/FerrosaRust/Link/RowOrderModel.lean`: the four
-        /// properties proved there, checked here over random signed `int`
-        /// keys in any order (raw byte order included), with repeats.
-        #[test]
-        fn ensure_rows_strictly_ordered_matches_the_lean_model(
-            input in proptest::collection::vec((-40i32..40, 1i64..20), 0..64)
-        ) {
-            let order = ClusteringComparator::from_types(["int"]);
-            let mut rows: Vec<Arc<Row>> = input
-                .iter()
-                .map(|&(k, ts)| {
-                    Arc::new(make_row_with_clustering(&int_key(k), vec![make_cell(0, b"v", ts)], ts))
-                })
-                .collect();
-            let was_ordered = input.windows(2).all(|w| w[0].0 < w[1].0);
-            let before: Vec<*const Row> = rows.iter().map(Arc::as_ptr).collect();
-            let reordered = ensure_rows_strictly_ordered(&mut rows, &order);
-            let out = keys_of(&rows);
-            // strictlyOrdered_ensure (and with it key_once).
-            proptest::prop_assert!(out.windows(2).all(|w| w[0] < w[1]), "not strict: {out:?}");
-            // keys_ensure: exactly the input's keys.
-            let mut want: Vec<i32> = input.iter().map(|&(k, _)| k).collect();
-            want.sort_unstable();
-            want.dedup();
-            proptest::prop_assert_eq!(&out, &want);
-            // newest_survives: each surviving row is the newest of its key.
-            for row in &rows {
-                let k = i32::from_be_bytes(row.clustering.as_slice().try_into().unwrap());
-                let newest = input.iter().filter(|e| e.0 == k).map(|e| e.1).max().unwrap();
-                proptest::prop_assert_eq!(row.cells[0].1.timestamp, newest);
-            }
-            // The fast path: rows already strictly ordered are not touched.
-            proptest::prop_assert_eq!(reordered, !was_ordered);
-            if was_ordered {
-                let after: Vec<*const Row> = rows.iter().map(Arc::as_ptr).collect();
-                proptest::prop_assert_eq!(before, after);
+    /// The proptest lives in its own module so its `allow` covers nothing else.
+    mod lean_model {
+        // Test code: proptest's closure returns `Result<(), TestCaseError>`, which
+        // never runs on a request path, so the register-return limit (clippy.toml,
+        // forge task t_6e068600) does not apply.
+        #![allow(clippy::result_large_err)]
+        use super::*;
+
+        proptest::proptest! {
+            /// Ties the Rust to the Lean model in
+            /// `specs/lean4-rust/FerrosaRust/Link/RowOrderModel.lean`: the four
+            /// properties proved there, checked here over random signed `int`
+            /// keys in any order (raw byte order included), with repeats.
+            #[test]
+            fn ensure_rows_strictly_ordered_matches_the_lean_model(
+                input in proptest::collection::vec((-40i32..40, 1i64..20), 0..64)
+            ) {
+                let order = ClusteringComparator::from_types(["int"]);
+                let mut rows: Vec<Arc<Row>> = input
+                    .iter()
+                    .map(|&(k, ts)| {
+                        Arc::new(make_row_with_clustering(&int_key(k), vec![make_cell(0, b"v", ts)], ts))
+                    })
+                    .collect();
+                let was_ordered = input.windows(2).all(|w| w[0].0 < w[1].0);
+                let before: Vec<*const Row> = rows.iter().map(Arc::as_ptr).collect();
+                let reordered = ensure_rows_strictly_ordered(&mut rows, &order);
+                let out = keys_of(&rows);
+                // strictlyOrdered_ensure (and with it key_once).
+                proptest::prop_assert!(out.windows(2).all(|w| w[0] < w[1]), "not strict: {out:?}");
+                // keys_ensure: exactly the input's keys.
+                let mut want: Vec<i32> = input.iter().map(|&(k, _)| k).collect();
+                want.sort_unstable();
+                want.dedup();
+                proptest::prop_assert_eq!(&out, &want);
+                // newest_survives: each surviving row is the newest of its key.
+                for row in &rows {
+                    let k = i32::from_be_bytes(row.clustering.as_slice().try_into().unwrap());
+                    let newest = input.iter().filter(|e| e.0 == k).map(|e| e.1).max().unwrap();
+                    proptest::prop_assert_eq!(row.cells[0].1.timestamp, newest);
+                }
+                // The fast path: rows already strictly ordered are not touched.
+                proptest::prop_assert_eq!(reordered, !was_ordered);
+                if was_ordered {
+                    let after: Vec<*const Row> = rows.iter().map(Arc::as_ptr).collect();
+                    proptest::prop_assert_eq!(before, after);
+                }
             }
         }
     }

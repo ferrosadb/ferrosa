@@ -1780,7 +1780,20 @@ mod tests {
                 let hs = framed.next().await.unwrap().unwrap();
                 // What an old decoder sees: the same fields as the prefix.
                 let full = Message::decode(MsgType::Handshake, &mut hs.body.clone()).unwrap();
-                let prefix = hs.body.slice(..hs.body.len() - 4);
+                // The pre-capability body ends before the capability u32, which
+                // is followed by the data_center and rack fields (one 0 marker
+                // byte each when absent). Cutting only the last 4 bytes left the
+                // capability's high bytes behind, which decoded only while they
+                // were zero, until CAP_CLUSTERING_ORDER_V2 (1<<16) set one.
+                let Message::Handshake {
+                    data_center: None,
+                    rack: None,
+                    ..
+                } = &full
+                else {
+                    panic!("the client must send no data_center/rack here: {full:?}");
+                };
+                let prefix = hs.body.slice(..hs.body.len() - 4 - 2);
                 let old_view = Message::decode(MsgType::Handshake, &mut prefix.clone()).unwrap();
                 let (
                     Message::Handshake {
