@@ -3,6 +3,8 @@ import FerrosaRust.Link.Count
 import FerrosaRust.RaftFrame
 import FerrosaRust.Link.RaftFrameModel
 import FerrosaRust.Link.RaftFrame
+import FerrosaRust.ForwardEncoding
+import FerrosaRust.Link.ForwardEncoding
 
 /-! ## Rust, translated, and the theorems about it
 
