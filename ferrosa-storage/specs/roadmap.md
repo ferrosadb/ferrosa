@@ -352,6 +352,13 @@ write"); the harness builds input rows outside the measured window and runs as
 one `#[test]` because the allocator counter is process-wide and not
 thread-aware.
 
+The in-place merge still shifted the row `Vec`'s tail when a clustering key
+landed mid-partition (t_1150572d): 21 us per insert at 200k rows. The rows are
+now a byte trie keyed by the clustering sort key (`memtable/row_trie.rs`), at
+1.0-1.3 us per insert. Remaining (t_2bc9b809): scans and flush still build a
+whole `Partition` from the trie (FMEA ST-143); streaming `(sort_key, &Row)` to
+the BTI writer and the range merger removes that copy.
+
 Read-ahead config: `FERROSA_COMPACTION_READAHEAD_BYTES`, default 1 MiB,
 range 1..=256 MiB, rounded up to 4096 bytes. Invalid values emit ERROR and fall back;
 valid normalization emits WARN with configured/effective sizes. Shutdown can

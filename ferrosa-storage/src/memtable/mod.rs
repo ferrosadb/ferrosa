@@ -10,6 +10,7 @@ pub mod mem_index;
 mod mem_partition;
 #[cfg(feature = "skiplist-memtable")]
 mod point_index;
+mod row_trie;
 pub mod sharded;
 #[cfg(feature = "skiplist-memtable")]
 pub mod skiplist;

@@ -268,11 +268,122 @@ fn violations(name: &str, points: &[Point]) -> Vec<String> {
     found
 }
 
+/// Partition sizes the mid-partition insert curve is measured at. Larger than
+/// [`SIZES`]: a debug build spends ~2 us per write outside the row buffer, so
+/// a tail memmove only dominates the per-write cost from ~100k rows up.
+const MID_SIZES: [i32; 4] = [80_000, 160_000, 320_000, 640_000];
+/// Rounds of mid-insert batches; the fastest batch per size is kept.
+const MID_REPS: usize = 7;
+/// Spacing between the clustering keys a mid-insert partition is filled with,
+/// so every round can insert NEW keys between existing ones.
+const SPACING: i32 = 64;
+
+/// A memtable whose one partition holds `rows` rows spaced `SPACING` apart.
+fn filled_spaced(make: &dyn Fn() -> Box<dyn Memtable>, rows: i32) -> Box<dyn Memtable> {
+    let (schema, key) = (schema(), partition_key());
+    let mem = make();
+    for i in 0..rows {
+        mem.put(&key, Arc::new(row(i * SPACING, 1)), &schema)
+            .unwrap();
+    }
+    mem
+}
+
+/// Time one batch of NEW clustering keys landing at scattered positions inside
+/// a partition of `rows` rows, then a point read of the last one through
+/// `get_row`, the read the storage engine makes. The read is inside the clock
+/// so a structure that defers ordering work to its readers pays for it here.
+/// Each round's keys are distinct from every other round's (offset `1 + rep`
+/// inside a gap of `SPACING`), so the batch always inserts; the whole
+/// partition is counted outside the clock to prove it.
+fn time_mid_batch(mem: &dyn Memtable, rows: i32, rep: usize) -> Duration {
+    let (schema, key) = (schema(), partition_key());
+    let batch: Vec<Row> = (0..BATCH)
+        .map(|i| row((i * 7_919 % rows) * SPACING + 1 + rep as i32, 2))
+        .collect();
+    let last = batch.last().expect("a non-empty batch").clustering.clone();
+    let count = |mem: &dyn Memtable| {
+        mem.get(&key)
+            .unwrap()
+            .expect("partition present")
+            .rows
+            .len()
+    };
+    let before = count(mem);
+    let started = Instant::now();
+    for r in batch {
+        mem.put(&key, Arc::new(r), &schema).unwrap();
+    }
+    let read = mem.get_row(&key, &last).unwrap();
+    let took = started.elapsed();
+    assert!(
+        read.is_some_and(|p| p.rows.len() == 1 && p.rows[0].clustering == last),
+        "the point read after the batch must see its last row"
+    );
+    assert_eq!(
+        count(mem),
+        before + BATCH as usize,
+        "every write of the batch inserted a new row"
+    );
+    took
+}
+
+/// The mid-insert curve: one memtable per size, timed in interleaved rounds
+/// (see [`curve`]), fastest batch kept.
+fn mid_curve(make: &dyn Fn() -> Box<dyn Memtable>) -> Vec<Point> {
+    let mems: Vec<Box<dyn Memtable>> = MID_SIZES.iter().map(|&n| filled_spaced(make, n)).collect();
+    let mut points: Vec<Point> = MID_SIZES
+        .iter()
+        .map(|&rows| Point {
+            rows,
+            fastest_batch: Duration::MAX,
+            allocs_per_batch: 0,
+        })
+        .collect();
+    for rep in 0..MID_REPS {
+        for (mem, point) in mems.iter().zip(points.iter_mut()) {
+            let took = time_mid_batch(mem.as_ref(), point.rows, rep);
+            point.fastest_batch = point.fastest_batch.min(took);
+        }
+    }
+    points
+}
+
+/// What is wrong with one memtable's mid-insert curve, if anything.
+fn mid_violations(name: &str, points: &[Point]) -> Vec<String> {
+    let growth = growth_per_doubling(points);
+    if growth < MAX_DOUBLING_RATIO {
+        return Vec::new();
+    }
+    vec![format!(
+        "{name}: each doubling of the partition costs {growth:.2}x more per NEW mid-partition \
+         row (bound {MAX_DOUBLING_RATIO}x). The insert shifts the row buffer's tail: O(N) per \
+         write, O(N^2) to replay random clustering keys (t_1150572d). Curve: {points:?}"
+    )]
+}
+
 #[test]
 fn memtable_write_cost_is_independent_of_partition_size() {
     let skiplist = curve(&|| Box::new(SkipListMemtable::new()));
     let sharded = curve(&|| Box::new(ShardedBTreeMemtable::new(4)));
     let mut found = violations("SkipListMemtable", &skiplist);
     found.extend(violations("ShardedBTreeMemtable", &sharded));
+    let skiplist_mid = mid_curve(&|| Box::new(SkipListMemtable::new()));
+    let sharded_mid = mid_curve(&|| Box::new(ShardedBTreeMemtable::new(4)));
+    found.extend(mid_violations("SkipListMemtable", &skiplist_mid));
+    found.extend(mid_violations("ShardedBTreeMemtable", &sharded_mid));
+    // The measured curves, for calibration (`--nocapture`).
+    for (name, points) in [
+        ("skiplist overwrite", &skiplist),
+        ("sharded overwrite", &sharded),
+        ("skiplist mid-insert", &skiplist_mid),
+        ("sharded mid-insert", &sharded_mid),
+    ] {
+        let batches: Vec<_> = points.iter().map(|p| (p.rows, p.fastest_batch)).collect();
+        eprintln!(
+            "{name}: {:.2}x per doubling (bound {MAX_DOUBLING_RATIO}x): {batches:?}",
+            growth_per_doubling(points)
+        );
+    }
     assert!(found.is_empty(), "{}", found.join("\n"));
 }

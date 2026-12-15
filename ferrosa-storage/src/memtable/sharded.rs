@@ -245,7 +245,7 @@ impl Memtable for ShardedBTreeMemtable {
             // tombstone timestamp (see `super::is_partition_tombstone`).
             // The same merge as an existing partition, so a static-row marker
             // lands in `Partition::static_row` here too.
-            let mut partition = MemPartition::new(key.clone());
+            let mut partition = MemPartition::for_schema(key.clone(), schema);
             partition.upsert(row, schema)?;
             let size = partition.heap_bytes() + btree_entry_bytes();
             shard.insert(key.clone(), partition);
@@ -269,9 +269,9 @@ impl Memtable for ShardedBTreeMemtable {
     }
 
     fn get_row(&self, key: &DecoratedKey, clustering: &[u8]) -> Result<Option<Partition>> {
-        Ok(self
-            .read_partition(key, |partition| partition.get_row(clustering))?
-            .flatten())
+        self.read_partition(key, |partition| partition.get_row(clustering))?
+            .transpose()
+            .map(Option::flatten)
     }
 
     fn read_slice(
@@ -279,7 +279,8 @@ impl Memtable for ShardedBTreeMemtable {
         key: &DecoratedKey,
         slice: super::RowSlice<'_>,
     ) -> Result<Option<Partition>> {
-        self.read_partition(key, |partition| partition.read_slice(slice))
+        self.read_partition(key, |partition| partition.read_slice(slice))?
+            .transpose()
     }
 
     fn snapshot(&self) -> Vec<Partition> {
@@ -388,7 +389,7 @@ impl Memtable for ShardedBTreeMemtable {
                 if in_range(key) {
                     // Borrowed: never `Arc::clone`, so a concurrent writer keeps
                     // merging in place instead of hitting `Arc::make_mut`'s COW.
-                    if !f(p.as_partition()) {
+                    if !f(&p.to_partition()) {
                         return;
                     }
                 }
@@ -447,12 +448,12 @@ pub(crate) const ARC_HEADER_BYTES: usize = 2 * std::mem::size_of::<usize>();
 /// by inserts in arbitrary order is about two thirds full, so each stored entry
 /// carries half an empty one.
 fn btree_entry_bytes() -> usize {
-    let slot = std::mem::size_of::<DecoratedKey>() + std::mem::size_of::<Arc<Partition>>();
+    let slot = std::mem::size_of::<DecoratedKey>() + std::mem::size_of::<MemPartition>();
     slot * 3 / 2
 }
 
 /// One slot of `Partition::rows`.
-const ROW_SLOT_BYTES: usize = std::mem::size_of::<Arc<Row>>();
+pub(crate) const ROW_SLOT_BYTES: usize = std::mem::size_of::<Arc<Row>>();
 
 /// Heap bytes held by a partition stored behind an `Arc`: the allocation
 /// itself, its key (bytes and shared owner, charged once: the map's key is a
@@ -463,6 +464,7 @@ const ROW_SLOT_BYTES: usize = std::mem::size_of::<Arc<Row>>();
 /// Walks every row: use it for a partition being built, never per write into
 /// an existing one. The accounting is checked against a counting allocator in
 /// `tests/memtable_accounting_tracks_resident_bytes.rs`.
+#[cfg(test)]
 pub(crate) fn estimate_partition_size(partition: &Partition) -> usize {
     ARC_HEADER_BYTES
         + std::mem::size_of::<Partition>()
@@ -486,7 +488,7 @@ pub(crate) fn estimate_row_size(row: &Row) -> usize {
 /// Heap bytes a row points at, without the row struct: its clustering bytes,
 /// its cell buffer at reserved capacity, and each cell's value and path. This
 /// alone is the cost of the static row, which lives inline in the partition.
-fn row_heap_bytes(row: &Row) -> usize {
+pub(crate) fn row_heap_bytes(row: &Row) -> usize {
     let mut size = row.clustering.capacity()
         + row.cells.capacity() * std::mem::size_of::<(u16, ferrosa_common::cell::CellValue)>();
     for (_, cell) in &row.cells {
@@ -508,8 +510,8 @@ pub(crate) fn apply_size_delta(size: &AtomicUsize, delta: isize) {
     }
 }
 
-fn static_row_size(partition: &Partition) -> isize {
-    partition.static_row.as_ref().map_or(0, row_heap_bytes) as isize
+fn static_row_size(static_row: &Option<Row>) -> isize {
+    static_row.as_ref().map_or(0, row_heap_bytes) as isize
 }
 
 /// Merge a row into an existing partition using cell-level last-write-wins.
@@ -527,43 +529,21 @@ fn static_row_size(partition: &Partition) -> isize {
 /// partition does not hold yet is stored as the writer's own `Arc`. Only a
 /// merge into an existing row (or the static row) mutates, and then a row still
 /// shared elsewhere is copied on write.
+#[cfg(test)]
 pub(crate) fn merge_row_into_partition(
     partition: &mut Partition,
     new_row: Arc<Row>,
     schema: &TableSchema,
 ) -> Result<isize> {
-    // A partition-tombstone marker is a partition-level DELETE: merge it into
-    // `Partition::deletion` (newer tombstone wins, LWW) rather than storing it
-    // as a clustered row. Otherwise it would sit in `rows` as a phantom
-    // empty-clustering row and suppress nothing, silently dropping the delete.
-    if super::is_partition_tombstone(&new_row) {
-        if new_row.deletion.marked_for_delete_at > partition.deletion.marked_for_delete_at {
-            partition.deletion = new_row.deletion;
-        }
-        // `deletion` is inline in `Partition`: no size change.
-        return Ok(0);
-    }
-
-    let static_before = static_row_size(partition);
-
-    // A static-row marker (empty clustering + cells on a clustered table) is
-    // the partition's static row: merge it into `Partition::static_row` with
-    // the same cell-level rules as a clustered row, never into `rows`.
-    if super::is_static_row_marker(&new_row, schema) {
-        let new_row = Arc::unwrap_or_clone(new_row);
-        match partition.static_row.as_mut() {
-            Some(existing) => merge_into_existing_row(existing, new_row, schema)?,
-            None => partition.static_row = Some(new_row),
-        }
-        return Ok(static_row_size(partition) - static_before);
-    }
-
-    // A clustered row may carry static cells (CQL writes them with the row).
-    // A static column has one value per partition, so lift them into the
-    // static row here, exactly as the flush does (crate::ordinal_space), and
-    // every read before and after a flush sees the same partition.
-    let new_row = lift_static_cells(partition, new_row, schema)?;
-    let static_delta = static_row_size(partition) - static_before;
+    let (new_row, static_delta) = match merge_partition_level(
+        &mut partition.deletion,
+        &mut partition.static_row,
+        new_row,
+        schema,
+    )? {
+        Placement::Absorbed(delta) => return Ok(delta),
+        Placement::Clustered { row, static_delta } => (row, static_delta),
+    };
 
     // Binary search by clustering key, in the table's clustering order
     // (t_8f93be9a). Building the comparator parses the column types without
@@ -575,15 +555,7 @@ pub(crate) fn merge_row_into_partition(
 
     let row_delta = match pos {
         // Row with same clustering key exists — merge cells
-        Ok(idx) => {
-            // A genuine mutation: copy-on-write only if a reader still holds
-            // this row, and take the incoming row's cells by move unless the
-            // writer still shares it.
-            let existing = Arc::make_mut(&mut partition.rows[idx]);
-            let before = estimate_row_size(existing) as isize;
-            merge_into_existing_row(existing, Arc::unwrap_or_clone(new_row), schema)?;
-            estimate_row_size(existing) as isize - before
-        }
+        Ok(idx) => merge_into_stored_row(&mut partition.rows[idx], new_row, schema)?,
         Err(idx) => {
             // No row with this clustering key — insert at sorted position
             let added = estimate_row_size(&new_row) as isize;
@@ -598,6 +570,87 @@ pub(crate) fn merge_row_into_partition(
     Ok(static_delta + row_delta)
 }
 
+/// Where the partition-level merge rules leave a written row.
+pub(crate) enum Placement {
+    /// The row was a partition tombstone or a static-row marker and is fully
+    /// merged; the size change it caused.
+    Absorbed(isize),
+    /// A clustered row for the row store, with any static cells already lifted
+    /// out, and the size change of the static row that lifting caused.
+    Clustered {
+        /// The clustered row to merge or insert.
+        row: Arc<Row>,
+        /// The static row's size change.
+        static_delta: isize,
+    },
+}
+
+/// Apply the partition-level merge rules every row store shares: a partition
+/// tombstone merges into `deletion` (newer wins), a static-row marker merges
+/// into `static_row`, and a clustered row's static cells are lifted into
+/// `static_row`. Whatever is left is a clustered row for the caller's store.
+pub(crate) fn merge_partition_level(
+    deletion: &mut DeletionTime,
+    static_row: &mut Option<Row>,
+    new_row: Arc<Row>,
+    schema: &TableSchema,
+) -> Result<Placement> {
+    // A partition-tombstone marker is a partition-level DELETE: merge it into
+    // `Partition::deletion` (newer tombstone wins, LWW) rather than storing it
+    // as a clustered row. Otherwise it would sit in `rows` as a phantom
+    // empty-clustering row and suppress nothing, silently dropping the delete.
+    if super::is_partition_tombstone(&new_row) {
+        if new_row.deletion.marked_for_delete_at > deletion.marked_for_delete_at {
+            *deletion = new_row.deletion;
+        }
+        // `deletion` is inline in the partition: no size change.
+        return Ok(Placement::Absorbed(0));
+    }
+
+    let static_before = static_row_size(static_row);
+
+    // A static-row marker (empty clustering + cells on a clustered table) is
+    // the partition's static row: merge it into `Partition::static_row` with
+    // the same cell-level rules as a clustered row, never into `rows`.
+    if super::is_static_row_marker(&new_row, schema) {
+        let new_row = Arc::unwrap_or_clone(new_row);
+        match static_row.as_mut() {
+            Some(existing) => merge_into_existing_row(existing, new_row, schema)?,
+            None => *static_row = Some(new_row),
+        }
+        return Ok(Placement::Absorbed(
+            static_row_size(static_row) - static_before,
+        ));
+    }
+
+    // A clustered row may carry static cells (CQL writes them with the row).
+    // A static column has one value per partition, so lift them into the
+    // static row here, exactly as the flush does (crate::ordinal_space), and
+    // every read before and after a flush sees the same partition.
+    let row = lift_static_cells(static_row, new_row, schema)?;
+    Ok(Placement::Clustered {
+        row,
+        static_delta: static_row_size(static_row) - static_before,
+    })
+}
+
+/// Merge `new_row` into the stored row with the same clustering key and
+/// return the change in [`estimate_row_size`]. A genuine mutation: the stored
+/// row is copied on write only if a reader still holds it, and the incoming
+/// row's cells are taken by move unless the writer still shares it.
+pub(crate) fn merge_into_stored_row(
+    stored: &mut Arc<Row>,
+    new_row: Arc<Row>,
+    schema: &TableSchema,
+) -> Result<isize> {
+    // Sized before the copy-on-write: a copy reserves only what it holds, and
+    // the memtable stops holding the original either way.
+    let before = estimate_row_size(stored) as isize;
+    let existing = Arc::make_mut(stored);
+    merge_into_existing_row(existing, Arc::unwrap_or_clone(new_row), schema)?;
+    Ok(estimate_row_size(existing) as isize - before)
+}
+
 /// On a clustered table, move `row`'s static cells (flat ordinals
 /// `0..static_columns.len()`) into `partition`'s static row and return the
 /// row without them. The row itself stays, with its clustering, liveness and
@@ -605,7 +658,7 @@ pub(crate) fn merge_row_into_partition(
 /// separate static row (Cassandra refuses statics there); the flush still
 /// moves such cells into the SSTable static row, and readers overlay it.
 fn lift_static_cells(
-    partition: &mut Partition,
+    static_row: &mut Option<Row>,
     mut shared: Arc<Row>,
     schema: &TableSchema,
 ) -> Result<Arc<Row>> {
@@ -631,9 +684,9 @@ fn lift_static_cells(
         deletion: DeletionTime::LIVE,
         primary_key_liveness: ferrosa_sstable::types::LivenessInfo::NONE,
     };
-    match partition.static_row.as_mut() {
+    match static_row.as_mut() {
         Some(existing) => merge_into_existing_row(existing, marker, schema)?,
-        None => partition.static_row = Some(marker),
+        None => *static_row = Some(marker),
     }
     Ok(shared)
 }
