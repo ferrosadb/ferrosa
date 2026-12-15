@@ -25,7 +25,11 @@ pub struct ColumnMetadata {
     /// A value here means the column is blank-padded to this many characters on
     /// write AND on read, so a stored value and a returned value agree and
     /// `'ab'` compares equal to `'ab  '`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// Always serialized, never skipped when `None`: Raft log entries carry
+    /// this struct as bincode, which has no field names, so a skipped field
+    /// makes the entry undecodable.
+    #[serde(default)]
     pub char_width: Option<u32>,
 }
 
@@ -176,6 +180,40 @@ mod tests {
         let deserialized: ColumnMetadata = serde_json::from_str(&json).expect("deserialize");
 
         assert_eq!(col, deserialized);
+    }
+
+    /// A table's columns travel in Raft log entries, which are bincode. Bincode
+    /// has no field names, so a field skipped when empty shifts every byte
+    /// after it, and the entry no longer decodes: CI saw "raft log entry 3 is
+    /// unreadable" on the first CreateTable after `char_width` was added with
+    /// `skip_serializing_if`.
+    #[test]
+    fn column_metadata_bincode_roundtrip_with_and_without_char_width() {
+        let columns = vec![
+            ColumnMetadata {
+                name: "id".to_string(),
+                kind: ColumnKind::PartitionKey,
+                position: 0,
+                column_type: "int".to_string(),
+                clustering_order: ClusteringOrder::None,
+                mask: None,
+                char_width: None,
+            },
+            ColumnMetadata {
+                name: "code".to_string(),
+                kind: ColumnKind::Regular,
+                position: 0,
+                column_type: "text".to_string(),
+                clustering_order: ClusteringOrder::None,
+                mask: None,
+                char_width: Some(4),
+            },
+        ];
+
+        let bytes = bincode::serialize(&columns).expect("serialize");
+        let decoded: Vec<ColumnMetadata> = bincode::deserialize(&bytes).expect("deserialize");
+
+        assert_eq!(columns, decoded);
     }
 
     #[test]
