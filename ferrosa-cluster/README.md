@@ -746,8 +746,14 @@ build; the codec's own cost is its delta against `none`.
   or below the previous fragment's last row (a mixed-order partition wider than
   one fragment). Pinned by `range_read_stream::replica_order_compat_tests`
   over chunk payloads 0.38.10's own encoder produced
-  (`tests/fixtures/range_chunk_*_v0_38_10.bin`). Not covered: the index merge
-  (`merge_index_streams_in_row_order`) and 0.38.10's byte-order resume filter.
+  (`tests/fixtures/range_chunk_*_v0_38_10.bin`). The other direction lives in
+  `coordinator/stream_request_handler.rs`: a 0.38.10 COORDINATOR merges in byte
+  order and cannot be changed, so a replica answering a requester without
+  `CAP_CLUSTERING_ORDER_V2` (or with no recorded bits) streams each partition in
+  raw byte order, resumes it by bytes, and ends a partition that spans fragments
+  out of byte order with a truncated `Done` (`RequesterRowOrder`). Not covered:
+  the index merge (`merge_index_streams_in_row_order`, t_b81c9e34) and 0.38.10's
+  byte-order resume filter for an upgraded coordinator's resume (t_cffe69b2).
 - `coordinator/{range_read_stream,stream_*}.rs` — ADR-020 streaming range reads
   and projected streaming scans; the old Vec-returning
   `WritePath::range_read_projected` wrapper has been removed, so projected

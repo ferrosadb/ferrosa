@@ -243,12 +243,7 @@ async fn a_wide_0_38_10_partition_out_of_order_across_fragments_fails_loudly() {
     // splits as `[0, 1] [2, -3] [-2, -1]`; each fragment re-sorts on its own,
     // but `[-3, 2]` starts below the `1` already delivered.
     let k = 2;
-    let result = merge(
-        vec![fragments(expected, k), fragments(legacy, k)],
-        k,
-        order,
-    )
-    .await;
+    let result = merge(vec![fragments(expected, k), fragments(legacy, k)], k, order).await;
     let err = match result {
         Ok(fragments) => panic!(
             "the merge returned {} rows instead of refusing an out-of-order wide partition",

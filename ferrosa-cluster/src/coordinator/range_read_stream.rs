@@ -1461,7 +1461,9 @@ async fn run_fragment_merge_nway_inner<S>(
         for c in cursors.iter_mut() {
             let has = try_or_forward!(c.peek_token().await) == Some(token);
             if has {
-                pullers.push(Some(try_or_forward!(TokenRowPuller::begin(c, token, order).await)));
+                pullers.push(Some(try_or_forward!(
+                    TokenRowPuller::begin(c, token, order).await
+                )));
             } else {
                 pullers.push(None);
             }
