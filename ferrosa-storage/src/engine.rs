@@ -2809,6 +2809,9 @@ pub struct IndexReloadOutcome {
     /// Rows skipped as unresolvable (unknown kind, missing target column,
     /// unregistered table, vector needing its dedicated rebuild path).
     pub skipped: usize,
+    /// Indexes whose registration returned an error. Each one is logged; the
+    /// others are still restored.
+    pub failed: usize,
 }
 
 /// One index for [`StorageEngine::register_index_in_engine`] to build.
@@ -6795,8 +6798,7 @@ impl StorageEngine {
         // Walk every row of system_schema.indexes, one keyspace at a time. The
         // capped `read_range(.., 10_000)` this replaces read only the first
         // 10_000 keyspaces and warned, so later registrations never came back.
-        let mut restored = 0usize;
-        let mut skipped = 0usize;
+        let mut outcome = IndexReloadOutcome::default();
         self.walk_token_range(&indexes_tid, i64::MIN, i64::MAX, |partition| {
             let keyspace = String::from_utf8_lossy(partition.key.key.as_bytes());
             for row in &partition.rows {
@@ -6809,14 +6811,28 @@ impl StorageEngine {
                 if row.cells.is_empty() && !row.deletion.is_live() {
                     continue;
                 }
-                if self.reload_one_index(&keyspace, row, partition_keys)? {
-                    restored += 1;
-                } else {
-                    skipped += 1;
+                // One index that cannot be rebuilt must not cost the node
+                // every index after it.
+                match self.reload_one_index(&keyspace, row, partition_keys) {
+                    Ok(true) => outcome.restored += 1,
+                    Ok(false) => outcome.skipped += 1,
+                    Err(error) => {
+                        outcome.failed += 1;
+                        let registration = decode_index_clustering(&row.clustering);
+                        tracing::error!(
+                            keyspace = %keyspace,
+                            ?registration,
+                            %error,
+                            "index NOT restored after restart; continuing with the others"
+                        );
+                    }
                 }
             }
             Ok(())
         })?;
+        let IndexReloadOutcome {
+            restored, skipped, ..
+        } = outcome;
         if skipped > 0 {
             // One summary warn instead of a warn per orphan — dangling
             // registrations (DROP TABLE debris predating the tombstone
@@ -6834,7 +6850,95 @@ impl StorageEngine {
                  clean up with DROP INDEX IF EXISTS)"
             );
         }
-        Ok(IndexReloadOutcome { restored, skipped })
+        Ok(outcome)
+    }
+
+    /// Build every index the schema lists that this engine does not have.
+    ///
+    /// Two records name an index: `schema.json`, which the planner's schema is
+    /// restored from, and the `system_schema.indexes` rows, which the reload
+    /// above builds from. When the rows are missing or one failed, the planner
+    /// goes on selecting an index the engine lacks: scalar lookups degrade to
+    /// full scans and full-text searches cannot answer (t_2c7c851e). Run at
+    /// boot after the reload and before anything is served. Each repair is an
+    /// ERROR line, because the two records should never have disagreed.
+    ///
+    /// `skipped` counts indexes [`Self::register_index_in_engine`] declined,
+    /// whose reasons it logs.
+    pub fn restore_indexes_listed_by_schema<'a>(
+        &self,
+        indexes: impl IntoIterator<Item = &'a ferrosa_schema::metadata::index::IndexMetadata>,
+        partition_keys: &PartitionKeyColumns,
+    ) -> IndexReloadOutcome {
+        let mut outcome = IndexReloadOutcome::default();
+        for index in indexes {
+            let table_id = TableId::new(&index.keyspace, &index.table);
+            if self.has_index(&table_id, &index.name) {
+                continue;
+            }
+            let Some(target_col) = index.target_columns.first() else {
+                outcome.skipped += 1;
+                tracing::error!(table = %table_id, index = %index.name,
+                    "the schema lists an index with no target column; it cannot be built");
+                continue;
+            };
+            let result = self.register_index_in_engine(
+                &table_id,
+                IndexToRegister {
+                    index_name: &index.name,
+                    index_type: index.index_type,
+                    target_col,
+                    partition_key_columns: partition_keys
+                        .get(&table_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    filter_predicate: index.filter_predicate.clone(),
+                    options: &index.options,
+                    defer_until_table_exists: false,
+                    site: "from the schema after restart",
+                },
+            );
+            let verdict = match &result {
+                Ok(true) => {
+                    outcome.restored += 1;
+                    "rebuilt"
+                }
+                Ok(false) => {
+                    outcome.skipped += 1;
+                    "declined"
+                }
+                Err(_) => {
+                    outcome.failed += 1;
+                    "FAILED: searches that need it will be refused or will scan"
+                }
+            };
+            tracing::error!(
+                table = %table_id,
+                index = %index.name,
+                error = result.err().map(tracing::field::display),
+                verdict,
+                "the schema lists an index that system_schema.indexes did not restore"
+            );
+        }
+        outcome
+    }
+
+    /// The `(keyspace, table, index)` registrations a DROP has tombstoned.
+    ///
+    /// A `schema.json` older than the drop still lists these, so boot removes
+    /// them from the schema instead of rebuilding them.
+    pub fn read_dropped_indexes(&self) -> ferrosa_common::Result<Vec<(String, String, String)>> {
+        let indexes_tid = TableId::new("system_schema", "indexes");
+        if !self.tables.load().contains_key(&indexes_tid) {
+            return Ok(Vec::new());
+        }
+        self.decode_system_schema_rows(&indexes_tid, |keyspace, row| {
+            if !row.cells.is_empty() || row.deletion.is_live() {
+                return None;
+            }
+            let (table, index) = decode_index_clustering(&row.clustering)?;
+            Some((keyspace.to_string(), table, index))
+        })
     }
 
     /// Decode every live row of a `system_schema` table, walking it one
@@ -11616,6 +11720,8 @@ impl StorageEngine {
         let parsed = parse_fts_query(query).map_err(|e| {
             ferrosa_common::Error::InvalidFormat(format!("fts_match query error: {e}"))
         })?;
+        // Before anything below can conclude "no matches".
+        let state = self.require_fulltext_table(table_id, index_name)?;
         // Normalize through the index analyzer so the single-`Term` streaming
         // fast path below looks up an analyzed token (not a raw stop word or a
         // punctuation-bearing term). The reader/memtable/fallback paths also
@@ -11630,11 +11736,7 @@ impl StorageEngine {
         // The LIVE SSTables' sidecars, plus the generations they cover so any
         // live SSTable still without one is scanned instead of dropped
         // (BUG-F-007 / t_0455c0a1).
-        let Some((fti_files, covered_gens)) =
-            self.fulltext_sidecars_for_query(table_id, index_name)
-        else {
-            return Ok(vec![]);
-        };
+        let (fti_files, covered_gens) = self.fulltext_sidecars_for_query(table_id, index_name)?;
 
         let mut score_map: HashMap<Vec<u8>, f64> = HashMap::new();
         let merge_hits = |score_map: &mut HashMap<Vec<u8>, f64>, hits: Vec<(Vec<u8>, f64)>| {
@@ -11647,9 +11749,6 @@ impl StorageEngine {
         };
 
         {
-            let Some(state) = self.table_state(table_id) else {
-                return Ok(vec![]);
-            };
             state.note_foreground_read();
             merge_hits(
                 &mut score_map,
@@ -11760,20 +11859,15 @@ impl StorageEngine {
         // Fallback: scan any LIVE SSTable whose on-disk FTI sidecar is missing
         // (the transient compaction / async-rebuild window) so a stable row is
         // never dropped from full-text search (BUG-F-007 / t_0455c0a1).
-        {
-            let tables = self.tables.load();
-            if let Some(state) = tables.get(table_id) {
-                merge_hits(
-                    &mut score_map,
-                    state.store.fulltext_sstable_scan_missing_sidecar(
-                        index_name,
-                        query,
-                        &covered_gens,
-                        limit,
-                    )?,
-                );
-            }
-        }
+        merge_hits(
+            &mut score_map,
+            state.store.fulltext_sstable_scan_missing_sidecar(
+                index_name,
+                query,
+                &covered_gens,
+                limit,
+            )?,
+        );
 
         let mut results: Vec<(Vec<u8>, f64)> = score_map.into_iter().collect();
         results.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -11795,7 +11889,8 @@ impl StorageEngine {
     }
 
     /// The FTI sidecars a query against `table_id`'s `index_name` reads, and
-    /// the generations they cover. `None` if the table is not registered.
+    /// the generations they cover. An error if the table or the index is not
+    /// registered on this node.
     ///
     /// First builds a sidecar for any live SSTable that has none, so a query
     /// tokenizes such an SSTable at most once instead of on every call. The
@@ -11807,11 +11902,9 @@ impl StorageEngine {
         &self,
         table_id: &TableId,
         index_name: &str,
-    ) -> Option<(Vec<std::path::PathBuf>, std::collections::HashSet<String>)> {
+    ) -> ferrosa_common::Result<(Vec<std::path::PathBuf>, std::collections::HashSet<String>)> {
         let build = self
-            .tables
-            .load()
-            .get(table_id)?
+            .require_fulltext_table(table_id, index_name)?
             .store
             .plan_missing_fulltext_sidecars(index_name);
         if !build.is_empty() {
@@ -11819,14 +11912,12 @@ impl StorageEngine {
             tracing::debug!(table = %table_id, index_name, ?outcome, "fts: sidecar backfill before query");
         }
         let live = self
-            .tables
-            .load()
-            .get(table_id)?
+            .require_fulltext_table(table_id, index_name)?
             .store
             .fulltext_live_sidecars(index_name);
         let covered_gens = live.iter().map(|(gen, _)| gen.clone()).collect();
         let files = live.into_iter().map(|(_, path)| path).collect();
-        Some((files, covered_gens))
+        Ok((files, covered_gens))
     }
 
     /// Streaming full-text search: hands each matching doc key to `on_hit` as
@@ -11886,6 +11977,8 @@ impl StorageEngine {
         let parsed = parse_fts_query(query).map_err(|e| {
             ferrosa_common::Error::InvalidFormat(format!("fts_match query error: {e}"))
         })?;
+        // Before anything below can conclude "no matches".
+        let state = self.require_fulltext_table(table_id, index_name)?;
         // Analyzer parity for the single-`Term` streaming fast path (see
         // `fulltext_search`). A query that analyzes away matches nothing.
         let analyzer = default_analyzer();
@@ -11894,10 +11987,7 @@ impl StorageEngine {
             None => return Ok(()),
         };
 
-        match self.tables.load().get(table_id) {
-            Some(state) => state.note_foreground_read(),
-            None => return Ok(()),
-        }
+        state.note_foreground_read();
 
         /// The shapes this path can walk a sidecar at a time.
         enum StreamShape<'a> {
@@ -11925,21 +12015,12 @@ impl StorageEngine {
             }
         };
 
-        let Some((fti_files, covered_gens)) =
-            self.fulltext_sidecars_for_query(table_id, index_name)
-        else {
-            return Ok(());
-        };
+        let (fti_files, covered_gens) = self.fulltext_sidecars_for_query(table_id, index_name)?;
 
         // Memtable overlay — collect under the lock, forward after release.
-        let memtable_hits = {
-            let Some(state) = self.table_state(table_id) else {
-                return Ok(());
-            };
-            state
-                .store
-                .fulltext_memtable_search(index_name, query, None)?
-        };
+        let memtable_hits = state
+            .store
+            .fulltext_memtable_search(index_name, query, None)?;
         for (key, _score) in memtable_hits {
             if on_hit(key).is_break() {
                 return Ok(());
@@ -12015,17 +12096,12 @@ impl StorageEngine {
 
         // Missing-sidecar fallback (transient rebuild window) — collect under
         // the lock, forward after release.
-        let fallback_hits = {
-            match self.table_state(table_id) {
-                Some(state) => state.store.fulltext_sstable_scan_missing_sidecar(
-                    index_name,
-                    query,
-                    &covered_gens,
-                    None,
-                )?,
-                None => Vec::new(),
-            }
-        };
+        let fallback_hits = state.store.fulltext_sstable_scan_missing_sidecar(
+            index_name,
+            query,
+            &covered_gens,
+            None,
+        )?;
         for (key, _score) in fallback_hits {
             if on_hit(key).is_break() {
                 return Ok(());
@@ -15533,6 +15609,31 @@ impl StorageEngine {
             .load()
             .get(table_id)
             .is_some_and(|state| state.store.secondary_index_declared(index_name))
+    }
+
+    /// Whether `table_id` declares any index named `index_name` here, of any
+    /// kind. [`Self::declares_index`] answers for secondary indexes only.
+    pub fn has_index(&self, table_id: &TableId, index_name: &str) -> bool {
+        self.tables
+            .load()
+            .get(table_id)
+            .is_some_and(|state| state.store.has_index(index_name))
+    }
+
+    /// The registered table, provided it declares the full-text index: the
+    /// gate every full-text search passes before it may answer "no matches".
+    fn require_fulltext_table(
+        &self,
+        table_id: &TableId,
+        index_name: &str,
+    ) -> ferrosa_common::Result<Arc<TableState>> {
+        let state = self.table_state(table_id).ok_or_else(|| {
+            ferrosa_common::Error::from(ferrosa_common::ErrorKind::NoSuchTable {
+                table: table_id.to_string(),
+            })
+        })?;
+        state.store.require_fulltext_index(index_name)?;
+        Ok(state)
     }
 
     /// Returns true when the named index is registered and its build tracker
@@ -29230,8 +29331,8 @@ mod tests {
             .reload_indexes_from_system_schema(&PartitionKeyColumns::new())
             .unwrap();
         assert_eq!(
-            (outcome.restored, outcome.skipped),
-            (1, 0),
+            (outcome.restored, outcome.skipped, outcome.failed),
+            (1, 0, 0),
             "the persisted vector index must be re-registered at reopen"
         );
         engine
@@ -29735,10 +29836,10 @@ mod tests {
         let engine = reopen_with_indexes(dir.path());
         assert!(engine.drop_index(&table_id(), "vec_idx").unwrap());
         assert_eq!(vector_sidecar_files(dir.path()), Vec::<String>::new());
-        assert!(
-            ann_keys(&engine, &[1.0, 0.0, 0.0], 3).is_empty(),
-            "a dropped index answers nothing"
-        );
+        let refused = engine
+            .ann_search_partitions(&table_id(), "vec_idx", &[1.0, 0.0, 0.0], 3, 20)
+            .expect_err("a dropped index is refused, never answered with no neighbours");
+        assert!(refused.to_string().contains("not declared"), "{refused}");
         engine.shutdown().unwrap();
     }
 
@@ -29790,10 +29891,22 @@ mod tests {
         let (engine, _pending) =
             StorageEngine::open(StorageEngineConfig::test_config(dir.path()), None).unwrap();
         engine.register_system_tables().unwrap();
-        let err = engine
+        let outcome = engine
             .reload_indexes_from_system_schema(&PartitionKeyColumns::new())
-            .expect_err("an undecodable scoped sidecar must fail the index reload");
+            .unwrap();
+        assert_eq!(
+            (outcome.restored, outcome.skipped, outcome.failed),
+            (0, 0, 1),
+            "an undecodable scoped sidecar must fail its index's registration"
+        );
+        let err = engine
+            .add_vector_index(&table_id(), "vec_idx", 0, 3)
+            .expect_err("registering it directly names the sidecar");
         assert!(err.to_string().contains("vec_idx__scope_zz"), "{err}");
+        // The index it could not register must not answer "no neighbours".
+        engine
+            .ann_search_partitions(&table_id(), "vec_idx", &[1.0, 0.0, 0.0], 1, 20)
+            .expect_err("ANN over an index whose sidecars were not recovered must fail");
         engine.shutdown().unwrap();
     }
 
@@ -41675,6 +41788,207 @@ mod tests {
         assert!(
             !hits.contains(&b"orphan-doc".to_vec()),
             "orphan sidecar content must not appear in idx_a results"
+        );
+    }
+
+    /// A full-text index this node does not have cannot answer "nothing"
+    /// (t_2c7c851e). The schema is what selects the index, so such a search
+    /// arrives exactly when schema and engine disagree; zero hits there reads
+    /// as "no row matches".
+    #[test]
+    fn fts_search_refuses_an_index_or_table_this_node_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
+        engine.register_table(test_schema()).unwrap();
+        let tid = table_id();
+        engine
+            .write(
+                &tid,
+                &make_key("r1"),
+                Arc::new(make_row(b"memory", 1000)),
+                1000,
+            )
+            .unwrap();
+        let absent = TableId::new("test_ks", "never_registered");
+
+        // Every query shape: a term, a conjunction, a phrase (which the
+        // streaming walk delegates), and stop words that analyze away.
+        for query in ["memory", "memory rust", "\"memory rust\"", "the"] {
+            for (table, named) in [(&tid, "idx_body"), (&absent, "never_registered")] {
+                let scored = engine
+                    .fulltext_search_scored(table, "idx_body", query, Some(10))
+                    .expect_err("a scored search with no index must fail");
+                let streamed = engine
+                    .fulltext_search_each(table, "idx_body", query, &mut |_| {
+                        panic!("a search with no index must deliver no key")
+                    })
+                    .expect_err("a streamed search with no index must fail");
+                for error in [scored, streamed] {
+                    assert!(
+                        error.to_string().contains(named),
+                        "{query:?}: the error must name what is missing: {error}"
+                    );
+                }
+            }
+        }
+
+        // Declared and empty is the legitimate zero.
+        engine.add_fulltext_index(&tid, "idx_body", 0).unwrap();
+        assert!(engine
+            .fulltext_search_scored(&tid, "idx_body", "absentword", None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            engine
+                .fulltext_search(&tid, "idx_body", "memory", None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// The schema's record of one full-text index on `test_table`.
+    fn fulltext_metadata(name: &str) -> ferrosa_schema::metadata::index::IndexMetadata {
+        ferrosa_schema::metadata::index::IndexMetadata {
+            keyspace: "test_ks".to_string(),
+            table: "test_table".to_string(),
+            name: name.to_string(),
+            index_type: ferrosa_index::IndexType::FullText,
+            target_columns: vec!["val".to_string()],
+            filter_predicate: None,
+            options: HashMap::new(),
+        }
+    }
+
+    fn persist_index_metadata(
+        engine: &StorageEngine,
+        index: &ferrosa_schema::metadata::index::IndexMetadata,
+    ) {
+        let row = ferrosa_schema::system::persistence::index_to_rows(index);
+        engine
+            .write(
+                &TableId::new("system_schema", "indexes"),
+                &row.key,
+                Arc::new(row.row),
+                now_micros_for_test(),
+            )
+            .unwrap();
+    }
+
+    /// One index that cannot be rebuilt must not cost the node every index
+    /// after it. The reload used to stop at the first error, and its caller
+    /// logged one warning.
+    #[test]
+    fn reload_continues_past_an_index_that_fails_to_register() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
+        engine.register_system_tables().unwrap();
+        engine.register_table(test_schema()).unwrap();
+        let mut broken_schema = test_schema();
+        // Sorts before `test_table`: the clustering key is length-prefixed.
+        broken_schema.table = "a".to_string();
+        broken_schema.regular_columns[0].type_name =
+            "org.apache.cassandra.db.marshal.VectorType(FloatType,3)".to_string();
+        engine.register_table(broken_schema).unwrap();
+
+        let mut broken = fulltext_metadata("idx_broken");
+        broken.table = "a".to_string();
+        broken.index_type = ferrosa_index::IndexType::Vector;
+        broken
+            .options
+            .insert("method".to_string(), "no-such-method".to_string());
+        persist_index_metadata(&engine, &broken);
+        persist_index_metadata(&engine, &fulltext_metadata("idx_body"));
+
+        let outcome = engine
+            .reload_indexes_from_system_schema(&PartitionKeyColumns::new())
+            .unwrap();
+        assert_eq!(
+            (outcome.restored, outcome.skipped, outcome.failed),
+            (1, 0, 1)
+        );
+        assert!(engine.has_index(&table_id(), "idx_body"));
+    }
+
+    /// `schema.json` and `system_schema.indexes` both record an index. When the
+    /// rows are gone the schema still lists it, so the planner still selects
+    /// it, and the engine must be brought to match before anything is served.
+    #[test]
+    fn an_index_only_the_schema_records_is_rebuilt_and_finds_existing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
+        engine.register_system_tables().unwrap();
+        engine.register_table(test_schema()).unwrap();
+        let tid = table_id();
+        engine
+            .write(
+                &tid,
+                &make_key("r1"),
+                Arc::new(make_row(b"memory", 1000)),
+                1000,
+            )
+            .unwrap();
+        engine.flush(&tid).unwrap();
+        engine
+            .write(
+                &tid,
+                &make_key("r2"),
+                Arc::new(make_row(b"memory", 2000)),
+                2000,
+            )
+            .unwrap();
+
+        let reloaded = engine
+            .reload_indexes_from_system_schema(&PartitionKeyColumns::new())
+            .unwrap();
+        assert_eq!(reloaded, IndexReloadOutcome::default());
+
+        let listed = [fulltext_metadata("idx_body")];
+        let restored =
+            engine.restore_indexes_listed_by_schema(&listed, &PartitionKeyColumns::new());
+        assert_eq!((restored.restored, restored.failed), (1, 0));
+        assert_eq!(
+            engine
+                .fulltext_search(&tid, "idx_body", "memory", None)
+                .unwrap()
+                .len(),
+            2,
+            "flushed and unflushed rows that predate the rebuild are both found"
+        );
+
+        // Converged: a second pass has nothing to do.
+        assert_eq!(
+            engine.restore_indexes_listed_by_schema(&listed, &PartitionKeyColumns::new()),
+            IndexReloadOutcome::default()
+        );
+    }
+
+    /// A drop writes a tombstone, and `schema.json` can be older than it. The
+    /// tombstone wins, or a restart would bring a dropped index back.
+    #[test]
+    fn a_dropped_index_is_reported_so_a_stale_schema_cannot_revive_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
+        engine.register_system_tables().unwrap();
+        engine.register_table(test_schema()).unwrap();
+        persist_index_metadata(&engine, &fulltext_metadata("idx_dropped"));
+        persist_index_metadata(&engine, &fulltext_metadata("idx_live"));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        engine
+            .write_index_tombstone("test_ks", "test_table", "idx_dropped")
+            .unwrap();
+
+        assert_eq!(
+            engine.read_dropped_indexes().unwrap(),
+            vec![(
+                "test_ks".to_string(),
+                "test_table".to_string(),
+                "idx_dropped".to_string()
+            )]
         );
     }
 

@@ -33007,6 +33007,8 @@ mod tests {
         engine.register_table(schema).unwrap();
 
         let table_id = ferrosa_storage::TableId::new("fts_ks", "articles");
+        // A search of an index the engine does not declare is refused.
+        engine.add_fulltext_index(&table_id, "body", 0).unwrap();
 
         // Build FTI bytes for 3 docs.
         let doc_texts = [

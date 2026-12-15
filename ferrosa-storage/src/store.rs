@@ -1313,6 +1313,23 @@ pub(crate) struct IndexCatalog {
 }
 
 impl IndexCatalog {
+    /// The column a full-text index covers, or an error when this node does
+    /// not declare it. Never "no matches": see
+    /// [`TableStore::require_fulltext_index`].
+    fn fulltext_column(&self, index_name: &str) -> ferrosa_common::Result<usize> {
+        self.fulltext_indexes
+            .iter()
+            .find(|(name, _)| name == index_name)
+            .map(|(_, column)| *column)
+            .ok_or_else(|| {
+                ferrosa_common::Error::InvalidData(format!(
+                    "full-text index '{index_name}' is not declared on this node's \
+                     table, so it cannot answer; refusing to report its absence as \
+                     zero matching rows"
+                ))
+            })
+    }
+
     /// A catalog declaring only the given cell-column indexes, each BTree.
     fn with_indexed_columns(indexed_columns: Vec<(String, usize)>) -> Self {
         Self {
@@ -10184,7 +10201,22 @@ impl<F: FlushTarget> TableStore<F> {
     /// Refuse an ANN query over `index_name` while a live generation's vector
     /// sidecars are incomplete: answering would silently leave out its rows.
     /// The error is backpressure (retryable); the repair clears it.
+    ///
+    /// An index this node does not declare is refused too, and not as
+    /// retryable: "no neighbours" would be a claim about rows nothing here
+    /// indexes (t_2c7c851e, as [`Self::require_fulltext_index`]).
     fn require_vector_generations_ready(&self, index_name: &str) -> Result<()> {
+        let declared = self
+            .catalog()
+            .vector_index_configs
+            .iter()
+            .any(|config| config.index_name == index_name);
+        if !declared {
+            return Err(ferrosa_common::Error::InvalidData(format!(
+                "vector index '{index_name}' is not declared on this node's table, so it \
+                 cannot answer; refusing to report its absence as no neighbours"
+            )));
+        }
         let pending = self.vector_generations_pending(index_name);
         if pending.is_empty() {
             return Ok(());
@@ -11024,6 +11056,24 @@ impl<F: FlushTarget> TableStore<F> {
                 .any(|(name, _)| name == index_name)
     }
 
+    /// Whether this table declares ANY index named `index_name`: secondary,
+    /// full-text or vector.
+    pub fn has_index(&self, index_name: &str) -> bool {
+        self.catalog().declares(index_name)
+    }
+
+    /// Refuse a search of a full-text index this node does not declare.
+    ///
+    /// The planner picks the index from the CQL schema, so a search arrives
+    /// for an undeclared one only when schema and engine disagree (a restart
+    /// that did not re-register it, or a DROP racing the read). Answering with
+    /// no hits reads as "no row matches", and a coordinator counts it as that
+    /// replica's whole share (t_2c7c851e). The secondary-index read refuses
+    /// for the same reason (t_50c8bc7d).
+    pub fn require_fulltext_index(&self, index_name: &str) -> ferrosa_common::Result<()> {
+        self.catalog().fulltext_column(index_name).map(|_| ())
+    }
+
     /// Returns the current secondary index declarations, as one snapshot.
     pub fn indexed_columns(&self) -> CatalogSlice<(String, usize)> {
         CatalogSlice {
@@ -11081,13 +11131,7 @@ impl<F: FlushTarget> TableStore<F> {
         use ferrosa_index::fulltext::reader::FullTextIndexReader;
 
         let catalog = self.catalog();
-        let Some((_, col_pos)) = catalog
-            .fulltext_indexes
-            .iter()
-            .find(|(name, _)| name == index_name)
-        else {
-            return Ok(vec![]);
-        };
+        let col_pos = catalog.fulltext_column(index_name)?;
 
         let parsed_query = parse_fts_query(query).map_err(|e| {
             ferrosa_common::Error::InvalidFormat(format!("fts_match query error: {e}"))
@@ -11112,7 +11156,7 @@ impl<F: FlushTarget> TableStore<F> {
             for row in &partition.rows {
                 scratch.reset();
                 for (col_idx, cell) in &row.cells {
-                    if *col_idx as usize == *col_pos {
+                    if *col_idx as usize == col_pos {
                         if let Some(ref val) = cell.value {
                             if let Ok(s) = std::str::from_utf8(val) {
                                 scratch.push_text(s);
@@ -11221,14 +11265,7 @@ impl<F: FlushTarget> TableStore<F> {
         use ferrosa_index::fulltext::reader::FullTextIndexReader;
 
         let catalog = self.catalog();
-        let Some((_, col_pos)) = catalog
-            .fulltext_indexes
-            .iter()
-            .find(|(name, _)| name == index_name)
-        else {
-            return Ok(vec![]);
-        };
-        let col_pos = *col_pos;
+        let col_pos = catalog.fulltext_column(index_name)?;
 
         let parsed_query = parse_fts_query(query).map_err(|e| {
             ferrosa_common::Error::InvalidFormat(format!("fts_match query error: {e}"))
@@ -11557,8 +11594,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// Results from all sources are merged, deduplicated by generation-aware row
     /// identity, sorted ascending by score, and truncated to `k`.
     ///
-    /// Returns `Ok(Vec::new())` when the index has no data or no sidecar
-    /// exists for `index_name`.
+    /// Returns `Ok(Vec::new())` when the index has no data, and an error when
+    /// this table does not declare `index_name`.
     pub fn ann_search(
         &self,
         index_name: &str,
