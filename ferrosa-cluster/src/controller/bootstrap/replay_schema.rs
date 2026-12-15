@@ -105,7 +105,9 @@ pub fn is_retryable_forward_error(error: &ClusterError) -> bool {
         | crate::error::ClusterErrorKind::ModeTransitionRejected(_)
         | crate::error::ClusterErrorKind::NotApproved(_)
         | crate::error::ClusterErrorKind::NotImplemented { .. }
-        | crate::error::ClusterErrorKind::DataMovementUnverified(_) => false,
+        | crate::error::ClusterErrorKind::DataMovementUnverified(_)
+        // Retrying cannot help until an operator upgrades the named members.
+        | crate::error::ClusterErrorKind::DdlNeedsUpgradedMembers(_) => false,
     }
 }
 

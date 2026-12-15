@@ -162,6 +162,9 @@ SKIPS=(
   --skip differential_oracle
   --skip fly_multi_node_streaming_scan
   --skip replicated_jsonb_index_builds_on_every_node
+  # Live-infra: needs the 0.38.10 binary (FERROSA_TEST_UPGRADE_FROM_BIN);
+  # ferrosa/tests/upgrade_from_0_38_10_process.rs.
+  --skip upgrade_0_38_10_
   --skip strict_pair_live_s3_ack_replays_exact_mutation
   --skip real_typed_edges_paged_scan_delivers_every_distinct_row
   --skip count_range_metadata_merger_dedups_real_typed_edges_sstables

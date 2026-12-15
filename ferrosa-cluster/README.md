@@ -610,7 +610,21 @@ build; the codec's own cost is its delta against `none`.
   also advertised `CAP_RAFT_SCHEMA_CHAR_WIDTH`; otherwise it goes as bincode, where
   the width forces the layout v0.41.5 reads and v0.41.4 refuses by name. Plain code
   over integers and booleans, extracted and proved in `specs/lean4-rust`
-  (`ForwardEncoding`).
+  (`ForwardEncoding`). It also holds `member_reads_char_width`, the per-member
+  half of the cluster gate below.
+- `ddl_path.rs` `require_members_read_char_width` — the cluster feature gate for a
+  `char(n)` width (CL-102). A DDL whose Raft command carries a `char_width` is
+  refused by name, before anything is proposed or forwarded, while any other
+  member of the Raft group (voter or learner) has not advertised
+  `CAP_RAFT_SCHEMA_CHAR_WIDTH`. An unknown member counts as not reading it. The
+  oldest build an upgrade starts from (0.38.10, which ferrosa-installer 0.8.5
+  ships) has no field for the width: as a follower it fails every AppendEntries
+  after such an entry, which stops Raft from committing anything, and as a leader
+  it takes the JSON `PairDdlForward` body and drops the width. Golden bytes from
+  0.38.10's own encoders (`tests/fixtures/*_v0_38_10.*`) are byte-identical to the
+  v0.41.4 fixtures for every binary Raft surface, so the v0.41.4 golden tests cover
+  0.38.10 too; `raft::network::v0_38_10_wire_compat_tests` pins that and decodes the
+  JSON forward.
 - `raft/entry_frame.rs` + `config.rs` (`cluster_config_wire`) — the binary layouts
   of replicated records (CL-100). `ColumnMetadata::char_width` did not exist up to
   v0.41.4, and bincode is positional, so every record carrying a table (log
