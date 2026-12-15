@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-sstable
 doc: roadmap
-last_updated: 2026-12-14
+last_updated: 2026-12-15
 ---
 
 # ferrosa-sstable — Roadmap
@@ -26,9 +26,15 @@ Sourced from in-code deferral notes (`data.rs`, `writer.rs`), the FMEA gaps
 - **Complex-column support (FMEA ST-3).** Implement collections / UDT / tuple /
   frozen cell encode+decode in the Data.db codec, or surface unsupported complex
   columns as an explicit error to any consuming crate that needs them.
-- **Snappy / Deflate compression.** Currently only None / LZ4 / Zstd are
-  supported. Add the remaining Cassandra algorithms behind the `Compression`
-  enum for broader fixture compatibility.
+- **Point lookup of row-indexed Cassandra partitions (forge t_de515fd2).**
+  `get_partition` misses or errors on real Cassandra 5.0 BTI partitions large
+  enough to carry a `Rows.db` row index, for every codec; a full scan reads
+  them correctly. Red first against `tests/fixtures/cassandra_snappy`.
+- **Writing Snappy / Deflate.** Reading both landed 2026-12-15; encoding is
+  refused by name. A table whose schema names `SnappyCompressor` or
+  `DeflateCompressor` still fails to open in `ferrosa-storage`
+  (`compression_from_schema`); decide whether to write those codecs or map
+  them to LZ4 visibly.
 - **`Lz4` chunk compression cannot reach zero allocations (T-036 finding).**
   `compress_into`'s `Lz4` arm calls `lz4_flex::block::compress_into`, which
   allocates a fresh boxed match-finding hash table every call — the pinned
