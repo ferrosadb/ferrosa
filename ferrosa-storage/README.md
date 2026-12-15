@@ -95,7 +95,16 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   (`memtable/mem_partition.rs`) and write through its one `upsert`, so they
   cannot diverge on merge rules; the point reads (`partition_deletion`,
   `get_row`, `read_slice`) run on it under the partition's (skiplist) or
-  shard's (sharded) read lock.
+  shard's (sharded) read lock. A `MemPartition`'s clustered rows are a
+  path-copying byte trie keyed by `ClusteringComparator::encode_sort_key`
+  (`memtable/row_trie.rs`, t_1150572d): leaves of at most 128 rows in
+  comparator order, compressed edges, so a write costs the same wherever its
+  clustering key lands (1.0-1.3 us per mid-partition insert into 200k rows,
+  21 us on the old sorted `Vec`). Point reads seek in the trie; scans take an
+  O(1) clone under the lock and build their `Partition` after releasing it,
+  which is O(rows) (FMEA ST-143). A proptest runs the trie against the
+  sorted-`Vec` merge (`merge_row_into_partition`, kept as the reference); the
+  model proof is `specs/lean4/Ferrosa/Storage/MemtableRowTrie.lean`.
   `benches/memtable_wide_partition.rs` times append, overwrite and
   mid-partition insert into one 200k-row partition on both backings.
   Per-partition merge-on-write (cell-level LWW, tombstone merge). A write's
