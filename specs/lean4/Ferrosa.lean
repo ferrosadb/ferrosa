@@ -50,6 +50,7 @@ import Ferrosa.Cql.V5Framing
 import Ferrosa.Cql.RequestAccounting
 import Ferrosa.Storage.Recovery
 import Ferrosa.Storage.Tombstone
+import Ferrosa.Storage.MemtableRowTrie
 import Ferrosa.Storage.Format
 import Ferrosa.Storage.ObjectFormat
 import Ferrosa.Storage.EvictionMarker
