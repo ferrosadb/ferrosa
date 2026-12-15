@@ -456,6 +456,13 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "index_unlock_drain_timeout_ms",
         TunableKind::Count,
     ),
+    // Hash point index beside each new skiplist memtable (ferrosa-storage).
+    (
+        "FERROSA_MEMTABLE_POINT_INDEX",
+        "storage",
+        "memtable_point_index",
+        TunableKind::Flag,
+    ),
     // Flush and compaction (ferrosa-storage).
     (
         "FERROSA_FLUSH_THRESHOLD_BYTES",
@@ -5815,6 +5822,13 @@ mod tests {
             "250",
             "FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS",
             "250",
+        ),
+        (
+            "storage",
+            "memtable_point_index",
+            "true",
+            "FERROSA_MEMTABLE_POINT_INDEX",
+            "true",
         ),
         (
             "storage",

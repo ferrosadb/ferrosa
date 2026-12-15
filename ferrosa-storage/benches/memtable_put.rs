@@ -26,7 +26,9 @@
 //!
 //! Run: `cargo bench -p ferrosa-storage --bench memtable_put`.
 //! `MEMTABLE_BENCH_REPS` overrides `REPS`; `MEMTABLE_BENCH_SHAPES` takes a
-//! comma-separated subset of the shape names.
+//! comma-separated subset of the shape names; `MEMTABLE_BENCH_POINT_INDEX`
+//! (`true`/`false`, default `false`) builds the memtables with the hash point
+//! index, so one binary runs both arms interleaved.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -151,7 +153,7 @@ impl Shape {
 }
 
 fn prefill(schema: &TableSchema) -> SkipListMemtable {
-    let mem = SkipListMemtable::new();
+    let mem = SkipListMemtable::with_point_index(env_point_index());
     for i in 0..PREFILL {
         mem.put(&key(i), row(1), schema).expect("prefill put");
     }
@@ -229,7 +231,20 @@ fn env_reps() -> usize {
         Ok(v) => v
             .parse()
             .unwrap_or_else(|e| panic!("MEMTABLE_BENCH_REPS={v:?} is not a count: {e}")),
-        Err(_) => DEFAULT_REPS,
+        Err(std::env::VarError::NotPresent) => DEFAULT_REPS,
+        Err(e) => panic!("MEMTABLE_BENCH_REPS: {e}"),
+    }
+}
+
+fn env_point_index() -> bool {
+    match std::env::var("MEMTABLE_BENCH_POINT_INDEX") {
+        Err(std::env::VarError::NotPresent) => false,
+        Err(e) => panic!("MEMTABLE_BENCH_POINT_INDEX: {e}"),
+        Ok(v) => match v.as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => panic!("MEMTABLE_BENCH_POINT_INDEX={v:?} is not true or false"),
+        },
     }
 }
 
@@ -263,6 +278,7 @@ fn main() {
     let schema = Arc::new(schema());
     let reps = env_reps();
     bytes_per_partition(&schema);
+    println!("point index: {}", env_point_index());
     println!("shape     threads    wall_ns/op   cpu_ns/op  (median of {reps}, {OPS} ops, prefill {PREFILL})");
     for shape in env_shapes() {
         for threads in [1usize, 2, 4] {

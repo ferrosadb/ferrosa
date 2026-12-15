@@ -390,7 +390,14 @@ taken as a hit). (4) The index's table is not charged, so flush triggers late:
 `PointIndex::publish` returns the exact table growth; detection
 `tests/memtable_accounting_tracks_resident_bytes.rs` (red when it is dropped).
 (5) Hash flooding by chosen keys: the token is mixed with a random per-index
-seed before it reaches the table.
+seed before it reaches the table. (6) The switch (`[storage] memtable_point_index`,
+`FERROSA_MEMTABLE_POINT_INDEX`, default off) does not reach the memtables the
+store builds, or a malformed value is taken as a default: it is parsed with the
+storage tuning, so `validate_env` refuses a malformed value at startup naming
+the variable, and every store memtable comes through `new_memtable_with`;
+detection `store::memtable_point_index_switch` (red at (1, 1, 1) walks for
+on/off/unset with the factory ignoring the switch) and ferrosa's
+`every_performance_tunable_key_is_bridged_to_its_env_var`.
 
 ## Seeded maintenance dispersion
 

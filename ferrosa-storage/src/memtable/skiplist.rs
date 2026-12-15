@@ -44,7 +44,9 @@
 //!
 //! # Point index
 //!
-//! Beside the skiplist sits a token-keyed hash index
+//! Optionally (`with_point_index(true)`; the store follows `[storage]
+//! memtable_point_index`, default off), beside the skiplist sits a token-keyed
+//! hash index
 //! (`point_index::PointIndex`) that maps each partition to the same
 //! `PartitionSlot` the skiplist node holds. A point `put` or `get` on a
 //! partition already in the memtable looks it up there and never walks the
@@ -118,21 +120,19 @@ fn new_partition_bytes(key: &DecoratedKey) -> usize {
 }
 
 impl SkipListMemtable {
+    /// A memtable without the point index: every point operation walks the
+    /// skiplist. This is the default (`[storage] memtable_point_index`).
     pub fn new() -> Self {
-        Self::with_point_index(Some(PointIndex::new()))
+        Self::with_point_index(false)
     }
 
-    /// The skiplist-only memtable this one was before the point index: every
-    /// point operation walks the skiplist. Tests compare the two.
-    #[cfg(test)]
-    fn without_point_index() -> Self {
-        Self::with_point_index(None)
-    }
-
-    fn with_point_index(point: Option<PointIndex>) -> Self {
+    /// A memtable with the point index on or off. The store picks this once per
+    /// memtable from `[storage] memtable_point_index`
+    /// (`FERROSA_MEMTABLE_POINT_INDEX`); a live memtable never changes mode.
+    pub fn with_point_index(enabled: bool) -> Self {
         Self {
             map: SkipMap::new(),
-            point,
+            point: enabled.then(PointIndex::new),
             size: AtomicUsize::new(0),
             count: AtomicUsize::new(0),
             min_ts: AtomicI64::new(i64::MAX),
@@ -141,6 +141,12 @@ impl SkipListMemtable {
             #[cfg(test)]
             searches: AtomicUsize::new(0),
         }
+    }
+
+    /// Skiplist searches made so far (tests only).
+    #[cfg(test)]
+    pub(crate) fn skiplist_walks(&self) -> usize {
+        self.searches.load(Ordering::Relaxed)
     }
 
     /// Count one skiplist search (tests only).
@@ -565,10 +571,11 @@ mod tests {
     /// never there.
     #[test]
     fn the_table_tombstone_probe_does_not_search_a_memtable_without_one() {
-        // Skiplist-only: with the point index the probe's absent token would
-        // also miss without a walk, so the flag's own short-circuit is pinned
-        // where it is the only thing that can avoid the search.
-        let mem = SkipListMemtable::without_point_index();
+        // Without the point index (the default): with it, the probe's absent
+        // token would also miss without a walk, so the flag's own
+        // short-circuit is pinned where it is the only thing that avoids the
+        // search.
+        let mem = SkipListMemtable::new();
         let schema = test_schema();
         for i in 0..1000 {
             mem.put(
@@ -602,7 +609,7 @@ mod tests {
     /// `a_point_op_on_an_existing_partition_does_not_walk_the_skiplist`).
     #[test]
     fn a_put_that_creates_a_partition_walks_the_skiplist_once() {
-        let mem = SkipListMemtable::new();
+        let mem = SkipListMemtable::with_point_index(true);
         let schema = test_schema();
         for i in 0..1000 {
             mem.put(
@@ -645,7 +652,7 @@ mod tests {
     /// when hot: the difference is the cache misses down the skiplist tower.
     #[test]
     fn a_point_op_on_an_existing_partition_does_not_walk_the_skiplist() {
-        let mem = SkipListMemtable::new();
+        let mem = SkipListMemtable::with_point_index(true);
         let schema = test_schema();
         for i in 0..1000 {
             mem.put(
@@ -942,7 +949,7 @@ mod tests {
     /// That is the common read: the partition's data is in SSTables.
     #[test]
     fn a_get_of_a_key_the_memtable_does_not_hold_does_not_walk_the_skiplist() {
-        let mem = SkipListMemtable::new();
+        let mem = SkipListMemtable::with_point_index(true);
         let schema = test_schema();
         for i in 0..1000 {
             mem.put(
@@ -962,7 +969,7 @@ mod tests {
     /// value, in token-then-key order on a scan.
     #[test]
     fn keys_sharing_a_token_are_both_found() {
-        let mem = SkipListMemtable::new();
+        let mem = SkipListMemtable::with_point_index(true);
         let schema = test_schema();
         let first = key_with_token(7, "first");
         let second = key_with_token(7, "second");
@@ -994,7 +1001,7 @@ mod tests {
     /// window is staged directly: the node is linked with no index entry.
     #[test]
     fn a_writer_that_finds_an_unpublished_partition_publishes_it() {
-        let mem = SkipListMemtable::new();
+        let mem = SkipListMemtable::with_point_index(true);
         let schema = test_schema();
         let key = make_key("raced");
         mem.map.insert(
@@ -1026,9 +1033,14 @@ mod tests {
     /// holding every writer's cell: no partition lost, none split in two.
     #[test]
     fn racing_creators_and_point_reads_never_lose_or_split_a_partition() {
+        race_creators_and_point_reads(true);
+        race_creators_and_point_reads(false);
+    }
+
+    fn race_creators_and_point_reads(point_index: bool) {
         const WRITERS: usize = 4;
         const KEYS: usize = 2_000;
-        let mem = Arc::new(SkipListMemtable::new());
+        let mem = Arc::new(SkipListMemtable::with_point_index(point_index));
         let schema = Arc::new(wide_schema(WRITERS));
         let progress: Arc<Vec<AtomicUsize>> =
             Arc::new((0..WRITERS).map(|_| AtomicUsize::new(0)).collect());
@@ -1100,7 +1112,9 @@ mod tests {
             let key = make_key(&format!("race{i}"));
             let partition = mem.get(&key).unwrap().expect("every key landed");
             assert_eq!(partition.rows[0].cells.len(), WRITERS, "race{i} split");
-            assert_one_handle(&mem, &key);
+            if point_index {
+                assert_one_handle(&mem, &key);
+            }
         }
     }
 
@@ -1141,6 +1155,32 @@ mod tests {
             ),
             Lookup::Absent | Lookup::Collision => panic!("{key:?} is not published"),
         }
+    }
+
+    /// The proptest's persisted seed (`proptest-regressions/memtable/
+    /// skiplist.txt`), pinned as a plain case: two identical puts to one
+    /// partition read the same with the point index on and off. The seed was
+    /// recorded while a negative control published a copy of the skiplist's
+    /// handle (the second put then landed in the copy, so the scan and the
+    /// point read disagreed); the shipped code passes it.
+    #[test]
+    fn a_repeated_identical_put_reads_the_same_with_and_without_the_index() {
+        let schema = test_schema();
+        let key = make_key("same");
+        let reads: Vec<_> = [true, false]
+            .into_iter()
+            .map(|on| {
+                let mem = SkipListMemtable::with_point_index(on);
+                for _ in 0..2 {
+                    mem.put(&key, Arc::new(make_row(0, &[0], 0)), &schema)
+                        .unwrap();
+                }
+                let point = mem.get(&key).unwrap().map(|p| (*p).clone());
+                (point, mem.snapshot(), mem.partition_count())
+            })
+            .collect();
+        assert_eq!(reads[0], reads[1]);
+        assert_eq!(reads[0].1, vec![reads[0].0.clone().expect("written")]);
     }
 
     mod agrees_with_skiplist_only {
@@ -1207,8 +1247,8 @@ mod tests {
                 ops in proptest::collection::vec(op(), 1..120)
             ) {
                 let schema = wide_schema(2);
-                let indexed = SkipListMemtable::new();
-                let reference = SkipListMemtable::without_point_index();
+                let indexed = SkipListMemtable::with_point_index(true);
+                let reference = SkipListMemtable::with_point_index(false);
                 for op in ops {
                     match op {
                         Op::Put { key: k, column, value, ts } => {

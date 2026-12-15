@@ -1859,13 +1859,123 @@ impl<F: FlushTarget> FulltextSidecarBuild<F> {
 /// Miri before it reaches ferrosa's own unsafe (`OwnedMerger`). Production
 /// builds never set `miri`.
 fn new_memtable() -> Arc<dyn Memtable> {
+    new_memtable_with(crate::runtime_tuning::storage_runtime_tuning())
+}
+
+/// The memtable `new_memtable` builds under `tuning`. Every memtable the store
+/// creates (open, rotation, truncate) comes through here, so the point-index
+/// switch is read once per memtable and a live memtable never changes mode.
+#[cfg_attr(any(not(feature = "skiplist-memtable"), miri), allow(unused_variables))]
+fn new_memtable_with(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> Arc<dyn Memtable> {
     #[cfg(all(feature = "skiplist-memtable", not(miri)))]
     {
-        Arc::new(SkipListMemtable::new())
+        Arc::new(new_skiplist_memtable(tuning))
     }
     #[cfg(any(not(feature = "skiplist-memtable"), miri))]
     {
         Arc::new(ShardedBTreeMemtable::with_default_shards())
+    }
+}
+
+#[cfg(all(feature = "skiplist-memtable", not(miri)))]
+fn new_skiplist_memtable(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> SkipListMemtable {
+    SkipListMemtable::with_point_index(tuning.memtable_point_index)
+}
+
+/// `[storage] memtable_point_index` reaches the memtables the store builds.
+#[cfg(all(test, feature = "skiplist-memtable", not(miri)))]
+mod memtable_point_index_switch {
+    use super::*;
+    use crate::runtime_tuning::{StorageRuntimeTuning, MEMTABLE_POINT_INDEX_ENV};
+    use ferrosa_common::cell::CellValue;
+    use ferrosa_common::key::{DecoratedKey, PartitionKey};
+    use ferrosa_common::schema::{ColumnDefinition, TableSchema};
+    use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+
+    /// Serializes the tests that set the switch's environment variable.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn schema() -> TableSchema {
+        TableSchema {
+            keyspace: "ks".to_string(),
+            table: "t".to_string(),
+            key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            clustering_columns: vec![],
+            static_columns: vec![],
+            regular_columns: vec![ColumnDefinition {
+                name: "v".to_string(),
+                type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            }],
+            extensions: Default::default(),
+        }
+    }
+
+    fn row(ts: i64) -> Arc<Row> {
+        Arc::new(Row {
+            clustering: vec![],
+            cells: vec![(0, CellValue::live(b"v".to_vec(), ts))],
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: LivenessInfo::with_timestamp(ts),
+        })
+    }
+
+    /// Parse the tuning with the variable set to `value` (unset for `None`),
+    /// the way startup does, then restore it.
+    fn tuning_with(value: Option<&str>) -> std::result::Result<StorageRuntimeTuning, String> {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved = std::env::var_os(MEMTABLE_POINT_INDEX_ENV);
+        match value {
+            Some(v) => std::env::set_var(MEMTABLE_POINT_INDEX_ENV, v),
+            None => std::env::remove_var(MEMTABLE_POINT_INDEX_ENV),
+        }
+        let tuning = StorageRuntimeTuning::try_from_env();
+        match saved {
+            Some(v) => std::env::set_var(MEMTABLE_POINT_INDEX_ENV, v),
+            None => std::env::remove_var(MEMTABLE_POINT_INDEX_ENV),
+        }
+        tuning
+    }
+
+    /// Skiplist walks for a second put to one partition, in a memtable the
+    /// store's factory built under `tuning`.
+    fn existing_put_walks(tuning: &StorageRuntimeTuning) -> usize {
+        let mem = new_skiplist_memtable(tuning);
+        let key = DecoratedKey::new(PartitionKey::new(b"pk".to_vec()));
+        mem.put(&key, row(1), &schema()).expect("first put");
+        let before = mem.skiplist_walks();
+        mem.put(&key, row(2), &schema()).expect("second put");
+        mem.skiplist_walks() - before
+    }
+
+    /// The switch is read from the environment that `[storage]
+    /// memtable_point_index` sets (ferrosa's `STORAGE_TUNABLE_BRIDGES`) and
+    /// decides how the store's memtables are built: on, a write to an existing
+    /// partition is found in the point index (0 walks); off or unset, it
+    /// walks the skiplist once.
+    #[test]
+    fn the_switch_decides_whether_store_memtables_carry_the_point_index() {
+        let on = tuning_with(Some("true")).expect("true parses");
+        let off = tuning_with(Some("false")).expect("false parses");
+        let unset = tuning_with(None).expect("unset is the default");
+        assert_eq!(
+            (
+                existing_put_walks(&on),
+                existing_put_walks(&off),
+                existing_put_walks(&unset)
+            ),
+            (0, 1, 1),
+            "skiplist walks for an existing-partition put with the switch (on, off, unset)"
+        );
+    }
+
+    /// A malformed value is an error naming the variable, so startup
+    /// (`runtime_tuning::validate_env`) refuses it instead of guessing.
+    #[test]
+    fn a_malformed_switch_value_fails_naming_the_variable() {
+        let err = tuning_with(Some("sometimes")).expect_err("a malformed value must not parse");
+        assert!(err.contains(MEMTABLE_POINT_INDEX_ENV), "{err}");
     }
 }
 

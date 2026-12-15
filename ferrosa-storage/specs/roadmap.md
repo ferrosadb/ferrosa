@@ -100,8 +100,9 @@ open work lives in specs and the items below.
   interleaved runs: existing-partition writes -30 to -42%, hot -11 to -49%,
   point get hits -45 to -57%, get misses -75 to -91%; but new-partition writes
   +19 to +60%, full scans +42 to +51% (the slot is one more dependent load per
-  partition), and 554 -> 611 bytes per one-cell partition. Held back on the
-  new-partition and scan regressions; the decision is open.
+  partition), and 554 -> 611 bytes per one-cell partition. Shipped behind
+  `[storage] memtable_point_index` (default off) for a lab comparison; the
+  default flips only if the lab shows it faster end to end.
 
 - **Narrow-partition fragment allocation.** `RangeMerger` grows the output row
   vector on demand rather than reserving the full fragment bound per partition.
