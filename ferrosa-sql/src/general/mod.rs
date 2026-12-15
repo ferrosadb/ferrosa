@@ -228,6 +228,8 @@ pub(crate) enum Func {
     Extract,
     /// `date_part('field', source)`: double precision.
     DatePart,
+    /// `date_trunc('unit', ts)`: the timestamp truncated to the start of the unit.
+    DateTrunc,
     /// `pg_sleep(seconds)`: sleeps, returns `void`.
     PgSleep,
 }
@@ -1851,6 +1853,15 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
         "date_part" => {
             arity(2..=2)?;
             (Func::DatePart, Some(ColumnType::Float))
+        }
+        "date_trunc" => {
+            // Truncation keeps the source's type: a timestamptz stays a timestamptz.
+            arity(2..=2)?;
+            let ty = match args[1] {
+                Some(ColumnType::Timestamp) => ColumnType::Timestamp,
+                _ => ColumnType::TimestampTz,
+            };
+            (Func::DateTrunc, Some(ty))
         }
         "pg_sleep" => {
             arity(1..=1)?;

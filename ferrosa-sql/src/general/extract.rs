@@ -67,6 +67,73 @@ pub(super) fn date_part(field: &Value, source: &Value) -> Result<Value, ExecErro
     }
 }
 
+/// `date_trunc('unit', source)`: the timestamp truncated to the start of that unit.
+///
+/// PostgreSQL rounds DOWN to the start of the unit: 'day' gives midnight of the same
+/// date, 'month' the first of the month, 'hour' zeroes the minutes and seconds. The
+/// sign is handled by flooring, not truncating toward zero, so a timestamp before
+/// 1970 truncates to the start of its own day rather than the next one.
+///
+/// The supported units are the ones `EXTRACT` answers for a timestamp, which is what
+/// keeps the two functions telling the same story; a unit this engine does not know
+/// is 22023 and a known unit it will not do is 0A000, neither ever a guess.
+pub(super) fn date_trunc(unit: &Value, source: &Value) -> Result<Value, ExecError> {
+    let unit = match unit {
+        Value::Null => return Ok(Value::Null),
+        Value::Text(text) => text.as_str().to_ascii_lowercase(),
+        other => {
+            return Err(ExecError::eval(
+                "42883",
+                format!("date_trunc unit must be text, not {other:?}"),
+            ))
+        }
+    };
+    let micros = match source {
+        Value::Null => return Ok(Value::Null),
+        Value::Timestamp(micros) => *micros,
+        Value::Date(days) => i64::from(*days) * DAY,
+        other => {
+            return Err(ExecError::eval(
+                "42883",
+                format!("function date_trunc({unit}, {other:?}) does not exist"),
+            ))
+        }
+    };
+    Ok(Value::Timestamp(truncated_micros(&unit, micros)?))
+}
+
+/// The microsecond instant `unit` truncation produces for `micros`.
+fn truncated_micros(unit: &str, micros: i64) -> Result<i64, ExecError> {
+    // Floor division, so a pre-1970 instant stays inside its own day/month.
+    let days = micros.div_euclid(DAY);
+    let (y, m, _) = civil_from_days(days);
+    let start_of_day = days * DAY;
+    Ok(match unit {
+        "microsecond" | "microseconds" | "us" => micros,
+        "millisecond" | "milliseconds" | "ms" => micros - micros.rem_euclid(1_000),
+        "second" | "seconds" | "sec" => micros - micros.rem_euclid(SECOND),
+        "minute" | "minutes" | "min" => micros - micros.rem_euclid(MINUTE),
+        "hour" | "hours" => micros - micros.rem_euclid(HOUR),
+        "day" | "days" => start_of_day,
+        // Day-of-week truncation returns the start of that ISO week (Monday).
+        "week" => start_of_day - ((days + 3).rem_euclid(7)) * DAY,
+        "month" | "months" | "mon" => super::eval::days_from_civil(y, m, 1) * DAY,
+        "quarter" => super::eval::days_from_civil(y, ((m - 1) / 3) * 3 + 1, 1) * DAY,
+        "year" | "years" => super::eval::days_from_civil(y, 1, 1) * DAY,
+        "decade" | "decades" => super::eval::days_from_civil((y / 10) * 10, 1, 1) * DAY,
+        "century" | "centuries" => {
+            // PostgreSQL's century numbering: 2001..=2100 is the 21st.
+            let start = ((y - 1) / 100) * 100 + 1;
+            super::eval::days_from_civil(start, 1, 1) * DAY
+        }
+        "millennium" | "millennia" => {
+            let start = ((y - 1) / 1000) * 1000 + 1;
+            super::eval::days_from_civil(start, 1, 1) * DAY
+        }
+        other => return Err(unknown_or_unsupported(other, "timestamp")),
+    })
+}
+
 fn of_timestamp(field: &str, micros: i64) -> Result<Exact, ExecError> {
     let days = micros.div_euclid(DAY);
     let of_day = micros.rem_euclid(DAY);

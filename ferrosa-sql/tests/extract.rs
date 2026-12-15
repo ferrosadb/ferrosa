@@ -142,3 +142,88 @@ fn a_timestamp_minus_a_timestamp_is_an_interval_of_days_and_time() {
         })
     );
 }
+
+// ── date_trunc ────────────────────────────────────────────────────────────────
+
+/// t_607e9edb — `date_trunc('day', ts)` truncates to the start of the unit.
+///
+/// The nmbrs smoke reported this as a 42601 parse error. It now parses (an
+/// unrecognised function name reaches the engine), and fails there with 42883
+/// "function date_trunc is not supported". PostgreSQL answers it.
+///
+/// `TS` is 2024-01-31 13:45:30.25 UTC, so truncating to 'day' is midnight that day.
+///
+/// RED as written: `one(...)` panics with 42883, so no value is asserted yet.
+#[test]
+fn date_trunc_truncates_a_timestamp_to_the_start_of_the_unit() {
+    // Truncating to day drops the time of day: 2024-01-31 00:00:00 UTC.
+    assert_eq!(
+        one("SELECT date_trunc('day', ts) FROM t"),
+        Value::Timestamp(1_706_659_200_000_000),
+        "date_trunc to day is midnight of the same date"
+    );
+    // Truncating to 'month' drops the day and the time: 2024-01-01 00:00:00 UTC.
+    assert_eq!(
+        one("SELECT date_trunc('month', ts) FROM t"),
+        Value::Timestamp(1_704_067_200_000_000),
+        "date_trunc to month is the first of the month"
+    );
+    // 'second' keeps whole seconds and drops the fractional part.
+    assert_eq!(
+        one("SELECT date_trunc('second', ts) FROM t"),
+        Value::Timestamp(1_706_708_730_000_000),
+        "date_trunc to second drops the microseconds"
+    );
+
+    // 'hour' zeroes the minutes and seconds; 'minute' zeroes the seconds.
+    assert_eq!(
+        one("SELECT date_trunc('hour', ts) FROM t"),
+        Value::Timestamp(1_706_706_000_000_000),
+        "date_trunc to hour"
+    );
+    assert_eq!(
+        one("SELECT date_trunc('minute', ts) FROM t"),
+        Value::Timestamp(1_706_708_700_000_000),
+        "date_trunc to minute"
+    );
+
+    // 'year' and 'quarter' step back to the start of the larger unit:
+    // 2024-01-31 is in Q1, so the quarter starts 2024-01-01 too.
+    assert_eq!(
+        one("SELECT date_trunc('year', ts) FROM t"),
+        Value::Timestamp(1_704_067_200_000_000),
+        "date_trunc to year is the first of January"
+    );
+    assert_eq!(
+        one("SELECT date_trunc('quarter', ts) FROM t"),
+        Value::Timestamp(1_704_067_200_000_000),
+        "January is in Q1, which starts at the same instant as the year"
+    );
+}
+
+/// A timestamp before 1970 truncates to the start of its OWN day, not the next one.
+///
+/// The truncation floors (div_euclid/rem_euclid) rather than truncating toward zero.
+/// Truncating toward zero would put 1969-12-31 23:59:59 in 1970-01-01 00:00:00 — the
+/// wrong day, off by one. This is the case a floor and a truncate disagree on.
+#[test]
+fn date_trunc_before_1970_stays_in_its_own_day() {
+    // 1969-12-31 23:59:59.999999 UTC is -1 microsecond from the epoch.
+    let sql = "SELECT date_trunc('day', TIMESTAMP '1969-12-31 23:59:59.999999')";
+    assert_eq!(
+        one(sql),
+        Value::Timestamp(-86_400_000_000),
+        "one microsecond before 1970 truncates to 1969-12-31 00:00:00, not to the epoch"
+    );
+}
+
+/// An unknown unit is refused by name, not guessed.
+#[test]
+fn date_trunc_refuses_an_unknown_unit() {
+    let err = run("SELECT date_trunc('fortnight', ts) FROM t")
+        .expect_err("a unit this engine does not know must be refused");
+    match err {
+        ExecError::Eval { sqlstate, .. } => assert_eq!(sqlstate, "22023", "{err:?}"),
+        other => panic!("expected an Eval error, got {other:?}"),
+    }
+}
