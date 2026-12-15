@@ -442,4 +442,83 @@ theorem trie_merge_keeps_the_tombstone_on_a_tie (A C : List (List Row)) (S : Lis
         simp [Obs.merge, htb, hval]
   simp [trieUpsert, refUpsert, hkey, cmpKey_self, hm]
 
+/-! ## Two representations: a sorted list while small, the trie past a threshold
+
+A partition holds its rows as one sorted list (the `Vec` the sorted-`Vec` merge works on) until it
+has more than `t` rows (`[storage] memtable_small_partition_rows`, t_c79b0200), then converts once
+to the trie. A whole-partition read of a small partition hands out the stored list itself. What
+must hold is that a reader cannot tell which representation answered: the rows, in order, are the
+reference merge's either way, including across the write that converts.
+-/
+
+/-- The two ways a partition holds its rows. -/
+inductive Rep where
+  | small (rows : List Row)
+  | large (segs : List (List Row))
+
+/-- The rows a whole-partition read returns, in order: the list itself, or the trie's walk. -/
+def Rep.rows : Rep → List Row
+  | .small rows => rows
+  | .large segs => segs.flatten
+
+/-- The invariant of each representation: a sorted list, or a well-formed trie. -/
+def Rep.Ok : Rep → Prop
+  | .small rows => Sorted rows
+  | .large segs => WellFormed segs
+
+/-- The conversion: the sorted list becomes the trie's one leaf (the Rust then splits it as it
+    grows, which `split_keeps_the_rows` and `split_stays_well_formed` cover). -/
+def convert (rows : List Row) : Rep := .large [rows]
+
+/-- **The conversion changes no row and no order.** -/
+theorem convert_keeps_the_rows (rows : List Row) : (convert rows).rows = rows := by
+  simp [convert, Rep.rows]
+
+/-- A sorted list converts to a well-formed trie. -/
+theorem convert_is_well_formed (rows : List Row) (h : Sorted rows) : (convert rows).Ok := by
+  refine ⟨?_, ?_⟩
+  · intro s hs
+    simp at hs
+    subst hs
+    exact h
+  · simp
+
+/-- A write into a small partition: the reference merge, then a conversion if that took the
+    partition past `t` rows. -/
+def smallUpsert (t : Nat) (rows : List Row) (r : Row) : Rep :=
+  if (refUpsert rows r).length > t then convert (refUpsert rows r) else .small (refUpsert rows r)
+
+/-- **A small partition's write is the reference merge, whether or not it converts.** -/
+theorem small_upsert_is_the_reference_merge (t : Nat) (rows : List Row) (r : Row) :
+    (smallUpsert t rows r).rows = refUpsert rows r := by
+  unfold smallUpsert
+  split
+  · exact convert_keeps_the_rows _
+  · rfl
+
+/-- The write keeps the representation's invariant on either side of the threshold. -/
+theorem small_upsert_stays_ok (t : Nat) (rows : List Row) (r : Row) (h : Sorted rows) :
+    (smallUpsert t rows r).Ok := by
+  unfold smallUpsert
+  split
+  · exact convert_is_well_formed _ (refUpsert_sorted rows r h)
+  · exact refUpsert_sorted rows r h
+
+/-- **Across a conversion, the trie's next write is still the reference merge.** The trie built
+    from a small partition's rows, written into at the segment holding the key, holds exactly the
+    reference merge of those rows. -/
+theorem trie_write_after_conversion_is_the_reference_merge (rows : List Row)
+    (A : List (List Row)) (S : List Row) (C : List (List Row)) (r : Row)
+    (hsegs : A ++ [S] ++ C = [rows])
+    (hA : ∀ s ∈ A, ∀ a ∈ s, KeyLt a r) (hC : ∀ s ∈ C, ∀ c ∈ s, KeyLt r c) :
+    (Rep.large (trieUpsert A S C r)).rows = refUpsert (convert rows).rows r := by
+  rw [convert_keeps_the_rows, Rep.rows, trie_upsert_is_the_reference_merge A S C r hA hC, hsegs]
+  simp
+
+/-- **Reads agree across the representations.** A point read finds the same row in either, since
+    both hold the same rows in the same order. -/
+theorem point_read_agrees (a b : Rep) (same : a.rows = b.rows) (k : Key) :
+    a.rows.find? (fun x => x.key == k) = b.rows.find? (fun x => x.key == k) := by
+  rw [same]
+
 end Ferrosa.Storage.MemtableRowTrie
