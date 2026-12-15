@@ -1033,7 +1033,42 @@ impl PendingRows {
     }
 }
 
+/// Bolt structure tag for a Node (Neo4j's `Node` signature).
+const BOLT_NODE_TAG: u8 = 0x4E;
+
 fn json_to_pack_value(v: serde_json::Value) -> PackValue {
+    // A projected vertex carries `__ferrosa_labels` (from `row_to_json`, where the
+    // relation's declared label is known). Send it as a Bolt NODE — id, labels,
+    // properties — so a driver can use it as a node, and so the storage-internal keys
+    // are not exposed as properties (t_e8dd505a).
+    if let serde_json::Value::Object(obj) = &v {
+        if let Some(serde_json::Value::Array(_)) = obj.get("__ferrosa_labels") {
+            let labels = obj
+                .get("__ferrosa_labels")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().cloned().map(json_to_pack_value).collect())
+                .unwrap_or_default();
+            // Properties: everything that is not a storage-internal key.
+            let props: Vec<(String, PackValue)> = obj
+                .iter()
+                .filter(|(k, _)| {
+                    !k.starts_with("__ferrosa") && !matches!(k.as_str(), "_id" | "_type")
+                })
+                .map(|(k, v)| (k.clone(), json_to_pack_value(v.clone())))
+                .collect();
+            return PackValue::Structure {
+                tag: BOLT_NODE_TAG,
+                fields: vec![
+                    // Bolt's Node id is an integer element id. Ferrosa has no dense
+                    // id, so this carries 0 and the identity is the `_id`/`__ferrosa_key`
+                    // string; a driver's element_id is not something this server mints.
+                    PackValue::Int(0),
+                    PackValue::List(labels),
+                    PackValue::Map(props),
+                ],
+            };
+        }
+    }
     match v {
         serde_json::Value::Null => PackValue::Null,
         serde_json::Value::Bool(b) => PackValue::Bool(b),
