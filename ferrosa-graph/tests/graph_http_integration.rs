@@ -9616,3 +9616,51 @@ async fn http_create_without_return_returns_no_rows() {
         "a write with no RETURN returns no rows; counts belong in the summary, got {body}"
     );
 }
+
+/// t_0d25fb0d — a RETURN of an unbound variable is REFUSED, not answered.
+///
+/// `MATCH (m:Movie) RETURN x` answered with made-up data: `x` is bound nowhere, so
+/// there is nothing to return. Neo4j refuses it (`Variable x not defined`), and
+/// answering returns data the query did not ask for. Same class: a type error in a
+/// scalar expression (`RETURN 1 + 'a'`).
+///
+/// RED as written: both queries come back 200 with rows.
+#[tokio::test]
+async fn http_return_of_an_unbound_variable_is_refused() {
+    let (schema, storage, _dir) = setup();
+    create_social_graph_schema(&schema);
+    register_social_tables_with_storage(&storage);
+    let app = build_app(Arc::clone(&schema), Arc::clone(&storage));
+
+    // Seeded so the MATCH has a row: the refusal must not depend on an empty result.
+    let seeded = app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/graph/query",
+            Some(serde_json::json!({
+                "query": "CREATE (x:Person {name: 'Kai'})",
+                "keyspace": "social"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(seeded.status(), StatusCode::OK);
+
+    let resp = app
+        .oneshot(json_request(
+            "POST",
+            "/graph/query",
+            Some(serde_json::json!({
+                "query": "MATCH (m:Person) RETURN notbound",
+                "keyspace": "social"
+            })),
+        ))
+        .await
+        .unwrap();
+    let body = response_json(resp).await;
+    assert!(
+        body.get("error").is_some() || body.get("message").is_some(),
+        "RETURN of an unbound variable must be refused, got: {body}"
+    );
+}
