@@ -95,23 +95,27 @@ pub struct SkipListMemtable {
     /// per level whether or not the key is present, so `get` answers the probe
     /// from this flag while no truncate has reached this memtable.
     table_tombstone_written: AtomicBool,
+    /// Clustered rows a partition holds as a sorted `Vec` before it converts
+    /// to the row trie (`[storage] memtable_small_partition_rows`).
+    small_rows: usize,
     /// Skiplist searches made (`get` and the insert path), so tests can count
     /// the index walks an operation costs.
     #[cfg(test)]
     searches: AtomicUsize,
 }
 
-/// Heap bytes a partition costs before it holds a row: the key (bytes and
-/// shared owner, charged once: the node's key, the partition's and the point
-/// index's are clones sharing them), the shared slot (`Arc` header and the
-/// locked `MemPartition`, inline), and the skip-list node,
+/// Heap bytes a partition costs before it holds a row, beyond what the empty
+/// `MemPartition` itself reports ([`MemPartition::heap_bytes`]: its key's
+/// bytes, charged once since the node's key, the partition's and the point
+/// index's are clones sharing them, and its stored `Arc<Partition>`): the
+/// shared slot (`Arc` header and the locked `MemPartition`, inline), and the
+/// skip-list node,
 /// which stores the key handle, the slot pointer, the node's reference count
 /// and height, and its tower. Tower height is geometric with ratio one half,
 /// so a node carries two links on average. The point index's table is charged
 /// separately, by the bytes it actually grows ([`PointIndex::publish`]).
-fn new_partition_bytes(key: &DecoratedKey) -> usize {
+fn new_partition_bytes(empty_partition: usize) -> usize {
     const MEAN_TOWER_LINKS: usize = 2;
-    let empty_partition = key.key.retained_heap_bytes();
     let slot = super::sharded::ARC_HEADER_BYTES + std::mem::size_of::<RwLock<MemPartition>>();
     let node = std::mem::size_of::<DecoratedKey>()
         + std::mem::size_of::<PartitionSlot>()
@@ -138,9 +142,19 @@ impl SkipListMemtable {
             min_ts: AtomicI64::new(i64::MAX),
             write_epoch: AtomicUsize::new(0),
             table_tombstone_written: AtomicBool::new(false),
+            small_rows: super::DEFAULT_SMALL_PARTITION_ROWS,
             #[cfg(test)]
             searches: AtomicUsize::new(0),
         }
+    }
+
+    /// This memtable with partitions held as a sorted `Vec` up to `rows`
+    /// clustered rows (`[storage] memtable_small_partition_rows`; see
+    /// `memtable::mem_partition`). The store sets it once per memtable.
+    #[must_use]
+    pub fn with_small_partition_rows(mut self, rows: usize) -> Self {
+        self.small_rows = rows;
+        self
     }
 
     /// Skiplist searches made so far (tests only).
@@ -192,7 +206,11 @@ impl SkipListMemtable {
         let mut created = false;
         let entry = self.map.get_or_insert_with(key.clone(), || {
             created = true;
-            Arc::new(RwLock::new(MemPartition::for_schema(key.clone(), schema)))
+            Arc::new(RwLock::new(MemPartition::for_schema(
+                key.clone(),
+                schema,
+                self.small_rows,
+            )))
         });
         let slot = Arc::clone(entry.value());
         drop(entry);
@@ -203,7 +221,7 @@ impl SkipListMemtable {
         if created {
             // A partition this call created costs its own allocation, the slot
             // and the map node that hold it, beyond the row the merge reports.
-            grown += new_partition_bytes(key);
+            grown += new_partition_bytes(slot.read().heap_bytes());
         }
         if grown > 0 {
             self.size.fetch_add(grown, Ordering::Relaxed);
@@ -393,7 +411,7 @@ impl Memtable for SkipListMemtable {
                 })
                 // Take the partition under its lock (O(1): the row trie is
                 // shared) and build the `Partition` after releasing it.
-                .map(|entry| held(entry.value()).partition()),
+                .map(|entry| held(entry.value()).into_partition()),
         )
     }
 
@@ -426,7 +444,7 @@ impl Memtable for SkipListMemtable {
             if !in_range(entry.key()) {
                 continue;
             }
-            let partition = held(entry.value()).to_partition();
+            let partition = held(entry.value()).into_partition();
             if !f(&partition) {
                 return;
             }
@@ -846,14 +864,12 @@ mod tests {
             "range_iter allocated fresh rows (addresses changed between scans): \
              it deep-cloned row bodies instead of sharing the stored Arc<Row>s"
         );
-        // And both scans really point INTO the memtable's shared storage: the
-        // refcount of every row is >= 3 while the memtable and both scans hold it.
+        // And both scans really point INTO the memtable's shared storage: these
+        // one-row partitions are small, so each scan yields the stored
+        // partition itself, held by the memtable and both scans (t_c79b0200).
         assert!(
-            second_scan
-                .iter()
-                .flat_map(|p| p.rows.iter())
-                .all(|row| Arc::strong_count(row) >= 3),
-            "a scanned row was not shared with the memtable and the other scan"
+            second_scan.iter().all(|p| Arc::strong_count(p) >= 3),
+            "a scanned small partition was not shared with the memtable and the other scan"
         );
     }
 
@@ -999,6 +1015,7 @@ mod tests {
             Arc::new(RwLock::new(MemPartition::new(
                 key.clone(),
                 ferrosa_common::ClusteringComparator::legacy_bytewise(),
+                crate::memtable::DEFAULT_SMALL_PARTITION_ROWS,
             ))),
         );
         // Before the second writer: an empty, unpublished partition reads as

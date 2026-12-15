@@ -258,6 +258,7 @@ mod tests {
         Arc::new(RwLock::new(MemPartition::new(
             key.clone(),
             ferrosa_common::ClusteringComparator::legacy_bytewise(),
+            crate::memtable::DEFAULT_SMALL_PARTITION_ROWS,
         )))
     }
 

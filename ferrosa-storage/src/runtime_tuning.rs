@@ -87,7 +87,22 @@ pub(crate) struct StorageRuntimeTuning {
     /// ([`MEMTABLE_POINT_INDEX_ENV`], `[storage] memtable_point_index`).
     /// Read when a memtable is created, so a live memtable never changes mode.
     pub memtable_point_index: bool,
+    /// Clustered rows a memtable partition holds as a sorted `Vec` before it
+    /// converts to the row trie ([`MEMTABLE_SMALL_PARTITION_ROWS_ENV`],
+    /// `[storage] memtable_small_partition_rows`). Read when a memtable is
+    /// created.
+    pub memtable_small_partition_rows: usize,
 }
+
+/// `FERROSA_MEMTABLE_SMALL_PARTITION_ROWS` (TOML `[storage]
+/// memtable_small_partition_rows`): clustered rows a memtable partition holds
+/// as a sorted `Vec`, whose whole-partition reads share the stored partition,
+/// before it converts to the row trie, whose writes cost the same at any size
+/// (`memtable::mem_partition`). Default
+/// [`crate::memtable::DEFAULT_SMALL_PARTITION_ROWS`]; `0` keeps every
+/// partition in the trie; at most [`crate::memtable::MAX_SMALL_PARTITION_ROWS`].
+/// A malformed or out-of-range value is an error naming the variable.
+pub(crate) const MEMTABLE_SMALL_PARTITION_ROWS_ENV: &str = "FERROSA_MEMTABLE_SMALL_PARTITION_ROWS";
 
 /// `FERROSA_MEMTABLE_POINT_INDEX` (TOML `[storage] memtable_point_index`):
 /// build each new skiplist memtable with the token-keyed point index beside
@@ -267,6 +282,12 @@ impl StorageRuntimeTuning {
             memtable_point_index: resolve_memtable_point_index(
                 ferrosa_common::tunable::env_text(MEMTABLE_POINT_INDEX_ENV)?.as_deref(),
             )?,
+            memtable_small_partition_rows: read_usize(
+                MEMTABLE_SMALL_PARTITION_ROWS_ENV,
+                defaults.memtable_small_partition_rows,
+                0,
+                crate::memtable::MAX_SMALL_PARTITION_ROWS,
+            )?,
         })
     }
 }
@@ -295,6 +316,7 @@ impl Default for StorageRuntimeTuning {
             },
             sstable_format: ferrosa_sstable::fnf::SstableFormat::Bti,
             memtable_point_index: false,
+            memtable_small_partition_rows: crate::memtable::DEFAULT_SMALL_PARTITION_ROWS,
         }
     }
 }
@@ -747,6 +769,40 @@ mod tests {
             assert_eq!(
                 parse_usize_env("TEST", Ok(max.to_string()), 1, 1, max),
                 Ok(max)
+            );
+        }
+    }
+
+    /// t_c79b0200: the small-partition threshold accepts `0..=MAX`, defaults
+    /// to the trie's leaf size, and refuses anything else naming the variable.
+    #[test]
+    fn small_partition_rows_is_bounded_and_fails_loud() {
+        use crate::memtable::{DEFAULT_SMALL_PARTITION_ROWS, MAX_SMALL_PARTITION_ROWS};
+        let parse = |raw: &str| {
+            parse_usize_env(
+                MEMTABLE_SMALL_PARTITION_ROWS_ENV,
+                Ok(raw.into()),
+                DEFAULT_SMALL_PARTITION_ROWS,
+                0,
+                MAX_SMALL_PARTITION_ROWS,
+            )
+        };
+        assert_eq!(
+            StorageRuntimeTuning::default().memtable_small_partition_rows,
+            128
+        );
+        assert_eq!(parse("0"), Ok(0));
+        assert_eq!(parse(" 64 "), Ok(64));
+        assert_eq!(parse(""), Ok(DEFAULT_SMALL_PARTITION_ROWS));
+        assert_eq!(
+            parse(&MAX_SMALL_PARTITION_ROWS.to_string()),
+            Ok(MAX_SMALL_PARTITION_ROWS)
+        );
+        for bad in ["4097", "-1", "lots", "1.5"] {
+            let err = parse(bad).unwrap_err();
+            assert!(
+                err.contains(MEMTABLE_SMALL_PARTITION_ROWS_ENV),
+                "{bad}: {err}"
             );
         }
     }

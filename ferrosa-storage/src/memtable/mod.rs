@@ -8,6 +8,7 @@ pub mod eager_index;
 pub mod index;
 pub mod mem_index;
 mod mem_partition;
+pub use mem_partition::{DEFAULT_SMALL_PARTITION_ROWS, MAX_SMALL_PARTITION_ROWS};
 #[cfg(feature = "skiplist-memtable")]
 mod point_index;
 mod row_trie;
