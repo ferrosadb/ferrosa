@@ -2767,13 +2767,13 @@ impl<R: ReadAt + Send + Sync + 'static> OwnedMerger<R> {
             .as_deref()
             .map(|wanted| unsafe { &*(wanted as *const [u16]) });
 
-        let active_iter = view_ref.active.range_iter(start.as_ref(), end.as_ref());
+        let active_iter = view_ref.active.scan_sources(start.as_ref(), end.as_ref());
         // Every sealed memtable still being flushed is a source, as in the
         // other range producers.
         let flushing_iters: Vec<_> = view_ref
             .flushing
             .iter()
-            .map(|sealed| sealed.memtable.range_iter(start.as_ref(), end.as_ref()))
+            .map(|sealed| sealed.memtable.scan_sources(start.as_ref(), end.as_ref()))
             .collect();
         let merger = match wanted_ref {
             Some(wanted) => crate::range_merger::merger_for_projected_sources_with_mappings(
@@ -8061,14 +8061,14 @@ impl<F: FlushTarget> TableStore<F> {
         let end_owned = end.cloned();
         let active_iter = view
             .active
-            .range_iter(start_owned.as_ref(), end_owned.as_ref());
+            .scan_sources(start_owned.as_ref(), end_owned.as_ref());
         let flushing_iters: Vec<_> = view
             .flushing
             .iter()
             .map(|sealed| {
                 sealed
                     .memtable
-                    .range_iter(start_owned.as_ref(), end_owned.as_ref())
+                    .scan_sources(start_owned.as_ref(), end_owned.as_ref())
             })
             .collect();
         // Open readers for descriptors overlapping the key window (pooled).
@@ -8450,22 +8450,20 @@ impl<F: FlushTarget> TableStore<F> {
         // `Arc::make_mut` at refcount > 1 and copy-on-write the whole partition
         // while this scan holds it. Borrowing keeps the memtable sole owner; the
         // clone we take is the one this function already needs to return.
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if matched.len() >= limit {
-                    return false;
-                }
-                if in_range(p.key.token.0) {
-                    matched.push(p.clone());
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if matched.len() >= limit {
+                return false;
+            }
+            if in_range(p.key.token.0) {
+                matched.push(p.clone());
+            }
+            true
+        });
 
         // Flushing memtable (if any).
         if matched.len() < limit {
             for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-                for p in flushing.range_iter(None, None) {
+                for p in flushing.scan_sources(None, None) {
                     if matched.len() >= limit {
                         break;
                     }
@@ -8687,14 +8685,12 @@ impl<F: FlushTarget> TableStore<F> {
         // here: sealed/flushing memtables take no writes, so their `Arc`s are
         // free and stay as they are below.
         let mut mem_active: Vec<Arc<Partition>> = Vec::new();
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if in_range(p.key.token.0) {
-                    mem_active.push(Arc::new(p.clone()));
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if in_range(p.key.token.0) {
+                mem_active.push(Arc::new(p.clone()));
+            }
+            true
+        });
         mem_active.sort_by(|a, b| a.key.cmp(&b.key));
         vec_sources.push(PartitionSource::new(mem_active));
 
@@ -8702,7 +8698,7 @@ impl<F: FlushTarget> TableStore<F> {
         for sealed in guard.flushing.iter() {
             let mut mem_flushing: Vec<Arc<Partition>> = sealed
                 .memtable
-                .range_iter(None, None)
+                .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| in_range(p.key.token.0))
                 .collect();
             mem_flushing.sort_by(|a, b| a.key.cmp(&b.key));
@@ -9170,14 +9166,12 @@ impl<F: FlushTarget> TableStore<F> {
         // unshared `Arc`. Sealed memtables below take no writes, so their shared
         // `Arc`s are free.
         let mut mem_active: Vec<Arc<Partition>> = Vec::new();
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if p.key.token.0 >= start_token && p.key.token.0 < end_token {
-                    mem_active.push(Arc::new(p.clone()));
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if p.key.token.0 >= start_token && p.key.token.0 < end_token {
+                mem_active.push(Arc::new(p.clone()));
+            }
+            true
+        });
         mem_active.sort_by(|a, b| a.key.cmp(&b.key));
         vec_sources.push(PartitionSource::new(mem_active));
 
@@ -9185,7 +9179,7 @@ impl<F: FlushTarget> TableStore<F> {
         for sealed in guard.flushing.iter() {
             let mut mem_flushing_vec: Vec<Arc<Partition>> = sealed
                 .memtable
-                .range_iter(None, None)
+                .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| {
                     p.key.token.0 >= start_token && p.key.token.0 < end_token
                 })
@@ -9557,14 +9551,12 @@ impl<F: FlushTarget> TableStore<F> {
         // unshared `Arc`. Sealed memtables below take no writes, so their shared
         // `Arc`s are free.
         let mut mem_active: Vec<Arc<Partition>> = Vec::new();
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if p.key.token.0 >= start_token && p.key.token.0 < end_token {
-                    mem_active.push(Arc::new(p.clone()));
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if p.key.token.0 >= start_token && p.key.token.0 < end_token {
+                mem_active.push(Arc::new(p.clone()));
+            }
+            true
+        });
         mem_active.sort_by(|a, b| a.key.cmp(&b.key));
         vec_sources.push(PartitionSource::new(mem_active));
 
@@ -9572,7 +9564,7 @@ impl<F: FlushTarget> TableStore<F> {
         for sealed in guard.flushing.iter() {
             let mut mem_flushing_vec: Vec<Arc<Partition>> = sealed
                 .memtable
-                .range_iter(None, None)
+                .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| {
                     p.key.token.0 >= start_token && p.key.token.0 < end_token
                 })
