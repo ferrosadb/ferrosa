@@ -77,11 +77,12 @@ class CiBuildsEachShippedBinaryOnce(unittest.TestCase):
         # release.yml builds glibc in Ubuntu 22.04 (glibc 2.35) so every glibc
         # artifact runs on 22.04 and newer. CI builds in the same container, or
         # it tests a binary with a different glibc requirement than ships.
-        from tests.ci.test_release_glibc import UBUNTU_2204
+        from tests.ci.test_release_glibc import CI_UBUNTU_2204, UBUNTU_2204
 
-        image = f"image: {UBUNTU_2204}"
-        self.assertIn(image, self.jobs[GLIBC_JOB])
-        self.assertIn(image, jobs(RELEASE)["build-linux-gnu"])
+        # The mirror changes only the registry hostname. Both pins include
+        # the same repository and complete release manifest digest.
+        self.assertIn(f"image: {CI_UBUNTU_2204}", self.jobs[GLIBC_JOB])
+        self.assertIn(f"image: {UBUNTU_2204}", jobs(RELEASE)["build-linux-gnu"])
         self.assertIn('GLIBC_FLOOR: "2.35"', self.jobs[GLIBC_JOB])
 
     def test_the_musl_job_reports_the_required_check(self):

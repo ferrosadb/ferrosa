@@ -755,10 +755,11 @@ jobs:
     name: Build glibc (Ubuntu 22.04)
     # release.yml's build-linux-gnu container: Ubuntu 22.04 (glibc 2.35), so
     # CI tests the binary with the glibc requirement that ships. Pinned by
-    # digest; not yet mirrored to downloads.ferrosa.ai (forge t_df6a29de).
+    # digest. Use the same bytes via the Google mirror until the Linux
+    # image is published and verified on downloads.ferrosa.ai (t_df6a29de).
     runs-on: ubuntu-24.04
     container:
-      image: docker.io/library/ubuntu@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956
+      image: mirror.gcr.io/library/ubuntu@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956
     # Inside a container GitHub's default shell is `sh -e`, and this image's sh
     # is dash, which rejects `set -o pipefail` (CI run 40039687871).
     defaults:
@@ -774,10 +775,24 @@ jobs:
         # Same packages as release.yml's build-linux-gnu, before checkout: the
         # bare image has no git, and the toolchain action needs curl.
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates build-essential pkg-config perl file \
-            capnproto libunwind-dev
+          # Request the package indexes by signed hash during mirror rotations.
+          install_packages() {
+            apt-get -o Acquire::By-Hash=force -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update &&
+            DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+              git curl ca-certificates build-essential pkg-config perl file \
+              capnproto libunwind-dev
+          }
+          # One of Ubuntu's sites can serve an index without its files for hours
+          # (2026-12-16). snapshot.ubuntu.com serves one consistent set. This
+          # image has no CA certificates yet; apt checks the archive's signature
+          # on every index either way, as it does for the default http mirrors.
+          if ! install_packages; then
+            at="$(date -u +%Y%m%dT%H%M%SZ)"
+            echo "::warning::Ubuntu's mirror failed; using snapshot.ubuntu.com at $at"
+            echo 'Acquire::https::snapshot.ubuntu.com::Verify-Peer "false";' > /etc/apt/apt.conf.d/99-ci-snapshot
+            sed -i -E "s#http://(archive|security)\.ubuntu\.com/ubuntu/?#https://snapshot.ubuntu.com/ubuntu/$at/#; s#http://ports\.ubuntu\.com/ubuntu-ports/?#https://snapshot.ubuntu.com/ubuntu/$at/#" /etc/apt/sources.list
+            install_packages
+          fi
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           # Cross-repo consumers resolve the branch head, not the PR merge tree.
