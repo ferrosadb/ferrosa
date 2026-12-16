@@ -792,11 +792,20 @@ async fn match_then_create_never_discards_undeclared_lists() {
     node.declare_bench_schema();
     node.seed_chain(3).await;
     let mut client = node.client().await;
-    let failure = client.run("MATCH (a:BenchRow {pk: 1}), (b:BenchRow {pk: 3}) CREATE (a)-[:BUCKET_PEER {missing:['Z']}]->(b)").await.expect_err("cannot store an undeclared list");
+    let failure = client.run("MATCH (a:BenchRow {pk: 1}), (b:BenchRow {pk: 3}) CREATE (a)-[:BUCKET_PEER {missing:[1,'Z']}]->(b)").await.expect_err("cannot infer a mixed list");
     assert!(failure_message(&failure).contains("missing"));
     let rows = client
         .ok("MATCH (:BenchRow)-[r:BUCKET_PEER]->() RETURN count(r) AS c")
         .await;
     assert_eq!(ints(&rows), vec![0]);
+    client.ok("MATCH (a:BenchRow {pk: 1}), (b:BenchRow {pk: 3}) CREATE (a)-[:BUCKET_PEER {missing:['Z','A','Z']}]->(b)").await;
+    let rows = client
+        .ok("MATCH (:BenchRow {pk: 1})-[r:BUCKET_PEER]->(b) RETURN r.missing AS values")
+        .await;
+    let values = ["Z", "A", "Z"]
+        .into_iter()
+        .map(|s| PackValue::String(s.into()))
+        .collect();
+    assert_eq!(rows, vec![vec![PackValue::List(values)]]);
     node.stop().await;
 }
