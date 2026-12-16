@@ -237,6 +237,7 @@ fn virtual_table_read_path_allocation_profile() {
     use ferrosa_common::CqlValue;
     use ferrosa_cql::accord_router::eval_if_conditions;
     use ferrosa_cql::ast::{IfCondition, IfOperator, Term};
+    use ferrosa_cql::lwt_condition::{resolve_conditions, ConditionColumn};
 
     // Text cells: their clone allocates a String each, so the removed clone is
     // visible in the counter.
@@ -250,11 +251,18 @@ fn virtual_table_read_path_allocation_profile() {
         }
         row
     };
-    let conditions = vec![IfCondition {
+    let written = [IfCondition {
         column: "c0".into(),
         operator: IfOperator::Eq,
         value: Term::StringLiteral("never".into()), // never matches
     }];
+    let conditions = resolve_conditions(&written, |_| {
+        Ok(ConditionColumn {
+            cql_type: ferrosa_common::CqlType::Varchar,
+            multicell: false,
+        })
+    })
+    .expect("a text condition converts");
 
     // Warm the map/eval paths.
     assert!(!eval_if_conditions(&conditions, false, Some(text_row())).applied);

@@ -31,6 +31,7 @@ pub mod frame;
 mod hex;
 pub mod lexer;
 pub mod local_lwt;
+pub mod lwt_condition;
 pub mod observability;
 pub mod paging;
 pub mod param_cache;

@@ -163,6 +163,17 @@ impl ColumnKind {
             .map_or(ColumnKind::Bytes { fixed: None }, |(_, kind)| *kind)
     }
 
+    /// Order two encoded VALUES of this type, for a predicate on a regular
+    /// column. Unlike [`ClusteringComparator::compare`], values the type
+    /// considers equal (`decimal` `1.5` and `1.50`) compare `Equal`: this is
+    /// not an order for clustering keys, whose equality is byte equality.
+    pub fn compare_values(self, a: &[u8], b: &[u8]) -> Ordering {
+        match (classify(self, a), classify(self, b)) {
+            (Class::Valid, Class::Valid) => compare_valid(self, a, b),
+            _ => compare_ascending(self, a, b),
+        }
+    }
+
     /// The exact width a valid non-empty value of this kind has, if fixed.
     fn fixed_width(self) -> Option<usize> {
         match self {
