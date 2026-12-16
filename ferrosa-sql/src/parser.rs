@@ -1608,7 +1608,11 @@ impl Parser {
         let values = matches!(self.peek(), Some(Tok::LParen)) && self.peek_word_at(1, "VALUES");
         let unnest =
             self.peek_word("UNNEST") && matches!(self.toks.get(self.pos + 1), Some(Tok::LParen));
-        if !values && !unnest {
+        // `generate_series(start, stop)` is a set-returning function in FROM, like
+        // UNNEST: one row per integer in the inclusive range (t_07aa234b).
+        let series = self.peek_word("GENERATE_SERIES")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::LParen));
+        if !values && !unnest && !series {
             return self.parse_table_ref();
         }
         let source = if values {
@@ -1618,6 +1622,18 @@ impl Parser {
             self.expect(&Tok::RParen, ")")?;
             RowSource::Values {
                 rows,
+                columns: Vec::new(),
+            }
+        } else if series {
+            self.next(); // generate_series
+            self.expect(&Tok::LParen, "(")?;
+            let start = Box::new(self.parse_scalar_expr()?);
+            self.expect(&Tok::Comma, ",")?;
+            let stop = Box::new(self.parse_scalar_expr()?);
+            self.expect(&Tok::RParen, ")")?;
+            RowSource::GenerateSeries {
+                start,
+                stop,
                 columns: Vec::new(),
             }
         } else {
@@ -1642,10 +1658,21 @@ impl Parser {
                 columns: Vec::new(),
             }
         };
-        if matches!(self.peek(), Some(Tok::As)) {
+        let explicit_as = matches!(self.peek(), Some(Tok::As));
+        if explicit_as {
             self.next();
         }
-        let alias = self.ident()?;
+        // An alias is optional on a row source in PostgreSQL: `FROM generate_series(1,3)`
+        // names the column after the function. Only an explicit `AS` forces a name.
+        let alias = if !explicit_as && !matches!(self.peek(), Some(Tok::Ident(_))) {
+            match &source {
+                RowSource::GenerateSeries { .. } => "generate_series".to_string(),
+                RowSource::Unnest { .. } => "unnest".to_string(),
+                RowSource::Values { .. } => "values".to_string(),
+            }
+        } else {
+            self.ident()?
+        };
         let names = if matches!(self.peek(), Some(Tok::LParen)) {
             self.parse_paren_ident_list()?
         } else {
@@ -1661,6 +1688,11 @@ impl Parser {
             } => RowSource::Unnest {
                 args,
                 ordinality,
+                columns: names,
+            },
+            RowSource::GenerateSeries { start, stop, .. } => RowSource::GenerateSeries {
+                start,
+                stop,
                 columns: names,
             },
         };
@@ -1696,7 +1728,24 @@ impl Parser {
     /// any other shape, or more than one join, is a list of [`JoinClause`]s.
     fn parse_joins(&mut self) -> Result<(Option<Join>, Vec<JoinClause>), ParseError> {
         let mut joins = Vec::new();
+        // `FROM a, b` and `FROM a CROSS JOIN b` are the same thing in PostgreSQL: an
+        // inner join with no qualifying predicate, i.e. the full cross product. Both
+        // used to stop the parser (`expected end of statement, found Comma`), so no
+        // query using them ran at all (t_07aa234b). The condition is a constant TRUE,
+        // which an inner join already admits — there is no new join kind.
+        let cross = ScalarExpr::Literal(Value::Bool(true));
         loop {
+            // A comma continues the FROM list: another cross-product input.
+            if matches!(self.peek(), Some(Tok::Comma)) {
+                self.next();
+                let table = self.parse_from_item()?;
+                joins.push(JoinClause {
+                    kind: JoinKind::Inner,
+                    table,
+                    on: cross.clone(),
+                });
+                continue;
+            }
             let kind = if matches!(self.peek(), Some(Tok::Join)) {
                 JoinKind::Inner
             } else if matches!(self.peek(), Some(Tok::Inner)) {
@@ -1708,6 +1757,17 @@ impl Parser {
                     self.next();
                 }
                 JoinKind::Left
+            } else if self.peek_word("CROSS") {
+                // `CROSS JOIN t` — no ON condition; the product is the whole point.
+                self.next();
+                self.expect(&Tok::Join, "JOIN")?;
+                let table = self.parse_from_item()?;
+                joins.push(JoinClause {
+                    kind: JoinKind::Inner,
+                    table,
+                    on: cross.clone(),
+                });
+                continue;
             } else {
                 break;
             };

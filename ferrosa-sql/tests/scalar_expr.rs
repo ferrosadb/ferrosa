@@ -231,6 +231,56 @@ fn joins_on_arbitrary_conditions_and_more_than_two_tables() {
     assert_eq!(rows, vec![vec![int(3), int(3)]]);
 }
 
+#[test]
+fn comma_and_cross_join_are_the_same_product() {
+    // t_07aa234b: PostgreSQL accepts `FROM t a, t b` and `FROM t a CROSS JOIN t b`
+    // as one thing — every row of `a` paired with every row of `b`. Ferrosa refused
+    // both at the parser (`expected end of statement, found Comma` and
+    // `found Ident("CROSS")`).
+    //
+    // RED as written: the parse fails, so the query never runs. `t` has 3 rows, so
+    // the product is 9.
+    assert_eq!(
+        select("SELECT count(*) FROM t a, t b", &[]),
+        vec![vec![int(9)]],
+        "a comma join is a cross product"
+    );
+    assert_eq!(
+        select("SELECT count(*) FROM t a CROSS JOIN t b", &[]),
+        vec![vec![int(9)]],
+        "CROSS JOIN is the same product"
+    );
+}
+
+#[test]
+fn generate_series_in_from_lists_the_inclusive_range() {
+    // t_07aa234b: `SELECT count(*) FROM generate_series(1,3)` is three rows, and
+    // PostgreSQL's range is INCLUSIVE of both ends. Ferrosa refused it at the parser
+    // (`expected end of statement, found LParen`).
+    //
+    // RED as written: the parse fails, so the query never runs.
+    assert_eq!(
+        select("SELECT count(*) FROM generate_series(1,3)", &[]),
+        vec![vec![int(3)]],
+        "1..=3 is three rows"
+    );
+    assert_eq!(
+        select("SELECT * FROM generate_series(1,3) ORDER BY 1", &[]),
+        vec![vec![int(1)], vec![int(2)], vec![int(3)]],
+        "the series lists 1, 2, 3 in order"
+    );
+    // A single value is one row, not zero.
+    assert_eq!(
+        select("SELECT count(*) FROM generate_series(5,5)", &[]),
+        vec![vec![int(1)]]
+    );
+    // A descending range yields nothing, as in PostgreSQL.
+    assert_eq!(
+        select("SELECT count(*) FROM generate_series(3,1)", &[]),
+        vec![vec![int(0)]]
+    );
+}
+
 // -- subqueries -----------------------------------------------------------------
 
 #[test]
