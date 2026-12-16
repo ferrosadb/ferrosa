@@ -1540,10 +1540,15 @@ async fn run_fragment_merge_nway_inner<S>(
             }
         }
 
-        // Final fragment for this token — always emitted so an empty / fully
-        // suppressed partition still yields its header exactly once.
-        let frag = build_out_fragment(&mut header, &mut first_fragment, &mut out_rows);
-        send_or_abort!(Ok(frag));
+        // Final fragment for this token: sent when rows remain, or when no
+        // fragment has carried the header yet, so an empty / fully suppressed
+        // partition still yields its header exactly once. A partition whose
+        // last fragment was exactly full sends nothing more: an empty trailing
+        // fragment would read as a second item for the same key (t_1cd6a2a4).
+        if first_fragment || !out_rows.is_empty() {
+            let frag = build_out_fragment(&mut header, &mut first_fragment, &mut out_rows);
+            send_or_abort!(Ok(frag));
+        }
     }
 }
 
@@ -4367,6 +4372,54 @@ mod tests {
         }
         driver.await.unwrap();
         out
+    }
+
+    /// A partition whose row count is an exact multiple of `k` is sent as
+    /// exactly `rows / k` fragments, with no empty trailing fragment after the
+    /// last full one. A partition with no rows still yields its header exactly
+    /// once. t_1cd6a2a4: with `k = 1` the merge used to send `[row]` then `[]`
+    /// for every one-row partition, so a consumer that counted stream items as
+    /// partitions saw 8 for 4. RED as written: fails on the fragment shapes the
+    /// merge emits, not on a missing symbol.
+    #[tokio::test]
+    async fn a_partition_filling_its_last_fragment_sends_no_empty_trailing_fragment() {
+        let mut keys = [dk(b"alpha"), dk(b"bravo"), dk(b"charlie")];
+        keys.sort();
+        let part = |key: &DecoratedKey, n: u8| Partition {
+            key: key.clone(),
+            deletion: DeletionTime::LIVE,
+            static_row: None,
+            rows: (0..n)
+                .map(|c| trow(i32::from(c), format!("v{c}").as_bytes(), 1000))
+                .map(Arc::new)
+                .collect(),
+        };
+        for (k, sizes) in [(1usize, [1u8, 1, 0]), (2, [4, 2, 0]), (3, [3, 6, 0])] {
+            let input: Vec<Partition> = keys
+                .iter()
+                .zip(sizes)
+                .map(|(key, n)| part(key, n))
+                .collect();
+            let frags = drive_merge(input.clone(), input, k).await;
+            let shape: Vec<(DecoratedKey, usize)> = frags
+                .iter()
+                .map(|f| (f.key.clone(), f.rows.len()))
+                .collect();
+            let mut expected = Vec::new();
+            for (key, n) in keys.iter().zip(sizes) {
+                let n = usize::from(n);
+                if n == 0 {
+                    expected.push((key.clone(), 0));
+                }
+                for _ in 0..n / k {
+                    expected.push((key.clone(), k));
+                }
+            }
+            assert_eq!(
+                shape, expected,
+                "k={k} sizes={sizes:?}: fragments (key, rows) sent"
+            );
+        }
     }
 
     /// The fragment-aware cross-replica merge must reproduce, per token, the
