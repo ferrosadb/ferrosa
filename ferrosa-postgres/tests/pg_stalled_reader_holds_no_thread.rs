@@ -102,19 +102,26 @@ async fn stalled_client(port: u16) -> (tokio_postgres::Client, Arc<AtomicBool>) 
 /// clients' pipelines to count as stopped.
 const QUIET: Duration = Duration::from_millis(500);
 
-/// Wait until no range scan has resumed for [`QUIET`], or [`SETTLE`] passes.
-/// Returns whether the scans went quiet.
-async fn stalled_scans_stop_resuming() -> bool {
-    let deadline = std::time::Instant::now() + SETTLE;
-    let mut last = ferrosa_storage::range_scan_resumes_total();
+/// The hard cap on [`stalled_scans_stop_resuming`]. Not a speed budget: a slow
+/// runner keeps the wait going for as long as the count still rises. Reaching
+/// it means a stalled client's scan never stops, which is a defect.
+const STOP_CAP: Duration = Duration::from_secs(60);
+
+/// A progress wait: keep waiting while `range_scan_resumes_total` still rises,
+/// and return `Ok` once it has held steady for [`QUIET`]. `Err(n)` only past
+/// [`STOP_CAP`], with `n` the resumes counted during the wait.
+async fn stalled_scans_stop_resuming() -> Result<(), u64> {
+    let deadline = std::time::Instant::now() + STOP_CAP;
+    let start = ferrosa_storage::range_scan_resumes_total();
+    let mut last = start;
     loop {
         tokio::time::sleep(QUIET).await;
         let now = ferrosa_storage::range_scan_resumes_total();
         if now == last {
-            return true;
+            return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            return false;
+            return Err(now - start);
         }
         last = now;
     }
@@ -155,13 +162,12 @@ fn clients_that_stop_reading_hold_no_blocking_thread() {
         // pause of all eight). Measuring the other session before that stops
         // would time a race against eight full scans, not a session beside
         // eight stalled ones.
-        let quiet = stalled_scans_stop_resuming().await;
-        assert!(
-            quiet,
-            "the {} stalled clients' scans were still resuming after {SETTLE:?}: \
-             their clients are not stalled",
-            stalled.len()
-        );
+        if let Err(resumes) = stalled_scans_stop_resuming().await {
+            panic!(
+                "stalled pipelines still resuming after {} s: {resumes} resumes",
+                STOP_CAP.as_secs()
+            );
+        }
 
         let free = settle_blocking_pool().await;
         assert_eq!(
