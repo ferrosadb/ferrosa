@@ -192,3 +192,18 @@ establish which instructions a process executed.
 * Before mixed vector load, recall@k compares L2 and cosine results with an
   independent exhaustive search of the ramp corpus. Inspect neighbor IDs and
   set `--min-recall` (default 0.95). Correct neighbors alone do not prove index use.
+
+### Linux CPU and storage cost
+
+The collector samples /proc/PID/stat and /proc/PID/io at the two boundaries
+of the main invocation. These counters work independently of perf. CPU µs/op
+sums user and system time across the database processes and divides by the
+completed operation count. It includes background threads. It is unavailable
+if any process accrues fewer than 100 clock ticks. Increase the cycle count
+for short workloads. Hardware cycles/op remains a separate measurement.
+
+Storage read and write bytes/op are kernel process accounting deltas. They
+include background activity and can reflect buffered writes charged before
+writeback. Use device statistics separately for physical IOPS. Missing or
+decreasing counters are unavailable. Process and perf windows each have
+their own 5% duration check. Raw host samples record both durations.

@@ -50,6 +50,8 @@ def render(data, meta):
                 "Pairs",
                 "Throughput Δ %",
                 "Worst p99 Δ %",
+                "CPU time pairs",
+                "CPU µs/op Δ %",
                 "Cycle pairs",
                 "CPU cycles/op Δ %",
             ],
@@ -59,6 +61,8 @@ def render(data, meta):
                     s["throughput_pct"]["n"],
                     s["throughput_pct"]["median"],
                     s["worst_p99_pct"]["median"],
+                    s.get("cpu_us_pct", {}).get("n", 0),
+                    s.get("cpu_us_pct", {}).get("median"),
                     s["cycles_per_op_pct"]["n"],
                     s["cycles_per_op_pct"]["median"],
                 ]
@@ -108,11 +112,19 @@ def render(data, meta):
     )
     events = sorted({k for r in data["trials"] for k in r["per_op"]})
     out.append(
-        "<h2>DB process events per completed operation</h2><p>All replicas combined. Excludes invalid or incomplete counters and windows outside 5% of the main phase.</p>"
+        "<h2>DB process events per completed operation</h2><p>All replicas combined. Linux cpu_us is user plus system CPU time in microseconds. Storage counters are bytes charged to the process, including background work. Excludes invalid or incomplete counters and windows outside 5% of the main phase.</p>"
     )
     out.append(
         table(
-            ["Case", "Pair", "Arm", *events],
+            [
+                "Case",
+                "Pair",
+                "Arm",
+                *(
+                    e.replace("_B", " (bytes)").replace("cpu_us", "CPU (µs)")
+                    for e in events
+                ),
+            ],
             (
                 [
                     r["case"],

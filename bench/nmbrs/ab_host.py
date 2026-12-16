@@ -263,6 +263,31 @@ class Perf:
         }
 
 
+def process_sample(root):
+    # Fields 14 and 15, excluding child CPU. Parse after the last ')' in comm.
+    fields = read(root / "stat").rsplit(")", 1)[-1].split()
+    ticks = int(fields[11]) + int(fields[12])
+    io = dict(line.split(": ", 1) for line in read(root / "io").splitlines())
+    return ticks, *(
+        int(io[k]) if k in io else None for k in ("read_bytes", "write_bytes")
+    )
+
+
+def process_events(begin, end, hz):
+    result = {}
+    for name, start, stop in zip(
+        ("cpu_us", "storage_read_B", "storage_write_B"), begin, end, strict=True
+    ):
+        value = None
+        if start is not None and stop is not None and stop >= start:
+            value = stop - start
+            if name == "cpu_us":
+                # Two tick-granularity clocks make short samples unreliable.
+                value = value * 1_000_000 / hz if value >= 100 else None
+        result[name] = dict(count=value, scope="process")
+    return result
+
+
 def probe():
     spec = json.loads(input())
     pid = int(spec["pid"])
@@ -290,15 +315,22 @@ def probe():
         print("ready", flush=True)
         if input() != "start":
             raise ValueError("start required")
+        counter_start = time.monotonic()
         perf.command("enable")
+        proc_root = Path(f"/proc/{pid}")
+        begin = process_sample(proc_root) if sys.platform == "linux" else None
         start = time.monotonic()
         print("started", flush=True)
         if input() != "stop":
             raise ValueError("stop required")
-        perf.command("disable")
         elapsed = time.monotonic() - start
+        end = process_sample(proc_root) if begin else None
+        perf.command("disable")
+        counter_window = time.monotonic() - counter_start
     finally:
         events = perf.close()
+    if begin:
+        events.update(process_events(begin, end, os.sysconf("SC_CLK_TCK")))
     os.kill(pid, 0)
     if (
         sys.platform == "linux"
@@ -310,7 +342,8 @@ def probe():
             dict(
                 events=events,
                 reason=perf.reason,
-                window_s=elapsed,
+                window_s=counter_window,
+                process_window_s=elapsed,
                 after=storage(root, before),
             )
         ),

@@ -75,8 +75,14 @@ def compression(samples, codec):
 
 def window_counts(samples, total, duration):
     events = per_op(samples, total)
-    if not duration or any(abs(h["window_s"] / duration - 1) > 0.05 for h in samples):
-        return dict.fromkeys(events)
+    for key in events:
+        for h in samples:
+            window = h["window_s"]
+            if h["events"].get(key, {}).get("scope") == "process":
+                window = h.get("process_window_s", window)
+            if not duration or abs(window / duration - 1) > 0.05:
+                events[key] = None
+                break
     return events
 
 
@@ -93,6 +99,9 @@ def delta(a, b):
         throughput_pct=pct(a["rate"], b["rate"]),
         cycles_per_op_pct=pct(
             a.get("per_op", {}).get("cycles"), b.get("per_op", {}).get("cycles")
+        ),
+        cpu_us_pct=pct(
+            a.get("per_op", {}).get("cpu_us"), b.get("per_op", {}).get("cpu_us")
         ),
         worst_p99_pct=pct(a.get("p99"), b.get("p99")),
     )
@@ -493,7 +502,12 @@ def save(a, results):
     for name in a.cases:
         accepted = [p for p in pairs if p["case"] == name and p["valid"]]
         stats[name] = {}
-        for key in ("throughput_pct", "cycles_per_op_pct", "worst_p99_pct"):
+        for key in (
+            "throughput_pct",
+            "cycles_per_op_pct",
+            "cpu_us_pct",
+            "worst_p99_pct",
+        ):
             values = [p[key] for p in accepted if p.get(key) is not None]
             stats[name][key] = dict(
                 n=len(values), median=statistics.median(values) if values else None

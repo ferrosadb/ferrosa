@@ -8,6 +8,55 @@ import ab_host
 
 
 class Measurements(unittest.TestCase):
+    def test_process_costs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # comm can contain spaces and closing parentheses.
+            (root / "stat").write_text("42 (db ) worker) S " + "0 " * 10 + "240 60 5 6")
+            (root / "io").write_text(
+                "rchar: 999\nread_bytes: 4096\nwrite_bytes: 8192\n"
+            )
+            end = ab_host.process_sample(root)
+            self.assertEqual(end, (300, 4096, 8192))
+            events = ab_host.process_events((100, 1024, 8192), end, 100)
+            row = {"events": events, "window_s": 4}
+            values = ab.window_counts([row, row], 1000, 4)
+            self.assertEqual(values["cpu_us"], 4000)
+            self.assertEqual(values["storage_read_B"], 6.144)
+            self.assertEqual(values["storage_write_B"], 0)
+            self.assertIsNone(ab.window_counts([row], 1000, 3)["cpu_us"])
+            row["window_s"] = 6
+            row["process_window_s"] = 4
+            events["cycles"] = {"count": 300}
+            split = ab.window_counts([row], 1000, 4)
+            self.assertEqual(split["cpu_us"], 2000)
+            self.assertIsNone(split["cycles"])
+            (root / "io").unlink()
+            missing = ab_host.process_events(end, ab_host.process_sample(root), 100)
+            self.assertIsNone(missing["storage_read_B"]["count"])
+            self.assertIsNone(missing["cpu_us"]["count"])
+            self.assertIsNone(
+                ab_host.process_events(end, (301, 0, 0), 100)["storage_write_B"][
+                    "count"
+                ]
+            )
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "requires Linux procfs")
+    def test_linux_process_clock(self):
+        import os
+        import time
+
+        root = Path("/proc/self")
+        begin = ab_host.process_sample(root)
+        start = time.process_time()
+        while time.process_time() - start < 0.12:
+            pass
+        end = ab_host.process_sample(root)
+        ticks = os.sysconf("SC_CLK_TCK")
+        self.assertAlmostEqual(
+            (end[0] - begin[0]) / ticks, time.process_time() - start, delta=3 / ticks
+        )
+
     def test_counter_scaling_and_missing(self):
         result = ab_host.parse_perf(
             "1200;;cycles;100;99.00;;\n<not supported>;;cache-misses;0;0;;\n"
