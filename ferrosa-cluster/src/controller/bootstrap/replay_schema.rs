@@ -207,12 +207,12 @@ pub fn report_round(
                 tracing::info!(
                     total,
                     rounds = round,
-                    "schema replay: recovered; every local schema object reached the leader"
+                    "schema replay: recovered; every local keyspace and table reached the leader"
                 );
             } else {
                 tracing::info!(
                     total,
-                    "schema replay: every local schema object reached the leader"
+                    "schema replay: every local keyspace and table reached the leader"
                 );
             }
             None

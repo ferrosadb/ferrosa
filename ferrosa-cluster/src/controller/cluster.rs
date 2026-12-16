@@ -1529,6 +1529,13 @@ impl ModeController {
                 ),
             ),
         );
+        self.registry.register(
+            MsgType::SchemaDropRecordRequest,
+            Arc::new(crate::raft::drop_record::SchemaDropRecordHandler::new(
+                self.storage.clone(),
+                lazy_raft.clone(),
+            )),
+        );
         let mut physical_registration = match self.physical_raft_workers.reserve(
             crate::raft::RaftGroupId::for_dc(&self.config.data_center),
             state_machine.physical_lifecycle(),
@@ -2101,6 +2108,8 @@ impl ModeController {
         let raft_enable_pre_vote = self.config.raft_enable_pre_vote;
         let raft_check_quorum_ratio = self.config.raft_check_quorum_ratio;
         let schema_for_replay = self.schema.clone();
+        let replicated_schema = state_machine.replicated_schema();
+        let storage_for_replay = self.storage.clone();
         let ddl_queue_rx = self.ddl_queue_rx.clone();
         let raft_runtime: Option<Arc<tokio::runtime::Runtime>> = self.raft_runtime.get().cloned();
         // Cancel token forwarded into the bootstrap spawn so that the election
@@ -3717,6 +3726,28 @@ impl ModeController {
                                     }
                                 });
                             }
+
+                            // Types, indexes and functions: only those the
+                            // group lacks and no member dropped (CL-107).
+                            let raft = raft_arc.clone();
+                            let peer_manager = peer_manager_for_bootstrap.clone();
+                            let node_map = node_map_for_bootstrap.clone();
+                            let schema = schema_for_replay.clone();
+                            let at_start = schema_snap.clone();
+                            let group = replicated_schema.clone();
+                            let engine = storage_for_replay.clone();
+                            ferrosa_net::task_pool::TaskPool::current("schema-object-replay").spawn(async move {
+                                let target = ReplayTarget {
+                                    raft: &raft,
+                                    peer_manager: &peer_manager,
+                                    node_map: &node_map,
+                                    local_node_id,
+                                };
+                                super::bootstrap::replay_objects::replicate_missing_objects(
+                                    &target, &engine, &schema, &at_start, &group,
+                                )
+                                .await;
+                            });
                         }
                     }
 

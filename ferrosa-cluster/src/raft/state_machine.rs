@@ -735,6 +735,8 @@ pub struct FerrosStateMachine {
     ring: Option<Arc<ArcSwap<TokenRing>>>,
     /// Optional observer used by HTTP/CLI surfaces that expose a ring snapshot.
     ring_observer: Option<Arc<ArcSwap<Option<Arc<TokenRing>>>>>,
+    /// What the applied state holds, readable after openraft owns this machine.
+    replicated_schema: Arc<ArcSwap<super::replicated_schema::ReplicatedSchema>>,
     /// Optional system table writer for persisting DDL/auth mutations.
     system_writer: Option<SystemTableWriter>,
     /// Optional on-disk snapshot file for restart recovery.
@@ -781,6 +783,18 @@ impl FerrosStateMachine {
         std::sync::Arc::ptr_eq(&self.recovery_admission, expected)
     }
 
+    /// The names the applied state holds, kept current after the machine has
+    /// moved into Raft. See [`super::replicated_schema`].
+    pub(crate) fn replicated_schema(
+        &self,
+    ) -> Arc<ArcSwap<super::replicated_schema::ReplicatedSchema>> {
+        Arc::clone(&self.replicated_schema)
+    }
+
+    fn publish_replicated_schema(&self) {
+        self.replicated_schema.store(Arc::new((&self.state).into()));
+    }
+
     /// The slot this machine and its builders publish snapshots into, shared
     /// so a repair server can read the committed cut after the machine has
     /// moved into Raft.
@@ -815,6 +829,7 @@ impl FerrosStateMachine {
             engine: self.engine.clone(),
             ring: self.ring.clone(),
             ring_observer: self.ring_observer.clone(),
+            replicated_schema: Arc::clone(&self.replicated_schema),
             system_writer: self.system_writer.clone(),
             snapshot_path: self.snapshot_path.clone(),
             durable_applied: self.durable_applied.clone(),
@@ -878,8 +893,12 @@ impl FerrosStateMachine {
                 ));
             }
         };
+        let schema_changed = self.state.schema_version != completed.state.schema_version;
         self.state = completed.state;
         self.last_applied = Some(pending.log_id);
+        if schema_changed {
+            self.publish_replicated_schema();
+        }
         self.physical_lifecycle.applied(self.last_applied);
         drop(pending.pauses);
         Ok(Some(completed.responses))
@@ -981,6 +1000,7 @@ impl FerrosStateMachine {
             engine: None,
             ring: None,
             ring_observer: None,
+            replicated_schema: Arc::default(),
             system_writer: None,
             snapshot_path: None,
             durable_applied: None,
@@ -1180,6 +1200,7 @@ impl FerrosStateMachine {
             engine: Some(engine),
             ring: None,
             ring_observer: None,
+            replicated_schema: Arc::default(),
             system_writer,
             snapshot_path: None,
             durable_applied: None,
@@ -1321,6 +1342,7 @@ impl FerrosStateMachine {
             ))));
         }
         self.sync_ring();
+        self.publish_replicated_schema();
         self.unregister_tables_dropped_by_snapshot(&dropped);
         if let Some((_, applied)) = self
             .unconsumed_input
@@ -3510,6 +3532,7 @@ impl RaftStateMachine<FerrosRaftConfig> for FerrosStateMachine {
             engine: None,
             ring: None,          // snapshot builder doesn't need live ring
             ring_observer: None, // snapshot builder doesn't need observability ring
+            replicated_schema: Arc::clone(&self.replicated_schema),
             system_writer: None, // snapshot builder doesn't need system writer
             snapshot_path: self.snapshot_path.clone(),
             durable_applied: self.durable_applied.clone(),
@@ -3672,7 +3695,7 @@ fn roles_form_cycle(roles: &BTreeMap<String, RoleMetadata>, parent: &str, child:
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
     #![allow(clippy::result_large_err)]
     use super::*;
@@ -6665,6 +6688,52 @@ mod tests {
         assert!(sm2.state().approved_nodes.contains(&host_id));
     }
 
+    /// CL-107: the object replay decides what to propose from this view, so it
+    /// must follow the applied state through applies and adopted snapshots.
+    #[tokio::test]
+    async fn the_replicated_schema_view_follows_applies_and_snapshots() {
+        let udt = UserTypeMetadata {
+            keyspace: "ks1".into(),
+            name: "address".into(),
+            fields: vec![],
+        };
+        let key = ("ks1".to_string(), "address".to_string());
+        let mut sm = FerrosStateMachine::new();
+        let view = sm.replicated_schema();
+        assert!(view.load().types.is_empty());
+
+        sm.apply(vec![
+            make_entry(1, 1, RaftOp::CreateKeyspace(simple_keyspace("ks1"))),
+            make_entry(1, 2, RaftOp::CreateType(udt)),
+        ])
+        .await
+        .unwrap();
+        assert!(view.load().keyspaces.contains("ks1"));
+        assert!(view.load().types.contains(&key));
+
+        let mut builder = sm.get_snapshot_builder().await;
+        let snapshot = builder.build_snapshot().await.unwrap();
+        let mut restored = FerrosStateMachine::new();
+        let restored_view = restored.replicated_schema();
+        restored
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        assert!(restored_view.load().types.contains(&key));
+
+        sm.apply(vec![make_entry(
+            1,
+            3,
+            RaftOp::DropType {
+                keyspace: "ks1".into(),
+                name: "address".into(),
+            },
+        )])
+        .await
+        .unwrap();
+        assert!(!view.load().types.contains(&key));
+    }
+
     /// **A replayed `CreateType` must not latch the node.**
     ///
     /// `Ferrosa/Raft/Partial.lean` proves `every_prepublication_effect_is_idempotent` over
@@ -7063,7 +7132,7 @@ mod tests {
         ferrosa_schema::Schema::new(config).unwrap()
     }
 
-    fn test_engine(dir: &std::path::Path) -> Arc<StorageEngine> {
+    pub(crate) fn test_engine(dir: &std::path::Path) -> Arc<StorageEngine> {
         test_engine_with_strategy(dir, Default::default())
     }
 

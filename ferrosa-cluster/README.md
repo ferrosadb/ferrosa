@@ -941,7 +941,16 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   Promote → DrainQueue). ReplaySchema re-sends local user schema to the
   current leader in bounded rounds (`replay_schema::after_round`): a forward
   that fails during an election is retried, and the outage is logged once
-  when it starts and once when it recovers or gives up (FMEA CL-46).
+  when it starts and once when it recovers or gives up (FMEA CL-46). It sends
+  keyspaces and tables only. `replay_objects` then repairs user types, secondary
+  indexes and functions the Raft group lacks (FMEA CL-107): it compares this
+  node's schema with the applied Raft state (`raft::replicated_schema`), asks
+  EVERY member whether it recorded a DROP of the object or its keyspace or table
+  (`raft::drop_record`, behind `CAP_SCHEMA_DROP_RECORD`), and proposes only what
+  nobody dropped. A member that is down or on an older build cannot answer, so
+  the repair waits: in a rolling upgrade it happens after the last node is
+  upgraded. Aggregates leave no drop record, so a missing one is named in the
+  log and never proposed.
 - `controller/peer_events.rs` — inbound handshakes prefer the peer's advertised
   internode endpoint when creating reverse pools and tracking invite targets;
   the observed IP plus local port is only a compatibility fallback. This keeps

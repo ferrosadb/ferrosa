@@ -187,6 +187,12 @@ pub enum Message {
     /// Reply to [`Message::RaftRepairSnapshotRequest`]: the snapshot, or a
     /// named refusal.
     RaftRepairSnapshotResponse(Bytes),
+    /// Asks a member whether it recorded a DROP of the named schema objects.
+    /// Sent only to a peer advertising
+    /// [`crate::handshake::CAP_SCHEMA_DROP_RECORD`].
+    SchemaDropRecordRequest(Bytes),
+    /// Reply to [`Message::SchemaDropRecordRequest`].
+    SchemaDropRecordResponse(Bytes),
 
     // Data — opaque payloads
     MutationForward(Bytes),
@@ -431,6 +437,8 @@ impl Message {
             Self::RaftInstallSnapshot(_) => MsgType::RaftInstallSnapshot,
             Self::RaftRepairSnapshotRequest(_) => MsgType::RaftRepairSnapshotRequest,
             Self::RaftRepairSnapshotResponse(_) => MsgType::RaftRepairSnapshotResponse,
+            Self::SchemaDropRecordRequest(_) => MsgType::SchemaDropRecordRequest,
+            Self::SchemaDropRecordResponse(_) => MsgType::SchemaDropRecordResponse,
             Self::MutationGroup(_) => MsgType::MutationGroup,
             Self::MutationForward(_) => MsgType::MutationForward,
             Self::MutationAck(_) => MsgType::MutationAck,
@@ -649,6 +657,8 @@ impl Message {
             | Self::RaftInstallSnapshot(b)
             | Self::RaftRepairSnapshotRequest(b)
             | Self::RaftRepairSnapshotResponse(b)
+            | Self::SchemaDropRecordRequest(b)
+            | Self::SchemaDropRecordResponse(b)
             | Self::MutationForward(b)
             | Self::MutationAck(b)
             | Self::ReadRequest(b)
@@ -888,6 +898,12 @@ impl Message {
             }
             MsgType::RaftRepairSnapshotResponse => {
                 Self::RaftRepairSnapshotResponse(body.split_to(body.remaining()))
+            }
+            MsgType::SchemaDropRecordRequest => {
+                Self::SchemaDropRecordRequest(body.split_to(body.remaining()))
+            }
+            MsgType::SchemaDropRecordResponse => {
+                Self::SchemaDropRecordResponse(body.split_to(body.remaining()))
             }
             MsgType::MutationGroup => {
                 let Some(&count) = body.first() else {
@@ -1521,6 +1537,14 @@ mod tests {
             (
                 MsgType::RaftRepairSnapshotResponse,
                 Message::RaftRepairSnapshotResponse(Bytes::from_static(b"repair-snapshot")),
+            ),
+            (
+                MsgType::SchemaDropRecordRequest,
+                Message::SchemaDropRecordRequest(Bytes::from_static(b"drop-request")),
+            ),
+            (
+                MsgType::SchemaDropRecordResponse,
+                Message::SchemaDropRecordResponse(Bytes::from_static(b"drop-response")),
             ),
         ];
 

@@ -123,7 +123,8 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_FNF_READ
     | CAP_MUTATION_GROUP
     | CAP_RAFT_SCHEMA_CHAR_WIDTH
-    | CAP_CLUSTERING_ORDER_V2;
+    | CAP_CLUSTERING_ORDER_V2
+    | CAP_SCHEMA_DROP_RECORD;
 
 /// Can apply bounded groups and return one status byte per mutation.
 pub const CAP_MUTATION_GROUP: u32 = 1 << 14;
@@ -154,6 +155,12 @@ pub const CAP_RAFT_SCHEMA_CHAR_WIDTH: u32 = 1 << 15;
 /// An unknown requester is treated as lacking it. Appended after
 /// [`CAP_RAFT_SCHEMA_CHAR_WIDTH`]; never renumber.
 pub const CAP_CLUSTERING_ORDER_V2: u32 = 1 << 16;
+
+/// The node serves `MsgType::SchemaDropRecordRequest`: whether it recorded a
+/// DROP of a type, index or function (`ferrosa_cluster::raft::drop_record`). A
+/// peer without the bit is never asked, and the asker treats it as unable to
+/// say, never as "no". Appended; never renumber.
+pub const CAP_SCHEMA_DROP_RECORD: u32 = 1 << 17;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
