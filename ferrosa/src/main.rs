@@ -2414,6 +2414,111 @@ fn register_user_tables_with_storage(
     Ok(())
 }
 
+/// Make the storage engine's indexes and the schema registry's agree after a
+/// restart.
+///
+/// Two records name the indexes. `system_schema.indexes` rows are what the
+/// engine rebuilds from, and `schema.json` carries the registry's own list,
+/// which is what the planner selects from. Reading only the rows left a node
+/// whose rows were missing with a planner that used every index and an engine
+/// that had none, and nothing in the log (t_2c7c851e). So: rebuild from the
+/// rows, add them to the registry, remove what a DROP tombstoned, then build
+/// whatever the registry still lists and the engine lacks.
+///
+/// Nothing here stops the boot. An index that cannot be rebuilt is an ERROR
+/// line; scalar lookups fall back to scans, and a full-text or vector search is
+/// refused and starts another build.
+fn restore_indexes_after_restart(
+    storage: &Arc<ferrosa_storage::StorageEngine>,
+    schema: &ferrosa_schema::Schema,
+) {
+    // The storage schema has no partition-key column names, so they come from
+    // the CQL schema — without them an index on a partition-key column (the
+    // tenant index of a `((tenant_id, session_id), ..)` table) is dropped here
+    // while the planner keeps selecting it (t_50c8bc7d).
+    let partition_keys: ferrosa_storage::engine::PartitionKeyColumns = schema
+        .snapshot()
+        .tables
+        .values()
+        .map(|table| {
+            (
+                ferrosa_storage::TableId::new(&table.keyspace, &table.name),
+                table.partition_key.clone(),
+            )
+        })
+        .collect();
+    match storage.reload_indexes_from_system_schema(&partition_keys) {
+        // A non-zero `skipped` (dangling registrations) is already warned
+        // about — with a count — inside the reload, and surfaces in the
+        // `ferrosa_storage_index_reload_skipped_rows_total` metric. Each
+        // `failed` one is an ERROR line there.
+        Ok(outcome) => tracing::info!(
+            count = outcome.restored,
+            skipped = outcome.skipped,
+            failed = outcome.failed,
+            "re-registered persisted secondary indexes after restart"
+        ),
+        Err(e) => tracing::error!(%e, "failed to reload secondary indexes from system_schema"),
+    }
+
+    // The registry too: the router resolves an `fts_match` column to its index
+    // there, and a `schema.json` written before the index existed lacks it.
+    let loader = ferrosa_cluster::system_table_loader::SystemTableLoader::new(Arc::clone(storage));
+    match loader.replay_indexes_into_schema(schema) {
+        Ok(count) => tracing::info!(
+            count,
+            "replayed persisted indexes into schema registry after restart"
+        ),
+        Err(e) => {
+            tracing::error!(%e, "failed to replay indexes into schema registry from system_schema")
+        }
+    }
+
+    // A `schema.json` older than a DROP INDEX still lists the index.
+    let listed = |keyspace: &str, table: &str, index: &str| {
+        schema.snapshot().indexes.contains_key(&(
+            keyspace.to_string(),
+            table.to_string(),
+            index.to_string(),
+        ))
+    };
+    match storage.read_dropped_indexes() {
+        Ok(dropped) => {
+            for (keyspace, table, index) in dropped {
+                if !listed(&keyspace, &table, &index) {
+                    continue;
+                }
+                match schema.drop_index_internal(&keyspace, &table, &index) {
+                    Ok(()) => tracing::warn!(%keyspace, %table, %index,
+                        "the saved schema listed an index that was dropped; removed it"),
+                    Err(e) => tracing::error!(%keyspace, %table, %index, %e,
+                        "the saved schema lists a dropped index and it could not be removed"),
+                }
+            }
+        }
+        Err(e) => tracing::error!(%e, "failed to read dropped indexes from system_schema"),
+    }
+
+    let snapshot = schema.snapshot();
+    let repaired = storage.restore_indexes_listed_by_schema(
+        snapshot
+            .indexes
+            .values()
+            .filter(|index| !ferrosa_schema::is_system_keyspace(&index.keyspace)),
+        &partition_keys,
+    );
+    if repaired != ferrosa_storage::IndexReloadOutcome::default() {
+        tracing::error!(
+            listed = snapshot.indexes.len(),
+            rebuilt = repaired.restored,
+            declined = repaired.skipped,
+            failed = repaired.failed,
+            "system_schema.indexes did not hold every index the schema lists; the engine was \
+             brought back in line from the schema"
+        );
+    }
+}
+
 /// Report a table-less local schema snapshot, and what the other durable source
 /// holds, without pretending the tables can be rebuilt.
 ///
@@ -3245,64 +3350,13 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
         }
     }
 
-    // 4b'. Re-register secondary indexes from the persisted
-    // `system_schema.indexes` table. `load_local_schema` (schema.json) restores
-    // table schemas with no indexes, so without this every secondary index is
-    // silently dropped on restart. This runs after system tables (step 3) and
-    // user tables (above) are registered so `add_index` can resolve targets.
-    // The storage schema has no partition-key column names, so they come from
-    // the CQL schema — without them an index on a partition-key column (the
-    // tenant index of a `((tenant_id, session_id), ..)` table) is dropped here
-    // while the planner keeps selecting it (t_50c8bc7d).
-    let partition_keys: ferrosa_storage::engine::PartitionKeyColumns = schema
-        .snapshot()
-        .tables
-        .values()
-        .map(|table| {
-            (
-                ferrosa_storage::TableId::new(&table.keyspace, &table.name),
-                table.partition_key.clone(),
-            )
-        })
-        .collect();
-    match storage.reload_indexes_from_system_schema(&partition_keys) {
-        // A non-zero `skipped` (dangling registrations) is already warned
-        // about — with a count — inside the reload, and surfaces in the
-        // `ferrosa_storage_index_reload_skipped_rows_total` metric.
-        Ok(outcome) if outcome.restored > 0 => {
-            tracing::info!(
-                count = outcome.restored,
-                skipped = outcome.skipped,
-                "re-registered persisted secondary indexes after restart"
-            )
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!(%e, "failed to reload secondary indexes from system_schema"),
-    }
-
-    // 4b'½. Replay persisted indexes into the SCHEMA REGISTRY too (the reload
-    // above only repopulates the storage engine). schema.json carries no
-    // indexes, so the CQL router's `resolve_fulltext_index_name` — which reads
-    // SchemaSnapshot.indexes — would fall back to the bare column name after a
-    // restart, silently breaking full-text search even though the FTI sidecars
-    // are intact on disk. This restores the index set the router resolves
-    // against.
-    {
-        let loader =
-            ferrosa_cluster::system_table_loader::SystemTableLoader::new(Arc::clone(&storage));
-        match loader.replay_indexes_into_schema(&schema) {
-            Ok(count) if count > 0 => {
-                tracing::info!(
-                    count,
-                    "replayed persisted indexes into schema registry after restart"
-                )
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(%e, "failed to replay indexes into schema registry from system_schema")
-            }
-        }
-    }
+    // 4b'. Bring the storage engine's indexes back, from both records of them.
+    // Runs after the system tables (step 3) and user tables (above) are
+    // registered, and long before CQL listens: a query must never meet a
+    // schema that lists an index the engine does not have.
+    restore_indexes_after_restart(&storage, &schema);
+    // An index that is still missing when a search needs it is built then.
+    storage.build_missing_indexes_from(Arc::clone(&schema));
 
     // 4b''. Reconstruct user-defined types from the persisted
     // `system_schema.types` table. `schema.json` does not carry UDTs, so without
@@ -7430,6 +7484,144 @@ mod tests {
             "the table-less-snapshot report must name the user tables present in \
              storage-schema.json; got {on_disk:?}"
         );
+    }
+
+    /// `ks.notes (id text PRIMARY KEY, body text)`.
+    fn notes_table() -> ferrosa_schema::TableMetadata {
+        use ferrosa_schema::{ClusteringOrder, ColumnKind, ColumnMetadata};
+        let column = |name: &str, kind| ColumnMetadata {
+            name: name.into(),
+            kind,
+            position: 0,
+            column_type: "text".into(),
+            clustering_order: ClusteringOrder::None,
+            mask: None,
+            char_width: None,
+        };
+        ferrosa_schema::TableMetadata {
+            keyspace: "ks".into(),
+            name: "notes".into(),
+            id: uuid::Uuid::new_v4(),
+            columns: [
+                ("id".to_string(), column("id", ColumnKind::PartitionKey)),
+                ("body".to_string(), column("body", ColumnKind::Regular)),
+            ]
+            .into_iter()
+            .collect(),
+            partition_key: vec!["id".into()],
+            clustering_key: vec![],
+            params: Default::default(),
+            flags: Default::default(),
+            extensions: Default::default(),
+            is_system: false,
+        }
+    }
+
+    /// A restart where `schema.json` lists the indexes and
+    /// `system_schema.indexes` holds none of them: the state a package upgrade
+    /// left behind, in which a full-text search answered "no matches"
+    /// (t_2c7c851e). The engine must have the index before CQL listens, find
+    /// rows written before the restart, and not revive a dropped index.
+    #[test]
+    fn a_restart_rebuilds_indexes_only_the_saved_schema_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let table_id = ferrosa_storage::TableId::new("ks", "notes");
+        let mut saved = ferrosa_schema::SchemaSnapshot::new();
+        saved.keyspaces.insert(
+            "ks".into(),
+            ferrosa_schema::KeyspaceMetadata {
+                name: "ks".into(),
+                replication: ferrosa_schema::ReplicationParams {
+                    strategy: "SimpleStrategy".into(),
+                    options: [("replication_factor".into(), "1".into())]
+                        .into_iter()
+                        .collect(),
+                },
+                durable_writes: true,
+            },
+        );
+        saved
+            .tables
+            .insert(("ks".into(), "notes".into()), notes_table());
+        for name in ["notes_body", "notes_old"] {
+            saved.indexes.insert(
+                ("ks".into(), "notes".into(), name.into()),
+                ferrosa_schema::IndexMetadata {
+                    keyspace: "ks".into(),
+                    table: "notes".into(),
+                    name: name.into(),
+                    index_type: ferrosa_schema::system::persistence::index_type_from_kind(
+                        "fulltext",
+                    )
+                    .unwrap(),
+                    target_columns: vec!["body".into()],
+                    filter_predicate: None,
+                    options: Default::default(),
+                },
+            );
+        }
+        let boot = || {
+            let storage = Arc::new(
+                ferrosa_storage::StorageEngine::new(
+                    ferrosa_storage::StorageEngineConfig::test_config(dir.path()),
+                    None,
+                )
+                .unwrap(),
+            );
+            let schema = ferrosa_schema::Schema::new(test_schema_config()).unwrap();
+            schema.apply_snapshot(saved.clone()).unwrap();
+            storage.register_system_tables().unwrap();
+            register_user_tables_with_storage(&storage, &schema).unwrap();
+            (storage, schema)
+        };
+
+        {
+            let (storage, _schema) = boot();
+            let key = ferrosa_common::DecoratedKey::new(ferrosa_common::PartitionKey::new(
+                b"n1".to_vec(),
+            ));
+            let row = ferrosa_sstable::types::Row {
+                clustering: vec![],
+                cells: vec![(
+                    0,
+                    ferrosa_common::cell::CellValue::live(b"remember the milk".to_vec(), 1_000),
+                )],
+                deletion: ferrosa_sstable::types::DeletionTime::LIVE,
+                primary_key_liveness: ferrosa_sstable::types::LivenessInfo::NONE,
+            };
+            storage
+                .write(&table_id, &key, Arc::new(row), 1_000)
+                .unwrap();
+            storage.flush(&table_id).unwrap();
+            storage
+                .write_index_tombstone("ks", "notes", "notes_old")
+                .unwrap();
+            storage
+                .flush(&ferrosa_storage::TableId::new("system_schema", "indexes"))
+                .unwrap();
+        }
+
+        let (storage, schema) = boot();
+        assert!(
+            storage
+                .fulltext_search(&table_id, "notes_body", "milk", None)
+                .is_err(),
+            "fixture: this engine does not have the index before the repair"
+        );
+        restore_indexes_after_restart(&storage, &schema);
+
+        let hits = storage
+            .fulltext_search(&table_id, "notes_body", "milk", None)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(!storage.has_index(&table_id, "notes_old"));
+        let snapshot = schema.snapshot();
+        let listed: Vec<&str> = snapshot
+            .indexes
+            .values()
+            .map(|index| index.name.as_str())
+            .collect();
+        assert_eq!(listed, ["notes_body"], "a dropped index stays dropped");
     }
 
     fn test_schema_config() -> ferrosa_schema::SchemaConfig {

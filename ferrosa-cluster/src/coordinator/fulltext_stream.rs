@@ -234,9 +234,11 @@ pub async fn handle_fulltext_stream_request_with_cancel<S, K>(
         ))),
     };
 
+    let mut refusal = None;
     let truncated = match walk_result {
         Ok(()) => false,
         Err(e) => {
+            refusal = e.is_backpressure().then(|| e.to_string());
             tracing::warn!(
                 request_id = req.request_id,
                 keyspace = req.keyspace,
@@ -261,8 +263,7 @@ pub async fn handle_fulltext_stream_request_with_cancel<S, K>(
         total_chunks: if truncated { 0 } else { chunk_seq },
         truncated,
     };
-    let bytes = bincode::serialize(&done)
-        .expect("FulltextSearchStreamDonePayload serialization is infallible");
+    let bytes = encode_done(&done, refusal.as_deref());
     // The last frame: a failure is already logged and nothing remains to release.
     send_bounded(
         sink,
@@ -404,16 +405,60 @@ pub enum FulltextConsumeOutcome {
     EarlyStop,
 }
 
+/// A `Done` frame, followed by the reason when the walk was refused as
+/// retryable (this replica is building the index it lacks).
+///
+/// The reason trails the payload instead of being a field of it so that mixed
+/// versions interoperate: a build without it ignores trailing bytes and sees
+/// `truncated`, and a frame from such a build has none.
+fn encode_done(done: &FulltextSearchStreamDonePayload, refusal: Option<&str>) -> Vec<u8> {
+    let mut bytes = bincode::serialize(done)
+        .expect("FulltextSearchStreamDonePayload serialization is infallible");
+    if let Some(reason) = refusal {
+        bytes.extend_from_slice(reason.as_bytes());
+    }
+    bytes
+}
+
+/// The inverse of [`encode_done`].
+fn decode_done_frame(
+    bytes: &[u8],
+) -> bincode::Result<(FulltextSearchStreamDonePayload, Option<String>)> {
+    let done: FulltextSearchStreamDonePayload = bincode::deserialize(bytes)?;
+    let length = bincode::serialized_size(&done)? as usize;
+    let refusal = bytes
+        .get(length..)
+        .filter(|rest| done.truncated && !rest.is_empty())
+        .map(|rest| String::from_utf8_lossy(rest).into_owned());
+    Ok((done, refusal))
+}
+
 /// All the ways consuming one replica's fulltext stream can fail. Any of
 /// these fails the WHOLE search — a missing replica's keys would silently
 /// drop matching rows from the result (fail loud, never fake).
 #[derive(Debug)]
 pub enum FulltextConsumeError {
-    IdleTimeout { request_id: u32 },
-    Decode { request_id: u32, message: String },
-    UnexpectedFrame { request_id: u32 },
-    ChannelClosedBeforeDone { request_id: u32 },
-    TruncatedReplica { request_id: u32 },
+    IdleTimeout {
+        request_id: u32,
+    },
+    Decode {
+        request_id: u32,
+        message: String,
+    },
+    UnexpectedFrame {
+        request_id: u32,
+    },
+    ChannelClosedBeforeDone {
+        request_id: u32,
+    },
+    TruncatedReplica {
+        request_id: u32,
+    },
+    /// The replica could not serve yet and says so; retrying helps.
+    Refused {
+        request_id: u32,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for FulltextConsumeError {
@@ -437,6 +482,9 @@ impl std::fmt::Display for FulltextConsumeError {
                 f,
                 "fulltext stream {request_id}: replica reported truncated walk"
             ),
+            Self::Refused { request_id, reason } => {
+                write!(f, "fulltext stream {request_id}: replica refused: {reason}")
+            }
         }
     }
 }
@@ -465,11 +513,14 @@ pub async fn consume_fulltext_key_stream(
             }
             Ok(Some(Message::FulltextSearchStreamHeartbeat(_))) => continue,
             Ok(Some(Message::FulltextSearchStreamDone(bytes))) => {
-                let done: FulltextSearchStreamDonePayload =
-                    bincode::deserialize(&bytes).map_err(|e| FulltextConsumeError::Decode {
+                let (done, refusal) =
+                    decode_done_frame(&bytes).map_err(|e| FulltextConsumeError::Decode {
                         request_id,
                         message: format!("done: {e}"),
                     })?;
+                if let Some(reason) = refusal {
+                    return Err(FulltextConsumeError::Refused { request_id, reason });
+                }
                 if done.truncated {
                     return Err(FulltextConsumeError::TruncatedReplica { request_id });
                 }
@@ -519,6 +570,8 @@ enum ReplicaEvent {
     Keys(Vec<Vec<u8>>),
     ReplicaDone,
     ReplicaFailed(String),
+    /// The replica cannot serve yet (it is building the index).
+    ReplicaRefused(String),
 }
 
 impl crate::ClusterCoordinator {
@@ -598,8 +651,12 @@ impl crate::ClusterCoordinator {
                             let _ = feeder_tx.blocking_send(ReplicaEvent::ReplicaDone);
                         }
                         Err(e) => {
-                            let _ = feeder_tx
-                                .blocking_send(ReplicaEvent::ReplicaFailed(format!("local: {e}")));
+                            let reason = format!("local: {e}");
+                            let _ = feeder_tx.blocking_send(if e.is_backpressure() {
+                                ReplicaEvent::ReplicaRefused(reason)
+                            } else {
+                                ReplicaEvent::ReplicaFailed(reason)
+                            });
                         }
                     }
                 });
@@ -686,9 +743,13 @@ impl crate::ClusterCoordinator {
                     }
                     Err(e) => {
                         fire_fulltext_stream_cancel(&peers, host_id, request_id).await;
-                        let _ = merge_tx
-                            .send(ReplicaEvent::ReplicaFailed(e.to_string()))
-                            .await;
+                        let reason = format!("{host_id}: {e}");
+                        let event = if matches!(e, FulltextConsumeError::Refused { .. }) {
+                            ReplicaEvent::ReplicaRefused(reason)
+                        } else {
+                            ReplicaEvent::ReplicaFailed(reason)
+                        };
+                        let _ = merge_tx.send(event).await;
                     }
                 }
             });
@@ -718,6 +779,14 @@ impl crate::ClusterCoordinator {
                         if pending == 0 {
                             return; // clean end: out_tx drops, stream closes
                         }
+                    }
+                    ReplicaEvent::ReplicaRefused(reason) => {
+                        let _ = out_tx
+                            .send(Err(crate::error::ClusterError::Overloaded(format!(
+                                "streaming fulltext refused, retry: {reason}"
+                            ))))
+                            .await;
+                        return;
                     }
                     ReplicaEvent::ReplicaFailed(reason) => {
                         let _ = out_tx
@@ -1177,6 +1246,50 @@ mod tests {
             err,
             FulltextConsumeError::TruncatedReplica { request_id: 3 }
         ));
+    }
+
+    /// A replica building the index it lacks ends its stream with the reason,
+    /// and builds on either side of that addition still understand each other.
+    #[tokio::test]
+    async fn a_refused_walk_carries_its_reason_across_versions() {
+        struct Building;
+        impl FulltextKeySource for Building {
+            fn search_each(
+                &self,
+                table_id: &TableId,
+                _index_name: &str,
+                _query: &str,
+                _on_hit: &mut dyn FnMut(Vec<u8>) -> ControlFlow<()>,
+            ) -> ferrosa_common::Result<()> {
+                Err(ferrosa_common::ErrorKind::Overloaded {
+                    reason: "index 'idx_body' is being built".into(),
+                    table: table_id.to_string(),
+                }
+                .into())
+            }
+        }
+        let sink = VecSink::new();
+        handle_fulltext_stream_request_with_cancel(
+            req(4),
+            Arc::new(Building),
+            &sink,
+            8,
+            CancellationToken::new(),
+        )
+        .await;
+        let frame = sink.frames().remove(0);
+        // What a build without the reason reads from the new frame.
+        assert!(decode_done(&frame).truncated);
+
+        let (route_tx, route_rx) = tokio::sync::mpsc::channel(4);
+        let (fwd_tx, _fwd_rx) = tokio::sync::mpsc::channel(4);
+        route_tx.send(frame).await.unwrap();
+        match consume_fulltext_key_stream(route_rx, 4, &fwd_tx).await {
+            Err(FulltextConsumeError::Refused { reason, .. }) => {
+                assert!(reason.contains("idx_body"), "{reason}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     /// Route closing before Done (gap-close, producer death, buffer
