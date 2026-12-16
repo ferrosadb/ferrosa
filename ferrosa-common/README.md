@@ -353,6 +353,8 @@ the clock contract.
 
 `reconcile_cmp` supplies the timestamp-first cell ordering used by memtable and read/compaction/repair merges. At equal timestamps a deletion wins, then the existing full-cell ordering resolves same-kind ties. The comparison borrows payloads and adds no stored fields; it does not make a later operation win every equal timestamp.
 
+`ColumnKind::compare_values` orders two encoded values of one CQL type for a predicate on a regular column: unlike the clustering comparator it treats `decimal` `1.5` and `1.50` as equal.
+
 Deferred readers can supply borrowed payload views to the canonical cell comparator. Resident and deferred comparisons use the same timestamp, tombstone and full-cell tie order without constructing owned values.
 
 ### Admission lookup and Criterion checks

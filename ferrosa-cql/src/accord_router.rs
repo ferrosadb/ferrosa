@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use bytes::BytesMut;
 
 use crate::ast::*;
+use crate::lwt_condition::{LwtCheck, ResolvedCondition};
 use crate::result;
 use crate::types::{CqlType, CqlValue};
 use ferrosa_cluster::consistency::ConsistencyLevel;
@@ -197,7 +198,7 @@ pub fn eval_insert_if_not_exists(
 
 /// Evaluate IF conditions on an UPDATE or DELETE.
 ///
-/// Each `IfCondition` is checked against the current row values. All
+/// Each [`ResolvedCondition`] is checked against the current row values. All
 /// conditions must be satisfied for the mutation to be applied.
 ///
 /// If `if_exists` is true and the row is `None`, returns `applied=false`.
@@ -209,7 +210,7 @@ pub fn eval_insert_if_not_exists(
 /// Returns `applied=true` if all conditions match, `applied=false` with
 /// current values otherwise.
 pub fn eval_if_conditions(
-    conditions: &[IfCondition],
+    conditions: &[ResolvedCondition],
     if_exists: bool,
     existing_row: Option<HashMap<String, Option<CqlValue>>>,
 ) -> LwtResult {
@@ -238,38 +239,16 @@ pub fn eval_if_conditions(
 /// `existing` is `None` when the row does not exist: then only an
 /// unconditional statement (no conditions, no IF EXISTS) applies.
 pub fn if_conditions_hold<'r>(
-    conditions: &[IfCondition],
+    conditions: &[ResolvedCondition],
     if_exists: bool,
     existing: Option<impl Fn(&str) -> Option<&'r CqlValue>>,
 ) -> bool {
     let Some(lookup) = existing else {
         return !if_exists && conditions.is_empty();
     };
-    conditions.iter().all(|cond| {
-        let current = lookup(&cond.column);
-        let expected = term_to_cql_value_simple(&cond.value);
-        let ord = || cmp_values(current, expected.as_ref());
-        match cond.operator {
-            IfOperator::Eq => values_eq(current, expected.as_ref()),
-            IfOperator::NotEq => !values_eq(current, expected.as_ref()),
-            IfOperator::Lt => ord() == Some(std::cmp::Ordering::Less),
-            IfOperator::Gt => ord() == Some(std::cmp::Ordering::Greater),
-            IfOperator::LtEq => matches!(
-                ord(),
-                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-            ),
-            IfOperator::GtEq => matches!(
-                ord(),
-                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-            ),
-            IfOperator::In => match &cond.value {
-                Term::InList(items) => items
-                    .iter()
-                    .any(|item| values_eq(current, term_to_cql_value_simple(item).as_ref())),
-                _ => false,
-            },
-        }
-    })
+    conditions
+        .iter()
+        .all(|cond| cond.holds(lookup(cond.column())))
 }
 
 // ---------------------------------------------------------------------------
@@ -313,20 +292,17 @@ pub fn classify_lwt(stmt: &Statement) -> Option<LwtPredicateKind> {
 /// `existing_row` is the row read at the Accord-agreed timestamp `t` (decoded to
 /// `column -> value`), or `None` if the row was absent at `t`. Reuses the
 /// canonical [`eval_insert_if_not_exists`] / [`eval_if_conditions`] evaluators —
-/// no divergent logic. Returns `None` if the statement is not an LWT.
-pub fn eval_lwt_for_statement(
-    stmt: &Statement,
+/// no divergent logic.
+pub fn eval_lwt_check(
+    check: &LwtCheck,
     existing_row: Option<HashMap<String, Option<CqlValue>>>,
-) -> Option<LwtResult> {
-    match stmt {
-        Statement::Insert(s) if s.if_not_exists => Some(eval_insert_if_not_exists(existing_row)),
-        Statement::Update(s) if s.if_exists || !s.if_conditions.is_empty() => Some(
-            eval_if_conditions(&s.if_conditions, s.if_exists, existing_row),
-        ),
-        Statement::Delete(s) if s.if_exists || !s.if_conditions.is_empty() => Some(
-            eval_if_conditions(&s.if_conditions, s.if_exists, existing_row),
-        ),
-        _ => None,
+) -> LwtResult {
+    match check {
+        LwtCheck::NotExists => eval_insert_if_not_exists(existing_row),
+        LwtCheck::Conditions {
+            if_exists,
+            conditions,
+        } => eval_if_conditions(conditions, *if_exists, existing_row),
     }
 }
 
@@ -386,35 +362,28 @@ pub struct BatchCasResult {
 
 /// Evaluate a batch of statements with CAS conditions.
 ///
-/// All conditions across all statements must be satisfied for the batch to
-/// be applied atomically. If any condition fails, none of the mutations
-/// are applied and per-row results are returned.
+/// `checks` holds each statement's [`LwtCheck`], `None` for a statement without
+/// conditions. All conditions across all statements must be satisfied for the
+/// batch to be applied atomically. If any condition fails, none of the
+/// mutations are applied and per-row results are returned.
 pub fn eval_batch_cas(
-    statements: &[Statement],
-    row_states: &[Option<HashMap<String, Option<CqlValue>>>],
+    checks: &[Option<LwtCheck>],
+    row_states: Vec<Option<HashMap<String, Option<CqlValue>>>>,
 ) -> (bool, Vec<BatchCasResult>) {
     assert_eq!(
-        statements.len(),
+        checks.len(),
         row_states.len(),
         "statement count must match row state count"
     );
 
-    let mut results = Vec::with_capacity(statements.len());
+    let mut results = Vec::with_capacity(checks.len());
     let mut all_applied = true;
 
-    for (stmt, existing_row) in statements.iter().zip(row_states.iter()) {
-        let lwt = match stmt {
-            Statement::Insert(s) if s.if_not_exists => {
-                eval_insert_if_not_exists(existing_row.clone())
-            }
-            Statement::Update(s) if !s.if_conditions.is_empty() || s.if_exists => {
-                eval_if_conditions(&s.if_conditions, s.if_exists, existing_row.clone())
-            }
-            Statement::Delete(s) if !s.if_conditions.is_empty() || s.if_exists => {
-                eval_if_conditions(&s.if_conditions, s.if_exists, existing_row.clone())
-            }
+    for (check, existing_row) in checks.iter().zip(row_states) {
+        let lwt = match check {
+            Some(check) => eval_lwt_check(check, existing_row),
             // Statements without conditions are always "applied" individually.
-            _ => LwtResult {
+            None => LwtResult {
                 applied: true,
                 current_values: HashMap::new(),
             },
@@ -471,144 +440,6 @@ pub fn encode_batch_cas_result(
     }
 
     result::encode_rows(&col_names, &col_types, keyspace, table, &rows)
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Simple term-to-CqlValue conversion for condition evaluation.
-///
-/// This handles the common literal cases needed for IF condition comparison.
-/// For full type-aware conversion, the bridge module is used instead.
-fn term_to_cql_value_simple(term: &Term) -> Option<CqlValue> {
-    match term {
-        Term::StringLiteral(s) => Some(CqlValue::Text(s.clone().into())),
-        // Keep the full value: `values_eq`/`cmp_values` compare integers by value
-        // across widths, so the variant chosen here does not matter, the bits do.
-        Term::IntegerLiteral(n) => Some(CqlValue::Bigint(*n)),
-        Term::FloatLiteral(f) => Some(CqlValue::Double(f.to_bits())),
-        Term::BoolLiteral(b) => Some(CqlValue::Boolean(*b)),
-        Term::UuidLiteral(u) => Some(CqlValue::Uuid(*u)),
-        Term::Null => None,
-        _ => None,
-    }
-}
-
-/// The integer value of a `CqlValue`, if it is one of the integer types.
-///
-/// CQL's integer family is spread across several `CqlValue` variants, and the
-/// width a literal lands in is an artefact of the parser, not of the column.
-/// Comparisons must therefore be made on the VALUE, not on the variant:
-/// `Bigint(321)` and `Int(321)` denote the same number and must compare equal.
-///
-/// `BigInt` rather than `i128` because `Varint` is arbitrary-precision, so any
-/// fixed-width normalisation would be lossy at the extremes.
-fn as_integer(value: &CqlValue) -> Option<num_bigint::BigInt> {
-    match value {
-        CqlValue::Int(n) => Some(num_bigint::BigInt::from(*n)),
-        CqlValue::Bigint(n) => Some(num_bigint::BigInt::from(*n)),
-        CqlValue::Counter(n) => Some(num_bigint::BigInt::from(*n)),
-        CqlValue::Smallint(n) => Some(num_bigint::BigInt::from(*n)),
-        CqlValue::Tinyint(n) => Some(num_bigint::BigInt::from(*n)),
-        CqlValue::Varint(n) => Some(n.clone()),
-        CqlValue::Null
-        | CqlValue::Ascii(_)
-        | CqlValue::Blob(_)
-        | CqlValue::Boolean(_)
-        | CqlValue::Decimal { .. }
-        | CqlValue::Double(_)
-        | CqlValue::Float(_)
-        | CqlValue::Timestamp(_)
-        | CqlValue::Uuid(_)
-        | CqlValue::Text(_)
-        | CqlValue::Timeuuid(_)
-        | CqlValue::Inet(_)
-        | CqlValue::Date(_)
-        | CqlValue::Time(_)
-        | CqlValue::Duration { .. }
-        | CqlValue::List(_)
-        | CqlValue::Set(_)
-        | CqlValue::Map(_)
-        | CqlValue::Tuple(_)
-        | CqlValue::Vector(_)
-        | CqlValue::Jsonb(_)
-        | CqlValue::Udt(_) => None,
-    }
-}
-
-/// Equality for LWT `IF` conditions.
-///
-/// Integers compare by value across widths; everything else keeps the derived
-/// `PartialEq`. Without this, `term_to_cql_value_simple` narrowing every
-/// integer literal to `Int(i32)` meant `IF <bigint_col> = ?` could never be
-/// true, and — worse — `IF <bigint_col> != ?` was always true, so a guarded
-/// update fired exactly when its guard said it must not.
-fn values_eq(a: Option<&CqlValue>, b: Option<&CqlValue>) -> bool {
-    if let (Some(a), Some(b)) = (a, b) {
-        if let (Some(a), Some(b)) = (as_integer(a), as_integer(b)) {
-            return a == b;
-        }
-    }
-    a == b
-}
-
-/// Compare two optional CqlValues for ordering.
-///
-/// Returns None if the values are not comparable (different types or nulls).
-fn cmp_values(a: Option<&CqlValue>, b: Option<&CqlValue>) -> Option<std::cmp::Ordering> {
-    // Integers first, so widths are compared by value rather than by variant.
-    if let (Some(x), Some(y)) = (a, b) {
-        if let (Some(x), Some(y)) = (as_integer(x), as_integer(y)) {
-            return Some(x.cmp(&y));
-        }
-    }
-    match (a, b) {
-        (Some(CqlValue::Int(a)), Some(CqlValue::Int(b))) => Some(a.cmp(b)),
-        (Some(CqlValue::Bigint(a)), Some(CqlValue::Bigint(b))) => Some(a.cmp(b)),
-        (Some(CqlValue::Text(a)), Some(CqlValue::Text(b))) => Some(a.cmp(b)),
-        (Some(CqlValue::Double(a_bits)), Some(CqlValue::Double(b_bits))) => {
-            let a_f = f64::from_bits(*a_bits);
-            let b_f = f64::from_bits(*b_bits);
-            a_f.partial_cmp(&b_f)
-        }
-        (Some(CqlValue::Float(a_bits)), Some(CqlValue::Float(b_bits))) => {
-            let a_f = f32::from_bits(*a_bits);
-            let b_f = f32::from_bits(*b_bits);
-            a_f.partial_cmp(&b_f)
-        }
-        // jsonb orders by the D18 total order; a mixed pair is not comparable.
-        (Some(CqlValue::Jsonb(a)), Some(CqlValue::Jsonb(b))) => Some(a.cmp(b)),
-        (None, _)
-        | (Some(CqlValue::Null), _)
-        | (Some(CqlValue::Ascii(_)), _)
-        | (Some(CqlValue::Bigint(_)), _)
-        | (Some(CqlValue::Blob(_)), _)
-        | (Some(CqlValue::Boolean(_)), _)
-        | (Some(CqlValue::Counter(_)), _)
-        | (Some(CqlValue::Decimal { .. }), _)
-        | (Some(CqlValue::Double(_)), _)
-        | (Some(CqlValue::Float(_)), _)
-        | (Some(CqlValue::Int(_)), _)
-        | (Some(CqlValue::Timestamp(_)), _)
-        | (Some(CqlValue::Uuid(_)), _)
-        | (Some(CqlValue::Text(_)), _)
-        | (Some(CqlValue::Varint(_)), _)
-        | (Some(CqlValue::Timeuuid(_)), _)
-        | (Some(CqlValue::Inet(_)), _)
-        | (Some(CqlValue::Date(_)), _)
-        | (Some(CqlValue::Time(_)), _)
-        | (Some(CqlValue::Smallint(_)), _)
-        | (Some(CqlValue::Tinyint(_)), _)
-        | (Some(CqlValue::Duration { .. }), _)
-        | (Some(CqlValue::List(_)), _)
-        | (Some(CqlValue::Set(_)), _)
-        | (Some(CqlValue::Map(_)), _)
-        | (Some(CqlValue::Tuple(_)), _)
-        | (Some(CqlValue::Vector(_)), _)
-        | (Some(CqlValue::Udt(_)), _)
-        | (Some(CqlValue::Jsonb(_)), _) => None,
-    }
 }
 
 // ===========================================================================
@@ -733,6 +564,58 @@ mod tests {
         );
     }
     use super::*;
+    use crate::lwt_condition::{resolve_conditions, ConditionColumn};
+
+    fn int() -> ConditionColumn {
+        ConditionColumn {
+            cql_type: CqlType::Int,
+            multicell: false,
+        }
+    }
+
+    /// Conditions typed from the values a hand-built row holds (`int` where it
+    /// holds none). Typing from a real table is covered by
+    /// `router::tests::lwt_condition_types`.
+    fn typed_by_row(
+        conditions: &[IfCondition],
+        row: Option<&HashMap<String, Option<CqlValue>>>,
+    ) -> Vec<ResolvedCondition> {
+        let column = |name: &str| {
+            let cql_type = match row.and_then(|r| r.get(name)).and_then(Option::as_ref) {
+                None | Some(CqlValue::Int(_)) => CqlType::Int,
+                Some(CqlValue::Bigint(_)) => CqlType::Bigint,
+                Some(CqlValue::Smallint(_)) => CqlType::Smallint,
+                Some(CqlValue::Tinyint(_)) => CqlType::Tinyint,
+                Some(CqlValue::Counter(_)) => CqlType::Counter,
+                Some(CqlValue::Varint(_)) => CqlType::Varint,
+                Some(CqlValue::Text(_)) => CqlType::Varchar,
+                Some(other) => panic!("add the type of {other:?}"),
+            };
+            Ok(ConditionColumn {
+                cql_type,
+                multicell: false,
+            })
+        };
+        resolve_conditions(conditions, column).expect("conditions convert")
+    }
+
+    fn eval_typed_by_row(
+        conditions: &[IfCondition],
+        if_exists: bool,
+        row: Option<HashMap<String, Option<CqlValue>>>,
+    ) -> LwtResult {
+        let typed = typed_by_row(conditions, row.as_ref());
+        eval_if_conditions(&typed, if_exists, row)
+    }
+
+    /// Evaluate a statement on a table whose columns are all `int`.
+    fn eval_statement(
+        stmt: &Statement,
+        row: Option<HashMap<String, Option<CqlValue>>>,
+    ) -> Option<LwtResult> {
+        let check = LwtCheck::for_statement(stmt, |_| Ok(int())).expect("conditions convert")?;
+        Some(eval_lwt_check(&check, row))
+    }
 
     // -----------------------------------------------------------------------
     // A3.3: CQL Router to AccordCoordinator
@@ -1145,8 +1028,12 @@ mod tests {
         let mut saw = [false, false];
         for (conds, if_exists) in &cases {
             for present in [true, false] {
-                let want = eval_if_conditions(conds, *if_exists, present.then(|| owned.clone()));
-                let got = if_conditions_hold(conds, *if_exists, present.then_some(lookup));
+                let want = eval_typed_by_row(conds, *if_exists, present.then(|| owned.clone()));
+                let got = if_conditions_hold(
+                    &typed_by_row(conds, Some(&owned)),
+                    *if_exists,
+                    present.then_some(lookup),
+                );
                 assert_eq!(
                     got, want.applied,
                     "conds={conds:?} if_exists={if_exists} present={present}"
@@ -1169,7 +1056,7 @@ mod tests {
             value: Term::IntegerLiteral(10),
         }];
 
-        let result = eval_if_conditions(&conditions, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions, false, Some(row.clone()));
         assert!(
             result.applied,
             "UPDATE IF v=10 on row where v=10 must apply"
@@ -1182,7 +1069,7 @@ mod tests {
             value: Term::IntegerLiteral(99),
         }];
 
-        let result = eval_if_conditions(&conditions_mismatch, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions_mismatch, false, Some(row.clone()));
         assert!(
             !result.applied,
             "UPDATE IF v=99 on row where v=10 must not apply"
@@ -1194,7 +1081,7 @@ mod tests {
         );
 
         // Row doesn't exist + IF condition: applied=false.
-        let result = eval_if_conditions(&conditions, false, None);
+        let result = eval_typed_by_row(&conditions, false, None);
         assert!(
             !result.applied,
             "UPDATE IF v=10 on non-existent row must not apply"
@@ -1213,7 +1100,7 @@ mod tests {
             value: Term::StringLiteral("active".into()),
         }];
 
-        let result = eval_if_conditions(&conditions, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions, false, Some(row.clone()));
         assert!(
             result.applied,
             "DELETE IF status='active' on matching row must apply"
@@ -1225,7 +1112,7 @@ mod tests {
             value: Term::StringLiteral("inactive".into()),
         }];
 
-        let result = eval_if_conditions(&conditions_mismatch, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions_mismatch, false, Some(row.clone()));
         assert!(
             !result.applied,
             "DELETE IF status='inactive' on row where status='active' must not apply"
@@ -1237,14 +1124,14 @@ mod tests {
         );
 
         // IF EXISTS on non-existent row.
-        let result = eval_if_conditions(&[], true, None);
+        let result = eval_typed_by_row(&[], true, None);
         assert!(
             !result.applied,
             "DELETE IF EXISTS on non-existent row must not apply"
         );
 
         // IF EXISTS on existing row (no other conditions).
-        let result = eval_if_conditions(&[], true, Some(row.clone()));
+        let result = eval_typed_by_row(&[], true, Some(row.clone()));
         assert!(
             result.applied,
             "DELETE IF EXISTS on existing row must apply"
@@ -1258,7 +1145,7 @@ mod tests {
     #[test]
     fn batch_cas_all_or_nothing() {
         // All conditions pass: batch applied atomically.
-        let stmts = vec![
+        let stmts = [
             Statement::Insert(InsertStatement {
                 keyspace: Some("ks".into()),
                 table: "t".into(),
@@ -1292,6 +1179,12 @@ mod tests {
             }),
         ];
 
+        let int_column = |_: &str| Ok(int());
+        let checks: Vec<_> = stmts
+            .iter()
+            .map(|s| LwtCheck::for_statement(s, int_column).unwrap())
+            .collect();
+
         // Row 1 doesn't exist (INSERT IF NOT EXISTS passes).
         // Row 2 exists with v=50 (UPDATE IF v=50 passes).
         let mut row2 = HashMap::new();
@@ -1299,7 +1192,7 @@ mod tests {
         row2.insert("v".to_string(), Some(CqlValue::Int(50)));
 
         let row_states = vec![None, Some(row2)];
-        let (all_applied, results) = eval_batch_cas(&stmts, &row_states);
+        let (all_applied, results) = eval_batch_cas(&checks, row_states);
 
         assert!(
             all_applied,
@@ -1315,7 +1208,7 @@ mod tests {
         row2_wrong.insert("v".to_string(), Some(CqlValue::Int(999)));
 
         let row_states_fail = vec![None, Some(row2_wrong)];
-        let (all_applied, results) = eval_batch_cas(&stmts, &row_states_fail);
+        let (all_applied, results) = eval_batch_cas(&checks, row_states_fail);
 
         assert!(
             !all_applied,
@@ -1399,7 +1292,7 @@ mod tests {
             value: Term::IntegerLiteral(10),
         }];
 
-        let result = eval_if_conditions(&conditions, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions, false, Some(row.clone()));
         assert!(!result.applied, "IF v != 10 should fail when v=10");
 
         let conditions2 = vec![IfCondition {
@@ -1408,7 +1301,7 @@ mod tests {
             value: Term::IntegerLiteral(99),
         }];
 
-        let result = eval_if_conditions(&conditions2, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions2, false, Some(row.clone()));
         assert!(result.applied, "IF v != 99 should pass when v=10");
     }
 
@@ -1432,7 +1325,7 @@ mod tests {
             },
         ];
 
-        let result = eval_if_conditions(&conditions, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions, false, Some(row.clone()));
         assert!(result.applied, "both conditions match, should apply");
 
         // First condition matches, second does not.
@@ -1449,7 +1342,7 @@ mod tests {
             },
         ];
 
-        let result = eval_if_conditions(&conditions_partial, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions_partial, false, Some(row.clone()));
         assert!(!result.applied, "second condition fails, should not apply");
     }
 
@@ -1465,7 +1358,7 @@ mod tests {
             value: Term::Null,
         }];
 
-        let result = eval_if_conditions(&conditions, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions, false, Some(row.clone()));
         assert!(result.applied, "IF v=NULL should match when v is NULL");
 
         let conditions_non_null = vec![IfCondition {
@@ -1474,7 +1367,7 @@ mod tests {
             value: Term::IntegerLiteral(10),
         }];
 
-        let result = eval_if_conditions(&conditions_non_null, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions_non_null, false, Some(row.clone()));
         assert!(!result.applied, "IF v=10 should fail when v is NULL");
     }
 
@@ -1489,7 +1382,7 @@ mod tests {
             operator: IfOperator::Gt,
             value: Term::IntegerLiteral(40),
         }];
-        assert!(eval_if_conditions(&cond_gt, false, Some(row.clone())).applied);
+        assert!(eval_typed_by_row(&cond_gt, false, Some(row.clone())).applied);
 
         // v < 60: should pass
         let cond_lt = vec![IfCondition {
@@ -1497,7 +1390,7 @@ mod tests {
             operator: IfOperator::Lt,
             value: Term::IntegerLiteral(60),
         }];
-        assert!(eval_if_conditions(&cond_lt, false, Some(row.clone())).applied);
+        assert!(eval_typed_by_row(&cond_lt, false, Some(row.clone())).applied);
 
         // v >= 50: should pass
         let cond_ge = vec![IfCondition {
@@ -1505,7 +1398,7 @@ mod tests {
             operator: IfOperator::GtEq,
             value: Term::IntegerLiteral(50),
         }];
-        assert!(eval_if_conditions(&cond_ge, false, Some(row.clone())).applied);
+        assert!(eval_typed_by_row(&cond_ge, false, Some(row.clone())).applied);
 
         // v <= 50: should pass
         let cond_le = vec![IfCondition {
@@ -1513,7 +1406,7 @@ mod tests {
             operator: IfOperator::LtEq,
             value: Term::IntegerLiteral(50),
         }];
-        assert!(eval_if_conditions(&cond_le, false, Some(row.clone())).applied);
+        assert!(eval_typed_by_row(&cond_le, false, Some(row.clone())).applied);
 
         // v > 50: should fail
         let cond_gt_fail = vec![IfCondition {
@@ -1521,7 +1414,7 @@ mod tests {
             operator: IfOperator::Gt,
             value: Term::IntegerLiteral(50),
         }];
-        assert!(!eval_if_conditions(&cond_gt_fail, false, Some(row.clone())).applied);
+        assert!(!eval_typed_by_row(&cond_gt_fail, false, Some(row.clone())).applied);
     }
 
     #[test]
@@ -1539,7 +1432,7 @@ mod tests {
             ]),
         }];
 
-        assert!(eval_if_conditions(&cond_in, false, Some(row.clone())).applied);
+        assert!(eval_typed_by_row(&cond_in, false, Some(row.clone())).applied);
 
         let cond_in_miss = vec![IfCondition {
             column: "v".into(),
@@ -1547,7 +1440,7 @@ mod tests {
             value: Term::InList(vec![Term::IntegerLiteral(1), Term::IntegerLiteral(2)]),
         }];
 
-        assert!(!eval_if_conditions(&cond_in_miss, false, Some(row.clone())).applied);
+        assert!(!eval_typed_by_row(&cond_in_miss, false, Some(row.clone())).applied);
     }
 
     // -----------------------------------------------------------------------
@@ -1621,8 +1514,8 @@ mod tests {
         row.insert("id".to_string(), Some(CqlValue::Int(1)));
         row.insert("v".to_string(), Some(CqlValue::Int(50)));
 
-        let res = eval_lwt_for_statement(&update_if_v_eq(50), Some(row.clone()))
-            .expect("UPDATE IF is an LWT");
+        let res =
+            eval_statement(&update_if_v_eq(50), Some(row.clone())).expect("UPDATE IF is an LWT");
         assert!(res.applied, "matching IF v=50 must apply");
     }
 
@@ -1634,8 +1527,8 @@ mod tests {
         row.insert("id".to_string(), Some(CqlValue::Int(1)));
         row.insert("v".to_string(), Some(CqlValue::Int(999)));
 
-        let res = eval_lwt_for_statement(&update_if_v_eq(50), Some(row.clone()))
-            .expect("UPDATE IF is an LWT");
+        let res =
+            eval_statement(&update_if_v_eq(50), Some(row.clone())).expect("UPDATE IF is an LWT");
         assert!(!res.applied, "non-matching IF v=50 must NOT apply");
         assert_eq!(
             res.current_values.get("v"),
@@ -1648,8 +1541,8 @@ mod tests {
     //     present -> not applied (existence semantics, no generic predicate).
     #[test]
     fn eval_insert_if_not_exists_via_existence_path() {
-        let applied = eval_lwt_for_statement(&insert_if_not_exists(), None)
-            .expect("INSERT IF NOT EXISTS is an LWT");
+        let applied =
+            eval_statement(&insert_if_not_exists(), None).expect("INSERT IF NOT EXISTS is an LWT");
         assert!(
             applied.applied,
             "absent row -> INSERT IF NOT EXISTS applies"
@@ -1657,7 +1550,7 @@ mod tests {
 
         let mut row = HashMap::new();
         row.insert("id".to_string(), Some(CqlValue::Int(1)));
-        let not_applied = eval_lwt_for_statement(&insert_if_not_exists(), Some(row.clone()))
+        let not_applied = eval_statement(&insert_if_not_exists(), Some(row.clone()))
             .expect("INSERT IF NOT EXISTS is an LWT");
         assert!(
             !not_applied.applied,
@@ -1668,8 +1561,8 @@ mod tests {
     /// An integer literal must compare equal to the column's ACTUAL integer
     /// type, not to `Int` alone.
     ///
-    /// `term_to_cql_value_simple` narrowed every integer literal to
-    /// `CqlValue::Int(i32)`, while a `bigint` column reads back as
+    /// The conversion used before conditions were typed narrowed every integer
+    /// literal to `CqlValue::Int(i32)`, while a `bigint` column reads back as
     /// `CqlValue::Bigint(i64)`. `Eq` compared `Option<CqlValue>` directly, so
     /// `Bigint(321) == Int(321)` was FALSE — two variants of the same enum.
     /// Compare-and-set on any 64-bit column could therefore never apply.
@@ -1706,7 +1599,7 @@ mod tests {
                 value: Term::IntegerLiteral(literal),
             }];
 
-            let result = eval_if_conditions(&conditions, false, Some(row.clone()));
+            let result = eval_typed_by_row(&conditions, false, Some(row.clone()));
             assert!(
                 result.applied,
                 "IF v = {literal} must apply when the {label} column holds \
@@ -1715,8 +1608,8 @@ mod tests {
         }
     }
 
-    /// A literal wider than `i32` must keep its value. `term_to_cql_value_simple`
-    /// cast every integer literal with `as i32`, so `IF v = 1229782938247303441`
+    /// A literal wider than `i32` must keep its value. The conversion used before
+    /// conditions were typed cast every integer literal with `as i32`, so `IF v = 1229782938247303441`
     /// compared the column against a truncated number: a compare-and-set on a
     /// large bigint never applied (and `!=` applied against the equal value).
     /// Found by the cluster advisory-lock store (t_b2d244ba), whose conditions
@@ -1738,11 +1631,11 @@ mod tests {
                 }]
             };
             assert!(
-                eval_if_conditions(&cond(IfOperator::Eq), false, Some(row.clone())).applied,
+                eval_typed_by_row(&cond(IfOperator::Eq), false, Some(row.clone())).applied,
                 "IF v = {big} must apply when the bigint column holds {big}"
             );
             assert!(
-                !eval_if_conditions(&cond(IfOperator::NotEq), false, Some(row.clone())).applied,
+                !eval_typed_by_row(&cond(IfOperator::NotEq), false, Some(row.clone())).applied,
                 "IF v != {big} must not apply when the bigint column holds {big}"
             );
         }
@@ -1764,7 +1657,7 @@ mod tests {
             value: Term::IntegerLiteral(321),
         }];
 
-        let result = eval_if_conditions(&conditions, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions, false, Some(row.clone()));
         assert!(
             !result.applied,
             "IF v != 321 must NOT apply when the bigint column holds 321"
@@ -1785,7 +1678,7 @@ mod tests {
                 operator,
                 value: Term::IntegerLiteral(literal),
             }];
-            let result = eval_if_conditions(&conditions, false, Some(row.clone()));
+            let result = eval_typed_by_row(&conditions, false, Some(row.clone()));
             assert_eq!(result.applied, want, "{why}");
         };
 
@@ -1823,7 +1716,7 @@ mod tests {
             value: Term::IntegerLiteral(observed),
         }];
 
-        let result = eval_if_conditions(&conditions, false, Some(row.clone()));
+        let result = eval_typed_by_row(&conditions, false, Some(row.clone()));
         assert!(
             result.applied,
             "a CAS using the value just read must apply on the first attempt; \
@@ -1844,7 +1737,7 @@ mod tests {
             value: Term::InList(vec![Term::IntegerLiteral(7), Term::IntegerLiteral(321)]),
         }];
         assert!(
-            eval_if_conditions(&present, false, Some(row.clone())).applied,
+            eval_typed_by_row(&present, false, Some(row.clone())).applied,
             "IF v IN (7, 321) must apply when the bigint column holds 321"
         );
 
@@ -1854,7 +1747,7 @@ mod tests {
             value: Term::InList(vec![Term::IntegerLiteral(7), Term::IntegerLiteral(8)]),
         }];
         assert!(
-            !eval_if_conditions(&absent, false, Some(row.clone())).applied,
+            !eval_typed_by_row(&absent, false, Some(row.clone())).applied,
             "IF v IN (7, 8) must NOT apply when the bigint column holds 321"
         );
     }

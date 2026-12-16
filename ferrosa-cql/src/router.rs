@@ -3287,20 +3287,53 @@ fn accord_read_predicate(
     }
 }
 
-/// Whether `stmt`'s IF condition holds against the F+1-agreed partition read at
-/// `t`, evaluated on the row at `clustering`.
-///
-/// A statement that is not an LWT never applies through the gate.
-fn lwt_gate_verdict(
+/// The type of column `name` of `ks.<table>`, for an `IF` condition on it.
+fn condition_column(
+    schema: &Schema,
+    ks: &str,
+    table_meta: &TableMetadata,
+    name: &str,
+) -> Result<crate::lwt_condition::ConditionColumn, CqlError> {
+    let column = table_meta.columns.get(name).ok_or_else(|| {
+        CqlError::Invalid(format!("undefined column name '{name}' in IF condition"))
+    })?;
+    Ok(crate::lwt_condition::ConditionColumn {
+        cql_type: resolve_col_type(&column.column_type, ks, schema)?,
+        multicell: storage_column_is_multicell(table_meta, name),
+    })
+}
+
+/// The IF clause of `stmt` on `ks.table` with its values typed by the table's
+/// columns, or `None` when `stmt` is not conditional. A value that does not
+/// convert to its column's type is refused here, before any replica is asked.
+fn resolve_lwt_check(
     schema: &Schema,
     ks: &str,
     table: &str,
     stmt: &Statement,
+) -> Result<Option<crate::lwt_condition::LwtCheck>, CqlError> {
+    let snap = schema.snapshot();
+    let table_meta = snap
+        .tables
+        .get(&(ks.to_string(), table.to_string()))
+        .ok_or_else(|| CqlError::Invalid(format!("table {ks}.{table} not found")))?;
+    crate::lwt_condition::LwtCheck::for_statement(stmt, |name| {
+        condition_column(schema, ks, table_meta, name)
+    })
+}
+
+/// Whether `check` holds against the F+1-agreed partition read at `t`,
+/// evaluated on the row at `clustering`.
+fn lwt_gate_verdict(
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    check: &crate::lwt_condition::LwtCheck,
     clustering: &[u8],
     agreed_row: Option<&[u8]>,
 ) -> Result<bool, CqlError> {
     let agreed = decode_agreed_row_to_map(schema, ks, table, clustering, agreed_row)?;
-    Ok(crate::accord_router::eval_lwt_for_statement(stmt, agreed).is_some_and(|r| r.applied))
+    Ok(crate::accord_router::eval_lwt_check(check, agreed).applied)
 }
 
 /// Refuse `USING TIMESTAMP` on a statement staged in a transaction.
@@ -4581,7 +4614,7 @@ async fn route_lwt_via_accord(
 
     // Every conditional statement reads its row of `ks.table` at `t` and the
     // coordinator evaluates the IF clause; see `accord_read_predicate`.
-    let is_lwt = crate::accord_router::classify_lwt(stmt).is_some();
+    let check = resolve_lwt_check(&state.schema, &ks, &table, stmt)?;
     let read_predicate = accord_read_predicate(stmt, &ks, &table, &clustering);
 
     // A replica-coordinator must cast and persist its own protocol votes against
@@ -4611,7 +4644,7 @@ async fn route_lwt_via_accord(
         ));
         driver = driver.with_local_applier(applier);
     }
-    if is_lwt {
+    if let Some(check) = check {
         let reader = Arc::new(ferrosa_cluster::accord::EngineStorageReader::new(
             state.engine.clone(),
         ));
@@ -4622,8 +4655,8 @@ async fn route_lwt_via_accord(
         // read-vote phase and aborts (ConditionNotMet, no Apply) when it returns
         // false — so a failing `IF col=val` never persists its mutation. The
         // closure wraps the canonical eval_if_conditions (via
-        // eval_lwt_for_statement), so there is no forked evaluator. We capture
-        // owned clones (schema Arc, ks/table, the statement) because the gate is
+        // eval_lwt_check), so there is no forked evaluator. It owns the typed
+        // check, and clones of the schema Arc and ks/table, because the gate is
         // a 'static closure called inside the driver.
         //
         // Fail-loud: a decode failure of our own read-vote bytes is a real
@@ -4635,7 +4668,6 @@ async fn route_lwt_via_accord(
         let schema = state.schema.clone();
         let gate_ks = ks.clone();
         let gate_table = table.clone();
-        let gate_stmt = stmt.clone();
         let gate_clustering = clustering.clone();
         let gate_err: Arc<std::sync::Mutex<Option<CqlError>>> =
             Arc::new(std::sync::Mutex::new(None));
@@ -4645,7 +4677,7 @@ async fn route_lwt_via_accord(
                 &schema,
                 &gate_ks,
                 &gate_table,
-                &gate_stmt,
+                &check,
                 &gate_clustering,
                 row,
             ) {
@@ -11350,6 +11382,9 @@ async fn eval_local_condition(
     conditions: &[IfCondition],
     if_exists: bool,
 ) -> Result<Option<BytesMut>, CqlError> {
+    let typed = crate::lwt_condition::resolve_conditions(conditions, |name| {
+        condition_column(&state.schema, target.ks, target.table_meta, name)
+    })?;
     let existing = read_lwt_row(state, target).await?;
     let columns = &target.table_meta.columns;
     // Read the row in place: its cells are in `columns` order.
@@ -11361,7 +11396,7 @@ async fn eval_local_condition(
                 .and_then(Option::as_ref)
         }
     });
-    if crate::accord_router::if_conditions_hold(conditions, if_exists, lookup) {
+    if crate::accord_router::if_conditions_hold(&typed, if_exists, lookup) {
         return Ok(None);
     }
     Ok(Some(encode_lwt_applied(
@@ -19937,6 +19972,8 @@ mod tests {
     mod clustering_numeric_order;
     /// Declared `CLUSTERING ORDER BY (... DESC)` governs read order.
     mod clustering_order;
+    /// `IF <col> <op> <value>` compares by the column's CQL type (t_d6aefdaa).
+    mod lwt_condition_types;
 
     /// Index reads of a DESC table follow the declared order (t_9d61cfdc).
     mod clustering_order_index;
@@ -40425,18 +40462,30 @@ mod tests {
         cql: &str,
         t: u64,
     ) -> bool {
+        let stmt = crate::parser::parse(cql).unwrap();
+        accord_lwt_verdict_for(state, ctx, &stmt, t).expect("decide the condition")
+    }
+
+    /// [`accord_lwt_verdict`] for a parsed statement, returning the error.
+    fn accord_lwt_verdict_for(
+        state: &SharedState,
+        ctx: &RequestContext<'_>,
+        stmt: &Statement,
+        t: u64,
+    ) -> Result<bool, CqlError> {
         use ferrosa_cluster::accord::apply::{EngineStorageReader, StorageReader};
         use ferrosa_cluster::accord::ReadPredicate;
         use ferrosa_common::accord::Timestamp;
 
-        let stmt = crate::parser::parse(cql).unwrap();
-        let (ks, table) = lwt_keyspace_table(ctx, &stmt).unwrap();
-        let write = build_lwt_mutation(state, ctx, &stmt).expect("build the LWT mutation");
+        let (ks, table) = lwt_keyspace_table(ctx, stmt).unwrap();
+        let check =
+            resolve_lwt_check(&state.schema, &ks, &table, stmt)?.expect("a conditional statement");
+        let write = build_lwt_mutation(state, ctx, stmt).expect("build the LWT mutation");
         let ReadPredicate::ReadClusteringRow {
             keyspace: read_ks,
             table: read_table,
             clustering: read_clustering,
-        } = accord_read_predicate(&stmt, &ks, &table, &write.clustering)
+        } = accord_read_predicate(stmt, &ks, &table, &write.clustering)
         else {
             panic!("a conditional statement must read its own row at t");
         };
@@ -40457,11 +40506,10 @@ mod tests {
             &state.schema,
             &ks,
             &table,
-            &stmt,
+            &check,
             &write.clustering,
             row.as_deref(),
         )
-        .expect("decode the agreed row")
     }
 
     async fn lwt_tables(state: &SharedState, ctx: &RequestContext<'_>) {

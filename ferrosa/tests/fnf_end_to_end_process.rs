@@ -226,23 +226,33 @@ fn data_files(root: &Path, needle: &str) -> Vec<PathBuf> {
     found
 }
 
-fn format_of(path: &Path) -> SstableFormat {
+/// The format of `path`, or `None` when the file no longer exists: the node is
+/// running, and compaction deletes its inputs once their output is in place.
+fn format_of(path: &Path) -> Option<SstableFormat> {
     use std::io::Read;
     let mut magic = [0u8; 8];
-    std::fs::File::open(path)
-        .and_then(|mut file| file.read_exact(&mut magic))
-        .unwrap_or_else(|e| panic!("read the first bytes of {}: {e}", path.display()));
-    sniff_format(&magic)
+    match std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)) {
+        Ok(()) => Some(sniff_format(&magic)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("{} went away between listing and reading", path.display());
+            None
+        }
+        Err(e) => panic!("read the first bytes of {}: {e}", path.display()),
+    }
 }
 
 /// Wait until `root` holds a data file for `needle`, then return the format of
-/// each one found.
+/// each one found. A listing that lost a file before it was read is taken
+/// again, so the answer is always every file of one listing.
 fn wait_for_data_files(root: &Path, needle: &str, node: &Node) -> Vec<SstableFormat> {
     let deadline = Instant::now() + FLUSH_WAIT;
     while Instant::now() < deadline {
         let files = data_files(root, needle);
         if !files.is_empty() {
-            return files.iter().map(|file| format_of(file)).collect();
+            let formats: Option<Vec<_>> = files.iter().map(|file| format_of(file)).collect();
+            if let Some(formats) = formats {
+                return formats;
+            }
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -513,7 +523,7 @@ async fn an_fnf_table_answers_as_its_bti_twin_across_flush_and_restart() {
         }
         let formats: Vec<SstableFormat> = data_files(&sstables, "e2e.native")
             .iter()
-            .map(|file| format_of(file))
+            .filter_map(|file| format_of(file))
             .collect();
         if formats.contains(&SstableFormat::Bti) {
             break;
@@ -561,10 +571,7 @@ async fn a_node_whose_default_is_fnf_stores_every_table_as_fnf_and_restarts() {
     let others: Vec<(PathBuf, SstableFormat)> = data_files(&sstables, "")
         .into_iter()
         .filter(|file| !file.to_string_lossy().contains("dflt.classic"))
-        .map(|file| {
-            let format = format_of(&file);
-            (file, format)
-        })
+        .filter_map(|file| format_of(&file).map(|format| (file, format)))
         .collect();
     assert!(!others.is_empty(), "the fnf table has data files");
     for (file, format) in &others {

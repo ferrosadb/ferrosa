@@ -369,8 +369,15 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   the target table at the agreed `t` (`ReadPredicate::ReadClusteringRow`, which
   returns that one row, t_5504f601); the coordinator evaluates the condition on
   the row at the statement's clustering and gates the write with
-  `eval_lwt_for_statement`. A row with the same key in another table, or another
+  `eval_lwt_check`. A row with the same key in another table, or another
   row of the partition, does not satisfy or fail the condition.
+  **A condition is compared in its column's CQL type (t_d6aefdaa).**
+  `lwt_condition.rs` converts each `IF` value once, with the conversion INSERT
+  uses, before the row is read or a replica is contacted, then orders values as
+  Cassandra does (`decimal` and `inet` by value, `timeuuid` by time, `set` and
+  `map` whatever order they were written in). A value that does not convert, an
+  unknown column, `<`/`>` with null and `<`/`>` on a duration are errors, never
+  `[applied]=false`.
 - **SUBSCRIBE / CDC** (`subscribe.rs`, `event.rs`) — per-connection streaming
   subscriptions that re-run an inner SELECT on an interval and push delta frames;
   dual-timestamp (Accord ts + apply ts) events; CQL `EVENT` push via a broadcast

@@ -45,6 +45,7 @@ same encode/decode without depending on this large crate.
 | `frame` | ~1.4k | CQL header/body codec, opcodes, LZ4/Snappy compression (v4; v5 segments are LZ4 only, CQL-36), streaming flag |
 | `lexer` | ~1.4k | Hand-written CQL tokenizer |
 | `accord_router` | ~1.2k | LWT-on-Accord routing decisions + CAS execute-phase logic |
+| `lwt_condition` | ~0.3k | `IF` values converted to, and compared in, the column's CQL type |
 | `local_lwt` | ~0.3k | Per-partition lock making standalone `IF` read-evaluate-write atomic |
 | `subscribe` | ~1.2k | Per-connection streaming subscriptions, dual-timestamp events |
 | `prometheus` | ~1.1k | Prometheus text rendering of virtual-table + runtime metrics |

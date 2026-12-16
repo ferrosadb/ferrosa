@@ -414,3 +414,27 @@ proptest! {
         }
     }
 }
+
+/// A predicate compares by value; a clustering key by value, then bytes.
+#[test]
+fn compare_values_treats_equal_decimals_of_different_scale_as_equal() {
+    let (short, long) = (decimal_bytes(15, 1), decimal_bytes(150, 2));
+    assert_eq!(
+        ColumnKind::Decimal.compare_values(&short, &long),
+        Ordering::Equal
+    );
+    assert_ne!(
+        ClusteringComparator::from_types(["decimal"]).compare(&short, &long),
+        Ordering::Equal,
+        "distinct clustering keys stay distinct rows"
+    );
+    assert_eq!(
+        ColumnKind::Decimal.compare_values(&decimal_bytes(-125, 1), &short),
+        Ordering::Less
+    );
+    assert_eq!(
+        ColumnKind::Decimal.compare_values(&[], &short),
+        Ordering::Less,
+        "an empty value sorts first"
+    );
+}
