@@ -1959,6 +1959,7 @@ impl ModeController {
                 token_map.insert(*tok, local_node_id);
             }
             state_machine.seed_topology(members, token_map);
+            state_machine.await_own_admission(local_node_id);
             state_machine.set_ring(ring_arc.clone());
             state_machine.set_ring_observer(self.ring.clone());
         }
@@ -2083,6 +2084,14 @@ impl ModeController {
         let peer_dcs_for_init = self.peer_dcs.clone();
         let peer_racks_for_init = self.peer_racks.clone();
         let seed_claim_for_init = self.seed_initialisation_claimed.clone();
+        // Whether the one-shot proposals of this node's own admission are sent.
+        // Tests drop them, as losing leadership at that moment does (CL-78).
+        #[cfg(not(test))]
+        let propose_own_admission_once = true;
+        #[cfg(test)]
+        let propose_own_admission_once = !self
+            .lose_own_admission
+            .load(std::sync::atomic::Ordering::Acquire);
         let ddl_path = self.ddl_path.clone();
         let mode_swap = self.mode.clone();
         let registry = self.registry.clone();
@@ -2109,6 +2118,7 @@ impl ModeController {
         let raft_check_quorum_ratio = self.config.raft_check_quorum_ratio;
         let schema_for_replay = self.schema.clone();
         let replicated_schema = state_machine.replicated_schema();
+        let unadmitted_seed = state_machine.unadmitted_seed();
         let storage_for_replay = self.storage.clone();
         let ddl_queue_rx = self.ddl_queue_rx.clone();
         let raft_runtime: Option<Arc<tokio::runtime::Runtime>> = self.raft_runtime.get().cloned();
@@ -3377,6 +3387,15 @@ impl ModeController {
                             }
                         }
                     }
+                    // This node as its own ring admission describes it.
+                    let own_node_info = crate::raft::NodeInfo {
+                        host_id: local_host_id_for_refresh,
+                        addr: local_addr_for_refresh.clone(),
+                        data_center: config_for_promotion.data_center.clone(),
+                        rack: config_for_promotion.rack.clone(),
+                        state: crate::raft::NodeState::Normal,
+                        cql_broadcast: local_cql_broadcast_for_refresh.clone(),
+                    };
                     if initialized_seed_membership {
                         // Author peer topology only AFTER a leader exists.
                         // Firing client_write() immediately after initialize()
@@ -3395,35 +3414,26 @@ impl ModeController {
                         // load tests then see roughly N-1 owners instead of
                         // N, and the "diabolical" single-owner pattern
                         // persists from the follower side.
-                        let (self_join_cmd, self_assign_cmd) = ring_admission(
-                            crate::raft::NodeInfo {
-                                host_id: local_host_id_for_refresh,
-                                addr: local_addr_for_refresh.clone(),
-                                data_center: config_for_promotion.data_center.clone(),
-                                rack: config_for_promotion.rack.clone(),
-                                state: crate::raft::NodeState::Normal,
-                                cql_broadcast: local_cql_broadcast_for_refresh.clone(),
-                            },
-                            seed_num_tokens,
-                        );
                         // The seed initialized Raft but need not win the election.
                         // When it did not, these proposals come back
                         // `LeftToLeader`, and the leader re-proposes every voter
-                        // missing from its ring in the topology wait below
+                        // the group has not admitted in the topology wait below
                         // (t_9c219a2b).
-                        if let Err(e) = crate::raft_forward::propose_ring_member_via_raft(
-                            &raft_arc,
-                            self_join_cmd,
-                            self_assign_cmd,
-                        )
-                        .await
-                        {
-                            tracing::warn!(
-                                local = local_node_id,
-                                leader = lid,
-                                %e,
-                                "seed: ring admission for self failed after leader election"
-                            );
+                        if propose_own_admission_once {
+                            let (join_cmd, assign_cmd) =
+                                ring_admission(own_node_info.clone(), seed_num_tokens);
+                            if let Err(e) = crate::raft_forward::propose_ring_member_via_raft(
+                                &raft_arc, join_cmd, assign_cmd,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    local = local_node_id,
+                                    leader = lid,
+                                    %e,
+                                    "seed: ring admission for self failed after leader election"
+                                );
+                            }
                         }
 
                         let initialized_dcs = peer_dcs_for_init.load_full();
@@ -3496,16 +3506,9 @@ impl ModeController {
                         // followers lack. So the leader proposes its own admission
                         // now, and while the topology is incomplete re-proposes
                         // every voter missing from its ring. Followers wait.
-                        if lid == local_node_id {
+                        if lid == local_node_id && propose_own_admission_once {
                             let (join_cmd, assign_cmd) = ring_admission(
-                                crate::raft::NodeInfo {
-                                    host_id: local_host_id_for_refresh,
-                                    addr: local_addr_for_refresh.clone(),
-                                    data_center: config_for_promotion.data_center.clone(),
-                                    rack: config_for_promotion.rack.clone(),
-                                    state: crate::raft::NodeState::Normal,
-                                    cql_broadcast: local_cql_broadcast_for_refresh.clone(),
-                                },
+                                own_node_info.clone(),
                                 config_for_promotion.num_tokens as usize,
                             );
                             if let Err(e) = crate::raft_forward::propose_ring_member_via_raft(
@@ -3525,20 +3528,15 @@ impl ModeController {
                             tokio::time::Instant::now() + INITIAL_TOPOLOGY_READMISSION_INTERVAL;
                         let mut last_readmission_error: Option<String> = None;
                         loop {
-                            let missing: Vec<u64> = {
-                                let ring_guard = ring_for_bootstrap.load();
-                                let ring = ring_guard.as_ref().as_ref();
-                                voters
-                                    .iter()
-                                    .copied()
-                                    .filter(|id| {
-                                        !ring.is_some_and(|ring| {
-                                            ring.get_node(*id).is_some_and(|info| info.state.is_voter())
-                                                && !ring.tokens_for_node(*id).is_empty()
-                                        })
-                                    })
-                                    .collect()
-                            };
+                            // Read the record before the ring: both are
+                            // published by the apply, the ring first, so a
+                            // cleared record is never paired with an older ring.
+                            let unadmitted = **unadmitted_seed.load();
+                            let mut missing = voters_awaiting_admission(
+                                &voters,
+                                (**ring_for_bootstrap.load()).as_deref(),
+                                unadmitted,
+                            );
                             if missing.is_empty() {
                                 if overdue {
                                     tracing::warn!(
@@ -3568,6 +3566,15 @@ impl ModeController {
                                 && raft_arc.current_leader().await == Some(local_node_id)
                             {
                                 next_readmission = now + INITIAL_TOPOLOGY_READMISSION_INTERVAL;
+                                // This node has no connection to itself, so it
+                                // is admitted from its own description.
+                                let own_admission = missing
+                                    .iter()
+                                    .position(|id| *id == local_node_id)
+                                    .map(|at| {
+                                        missing.swap_remove(at);
+                                        own_node_info.clone()
+                                    });
                                 let resolved = {
                                     let map = node_map_for_bootstrap
                                         .read()
@@ -3580,6 +3587,7 @@ impl ModeController {
                                 };
                                 let outcome = redrive_ring_admissions(
                                     &raft_arc,
+                                    own_admission,
                                     resolved,
                                     &peer_manager_for_bootstrap,
                                     (&peer_dcs_for_init.load_full(), &peer_racks_for_init.load_full()),
@@ -4236,6 +4244,27 @@ pub(super) fn ring_admission(
     )
 }
 
+/// The initial voters the group has not admitted with token ownership yet.
+///
+/// `unadmitted_seed` is this node while its ring entry is only its own local
+/// seed. That entry looks complete in this node's ring and exists in nobody
+/// else's, so without it a leader would never notice its own admission was lost
+/// (CL-78).
+pub(super) fn voters_awaiting_admission(
+    voters: &[u64],
+    ring: Option<&TokenRing>,
+    unadmitted_seed: Option<u64>,
+) -> Vec<u64> {
+    let admitted = |id: u64| {
+        unadmitted_seed != Some(id)
+            && ring.is_some_and(|ring| {
+                ring.get_node(id).is_some_and(|info| info.state.is_voter())
+                    && !ring.tokens_for_node(id).is_empty()
+            })
+    };
+    voters.iter().copied().filter(|id| !admitted(*id)).collect()
+}
+
 /// The voters the leader can re-admit, and the ones it cannot describe.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct MissingVoters {
@@ -4276,13 +4305,15 @@ pub(super) fn resolve_missing_voters(
     resolved
 }
 
-/// On the leader, re-propose the ring admission of every admissible missing
-/// voter, authored exactly as the seed authors a peer's (`seed_join_node_info`
-/// plus deterministic tokens). Proposes every one before reporting, so one
+/// On the leader, re-propose its own ring admission when the group lacks it
+/// (`own`), and that of every admissible missing voter, authored exactly as the
+/// seed authors a peer's (`seed_join_node_info` plus deterministic tokens).
+/// Proposes every one before reporting, so one
 /// failure does not starve the rest; the error names the first failure and
 /// every voter that could not be described.
 async fn redrive_ring_admissions(
     raft: &FerrosRaft,
+    own: Option<NodeInfo>,
     missing: MissingVoters,
     peer_manager: &PeerManager,
     peer_topology: (
@@ -4292,10 +4323,9 @@ async fn redrive_ring_admissions(
     local_topology: (&str, &str),
     num_tokens: usize,
 ) -> std::result::Result<(), String> {
-    let mut first_error: Option<String> = None;
-    for (host, addr) in missing.admissible {
+    let peers = missing.admissible.into_iter().map(|(host, addr)| {
         let broadcast = peer_manager.get_peer_internode_broadcast_sync(host);
-        let info = seed_join_node_info(
+        seed_join_node_info(
             host,
             addr,
             broadcast.as_deref(),
@@ -4303,7 +4333,11 @@ async fn redrive_ring_admissions(
             peer_topology.0,
             peer_topology.1,
             local_topology,
-        );
+        )
+    });
+    let mut first_error: Option<String> = None;
+    for info in own.into_iter().chain(peers) {
+        let host = info.host_id;
         let (join_cmd, assign_cmd) = ring_admission(info, num_tokens);
         let outcome =
             crate::raft_forward::propose_ring_member_via_raft(raft, join_cmd, assign_cmd).await;

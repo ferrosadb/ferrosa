@@ -316,6 +316,9 @@ impl History {
             servers.push(server);
         }
         let ring = Arc::new(ArcSwap::from_pointee(ring));
+        // Node 3 refuses the write, and its refusal can arrive before node 2's
+        // acknowledgment. The coordinator then owes it a hint before it answers,
+        // so the writer has a hint store, as a running node does.
         let writer = ClusterCoordinator::new(
             ring.clone(),
             peers(),
@@ -323,7 +326,14 @@ impl History {
             engines[0].clone(),
             3,
             ConsistencyLevel::Quorum,
-        );
+        )
+        .with_hint_store(Arc::new(
+            crate::hints::HintStore::new(crate::hints::HintConfig {
+                dir: dir.path().join("hints"),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
         let reader = Arc::new(ClusterCoordinator::new(
             ring,
             peers(),

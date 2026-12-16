@@ -333,6 +333,10 @@ pub struct ModeController {
     /// written a handful of times per process. `Arc` so the spawned initialise can
     /// release the claim if it fails.
     pub(super) seed_initialisation_claimed: Arc<std::sync::atomic::AtomicBool>,
+    /// Tests only: drop the one-shot proposals of this node's own ring admission,
+    /// as a leadership change between the check and the write does (CL-78).
+    #[cfg(test)]
+    pub(super) lose_own_admission: Arc<std::sync::atomic::AtomicBool>,
     /// Formation epoch — incremented each time we enter Forming state.
     /// Used to reject stale ClusterInvite messages from previous formation attempts.
     pub(super) formation_epoch: std::sync::atomic::AtomicU64,
@@ -622,6 +626,8 @@ impl ModeController {
             membership_bootstrap: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             transition_guard: Mutex::new(()),
             seed_initialisation_claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            lose_own_admission: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             formation_epoch: std::sync::atomic::AtomicU64::new(0),
             seen_invite_initiators: Mutex::new(BTreeSet::new()),
             recent_reconnect_invites: Arc::new(Mutex::new(BTreeMap::new())),
@@ -805,6 +811,8 @@ impl ModeController {
             membership_bootstrap: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             transition_guard: Mutex::new(()),
             seed_initialisation_claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            lose_own_admission: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             formation_epoch: std::sync::atomic::AtomicU64::new(0),
             seen_invite_initiators: Mutex::new(BTreeSet::new()),
             recent_reconnect_invites: Arc::new(Mutex::new(BTreeMap::new())),
@@ -893,6 +901,8 @@ impl ModeController {
             membership_bootstrap: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             transition_guard: Mutex::new(()),
             seed_initialisation_claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            lose_own_admission: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             formation_epoch: std::sync::atomic::AtomicU64::new(0),
             seen_invite_initiators: Mutex::new(BTreeSet::new()),
             recent_reconnect_invites: Arc::new(Mutex::new(BTreeMap::new())),
