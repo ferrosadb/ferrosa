@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# pre-push-mirror-ci.sh — Run the same `cargo test` invocation CI runs.
+# pre-push-mirror-ci.sh — Run CI's `cargo test` invocation on the crates a push changes.
 #
-# Mirrors the "Run tests" step in .github/workflows/ci.yml so that
-# anything pushed has already passed locally what CI is about to
-# re-run. Specifically:
+# The pushed range comes from pre-commit (PRE_COMMIT_FROM_REF / PRE_COMMIT_TO_REF)
+# or, when git's own hook calls this with `<remote> <url>`, from the ref lines on
+# stdin; scripts/changed-crates.py maps it to crates. Only those are tested here: CI
+# tests the whole workspace on every PR. A change to a file every crate is built
+# from (Cargo.lock, the root Cargo.toml, the toolchain) tests everything, and so
+# does a run with no pushed range, or with FERROSA_PREPUSH_ALL=1.
+#
+# Mirrors the "Run tests" step in .github/workflows/ci.yml. Run in full, it is:
 #
 #   cargo test --all-features --workspace --lib --tests \
 #       --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
@@ -30,6 +35,33 @@ set -euo pipefail
 if [ "${FERROSA_SKIP_PREPUSH:-0}" = "1" ]; then
   echo "FERROSA_SKIP_PREPUSH=1 — skipping pre-push test gate"
   exit 0
+fi
+
+# Decide the scope before anything slow. A failure to work it out stops the push.
+# The whole workspace is the default, and what
+# scripts/ci/guard-all-features-lane-live-infra.py checks this lane as.
+SCOPE=(--workspace --exclude ferrosa-jepsen --exclude ferrosa-loadgen)
+scope=--workspace
+if [ "${FERROSA_PREPUSH_ALL:-0}" = 1 ]; then
+  echo "FERROSA_PREPUSH_ALL=1 — testing the whole workspace"
+elif [ "$#" -eq 2 ]; then
+  scope="$(python3 scripts/changed-crates.py --push)"
+elif [ -n "${PRE_COMMIT_FROM_REF:-}" ] && [ -n "${PRE_COMMIT_TO_REF:-}" ]; then
+  scope="$(python3 scripts/changed-crates.py "$PRE_COMMIT_FROM_REF" "$PRE_COMMIT_TO_REF")"
+fi
+if [ "$scope" != --workspace ]; then
+  SCOPE=()
+  for crate in $scope; do
+    case "$crate" in
+      # CI's "Run tests" step leaves these two out as well.
+      ferrosa-jepsen | ferrosa-loadgen) echo "pre-push: $crate changed; its tests do not run here or in CI's test step" >&2 ;;
+      *) SCOPE+=(-p "$crate") ;;
+    esac
+  done
+  if [ "${#SCOPE[@]}" -eq 0 ]; then
+    echo "pre-push: this push changes no crate tested here; CI runs the whole workspace"
+    exit 0
+  fi
 fi
 
 # Skip list — must match `.github/workflows/ci.yml` step "Run tests".
@@ -131,9 +163,8 @@ if [ ! -s "$FERROSA_ASC_BUNDLE" ]; then
   exit 1
 fi
 
-echo "=== cargo test --workspace --lib --tests (mirrors CI) ==="
+echo "=== cargo test ${SCOPE[*]} --lib --tests (CI's flags; CI runs the whole workspace) ==="
 cargo test \
   --all-features \
-  --workspace --lib --tests \
-  --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
+  "${SCOPE[@]}" --lib --tests \
   -- "${SKIPS[@]}"

@@ -4224,6 +4224,79 @@ mod tests {
         cl.shutdown().unwrap();
     }
 
+    /// A write another caller's sync covers is acknowledged when THAT sync is
+    /// done, not when a sync that started during the wait is done too.
+    ///
+    /// Sync A covers the write and is held open; the caller joins it. Then
+    /// another writer's sync B starts and is held as well. Releasing A alone
+    /// must acknowledge the write. It did not: a target taken after A closed
+    /// its section ends in the empty head slot past A's range, B's close moved
+    /// the head, and the slot stopped counting as covered, so the caller
+    /// waited for B (merge queue run 49912205523: probes of 635 and 610 ms
+    /// with a 400 ms sync). Ordered by holds; the timeouts only detect a hang.
+    #[test]
+    fn a_write_covered_by_an_in_flight_sync_does_not_wait_for_a_later_one() {
+        const HANG: Duration = Duration::from_secs(20);
+        /// Releases a held sync however the test ends.
+        struct Release(Arc<segment::SyncHold>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = CommitLogConfig {
+            segment_size: 1024 * 1024,
+            ..CommitLogConfig::test_config(dir.path())
+        };
+        let cl = Arc::new(CommitLog::new(config).unwrap());
+        let faults = cl.sync_faults_for_test();
+        let write = |cl: &Arc<CommitLog>| {
+            let cl = Arc::clone(cl);
+            std::thread::spawn(move || {
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                cl.force_sync()
+            })
+        };
+
+        let sync_a = Release(faults.hold_next());
+        let writer_a = write(&cl);
+        assert!(sync_a.0.wait_entered(HANG), "sync A never started");
+
+        // Everything appended so far lies in A's range.
+        let covered = cl.sync_target();
+        let caller = {
+            let cl = Arc::clone(&cl);
+            std::thread::spawn(move || cl.force_sync_through(covered))
+        };
+        let segment = cl.active.load_full();
+        let deadline = Instant::now() + HANG;
+        while segment.published_waits_for_test() == 0 {
+            assert!(Instant::now() < deadline, "the caller never joined sync A");
+            std::thread::yield_now();
+        }
+
+        let sync_b = Release(faults.hold_next());
+        let writer_b = write(&cl);
+        assert!(sync_b.0.wait_entered(HANG), "sync B never started");
+
+        drop(sync_a);
+        writer_a.join().unwrap().unwrap();
+        let deadline = Instant::now() + HANG;
+        while !caller.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            caller.is_finished(),
+            "sync A made the write durable, but its caller is still waiting for sync B"
+        );
+        assert!(!writer_b.is_finished(), "sync B finished while held");
+        caller.join().unwrap().unwrap();
+        drop(sync_b);
+        writer_b.join().unwrap().unwrap();
+        cl.shutdown().unwrap();
+    }
+
     /// Spawn `f` and give it time to claim its flush range (or reach its wait).
     fn spawn_and_settle<T: Send + 'static>(
         f: impl FnOnce() -> T + Send + 'static,

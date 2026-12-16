@@ -1,4 +1,4 @@
-FROM maven:3.9-eclipse-temurin-21 AS builder
+FROM mirror.gcr.io/library/maven:3.9-eclipse-temurin-21 AS builder
 
 WORKDIR /tests
 COPY pom.xml mvn-retry.sh ./
@@ -15,7 +15,7 @@ RUN bash mvn-retry.sh -q org.apache.maven.plugins:maven-dependency-plugin:3.6.1:
 COPY CqlSmokeTest.java src/main/java/ferrosa/test/CqlSmokeTest.java
 RUN bash mvn-retry.sh -q compile
 
-FROM eclipse-temurin:21-jre
+FROM mirror.gcr.io/library/eclipse-temurin:21-jre
 
 WORKDIR /tests
 COPY --from=builder /tests/target/classes /tests/classes

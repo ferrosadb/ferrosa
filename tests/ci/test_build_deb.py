@@ -45,17 +45,17 @@ def glibc_requirement(path):
     return max(versions, key=lambda v: tuple(int(p) for p in v.split(".")))
 
 
-def build(max_glibc):
+def build(max_glibc, version="9.9.9"):
     work = Path(tempfile.mkdtemp())
     bins = work / "bin"
     bins.mkdir()
     for name in ("ferrosa", "ferrosa-ctl"):
         shutil.copy(GLIBC_ELF, bins / name)
     proc = subprocess.run(
-        ["bash", str(SCRIPT), "amd64", str(bins), "9.9.9", max_glibc, str(work / "dist")],
+        ["bash", str(SCRIPT), "amd64", str(bins), version, max_glibc, str(work / "dist")],
         capture_output=True, text=True, cwd=REPO_ROOT,
     )
-    return proc, work / "dist" / "ferrosa_9.9.9_amd64.deb"
+    return proc, work / "dist" / f"ferrosa_{version}_amd64.deb"
 
 
 def field(deb, name):
@@ -74,7 +74,27 @@ class BuildDeb(unittest.TestCase):
         required = glibc_requirement(GLIBC_ELF)
         self.assertEqual(field(deb, "Depends"), f"ca-certificates, libc6 (>= {required})")
         self.assertEqual(field(deb, "Architecture"), "amd64")
-        self.assertEqual(field(deb, "Version"), "9.9.9")
+        self.assertEqual(field(deb, "Version"), "1:9.9.9")
+
+    def test_a_stable_deb_upgrades_every_calver_deb_already_installed(self):
+        """Linux nodes run CalVer nightlies (ferrosa-ai 0.8.5 installed
+        2026.12.04.0256). apt compares 0.41.9 as older than that and would keep
+        the nightly without a word, so stables carry the epoch `1:`."""
+        _, nightly = build("99.0", "2026.12.04.0256")
+        proc, stable = build("99.0", "0.41.9")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(field(nightly, "Version"), "2026.12.04.0256")
+        self.assertEqual(field(stable, "Version"), "1:0.41.9")
+        newer = subprocess.run(
+            ["dpkg", "--compare-versions", field(stable, "Version"), "gt", field(nightly, "Version")]
+        )
+        self.assertEqual(newer.returncode, 0, "apt would keep the installed nightly")
+
+    def test_branch_builds_get_no_epoch(self):
+        """A dispatched branch build must not sort above a stable release."""
+        proc, deb = build("99.0", "0.0.0-main.7")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(field(deb, "Version"), "0.0.0-main.7")
 
     def test_the_deb_ships_the_given_binaries_and_the_service(self):
         proc, deb = build("99.0")

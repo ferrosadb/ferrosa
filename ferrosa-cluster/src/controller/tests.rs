@@ -7370,6 +7370,40 @@ fn a_missing_voter_that_cannot_be_described_is_reported_not_dropped() {
 }
 
 #[test]
+fn a_node_that_only_seeded_itself_is_still_awaiting_admission() {
+    use super::cluster::voters_awaiting_admission;
+    let mut ring = crate::ring::TokenRing::new();
+    for id in [1u64, 2] {
+        ring.add_node(
+            id,
+            NodeInfo {
+                host_id: Uuid::from_u128(id.into()),
+                addr: format!("127.0.0.1:700{id}"),
+                data_center: "dc1".to_string(),
+                rack: "rack1".to_string(),
+                state: NodeState::Normal,
+                cql_broadcast: None,
+            },
+        );
+        ring.assign_tokens(id, &[id as i64]);
+    }
+    let voters = [1, 2, 3];
+    assert_eq!(
+        voters_awaiting_admission(&voters, Some(&ring), None),
+        vec![3]
+    );
+    assert_eq!(
+        voters_awaiting_admission(&voters, Some(&ring), Some(1)),
+        vec![1, 3],
+        "its own ring shows node 1, but nobody else's does"
+    );
+    assert_eq!(
+        voters_awaiting_admission(&voters, None, Some(1)),
+        vec![1, 2, 3]
+    );
+}
+
+#[test]
 fn nothing_missing_resolves_to_nothing() {
     let resolved = resolve_missing_voters(&[], &std::collections::HashMap::new(), &[]);
     assert_eq!(
