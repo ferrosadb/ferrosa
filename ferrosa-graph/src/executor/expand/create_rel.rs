@@ -327,14 +327,18 @@ pub(crate) async fn execute_match_create(
     parts: Vec<PhysicalPlan>,
     statement: MatchCreate<'_>,
     ctx: ExpandCtx<'_>,
-) -> Result<GraphResult> {
+) -> StreamingPlanResult<'static> {
     use futures::StreamExt as _;
     let schema = ctx.schema.ok_or_else(|| {
         GraphError::Validation("CREATE relationship requires graph schema metadata".into())
     })?;
     let (columns, mut rows, mut stats) = match_product(parts, ctx).await?;
     let timestamp = now_micros();
-    let mut returned = vec![];
+    let mut returned = mutation_returns(
+        statement.return_clause,
+        ctx.config,
+        "graph_create_rel_return",
+    )?;
     while let Some(row) = rows.next().await {
         let bindings: HashMap<String, serde_json::Value> =
             columns.iter().cloned().zip(row?).collect();
@@ -342,7 +346,7 @@ pub(crate) async fn execute_match_create(
             continue;
         }
         create_row_relationships(ctx, schema, &statement, &bindings, timestamp).await?;
-        if let Some(rc) = statement.return_clause {
+        if let (Some(rc), Some(acc)) = (statement.return_clause, returned.as_mut()) {
             let mut bindings = bindings;
             for rel in statement.rels {
                 if let Some(var) = &rel.var {
@@ -353,17 +357,16 @@ pub(crate) async fn execute_match_create(
                     bindings.insert(var.clone(), data);
                 }
             }
-            returned.push(eval_return_items(&rc.items, &bindings)?);
+            project_mutation(acc, rc, &bindings)?;
         }
     }
     stats.execution_ms = ctx.start.elapsed().as_millis() as u64;
-    Ok(GraphResult {
-        // A write without RETURN has no fields and produces no records.
-        columns: statement
-            .return_clause
-            .map(build_columns)
-            .unwrap_or_default(),
-        rows: returned,
+    if let (Some(rc), Some(acc)) = (statement.return_clause, returned) {
+        return Ok((build_columns(rc), acc.into_stream(rc)?, stats));
+    }
+    Ok(produced(GraphResult {
+        columns: vec![],
+        rows: vec![],
         stats,
-    })
+    }))
 }

@@ -81,7 +81,7 @@ struct Fold<'a> {
 }
 
 impl<'a> Fold<'a> {
-    fn push(
+    fn observe(
         &mut self,
         mode: &PartitionSelection,
         order: &'a ClusteringReadOrder,
@@ -185,7 +185,7 @@ pub(super) async fn scan(
             ctx.ck_indices,
             ctx.storage_to_table,
             |ck, row| {
-                fold.push(mode, ctx.clustering_order, ck, row);
+                fold.observe(mode, ctx.clustering_order, ck, row);
                 ControlFlow::Continue(())
             },
         )?;

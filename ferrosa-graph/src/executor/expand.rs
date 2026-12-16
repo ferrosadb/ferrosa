@@ -559,7 +559,7 @@ fn execute_streaming_inner<'a>(
                 filter,
                 rels,
                 endpoint_tables,
-            } => Ok(produced(
+            } => {
                 create_rel::execute_match_create(
                     parts,
                     create_rel::MatchCreate {
@@ -577,8 +577,8 @@ fn execute_streaming_inner<'a>(
                         start,
                     },
                 )
-                .await?,
-            )),
+                .await
+            }
             PhysicalPlan::SetProperties {
                 expand,
                 assignments,
@@ -604,7 +604,7 @@ fn execute_streaming_inner<'a>(
                 expand,
                 items,
                 variable_tables,
-            } => Ok(produced(
+            } => {
                 execute_remove(
                     return_clause.as_ref(),
                     write_path,
@@ -617,8 +617,8 @@ fn execute_streaming_inner<'a>(
                     start,
                     schema,
                 )
-                .await?,
-            )),
+                .await
+            }
             PhysicalPlan::DeleteNodes {
                 return_clause,
                 expand,
@@ -6058,6 +6058,35 @@ async fn execute_set(
     }))
 }
 
+/// Keep mutation RETURN rows in the same spill pipeline as SET.
+fn mutation_returns(
+    clause: Option<&ReturnClause>,
+    config: &GraphEngineConfig,
+    label: &str,
+) -> Result<Option<crate::executor::spill::RowAcc>> {
+    use crate::executor::spill::{OrderSemantics, RowAcc};
+    clause
+        .map(|rc| {
+            RowAcc::new(
+                &build_columns(rc),
+                rc,
+                config,
+                label,
+                OrderSemantics::Bindings,
+            )
+        })
+        .transpose()
+}
+
+/// Evaluate against post-mutation bindings, retaining them only for sort keys.
+fn project_mutation(
+    sink: &mut crate::executor::spill::RowAcc,
+    clause: &ReturnClause,
+    bindings: &HashMap<String, serde_json::Value>,
+) -> Result<()> {
+    sink.push(eval_return_items(&clause.items, bindings)?, bindings)
+}
+
 /// Encode one variable's `REMOVE n.prop` items as cell tombstones.
 fn remove_cells(
     keyspace: &str,
@@ -6118,7 +6147,7 @@ async fn execute_remove(
     virtual_tables: Option<&VirtualTableRegistry>,
     start: Instant,
     schema: Option<&Schema>,
-) -> Result<GraphResult> {
+) -> StreamingPlanResult<'static> {
     // Fail loud on label removal: there is no storage representation for
     // dropping a label (label == table membership), so never fake success.
     for item in items {
@@ -6150,7 +6179,7 @@ async fn execute_remove(
     let local_deletion_time = timestamp.div_euclid(1_000_000).clamp(0, i32::MAX as i64) as i32;
     let strategy = graph_replication_strategy(schema, keyspace)?;
 
-    let mut returned = Vec::new();
+    let mut returned = mutation_returns(projection, config, "graph_remove_return")?;
     while let Some(row_values) = matched.next().await {
         let row_values = row_values?;
         for (col_idx, col_name) in columns.iter().enumerate() {
@@ -6207,7 +6236,7 @@ async fn execute_remove(
                 .await?;
             stats.vertices_written += 1;
         }
-        if let Some(rc) = projection {
+        if let (Some(rc), Some(acc)) = (projection, returned.as_mut()) {
             let mut bindings: HashMap<_, _> = columns.iter().cloned().zip(row_values).collect();
             for item in items {
                 if let RemoveItem::Property { var, property } = item {
@@ -6216,25 +6245,21 @@ async fn execute_remove(
                     }
                 }
             }
-            returned.push(eval_return_items(&rc.items, &bindings)?);
+            project_mutation(acc, rc, &bindings)?;
         }
     }
     stats.execution_ms = start.elapsed().as_millis() as u64;
-    if let Some(rc) = projection {
-        return Ok(GraphResult {
-            columns: build_columns(rc),
-            rows: returned,
-            stats,
-        });
+    if let (Some(rc), Some(acc)) = (projection, returned) {
+        return Ok((build_columns(rc), acc.into_stream(rc)?, stats));
     }
-    Ok(GraphResult {
+    Ok(produced(GraphResult {
         columns: vec!["status".to_string()],
         rows: vec![vec![serde_json::Value::String(format!(
             "removed properties on {} vertices",
             stats.vertices_written
         ))]],
         stats,
-    })
+    }))
 }
 
 /// Build a pure-tombstone [`Mutation`] for one row in `keyspace.table`.

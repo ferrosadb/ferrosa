@@ -144,6 +144,35 @@ fn where_stream(shared: &Arc<Shared>) -> SolutionStream {
     build_steps(&steps, seed, shared)
 }
 
+fn exists_seed(steps: &[PlanStep], plan: &QueryPlan, outer: &Solution) -> Solution {
+    use spargebra::term::{NamedNodePattern, TermPattern};
+    // A single triple can only correlate on its three terms. Expressions
+    // in more complex patterns may reference any outer binding.
+    let [PlanStep::Triple(index)] = steps else {
+        return outer.clone();
+    };
+    let (pattern, op) = &plan.ops[*index];
+    if matches!(op, TripleOp::PropertyPath { .. }) {
+        return outer.clone();
+    }
+    let mut seed = Solution::new();
+    let mut bind = |name: &str| {
+        if let Some(value) = outer.get(name) {
+            seed.entry(name.to_owned()).or_insert_with(|| value.clone());
+        }
+    };
+    if let TermPattern::Variable(v) = &pattern.subject {
+        bind(v.as_str());
+    }
+    if let NamedNodePattern::Variable(v) = &pattern.predicate {
+        bind(v.as_str());
+    }
+    if let TermPattern::Variable(v) = &pattern.object {
+        bind(v.as_str());
+    }
+    seed
+}
+
 /// Compose `steps` over `input`. Synchronous: it only wires streams together;
 /// nothing is read until the result is polled.
 fn build_steps(steps: &[PlanStep], input: SolutionStream, shared: &Arc<Shared>) -> SolutionStream {
@@ -212,8 +241,11 @@ fn build_steps(steps: &[PlanStep], input: SolutionStream, shared: &Arc<Shared>) 
                 let test = test.clone();
                 let positive = *positive;
                 rows.try_filter_map(move |row| {
-                    let mut rhs =
-                        build_steps(&test, stream::iter([Ok(row.clone())]).boxed(), &shared);
+                    let mut rhs = build_steps(
+                        &test,
+                        stream::iter([Ok(exists_seed(&test, &shared.plan, &row))]).boxed(),
+                        &shared,
+                    );
                     async move { Ok((rhs.try_next().await?.is_some() == positive).then_some(row)) }
                 })
                 .boxed()

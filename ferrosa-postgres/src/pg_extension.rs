@@ -11,7 +11,7 @@ use crate::{
 use ferrosa_common::deployment_mode::DeploymentMode;
 use ferrosa_schema::{registry::VectorRegistration, Schema};
 use std::{
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -30,17 +30,15 @@ fn registration(owner: String) -> VectorRegistration {
 }
 
 fn read(dir: &Path) -> io::Result<Option<VectorRegistration>> {
-    let file = match std::fs::File::open(dir.join(FILE)) {
+    let mut file = match std::fs::File::open(dir.join(FILE)) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut buf = Vec::new();
-    file.take(4097).read_to_end(&mut buf)?;
-    if buf.len() > 4096 {
-        return Err(io::Error::other("oversized extension record"));
-    }
-    let entry: VectorRegistration = serde_json::from_slice(&buf)?;
+    // A fixed-size metadata record. Reject overflow instead of parsing a prefix.
+    let mut buf = [0u8; 4096];
+    let len = io::copy(&mut file, &mut &mut buf[..])? as usize;
+    let entry: VectorRegistration = serde_json::from_slice(&buf[..len])?;
     if entry.owner.is_empty() || entry != registration(entry.owner.clone()) {
         return Err(io::Error::other("invalid vector extension record"));
     }

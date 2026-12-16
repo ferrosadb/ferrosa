@@ -59,7 +59,6 @@ fn reserve(
     Sequence { id, max }: Sequence,
     count: Option<usize>,
 ) -> Result<i64, String> {
-    use std::io::Read;
     let name = format!("pg-serial-{id}.json");
     let path = dir.join(&name);
     let lock = std::fs::OpenOptions::new()
@@ -71,11 +70,13 @@ fn reserve(
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
     let (previous, end) = if let Some(n) = count {
-        let mut text = String::new();
-        std::fs::File::open(&path)
-            .and_then(|file| file.take(32).read_to_string(&mut text))
+        // A decimal u64 fits in 20 bytes. Never accept a truncated prefix.
+        let mut buf = [0u8; 20];
+        let len = std::fs::File::open(&path)
+            .and_then(|mut file| std::io::copy(&mut file, &mut &mut buf[..]))
             .map_err(|e| format!("cannot read SERIAL counter: {e}"))?;
-        let previous = text
+        let previous = std::str::from_utf8(&buf[..len as usize])
+            .map_err(|e| format!("invalid SERIAL counter: {e}"))?
             .parse::<u64>()
             .map_err(|e| format!("invalid SERIAL counter: {e}"))?;
         let end = u64::try_from(n)
