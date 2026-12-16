@@ -11,7 +11,6 @@ report_root=$(mktemp -d "$artifact_root/run-XXXXXXXX")
 printf '%s\n' "$report_root" > "$artifact_root/latest-run"
 # Never reuse Criterion measurements from a prior invocation/cache.
 export CRITERION_HOME="$report_root/raw"
-export CARGO_TARGET_DIR="$repo_root/target/criterion-ci"
 base_tree=$(mktemp -d)
 cleanup() {
   git worktree remove --force "$base_tree" >/dev/null 2>&1 || true

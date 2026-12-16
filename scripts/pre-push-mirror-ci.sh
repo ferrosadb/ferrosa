@@ -79,6 +79,9 @@ SKIPS=(
   # Live-infra: needs a 3-node cluster; runs in the "Cluster integration
   # tests" CI job, as in ci.yml.
   --skip replicated_jsonb_index_builds_on_every_node
+  # Live-infra: needs the 0.38.10 binary (FERROSA_TEST_UPGRADE_FROM_BIN);
+  # ferrosa/tests/upgrade_from_0_38_10_process.rs.
+  --skip upgrade_0_38_10_
   --skip strict_pair_live_s3_ack_replays_exact_mutation
   # Real-process 3-node harness (ferrosa/tests/formation_late_node_first_ddl_process.rs).
   # ci.yml excludes the binary from the parallel run with `-E 'not

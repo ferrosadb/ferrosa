@@ -276,7 +276,94 @@ pub async fn handle_stream_request_with_cancel<R, S>(
     R: StreamRangeReader + 'static,
     S: ChunkSink,
 {
-    pump_stream_request(req, None, reader, sink, chunk_size, cancel).await;
+    pump_stream_request(
+        req,
+        None,
+        RequesterRowOrder::Typed,
+        reader,
+        sink,
+        chunk_size,
+        cancel,
+    )
+    .await;
+}
+
+/// The clustering order a range-read requester merges replica rows in, which
+/// is the order its replicas must stream each partition in (t_f8252859).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequesterRowOrder {
+    /// The table's typed order (clustering-order version 2, this build).
+    Typed,
+    /// Raw clustering bytes: a requester that did not advertise
+    /// [`ferrosa_net::handshake::CAP_CLUSTERING_ORDER_V2`], such as 0.38.10.
+    RawBytes,
+}
+
+impl RequesterRowOrder {
+    /// The order to stream to a requester that advertised `capabilities`.
+    /// Unknown counts as an old build: raw bytes are what such a requester
+    /// pairs correctly, and a typed-order requester re-orders any fragment it
+    /// receives (`TokenRowPuller::load_fragment`), so the safe side is bytes.
+    pub fn from_capabilities(capabilities: Option<u32>) -> Self {
+        let bit = ferrosa_net::handshake::CAP_CLUSTERING_ORDER_V2;
+        match capabilities {
+            Some(capabilities) if capabilities & bit == bit => Self::Typed,
+            _ => Self::RawBytes,
+        }
+    }
+}
+
+/// [`handle_stream_request_with_cancel`] for a requester that merges in
+/// `row_order`. A range read for a [`RequesterRowOrder::RawBytes`] requester
+/// streams each partition in raw byte order, resumes by raw bytes, and ends
+/// with a truncated `Done` (the requester fails the read) when a partition
+/// spans fragments out of byte order, rather than hand it rows it would
+/// duplicate. Index walks stream as they are (t_b81c9e34).
+pub async fn handle_stream_request_for_requester<R, S>(
+    req: RangeReadStreamRequestPayload,
+    row_order: RequesterRowOrder,
+    reader: Arc<R>,
+    sink: &S,
+    chunk_size: usize,
+    cancel: CancellationToken,
+) where
+    R: StreamRangeReader + 'static,
+    S: ChunkSink,
+{
+    pump_stream_request(req, None, row_order, reader, sink, chunk_size, cancel).await;
+}
+
+/// Put one fragment's rows in raw byte order for a requester that merges in
+/// that order, and refuse a fragment that starts at or below the previous
+/// fragment's last row of the same partition: re-sorting across fragments
+/// would mean holding the whole partition, and sending it would make the
+/// requester duplicate or misorder rows. `last_pos` is the producer's position
+/// after the last row it emitted.
+fn order_fragment_as_raw_bytes(
+    partition: &mut Partition,
+    bytes: &ferrosa_common::ClusteringComparator,
+    last_pos: Option<&(Vec<u8>, Vec<u8>)>,
+) -> Result<(), String> {
+    ferrosa_storage::merge::ensure_rows_strictly_ordered(&mut partition.rows, bytes);
+    let (Some((pk, last_ck)), Some(first)) = (last_pos, partition.rows.first()) else {
+        return Ok(());
+    };
+    let continues = pk.as_slice() == partition.key.key.as_bytes();
+    if continues && !last_ck.is_empty() && !bytes.compare(&first.clustering, last_ck).is_gt() {
+        return Err(format!(
+            "partition {} spans fragments out of raw byte order; a requester without \
+             CAP_CLUSTERING_ORDER_V2 (such as 0.38.10) would duplicate or misorder its rows \
+             (t_f8252859, t_b96e9ac8)",
+            hex_prefix(pk)
+        ));
+    }
+    Ok(())
+}
+
+/// The first bytes of a key, hex, for a log line.
+fn hex_prefix(bytes: &[u8]) -> String {
+    let shown = &bytes[..bytes.len().min(16)];
+    shown.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Serve a streaming KEYED index read (`IndexReadInPartitionStreamRequest`)
@@ -330,7 +417,16 @@ pub async fn handle_keyed_index_stream_request_with_cancel<R, S>(
         send_truncated_done(&req, sink, &cancel).await;
         return;
     }
-    pump_stream_request(req, Some(partition_key), reader, sink, chunk_size, cancel).await;
+    pump_stream_request(
+        req,
+        Some(partition_key),
+        RequesterRowOrder::Typed,
+        reader,
+        sink,
+        chunk_size,
+        cancel,
+    )
+    .await;
 }
 
 /// The producer behind every stream request: open the source `req` names —
@@ -339,6 +435,7 @@ pub async fn handle_keyed_index_stream_request_with_cancel<R, S>(
 async fn pump_stream_request<R, S>(
     req: RangeReadStreamRequestPayload,
     keyed_partition: Option<Vec<u8>>,
+    row_order: RequesterRowOrder,
     reader: Arc<R>,
     sink: &S,
     chunk_size: usize,
@@ -348,6 +445,11 @@ async fn pump_stream_request<R, S>(
     S: ChunkSink,
 {
     assert!(chunk_size >= 1, "chunk_size must be >= 1");
+
+    // A range read for a requester that merges in raw byte order gets each
+    // partition in that order (t_f8252859); index walks are left as they are.
+    let raw_bytes = (row_order == RequesterRowOrder::RawBytes && req.index_name.is_none())
+        .then(|| ferrosa_common::ClusteringComparator::from_types(["blob"]));
 
     let table_id = TableId::new(&req.keyspace, &req.table);
 
@@ -397,7 +499,10 @@ async fn pump_stream_request<R, S>(
     };
     // A resumed range read filters by clustering order; resolve it up front
     // so an unknown order fails the request instead of mis-filtering rows.
+    // A raw-bytes requester's resume clustering is its own last row in byte
+    // order, so it is filtered by bytes.
     let resume_order = match (&req.start_clustering, &req.index_name) {
+        (Some(_), None) if raw_bytes.is_some() => raw_bytes.clone(),
         (Some(_), None) => match reader.clustering_order(&table_id) {
             Ok(order) => Some(order),
             Err(e) => {
@@ -449,7 +554,7 @@ async fn pump_stream_request<R, S>(
     let mut batch: Vec<Partition> = Vec::with_capacity(chunk_size);
     let mut batch_rows: usize = 0;
     let mut total_chunks_emitted: u32 = 0;
-    let mut any_decode_error = false;
+    let mut stream_failed = false;
     // Position after the last emitted row: (partition key, clustering of the
     // last row in that partition emitted so far). Reported in `Done.resume`
     // when the producer stops at its `max_chunks` window so the coordinator
@@ -482,10 +587,24 @@ async fn pump_stream_request<R, S>(
             next = stream.next() => match next {
                 Some(Ok(partition)) => {
                     items_pulled = items_pulled.saturating_add(1);
-                    let partition = match resume_filter_rows(partition, &start_key, &req, resume_order.as_ref()) {
+                    let mut partition = match resume_filter_rows(partition, &start_key, &req, resume_order.as_ref()) {
                         Some(p) => p,
                         None => continue,
                     };
+                    if let Some(bytes) = raw_bytes.as_ref() {
+                        if let Err(why) = order_fragment_as_raw_bytes(&mut partition, bytes, last_pos.as_ref()) {
+                            tracing::warn!(
+                                request_id = req.request_id,
+                                keyspace = req.keyspace,
+                                table = req.table,
+                                "stream request: refused: {why}"
+                            );
+                            batch.clear();
+                            total_chunks_emitted = 0;
+                            stream_failed = true;
+                            break 'pull;
+                        }
+                    }
                     batch_rows = batch_rows.saturating_add(partition.rows.len());
                     let pk_bytes = partition.key.key.as_bytes();
                     match partition.rows.last() {
@@ -530,7 +649,7 @@ async fn pump_stream_request<R, S>(
                     );
                     batch.clear();
                     total_chunks_emitted = 0;
-                    any_decode_error = true;
+                    stream_failed = true;
                     break 'pull;
                 }
                 None => break 'pull, // stream exhausted
@@ -580,7 +699,7 @@ async fn pump_stream_request<R, S>(
     drop(stream);
 
     // Flush any final partial batch.
-    if !any_decode_error && !batch.is_empty() {
+    if !stream_failed && !batch.is_empty() {
         if !emit_chunk(&req, &mut batch, chunk_seq, sink, &cancel).await {
             return;
         }
@@ -602,7 +721,7 @@ async fn pump_stream_request<R, S>(
     let done = RangeReadStreamDonePayload {
         request_id: req.request_id,
         total_chunks: total_chunks_emitted,
-        truncated: any_decode_error,
+        truncated: stream_failed,
         resume,
     };
     let bytes =
@@ -752,9 +871,13 @@ where
 /// Builds a per-request `ChunkSink` targeting the originating peer.
 /// Production: `PeerManagerSinkFactory` that fires on `Lane::Bulk`.
 /// Tests: factory that returns a captured `VecSink`.
+#[async_trait]
 pub trait SinkFactory: Send + Sync {
     type Sink: ChunkSink + 'static;
     fn for_peer(&self, from: PeerId, request_id: u32) -> Self::Sink;
+    /// The clustering order the requesting peer merges replica rows in, from
+    /// the capabilities it advertised (t_f8252859).
+    async fn requester_row_order(&self, from: PeerId) -> RequesterRowOrder;
 }
 
 /// How long a frame waits for a lane that is reconnecting before it is given
@@ -907,12 +1030,26 @@ impl PeerManagerSinkFactory {
     }
 }
 
+#[async_trait]
 impl SinkFactory for PeerManagerSinkFactory {
     type Sink = PeerFireSink;
 
     fn for_peer(&self, from: PeerId, request_id: u32) -> PeerFireSink {
         let (host_id, _addr) = from;
         PeerFireSink::new(self.peers.clone(), host_id, request_id)
+    }
+
+    async fn requester_row_order(&self, from: PeerId) -> RequesterRowOrder {
+        let (host_id, _addr) = from;
+        let capabilities = self.peers.peer_capabilities(host_id).await;
+        if capabilities.is_none() {
+            tracing::warn!(
+                peer = %host_id,
+                "range stream request from a peer with no recorded capabilities; streaming \
+                 raw clustering byte order, as to a build before clustering-order version 2"
+            );
+        }
+        RequesterRowOrder::from_capabilities(capabilities)
     }
 }
 
@@ -998,6 +1135,7 @@ where
         };
 
         let sink = self.sink_factory.for_peer(from, req.request_id);
+        let row_order = self.sink_factory.requester_row_order(from).await;
         let reader = self.reader.clone();
         let chunk_size = self.chunk_size;
         let token = CancellationToken::new();
@@ -1006,7 +1144,8 @@ where
 
         TaskPool::current("range-stream-request").spawn(async move {
             let request_id = req.request_id;
-            handle_stream_request_with_cancel(req, reader, &sink, chunk_size, token).await;
+            handle_stream_request_for_requester(req, row_order, reader, &sink, chunk_size, token)
+                .await;
             cancellations.remove(&request_id);
         });
 
@@ -1424,6 +1563,193 @@ mod tests {
         assert!(done.resume.is_none());
     }
 
+    /// A signed `int` clustering key as the storage layer encodes it.
+    fn int_ck(v: i32) -> Vec<u8> {
+        v.to_be_bytes().to_vec()
+    }
+
+    /// Every chunk's rows, flattened to (partition key, clustering) in order.
+    fn streamed_rows(frames: &[Message]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        frames
+            .iter()
+            .filter(|f| matches!(f, Message::RangeReadStreamChunk(_)))
+            .flat_map(|f| {
+                decode_chunk(f).partitions.into_iter().flat_map(|p| {
+                    let pk = p.key_bytes.clone();
+                    p.rows.into_iter().map(move |r| (pk.clone(), r.clustering))
+                })
+            })
+            .collect()
+    }
+
+    /// t_f8252859, the old-coordinator half: a 0.38.10 coordinator merges its
+    /// replicas in RAW BYTE order, so this build must stream a partition it
+    /// stores in typed order (-2, -1, 0, 1) to such a requester as bytes
+    /// (0, 1, -2, -1). A typed requester gets the stored order unchanged.
+    #[tokio::test]
+    async fn a_requester_without_clustering_order_v2_gets_raw_byte_order() {
+        let cks: Vec<Vec<u8>> = [-2, -1, 0, 1].into_iter().map(int_ck).collect();
+        let ck_refs: Vec<&[u8]> = cks.iter().map(Vec::as_slice).collect();
+        let partition = clustered_partition(b"P", &ck_refs);
+        let reader = Arc::new(StaticReader {
+            partitions: vec![partition],
+        });
+
+        let old = VecSink::new();
+        handle_stream_request_for_requester(
+            req(31),
+            RequesterRowOrder::RawBytes,
+            reader.clone(),
+            &old,
+            8,
+            CancellationToken::new(),
+        )
+        .await;
+        let bytes_order: Vec<Vec<u8>> = [0, 1, -2, -1].into_iter().map(int_ck).collect();
+        assert_eq!(
+            streamed_rows(&old.take())
+                .into_iter()
+                .map(|r| r.1)
+                .collect::<Vec<_>>(),
+            bytes_order,
+            "a raw-byte-order requester must receive the partition in byte order"
+        );
+
+        let new = VecSink::new();
+        handle_stream_request_for_requester(
+            req(32),
+            RequesterRowOrder::Typed,
+            reader,
+            &new,
+            8,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            streamed_rows(&new.take())
+                .into_iter()
+                .map(|r| r.1)
+                .collect::<Vec<_>>(),
+            cks,
+            "a typed requester gets the stored order"
+        );
+    }
+
+    /// A partition split across fragments whose typed and byte orders differ
+    /// cannot be put in byte order without holding all of it, so the stream
+    /// ends with a TRUNCATED Done (the requester fails the read) instead of
+    /// rows the old coordinator would duplicate.
+    #[tokio::test]
+    async fn a_wide_partition_out_of_byte_order_across_fragments_is_refused() {
+        let neg = int_ck(-1);
+        let pos = int_ck(5);
+        let reader = Arc::new(StaticReader {
+            partitions: vec![
+                clustered_partition(b"P", &[neg.as_slice()]),
+                clustered_partition(b"P", &[pos.as_slice()]),
+            ],
+        });
+        let sink = VecSink::new();
+        handle_stream_request_for_requester(
+            req(33),
+            RequesterRowOrder::RawBytes,
+            reader,
+            &sink,
+            1,
+            CancellationToken::new(),
+        )
+        .await;
+        let frames = sink.take();
+        let done = decode_done(frames.last().expect("terminator"));
+        assert!(
+            done.truncated,
+            "a partition out of byte order across fragments must be refused, got {} chunk(s)",
+            done.total_chunks
+        );
+    }
+
+    /// A table whose clustering column is a signed `int`, so its typed order
+    /// and raw byte order differ.
+    struct IntClusteredReader {
+        partitions: Vec<Partition>,
+    }
+    impl StreamRangeReader for IntClusteredReader {
+        fn clustering_order(
+            &self,
+            _table_id: &TableId,
+        ) -> ferrosa_common::Result<ferrosa_common::ClusteringComparator> {
+            Ok(ferrosa_common::ClusteringComparator::from_types(["int"]))
+        }
+        fn range_iter<'a>(
+            &'a self,
+            _table_id: &TableId,
+            _projected_regular_ordinals: Option<&'a [u16]>,
+            _start: Option<&'a ferrosa_common::key::DecoratedKey>,
+        ) -> ferrosa_common::Result<PartitionStream<'a>> {
+            let items: Vec<ferrosa_common::Result<Partition>> =
+                self.partitions.iter().cloned().map(Ok).collect();
+            Ok(Box::pin(futures::stream::iter(items)))
+        }
+    }
+
+    /// A raw-byte-order requester resumes after its own last row in BYTE
+    /// order, so the resume filter must compare bytes even though the table's
+    /// order is `int`: resuming after `1` (bytes 00000001) must still deliver
+    /// -2 and -1 (bytes ff...), which the typed order would drop.
+    #[tokio::test]
+    async fn a_raw_byte_order_resume_filters_by_bytes() {
+        let cks: Vec<Vec<u8>> = [-2, -1, 0, 1].into_iter().map(int_ck).collect();
+        let ck_refs: Vec<&[u8]> = cks.iter().map(Vec::as_slice).collect();
+        let reader = Arc::new(IntClusteredReader {
+            partitions: vec![clustered_partition(b"P", &ck_refs)],
+        });
+        let sink = VecSink::new();
+        let mut request = req(34);
+        request.start_key = Some(b"P".to_vec());
+        request.start_clustering = Some(int_ck(1));
+        handle_stream_request_for_requester(
+            request,
+            RequesterRowOrder::RawBytes,
+            reader,
+            &sink,
+            8,
+            CancellationToken::new(),
+        )
+        .await;
+        let expect: Vec<Vec<u8>> = [-2, -1].into_iter().map(int_ck).collect();
+        assert_eq!(
+            streamed_rows(&sink.take())
+                .into_iter()
+                .map(|r| r.1)
+                .collect::<Vec<_>>(),
+            expect
+        );
+    }
+
+    /// Only a requester that advertised the bit gets typed order; an old
+    /// build's bits (0.38.10 tops out at bit 11) and an unknown peer get bytes.
+    #[test]
+    fn the_requester_order_follows_the_clustering_order_v2_bit() {
+        use ferrosa_net::handshake::{CAP_CLUSTERING_ORDER_V2, CAP_RAFT_REPAIR_SNAPSHOT};
+        assert_eq!(
+            RequesterRowOrder::from_capabilities(None),
+            RequesterRowOrder::RawBytes
+        );
+        let v0_38_10 = (CAP_RAFT_REPAIR_SNAPSHOT << 1) - 1;
+        assert_eq!(
+            RequesterRowOrder::from_capabilities(Some(v0_38_10)),
+            RequesterRowOrder::RawBytes
+        );
+        assert_eq!(
+            RequesterRowOrder::from_capabilities(Some(CAP_CLUSTERING_ORDER_V2)),
+            RequesterRowOrder::Typed
+        );
+        assert_eq!(
+            RequesterRowOrder::from_capabilities(Some(ferrosa_net::handshake::LOCAL_CAPABILITIES)),
+            RequesterRowOrder::Typed
+        );
+    }
+
     /// Test reader that always fails at open time — exercises the
     /// open-error → truncated-Done path.
     struct FailingReader;
@@ -1810,10 +2136,14 @@ mod tests {
     #[tokio::test]
     async fn rpc_handler_ignores_non_request_messages() {
         struct StaticFactory;
+        #[async_trait]
         impl SinkFactory for StaticFactory {
             type Sink = VecSink;
             fn for_peer(&self, _from: PeerId, _request_id: u32) -> VecSink {
                 VecSink::new()
+            }
+            async fn requester_row_order(&self, _from: PeerId) -> RequesterRowOrder {
+                RequesterRowOrder::Typed
             }
         }
         let handler = RangeReadStreamRequestHandler::new(
@@ -2003,10 +2333,14 @@ mod tests {
     #[tokio::test]
     async fn rpc_handler_drops_undecodable_request() {
         struct StaticFactory;
+        #[async_trait]
         impl SinkFactory for StaticFactory {
             type Sink = VecSink;
             fn for_peer(&self, _from: PeerId, _request_id: u32) -> VecSink {
                 VecSink::new()
+            }
+            async fn requester_row_order(&self, _from: PeerId) -> RequesterRowOrder {
+                RequesterRowOrder::Typed
             }
         }
         let handler = RangeReadStreamRequestHandler::new(

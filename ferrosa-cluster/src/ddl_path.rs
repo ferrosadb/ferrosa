@@ -284,6 +284,9 @@ impl DdlPath {
                 node_map,
                 relay,
             } => {
+                // Before anything is proposed or forwarded: a width no member
+                // can lose (CL-102).
+                require_members_read_char_width(raft, peer_manager, node_map, &op).await?;
                 let resolve = |leader_node_id: u64| {
                     node_map
                         .read()
@@ -1667,6 +1670,170 @@ fn ddl_op_target(op: &DdlOperation) -> String {
             index,
         } => format!("DropIndex {keyspace}.{table}.{index}"),
         other => ddl_op_kind(other).to_string(),
+    }
+}
+
+/// One other member of the Raft group, as the char(n) gate sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GroupMember {
+    /// openraft node id.
+    node_id: u64,
+    /// Host id, when this node has mapped the member to one.
+    host_id: Option<Uuid>,
+    /// Capability bits the member last advertised; `None` when no handshake
+    /// with it has been seen.
+    capabilities: Option<u32>,
+}
+
+/// Why `members` cannot all read a `char(n)` width, or `None` when they can.
+/// An unmapped or never-connected member counts as not reading it.
+fn char_width_unreadable_by(members: &[GroupMember]) -> Option<String> {
+    let missing: Vec<String> = members
+        .iter()
+        .filter(|m| !crate::raft_forward_encoding::member_reads_char_width(m.capabilities))
+        .map(|m| {
+            let who = match m.host_id {
+                Some(host_id) => format!("node {} ({host_id})", m.node_id),
+                None => format!("node {} (host id not known here)", m.node_id),
+            };
+            match m.capabilities {
+                Some(_) => format!("{who}: its build does not store a char(n) width"),
+                None => format!("{who}: not connected, so its build is unknown"),
+            }
+        })
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "a char(n) column needs every node of the cluster to run a build that stores its \
+         width, and these do not: {}. Finish the upgrade of every node, then retry the \
+         statement",
+        missing.join("; ")
+    ))
+}
+
+/// The cluster feature gate for a `char(n)` width (CL-102): refuse, before
+/// anything is proposed or forwarded, a DDL whose Raft command carries a
+/// `char_width` while any other member of the Raft group (voter or learner)
+/// has not advertised `CAP_RAFT_SCHEMA_CHAR_WIDTH`.
+///
+/// Without it a rolling upgrade from 0.38.10 (what ferrosa-installer 0.8.5
+/// ships) breaks one of two ways, both measured on real processes: with an
+/// upgraded leader, the entry is written in the `char_width` layout, every
+/// 0.38.10 follower fails each AppendEntries after it, and Raft stops
+/// committing any DDL until the roll ends; with a 0.38.10 leader, the JSON
+/// `PairDdlForward` body's width is ignored and the table is committed
+/// without it, silently and for good. Losing data or wedging Raft is worse
+/// than refusing one statement until the roll is done.
+async fn require_members_read_char_width(
+    raft: &FerrosRaft,
+    peer_manager: &PeerManager,
+    node_map: &RwLock<HashMap<u64, Uuid>>,
+    op: &DdlOperation,
+) -> Result<()> {
+    if !crate::raft_forward_codec::carries_char_width(&ddl_op_to_raft_command(op).op) {
+        return Ok(());
+    }
+    let metrics = raft.metrics().borrow().clone();
+    let others: Vec<u64> = metrics
+        .membership_config
+        .membership()
+        .nodes()
+        .map(|(node_id, _)| *node_id)
+        .filter(|node_id| *node_id != metrics.id)
+        .collect();
+    let mut members = Vec::with_capacity(others.len());
+    for node_id in others {
+        let host_id = node_map
+            .read()
+            .expect("node_map lock poisoned")
+            .get(&node_id)
+            .copied();
+        let capabilities = match host_id {
+            Some(host_id) => peer_manager.peer_capabilities(host_id).await,
+            None => None,
+        };
+        members.push(GroupMember {
+            node_id,
+            host_id,
+            capabilities,
+        });
+    }
+    match char_width_unreadable_by(&members) {
+        None => Ok(()),
+        Some(why) => {
+            tracing::warn!(reason = %why, "refused a char(n) DDL during a mixed-version cluster");
+            Err(crate::error::ClusterErrorKind::DdlNeedsUpgradedMembers(why).into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod char_width_gate_tests {
+    use super::*;
+    use crate::raft_forward_encoding::{CAP_RAFT_SCHEMA_CAPNP, CAP_RAFT_SCHEMA_CHAR_WIDTH};
+
+    fn member(node_id: u64, capabilities: Option<u32>) -> GroupMember {
+        GroupMember {
+            node_id,
+            host_id: Some(Uuid::from_u128(u128::from(node_id))),
+            capabilities,
+        }
+    }
+
+    /// 0.38.10's `LOCAL_CAPABILITIES` (9204ae8ab `ferrosa_net::handshake`):
+    /// bits 0..=5 and 7..=11, including `CAP_RAFT_SCHEMA_CAPNP`, never the
+    /// width bit.
+    const V0_38_10: u32 = 0b1111_1011_1111;
+
+    #[test]
+    fn the_0_38_10_advertisement_has_the_frame_bit_and_not_the_width_bit() {
+        assert_eq!(V0_38_10 & CAP_RAFT_SCHEMA_CAPNP, CAP_RAFT_SCHEMA_CAPNP);
+        assert_eq!(V0_38_10 & CAP_RAFT_SCHEMA_CHAR_WIDTH, 0);
+    }
+
+    #[test]
+    fn every_member_upgraded_passes_and_a_standalone_group_passes() {
+        let upgraded = Some(ferrosa_net::handshake::LOCAL_CAPABILITIES);
+        assert_eq!(
+            char_width_unreadable_by(&[member(1, upgraded), member(2, upgraded)]),
+            None
+        );
+        assert_eq!(char_width_unreadable_by(&[]), None);
+    }
+
+    #[test]
+    fn a_0_38_10_member_is_refused_by_name_with_the_way_out() {
+        let why = char_width_unreadable_by(&[
+            member(1, Some(V0_38_10 | CAP_RAFT_SCHEMA_CHAR_WIDTH)),
+            member(2, Some(V0_38_10)),
+        ])
+        .expect("a 0.38.10 member must refuse a width");
+        assert!(why.contains("node 2"), "{why}");
+        assert!(
+            !why.contains("node 1"),
+            "an upgraded member is not named: {why}"
+        );
+        assert!(why.contains("char(n)") && why.contains("upgrade"), "{why}");
+    }
+
+    #[test]
+    fn an_unknown_or_unmapped_member_is_not_assumed_upgraded() {
+        let why = char_width_unreadable_by(&[
+            member(3, None),
+            GroupMember {
+                node_id: 4,
+                host_id: None,
+                capabilities: None,
+            },
+        ])
+        .expect("unknown members must refuse a width");
+        assert!(
+            why.contains("node 3") && why.contains("not connected"),
+            "{why}"
+        );
+        assert!(why.contains("node 4 (host id not known here)"), "{why}");
     }
 }
 

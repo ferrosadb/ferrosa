@@ -90,8 +90,22 @@ test-group = "timing-sensitive"
 slow-timeout = { period = "900s", terminate-after = 1 }
 
 [[profile.default.overrides]]
-# `bulk_write_stability` asserts absolute write-latency bounds (sequential p99
-# under 100 ms, probe p99 under 300 ms) and every test in it is `#[serial]`,
+# `bulk_writes_do_not_starve_probe_latency` and
+# `sequential_bulk_writes_complete_without_timeout` bound a pair write in
+# units of an injected 400 ms commit-log sync, relative to a write measured
+# in the same test (forge t_b24a060d), no longer against 300 ms / 100 ms
+# constants that timed F_FULLFSYNC on a disk other processes share (722 ms in
+# CI, t_389eb8b4). Each sample still contains the real device sync, which the
+# relative bound cancels only as long as it stays well under half a sync, so
+# they stay in the serialized group with the other timing tests. The real
+# device's latency is the perf job's (t_2739a726).
+filter = "binary(bulk_write_stability) & (test(=bulk_writes_do_not_starve_probe_latency) | test(=sequential_bulk_writes_complete_without_timeout))"
+test-group = "timing-sensitive"
+
+[[profile.default.overrides]]
+# `bulk_write_stability` asserted absolute write-latency bounds (sequential
+# p99 under 100 ms, probe p99 under 300 ms; now counted in injected syncs,
+# above) and every test in it is `#[serial]`,
 # because they hammer one pair's commit log and a burst writer next to a
 # latency probe measures the burst. `#[serial]` is a process-local lock, so
 # under nextest (one process per test) it excludes nothing -- the same defect
@@ -192,6 +206,20 @@ test-group = "timing-sensitive"
 # harness does not currently expose.
 [[profile.default.overrides]]
 filter = "binary(ddl_leader_wait)"
+test-group = "timing-sensitive"
+
+# `pg_stalled_reader_holds_no_thread` bounds another session's 30,000-row
+# SELECT at 20 s beside eight stalled clients. That SELECT is ~5,800 scan
+# pause/resume cycles, each a hop between threads, so its wall time follows
+# host load: with NO stalled client it took 0.57-0.65 s on an idle Mac and
+# 7.5-8.7 s on the same Mac under other builds. It failed at :148 on main
+# (run 49383056984, 2026-12-14) and on #764 (run 49682390689) once the shard
+# map put it beside range_scan_multi_replica_paging, with no change on its
+# path. Same class as leadership_handoff and ddl_leader_wait above, which have
+# this group for the same reason. The bound and assertions are unchanged; the
+# pause cost is t_be3ffdfe.
+[[profile.default.overrides]]
+filter = "binary(pg_stalled_reader_holds_no_thread)"
 test-group = "timing-sensitive"
 
 [profile.default]

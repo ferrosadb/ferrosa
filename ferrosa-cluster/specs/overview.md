@@ -76,7 +76,7 @@ repair or prove legacy/mixed-version peer receipts.
 
 | Module | Responsibility |
 |--------|----------------|
-| `raft/` | openraft type config, `FerrosStateMachine`/`RaftState`, `SledLogStore` (log appends and vote saves report durability from the `raft-log-flush` thread, off the Raft core loop; CL-95), network, handlers, `election_guard`, `snapshot_pusher`, `snapshot_transport`, `multi_dc_apply`, `group_id` |
+| `raft/` | openraft type config, `FerrosStateMachine`/`RaftState`, `SledLogStore` (log appends and vote saves report durability from the `raft-log-flush` thread, off the Raft core loop; CL-95. That thread is the log's only writer: appends are staged in memory and readable at once, and the core never waits for sled's flush lock; CL-105), network, handlers, `election_guard`, `snapshot_pusher`, `snapshot_transport`, `multi_dc_apply`, `group_id` |
 | `coordinator/` | `ClusterCoordinator`: `write`, `read`, `batch` (batchlog), `cl_routing`, `truncate`, streaming range reads (`range_read_stream`, `stream_*`) |
 | `consistency.rs` | `ConsistencyLevel` enum, `block_for`/`block_for_dc`, wire + string codecs |
 | `controller/` | `ModeController`, `ClusterStateHolder`, `bootstrap/` 8-phase pipeline, `membership` (`MembershipChanger`), `cluster_rejoin`, `invite`, `operator`, `peer_*` |
@@ -88,7 +88,7 @@ repair or prove legacy/mixed-version peer receipts.
 | `hints/` | per-peer hint segments, delivery/replay, CRC + crash recovery |
 | `accord/` | EPaxos-family transactions: coordinator, state machine, bounded decided-txn record (`finalized.rs`, CL-36), recovery, dep-wait, cross-shard/DC, electorate, durability, deterministic test cluster |
 | `state.rs` | `SingleNodeClusterState` / `PairClusterState` / `RaftClusterState` |
-| `write_path.rs`, `raft_forward.rs`, `raft_forward_codec.rs`, `ddl_path.rs`, `index_coordination.rs`, `streaming/`, `system_table_*` | write routing, leader forwarding (incl. the Cap'n Proto frame for the forwarded schema/membership `RaftCommand`), DDL routing, index build coordination, SSTable streaming, system-table persistence |
+| `write_path.rs`, `raft_forward.rs`, `raft_forward_codec.rs`, `raft_forward_encoding.rs`, `ddl_path.rs`, `index_coordination.rs`, `streaming/`, `system_table_*` | write routing, leader forwarding (incl. the Cap'n Proto frame for the forwarded schema/membership `RaftCommand`), DDL routing, index build coordination, SSTable streaming, system-table persistence |
 
 ## Data flow (summary)
 

@@ -7743,12 +7743,10 @@ async fn route_select_user_table_inner(
                         .load()
                         .fulltext_search_stream(&table_id, index_name, fts_query, &table_strategy)
                         .await
-                        .map_err(|e| CqlError::Invalid(format!("fts_match search failed: {e}")))?;
+                        .map_err(fts_search_error)?;
                     let mut matched: Vec<(Vec<u8>, f64)> = Vec::new();
                     while let Some(item) = rx.recv().await {
-                        let batch = item.map_err(|e| {
-                            CqlError::Invalid(format!("fts_match search failed: {e}"))
-                        })?;
+                        let batch = item.map_err(fts_search_error)?;
                         matched.extend(batch.into_iter().map(|key| (key, 0.0)));
                     }
                     (matched, true)
@@ -7764,7 +7762,7 @@ async fn route_select_user_table_inner(
                             &table_strategy,
                         )
                         .await
-                        .map_err(|e| CqlError::Invalid(format!("fts_match search failed: {e}")))?;
+                        .map_err(fts_search_error)?;
                     let complete = fts_limit.is_none_or(|k| matches.len() < k);
                     (matches, complete)
                 };
@@ -8490,7 +8488,7 @@ async fn route_select_user_table_inner(
             let partitions = state
                 .engine
                 .ann_search_partitions(&table_id, &index_name, &query, k, ANN_EF_SEARCH)
-                .map_err(|e| CqlError::ServerError(format!("ANN index search failed: {e}")))?;
+                .map_err(ann_search_error)?;
 
             // Observability parity with the other index types (Phase 3): an ANN
             // index consult is an index hit, not a full scan.
@@ -17502,6 +17500,28 @@ fn persist_index_row_direct(engine: &StorageEngine, index: &IndexMetadata) {
             "router: failed to persist system_schema.indexes row (Direct DDL)"
         );
     }
+}
+
+/// A failed `fts_match` search, as the client sees it. A refusal that clears by
+/// itself (a node is building the index) keeps its retryable code; `Invalid`
+/// would tell the driver the query is wrong.
+fn fts_search_error(error: ferrosa_cluster::error::ClusterError) -> CqlError {
+    let text = format!("fts_match search failed: {error}");
+    let mapped = CqlError::from(error);
+    match mapped.kind() {
+        crate::error::CqlErrorKind::Overloaded(_) | crate::error::CqlErrorKind::PeerNotReady(_) => {
+            mapped
+        }
+        _ => CqlError::Invalid(text),
+    }
+}
+
+/// A failed `ANN OF` search; retryable refusals as in [`fts_search_error`].
+fn ann_search_error(error: ferrosa_common::Error) -> CqlError {
+    if error.is_backpressure() {
+        return CqlError::from(error);
+    }
+    CqlError::ServerError(format!("ANN index search failed: {error}"))
 }
 
 /// Tombstone a `system_schema.indexes` row for standalone (Direct) DROP INDEX.
@@ -33044,6 +33064,8 @@ mod tests {
         engine.register_table(schema).unwrap();
 
         let table_id = ferrosa_storage::TableId::new("fts_ks", "articles");
+        // A search of an index the engine does not declare is refused.
+        engine.add_fulltext_index(&table_id, "body", 0).unwrap();
 
         // Build FTI bytes for 3 docs.
         let doc_texts = [
@@ -35295,6 +35317,41 @@ mod tests {
         assert!(
             persisted.iter().all(|role| role.name != "dr_role"),
             "DROP ROLE must tombstone the durable role row"
+        );
+    }
+
+    /// "Being built" must reach the driver as retryable, from this node or a
+    /// peer; a search nothing will fix must not.
+    #[test]
+    fn a_search_refused_while_its_index_builds_is_retryable_to_the_client() {
+        use ferrosa_cluster::error::ClusterError;
+        let building = || {
+            ferrosa_common::Error::from(ferrosa_common::ErrorKind::Overloaded {
+                reason: "index 'idx_body' is being built".into(),
+                table: "ks.t".into(),
+            })
+        };
+        let undeclared = || ferrosa_common::Error::InvalidData("not declared".into());
+        for error in [
+            fts_search_error(ClusterError::Storage(building())),
+            fts_search_error(ClusterError::Overloaded(building().to_string())),
+            ann_search_error(building()),
+        ] {
+            assert!(
+                matches!(error.kind(), crate::error::CqlErrorKind::Overloaded(_)),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("idx_body"), "{error}");
+        }
+        let fts = fts_search_error(ClusterError::Storage(undeclared()));
+        assert!(
+            matches!(fts.kind(), crate::error::CqlErrorKind::Invalid(_)),
+            "{fts:?}"
+        );
+        let ann = ann_search_error(undeclared());
+        assert!(
+            matches!(ann.kind(), crate::error::CqlErrorKind::ServerError(_)),
+            "{ann:?}"
         );
     }
 

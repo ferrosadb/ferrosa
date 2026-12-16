@@ -36,8 +36,8 @@
 #   KEYS OPS WORKERS RF    generator args (defaults 8 300 8 3 — the nightly's
 #                          fault-free args)
 #   JAVA_HOME              JDK for lein (default /opt/homebrew/opt/openjdk@17)
-#   CARGO_TARGET_DIR       host cargo target dir for the generator (default
-#                          <suite>/.target-elle; kept OUT of the repo)
+#   (the generator builds into cargo's own target dir, managed by mbx where it
+#    is active; the script asks cargo for the path rather than setting one)
 #   READY_TIMEOUT          seconds to wait for 3/3 nodes (default 240)
 #
 # Idempotent: `down` first, `down` last, and the evidence dir is created fresh.
@@ -52,7 +52,6 @@ OPS="${OPS:-300}"
 WORKERS="${WORKERS:-8}"
 RF="${RF:-3}"
 JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(dirname "$ROOT_DIR")/.target-elle}"
 READY_TIMEOUT="${READY_TIMEOUT:-240}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_DIR="${1:-$ROOT_DIR/deploy/local-elle/evidence/$STAMP}"
@@ -145,11 +144,14 @@ log "cluster formed: 3/3 running, ready, cluster mode, 3-node Normal ring"
 # --- Generator -------------------------------------------------------------
 log "building the CQL list-append generator"
 ulimit -n 8192 2>/dev/null || log "WARN: could not raise the file-descriptor limit"
-CARGO_TARGET_DIR="$CARGO_TARGET_DIR" cargo build --release -q \
+cargo build --release -q \
   --manifest-path "$ROOT_DIR/Cargo.toml" \
   -p ferrosa-jepsen --example elle_list_append >> "$GEN_LOG" 2>&1 \
   || die "failed to build the generator — see $GEN_LOG"
-GEN_BIN="$CARGO_TARGET_DIR/release/examples/elle_list_append"
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT_DIR/Cargo.toml" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')" \
+  || die "cargo metadata failed; cannot locate the generator"
+GEN_BIN="$TARGET_DIR/release/examples/elle_list_append"
 [ -x "$GEN_BIN" ] || die "generator binary not at $GEN_BIN"
 
 log "generator: keys=$KEYS ops/worker=$OPS workers=$WORKERS rf=$RF -> $OUT_EDN"

@@ -561,6 +561,16 @@ and do not retry a write timeout for a non-idempotent statement, and a DDL that
 was never confirmed must be retried, never treated as done. The statement stays
 out of the success path — an unconfirmed DDL is always an error.
 
+### A DDL the cluster cannot yet represent
+
+`ClusterErrorKind::DdlNeedsUpgradedMembers(why)`: raised by ferrosa-cluster's
+`ddl_path` before it proposes a DDL that carries a `char(n)` width while a Raft
+member runs a build that cannot store it, such as 0.38.10 during a rolling
+upgrade (CL-102). It maps to `CqlError::Invalid(why)`, like the
+`sstable_format = 'fnf'` gate. A driver must not retry it as if a node were
+down: the statement succeeds only after every named node is upgraded, and
+nothing was applied.
+
 ### A peer that refused as not ready
 
 A forwarded request the peer refused with `RemoteFailureKind::NotReady` (no Raft

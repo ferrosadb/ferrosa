@@ -811,6 +811,12 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 tracing::warn!(error = %e, "legacy string-matched cluster storage backpressure error");
                 Self::Overloaded(format!("storage backpressure: {e}"))
             }
+            // A DDL the cluster cannot yet represent (CL-102): the statement is
+            // refused as invalid, like the `sstable_format = 'fnf'` gate, so a
+            // client does not retry it as if a node were merely down.
+            ferrosa_cluster::error::ClusterErrorKind::DdlNeedsUpgradedMembers(why) => {
+                Self::Invalid(why)
+            }
             other => Self::ServerError(format!("cluster error: {other}")),
         }
     }

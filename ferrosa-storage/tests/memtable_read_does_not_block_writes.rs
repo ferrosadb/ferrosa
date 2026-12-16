@@ -20,17 +20,25 @@
 //!
 //! ## The shapes
 //!
-//! 1. `a_held_arc_makes_the_next_write_copy_on_write_and_stale` — the defect,
-//!    kept as the **negative control**. `Arc::make_mut` at refcount > 1
-//!    deep-clones, so a holder keeps the pre-write image while the memtable owns
-//!    the post-write one. If that stops holding, the rule below has lost its
-//!    teeth.
-//! 2. `a_write_with_no_holder_is_visible_immediately` — the other half of the
-//!    control: with no outstanding `Arc` the same write merges in place.
-//! 3. `borrowed_visit_keeps_the_memtable_the_sole_owner` — THE RULE. A borrowed
-//!    visit must not raise the partition's strong count.
-//! 4. `range_iter_does_inflate_the_partition_refcount` — the control proving that
-//!    measurement can actually see the defect.
+//! Since t_1150572d a partition's rows live in a path-copying trie
+//! (`memtable/row_trie.rs`) behind the partition lock, and every scan builds
+//! its `Partition` from an O(1) clone of the trie taken under the lock and
+//! dropped before the consumer sees the result. So the defect above now has a
+//! different shape: a reader that kept a share of the trie would make the next
+//! write path-copy the leaves it touches. The tests pin that no read leaves
+//! such a share behind.
+//!
+//! 1. `a_held_read_is_a_snapshot` — a consumer holding a read result keeps the
+//!    image it read, and the memtable takes the write.
+//! 2. `a_write_with_no_holder_is_visible_immediately` — the write lands.
+//! 3. `borrowed_visit_leaves_the_trie_unshared` — THE RULE. While a borrowed
+//!    visit runs, a write next to a row the visit can see must not copy that
+//!    row's leaf: the row is referenced by the trie and by the visit's
+//!    partition, nothing more.
+//! 4. `a_held_read_result_leaves_the_trie_unshared` — the same for an owned
+//!    `range_iter` result held across the write.
+//! 5. `the_row_count_sees_every_holder` — the control proving the measurement
+//!    counts holders, so 3 and 4 cannot pass vacuously.
 //! 5. `cloned_visit_releases_the_guard_before_the_callback` — the bounded-hold
 //!    path: the guard is released before the callback (a write from inside it
 //!    would otherwise deadlock on parking_lot's non-reentrant lock).
@@ -51,11 +59,10 @@
 //! These tests therefore assert **observable behaviour** instead, which is both
 //! deterministic and load-independent:
 //!
-//! - the strong count of a partition's `Arc` while a borrowed visit runs
-//!   (`Memtable::get` bumps by exactly one, so the sole-owner reading is 2);
-//! - the *staleness* a held `Arc` suffers when the next write copy-on-writes —
-//!   `Arc::make_mut` deep-clones, so the holder keeps the pre-write image while
-//!   the memtable owns the post-write one;
+//! - the strong count of a row's `Arc`: the trie holds one and each built
+//!   `Partition` holding the row holds one. A leaf copied by a write would hold
+//!   one more, so a count above the holders the test can name is a copy;
+//! - the *staleness* of a held read: it keeps the pre-write image;
 //! - the number of partitions a bounded visit actually touches.
 //!
 //! Each has a negative control so it cannot pass vacuously.
@@ -112,52 +119,43 @@ fn fill(mem: &SkipListMemtable, k: &DecoratedKey, s: &TableSchema) {
         .expect("warm put");
 }
 
-/// NEGATIVE CONTROL: the defect, pinned — **without** the allocation counter.
-///
-/// The counter is process-wide and not thread-aware, so any test that reads it is
-/// wrong under the default parallel harness (and `--test-threads=1` is not
-/// something this file can impose on its own runner). It is also unnecessary: the
-/// *effect* of `Arc::make_mut`'s copy-on-write is directly observable.
-///
-/// When a consumer holds a clone of the memtable's `Arc` and a write lands,
-/// `make_mut` deep-clones the partition before mutating — so the consumer's copy
-/// stays permanently stale. When nothing holds it, the same write is visible in
-/// the memtable immediately. That difference is the copy-on-write, and it is
-/// deterministic and load-independent.
-///
-/// If this ever stops reproducing, the borrowed-scan guard below has lost its
-/// teeth and must be re-derived.
+/// A held read result is a snapshot: it keeps the image it read while the
+/// memtable takes the next write.
 #[test]
-fn a_held_arc_makes_the_next_write_copy_on_write_and_stale() {
+fn a_held_read_is_a_snapshot() {
     let mem = SkipListMemtable::new();
     let s = schema();
     let k = key("pk");
     fill(&mem, &k, &s);
     let rows_before = mem.get(&k).unwrap().unwrap().rows.len();
 
-    // A consumer holds what `range_iter().next()` would have handed it.
-    let held: std::sync::Arc<Partition> = mem.get(&k).unwrap().expect("partition present");
-    assert!(std::sync::Arc::strong_count(&held) > 1);
-
+    let held: Arc<Partition> = mem.get(&k).unwrap().expect("partition present");
     mem.put(&k, Arc::new(row(9_002, b"with-reader", 9_002)), &s)
         .unwrap();
 
     assert_eq!(
         held.rows.len(),
         rows_before,
-        "the held Arc must NOT see the write: `Arc::make_mut` at refcount > 1 must \
-         have deep-cloned the partition. It saw the write, so copy-on-write is no \
-         longer manifesting and the guard below is measuring nothing."
+        "a held read must keep its image"
     );
-
-    // And the write did land — in the cloned partition the memtable now owns.
     let after = mem.get(&k).unwrap().unwrap();
     assert_eq!(
         after.rows.len(),
         rows_before + 1,
-        "the write must have been applied to the memtable's (fresh) partition"
+        "the write must have been applied to the memtable"
     );
 }
+
+/// The `Arc` of the row with clustering `ck` in a built partition.
+fn row_arc(p: &Partition, ck: i32) -> Arc<Row> {
+    let want = ck.to_be_bytes();
+    let found = p.rows.iter().find(|r| r.clustering == want);
+    Arc::clone(found.unwrap_or_else(|| panic!("row {ck} must be in the partition")))
+}
+
+/// A row in the middle of the partition and a key that lands next to it, so a
+/// write there touches that row's leaf.
+const PROBE_CK: i32 = 200;
 
 /// The other half of the negative control: with NO holder, the same write merges
 /// in place and is visible without any clone.
@@ -179,82 +177,82 @@ fn a_write_with_no_holder_is_visible_immediately() {
     );
 }
 
-/// THE RULE (I-2): a read path that only LOOKS must not inflate the partition
-/// refcount, because a raised refcount makes the next `put` copy-on-write.
+/// THE RULE (I-2): a read must not leave a share of the trie behind, because a
+/// shared leaf makes the next write next to it copy the leaf.
 ///
-/// Measured directly on the observable: the memtable's own `Arc` must stay the
-/// only strong reference while a borrowed visit runs. `Memtable::get` clones the
-/// `Arc` internally, so the count seen from inside a visit is 2 when the
-/// memtable is the sole owner (memtable + the temporary from `get`) and 3 if the
-/// visit itself is holding one.
-///
-/// This is why the regression test is not "hold a lock across the scan": a
-/// borrowed visit DOES hold the value's read guard across the callback, and that
-/// is safe (readers don't block readers). What is fatal is handing the consumer
-/// an owned `Arc` — see the negative control above, where a held `Arc` turns one
-/// write into an O(rows) clone.
+/// Inside a borrowed visit the probe row is referenced by the trie and by the
+/// visit's partition (2), plus the probe clone taken here (3). A write next to
+/// it while the visit runs must leave that at 3: a copied leaf would add one.
 #[test]
-fn borrowed_visit_keeps_the_memtable_the_sole_owner() {
+fn borrowed_visit_leaves_the_trie_unshared() {
     let mem = SkipListMemtable::new();
     let s = schema();
     let k = key("pk");
     fill(&mem, &k, &s);
 
-    // Sanity: without a visit the memtable is the sole owner.
-    {
-        let probe = mem.get(&k).unwrap().expect("partition present");
-        assert_eq!(std::sync::Arc::strong_count(&probe), 2);
-    }
-
-    let mut worst = 0usize;
+    let mut seen = None;
     mem.for_each_partition(None, None, &mut |p: &Partition| {
         if p.key != k {
             return true;
         }
-        // `get` bumps by one, so 2 means the memtable is still the sole owner.
-        // 3 would mean this visit is holding an owned `Arc` — which is exactly
-        // the state that makes a concurrent `put` copy-on-write the partition.
-        if let Some(probe) = mem.get(&k).unwrap() {
-            worst = worst.max(std::sync::Arc::strong_count(&probe));
-        }
+        let probe = row_arc(p, PROBE_CK);
+        mem.put(&k, Arc::new(row(PROBE_CK + 1, b"beside", 9_100)), &s)
+            .expect("a write from inside the visit");
+        seen = Some(Arc::strong_count(&probe));
         true
     });
 
     assert_eq!(
-        worst, 2,
-        "a borrowed visit must not hand out an owned Arc (I-2): the count seen \
-         from inside the visit was {worst}, but 2 is the sole-owner reading. A \
-         higher count means concurrent writes to this partition will deep-clone \
-         it instead of merging in place."
+        seen,
+        Some(3),
+        "inside the visit the probe row must be held by the trie, the visit's \
+         partition and the probe only. More means the write copied a leaf the \
+         visit still shared."
     );
 }
 
-/// Negative control for the same measurement: `range_iter` yields an owned
-/// `Arc`, so the count IS inflated. Pins that the assertion above can actually
-/// detect the defect rather than passing vacuously.
+/// The same rule for an owned `range_iter` result held across the write.
 #[test]
-fn range_iter_does_inflate_the_partition_refcount() {
+fn a_held_read_result_leaves_the_trie_unshared() {
     let mem = SkipListMemtable::new();
     let s = schema();
     let k = key("pk");
     fill(&mem, &k, &s);
 
-    let mut worst = 0usize;
-    for p in mem.range_iter(None, None) {
-        if p.key != k {
-            continue;
-        }
-        // `p` is the owned Arc the consumer holds; `get` bumps again.
-        if let Some(probe) = mem.get(&k).unwrap() {
-            worst = worst.max(std::sync::Arc::strong_count(&probe));
-        }
-    }
+    let held: Vec<Arc<Partition>> = mem.range_iter(None, None).collect();
+    let p = held.iter().find(|p| p.key == k).expect("partition present");
+    let probe = row_arc(p, PROBE_CK);
+    mem.put(&k, Arc::new(row(PROBE_CK + 1, b"beside", 9_100)), &s)
+        .unwrap();
 
-    assert!(
-        worst >= 3,
-        "range_iter must be seen to inflate the refcount for the measurement in \
-         the sibling test to mean anything; observed {worst}"
+    assert_eq!(
+        Arc::strong_count(&probe),
+        3,
+        "trie + held partition + probe; more means the write copied a leaf the \
+         held read still shared"
     );
+}
+
+/// Control for the two above: the row count does see every holder, so a copy
+/// or a leaked share would show.
+#[test]
+fn the_row_count_sees_every_holder() {
+    let mem = SkipListMemtable::new();
+    let s = schema();
+    let k = key("pk");
+    fill(&mem, &k, &s);
+
+    let first = mem.get(&k).unwrap().expect("partition present");
+    let probe = row_arc(&first, PROBE_CK);
+    assert_eq!(Arc::strong_count(&probe), 3, "trie + first + probe");
+    let second = mem.get(&k).unwrap().expect("partition present");
+    assert_eq!(
+        Arc::strong_count(&probe),
+        4,
+        "a second holder must be counted"
+    );
+    drop((first, second));
+    assert_eq!(Arc::strong_count(&probe), 2, "trie + probe");
 }
 
 /// I-2 + I-3: `for_each_partition` stops when the callback says so, so a bounded
@@ -479,5 +477,81 @@ fn write_epoch_advances_only_on_accepted_writes() {
         mem.write_epoch(),
         "a rejected write must not advance the epoch, or the drain could skip a \
          real late write (I-1)"
+    );
+}
+
+/// Rows in a small partition: well below the default small-partition
+/// threshold (`[storage] memtable_small_partition_rows`, 128).
+const SMALL_ROWS: i32 = 10;
+
+/// A memtable holding `k` as a small partition, among a few others.
+fn small_partitions(mem: &dyn Memtable, k: &DecoratedKey, s: &TableSchema) {
+    for name in ["before", "after", "other"] {
+        mem.put(&key(name), Arc::new(row(0, b"v", 1)), s)
+            .expect("put");
+    }
+    for ck in 0..SMALL_ROWS {
+        mem.put(k, Arc::new(row(ck, b"small", i64::from(ck))), s)
+            .expect("put");
+    }
+}
+
+/// t_c79b0200: a whole-partition read of a small partition hands out the
+/// stored partition, never a newly built one. Building one per read made a
+/// scan over many narrow partitions 5-70x slower than the sorted-`Vec`
+/// memtable. Every handle is held alive across the comparison, so equal
+/// addresses mean one allocation, not a freed one reused.
+fn assert_small_reads_share_the_stored_partition(name: &str, mem: &dyn Memtable) {
+    let s = schema();
+    let k = key("small");
+    small_partitions(mem, &k, &s);
+
+    let first = mem.get(&k).unwrap().expect("partition present");
+    let second = mem.get(&k).unwrap().expect("partition present");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "{name}: two gets of a small partition built two partitions"
+    );
+    assert!(
+        Arc::strong_count(&first) >= 3,
+        "{name}: the memtable and both gets must share one partition; count {}",
+        Arc::strong_count(&first)
+    );
+
+    let mut lent = None;
+    mem.scan(None, None, &mut |p: &Partition| {
+        if p.key == k {
+            lent = Some(std::ptr::from_ref(p));
+        }
+        true
+    });
+    assert_eq!(
+        lent,
+        Some(Arc::as_ptr(&first)),
+        "{name}: scan lent a newly built partition, not the stored one"
+    );
+
+    let sources: Vec<Arc<Partition>> = mem.scan_sources(None, None).collect();
+    let source = sources
+        .iter()
+        .find(|p| p.key == k)
+        .expect("scan_sources yields the partition");
+    assert!(
+        Arc::ptr_eq(source, &first),
+        "{name}: scan_sources built a new partition, not the stored one"
+    );
+    assert_eq!(first.rows.len(), SMALL_ROWS as usize, "{name}: every row");
+}
+
+#[test]
+fn small_partition_reads_share_the_stored_partition_skiplist() {
+    assert_small_reads_share_the_stored_partition("skiplist", &SkipListMemtable::new());
+}
+
+#[test]
+fn small_partition_reads_share_the_stored_partition_sharded() {
+    assert_small_reads_share_the_stored_partition(
+        "sharded",
+        &ferrosa_storage::memtable::sharded::ShardedBTreeMemtable::new(4),
     );
 }

@@ -121,10 +121,39 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_RAFT_SCHEMA_CAPNP
     | CAP_FULLTEXT_SCORED
     | CAP_FNF_READ
-    | CAP_MUTATION_GROUP;
+    | CAP_MUTATION_GROUP
+    | CAP_RAFT_SCHEMA_CHAR_WIDTH
+    | CAP_CLUSTERING_ORDER_V2;
 
 /// Can apply bounded groups and return one status byte per mutation.
 pub const CAP_MUTATION_GROUP: u32 = 1 << 14;
+
+/// The node's `ForwardedRaftCommand` reader reads `FwdColumnMetadata.charWidth`
+/// (`ColumnMetadata::char_width`, a PostgreSQL `char(n)` width).
+///
+/// v0.41.4 and v0.41.5 advertise [`CAP_RAFT_SCHEMA_CAPNP`] without this bit.
+/// Their frame has no width field, and a Cap'n Proto reader ignores a field it
+/// does not know, so a width sent to them in the frame would be committed as
+/// `None` with no error. A follower therefore sends a command that carries a
+/// width as a frame ONLY to a leader with this bit, and as bincode otherwise,
+/// where the width forces a layout v0.41.4 refuses by name
+/// (`ferrosa_cluster::raft_forward_encoding`). Bit 6 is not reused: it was
+/// `CAP_JSONB_V1`, which older builds may still advertise.
+pub const CAP_RAFT_SCHEMA_CHAR_WIDTH: u32 = 1 << 15;
+
+/// The node merges replica rows in TYPED clustering order (clustering-order
+/// version 2: `ferrosa_common::ClusteringComparator`), and accepts a streamed
+/// range read whose fragments are in that order.
+///
+/// 0.38.10 (what ferrosa-installer 0.8.5 ships) and every build before
+/// clustering-order version 2 order a partition's rows by their RAW BYTES and
+/// merge replica streams that way, so equal keys from a typed-order replica
+/// never meet and come back twice (t_f8252859). A replica answering a streamed
+/// range read from a requester WITHOUT this bit therefore sends each partition
+/// in raw byte order (`ferrosa_cluster::coordinator::stream_request_handler`).
+/// An unknown requester is treated as lacking it. Appended after
+/// [`CAP_RAFT_SCHEMA_CHAR_WIDTH`]; never renumber.
+pub const CAP_CLUSTERING_ORDER_V2: u32 = 1 << 16;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,6 +440,31 @@ mod tests {
 
     use crate::codec::InternodeCodec;
     use crate::config::NetConfig;
+
+    /// Capability bits are a shipped contract. The char_width bit is new in
+    /// this build, must not collide with any bit a shipped build advertises
+    /// (including the retired `CAP_JSONB_V1`, bit 6), and is advertised.
+    #[test]
+    fn the_char_width_capability_bit_is_pinned_and_advertised() {
+        assert_eq!(CAP_RAFT_SCHEMA_CHAR_WIDTH, 1 << 15);
+        assert_eq!(CAP_RAFT_SCHEMA_CAPNP, 1 << 7);
+        let retired_jsonb_v1 = 1 << 6;
+        let other_bits = (LOCAL_CAPABILITIES & !CAP_RAFT_SCHEMA_CHAR_WIDTH) | retired_jsonb_v1;
+        assert_eq!(other_bits & CAP_RAFT_SCHEMA_CHAR_WIDTH, 0);
+        assert_ne!(LOCAL_CAPABILITIES & CAP_RAFT_SCHEMA_CHAR_WIDTH, 0);
+        assert_ne!(LOCAL_CAPABILITIES & CAP_RAFT_SCHEMA_CAPNP, 0);
+    }
+
+    /// The clustering-order-v2 bit (t_f8252859) is appended after the
+    /// char_width bit, collides with no other advertised bit, and is
+    /// advertised: a replica streams raw byte order to any peer without it.
+    #[test]
+    fn the_clustering_order_v2_bit_is_pinned_and_advertised() {
+        assert_eq!(CAP_CLUSTERING_ORDER_V2, 1 << 16);
+        let other_bits = (LOCAL_CAPABILITIES & !CAP_CLUSTERING_ORDER_V2) | (1 << 6);
+        assert_eq!(other_bits & CAP_CLUSTERING_ORDER_V2, 0);
+        assert_ne!(LOCAL_CAPABILITIES & CAP_CLUSTERING_ORDER_V2, 0);
+    }
 
     fn test_config(cluster: &str, psk: Option<&str>) -> NetConfig {
         NetConfig {

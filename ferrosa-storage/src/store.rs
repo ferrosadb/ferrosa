@@ -1313,6 +1313,23 @@ pub(crate) struct IndexCatalog {
 }
 
 impl IndexCatalog {
+    /// The column a full-text index covers, or an error when this node does
+    /// not declare it. Never "no matches": see
+    /// [`TableStore::require_fulltext_index`].
+    fn fulltext_column(&self, index_name: &str) -> ferrosa_common::Result<usize> {
+        self.fulltext_indexes
+            .iter()
+            .find(|(name, _)| name == index_name)
+            .map(|(_, column)| *column)
+            .ok_or_else(|| {
+                ferrosa_common::Error::InvalidData(format!(
+                    "full-text index '{index_name}' is not declared on this node's \
+                     table, so it cannot answer; refusing to report its absence as \
+                     zero matching rows"
+                ))
+            })
+    }
+
     /// A catalog declaring only the given cell-column indexes, each BTree.
     fn with_indexed_columns(indexed_columns: Vec<(String, usize)>) -> Self {
         Self {
@@ -1428,6 +1445,7 @@ impl IndexCatalog {
             self.indexed_columns.len(),
             self.indexed_clustering_columns.len(),
             self.indexed_partition_key_columns.len(),
+            self.fulltext_indexes.len(),
             self.vector_index_configs.len(),
         );
         self.indexed_columns.retain(|(name, _)| name != index_name);
@@ -1435,14 +1453,14 @@ impl IndexCatalog {
             .retain(|(name, _)| name != index_name);
         self.indexed_partition_key_columns
             .retain(|(name, _)| name != index_name);
-        // Full-text declarations are NOT dropped here: `remove_index` never
-        // has, and DROP INDEX of a full-text index is out of this change.
+        self.fulltext_indexes.retain(|(name, _)| name != index_name);
         self.vector_index_configs
             .retain(|cfg| cfg.index_name != index_name);
         let after = (
             self.indexed_columns.len(),
             self.indexed_clustering_columns.len(),
             self.indexed_partition_key_columns.len(),
+            self.fulltext_indexes.len(),
             self.vector_index_configs.len(),
         );
         let mut removed = before != after;
@@ -1864,8 +1882,8 @@ fn new_memtable() -> Arc<dyn Memtable> {
 
 /// The memtable `new_memtable` builds under `tuning`. Every memtable the store
 /// creates (open, rotation, truncate) comes through here, so the point-index
-/// switch is read once per memtable and a live memtable never changes mode.
-#[cfg_attr(any(not(feature = "skiplist-memtable"), miri), allow(unused_variables))]
+/// switch and the small-partition threshold are read once per memtable and a
+/// live memtable never changes mode.
 fn new_memtable_with(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> Arc<dyn Memtable> {
     #[cfg(all(feature = "skiplist-memtable", not(miri)))]
     {
@@ -1873,13 +1891,17 @@ fn new_memtable_with(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> Ar
     }
     #[cfg(any(not(feature = "skiplist-memtable"), miri))]
     {
-        Arc::new(ShardedBTreeMemtable::with_default_shards())
+        Arc::new(
+            ShardedBTreeMemtable::with_default_shards()
+                .with_small_partition_rows(tuning.memtable_small_partition_rows),
+        )
     }
 }
 
 #[cfg(all(feature = "skiplist-memtable", not(miri)))]
 fn new_skiplist_memtable(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> SkipListMemtable {
     SkipListMemtable::with_point_index(tuning.memtable_point_index)
+        .with_small_partition_rows(tuning.memtable_small_partition_rows)
 }
 
 /// `[storage] memtable_point_index` reaches the memtables the store builds.
@@ -1976,6 +1998,49 @@ mod memtable_point_index_switch {
     fn a_malformed_switch_value_fails_naming_the_variable() {
         let err = tuning_with(Some("sometimes")).expect_err("a malformed value must not parse");
         assert!(err.contains(MEMTABLE_POINT_INDEX_ENV), "{err}");
+    }
+
+    /// `[storage] memtable_small_partition_rows` (t_c79b0200) reaches the
+    /// memtables the store builds: under the default a 2-row partition is
+    /// small and two gets share the stored partition; at `0` every partition
+    /// is a trie and each get builds its own. A malformed value fails naming
+    /// the variable.
+    #[test]
+    fn the_small_partition_threshold_reaches_store_memtables() {
+        use crate::runtime_tuning::MEMTABLE_SMALL_PARTITION_ROWS_ENV;
+        let with = |value: Option<&str>| {
+            let _guard = ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let saved = std::env::var_os(MEMTABLE_SMALL_PARTITION_ROWS_ENV);
+            match value {
+                Some(v) => std::env::set_var(MEMTABLE_SMALL_PARTITION_ROWS_ENV, v),
+                None => std::env::remove_var(MEMTABLE_SMALL_PARTITION_ROWS_ENV),
+            }
+            let tuning = StorageRuntimeTuning::try_from_env();
+            match saved {
+                Some(v) => std::env::set_var(MEMTABLE_SMALL_PARTITION_ROWS_ENV, v),
+                None => std::env::remove_var(MEMTABLE_SMALL_PARTITION_ROWS_ENV),
+            }
+            tuning
+        };
+        let shares = |tuning: &StorageRuntimeTuning| {
+            let mem = new_memtable_with(tuning);
+            let key = DecoratedKey::new(PartitionKey::new(b"pk".to_vec()));
+            mem.put(&key, row(1), &schema()).expect("put");
+            let first = mem.get(&key).expect("get").expect("present");
+            let second = mem.get(&key).expect("get").expect("present");
+            Arc::ptr_eq(&first, &second)
+        };
+        let default = with(None).expect("unset is the default");
+        let trie_only = with(Some("0")).expect("0 parses");
+        assert_eq!(
+            (shares(&default), shares(&trie_only)),
+            (true, false),
+            "gets share the stored partition (default, threshold 0)"
+        );
+        let err = with(Some("many")).expect_err("a malformed value must not parse");
+        assert!(err.contains(MEMTABLE_SMALL_PARTITION_ROWS_ENV), "{err}");
     }
 }
 
@@ -2767,13 +2832,13 @@ impl<R: ReadAt + Send + Sync + 'static> OwnedMerger<R> {
             .as_deref()
             .map(|wanted| unsafe { &*(wanted as *const [u16]) });
 
-        let active_iter = view_ref.active.range_iter(start.as_ref(), end.as_ref());
+        let active_iter = view_ref.active.scan_sources(start.as_ref(), end.as_ref());
         // Every sealed memtable still being flushed is a source, as in the
         // other range producers.
         let flushing_iters: Vec<_> = view_ref
             .flushing
             .iter()
-            .map(|sealed| sealed.memtable.range_iter(start.as_ref(), end.as_ref()))
+            .map(|sealed| sealed.memtable.scan_sources(start.as_ref(), end.as_ref()))
             .collect();
         let merger = match wanted_ref {
             Some(wanted) => crate::range_merger::merger_for_projected_sources_with_mappings(
@@ -3748,55 +3813,6 @@ fn position_iter_at_token<R: ReadAt + Send + Sync + 'static>(
         iter.skip_to_next_partition()?;
     }
     Ok(())
-}
-
-fn partition_with_matching_clustering(
-    partition: &Partition,
-    clustering: &[u8],
-) -> Option<Partition> {
-    let rows: Vec<Arc<Row>> = partition
-        .rows
-        .iter()
-        .filter(|row| row.clustering == clustering)
-        .map(Arc::clone)
-        .collect();
-
-    if rows.is_empty() && partition.deletion.is_live() && partition.static_row.is_none() {
-        return None;
-    }
-
-    Some(Partition {
-        key: partition.key.clone(),
-        deletion: partition.deletion,
-        static_row: partition.static_row.clone(),
-        rows,
-    })
-}
-
-fn clone_partition_limited(
-    partition: &Partition,
-    start_clustering: Option<&[u8]>,
-    row_limit: usize,
-    order: &ferrosa_common::ClusteringComparator,
-) -> Partition {
-    if row_limit == 0 {
-        return partition.clone();
-    }
-
-    Partition {
-        key: partition.key.clone(),
-        deletion: partition.deletion,
-        static_row: partition.static_row.clone(),
-        rows: partition
-            .rows
-            .iter()
-            .filter(|row| {
-                start_clustering.is_none_or(|start| order.compare(&row.clustering, start).is_gt())
-            })
-            .take(row_limit)
-            .cloned()
-            .collect(),
-    }
 }
 
 /// Add one live row to a scalar memtable index using the same predicate and
@@ -5413,12 +5429,12 @@ impl<F: FlushTarget> TableStore<F> {
         let key = crate::table_tombstone::table_tombstone_key_ref();
         let mut best = DeletionTime::LIVE;
         let mut corrupt: Option<CorruptSstableId> = None;
-        if let Some(p) = guard.active.get(key)? {
-            best = crate::table_tombstone::newest_deletion(best, p.deletion);
+        if let Some(deletion) = guard.active.partition_deletion(key)? {
+            best = crate::table_tombstone::newest_deletion(best, deletion);
         }
         for sealed in guard.flushing.iter() {
-            if let Some(p) = sealed.memtable.get(key)? {
-                best = crate::table_tombstone::newest_deletion(best, p.deletion);
+            if let Some(deletion) = sealed.memtable.partition_deletion(key)? {
+                best = crate::table_tombstone::newest_deletion(best, deletion);
             }
         }
         let token = key.token.0;
@@ -5553,33 +5569,34 @@ impl<F: FlushTarget> TableStore<F> {
         let mut sstables_skipped_by_timestamp = 0u64;
         let mut sstables_unbounded = 0u64;
 
+        // The memtables' share of the read. Coverage observes the slice, which
+        // is the whole partition whenever coverage is tracked: a table without
+        // clustering columns holds at most one row per partition, and coverage
+        // requires no start bound.
+        let order = self.clustering_order();
+        let slice = crate::memtable::RowSlice {
+            after: start_clustering,
+            limit: row_limit,
+            order: &order,
+        };
+
         // Active memtable
-        if let Some(p) = guard.active.get(key)? {
+        if let Some(p) = guard.active.read_slice(key, slice)? {
             memtable_hits += 1;
             if let Some(coverage) = coverage.as_mut() {
                 coverage.observe(&p);
             }
-            sources.push(clone_partition_limited(
-                &p,
-                start_clustering,
-                row_limit,
-                &self.clustering_order(),
-            ));
+            sources.push(p);
         }
 
         // Flushing memtable
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            if let Some(p) = flushing.get(key)? {
+            if let Some(p) = flushing.read_slice(key, slice)? {
                 flushing_hits += 1;
                 if let Some(coverage) = coverage.as_mut() {
                     coverage.observe(&p);
                 }
-                sources.push(clone_partition_limited(
-                    &p,
-                    start_clustering,
-                    row_limit,
-                    &self.clustering_order(),
-                ));
+                sources.push(p);
             }
         }
 
@@ -5864,17 +5881,13 @@ impl<F: FlushTarget> TableStore<F> {
         let mut sources: Vec<Partition> = Vec::new();
         let mut corrupt: Option<CorruptSstableId> = None;
 
-        if let Some(p) = guard.active.get(key)? {
-            if let Some(filtered) = partition_with_matching_clustering(&p, clustering) {
-                sources.push(filtered);
-            }
+        if let Some(filtered) = guard.active.get_row(key, clustering)? {
+            sources.push(filtered);
         }
 
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            if let Some(p) = flushing.get(key)? {
-                if let Some(filtered) = partition_with_matching_clustering(&p, clustering) {
-                    sources.push(filtered);
-                }
+            if let Some(filtered) = flushing.get_row(key, clustering)? {
+                sources.push(filtered);
             }
         }
 
@@ -6084,22 +6097,23 @@ impl<F: FlushTarget> TableStore<F> {
         let mut partition_delete_at = ferrosa_sstable::types::DeletionTime::LIVE;
         let mut mem_row_iters: Vec<std::vec::IntoIter<Arc<Row>>> = Vec::new();
 
-        if let Some(partition) = guard.active.get(key)? {
+        let every_row = crate::memtable::RowSlice::all(&order);
+        if let Some(partition) = guard.active.read_slice(key, every_row)? {
             if partition.deletion.marked_for_delete_at > partition_delete_at.marked_for_delete_at {
                 partition_delete_at = partition.deletion;
             }
-            let mut rows = partition.rows.clone();
+            let mut rows = partition.rows;
             rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
             mem_row_iters.push(rows.into_iter());
         }
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            if let Some(partition) = flushing.get(key)? {
+            if let Some(partition) = flushing.read_slice(key, every_row)? {
                 if partition.deletion.marked_for_delete_at
                     > partition_delete_at.marked_for_delete_at
                 {
                     partition_delete_at = partition.deletion;
                 }
-                let mut rows = partition.rows.clone();
+                let mut rows = partition.rows;
                 rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
                 mem_row_iters.push(rows.into_iter());
             }
@@ -6790,7 +6804,7 @@ impl<F: FlushTarget> TableStore<F> {
         // "maybe a late write" — conservative in the safe direction, since a
         // write that lands during the snapshot also bumps it and forces the walk.
         let snapshot_epoch = old_active.write_epoch();
-        let mut partitions = old_active.snapshot();
+        let mut partitions = old_active.flush_rows();
         crate::metrics::observe_flush_phase(
             crate::metrics::FlushPhase::SnapshotMemtable,
             phase_start.elapsed(),
@@ -7499,7 +7513,7 @@ impl<F: FlushTarget> TableStore<F> {
         // Loaded once, and only if something actually needs replaying.
         let mut replay_ctx = None;
         if late_writer_drain_needed(old_active.as_ref(), snapshot_epoch) {
-            old_active.for_each_partition(None, None, &mut |p| {
+            old_active.scan(None, None, &mut |p| {
                 if !late_partition_needs_replay(&flushed_by_key, &expanded_keys, p) {
                     return true;
                 }
@@ -7751,7 +7765,7 @@ impl<F: FlushTarget> TableStore<F> {
             };
             let mut replay_ctx = None;
             let order = self.clustering_order();
-            old_active.for_each_partition(None, None, &mut |p| {
+            old_active.scan(None, None, &mut |p| {
                 let images = by_key.get(&p.key).map(Vec::as_slice).unwrap_or(&[]);
                 if !segmented_partition_needs_replay(images, p, &order) {
                     return true;
@@ -7975,7 +7989,7 @@ impl<F: FlushTarget> TableStore<F> {
         // check skips this walk entirely when nothing landed after the snapshot.
         let mut replay_ctx = None;
         if late_writer_drain_needed(old_active.as_ref(), snapshot_epoch) {
-            old_active.for_each_partition(None, None, &mut |p| {
+            old_active.scan(None, None, &mut |p| {
                 if !late_partition_needs_replay(&flushed_by_key, &expanded_keys, p) {
                     return true;
                 }
@@ -8112,14 +8126,14 @@ impl<F: FlushTarget> TableStore<F> {
         let end_owned = end.cloned();
         let active_iter = view
             .active
-            .range_iter(start_owned.as_ref(), end_owned.as_ref());
+            .scan_sources(start_owned.as_ref(), end_owned.as_ref());
         let flushing_iters: Vec<_> = view
             .flushing
             .iter()
             .map(|sealed| {
                 sealed
                     .memtable
-                    .range_iter(start_owned.as_ref(), end_owned.as_ref())
+                    .scan_sources(start_owned.as_ref(), end_owned.as_ref())
             })
             .collect();
         // Open readers for descriptors overlapping the key window (pooled).
@@ -8501,22 +8515,20 @@ impl<F: FlushTarget> TableStore<F> {
         // `Arc::make_mut` at refcount > 1 and copy-on-write the whole partition
         // while this scan holds it. Borrowing keeps the memtable sole owner; the
         // clone we take is the one this function already needs to return.
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if matched.len() >= limit {
-                    return false;
-                }
-                if in_range(p.key.token.0) {
-                    matched.push(p.clone());
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if matched.len() >= limit {
+                return false;
+            }
+            if in_range(p.key.token.0) {
+                matched.push(p.clone());
+            }
+            true
+        });
 
         // Flushing memtable (if any).
         if matched.len() < limit {
             for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-                for p in flushing.range_iter(None, None) {
+                for p in flushing.scan_sources(None, None) {
                     if matched.len() >= limit {
                         break;
                     }
@@ -8738,14 +8750,12 @@ impl<F: FlushTarget> TableStore<F> {
         // here: sealed/flushing memtables take no writes, so their `Arc`s are
         // free and stay as they are below.
         let mut mem_active: Vec<Arc<Partition>> = Vec::new();
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if in_range(p.key.token.0) {
-                    mem_active.push(Arc::new(p.clone()));
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if in_range(p.key.token.0) {
+                mem_active.push(Arc::new(p.clone()));
+            }
+            true
+        });
         mem_active.sort_by(|a, b| a.key.cmp(&b.key));
         vec_sources.push(PartitionSource::new(mem_active));
 
@@ -8753,7 +8763,7 @@ impl<F: FlushTarget> TableStore<F> {
         for sealed in guard.flushing.iter() {
             let mut mem_flushing: Vec<Arc<Partition>> = sealed
                 .memtable
-                .range_iter(None, None)
+                .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| in_range(p.key.token.0))
                 .collect();
             mem_flushing.sort_by(|a, b| a.key.cmp(&b.key));
@@ -9221,14 +9231,12 @@ impl<F: FlushTarget> TableStore<F> {
         // unshared `Arc`. Sealed memtables below take no writes, so their shared
         // `Arc`s are free.
         let mut mem_active: Vec<Arc<Partition>> = Vec::new();
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if p.key.token.0 >= start_token && p.key.token.0 < end_token {
-                    mem_active.push(Arc::new(p.clone()));
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if p.key.token.0 >= start_token && p.key.token.0 < end_token {
+                mem_active.push(Arc::new(p.clone()));
+            }
+            true
+        });
         mem_active.sort_by(|a, b| a.key.cmp(&b.key));
         vec_sources.push(PartitionSource::new(mem_active));
 
@@ -9236,7 +9244,7 @@ impl<F: FlushTarget> TableStore<F> {
         for sealed in guard.flushing.iter() {
             let mut mem_flushing_vec: Vec<Arc<Partition>> = sealed
                 .memtable
-                .range_iter(None, None)
+                .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| {
                     p.key.token.0 >= start_token && p.key.token.0 < end_token
                 })
@@ -9608,14 +9616,12 @@ impl<F: FlushTarget> TableStore<F> {
         // unshared `Arc`. Sealed memtables below take no writes, so their shared
         // `Arc`s are free.
         let mut mem_active: Vec<Arc<Partition>> = Vec::new();
-        guard
-            .active
-            .for_each_partition(None, None, &mut |p: &Partition| {
-                if p.key.token.0 >= start_token && p.key.token.0 < end_token {
-                    mem_active.push(Arc::new(p.clone()));
-                }
-                true
-            });
+        guard.active.scan(None, None, &mut |p: &Partition| {
+            if p.key.token.0 >= start_token && p.key.token.0 < end_token {
+                mem_active.push(Arc::new(p.clone()));
+            }
+            true
+        });
         mem_active.sort_by(|a, b| a.key.cmp(&b.key));
         vec_sources.push(PartitionSource::new(mem_active));
 
@@ -9623,7 +9629,7 @@ impl<F: FlushTarget> TableStore<F> {
         for sealed in guard.flushing.iter() {
             let mut mem_flushing_vec: Vec<Arc<Partition>> = sealed
                 .memtable
-                .range_iter(None, None)
+                .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| {
                     p.key.token.0 >= start_token && p.key.token.0 < end_token
                 })
@@ -10181,10 +10187,32 @@ impl<F: FlushTarget> TableStore<F> {
             .collect()
     }
 
+    /// Refuse a search of a vector index this node does not declare: "no
+    /// neighbours" would be a claim about rows nothing here indexes
+    /// (t_2c7c851e, as [`Self::require_fulltext_index`]).
+    pub fn require_vector_index(&self, index_name: &str) -> Result<()> {
+        if self
+            .catalog()
+            .vector_index_configs
+            .iter()
+            .any(|config| config.index_name == index_name)
+        {
+            return Ok(());
+        }
+        Err(ferrosa_common::Error::InvalidData(format!(
+            "vector index '{index_name}' is not declared on this node's table, so it \
+             cannot answer; refusing to report its absence as no neighbours"
+        )))
+    }
+
     /// Refuse an ANN query over `index_name` while a live generation's vector
     /// sidecars are incomplete: answering would silently leave out its rows.
     /// The error is backpressure (retryable); the repair clears it.
+    ///
+    /// An index this node does not declare is refused too, and not as
+    /// retryable: [`Self::require_vector_index`].
     fn require_vector_generations_ready(&self, index_name: &str) -> Result<()> {
+        self.require_vector_index(index_name)?;
         let pending = self.vector_generations_pending(index_name);
         if pending.is_empty() {
             return Ok(());
@@ -10858,10 +10886,11 @@ impl<F: FlushTarget> TableStore<F> {
     /// [`add_clustering_index`](Self::add_clustering_index): future writes no
     /// longer update a memtable index, reads no longer consult active or
     /// sidecar state for the name, and vector-index metadata is unwired too.
-    /// Persisted scalar and full-text sidecar files are left as inert orphan
-    /// artifacts; the declaration metadata and read guards stop naming them
-    /// immediately. Vector sidecars are deleted, because registering a vector
-    /// index rebuilds its scopes from whatever sidecars carry its name.
+    /// Persisted scalar sidecar files are left as inert orphan artifacts; the
+    /// declaration metadata and read guards stop naming them immediately.
+    /// Vector and full-text sidecars are deleted, because an index created
+    /// later under the same name, possibly on another column, reads whatever
+    /// live sidecars carry its name.
     /// Returns whether anything named `index_name` was declared, and what the
     /// rotation's flush did.
     pub fn remove_index(&self, index_name: &str) -> Result<(bool, FlushOutcome)> {
@@ -10876,7 +10905,28 @@ impl<F: FlushTarget> TableStore<F> {
         let mut removed = declared.load(std::sync::atomic::Ordering::Acquire);
         removed |= self.forget_vector_scopes(index_name)?;
         self.remove_vector_sidecars(index_name)?;
+        self.remove_fulltext_sidecars(index_name)?;
         Ok((removed, outcome))
+    }
+
+    /// Delete the full-text sidecars of `index_name` a query could read: those
+    /// of the live SSTables. Run after the index is undeclared.
+    fn remove_fulltext_sidecars(&self, index_name: &str) -> Result<()> {
+        let view = self.view.load();
+        for desc in view.sstables.iter() {
+            let name = fti_sidecar_file_name(&desc.gen, index_name);
+            for dir in [
+                self.descriptor_dir(desc),
+                self.flush_target.base_dir().to_path_buf(),
+            ] {
+                match std::fs::remove_file(dir.join(&name)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Dynamically adds a secondary index on a CLUSTERING column
@@ -11024,6 +11074,24 @@ impl<F: FlushTarget> TableStore<F> {
                 .any(|(name, _)| name == index_name)
     }
 
+    /// Whether this table declares ANY index named `index_name`: secondary,
+    /// full-text or vector.
+    pub fn has_index(&self, index_name: &str) -> bool {
+        self.catalog().declares(index_name)
+    }
+
+    /// Refuse a search of a full-text index this node does not declare.
+    ///
+    /// The planner picks the index from the CQL schema, so a search arrives
+    /// for an undeclared one only when schema and engine disagree (a restart
+    /// that did not re-register it, or a DROP racing the read). Answering with
+    /// no hits reads as "no row matches", and a coordinator counts it as that
+    /// replica's whole share (t_2c7c851e). The secondary-index read refuses
+    /// for the same reason (t_50c8bc7d).
+    pub fn require_fulltext_index(&self, index_name: &str) -> ferrosa_common::Result<()> {
+        self.catalog().fulltext_column(index_name).map(|_| ())
+    }
+
     /// Returns the current secondary index declarations, as one snapshot.
     pub fn indexed_columns(&self) -> CatalogSlice<(String, usize)> {
         CatalogSlice {
@@ -11081,13 +11149,7 @@ impl<F: FlushTarget> TableStore<F> {
         use ferrosa_index::fulltext::reader::FullTextIndexReader;
 
         let catalog = self.catalog();
-        let Some((_, col_pos)) = catalog
-            .fulltext_indexes
-            .iter()
-            .find(|(name, _)| name == index_name)
-        else {
-            return Ok(vec![]);
-        };
+        let col_pos = catalog.fulltext_column(index_name)?;
 
         let parsed_query = parse_fts_query(query).map_err(|e| {
             ferrosa_common::Error::InvalidFormat(format!("fts_match query error: {e}"))
@@ -11112,7 +11174,7 @@ impl<F: FlushTarget> TableStore<F> {
             for row in &partition.rows {
                 scratch.reset();
                 for (col_idx, cell) in &row.cells {
-                    if *col_idx as usize == *col_pos {
+                    if *col_idx as usize == col_pos {
                         if let Some(ref val) = cell.value {
                             if let Ok(s) = std::str::from_utf8(val) {
                                 scratch.push_text(s);
@@ -11149,10 +11211,9 @@ impl<F: FlushTarget> TableStore<F> {
         // time, so the table is not materialized (I-4).
         guard
             .active
-            .for_each_partition_cloned(None, None, &mut |partition| add_partition(partition));
+            .scan_owned(None, None, &mut |partition| add_partition(partition));
         for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            flushing
-                .for_each_partition_cloned(None, None, &mut |partition| add_partition(partition));
+            flushing.scan_owned(None, None, &mut |partition| add_partition(partition));
         }
         drop(guard);
 
@@ -11221,14 +11282,7 @@ impl<F: FlushTarget> TableStore<F> {
         use ferrosa_index::fulltext::reader::FullTextIndexReader;
 
         let catalog = self.catalog();
-        let Some((_, col_pos)) = catalog
-            .fulltext_indexes
-            .iter()
-            .find(|(name, _)| name == index_name)
-        else {
-            return Ok(vec![]);
-        };
-        let col_pos = *col_pos;
+        let col_pos = catalog.fulltext_column(index_name)?;
 
         let parsed_query = parse_fts_query(query).map_err(|e| {
             ferrosa_common::Error::InvalidFormat(format!("fts_match query error: {e}"))
@@ -11557,8 +11611,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// Results from all sources are merged, deduplicated by generation-aware row
     /// identity, sorted ascending by score, and truncated to `k`.
     ///
-    /// Returns `Ok(Vec::new())` when the index has no data or no sidecar
-    /// exists for `index_name`.
+    /// Returns `Ok(Vec::new())` when the index has no data, and an error when
+    /// this table does not declare `index_name`.
     pub fn ann_search(
         &self,
         index_name: &str,

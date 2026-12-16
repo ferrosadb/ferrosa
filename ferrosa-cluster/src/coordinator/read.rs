@@ -1267,6 +1267,32 @@ fn decode_read_response(bytes: &[u8]) -> Option<ReadResponsePayload> {
         .ok()
 }
 
+/// Name the peer in a failed remote search, but pass a `NotReady` refusal on
+/// typed: the CQL layer answers it as retryable (the peer is building the
+/// index), and a message cannot carry that.
+fn fulltext_peer_error(
+    node_id: u64,
+    host_id: uuid::Uuid,
+    addr: &str,
+    error: ClusterError,
+) -> ClusterError {
+    use ferrosa_net::{error::NetErrorKind, rpc::error_reply::RemoteFailureKind};
+    if let crate::error::ClusterErrorKind::Net(net) = error.kind() {
+        if matches!(
+            net.kind(),
+            NetErrorKind::RemoteHandlerFailed {
+                kind: RemoteFailureKind::NotReady,
+                ..
+            }
+        ) {
+            return error;
+        }
+    }
+    ClusterError::Internal(format!(
+        "fulltext search from node {node_id} ({host_id}) via {addr}: {error}"
+    ))
+}
+
 fn should_retry_missing_peer_error(err: &str) -> bool {
     err.contains("unknown peer")
         || err.contains("no connection pool")
@@ -2965,11 +2991,7 @@ impl ClusterCoordinator {
                                 Self::BULK_READ_TIMEOUT,
                             )
                             .await
-                            .map_err(|e| {
-                                ClusterError::Internal(format!(
-                                    "fulltext search from node {node_id} ({hid}) via {addr}: {e}"
-                                ))
-                            })?;
+                            .map_err(|e| fulltext_peer_error(node_id, hid, &addr, e))?;
 
                         match resp {
                             Message::FulltextSearchResponse(b) => {
@@ -3154,11 +3176,7 @@ impl ClusterCoordinator {
                                 Self::BULK_READ_TIMEOUT,
                             )
                             .await
-                            .map_err(|e| {
-                                ClusterError::Internal(format!(
-                                    "fulltext search from node {node_id} ({hid}) via {addr}: {e}"
-                                ))
-                            })?;
+                            .map_err(|e| fulltext_peer_error(node_id, hid, &addr, e))?;
 
                         match resp {
                             Message::FulltextSearchScoredResponse(b) => {
@@ -3775,6 +3793,39 @@ mod tests {
     // -----------------------------------------------------------------------
     // Helpers (mirrors write.rs test helpers)
     // -----------------------------------------------------------------------
+
+    /// A peer that is building the index it lacks stays a typed, retryable
+    /// refusal; any other failure names the peer it came from.
+    #[test]
+    fn a_peer_building_its_index_stays_retryable() {
+        use ferrosa_net::{error::NetErrorKind, rpc::error_reply::RemoteFailureKind};
+        let from_peer = |kind| {
+            let net = ferrosa_net::error::NetError::from(NetErrorKind::RemoteHandlerFailed {
+                msg_type: ferrosa_net::codec::MsgType::FulltextSearchScoredRequest,
+                kind,
+                detail: "index 'idx_body' is being built".into(),
+            });
+            fulltext_peer_error(7, uuid::Uuid::nil(), "10.0.0.7:7000", net.into())
+        };
+
+        let building = from_peer(RemoteFailureKind::NotReady);
+        assert!(
+            matches!(
+                building.kind(),
+                crate::error::ClusterErrorKind::Net(net)
+                    if matches!(net.kind(), NetErrorKind::RemoteHandlerFailed {
+                        kind: RemoteFailureKind::NotReady, ..
+                    })
+            ),
+            "{building:?}"
+        );
+        let failed = from_peer(RemoteFailureKind::HandlerFailed);
+        assert!(
+            matches!(failed.kind(), crate::error::ClusterErrorKind::Internal(_)),
+            "{failed:?}"
+        );
+        assert!(failed.to_string().contains("node 7"), "{failed}");
+    }
 
     #[test]
     fn stale_lane_errors_trigger_peer_refresh_for_reads() {

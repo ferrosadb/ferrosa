@@ -56,12 +56,12 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
+use super::mem_partition::MemPartition;
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::token::Token;
-use ferrosa_sstable::types::Partition;
 
 /// The per-partition handle the skiplist node and this index share.
-pub(crate) type PartitionSlot = Arc<RwLock<Arc<Partition>>>;
+pub(crate) type PartitionSlot = Arc<RwLock<MemPartition>>;
 
 /// Shard count. A power of two; 64 keeps the fixed cost per memtable at a few
 /// KiB while two writers creating partitions at the same moment rarely share
@@ -253,15 +253,13 @@ impl BuildHasher for SeededToken {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrosa_sstable::types::DeletionTime;
 
     fn slot_for(key: &DecoratedKey) -> PartitionSlot {
-        Arc::new(RwLock::new(Arc::new(Partition {
-            key: key.clone(),
-            deletion: DeletionTime::LIVE,
-            static_row: None,
-            rows: vec![],
-        })))
+        Arc::new(RwLock::new(MemPartition::new(
+            key.clone(),
+            ferrosa_common::ClusteringComparator::legacy_bytewise(),
+            crate::memtable::DEFAULT_SMALL_PARTITION_ROWS,
+        )))
     }
 
     fn key_with_token(token: i64, bytes: &[u8]) -> DecoratedKey {
