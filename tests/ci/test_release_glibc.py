@@ -75,6 +75,22 @@ class ReleaseShipsGlibcAlongsideMusl(unittest.TestCase):
         mirror = UBUNTU_2204.replace("docker.io/", "mirror.gcr.io/", 1)
         self.assertIn(f"image: {mirror}", code(jobs(ci)["glibc"]))
 
+    def test_linux_builder_matches_the_glibc_bootstrap(self):
+        ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = code(jobs(ci)["glibc"])
+        recipe = (REPO_ROOT / ".github/images/glibc.Containerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM " + UBUNTU_2204.replace("docker.io/", "mirror.gcr.io/", 1), recipe)
+        for source in (job, recipe):
+            self.assertIn("Acquire::By-Hash=force", source)
+            self.assertIn("APT::Update::Error-Mode=any", source)
+
+        def packages(source):
+            command = source.replace("\\\n", " ").split("install -y --no-install-recommends", 1)[1]
+            return command.splitlines()[0].split("&&", 1)[0].split()
+
+        self.assertIn("libunwind-dev", packages(recipe))
+        self.assertEqual(packages(recipe), packages(job))
+
     def test_every_container_job_runs_its_steps_in_bash(self):
         # Inside a `container:` job GitHub's default shell is `sh -e`, and the
         # Ubuntu image's sh is dash, which rejects `set -o pipefail` and exits 2.
