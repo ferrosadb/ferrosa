@@ -90,6 +90,23 @@ test-group = "timing-sensitive"
 slow-timeout = { period = "900s", terminate-after = 1 }
 
 [[profile.default.overrides]]
+# `bulk_writes_do_not_starve_probe_latency` bounds a probe write's p99 at
+# 300 ms, and that probe's acknowledgement is one commit-log device sync per
+# node: `a_probe_beside_a_bulk_writer_waits_for_one_sync` injects a 400 ms
+# sync and measures a probe beside the bulk writer at 413-447 ms against
+# 416-454 ms alone, and with the sync held under the flush lock (the queueing
+# defect) at 671-837 ms. On macOS that sync is F_FULLFSYNC
+# (`CommitLogSyncMode::Full`), which flushes the drive's whole write cache,
+# every process's writes included, so the probe's time is set by whatever
+# else writes to the disk: it failed at 722 ms in CI and failed locally beside
+# other agents' builds (forge t_389eb8b4). The bound is unchanged; the test
+# joins the serialized group with the other absolute-latency tests, and the
+# override below still reserves every slot for the binary. Nothing here can
+# keep OTHER processes off the disk; that part of the measurement remains.
+filter = "binary(bulk_write_stability) & test(=bulk_writes_do_not_starve_probe_latency)"
+test-group = "timing-sensitive"
+
+[[profile.default.overrides]]
 # `bulk_write_stability` asserts absolute write-latency bounds (sequential p99
 # under 100 ms, probe p99 under 300 ms) and every test in it is `#[serial]`,
 # because they hammer one pair's commit log and a burst writer next to a
