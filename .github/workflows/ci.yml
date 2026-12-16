@@ -1589,11 +1589,11 @@ jobs:
             "$GITHUB_WORKSPACE/live-cluster-bins/fts_live_cluster" --ignored)
       - name: Put cqlsh on PATH (docker, no host install)
         # The live test shells out to `cqlsh <host> <port> -e <stmt>`. This
-        # wrapper forwards to the same cassandra:5.0 image the PostgreSQL
+        # wrapper forwards to the same Cassandra 5.0 image the PostgreSQL
         # Jepsen job uses; --network host reaches the published 9042-9044.
         run: |
-          docker pull cassandra:5.0
-          printf '#!/bin/sh\nexec docker run --rm --network host cassandra:5.0 cqlsh "$@"\n' > cqlsh
+          scripts/pull-images.sh downloads.ferrosa.ai/cassandra@sha256:8819d1b7877ee6621751a761cc163332e9c3eaf671c8ef672f7c77a7c5bff05f
+          printf '#!/bin/sh\nexec docker run --rm --network host downloads.ferrosa.ai/cassandra@sha256:8819d1b7877ee6621751a761cc163332e9c3eaf671c8ef672f7c77a7c5bff05f cqlsh "$@"\n' > cqlsh
           sudo install -m 0755 cqlsh /usr/local/bin/cqlsh
           rm cqlsh
       - name: Run live-infra cluster test (replicated jsonb index)

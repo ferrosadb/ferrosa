@@ -1,4 +1,4 @@
-FROM rust:1.94 AS builder
+FROM mirror.gcr.io/library/rust:1.94 AS builder
 WORKDIR /build
 
 RUN apt-get update \

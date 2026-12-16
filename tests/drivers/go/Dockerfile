@@ -1,4 +1,4 @@
-FROM golang:1.22-alpine
+FROM mirror.gcr.io/library/golang:1.22-alpine
 
 WORKDIR /tests
 COPY go.mod go.sum ./
