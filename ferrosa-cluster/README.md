@@ -516,7 +516,7 @@ build; the codec's own cost is its delta against `none`.
   report durability through one group-flush thread (`raft-log-flush`), never on
   the Raft core loop; the openraft fork holds replies until what they claim is
   on disk (CL-95). That thread is also the only one that writes the log
-  (CL-103): `append` stores its entries in an in-memory staged map, readable at
+  (CL-105): `append` stores its entries in an in-memory staged map, readable at
   once, and queues the sled `apply_batch`; `save_committed`, vote saves,
   `truncate` and `purge` queue their writes the same way (truncate and purge
   wait for theirs to run). sled guards every tree in the process with one lock
