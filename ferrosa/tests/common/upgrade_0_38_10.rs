@@ -734,6 +734,187 @@ fn query_after_reconnect(node: &Node, s: &mut TcpStream, q: &str, cl: u16) -> Ve
     }
 }
 
+// ── secondary-index readiness ─────────────────────────────────────────────────
+//
+// THE WINDOW. A node that has just (re)started answers CQL before its secondary
+// indexes are current: it re-declares each index (from its local schema, or
+// when the Raft schema replays) and backfills every SSTable the tracker does not
+// already count as indexed. Until both are done, `IndexStateTracker::is_current`
+// is false, and a replica asked for an index walk refuses it
+// (`read_by_index_each_after`: "secondary index ... is not current"), which a
+// 0.38.10 replica reports as a truncated stream; the coordinator then fails the
+// whole read with `TruncatedReplica`. The read is refused, never answered
+// short, so production lives with it as a loud, retryable refusal after a
+// restart: no wrong value reaches a client, and `/readyz` names the index under
+// `stale_indexes` while it lasts. This harness must not read that refusal as an
+// upgrade regression, so after every (re)start it waits, on every node, for the
+// exact condition the replica checks, read from the node's own tracker
+// (`system_observability.secondary_indexes`, present in 0.38.10 and this
+// build): a row for the index, `status = 'current'`, no pending SSTables.
+// `/readyz` is not enough: it lists only REGISTERED stale indexes, so an index
+// the node has not re-declared yet is invisible there.
+
+/// Every secondary index `SNAPSHOT_QUERIES` reads through.
+const SNAPSHOT_INDEXES: &[(&str, &str, &str)] =
+    &[("upg", "kv", "kv_v_idx"), ("upg", "vec", "vec_name_phon")];
+
+/// `SELECT *`, read by the column layout below: 0.38.10 ignores a column list
+/// on this virtual table and returns every column.
+const INDEX_READINESS_QUERY: &str = "SELECT * FROM system_observability.secondary_indexes";
+
+/// The table's columns in 0.38.10 and this build alike
+/// (`SecondaryIndexesVirtualTable::new`): keyspace_name, table_name,
+/// index_name, index_type, status, indexed_sstable_count,
+/// pending_sstable_count, pending_bytes, lag_seconds, last_build_ms,
+/// total_builds, build_errors.
+const TRACKER_COLUMNS: usize = 12;
+const TRACKER_KEYSPACE: usize = 0;
+const TRACKER_TABLE: usize = 1;
+const TRACKER_INDEX: usize = 2;
+const TRACKER_STATUS: usize = 4;
+const TRACKER_PENDING: usize = 6;
+/// `status_label` in the tracker's virtual table; anything else means the
+/// layout moved under this reader.
+const TRACKER_STATUSES: &[&str] = &["current", "building", "stale", "failed"];
+
+/// How long a restarted node may take to make its indexes current. The
+/// workload is a few hundred rows, so a node that needs longer is stuck.
+const INDEX_READY_BUDGET: Duration = Duration::from_secs(120);
+const INDEX_READY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// One tracker row: (keyspace, table, index, status, pending SSTables).
+fn tracker_entry(row: &[Cell]) -> Result<(String, String, String, String, i32), String> {
+    if row.len() != TRACKER_COLUMNS {
+        return Err(format!(
+            "tracker row has {} columns, expected {TRACKER_COLUMNS}",
+            row.len()
+        ));
+    }
+    let text_at = |i: usize, what: &str| {
+        row[i]
+            .as_deref()
+            .ok_or_else(|| format!("tracker row has a null {what}"))
+            .and_then(|b| String::from_utf8(b.to_vec()).map_err(|e| format!("{what}: {e}")))
+    };
+    let status = text_at(TRACKER_STATUS, "status")?;
+    if !TRACKER_STATUSES.contains(&status.as_str()) {
+        return Err(format!(
+            "tracker status {status:?} is not one of {TRACKER_STATUSES:?}"
+        ));
+    }
+    let pending = match row[TRACKER_PENDING].as_deref() {
+        Some(b) if b.len() == 4 => i32::from_be_bytes(b.try_into().expect("4 bytes")),
+        other => return Err(format!("pending_sstable_count is not an int: {other:?}")),
+    };
+    Ok((
+        text_at(TRACKER_KEYSPACE, "keyspace_name")?,
+        text_at(TRACKER_TABLE, "table_name")?,
+        text_at(TRACKER_INDEX, "index_name")?,
+        status,
+        pending,
+    ))
+}
+
+/// Which of `wanted` are not current in the tracker rows `rows` (the
+/// [`INDEX_READINESS_QUERY`] answer), each described with what the tracker
+/// says. Empty means every wanted index is current: the replica's own
+/// predicate. `Err` means the answer could not be read at all.
+fn indexes_not_current(
+    rows: &[Vec<Cell>],
+    wanted: &[(&str, &str, &str)],
+) -> Result<Vec<String>, String> {
+    let seen = rows
+        .iter()
+        .map(|r| tracker_entry(r))
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(wanted
+        .iter()
+        .filter_map(|(ks, table, index)| {
+            let name = format!("{ks}.{table}.{index}");
+            match seen
+                .iter()
+                .find(|s| s.0 == *ks && s.1 == *table && s.2 == *index)
+            {
+                None => Some(format!("{name}: not registered")),
+                Some((.., status, 0)) if status == "current" => None,
+                Some((.., status, pending)) => Some(format!(
+                    "{name}: status={status} pending_sstables={pending}"
+                )),
+            }
+        })
+        .collect())
+}
+
+/// Poll `probe` every `interval` until it answers `Ok`, at most `budget`.
+/// `Ok(polls)` on success; on timeout an error naming `condition` and the
+/// probe's last answer, so a wait that cannot end says what it waited for.
+fn poll_until(
+    condition: &str,
+    budget: Duration,
+    interval: Duration,
+    mut probe: impl FnMut() -> Result<(), String>,
+) -> Result<u32, String> {
+    assert!(!interval.is_zero(), "poll interval must be non-zero");
+    let max_polls = (budget.as_millis() / interval.as_millis()).max(1) as u32 + 1;
+    let mut last = String::new();
+    for poll in 1..=max_polls {
+        match probe() {
+            Ok(()) => return Ok(poll),
+            Err(e) => last = e,
+        }
+        if poll < max_polls {
+            std::thread::sleep(interval);
+        }
+    }
+    Err(format!(
+        "{condition}: not reached within {budget:?} ({max_polls} polls); last answer: {last}"
+    ))
+}
+
+/// Wait until every index `SNAPSHOT_QUERIES` reads through is current on every
+/// node in `nodes` (see THE WINDOW above). A refused connection or query is
+/// waited out (the node has just restarted); an answer this reader cannot
+/// interpret fails at once, and so does a node that never gets there, with its
+/// log. A wait is printed, so the window stays visible.
+fn wait_indexes_current(nodes: &[Node], phase: &str) {
+    for node in nodes {
+        let started = Instant::now();
+        let mut first: Option<String> = None;
+        let condition = format!(
+            "{phase}: node {} ({}) secondary indexes current",
+            node.index, node.running
+        );
+        let polls = poll_until(&condition, INDEX_READY_BUDGET, INDEX_READY_INTERVAL, || {
+            let answer = cql_connect(node.ports.cql, ADMIN, ADMIN_PASSWORD)
+                .map_err(|e| format!("connect: {e}"))
+                .and_then(|mut s| cql_query(&mut s, INDEX_READINESS_QUERY, CL_ONE))
+                .and_then(|body| {
+                    let not_current = rows(&body)
+                        .and_then(|r| indexes_not_current(&r, SNAPSHOT_INDEXES))
+                        .unwrap_or_else(|e| panic!("{condition}: unreadable tracker answer: {e}"));
+                    match not_current.is_empty() {
+                        true => Ok(()),
+                        false => Err(not_current.join("; ")),
+                    }
+                });
+            if let Err(e) = &answer {
+                first.get_or_insert_with(|| e.clone());
+            }
+            answer
+        })
+        .unwrap_or_else(|e| panic!("{e}\n{}", tail(&node.log(), 60)));
+        if let Some(first) = first {
+            eprintln!(
+                "{phase}: node {} ({}) indexes became current after {polls} polls over {:?}; \
+                 first answer: {first}",
+                node.index,
+                node.running,
+                started.elapsed()
+            );
+        }
+    }
+}
+
 fn snapshot(node: &Node, cl: u16) -> Snapshot {
     let mut s = node.cql();
     SNAPSHOT_QUERIES
@@ -992,7 +1173,6 @@ fn tail(text: &str, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
-
 /// The width of a PostgreSQL `char(n)` column through `node`.
 fn char_table_ddl(node: &Node, table: &str) -> Result<Vec<Vec<Option<String>>>, String> {
     pg(
@@ -1037,4 +1217,3 @@ fn assert_char_width_ddl_refused_while_mixed(nodes: &[Node], step: &str) {
         ddl_and_write(node, reader, &format!("{step}_{}", node.index));
     }
 }
-

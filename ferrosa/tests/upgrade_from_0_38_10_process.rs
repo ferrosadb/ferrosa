@@ -79,6 +79,8 @@ fn upgrade_0_38_10_single_node_keeps_every_value_and_role() {
     let mut s = n.cql();
     write_rows(n, &mut s, 100);
     drop(s);
+    // See THE WINDOW in common/upgrade_0_38_10.rs (t_88920e93).
+    wait_indexes_current(std::slice::from_ref(&*n), "restarted on 0.38.10");
     let before = snapshot(n, CL_ONE);
     assert_written_values(&before, &[0, 100]);
     // KILL: phase B exists only in the old build's commit log.
@@ -87,6 +89,7 @@ fn upgrade_0_38_10_single_node_keeps_every_value_and_role() {
 
     n.start(&new_bin(), "this build", &[]);
     n.wait_cql();
+    wait_indexes_current(std::slice::from_ref(&*n), "upgraded");
     let after = snapshot(n, CL_ONE);
     assert_same_values(&before, &after, "single node after the upgrade");
     assert_typed_clustering_order(n, 0);
@@ -106,11 +109,112 @@ fn upgrade_0_38_10_single_node_keeps_every_value_and_role() {
     n.stop("TERM");
     n.start(&new_bin(), "this build", &[]);
     n.wait_cql();
+    wait_indexes_current(std::slice::from_ref(&*n), "second restart");
     assert_same_values(
         &before,
         &snapshot(n, CL_ONE),
         "single node after a second restart",
     );
+}
+
+/// A `system_observability.secondary_indexes` row in its full 12-column
+/// layout, which is what both builds answer to `SELECT *`.
+fn tracker_row(ks: &str, table: &str, index: &str, status: &str, pending: i32) -> Vec<Cell> {
+    vec![
+        Some(ks.as_bytes().to_vec()),
+        Some(table.as_bytes().to_vec()),
+        Some(index.as_bytes().to_vec()),
+        Some(b"secondary".to_vec()),
+        Some(status.as_bytes().to_vec()),
+        Some(3i32.to_be_bytes().to_vec()),
+        Some(pending.to_be_bytes().to_vec()),
+        Some(0i64.to_be_bytes().to_vec()),
+        Some(0f64.to_be_bytes().to_vec()),
+        Some(0i64.to_be_bytes().to_vec()),
+        Some(1i64.to_be_bytes().to_vec()),
+        Some(0i64.to_be_bytes().to_vec()),
+    ]
+}
+
+/// The readiness predicate is the replica's own (`IndexStateTracker::is_current`):
+/// registered, `current`, nothing pending. Anything else names the index and
+/// what the tracker says about it.
+#[test]
+fn upgrade_0_38_10_index_readiness_is_registered_current_and_nothing_pending() {
+    let wanted = [("upg", "kv", "kv_v_idx"), ("upg", "vec", "vec_name_phon")];
+    let ready = [
+        tracker_row("upg", "kv", "kv_v_idx", "current", 0),
+        tracker_row("upg", "vec", "vec_name_phon", "current", 0),
+        tracker_row("other", "t", "unrelated_idx", "failed", 3),
+    ];
+    assert_eq!(indexes_not_current(&ready, &wanted), Ok(vec![]));
+
+    // Not declared yet (the restarted node has not re-registered it).
+    assert_eq!(
+        indexes_not_current(&ready[..1], &wanted),
+        Ok(vec!["upg.vec.vec_name_phon: not registered".to_string()])
+    );
+    // Declared but backfilling: the status alone is not enough.
+    let backfilling = [
+        tracker_row("upg", "kv", "kv_v_idx", "current", 2),
+        tracker_row("upg", "vec", "vec_name_phon", "building", 0),
+    ];
+    assert_eq!(
+        indexes_not_current(&backfilling, &wanted),
+        Ok(vec![
+            "upg.kv.kv_v_idx: status=current pending_sstables=2".to_string(),
+            "upg.vec.vec_name_phon: status=building pending_sstables=0".to_string(),
+        ])
+    );
+    // A tracker answer the reader cannot interpret fails rather than passes:
+    // a projected (5-column) answer, and a layout whose status slot moved.
+    let mut short = ready[0].clone();
+    short.truncate(5);
+    assert!(indexes_not_current(&[short], &wanted).is_err());
+    let mut shifted = ready[0].clone();
+    shifted.swap(3, 4);
+    let err = indexes_not_current(&[shifted], &wanted).expect_err("a moved status column");
+    assert!(err.contains("secondary"), "{err}");
+}
+
+/// The wait can fail: an index that never becomes current times out, naming
+/// the condition and the probe's last answer, after a bounded number of polls.
+#[test]
+fn upgrade_0_38_10_index_wait_times_out_naming_the_condition() {
+    let mut polls = 0u32;
+    let err = poll_until(
+        "baseline: node 2 (0.38.10) secondary indexes current",
+        Duration::from_millis(50),
+        Duration::from_millis(10),
+        || {
+            polls += 1;
+            Err("upg.kv.kv_v_idx: status=building pending_sstables=1".into())
+        },
+    )
+    .expect_err("a probe that never answers Ok must time out");
+    assert!(
+        err.contains("baseline: node 2 (0.38.10) secondary indexes current")
+            && err.contains("not reached within")
+            && err.contains("upg.kv.kv_v_idx: status=building pending_sstables=1"),
+        "{err}"
+    );
+    assert_eq!(polls, 6, "50ms / 10ms + 1 polls, then stop");
+
+    let mut calls = 0u32;
+    let ok = poll_until(
+        "ready on the third poll",
+        Duration::from_secs(5),
+        Duration::from_millis(1),
+        || {
+            calls += 1;
+            if calls < 3 {
+                Err("not yet".into())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(ok, Ok(3));
 }
 
 /// The reader's own decoding must hold, or a red could be a client bug.
