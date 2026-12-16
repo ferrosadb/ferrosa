@@ -112,10 +112,6 @@ fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// POST /sparql — execute a SPARQL query.
-///
-/// Accepts `application/sparql-query` (raw SPARQL text) or
-/// `application/x-www-form-urlencoded` (query=... parameter).
 /// Authenticate a SPARQL request via HTTP Basic auth, mirroring the graph/CQL
 /// path (t_e2bf1e62, FMEA SP-1). Honors the `auth_disabled` kill-switch by
 /// returning a superuser context (same as the CQL/graph behaviour). Returns a
@@ -123,9 +119,9 @@ fn build_router(state: AppState) -> Router {
 // The Err is an axum `Response` (the ready-to-return 401) — large by nature for
 // an HTTP handler helper; boxing it would only complicate the call sites.
 #[allow(clippy::result_large_err)]
-fn authenticate_sparql(
+async fn authenticate_sparql(
     auth_disabled: bool,
-    schema: &Schema,
+    schema: &Arc<Schema>,
     headers: &axum::http::HeaderMap,
 ) -> Result<AuthContext, Response> {
     if auth_disabled {
@@ -155,12 +151,26 @@ fn authenticate_sparql(
         })?;
     let decoded_str = String::from_utf8(decoded)
         .map_err(|_| error_response(StatusCode::UNAUTHORIZED, "invalid UTF-8 in credentials"))?;
-    let (username, password) = decoded_str
-        .split_once(':')
-        .ok_or_else(|| error_response(StatusCode::UNAUTHORIZED, "invalid credentials format"))?;
-    schema
-        .authenticate(username, password)
-        .map_err(|_| error_response(StatusCode::UNAUTHORIZED, "authentication failed"))
+    // Move the decoded buffer once. Cache misses and coalesced waiters
+    // belong on the blocking pool, just as they do for graph HTTP.
+    let schema = Arc::clone(schema);
+    let result = tokio::task::spawn_blocking(move || {
+        decoded_str
+            .split_once(':')
+            .map(|(user, password)| schema.authenticate_graph_request(user, password))
+    })
+    .await;
+    match result {
+        Ok(Some(Ok(auth))) => Ok(auth),
+        Ok(None) => Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid credentials format",
+        )),
+        _ => Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "authentication failed",
+        )),
+    }
 }
 
 /// Authorize the authenticated role for `perm` on the target keyspace, so the
@@ -199,7 +209,7 @@ async fn handle_sparql_post(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let auth = match authenticate_sparql(state.auth_disabled, &state.schema, &headers) {
+    let auth = match authenticate_sparql(state.auth_disabled, &state.schema, &headers).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -247,7 +257,7 @@ async fn handle_sparql_get(
     scheme: Option<axum::Extension<ServiceScheme>>,
     AxumQuery(params): AxumQuery<crate::protocol::Parameters>,
 ) -> Response {
-    let auth = match authenticate_sparql(state.auth_disabled, &state.schema, &headers) {
+    let auth = match authenticate_sparql(state.auth_disabled, &state.schema, &headers).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -302,7 +312,7 @@ async fn handle_sparql_update(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let auth = match authenticate_sparql(state.auth_disabled, &state.schema, &headers) {
+    let auth = match authenticate_sparql(state.auth_disabled, &state.schema, &headers).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -607,6 +617,71 @@ mod auth_tests {
     }
 
     #[test]
+    fn sparql_auth_offloads_verification_and_rechecks_credentials() {
+        use ferrosa_schema::auth::role::{RoleMetadata, RoleUpdates};
+        let schema = Arc::new(test_schema());
+        let hash = |p: &str| PasswordHasher::Bcrypt { cost: 4 }.hash_password(p).unwrap();
+        schema
+            .create_role_internal(RoleMetadata {
+                name: "reader".into(),
+                is_superuser: false,
+                can_login: true,
+                salted_hash: Some(hash("a:b")),
+                member_of: Default::default(),
+                scram: None,
+            })
+            .unwrap();
+        let headers = |p: &str| {
+            let mut h = axum::http::HeaderMap::new();
+            let value = base64::engine::general_purpose::STANDARD.encode(format!("reader:{p}"));
+            h.insert(
+                header::AUTHORIZATION,
+                format!("Basic {value}").parse().unwrap(),
+            );
+            h
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = wait.recv();
+            });
+            let valid = headers("a:b");
+            let login = authenticate_sparql(false, &schema, &valid);
+            tokio::pin!(login);
+            let pending = futures::poll!(&mut login).is_pending();
+            drop(release);
+            blocker.await.unwrap();
+            assert!(pending, "password check ran inline on the SPARQL worker");
+            assert_eq!(login.await.unwrap().role, "reader");
+            assert!(authenticate_sparql(false, &schema, &valid).await.is_ok());
+            assert_eq!(
+                authenticate_sparql(false, &schema, &headers("wrong"))
+                    .await
+                    .unwrap_err()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            schema
+                .alter_role_internal(
+                    "reader",
+                    RoleUpdates {
+                        hashed_password: Some(hash("new")),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(authenticate_sparql(false, &schema, &valid).await.is_err());
+            assert!(authenticate_sparql(false, &schema, &headers("new"))
+                .await
+                .is_ok());
+        });
+    }
+
+    #[test]
     fn default_listener_is_loopback_only() {
         assert_eq!(
             SparqlHttpConfig::default().bind_addr,
@@ -616,18 +691,28 @@ mod auth_tests {
 
     /// The kill-switch: when auth is disabled, requests are served as superuser
     /// (same as the CQL/graph behaviour).
-    #[test]
-    fn auth_disabled_kill_switch_allows() {
-        let res = authenticate_sparql(true, &test_schema(), &axum::http::HeaderMap::new());
+    #[tokio::test]
+    async fn auth_disabled_kill_switch_allows() {
+        let res = authenticate_sparql(
+            true,
+            &Arc::new(test_schema()),
+            &axum::http::HeaderMap::new(),
+        )
+        .await;
         assert!(res.is_ok(), "auth_disabled must allow (kill-switch)");
         assert!(res.unwrap().is_superuser);
     }
 
     /// t_e2bf1e62 (FMEA SP-1): an unauthenticated SPARQL request must be REJECTED,
     /// not served. Previously no handler checked credentials at all.
-    #[test]
-    fn missing_authorization_header_rejected_when_auth_on() {
-        let res = authenticate_sparql(false, &test_schema(), &axum::http::HeaderMap::new());
+    #[tokio::test]
+    async fn missing_authorization_header_rejected_when_auth_on() {
+        let res = authenticate_sparql(
+            false,
+            &Arc::new(test_schema()),
+            &axum::http::HeaderMap::new(),
+        )
+        .await;
         assert!(
             res.is_err(),
             "with auth enabled and no Authorization header, the request must be rejected"

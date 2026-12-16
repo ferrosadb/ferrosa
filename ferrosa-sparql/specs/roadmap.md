@@ -19,11 +19,6 @@ stubs), the FMEA ([fmea.md](fmea.md)), and the dependency/usage review.
   backward-compatible with data already on disk, changing the write side orphans
   it. Four invariant tests in `tests/sparql_executor_invariants.rs` are red
   against this and must not be weakened.
-- **Authentication + authorization (FMEA SP-1).** The endpoint is fully
-  unauthenticated read+write. Wire a real auth layer (token / mTLS), make
-  `auth_disabled` actually gate request handling, and return
-  `SparqlError::AccessDenied` (already defined) on failure. Decide whether
-  `X-Keyspace` is authorized per-principal rather than client-asserted.
 - Profile OPTIONAL and MINUS on large right operands. Their streaming evaluation
   can repeat a scan per left solution.
 
@@ -109,3 +104,9 @@ Implemented: bounded COUNT, query-form-aware HTTP negotiation and SPARQL 1.2
 JSON triple/directional result terms. Remaining: persisted RDF 1.2 terms, 1.2
 RDF graph/XML serialization, protocol dataset overrides, optional HTTP QUERY,
 full language/expression coverage and a complete W3C conformance run.
+
+
+## Completed HTTP authentication
+
+SP-1 now checks Basic credentials and keyspace permissions on all query and
+update routes. The graph HTTP verifier handles repeated password checks.

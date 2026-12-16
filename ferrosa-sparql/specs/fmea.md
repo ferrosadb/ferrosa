@@ -12,7 +12,7 @@ surface area, so both correctness-coverage and security gaps dominate.
 
 | ID | Failure mode | Effect | S | O | D | RPN | Mitigation / status |
 |----|--------------|--------|---|---|---|-----|---------------------|
-| SP-1 | **No authentication or authorization.** `SparqlError::AccessDenied` and `AppState::auth_disabled` exist but no handler ever checks credentials; `base64` is a declared-but-unused dep. `auth_disabled` only toggles health-check verbosity. | Any network client can `SELECT`, `INSERT DATA`, `DELETE WHERE`, or `DROP` against any keyspace. Full read+write data exposure. | 10 | 8 | 3 | **240** | **Open gap.** No mitigation in this crate. The `X-Keyspace` header is attacker-controlled. Must add an auth layer (token/mTLS) before any untrusted exposure. |
+| SP-1 | Authentication disabled on a reachable listener | Every caller has superuser access. | 10 | — | — | — | Basic credentials and per-keyspace authorization are enforced when enabled. Restrict the listener and require TLS. Test missing and rotated credentials. |
 | SP-2 | OPTIONAL dropped the right side. | Missing variables. | 8 | 6 | 7 | 336 | Resolved by streaming compatible extensions and retaining unmatched rows. |
 | SP-3 | UNION joined both branches. | Missing or constrained results. | 8 | 5 | 7 | 280 | Resolved by chaining independent streams. |
 | SP-4 | **Property-path BFS buffered the predicate adjacency.** | Closure over a large graph held every edge of the predicate in memory. | 5 | 1 | 2 | 60 → 8 | **Fixed.** BFS expands each node with a point lookup of its partition; the visited set (`SpillingDedup`) and each frontier level (spilling bags) spill to disk. A variable start gets its subjects from a streaming scan. Tests: `property_path_closure_past_the_old_bound_is_complete`, `spill::tests::a_bag_past_its_threshold_spills_and_returns_every_row`. |
@@ -33,10 +33,6 @@ surface area, so both correctness-coverage and security gaps dominate.
    correctness risk, and it fires on the DEPLOYED default keyspace (`rdf`).
    Point reads miss data that scans find, and `DELETE` reports success while
    deleting nothing. Needs an owner decision on which side to change.
-2. **SP-1 (RPN 240) — no auth.** Severity-10 security gap: the endpoint is fully
-   unauthenticated read+write across keyspaces. The `X-Keyspace` header is the
-   only tenancy boundary and it is client-supplied.
-
 Resolved this cycle: **SP-5** (fictional scan cap → real streaming + fail-loud
 bound), **SP-12** (constant terms never enforced), **SP-13** (LIMIT/OFFSET
 overflow). **SP-4** downgraded from unbounded to bounded.

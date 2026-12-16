@@ -9,7 +9,7 @@ executive_summary: >
   nested-loop join, and serializes results as SPARQL JSON/XML/N-Triples/Turtle
   over an axum HTTP surface. Default and named graphs have separate partitions; cross-graph
   operations fail loud rather than silently retarget. Significant gaps remain:
-  no authentication, no merged FROM datasets and no arbitrary nested property paths.
+  no merged FROM datasets and no arbitrary nested property paths.
 ---
 
 # ferrosa-sparql — Architecture Overview
@@ -100,6 +100,13 @@ through one `tombstone_triple` primitive that writes a deletion-marker row with
 `LivenessInfo::NONE` and clustering identical to the live row it must shadow.
 
 ## Key invariants
+
+GET and POST queries require SELECT. Updates on either POST route require
+MODIFY. With authentication enabled, invalid Basic credentials return 401.
+The shared schema verifier coalesces password checks on the blocking pool.
+Only successful checks can be reused, keyed by credential tag and schema
+snapshot for at most 60 seconds. No permission decision is cached here.
+
 
 1. **Graph and keyspace are separate.** Default and named graph scans/paths and
    deletes isolate the selected graph. CLEAR/DROP DEFAULT, NAMED and ALL retain
