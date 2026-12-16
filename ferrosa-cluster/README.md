@@ -700,7 +700,9 @@ build; the codec's own cost is its delta against `none`.
   the only O(distinct matches) allocation left in the path (scores and extra
   copies are gone; the pre-fix union OOM-killed replicas, t_8fc24ce2). Any
   replica failure fails the stream loudly — no silent partial union (stricter
-  than the legacy degrading path). `WritePath::fulltext_search_stream` is the
+  than the legacy degrading path). A replica that is building the index it lacks
+  appends that reason after its `Done` payload, and the search fails as
+  `Overloaded` so the client retries; older builds ignore the extra bytes. `WritePath::fulltext_search_stream` is the
   mode-dispatching entry; `FERROSA_BULK_STREAMING_FULLTEXT=0` falls back to
   the legacy single-message union for mixed-version upgrades.
 - `coordinator/range_read_stream.rs` — every merge source pull goes through

@@ -948,6 +948,17 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   live memtable. Replaying an already-registered declaration is a no-op only
   when its column and index type agree; it preserves unflushed memtable
   postings (including phonetic postings) instead of replacing the live index.
+  **A missing index is rebuilt, and never answers as empty (t_2c7c851e).** After
+  the reload from `system_schema.indexes`, boot builds every index the schema
+  lists and the engine lacks (`restore_indexes_listed_by_schema`); one index
+  that fails does not stop the others. If a full-text or vector search still
+  meets an index the schema lists and this engine lacks, the search starts one
+  background build (`engine/missing_index.rs`, through
+  `register_index_in_engine`) and is refused as `Overloaded`, naming the index,
+  until the build ends. A failed build is logged, reported in the search's
+  error and retried after 5 s, doubling to 5 min. An index the schema does not
+  list is a plain error and starts nothing. Dropping a full-text index now
+  undeclares it in the engine and deletes its live sidecars.
   A newly registered scalar or vector index streams rows already present in the
   active or flushing memtable into its in-memory index before publication;
   CREATE INDEX therefore covers pre-existing unflushed rows without exposing

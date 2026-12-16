@@ -73,6 +73,7 @@ pub use durability::{
     DurabilityGauges,
 };
 mod index_read;
+mod missing_index;
 mod write;
 pub use write::{InlineWrite, InlineWriteRefusal, PendingObserverDispatch};
 mod inline_read;
@@ -1820,6 +1821,9 @@ pub struct StorageEngine {
     /// leave the planner selecting an index this node cannot answer, for as
     /// long as the node stays up.
     deferred_index_builds: parking_lot::Mutex<HashMap<TableId, Vec<DeferredIndexBuild>>>,
+    /// Builds a search started because the schema lists an index this engine
+    /// lacks, and the schema they are built from.
+    missing_index_builds: missing_index::MissingIndexBuilds,
     compaction_executor: CompactionExecutor,
     /// Retry history is one entry per table with a retryable verification failure.
     compaction_retry: parking_lot::Mutex<CompactionRetryPolicy>,
@@ -4181,6 +4185,7 @@ impl StorageEngine {
             set_aside_status,
             set_aside_reingest: parking_lot::Mutex::new(()),
             deferred_index_builds: parking_lot::Mutex::new(HashMap::new()),
+            missing_index_builds: Default::default(),
             compaction_executor,
             compaction_retry: parking_lot::Mutex::new(CompactionRetryPolicy::default()),
             compaction_paused: parking_lot::Mutex::new(HashMap::new()),
@@ -4469,6 +4474,7 @@ impl StorageEngine {
             set_aside_status,
             set_aside_reingest: parking_lot::Mutex::new(()),
             deferred_index_builds: parking_lot::Mutex::new(HashMap::new()),
+            missing_index_builds: Default::default(),
             compaction_executor,
             compaction_retry: parking_lot::Mutex::new(CompactionRetryPolicy::default()),
             compaction_paused: parking_lot::Mutex::new(HashMap::new()),
@@ -4782,6 +4788,7 @@ impl StorageEngine {
             set_aside_status,
             set_aside_reingest: parking_lot::Mutex::new(()),
             deferred_index_builds: parking_lot::Mutex::new(HashMap::new()),
+            missing_index_builds: Default::default(),
             compaction_executor,
             compaction_retry: parking_lot::Mutex::new(CompactionRetryPolicy::default()),
             compaction_paused: parking_lot::Mutex::new(HashMap::new()),
@@ -8622,6 +8629,9 @@ impl StorageEngine {
         ef_search: usize,
     ) -> ferrosa_common::Result<Vec<ferrosa_index::vector::IndexResult>> {
         let state = self.require_table(table_id)?;
+        self.require_index_or_build(table_id, index_name, || {
+            state.store.require_vector_index(index_name)
+        })?;
         self.spawn_vector_repair_if_needed(table_id, index_name);
         state.store.ann_search(index_name, query, k, ef_search)
     }
@@ -8642,6 +8652,9 @@ impl StorageEngine {
         ef_search: usize,
     ) -> ferrosa_common::Result<Vec<Partition>> {
         let state = self.require_table(table_id)?;
+        self.require_index_or_build(table_id, index_name, || {
+            state.store.require_vector_index(index_name)
+        })?;
         self.spawn_vector_repair_if_needed(table_id, index_name);
         state
             .store
@@ -8659,6 +8672,9 @@ impl StorageEngine {
         ef_search: usize,
     ) -> ferrosa_common::Result<Vec<ferrosa_index::vector::IndexResult>> {
         let state = self.require_table(table_id)?;
+        self.require_index_or_build(table_id, index_name, || {
+            state.store.require_vector_index(index_name)
+        })?;
         self.spawn_vector_repair_if_needed(table_id, index_name);
         state
             .store
@@ -11868,6 +11884,9 @@ impl StorageEngine {
                 limit,
             )?,
         );
+        // A DROP undeclares the index and then deletes its sidecars, so a
+        // search it overtook may have skipped one: refuse, never a part.
+        state.store.require_fulltext_index(index_name)?;
 
         let mut results: Vec<(Vec<u8>, f64)> = score_map.into_iter().collect();
         results.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -12107,7 +12126,9 @@ impl StorageEngine {
                 return Ok(());
             }
         }
-        Ok(())
+        // As in `fulltext_search_scored`: a DROP may have deleted a sidecar
+        // under this walk.
+        state.store.require_fulltext_index(index_name)
     }
 
     /// Subsequent reads for this table will return empty results. Existing
@@ -15622,6 +15643,7 @@ impl StorageEngine {
 
     /// The registered table, provided it declares the full-text index: the
     /// gate every full-text search passes before it may answer "no matches".
+    /// A missing index the schema lists is built: [`missing_index`].
     fn require_fulltext_table(
         &self,
         table_id: &TableId,
@@ -15632,7 +15654,9 @@ impl StorageEngine {
                 table: table_id.to_string(),
             })
         })?;
-        state.store.require_fulltext_index(index_name)?;
+        self.require_index_or_build(table_id, index_name, || {
+            state.store.require_fulltext_index(index_name)
+        })?;
         Ok(state)
     }
 
@@ -18094,6 +18118,7 @@ impl StorageEngine {
             set_aside_status,
             set_aside_reingest: parking_lot::Mutex::new(()),
             deferred_index_builds: parking_lot::Mutex::new(HashMap::new()),
+            missing_index_builds: Default::default(),
             compaction_executor,
             compaction_retry: parking_lot::Mutex::new(CompactionRetryPolicy::default()),
             compaction_paused: parking_lot::Mutex::new(HashMap::new()),
@@ -41874,6 +41899,329 @@ mod tests {
                 now_micros_for_test(),
             )
             .unwrap();
+    }
+
+    /// An engine holding two flushed rows and one unflushed one, whose schema
+    /// lists `index` although the engine has no such index.
+    fn engine_missing_listed_index(
+        dir: &std::path::Path,
+        table: TableSchema,
+        rows: [Row; 3],
+        index: ferrosa_schema::metadata::index::IndexMetadata,
+    ) -> (Arc<StorageEngine>, Arc<ferrosa_schema::Schema>) {
+        let engine =
+            Arc::new(StorageEngine::new(StorageEngineConfig::test_config(dir), None).unwrap());
+        engine.register_table(table).unwrap();
+        let tid = table_id();
+        for (nth, row) in rows.into_iter().enumerate() {
+            let key = make_key(&format!("r{nth}"));
+            engine.write(&tid, &key, Arc::new(row), 1000).unwrap();
+            if nth == 1 {
+                engine.flush(&tid).unwrap();
+            }
+        }
+        let schema = Arc::new(
+            ferrosa_schema::Schema::new(ferrosa_schema::SchemaConfig {
+                hasher: ferrosa_schema::PasswordHasher::default(),
+                password_policy: ferrosa_schema::PasswordPolicy::permissive(),
+                auth_method: ferrosa_schema::AuthMethod::Password,
+                rate_limit: ferrosa_schema::RateLimitConfig::default(),
+                audit_sink: Box::new(ferrosa_schema::LogAuditSink),
+                secrets: Box::new(ferrosa_schema::EnvSecretsProvider),
+                mode: ferrosa_schema::DeploymentMode::Development,
+            })
+            .unwrap(),
+        );
+        let mut listed = SchemaSnapshot::new();
+        listed.indexes.insert(
+            (
+                index.keyspace.clone(),
+                index.table.clone(),
+                index.name.clone(),
+            ),
+            index,
+        );
+        schema.apply_snapshot(listed).unwrap();
+        engine.build_missing_indexes_from(Arc::clone(&schema));
+        (engine, schema)
+    }
+
+    /// The key a full-text search returns for the one row of partition `key`.
+    fn fulltext_row_key(key: &str) -> Vec<u8> {
+        let mut encoded = vec![1];
+        encoded.extend((key.len() as u32).to_be_bytes());
+        encoded.extend(key.as_bytes());
+        encoded.extend([0, 0, 0, 1]);
+        encoded
+    }
+
+    fn builds_started(engine: &StorageEngine) -> usize {
+        engine
+            .missing_index_builds
+            .started
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Repeat a search while it is refused as retryable; every other error,
+    /// or 30 s of refusals, fails the test.
+    fn retry_until_answered<T>(
+        mut search: impl FnMut() -> ferrosa_common::Result<T>,
+        index_name: &str,
+    ) -> T {
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while Instant::now() < deadline {
+            match search() {
+                Ok(answer) => return answer,
+                Err(error) => {
+                    assert!(error.is_backpressure(), "must be retryable: {error}");
+                    assert!(error.to_string().contains(index_name), "{error}");
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the search was still refused after 30 s: no build finished");
+    }
+
+    /// A search of an index the schema lists and the engine lacks starts ONE
+    /// build, is refused as retryable until it ends, and then answers with
+    /// every row, flushed or not.
+    #[test]
+    fn fts_search_of_a_missing_listed_index_builds_it_once_then_answers_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = ["memory one", "memory two", "memory three"]
+            .map(|text| make_row(text.as_bytes(), 1000));
+        let (engine, _schema) = engine_missing_listed_index(
+            dir.path(),
+            test_schema(),
+            rows,
+            fulltext_metadata("idx_body"),
+        );
+        let tid = table_id();
+
+        let held = engine.missing_index_builds.gate.lock();
+        std::thread::scope(|scope| {
+            for nth in 0..16 {
+                let (engine, tid) = (&engine, &tid);
+                scope.spawn(move || {
+                    let refused = if nth % 2 == 0 {
+                        engine
+                            .fulltext_search_scored(tid, "idx_body", "memory", None)
+                            .map(|_| ())
+                    } else {
+                        engine
+                            .fulltext_search_each(tid, "idx_body", "memory", &mut |_| {
+                                panic!("a search refused for a missing index must deliver no key")
+                            })
+                            .map(|_| ())
+                    }
+                    .expect_err("no search may answer before the build ends");
+                    assert!(refused.is_backpressure(), "must be retryable: {refused}");
+                    let text = refused.to_string();
+                    assert!(
+                        text.contains("idx_body") && text.contains("being built"),
+                        "{text}"
+                    );
+                });
+            }
+        });
+        drop(held);
+
+        let mut keys = retry_until_answered(
+            || engine.fulltext_search(&tid, "idx_body", "memory", None),
+            "idx_body",
+        );
+        keys.sort();
+        assert_eq!(keys, ["r0", "r1", "r2"].map(fulltext_row_key));
+        assert_eq!(
+            engine
+                .fulltext_search(&tid, "idx_body", "two", None)
+                .unwrap(),
+            ["r1"].map(fulltext_row_key)
+        );
+        assert_eq!(builds_started(&engine), 1, "16 searches share one build");
+    }
+
+    /// The vector form: refused until the index and its sidecars are complete,
+    /// then every row is a neighbour.
+    #[test]
+    fn ann_search_of_a_missing_listed_index_builds_it_then_finds_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            .map(|vector| vector_test_row(&vector));
+        let mut index = fulltext_metadata("vec_idx");
+        index.index_type = ferrosa_index::IndexType::Vector;
+        let (engine, _schema) =
+            engine_missing_listed_index(dir.path(), vector_test_schema(), rows, index);
+        let tid = table_id();
+
+        let held = engine.missing_index_builds.gate.lock();
+        for _ in 0..3 {
+            let refused = engine
+                .ann_search_partitions(&tid, "vec_idx", &[0.0, 1.0, 0.0], 3, 20)
+                .expect_err("no neighbours may be reported before the build ends");
+            assert!(refused.is_backpressure(), "must be retryable: {refused}");
+            assert!(refused.to_string().contains("being built"), "{refused}");
+        }
+        drop(held);
+
+        let nearest = retry_until_answered(
+            || engine.ann_search_partitions(&tid, "vec_idx", &[0.0, 1.0, 0.0], 3, 20),
+            "vec_idx",
+        );
+        let mut keys: Vec<Vec<u8>> = nearest
+            .iter()
+            .map(|partition| partition.key.key.as_bytes().to_vec())
+            .collect();
+        assert_eq!(keys[0], b"r1", "the exact match comes first");
+        keys.sort();
+        assert_eq!(keys, [b"r0".to_vec(), b"r1".to_vec(), b"r2".to_vec()]);
+        assert_eq!(builds_started(&engine), 1);
+        engine.shutdown().unwrap();
+    }
+
+    /// An index the schema does not list is an error that waiting will not
+    /// fix, and no search of it may start work.
+    #[test]
+    fn a_search_of_an_index_the_schema_does_not_list_starts_no_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = ["memory one", "memory two", "memory three"]
+            .map(|text| make_row(text.as_bytes(), 1000));
+        let (engine, schema) = engine_missing_listed_index(
+            dir.path(),
+            test_schema(),
+            rows,
+            fulltext_metadata("idx_body"),
+        );
+        let tid = table_id();
+        schema
+            .drop_index_internal("test_ks", "test_table", "idx_body")
+            .unwrap();
+
+        for index_name in ["idx_body", "never_declared"] {
+            let fulltext = engine
+                .fulltext_search(&tid, index_name, "memory", None)
+                .expect_err("an unlisted index must be refused");
+            let vector = engine
+                .ann_search_partitions(&tid, index_name, &[1.0], 3, 20)
+                .expect_err("an unlisted index must be refused");
+            for refused in [fulltext, vector] {
+                assert!(!refused.is_backpressure(), "retrying is useless: {refused}");
+                assert!(refused.to_string().contains("not declared"), "{refused}");
+            }
+        }
+        assert_eq!(builds_started(&engine), 0);
+        assert!(!engine.has_index(&tid, "idx_body"));
+    }
+
+    /// A dropped full-text index kept answering until the next restart, and
+    /// its sidecars stayed for a later index of the same name to read.
+    #[test]
+    fn a_dropped_fulltext_index_is_refused_and_leaves_no_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
+        engine.register_table(test_schema()).unwrap();
+        let tid = table_id();
+        engine.add_fulltext_index(&tid, "idx_body", 0).unwrap();
+        let row = Arc::new(make_row(b"memory", 1000));
+        engine.write(&tid, &make_key("r1"), row, 1000).unwrap();
+        engine.flush(&tid).unwrap();
+        let sidecars = || {
+            engine
+                .table_state(&tid)
+                .unwrap()
+                .store
+                .fulltext_live_sidecars("idx_body")
+                .len()
+        };
+        assert_eq!(sidecars(), 1, "sanity: the flush wrote one");
+
+        assert!(engine.drop_index(&tid, "idx_body").unwrap());
+        let refused = engine
+            .fulltext_search(&tid, "idx_body", "memory", None)
+            .expect_err("a dropped index must not answer");
+        assert!(refused.to_string().contains("not declared"), "{refused}");
+        assert_eq!(sidecars(), 0);
+
+        engine.add_fulltext_index(&tid, "idx_body", 0).unwrap();
+        assert_eq!(
+            engine
+                .fulltext_search(&tid, "idx_body", "memory", None)
+                .unwrap(),
+            [fulltext_row_key("r1")]
+        );
+    }
+
+    /// DROP INDEX while the build runs finds nothing in the engine to remove,
+    /// so the build itself must not leave the index behind.
+    #[test]
+    fn an_index_dropped_during_its_build_is_not_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = ["memory one", "memory two", "memory three"]
+            .map(|text| make_row(text.as_bytes(), 1000));
+        let (engine, schema) = engine_missing_listed_index(
+            dir.path(),
+            test_schema(),
+            rows,
+            fulltext_metadata("idx_body"),
+        );
+        let tid = table_id();
+        let held = engine.missing_index_builds.gate.lock();
+        engine
+            .fulltext_search(&tid, "idx_body", "memory", None)
+            .expect_err("the index is missing");
+        schema
+            .drop_index_internal("test_ks", "test_table", "idx_body")
+            .unwrap();
+        drop(held);
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let refused = engine
+                .fulltext_search(&tid, "idx_body", "memory", None)
+                .expect_err("a dropped index must never answer");
+            if !refused.is_backpressure() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the build never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(builds_started(&engine), 1);
+        assert!(!engine.has_index(&tid, "idx_body"));
+    }
+
+    /// A build that cannot succeed says why, and is not restarted by every
+    /// search.
+    #[test]
+    fn a_missing_index_that_cannot_be_built_is_refused_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = ["memory one", "memory two", "memory three"]
+            .map(|text| make_row(text.as_bytes(), 1000));
+        let mut index = fulltext_metadata("idx_body");
+        index.target_columns.clear();
+        let (engine, _schema) = engine_missing_listed_index(dir.path(), test_schema(), rows, index);
+        let tid = table_id();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let refused = loop {
+            let refused = engine
+                .fulltext_search(&tid, "idx_body", "memory", None)
+                .expect_err("the index cannot be built");
+            if !refused.is_backpressure() {
+                break refused;
+            }
+            assert!(Instant::now() < deadline, "the build never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            refused.to_string().contains("no target column"),
+            "{refused}"
+        );
+        for _ in 0..5 {
+            engine
+                .fulltext_search(&tid, "idx_body", "memory", None)
+                .expect_err("still missing");
+        }
+        assert_eq!(builds_started(&engine), 1, "the backoff holds");
     }
 
     /// One index that cannot be rebuilt must not cost the node every index

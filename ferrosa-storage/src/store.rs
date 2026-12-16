@@ -1445,6 +1445,7 @@ impl IndexCatalog {
             self.indexed_columns.len(),
             self.indexed_clustering_columns.len(),
             self.indexed_partition_key_columns.len(),
+            self.fulltext_indexes.len(),
             self.vector_index_configs.len(),
         );
         self.indexed_columns.retain(|(name, _)| name != index_name);
@@ -1452,14 +1453,14 @@ impl IndexCatalog {
             .retain(|(name, _)| name != index_name);
         self.indexed_partition_key_columns
             .retain(|(name, _)| name != index_name);
-        // Full-text declarations are NOT dropped here: `remove_index` never
-        // has, and DROP INDEX of a full-text index is out of this change.
+        self.fulltext_indexes.retain(|(name, _)| name != index_name);
         self.vector_index_configs
             .retain(|cfg| cfg.index_name != index_name);
         let after = (
             self.indexed_columns.len(),
             self.indexed_clustering_columns.len(),
             self.indexed_partition_key_columns.len(),
+            self.fulltext_indexes.len(),
             self.vector_index_configs.len(),
         );
         let mut removed = before != after;
@@ -10198,25 +10199,32 @@ impl<F: FlushTarget> TableStore<F> {
             .collect()
     }
 
+    /// Refuse a search of a vector index this node does not declare: "no
+    /// neighbours" would be a claim about rows nothing here indexes
+    /// (t_2c7c851e, as [`Self::require_fulltext_index`]).
+    pub fn require_vector_index(&self, index_name: &str) -> Result<()> {
+        if self
+            .catalog()
+            .vector_index_configs
+            .iter()
+            .any(|config| config.index_name == index_name)
+        {
+            return Ok(());
+        }
+        Err(ferrosa_common::Error::InvalidData(format!(
+            "vector index '{index_name}' is not declared on this node's table, so it \
+             cannot answer; refusing to report its absence as no neighbours"
+        )))
+    }
+
     /// Refuse an ANN query over `index_name` while a live generation's vector
     /// sidecars are incomplete: answering would silently leave out its rows.
     /// The error is backpressure (retryable); the repair clears it.
     ///
     /// An index this node does not declare is refused too, and not as
-    /// retryable: "no neighbours" would be a claim about rows nothing here
-    /// indexes (t_2c7c851e, as [`Self::require_fulltext_index`]).
+    /// retryable: [`Self::require_vector_index`].
     fn require_vector_generations_ready(&self, index_name: &str) -> Result<()> {
-        let declared = self
-            .catalog()
-            .vector_index_configs
-            .iter()
-            .any(|config| config.index_name == index_name);
-        if !declared {
-            return Err(ferrosa_common::Error::InvalidData(format!(
-                "vector index '{index_name}' is not declared on this node's table, so it \
-                 cannot answer; refusing to report its absence as no neighbours"
-            )));
-        }
+        self.require_vector_index(index_name)?;
         let pending = self.vector_generations_pending(index_name);
         if pending.is_empty() {
             return Ok(());
@@ -10890,10 +10898,11 @@ impl<F: FlushTarget> TableStore<F> {
     /// [`add_clustering_index`](Self::add_clustering_index): future writes no
     /// longer update a memtable index, reads no longer consult active or
     /// sidecar state for the name, and vector-index metadata is unwired too.
-    /// Persisted scalar and full-text sidecar files are left as inert orphan
-    /// artifacts; the declaration metadata and read guards stop naming them
-    /// immediately. Vector sidecars are deleted, because registering a vector
-    /// index rebuilds its scopes from whatever sidecars carry its name.
+    /// Persisted scalar sidecar files are left as inert orphan artifacts; the
+    /// declaration metadata and read guards stop naming them immediately.
+    /// Vector and full-text sidecars are deleted, because an index created
+    /// later under the same name, possibly on another column, reads whatever
+    /// live sidecars carry its name.
     /// Returns whether anything named `index_name` was declared, and what the
     /// rotation's flush did.
     pub fn remove_index(&self, index_name: &str) -> Result<(bool, FlushOutcome)> {
@@ -10908,7 +10917,28 @@ impl<F: FlushTarget> TableStore<F> {
         let mut removed = declared.load(std::sync::atomic::Ordering::Acquire);
         removed |= self.forget_vector_scopes(index_name)?;
         self.remove_vector_sidecars(index_name)?;
+        self.remove_fulltext_sidecars(index_name)?;
         Ok((removed, outcome))
+    }
+
+    /// Delete the full-text sidecars of `index_name` a query could read: those
+    /// of the live SSTables. Run after the index is undeclared.
+    fn remove_fulltext_sidecars(&self, index_name: &str) -> Result<()> {
+        let view = self.view.load();
+        for desc in view.sstables.iter() {
+            let name = fti_sidecar_file_name(&desc.gen, index_name);
+            for dir in [
+                self.descriptor_dir(desc),
+                self.flush_target.base_dir().to_path_buf(),
+            ] {
+                match std::fs::remove_file(dir.join(&name)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Dynamically adds a secondary index on a CLUSTERING column

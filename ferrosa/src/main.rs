@@ -2410,7 +2410,8 @@ fn register_user_tables_with_storage(
 /// whatever the registry still lists and the engine lacks.
 ///
 /// Nothing here stops the boot. An index that cannot be rebuilt is an ERROR
-/// line; scalar lookups fall back to scans and full-text searches are refused.
+/// line; scalar lookups fall back to scans, and a full-text or vector search is
+/// refused and starts another build.
 fn restore_indexes_after_restart(
     storage: &Arc<ferrosa_storage::StorageEngine>,
     schema: &ferrosa_schema::Schema,
@@ -3338,6 +3339,8 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
     // registered, and long before CQL listens: a query must never meet a
     // schema that lists an index the engine does not have.
     restore_indexes_after_restart(&storage, &schema);
+    // An index that is still missing when a search needs it is built then.
+    storage.build_missing_indexes_from(Arc::clone(&schema));
 
     // 4b''. Reconstruct user-defined types from the persisted
     // `system_schema.types` table. `schema.json` does not carry UDTs, so without
