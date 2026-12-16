@@ -55,6 +55,9 @@ fn upgrade_0_38_10_three_node_rolling_keeps_data_raft_and_refuses_lossy_ddl() {
         let mut s = n1.cql();
         write_rows(n1, &mut s, 100);
     }
+    // Every restarted node must have its indexes current before an index read
+    // reaches it; see THE WINDOW in common/upgrade_0_38_10.rs (t_88920e93).
+    wait_indexes_current(&nodes, "baseline");
     let before = snapshot(&nodes[0], CL_ALL);
     assert_written_values(&before, &[0, 100]);
 
@@ -68,6 +71,7 @@ fn upgrade_0_38_10_three_node_rolling_keeps_data_raft_and_refuses_lossy_ddl() {
         nodes[i].stop(signal);
         nodes[i].start(&new_bin(), "this build", &[]);
         nodes[i].wait_cql();
+        wait_indexes_current(&nodes, step);
         if nodes.iter().any(|n| n.running == "0.38.10") {
             assert_char_width_ddl_refused_while_mixed(&nodes, step);
         }
