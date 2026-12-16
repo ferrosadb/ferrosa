@@ -263,7 +263,10 @@ async fn verification_membership_late_initial_five_publish_complete_routing() {
 /// must keep seeing it: no `ForwardToLeader`, no leader change, and a
 /// leadership check (`get_read_log_id`: one heartbeat round through the core
 /// to a quorum, without `ensure_linearizable`'s wait for the apply, which a
-/// slow fsync delays by design) answered within the election timeout. A node
+/// slow fsync delays by design) confirmed within the election timeout. One
+/// round gives each follower a single heartbeat interval to answer, so a busy
+/// machine can lose a round under a healthy leader: a failed round is asked
+/// again after 20 ms, as the leadership hand-off does. A node
 /// whose Raft core waits for its own fsync handles no heartbeat, vote or
 /// replication reply meanwhile, so a 700 ms fsync is enough to trip
 /// CheckQuorum (0.75 x 800 ms) and step the leader down.
@@ -345,10 +348,25 @@ async fn a_slow_raft_fsync_does_not_cost_the_leader_its_leadership() {
         }
         if tokio::time::Instant::now() >= next_check {
             let t = tokio::time::Instant::now();
-            match tokio::time::timeout(Duration::from_secs(5), raft.get_read_log_id()).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => leader_check_errors.push(e.to_string()),
-                Err(_) => leader_check_errors.push("get_read_log_id did not return in 5 s".into()),
+            let deadline = t + Duration::from_millis(ELECTION_TIMEOUT_MAX_MS);
+            let mut lost_rounds = Vec::new();
+            // Bounded by the deadline; each lost round waits 20 ms.
+            let confirmed = loop {
+                match tokio::time::timeout_at(deadline, raft.get_read_log_id()).await {
+                    Ok(Ok(_)) => break true,
+                    Ok(Err(e)) => lost_rounds.push(e.to_string()),
+                    Err(_) => lost_rounds.push("no answer by the election timeout".into()),
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            if !lost_rounds.is_empty() {
+                println!("leadership check: confirmed {confirmed} after losing {lost_rounds:?}");
+            }
+            if !confirmed {
+                leader_check_errors.push(format!("{lost_rounds:?}"));
             }
             worst_leader_check = worst_leader_check.max(t.elapsed());
             next_check = tokio::time::Instant::now() + Duration::from_millis(100);
