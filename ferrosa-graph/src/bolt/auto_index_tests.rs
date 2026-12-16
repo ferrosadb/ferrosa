@@ -1184,3 +1184,125 @@ async fn bolt_existing_index_finds_old_rows_after_a_new_column_sorts_before_it()
         vec![vec![PackValue::Int(1), PackValue::String("kept".into())]]
     );
 }
+
+#[tokio::test]
+async fn ldbc_vertex_membership_is_a_set_not_duplicate_rows() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Post {id: 1, title: 'A'})",
+        "CREATE (n:Comment:Message {id: 2, title: 'B'})",
+        "CREATE (n:Message {id: 3, title: 'C'})",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    for (labels, count) in [
+        ("Message", 3),
+        ("Post", 1),
+        ("Comment", 1),
+        ("Post:Message", 1),
+        ("Message:Comment", 1),
+        ("Post:Comment", 0),
+    ] {
+        let q = format!("MATCH (n:{labels}) RETURN count(n)");
+        assert_eq!(
+            f.query(&mut c, &q).await,
+            vec![vec![PackValue::Int(count)]],
+            "{q}"
+        );
+    }
+    let mut rows = f.query(&mut c, "MATCH (n:Message) RETURN n.id").await;
+    rows.sort_by_key(|r| format!("{r:?}"));
+    assert_eq!(
+        rows,
+        vec![
+            vec![PackValue::Int(1)],
+            vec![PackValue::Int(2)],
+            vec![PackValue::Int(3)]
+        ]
+    );
+    assert_eq!(
+        f.query(&mut c, "MATCH (n:Post {id:1}) RETURN n.title")
+            .await,
+        vec![vec![PackValue::String("A".into())]]
+    );
+}
+
+#[tokio::test]
+async fn ldbc_import_verifies_nodes_and_relationships() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for query in [
+        "UNWIND [{id: 1, email: ['a','b']}] AS r CREATE (n:Person {id:r.id,email:r.email}) WITH count(*) AS loaded WHERE loaded = 1 RETURN loaded",
+        "UNWIND [{id: 2}] AS r CREATE (n:Message:Post {id:r.id}) WITH count(*) AS loaded WHERE loaded = 1 RETURN loaded",
+        "UNWIND [{src:2,dst:1}] AS r MATCH (a:Post {id:r.src}), (b:Person {id:r.dst}) CREATE (a)-[:HAS_CREATOR]->(b) WITH count(*) AS loaded WHERE loaded = 1 RETURN loaded",
+        "MATCH (p:Post)-[:HAS_CREATOR]->(a:Person) RETURN a.id",
+    ] {
+        assert_eq!(f.query(&mut c,query).await,vec![vec![PackValue::Int(1)]],"{query}");
+    }
+    assert_eq!(
+        f.query(&mut c, "MATCH (n:Person {id:1}) RETURN n.email")
+            .await,
+        vec![vec![PackValue::List(vec![
+            PackValue::String("a".into()),
+            PackValue::String("b".into())
+        ])]]
+    );
+    assert_eq!(
+        f.query(
+            &mut c,
+            "UNWIND [] AS r CREATE (n:Person {id:r.id}) WITH count(*) AS loaded RETURN loaded"
+        )
+        .await,
+        vec![vec![PackValue::Int(0)]]
+    );
+    let missing="UNWIND [{src:2,dst:9}] AS r MATCH (a:Post {id:r.src}), (b:Person {id:r.dst}) CREATE (a)-[:HAS_CREATOR]->(b) WITH count(*) AS loaded WHERE loaded = 1 RETURN loaded";
+    assert!(f.query(&mut c, missing).await.is_empty());
+}
+
+#[tokio::test]
+async fn ldbc_reply_of_preserves_each_endpoint_and_type() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Comment:Message {id:1})",
+        "CREATE (n:Comment:Message {id:2})",
+        "CREATE (n:Post:Message {id:3})",
+        "MATCH (a:Comment {id:1}), (b:Comment {id:2}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:2}), (b:Post {id:3}) CREATE (a)-[:REPLY_OF]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    for (dst, id) in [("Post", 3), ("Comment", 2)] {
+        let q = format!("MATCH (a:Comment)-[r:REPLY_OF]->(b:{dst}) RETURN b.id, type(r)");
+        assert_eq!(
+            f.query(&mut c, &q).await,
+            vec![vec![
+                PackValue::Int(id),
+                PackValue::String("REPLY_OF".into())
+            ]]
+        );
+    }
+}
+
+#[tokio::test]
+async fn ldbc_place_binds_the_actual_endpoint_before_writing() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Place:City {id:1})",
+        "CREATE (n:Place:Country {id:2})",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="UNWIND [{src:1,dst:2}] AS r MATCH (a:Place {id:r.src}), (b:Place {id:r.dst}) CREATE (a)-[:IS_PART_OF]->(b) WITH count(*) AS loaded WHERE loaded = 1 RETURN loaded";
+    assert_eq!(f.query(&mut c, q).await, vec![vec![PackValue::Int(1)]]);
+    assert_eq!(
+        f.query(
+            &mut c,
+            "MATCH (a:City)-[:IS_PART_OF]->(b:Country) RETURN b.id"
+        )
+        .await,
+        vec![vec![PackValue::Int(2)]]
+    );
+}

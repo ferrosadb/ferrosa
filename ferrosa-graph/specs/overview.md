@@ -293,3 +293,23 @@ The executor sorts aggregate groups before limiting them. An aggregate WITH prod
 The parser expands a bounded fixed-length path into node and relationship bindings. Bolt represents a path as a node list, an unbound relationship list and signed traversal indices. The variable-length executor uses breadth-first discovery depth for shortest lengths. A directed cycle can return its start once when the traversal requires a positive first hop.
 
 The scalar evaluator uses `regex` for full-string predicates. Calendar and spatial values carry internal type metadata between evaluation and Bolt encoding. The `time` crate supplies date arithmetic, UTC offsets and local time parsing.
+
+## Multi-label imports and relationship identity
+
+Implicit vertex tables store one canonical label set per table. Subset node
+reads validate all matching tables before execution and apply one final
+projection across the combined rows. A property-bound MATCH before CREATE
+can select a unique backing table from several candidates. Ambiguous matches
+across tables fail. General paths spanning several candidate tables are
+still unsupported.
+
+For an inferred, directed single hop with concrete endpoint labels, the first
+pair uses the ordinary edge table. A different ordered pair uses a distinct
+table and adjacency discriminator. The internal discriminator contains the
+full pair, while Cypher exposes the original relationship type. Explicit edge
+tables retain their declared source and target constraints. Existing edge
+tables without the inference marker retain their original constraints too.
+
+A writing UNWIND can feed a trailing WITH count(*) projection. It counts rows
+emitted by CREATE or MATCH ... CREATE. Missing matches contribute zero.
+The count filter runs after the batch and provides no rollback guarantee.

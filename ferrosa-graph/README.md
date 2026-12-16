@@ -692,3 +692,25 @@ Aggregate WITH clauses group before filtering. ORDER BY and LIMIT apply to group
 - `CALL db.labels() YIELD label` and `CALL db.relationshipTypes() YIELD relationshipType` enumerate declared graph tables visible to the caller. These procedures need a trailing RETURN. Uncorrelated `CALL { … }` executes its body once.
 - Fixed-length paths can project nodes, relationships and Bolt path values. Variable-length traversal still uses bounded breadth-first search. It can count distinct reachable endpoints and project a shortest length for a single start and target. It does not enumerate every possible trail.
 - The `time` crate parses calendar dates, local times and RFC 3339 timestamps. Cypher supports whole-day duration addition to a date and calendar differences between dates. Point support covers two-dimensional Cartesian and geographic coordinates, with distance for Cartesian points. The Bolt encoder emits native temporal and spatial structures.
+
+## Checked graph imports
+
+Select an existing keyspace as the Bolt database. A node created with multiple
+labels, such as `(p:Message:Post)`, has one backing row. A simple node match on
+either label includes it. A match on both labels requires both. For example,
+after creating two people, the following batch returns one row containing
+`loaded = 1` only if it creates one relationship.
+
+```cypher
+UNWIND [{src: 1, dst: 2}] AS r
+MATCH (a:Person {id:r.src}), (b:Person {id:r.dst})
+CREATE (a)-[:KNOWS]->(b)
+WITH count(*) AS loaded WHERE loaded = 1
+RETURN loaded
+```
+
+Check the returned row. A missing endpoint can leave an empty result even
+when the request succeeds. The count check does not roll back prior writes.
+Use a fresh database when retrying an interrupted import. Relationship
+identity still uses the endpoint pair, so parallel edges of the same type
+between the same two vertices are unsupported.

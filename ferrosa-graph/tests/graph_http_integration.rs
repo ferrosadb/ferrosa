@@ -2706,7 +2706,7 @@ async fn relationship_type_alternatives_match_any_listed_type() {
 }
 
 #[tokio::test]
-async fn multi_label_node_patterns_return_explicit_boundary_error() {
+async fn multi_label_match_requires_every_label() {
     let (schema, storage, _dir) = setup();
     create_social_graph_schema(&schema);
     register_social_tables_with_storage(&storage);
@@ -2723,15 +2723,9 @@ async fn multi_label_node_patterns_return_explicit_boundary_error() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::OK);
     let body = response_json(resp).await;
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("multi-label node patterns are not yet supported"),
-        "unexpected error: {body:?}"
-    );
+    assert_eq!(body["rows"], serde_json::json!([]));
 }
 
 #[tokio::test]

@@ -3130,7 +3130,7 @@ fn edge_binding_json(
     if let Some(label) = edge_label {
         map.insert(
             "_type".to_string(),
-            serde_json::Value::String(label.to_string()),
+            serde_json::Value::String(label.split('#').next().unwrap_or(label).to_string()),
         );
     }
 
@@ -3206,7 +3206,7 @@ pub(super) fn row_to_json(
         if let Some(label) = meta.extensions.get("graph.label") {
             map.insert(
                 "__ferrosa_labels".to_string(),
-                serde_json::Value::Array(vec![serde_json::Value::String(label.clone())]),
+                serde_json::Value::Array(label.split(':').map(serde_json::Value::from).collect()),
             );
         }
     }

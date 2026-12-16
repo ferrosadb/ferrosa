@@ -75,6 +75,40 @@ fn adjacency_keyspace_metadata(
     }
 }
 
+mod edge_types;
+fn resolve_vertex_set(
+    snapshot: &ferrosa_schema::SchemaSnapshot,
+    keyspace: &str,
+    pattern: &mut Pattern,
+) -> Result<()> {
+    match pattern {
+        Pattern::Node {
+            label: Some(label), ..
+        } => {
+            match crate::planner::logical::matching_vertices(snapshot, keyspace, label).as_slice() {
+                [] => {}
+                [unique] => {
+                    if *unique != label {
+                        *label = unique.to_string();
+                    }
+                }
+                _ => {
+                    return Err(GraphError::Validation(format!(
+                        "label {label} spans multiple vertex tables in this pattern"
+                    )))
+                }
+            }
+        }
+        Pattern::Path(parts) => {
+            for part in parts {
+                resolve_vertex_set(snapshot, keyspace, part)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Resolve all participating vertex labels and check every permission before
 /// executing the first plan, including when the first label is empty.
 fn unlabelled_vertex_plans(
@@ -1883,7 +1917,14 @@ impl GraphEngine {
                             )
                             .is_ok()
                         })
-                        .filter_map(|m| m.extensions.get("graph.label").cloned())
+                        .filter_map(|m| m.extensions.get("graph.label"))
+                        .flat_map(|s| {
+                            s.split('#')
+                                .next()
+                                .unwrap_or_default()
+                                .split(':')
+                                .map(str::to_owned)
+                        })
                         .collect::<std::collections::BTreeSet<_>>();
                     *expr = Expr::List(
                         labels
@@ -1924,10 +1965,17 @@ impl GraphEngine {
             expr,
             var,
             write: Some(inner),
-            ..
+            with_pipeline,
+            return_clause,
         } = &statement
         {
-            return self.execute_unwind_write(expr, var, inner, request).await;
+            let post = with_pipeline
+                .as_ref()
+                .filter(|_| !return_clause.items.is_empty())
+                .map(|w| (w, return_clause));
+            return self
+                .execute_unwind_write(expr, var, inner, post, request)
+                .await;
         }
         if let Statement::MatchWith {
             pattern,
@@ -2142,6 +2190,73 @@ impl GraphEngine {
             "first-write scalar columns for keyspace '{keyspace}' are not ready after {:?}; retry",self.config.query_timeout)))?
     }
 
+    /// A property-bound MATCH can disambiguate a shared label (for example
+    /// Place on both City and Country). Resolve only a unique physical set.
+    /// The actual write still applies the complete pattern and predicate.
+    async fn bind_endpoint(
+        &self,
+        snapshot: &ferrosa_schema::SchemaSnapshot,
+        request: QueryRequest<'_>,
+        node: &mut Pattern,
+    ) -> Result<bool> {
+        use futures::TryStreamExt as _;
+        let Pattern::Node {
+            label: Some(label),
+            var: Some(name),
+            props,
+        } = node
+        else {
+            resolve_vertex_set(snapshot, request.keyspace, node)?;
+            return Ok(true);
+        };
+        let labels = crate::planner::logical::matching_vertices(snapshot, request.keyspace, label);
+        if labels.len() < 2 || props.is_empty() {
+            resolve_vertex_set(snapshot, request.keyspace, node)?;
+            return Ok(true);
+        }
+        let mut plans = Vec::new();
+        for candidate in labels {
+            let probe = Statement::Match {
+                pattern: vec![Pattern::Node {
+                    label: Some(candidate.to_owned()),
+                    var: Some(name.clone()),
+                    props: props.clone(),
+                }],
+                where_clause: None,
+                return_clause: ReturnClause {
+                    distinct: false,
+                    items: vec![ReturnItem {
+                        expr: Expr::Var(name.clone()),
+                        alias: None,
+                    }],
+                    order_by: vec![],
+                    skip: 0,
+                    limit: Some(1),
+                },
+            };
+            plans.push((
+                candidate,
+                validate(snapshot, request.auth, request.keyspace, probe)?,
+            ));
+        }
+        let mut found = None;
+        for (candidate, logical) in plans {
+            let (_, mut rows, _) =
+                execute_streaming_owned(plan(logical)?, self.owned_exec_ctx(request.keyspace))
+                    .await?;
+            if rows.try_next().await?.is_some() && found.replace(candidate).is_some() {
+                return Err(GraphError::Validation(format!(
+                    "ambiguous endpoint: {label} matches multiple vertex tables"
+                )));
+            }
+        }
+        let Some(candidate) = found else {
+            return Ok(false);
+        };
+        *label = candidate.to_owned();
+        Ok(true)
+    }
+
     /// Validate, plan, and execute a single non-orchestrated statement (i.e.
     /// not FOREACH / CALL {}, which the engine expands first), as a stream.
     /// Shared by the top-level query path and the orchestrators.
@@ -2155,6 +2270,48 @@ impl GraphEngine {
             auth,
             bolt_indexes,
         } = request;
+        let mut statement = statement;
+        // Bind MATCH endpoints to their full vertex identity before edge
+        // schema inference. Never choose arbitrarily between label sets.
+        let matched = match &mut statement {
+            Statement::MatchCreate {
+                pattern,
+                return_clause,
+                ..
+            } => {
+                let snapshot = self.schema.snapshot();
+                for p in pattern {
+                    if !self.bind_endpoint(&snapshot, request, p).await? {
+                        return Ok((
+                            return_clause
+                                .as_ref()
+                                .map(build_columns)
+                                .unwrap_or_default(),
+                            stream_from_rows(Vec::new()),
+                            QueryStats::default(),
+                        ));
+                    }
+                }
+                edge_types::specialize(&snapshot, keyspace, &mut statement);
+                None
+            }
+            Statement::Match { pattern, .. }
+                if !matches!(pattern.as_slice(), [Pattern::Node { .. }]) =>
+            {
+                Some(pattern)
+            }
+            Statement::Set { pattern, .. }
+            | Statement::Delete { pattern, .. }
+            | Statement::Remove { pattern, .. } => Some(pattern),
+            _ => None,
+        };
+        if let Some(matched) = matched {
+            let snapshot = self.schema.snapshot();
+            for p in matched {
+                resolve_vertex_set(&snapshot, keyspace, p)?;
+            }
+            edge_types::specialize(&snapshot, keyspace, &mut statement);
+        }
         // Create any table this write implies BEFORE the adjacency setup: that setup
         // only brings up a keyspace's adjacency index once the keyspace has an edge
         // table, so a first edge write has to exist first or it derives adjacency
@@ -2194,6 +2351,9 @@ impl GraphEngine {
             };
             return Ok((columns, stream_from_rows(rows), stats));
         }
+        if let Some(result) = self.match_label_sets(&snap, &statement, request).await? {
+            return Ok(result);
+        }
         let logical = match validate(&snap, auth, keyspace, statement.clone()) {
             Ok(logical) => logical,
             Err(GraphError::Validation(msg))
@@ -2209,6 +2369,82 @@ impl GraphEngine {
         }
         let physical = plan(logical)?;
         execute_streaming_owned(physical, self.owned_exec_ctx(keyspace)).await
+    }
+
+    /// Multi-label vertices live in exactly one table, keyed by their full
+    /// label set. A subset read may see several such tables. Validate every
+    /// arm before opening any of them, then apply the projection once across
+    /// all arms so aggregates, ordering, DISTINCT and pagination stay global.
+    async fn match_label_sets(
+        &self,
+        snap: &ferrosa_schema::SchemaSnapshot,
+        stmt: &Statement,
+        request: QueryRequest<'_>,
+    ) -> Result<Option<(Vec<String>, RowStream<'static>, QueryStats)>> {
+        use futures::TryStreamExt as _;
+        let Statement::Match {
+            pattern,
+            where_clause,
+            return_clause,
+        } = stmt
+        else {
+            return Ok(None);
+        };
+        let [Pattern::Node {
+            label: Some(wanted),
+            var: Some(var),
+            props,
+        }] = pattern.as_slice()
+        else {
+            return Ok(None);
+        };
+        let labels = crate::planner::logical::matching_vertices(snap, request.keyspace, wanted);
+        if labels.is_empty() || (labels.len() == 1 && labels[0].eq_ignore_ascii_case(wanted)) {
+            return Ok(None);
+        }
+        let mut plans = Vec::new();
+        for label in labels {
+            let arm = Statement::Match {
+                pattern: vec![Pattern::Node {
+                    var: Some(var.clone()),
+                    label: Some(label.to_owned()),
+                    props: props.clone(),
+                }],
+                where_clause: where_clause.clone(),
+                return_clause: ReturnClause {
+                    distinct: false,
+                    items: vec![ReturnItem {
+                        expr: Expr::Var(var.clone()),
+                        alias: None,
+                    }],
+                    order_by: vec![],
+                    skip: 0,
+                    limit: None,
+                },
+            };
+            let logical = validate(snap, request.auth, request.keyspace, arm)?;
+            plans.push(logical);
+        }
+        let mut result = TrailingReturn::new(return_clause, &self.config)?;
+        let mut stats = QueryStats::default();
+        for logical in plans {
+            if request.bolt_indexes {
+                self.ensure_bolt_indexes(&logical).await?;
+            }
+            let (_, mut rows, part) =
+                execute_streaming_owned(plan(logical)?, self.owned_exec_ctx(request.keyspace))
+                    .await?;
+            stats.vertices_read += part.vertices_read;
+            stats.execution_ms += part.execution_ms;
+            while let Some(mut row) = rows.try_next().await? {
+                let vertex = row.pop().ok_or_else(|| {
+                    GraphError::Internal("missing vertex in label-set scan".into())
+                })?;
+                result.feed(&HashMap::from([(var.clone(), vertex)]))?;
+            }
+        }
+        let (columns, rows) = result.finish(&self.config)?;
+        Ok(Some((columns, rows, stats)))
     }
 
     /// Collect the engine's execution handles as owned values.
@@ -2249,6 +2485,7 @@ impl GraphEngine {
         expr: &Expr,
         var: &str,
         inner: &Statement,
+        post: Option<(&WithPipeline, &ReturnClause)>,
         request: QueryRequest<'_>,
     ) -> Result<(Vec<String>, RowStream<'static>, QueryStats)> {
         let list_value = eval_expr(expr, &HashMap::new())
@@ -2265,6 +2502,9 @@ impl GraphEngine {
 
         // Every element runs (and writes) before the first row is returned, in
         // list order; their rows go to one spill-backed run, not a `Vec`.
+        let mut aggregate = post
+            .map(|(w, _)| TrailingReturn::new(&w.clause, &self.config))
+            .transpose()?;
         let mut columns: Option<Vec<String>> = None;
         let mut run: Option<RowRun> = None;
         let mut stats = QueryStats::default();
@@ -2278,6 +2518,14 @@ impl GraphEngine {
             stats.edges_read += element_stats.edges_read;
             stats.vertices_deleted += element_stats.vertices_deleted;
             stats.edges_deleted += element_stats.edges_deleted;
+            if let Some(counter) = &mut aggregate {
+                use futures::TryStreamExt as _;
+                let mut rows = rows;
+                while rows.try_next().await?.is_some() {
+                    counter.feed(&HashMap::new())?;
+                }
+                continue;
+            }
             set_or_check_columns(&mut columns, &element_columns)?;
             let run = match run.as_mut() {
                 Some(run) => run,
@@ -2290,11 +2538,36 @@ impl GraphEngine {
             run.drain(rows).await?;
         }
 
+        if let (Some(counter), Some((pipeline, rc))) = (aggregate, post) {
+            let (columns, rows) = self.finish_write_count(counter, pipeline, rc).await?;
+            return Ok((columns, rows, stats));
+        }
         let rows = match run {
             Some(run) => run.finish()?,
             None => stream_from_rows(Vec::new()),
         };
         Ok((columns.unwrap_or_default(), rows, stats))
+    }
+
+    async fn finish_write_count(
+        &self,
+        counter: TrailingReturn<'_>,
+        pipeline: &WithPipeline,
+        rc: &ReturnClause,
+    ) -> Result<(Vec<String>, RowStream<'static>)> {
+        use futures::TryStreamExt as _;
+        let (cols, mut rows) = counter.finish(&self.config)?;
+        let mut output = TrailingReturn::new(rc, &self.config)?;
+        while let Some(row) = rows.try_next().await? {
+            let binding = cols.iter().cloned().zip(row).collect();
+            if let Some(filter) = &pipeline.where_clause {
+                if eval_expr(filter, &binding)? != Value::Bool(true) {
+                    continue;
+                }
+            }
+            output.feed(&binding)?;
+        }
+        output.finish(&self.config)
     }
 
     /// Execute `FOREACH (var IN list | body...)`: run each body update clause
@@ -3777,6 +4050,23 @@ fn subst_var_pattern(pattern: Pattern, var: &str, replacement: &Expr) -> Pattern
 /// rejected at parse time, so this is purely defensive).
 fn subst_var_statement(stmt: Statement, var: &str, replacement: &Expr) -> Statement {
     match stmt {
+        Statement::MatchCreate {
+            pattern,
+            where_clause,
+            create,
+            return_clause,
+        } => Statement::MatchCreate {
+            pattern: pattern
+                .into_iter()
+                .map(|p| subst_var_pattern(p, var, replacement))
+                .collect(),
+            create: create
+                .into_iter()
+                .map(|p| subst_var_pattern(p, var, replacement))
+                .collect(),
+            where_clause: where_clause.map(|w| subst_var_expr(w, var, replacement)),
+            return_clause,
+        },
         Statement::Create {
             patterns,
             return_clause,

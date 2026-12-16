@@ -59,6 +59,29 @@ impl LogicalPlan {
     }
 }
 
+/// Return only vertex tables for which every requested label is present.
+pub(crate) fn matching_vertices<'a>(
+    snap: &'a SchemaSnapshot,
+    keyspace: &str,
+    wanted: &str,
+) -> Vec<&'a str> {
+    snap.tables
+        .values()
+        .filter(|m| {
+            m.keyspace == keyspace
+                && m.extensions
+                    .get("graph.type")
+                    .is_some_and(|t| t == "vertex")
+        })
+        .filter_map(|m| m.extensions.get("graph.label").map(String::as_str))
+        .filter(|set| {
+            wanted
+                .split(':')
+                .all(|w| set.split(':').any(|l| l.eq_ignore_ascii_case(w)))
+        })
+        .collect()
+}
+
 /// Resolve a graph label to a table in the schema snapshot.
 ///
 /// Scans `snap.tables` for a table in the given keyspace whose
