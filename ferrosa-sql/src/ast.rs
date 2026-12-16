@@ -1516,6 +1516,13 @@ pub enum RowSource {
         ordinality: bool,
         columns: Vec<String>,
     },
+    /// `generate_series(start, stop)` in FROM: one row per integer in the INCLUSIVE
+    /// range, ascending. A stop below start yields no rows (t_07aa234b).
+    GenerateSeries {
+        start: Box<ScalarExpr>,
+        stop: Box<ScalarExpr>,
+        columns: Vec<String>,
+    },
 }
 
 impl TableRef {
@@ -1551,6 +1558,10 @@ impl TableRef {
                 }
             }
             Some(RowSource::Unnest { args, .. }) => args.iter().for_each(|e| e.collect_tables(out)),
+            Some(RowSource::GenerateSeries { start, stop, .. }) => {
+                start.collect_tables(out);
+                stop.collect_tables(out);
+            }
         }
     }
 }

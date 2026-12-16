@@ -515,7 +515,15 @@ build; the codec's own cost is its delta against `none`.
   inspection/reset tooling. Log appends AND vote saves (`save_vote_flushed`)
   report durability through one group-flush thread (`raft-log-flush`), never on
   the Raft core loop; the openraft fork holds replies until what they claim is
-  on disk (CL-95). A vote fsync longer than `raft_election_timeout_min_ms`
+  on disk (CL-95). That thread is also the only one that writes the log
+  (CL-105): `append` stores its entries in an in-memory staged map, readable at
+  once, and queues the sled `apply_batch`; `save_committed`, vote saves,
+  `truncate` and `purge` queue their writes the same way (truncate and purge
+  wait for theirs to run). sled guards every tree in the process with one lock
+  whose read side a flush holds for the whole fsync, and `apply_batch` needs
+  its write side, so a core that wrote the log itself waited out every fsync.
+  A failed log write poisons the store: every later append, vote and truncate
+  fails, and openraft stops. A vote fsync longer than `raft_election_timeout_min_ms`
   fails every election, so keep that timeout well above the disk's worst
   fsync. A node is now visibly a candidate, naming no leader, for the whole
   vote fsync of each election it runs; the core used to hide that by blocking
@@ -601,7 +609,30 @@ build; the codec's own cost is its delta against `none`.
   bincode body. A body that carries the magic but does not parse is refused by name
   (`ForwardFrameError::Malformed` / `UnsupportedVersion` / `Truncated` / `BadMagic`)
   and is never retried as bincode, so a torn frame can never become a half-parsed
-  command.
+  command. `FwdColumnMetadata.charWidth` (appended, a NULL pointer reads as
+  `None`) carries `ColumnMetadata::char_width` (CL-101).
+- `raft_forward_encoding.rs` — the frame-or-bincode decision for one forwarded
+  command (`choose_encoding`). A v0.41.4/v0.41.5 leader advertises
+  `CAP_RAFT_SCHEMA_CAPNP` but its frame reader has no `charWidth` and ignores it,
+  so a command whose columns carry a width goes as a frame only to a leader that
+  also advertised `CAP_RAFT_SCHEMA_CHAR_WIDTH`; otherwise it goes as bincode, where
+  the width forces the layout v0.41.5 reads and v0.41.4 refuses by name. Plain code
+  over integers and booleans, extracted and proved in `specs/lean4-rust`
+  (`ForwardEncoding`). It also holds `member_reads_char_width`, the per-member
+  half of the cluster gate below.
+- `ddl_path.rs` `require_members_read_char_width` — the cluster feature gate for a
+  `char(n)` width (CL-102). A DDL whose Raft command carries a `char_width` is
+  refused by name, before anything is proposed or forwarded, while any other
+  member of the Raft group (voter or learner) has not advertised
+  `CAP_RAFT_SCHEMA_CHAR_WIDTH`. An unknown member counts as not reading it. The
+  oldest build an upgrade starts from (0.38.10, which ferrosa-installer 0.8.5
+  ships) has no field for the width: as a follower it fails every AppendEntries
+  after such an entry, which stops Raft from committing anything, and as a leader
+  it takes the JSON `PairDdlForward` body and drops the width. Golden bytes from
+  0.38.10's own encoders (`tests/fixtures/*_v0_38_10.*`) are byte-identical to the
+  v0.41.4 fixtures for every binary Raft surface, so the v0.41.4 golden tests cover
+  0.38.10 too; `raft::network::v0_38_10_wire_compat_tests` pins that and decodes the
+  JSON forward.
 - `raft/entry_frame.rs` + `config.rs` (`cluster_config_wire`) — the binary layouts
   of replicated records (CL-100). `ColumnMetadata::char_width` did not exist up to
   v0.41.4, and bincode is positional, so every record carrying a table (log
@@ -700,7 +731,9 @@ build; the codec's own cost is its delta against `none`.
   the only O(distinct matches) allocation left in the path (scores and extra
   copies are gone; the pre-fix union OOM-killed replicas, t_8fc24ce2). Any
   replica failure fails the stream loudly — no silent partial union (stricter
-  than the legacy degrading path). `WritePath::fulltext_search_stream` is the
+  than the legacy degrading path). A replica that is building the index it lacks
+  appends that reason after its `Done` payload, and the search fails as
+  `Overloaded` so the client retries; older builds ignore the extra bytes. `WritePath::fulltext_search_stream` is the
   mode-dispatching entry; `FERROSA_BULK_STREAMING_FULLTEXT=0` falls back to
   the legacy single-message union for mixed-version upgrades.
 - `coordinator/range_read_stream.rs` — every merge source pull goes through
@@ -711,6 +744,26 @@ build; the codec's own cost is its delta against `none`.
   covered: the fragment merge (`FragmentCursor::ensure_peeked`) and the
   whole-partition merge used by `LIMIT N` + partition-key reads, which bypasses
   the cursor entirely.
+- `coordinator/range_read_stream.rs` — the fragment merge does not trust a
+  replica's row order (CL-104, t_f8252859). It pairs equal clustering keys by
+  walking every source in the table's typed order, and a 0.38.10 replica
+  (installer 0.8.5) streams raw byte order, which differs for signed,
+  floating-point, decimal and multi-column keys: during a rolling upgrade the
+  negative-key rows came back twice. `TokenRowPuller::load_fragment` puts each
+  fragment into strict typed order on arrival
+  (`ferrosa_storage::merge::ensure_rows_strictly_ordered`, one comparison per
+  row when it already is) and fails the scan loudly when a fragment starts at
+  or below the previous fragment's last row (a mixed-order partition wider than
+  one fragment). Pinned by `range_read_stream::replica_order_compat_tests`
+  over chunk payloads 0.38.10's own encoder produced
+  (`tests/fixtures/range_chunk_*_v0_38_10.bin`). The other direction lives in
+  `coordinator/stream_request_handler.rs`: a 0.38.10 COORDINATOR merges in byte
+  order and cannot be changed, so a replica answering a requester without
+  `CAP_CLUSTERING_ORDER_V2` (or with no recorded bits) streams each partition in
+  raw byte order, resumes it by bytes, and ends a partition that spans fragments
+  out of byte order with a truncated `Done` (`RequesterRowOrder`). Not covered:
+  the index merge (`merge_index_streams_in_row_order`, t_b81c9e34) and 0.38.10's
+  byte-order resume filter for an upgraded coordinator's resume (t_cffe69b2).
 - `coordinator/{range_read_stream,stream_*}.rs` — ADR-020 streaming range reads
   and projected streaming scans; the old Vec-returning
   `WritePath::range_read_projected` wrapper has been removed, so projected
@@ -957,7 +1010,12 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   waits for it inside `SWITCHOVER_TIMEOUT` rather than reading the refusal as
   "unconfirmed"; a lane that never comes up still refuses the handoff
   (`push_admits_only_on_the_pushed_version`,
-  `push_refuses_when_every_attempt_is_a_reconnecting_lane`).
+  `push_refuses_when_every_attempt_is_a_reconnecting_lane`). A peer that
+  answers `NotReady` (no handler registered yet) is resent the same way, within
+  the same budget. Every path into the cluster shape, including a quorum rejoin
+  through `transition_to_cluster`, registers the cluster-shape receiver
+  (`PairSchemaSyncHandler::for_cluster`), so the leader's snapshot push to a
+  rejoining member is applied rather than dropped (CL-106).
   `ModeController::choose_pair_role` gives `Primary` to the **lowest** host_id
   (`local_host_id <= peer_host_id`). A node with no `FERROSA_HOST_ID` generates
   a random UUID on first boot, so any deployment that needs a predictable
@@ -1363,7 +1421,18 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   ordering unions dependencies across ALL keys: PreAccept fans `AccordPreAcceptV2`
   (every key) so each replica registers the txn under all its keys and returns the
   dep union, serializing transactions that overlap on a non-first key (t_276e12).
-- `dep_wait.rs` — waits-for graph with deterministic cycle-breaking.
+- `dep_wait.rs` — waits-for graph, kept acyclic. `register_waits` adds all of a
+  waiter's edges and searches for a cycle ONCE (`find_cycle_through`): only a path
+  from a newly added dependency back to the waiter can close one, so the search is
+  iterative and bidirectional (forward along `waiting_on` from the new deps,
+  backward along `waited_by` from the waiter, cheaper side first, stopping when
+  either side is exhausted) and costs about one unit per dependency on an in-order
+  backlog. A refusal rolls back exactly the edges that call added. The per-
+  dependency full re-walk it replaced pinned a node's apply thread (CL-103,
+  t_41fc23b5). `cycle_search_work()` is the cumulative cost counter, and a
+  registration over `FERROSA_ACCORD_WAIT_SEARCH_WARN_EDGES` (`[accord]
+  wait_search_warn_edges`, default 100000) is edge-reported (one WARN per episode,
+  one INFO on recovery).
 - `cross_shard.rs` / `cross_dc_adapter.rs` — multi-shard atomicity, cross-DC glue.
 - `electorate.rs` / `epoch.rs` — JoinElectorate membership gates, epoch tracking.
 - `durability.rs`, `leaseholder.rs`, `linearizable_read.rs`, `two_phase_ddl.rs`.

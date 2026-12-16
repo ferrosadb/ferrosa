@@ -768,3 +768,7 @@ mod tests {
 #[cfg(test)]
 #[path = "wire_compat/char_width_rpc_tests.rs"]
 mod char_width_rpc_wire_compat_tests;
+
+#[cfg(test)]
+#[path = "wire_compat/v0_38_10_tests.rs"]
+mod v0_38_10_wire_compat_tests;

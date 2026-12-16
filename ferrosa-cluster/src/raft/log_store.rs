@@ -293,8 +293,15 @@ pub struct SledLogStore {
     /// unrecoverable. See `crate::raft::local_state::purge_ceiling`.
     durable_applied: std::sync::Arc<std::sync::atomic::AtomicU64>,
     recovery_admission: std::sync::Arc<super::quarantine::RecoveryAdmission>,
-    /// Makes appends durable off the Raft core loop; see [`GroupFlusher`].
+    /// Writes the log and makes it durable off the Raft core loop; see
+    /// [`GroupFlusher`].
     flusher: GroupFlusher,
+    /// Appended entries not yet written into sled; shared with every reader.
+    staged: StagedEntries,
+    /// The committed marker this process last saved, `None` until it saves
+    /// one. `save_committed` queues the sled write, so `read_committed`
+    /// answers from here first.
+    saved_committed: std::sync::Arc<std::sync::Mutex<Option<Option<LogId<u64>>>>>,
     fsync_delay: FsyncDelay,
 }
 
@@ -346,15 +353,220 @@ impl FsyncDelay {
     }
 }
 
+/// Test-only: a sled flush in progress, held for as long as this value lives.
+///
+/// sled 0.34 guards every tree in the process with ONE concurrency-control
+/// lock (`sled::concurrency_control`). `Db::flush` holds its read side for the
+/// whole fsync, and `Tree::apply_batch` needs its write side, so on a slow disk
+/// every batch in the process waits for the fsync, and once a writer is waiting
+/// every later read waits too. [`FsyncDelay`] sleeps after the flush returns,
+/// outside that lock, so it cannot model this. This holds the same read side
+/// (sled runs a merge operator under it) on a scratch database until dropped,
+/// which is what a real fsync on a slow or contended disk does.
+///
+/// The lock is process-wide, so a stall reaches every test in the same
+/// process. Under `cargo test` (one process, many threads) a test that holds
+/// one must carry `#[serial_test::serial(sled_global_lock)]`, as must every
+/// test with a wall-clock bound on Raft progress, or the stall lands inside
+/// that bound. nextest runs one process per test, so it never overlaps them.
+#[cfg(test)]
+pub(crate) struct SledFlushStall {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl SledFlushStall {
+    /// Returns once the lock is held.
+    pub(crate) fn begin() -> Self {
+        let dir = tempfile::tempdir().expect("scratch dir for the stalled flush");
+        let db = sled::open(dir.path()).expect("scratch sled db");
+        let tree = db.open_tree("stall").expect("scratch tree");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(entered_tx);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        tree.set_merge_operator(move |_key: &[u8], _old: Option<&[u8]>, _new: &[u8]| {
+            let entered = entered_tx.lock().expect("stall entry signal").send(());
+            assert!(entered.is_ok(), "the stall's owner is gone before it began");
+            // Err means the owner dropped without sending: release as well.
+            let _released = release_rx.lock().expect("stall release signal").recv();
+            None
+        });
+        let holder = std::thread::Builder::new()
+            .name("sled-flush-stall".into())
+            .spawn(move || {
+                tree.merge(b"stall", b"held").expect("stalled merge");
+                drop(tree);
+                drop(db);
+            })
+            .expect("spawn the stall holder");
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stall did not take sled's lock within 10 s");
+        Self {
+            release: Some(release_tx),
+            holder: Some(holder),
+            _dir: dir,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for SledFlushStall {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(holder) = self.holder.take() {
+            if holder.join().is_err() && !std::thread::panicking() {
+                panic!("the sled flush stall holder panicked");
+            }
+        }
+    }
+}
+
 /// One append waiting for the fsync that makes it durable. It carries its own
 /// `Db` handle so the flusher thread holds the database (and sled's directory
 /// lock) only while a group is in flight, never while idle.
 struct FlushRequest {
     db: sled::Db,
+    /// The sled write this request makes, run on the log-IO thread, in
+    /// submission order, before its group's flush. `None` for a request that
+    /// only waits for durability.
+    stage: Option<Work>,
+    /// Does `durable` wait for a flush? `false` for writes nobody waits to be
+    /// durable (the committed hint, truncate, purge): they reach disk with
+    /// the next flush, and must not cost one of their own.
+    needs_flush: bool,
     durable: Box<dyn FnOnce(std::io::Result<()>) + Send>,
 }
 
-/// Group commit for the Raft log.
+/// A sled write run on the log-IO thread. `Err` carries what failed.
+type Stage = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// The sled write a [`FlushRequest`] makes.
+enum Work {
+    /// Log entries to insert. Kept as data, not a closure, so the log-IO
+    /// thread can write the appends of one group as one sled batch.
+    Append(AppendWork),
+    /// Any other write (vote, committed hint, truncate, purge).
+    Other(Stage),
+}
+
+/// One log entry's sled key and serialized value.
+type LogRow = ([u8; 8], Vec<u8>);
+
+/// Entries for the log tree, serialized, and the tail to mark once sled
+/// holds them.
+struct AppendWork {
+    log: sled::Tree,
+    rows: Vec<LogRow>,
+    written: Vec<LogId<u64>>,
+    staged: StagedEntries,
+}
+
+/// The log's newest entries, in memory, so the Raft core reads them without
+/// touching sled.
+///
+/// Holds every entry `append` has accepted that the log-IO thread has not yet
+/// written into sled (readable the moment `append` returns, as openraft
+/// requires), plus up to [`LogTail::RETAINED`] of the newest entries sled
+/// already holds. The core reads entries to apply them right after they
+/// commit, and replication reads the newest ones; served from here, neither
+/// waits behind sled's lock, which any flush in the process can hold (forge
+/// t_389eb8b4). Entries not yet in sled are never evicted; they are bounded
+/// by [`GroupFlusher::QUEUE`] pending appends, past which `append` waits.
+#[derive(Default)]
+struct LogTail {
+    /// By index: the entry, and whether sled holds it yet.
+    entries: BTreeMap<u64, (Entry<FerrosRaftConfig>, bool)>,
+}
+
+impl LogTail {
+    /// Entries sled already holds that are still kept in memory.
+    const RETAINED: usize = 1024;
+
+    /// Accept appended entries, not yet in sled. They replace whatever the
+    /// tail held at their indexes.
+    fn accept(&mut self, entries: Vec<Entry<FerrosRaftConfig>>) {
+        for entry in entries {
+            self.entries.insert(entry.log_id.index, (entry, false));
+        }
+    }
+
+    /// sled now holds `written`; evict the oldest entries sled holds while
+    /// more than [`Self::RETAINED`] entries are kept. An index whose entry
+    /// was replaced since (after a truncate) keeps its newer, unwritten entry.
+    fn written(&mut self, written: &[LogId<u64>]) {
+        for log_id in written {
+            if let Some((entry, in_sled)) = self.entries.get_mut(&log_id.index) {
+                if entry.log_id == *log_id {
+                    *in_sled = true;
+                }
+            }
+        }
+        while self.entries.len() > Self::RETAINED {
+            match self.entries.first_key_value() {
+                Some((_, (_, true))) => {
+                    self.entries.pop_first();
+                }
+                // The oldest is not in sled yet: nothing older can go either.
+                _ => break,
+            }
+        }
+    }
+
+    /// The kept entries in `bounds`, ascending.
+    fn range(
+        &self,
+        bounds: (std::ops::Bound<u64>, std::ops::Bound<u64>),
+    ) -> Vec<Entry<FerrosRaftConfig>> {
+        // `BTreeMap::range` panics on (Excluded(i), Excluded(i)); it is empty.
+        if matches!(bounds, (std::ops::Bound::Excluded(a), std::ops::Bound::Excluded(b)) if a == b)
+        {
+            return Vec::new();
+        }
+        self.entries
+            .range(bounds)
+            .map(|(_, (entry, _))| entry.clone())
+            .collect()
+    }
+
+    fn log_id_at(&self, index: u64) -> Option<LogId<u64>> {
+        self.entries.get(&index).map(|(entry, _)| entry.log_id)
+    }
+
+    /// The newest entry. Kept entries are the newest the log has: appends
+    /// are contiguous, and truncate and purge drop what they cover.
+    fn last(&self) -> Option<LogId<u64>> {
+        self.entries
+            .last_key_value()
+            .map(|(_, (entry, _))| entry.log_id)
+    }
+
+    /// Drop every entry at or past `index`.
+    fn truncate_from(&mut self, index: u64) {
+        drop(self.entries.split_off(&index));
+    }
+
+    /// Drop every entry at or before `index`.
+    fn purge_through(&mut self, index: u64) {
+        self.entries = self.entries.split_off(&index.saturating_add(1));
+    }
+}
+
+/// The [`LogTail`], shared by the store, its readers and the log-IO thread.
+type StagedEntries = std::sync::Arc<std::sync::Mutex<LogTail>>;
+
+/// Lock the log tail. Each operation leaves the map consistent before it can
+/// panic, so a poisoned lock is taken as is.
+fn staged_lock(staged: &StagedEntries) -> std::sync::MutexGuard<'_, LogTail> {
+    staged
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Group commit for the Raft log, and the only thread that writes it.
 ///
 /// sled's `apply_batch` only stages entries in its in-process write buffer;
 /// they reach the disk at the next flush (sled's own timer flushes every
@@ -362,32 +574,65 @@ struct FlushRequest {
 /// counted as persisted vanish in a crash (forge t_deafd7c4; regression test
 /// `an_entry_reported_durable_survives_a_kill_right_after_the_report`).
 ///
-/// One dedicated thread takes every append waiting for durability, flushes
-/// once for all of them, then reports to each in order. The flush never runs
-/// on the Raft core loop, and one fsync covers every append that queued while
-/// the previous one ran: under load the group grows instead of the queue.
+/// One dedicated thread takes every queued request, runs their sled writes
+/// in order (consecutive appends as one sled batch, so the group takes
+/// sled's write lock once for them, not once each), flushes once for all of
+/// them, then reports to each in order. One fsync covers every request that queued while the previous one
+/// ran: under load the group grows instead of the queue.
+///
+/// The writes run here, not on the Raft core, because sled guards every tree
+/// in the process with one lock (`sled::concurrency_control`): a flush holds
+/// its read side for the whole fsync, and `apply_batch` needs its write side.
+/// A core that awaited its own `apply_batch` waited for the fsync, and answered
+/// no heartbeat, vote or leadership check meanwhile (forge t_389eb8b4). Here a
+/// batch and a flush never overlap, and the core only queues work.
+///
+/// A sled write that fails leaves the log unable to stay contiguous, so it
+/// poisons the store: that request and every later one are reported failed,
+/// and openraft stops on the error.
 #[derive(Clone)]
 struct GroupFlusher {
-    tx: std::sync::mpsc::SyncSender<FlushRequest>,
+    tx: tokio::sync::mpsc::Sender<FlushRequest>,
+    /// Read only by tests that count the thread's sled writes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    stats: std::sync::Arc<FlushStats>,
+}
+
+/// What the log-IO thread did, for tests that count its sled writes.
+#[derive(Default)]
+struct FlushStats {
+    /// Groups that carried at least one log append.
+    append_groups: std::sync::atomic::AtomicU64,
+    /// Log appends taken off the queue.
+    appends: std::sync::atomic::AtomicU64,
+    /// `apply_batch` calls on the log tree for those appends.
+    log_batches: std::sync::atomic::AtomicU64,
 }
 
 impl GroupFlusher {
-    /// Appends waiting at once. Each is submitted from a blocking-pool
-    /// thread, which waits (never the async runtime) when this is full.
+    /// Requests waiting at once. A full queue makes the submitter wait, on
+    /// the async runtime, without blocking a thread.
     const QUEUE: usize = 4096;
 
     fn spawn(delay: FsyncDelay) -> std::io::Result<Self> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(Self::QUEUE);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(Self::QUEUE);
+        let stats = std::sync::Arc::new(FlushStats::default());
+        let thread_stats = std::sync::Arc::clone(&stats);
         std::thread::Builder::new()
             .name("raft-log-flush".into())
-            .spawn(move || Self::run(&rx, &delay))?;
-        Ok(Self { tx })
+            .spawn(move || Self::run(&mut rx, &delay, &thread_stats))?;
+        Ok(Self { tx, stats })
     }
 
     /// Exits when every store handle (and so every sender) is gone.
-    fn run(rx: &std::sync::mpsc::Receiver<FlushRequest>, delay: &FsyncDelay) {
+    fn run(
+        rx: &mut tokio::sync::mpsc::Receiver<FlushRequest>,
+        delay: &FsyncDelay,
+        stats: &FlushStats,
+    ) {
         let mut failing = false;
-        while let Ok(first) = rx.recv() {
+        let mut poisoned: Option<String> = None;
+        while let Some(first) = rx.blocking_recv() {
             // Take what is queued now, at most one queue's worth so a steady
             // stream of submitters cannot hold the flush off forever. A closed
             // channel ends the drain here and the outer `recv` next.
@@ -395,9 +640,17 @@ impl GroupFlusher {
             while group.len() <= Self::QUEUE {
                 match rx.try_recv() {
                     Ok(request) => group.push(request),
-                    Err(std::sync::mpsc::TryRecvError::Empty)
-                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(_empty_or_closed) => break,
                 }
+            }
+            let staged = Self::stage_group(&mut group, &mut poisoned, stats);
+            if !group.iter().any(|request| request.needs_flush) {
+                for (request, stage_error) in group.into_iter().zip(staged) {
+                    (request.durable)(
+                        stage_error.map_or(Ok(()), |e| Err(std::io::Error::other(e))),
+                    );
+                }
+                continue;
             }
             let flushed = group[0].db.flush();
             delay.apply();
@@ -414,24 +667,183 @@ impl GroupFlusher {
                 }
                 _ => {}
             }
-            let error = flushed.err().map(|e| e.to_string());
-            for request in group {
-                (request.durable)(match &error {
+            let flush_error = flushed.err().map(|e| format!("raft log flush failed: {e}"));
+            for (request, stage_error) in group.into_iter().zip(staged) {
+                (request.durable)(match stage_error.or_else(|| flush_error.clone()) {
                     None => Ok(()),
-                    Some(e) => Err(std::io::Error::other(format!("raft log flush failed: {e}"))),
+                    Some(e) => Err(std::io::Error::other(e)),
                 });
             }
         }
     }
 
-    /// Queue `durable` behind the next flush. Blocks while the queue is full,
-    /// so call it from a blocking-pool thread.
-    fn submit(&self, db: sled::Db, durable: Box<dyn FnOnce(std::io::Result<()>) + Send>) {
-        if let Err(std::sync::mpsc::SendError(request)) = self.tx.send(FlushRequest { db, durable })
-        {
-            (request.durable)(Err(std::io::Error::other(
-                "raft log flusher thread is gone; the append is not durable",
-            )));
+    /// Run the group's sled writes in queue order, consecutive appends as
+    /// one batch ([`Self::write_appends`]). Returns, per request, why it
+    /// cannot be reported durable (`None` when it can, pending the flush). The
+    /// first failure poisons the store for good; it is logged once.
+    fn stage_group(
+        group: &mut [FlushRequest],
+        poisoned: &mut Option<String>,
+        stats: &FlushStats,
+    ) -> Vec<Option<String>> {
+        let mut outcome = Vec::with_capacity(group.len());
+        // Appends waiting to be written, with their slots in `outcome`.
+        let mut appends: Vec<(usize, AppendWork)> = Vec::new();
+        let mut group_appends = 0u64;
+        for request in group.iter_mut() {
+            if let Some(cause) = poisoned.as_ref() {
+                // Dropped unrun: a caller awaiting this write sees it fail.
+                drop(request.stage.take());
+                outcome.push(Some(format!(
+                    "raft log store is poisoned by an earlier failed write: {cause}"
+                )));
+                continue;
+            }
+            let work = request.stage.take();
+            outcome.push(None);
+            let slot = outcome.len() - 1;
+            match work {
+                None => {}
+                Some(Work::Append(append)) => {
+                    group_appends += 1;
+                    appends.push((slot, append));
+                }
+                Some(Work::Other(stage)) => {
+                    // Appends queued before this write land before it.
+                    Self::write_appends(&mut appends, &mut outcome, poisoned, stats);
+                    if poisoned.is_none() {
+                        if let Err(cause) = stage() {
+                            Self::poison(cause, &[slot], &mut outcome, poisoned);
+                        }
+                    }
+                }
+            }
+        }
+        Self::write_appends(&mut appends, &mut outcome, poisoned, stats);
+        if group_appends > 0 {
+            stats
+                .append_groups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            stats
+                .appends
+                .fetch_add(group_appends, std::sync::atomic::Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    /// Write `appends` (consecutive in the queue) to the log as ONE sled
+    /// batch, so a group pays sled's process-wide write lock once, not once
+    /// per append: each acquisition waits out any flush in the process
+    /// (t_ee490f6c). Their entries are then marked written in the tail.
+    fn write_appends(
+        appends: &mut Vec<(usize, AppendWork)>,
+        outcome: &mut [Option<String>],
+        poisoned: &mut Option<String>,
+        stats: &FlushStats,
+    ) {
+        let Some((_, first)) = appends.first() else {
+            return;
+        };
+        let (log, staged) = (first.log.clone(), first.staged.clone());
+        let slots: Vec<usize> = appends.iter().map(|(slot, _)| *slot).collect();
+        if let Some(cause) = poisoned.as_ref() {
+            let cause = format!("raft log store is poisoned by an earlier failed write: {cause}");
+            for slot in slots {
+                outcome[slot] = Some(cause.clone());
+            }
+            appends.clear();
+            return;
+        }
+        let mut batch = sled::Batch::default();
+        let mut written = Vec::new();
+        for (_, append) in appends.drain(..) {
+            for (key, value) in append.rows {
+                batch.insert(&key, value);
+            }
+            written.extend(append.written);
+        }
+        stats
+            .log_batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match log.apply_batch(batch) {
+            Ok(()) => staged_lock(&staged).written(&written),
+            Err(e) => Self::poison(format!("log append failed: {e}"), &slots, outcome, poisoned),
+        }
+    }
+
+    /// Record `cause` against `slots` and poison the store.
+    fn poison(
+        cause: String,
+        slots: &[usize],
+        outcome: &mut [Option<String>],
+        poisoned: &mut Option<String>,
+    ) {
+        tracing::error!(%cause,
+            "raft log write failed; the store is poisoned and every later \
+             append, vote and truncate on it fails");
+        for slot in slots {
+            outcome[*slot] = Some(cause.clone());
+        }
+        *poisoned = Some(cause);
+    }
+
+    /// Queue `request` behind the requests already waiting. Waits only while
+    /// the queue is full; that is logged, since it means the disk is
+    /// [`Self::QUEUE`] requests behind.
+    async fn submit(&self, request: FlushRequest) {
+        let request = match self.tx.try_send(request) {
+            Ok(()) => return,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(request)) => request,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(request)) => {
+                tracing::warn!(
+                    queue = Self::QUEUE,
+                    "raft log-IO queue is full; the Raft core waits for the disk"
+                );
+                match self.tx.send(request).await {
+                    Ok(()) => return,
+                    Err(tokio::sync::mpsc::error::SendError(request)) => request,
+                }
+            }
+        };
+        (request.durable)(Err(std::io::Error::other(
+            "raft log flusher thread is gone; the write is not durable",
+        )));
+    }
+
+    /// Run `stage` on the log-IO thread and return its outcome once it has
+    /// run, without waiting for the flush that makes it durable (the next
+    /// flush does). For the rare writes whose effect the caller must see on
+    /// return: truncate and purge.
+    // openraft's StorageError is third-party; this is the metadata Raft log, not the data path.
+    #[allow(clippy::result_large_err)]
+    async fn run_staged<T: Send + 'static>(
+        &self,
+        db: sled::Db,
+        stage: impl FnOnce() -> Result<T, Box<StorageIOError<u64>>> + Send + 'static,
+    ) -> Result<T, StorageError<u64>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stage: Stage = Box::new(move || {
+            let result = stage();
+            let failure = result.as_ref().err().map(|e| e.to_string());
+            // The caller may have stopped waiting; the write stands either way.
+            let _caller_gone = tx.send(result);
+            failure.map_or(Ok(()), Err)
+        });
+        let request = FlushRequest {
+            db,
+            stage: Some(Work::Other(stage)),
+            needs_flush: false,
+            durable: Box::new(|_durable| {}),
+        };
+        self.submit(request).await;
+        match rx.await {
+            Ok(result) => result.map_err(|e| (*e).into()),
+            Err(_) => Err(
+                StorageIOError::write_logs(to_any_error(std::io::Error::other(
+                    "the raft log-IO thread dropped this write unrun (store poisoned or gone)",
+                )))
+                .into(),
+            ),
         }
     }
 }
@@ -728,6 +1140,8 @@ impl SledLogStore {
             durable_applied: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             recovery_admission: std::sync::Arc::new(super::quarantine::RecoveryAdmission::new()),
             flusher: GroupFlusher::spawn(FsyncDelay::for_path(path)).map_err(sled::Error::Io)?,
+            staged: StagedEntries::default(),
+            saved_committed: Default::default(),
             fsync_delay: FsyncDelay::for_path(path),
         })
     }
@@ -922,8 +1336,9 @@ impl SledLogStore {
         I::IntoIter: Send,
     {
         let durable: Box<dyn FnOnce(std::io::Result<()>) + Send> = Box::new(durable);
-        let batch = match Self::batch_of(entries) {
-            Ok(batch) => batch,
+        let entries: Vec<Entry<FerrosRaftConfig>> = entries.into_iter().collect();
+        let rows = match Self::rows_of(&entries) {
+            Ok(rows) => rows,
             Err(e) => {
                 durable(Err(std::io::Error::other(format!(
                     "log append failed: {e}"
@@ -931,40 +1346,52 @@ impl SledLogStore {
                 return Err(e);
             }
         };
-        let log = self.log.clone();
-        let db = self.db.clone();
-        let flusher = self.flusher.clone();
-        // Stage the batch on a blocking thread, then queue it for the group
-        // flush; `durable` fires from the flusher once it is on disk. A
-        // panic here drops `durable`, which openraft sees as a closed
-        // callback (an error), never as success.
-        ferrosa_net::task_pool::TaskPool::current("raft-log-store")
-            .spawn_blocking(move || -> Result<(), Box<StorageIOError<u64>>> {
-                if let Err(e) = log.apply_batch(batch) {
-                    durable(Err(std::io::Error::other(format!(
-                        "log append failed: {e}"
-                    ))));
-                    return Err(Box::new(StorageIOError::write_logs(to_any_error(e))));
-                }
-                flusher.submit(db, durable);
-                Ok(())
+        // Readable from here on (openraft's contract for `append`), before
+        // sled holds them. The log-IO thread writes the batch, marks them
+        // written in the tail, and fires `durable` after the flush. Nothing
+        // here waits for the disk, so the Raft core keeps serving while a
+        // flush is in progress (forge t_389eb8b4).
+        let written: Vec<LogId<u64>> = entries.iter().map(|e| e.log_id).collect();
+        staged_lock(&self.staged).accept(entries);
+        let append = AppendWork {
+            log: self.log.clone(),
+            rows,
+            written,
+            staged: self.staged.clone(),
+        };
+        self.flusher
+            .submit(FlushRequest {
+                db: self.db.clone(),
+                stage: Some(Work::Append(append)),
+                needs_flush: true,
+                durable,
             })
-            .await
-            .await
-            .map_err(|e| StorageIOError::write_logs(to_any_error(e)))?
-            .map_err(|e| *e)?;
+            .await;
         Ok(())
     }
 
-    fn batch_of<I>(entries: I) -> Result<sled::Batch, StorageError<u64>>
-    where
-        I: IntoIterator<Item = Entry<FerrosRaftConfig>>,
-    {
+    /// Each entry's log key and serialized value.
+    // openraft's StorageError is third-party; this is the metadata Raft log, not the data path.
+    #[allow(clippy::result_large_err)]
+    fn rows_of(entries: &[Entry<FerrosRaftConfig>]) -> Result<Vec<LogRow>, StorageError<u64>> {
+        entries
+            .iter()
+            .map(|entry| {
+                Ok((
+                    Self::index_key(entry.log_id.index),
+                    Self::serialize_entry(entry)?,
+                ))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    // openraft's StorageError is third-party; this is the metadata Raft log, not the data path.
+    #[allow(clippy::result_large_err)]
+    fn batch_of(entries: &[Entry<FerrosRaftConfig>]) -> Result<sled::Batch, StorageError<u64>> {
         let mut batch = sled::Batch::default();
-        for entry in entries {
-            let key = Self::index_key(entry.log_id.index);
-            let val = Self::serialize_entry(&entry)?;
-            batch.insert(&key, val);
+        for (key, value) in Self::rows_of(entries)? {
+            batch.insert(&key, value);
         }
         Ok(batch)
     }
@@ -978,7 +1405,8 @@ impl SledLogStore {
         I: IntoIterator<Item = Entry<FerrosRaftConfig>> + Send,
         I::IntoIter: Send,
     {
-        let batch = Self::batch_of(entries)?;
+        let entries: Vec<_> = entries.into_iter().collect();
+        let batch = Self::batch_of(&entries)?;
 
         // Run sled disk IO on a blocking thread so the async Raft runtime
         // stays responsive for heartbeat processing.
@@ -1302,6 +1730,9 @@ impl SledLogStore {
     /// term at the clamp point is not necessarily the term of the purge
     /// request that was refused.
     fn log_id_at(&self, index: u64) -> Result<Option<LogId<u64>>, StorageIOError<u64>> {
+        if let Some(log_id) = staged_lock(&self.staged).log_id_at(index) {
+            return Ok(Some(log_id));
+        }
         let key = Self::index_key(index);
         match self
             .log
@@ -1465,8 +1896,14 @@ impl SledLogStore {
         Ok(RecoveredTopology { members, token_map })
     }
 
-    /// Return the last entry currently present in the log tree.
+    /// Return the last entry in the log, staged or in the log tree.
+    ///
+    /// Staged entries are the newest: appends are contiguous, and a truncate
+    /// drops the staged entries it covers before it returns.
     fn last_entry_log_id(&self) -> Result<Option<LogId<u64>>, StorageIOError<u64>> {
+        if let Some(log_id) = staged_lock(&self.staged).last() {
+            return Ok(Some(log_id));
+        }
         let last = self
             .log
             .last()
@@ -1507,6 +1944,16 @@ impl RaftLogReader<FerrosRaftConfig> for SledLogStore {
                 return Err(StorageIOError::read_logs(to_any_error(error)).into());
             }
         }
+        // The in-memory tail first: an entry leaves it only after sled holds
+        // it, so an entry missing here is in sled by the time sled is read
+        // below. Applying a committed entry and replicating read the newest
+        // entries, which the tail usually holds; then sled is not read, and
+        // a flush holding sled's lock cannot delay the core.
+        let staged = staged_lock(&self.staged)
+            .range((range.start_bound().cloned(), range.end_bound().cloned()));
+        if Self::covers(&staged, &range) {
+            return Ok(staged);
+        }
         let start_bytes = match range.start_bound() {
             std::ops::Bound::Included(&idx) => std::ops::Bound::Included(Self::index_key(idx)),
             std::ops::Bound::Excluded(&idx) => std::ops::Bound::Excluded(Self::index_key(idx)),
@@ -1518,13 +1965,38 @@ impl RaftLogReader<FerrosRaftConfig> for SledLogStore {
             std::ops::Bound::Unbounded => std::ops::Bound::Unbounded,
         };
 
-        let mut entries = Vec::new();
+        let mut entries = BTreeMap::new();
         for item in self.log.range((start_bytes, end_bytes)) {
             let (k, v) = item.map_err(|e| StorageIOError::read_logs(to_any_error(e)))?;
             let entry = Self::deserialize_entry_at(&k, &v)?;
-            entries.push(entry);
+            entries.insert(entry.log_id.index, entry);
         }
-        Ok(entries)
+        // A staged entry is the newer copy of its index.
+        for entry in staged {
+            entries.insert(entry.log_id.index, entry);
+        }
+        Ok(entries.into_values().collect())
+    }
+}
+
+impl SledLogStore {
+    /// Do `staged` (ascending, from the staged map) hold every index of the
+    /// bounded `range`? An unbounded or empty range is never covered.
+    fn covers<RB: RangeBounds<u64>>(staged: &[Entry<FerrosRaftConfig>], range: &RB) -> bool {
+        let first = match range.start_bound() {
+            std::ops::Bound::Included(&idx) => idx,
+            std::ops::Bound::Excluded(&idx) => idx.saturating_add(1),
+            std::ops::Bound::Unbounded => return false,
+        };
+        let end_exclusive = match range.end_bound() {
+            std::ops::Bound::Included(&idx) => idx.saturating_add(1),
+            std::ops::Bound::Excluded(&idx) => idx,
+            std::ops::Bound::Unbounded => return false,
+        };
+        let wanted = end_exclusive.saturating_sub(first);
+        wanted > 0
+            && staged.len() as u64 == wanted
+            && staged.first().is_some_and(|e| e.log_id.index == first)
     }
 }
 
@@ -1559,6 +2031,8 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
             durable_applied: self.durable_applied.clone(),
             recovery_admission: std::sync::Arc::clone(&self.recovery_admission),
             flusher: self.flusher.clone(),
+            staged: self.staged.clone(),
+            saved_committed: self.saved_committed.clone(),
             fsync_delay: self.fsync_delay.clone(),
         }
     }
@@ -1604,29 +2078,24 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
                 return Err(StorageIOError::write_vote(to_any_error(e)).into());
             }
         };
+        // Written by the log-IO thread, in order with the appends around it,
+        // so the core never waits on sled (forge t_389eb8b4). A failed write
+        // reports `Err` to `callback`; a panic drops it, which openraft sees
+        // as a failed save, never as success.
         let meta = self.meta.clone();
-        let db = self.db.clone();
-        let flusher = self.flusher.clone();
-        // A panic here drops `callback`, which openraft sees as a failed
-        // save, never as success.
-        ferrosa_net::task_pool::TaskPool::current("raft-log-store")
-            .spawn_blocking(move || -> Result<(), Box<StorageIOError<u64>>> {
-                if let Err(e) = meta.insert(META_VOTE, bytes) {
-                    callback.vote_io_completed(Err(std::io::Error::other(format!(
-                        "vote save failed: {e}"
-                    ))));
-                    return Err(Box::new(StorageIOError::write_vote(to_any_error(e))));
-                }
-                flusher.submit(
-                    db,
-                    Box::new(move |result| callback.vote_io_completed(result)),
-                );
-                Ok(())
+        let stage: Stage = Box::new(move || {
+            meta.insert(META_VOTE, bytes)
+                .map(|_previous| ())
+                .map_err(|e| format!("vote save failed: {e}"))
+        });
+        self.flusher
+            .submit(FlushRequest {
+                db: self.db.clone(),
+                stage: Some(Work::Other(stage)),
+                needs_flush: true,
+                durable: Box::new(move |result| callback.vote_io_completed(result)),
             })
-            .await
-            .await
-            .map_err(|e| StorageIOError::write_vote(to_any_error(e)))?
-            .map_err(|e| *e)?;
+            .await;
         Ok(())
     }
 
@@ -1649,11 +2118,42 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
         // recovery reads the durable log, not the marker
         // (`CommittedLogReader::committed_entries_from`; test
         // a_stale_or_missing_committed_marker_does_not_block_wal_recovery).
-        Self::save_meta(&self.meta, META_COMMITTED, &committed)?;
+        //
+        // Queued for the log-IO thread rather than written here: even a sled
+        // insert waits while a batch is waiting for sled's lock behind a
+        // flush, and this runs on the core (forge t_389eb8b4). A failed write
+        // poisons the store, so the next append reports it to openraft.
+        let meta = self.meta.clone();
+        let bytes =
+            bincode::serialize(&committed).map_err(|e| StorageIOError::write(to_any_error(e)))?;
+        *self
+            .saved_committed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(committed);
+        let stage: Stage = Box::new(move || {
+            meta.insert(META_COMMITTED, bytes)
+                .map(|_previous| ())
+                .map_err(|e| format!("committed marker save failed: {e}"))
+        });
+        self.flusher
+            .submit(FlushRequest {
+                db: self.db.clone(),
+                stage: Some(Work::Other(stage)),
+                needs_flush: false,
+                durable: Box::new(|_hint_needs_no_report| {}),
+            })
+            .await;
         Ok(())
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogId<u64>>, StorageError<u64>> {
+        let saved = *self
+            .saved_committed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(committed) = saved {
+            return Ok(committed);
+        }
         Ok(Self::load_meta::<Option<LogId<u64>>>(&self.meta, META_COMMITTED)?.unwrap_or(None))
     }
 
@@ -1673,10 +2173,17 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
     // openraft's StorageError is third-party; this is the metadata Raft log, not the data path.
     #[allow(clippy::result_large_err)]
     async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
+        // Staged entries at or past the point go now; every append queued
+        // before this truncate is written before it runs, so its removal on
+        // the log-IO thread covers them too. Awaited, because openraft reads
+        // the log as truncated once this returns. The wait is for the log-IO
+        // thread's turn, which can include one flush in progress: truncation
+        // follows a leader change and is rare.
+        staged_lock(&self.staged).truncate_from(log_id.index);
         let log = self.log.clone();
         let start = Self::index_key(log_id.index);
-        ferrosa_net::task_pool::TaskPool::current("raft-log-store")
-            .spawn_blocking(move || -> Result<(), Box<StorageIOError<u64>>> {
+        self.flusher
+            .run_staged(self.db.clone(), move || {
                 // A key that fails to read must fail the truncate: skipping it
                 // would leave a conflicting entry in the log.
                 let keys_to_remove: Vec<sled::IVec> = log
@@ -1689,14 +2196,9 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
                     batch.remove(key);
                 }
                 log.apply_batch(batch)
-                    .map_err(|e| Box::new(StorageIOError::write_logs(to_any_error(e))))?;
-                Ok(())
+                    .map_err(|e| Box::new(StorageIOError::write_logs(to_any_error(e))))
             })
             .await
-            .await
-            .map_err(|e| StorageIOError::write_logs(to_any_error(e)))?
-            .map_err(|e| *e)?;
-        Ok(())
     }
 
     // openraft's StorageError is third-party; this is the metadata Raft log, not the data path.
@@ -1768,16 +2270,19 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
 
         // Remove all entries with index <= log_id.index.
         // Big-endian keys: 0x0000..0000 through index_key(log_id.index) inclusive.
-        // Run sled disk IO on a blocking thread so the async Raft runtime
-        // stays responsive for heartbeat processing — under sustained
-        // AppendEntries traffic, a synchronous purge of a large segment
-        // would stall the lane and miss heartbeat deadlines (W1.20 / I-25).
+        // Run on the log-IO thread, never on the async Raft runtime: under
+        // sustained AppendEntries traffic, a synchronous purge of a large
+        // segment would stall the lane and miss heartbeat deadlines (W1.20 /
+        // I-25), and its `apply_batch` would wait for sled's lock behind any
+        // flush in progress (forge t_389eb8b4). Awaited for its outcome, as
+        // before; purges follow snapshots and are rare.
         let log = self.log.clone();
         let meta = self.meta.clone();
         let admission = std::sync::Arc::clone(&self.recovery_admission);
+        let tail = self.staged.clone();
         let end_inclusive = Self::index_key(log_id.index);
-        ferrosa_net::task_pool::TaskPool::current("raft-log-store")
-            .spawn_blocking(move || -> Result<(), Box<StorageIOError<u64>>> {
+        self.flusher
+            .run_staged(self.db.clone(), move || -> Result<(), Box<StorageIOError<u64>>> {
                 let mut io_result = None;
                 let publication = admission.with_admission_epoch(recovery_epoch, || {
                     io_result = Some((|| {
@@ -1798,6 +2303,8 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
                         }
                         log.apply_batch(batch)
                             .map_err(|e| Box::new(StorageIOError::write_logs(to_any_error(e))))?;
+                        // Only now: a purge refused above keeps the tail too.
+                        staged_lock(&tail).purge_through(log_id.index);
                         Ok(())
                     })());
                 });
@@ -1812,11 +2319,6 @@ impl openraft::storage::RaftLogStorage<FerrosRaftConfig> for SledLogStore {
                 Ok(())
             })
             .await
-            .await
-            .map_err(|e| StorageIOError::write_logs(to_any_error(e)))?
-            .map_err(|e| *e)?;
-
-        Ok(())
     }
 }
 
@@ -1988,6 +2490,187 @@ mod tests {
             CRASH_ENTRIES,
             "entries reported durable were lost when the process died right after the report; \
              survived: {present:?} of 1..={CRASH_ENTRIES}"
+        );
+    }
+
+    // -- the Raft core never waits on a flush -------------------------------
+
+    /// openraft awaits `append` on its core loop, and its contract is that
+    /// `append` returns once the entries are saved in memory. While a sled
+    /// flush holds the disk (a slow fsync), `append` must still return at once,
+    /// with the entries readable, and report durability only once the flush is
+    /// done. RED before the fix: `append` waited for `Tree::apply_batch`, which
+    /// waits for sled's flush lock, so the core stalled for the whole fsync and
+    /// answered no heartbeat, vote or leadership check meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(sled_global_lock)]
+    async fn an_append_returns_while_a_sled_flush_holds_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SledLogStore::new(dir.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stall = SledFlushStall::begin();
+        let returned = tokio::time::timeout(
+            Duration::from_millis(250),
+            store.append_reporting(vec![blank_entry(1, 1), blank_entry(1, 2)], move |result| {
+                let _receiver_waits = tx.send(result.is_ok());
+            }),
+        )
+        .await;
+        let reported_during_stall = rx.try_recv().is_ok();
+        let read_during_stall = if returned.is_ok() {
+            let mut reader = store.get_log_reader().await;
+            tokio::time::timeout(Duration::from_millis(250), reader.try_get_log_entries(1..3))
+                .await
+                .ok()
+        } else {
+            None
+        };
+        drop(stall);
+        assert!(
+            returned.is_ok(),
+            "append did not return within 250 ms while a sled flush held the disk: \
+             the Raft core waits for the fsync"
+        );
+        returned.unwrap().expect("append");
+        assert!(
+            !reported_during_stall,
+            "durability was reported while the flush was still stalled"
+        );
+        let read_during_stall = read_during_stall
+            .expect("a read of the just-appended entries did not return within 250 ms")
+            .expect("read the just-appended entries");
+        assert_eq!(
+            read_during_stall
+                .iter()
+                .map(|e| e.log_id.index)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "entries must be readable as soon as append returns"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the append must be reported durable once the flush completes"
+        );
+        let after = store.try_get_log_entries(1..3).await.unwrap();
+        assert_eq!(
+            after.iter().map(|e| e.log_id.index).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            store
+                .get_log_state()
+                .await
+                .unwrap()
+                .last_log_id
+                .map(|id| id.index),
+            Some(2)
+        );
+    }
+
+    /// Appends that queue behind one another reach sled as ONE batch per
+    /// group, not one `apply_batch` per append: each `apply_batch` takes
+    /// sled's process-wide write lock, which waits out any flush in the
+    /// process, so N appends cost N such waits (t_ee490f6c). Counted on the
+    /// store, not timed. RED before the fix: 8 appends in 2 groups took 8
+    /// batches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(sled_global_lock)]
+    async fn appends_queued_together_reach_sled_as_one_batch_per_group() {
+        const APPENDS: u64 = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SledLogStore::new(dir.path()).unwrap();
+        let stats = std::sync::Arc::clone(&store.flusher.stats);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The first append's write waits on the stall; the rest queue behind it.
+        let stall = SledFlushStall::begin();
+        for index in 1..=APPENDS {
+            let tx = tx.clone();
+            store
+                .append_reporting(vec![blank_entry(1, index)], move |result| {
+                    let _receiver_waits = tx.send(result.is_ok());
+                })
+                .await
+                .expect("append");
+        }
+        drop(stall);
+        for index in 1..=APPENDS {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(10)),
+                Ok(true),
+                "append {index} was not reported durable"
+            );
+        }
+        let read = |counter: &std::sync::atomic::AtomicU64| {
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let (appends, groups, batches) = (
+            read(&stats.appends),
+            read(&stats.append_groups),
+            read(&stats.log_batches),
+        );
+        assert_eq!(appends, APPENDS, "every append passes the log-IO thread");
+        assert!(
+            groups < appends,
+            "precondition: appends must have queued together ({appends} appends in {groups} groups)"
+        );
+        assert_eq!(
+            batches, groups,
+            "{appends} appends in {groups} groups took {batches} sled batches: one per append, \
+             so each paid sled's process-wide write lock"
+        );
+        let entries = store.try_get_log_entries(1..APPENDS + 1).await.unwrap();
+        assert_eq!(entries.len() as u64, APPENDS);
+    }
+
+    /// The in-memory tail keeps at most `LogTail::RETAINED` entries sled
+    /// already holds, and reads spanning the evicted part and the tail return
+    /// the whole range from both. A guard written with the tail, not a red.
+    #[tokio::test]
+    async fn the_log_tail_stays_bounded_and_reads_span_it_and_sled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SledLogStore::new(dir.path()).unwrap();
+        let total = LogTail::RETAINED as u64 + 300;
+        // Batches of 100, so eviction runs across many batches.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let starts: Vec<u64> = (1..=total).step_by(100).collect();
+        for &start in &starts {
+            let tx = tx.clone();
+            let batch: Vec<_> = (start..=(start + 99).min(total))
+                .map(|index| blank_entry(1, index))
+                .collect();
+            store
+                .append_reporting(batch, move |result| {
+                    let _receiver_waits = tx.send(result.is_ok());
+                })
+                .await
+                .expect("append");
+        }
+        // Not a latency bound: the disk is shared with whatever else runs.
+        for _ in &starts {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(60)), Ok(true));
+        }
+        // Each batch evicts once sled holds it; the last report follows the
+        // last batch, so every eviction has run.
+        let kept = staged_lock(&store.staged).entries.len();
+        assert!(
+            kept <= LogTail::RETAINED,
+            "the tail kept {kept} entries, more than {}",
+            LogTail::RETAINED
+        );
+        let all = store.try_get_log_entries(1..=total).await.unwrap();
+        assert_eq!(
+            all.iter().map(|e| e.log_id.index).collect::<Vec<_>>(),
+            (1..=total).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            store
+                .get_log_state()
+                .await
+                .unwrap()
+                .last_log_id
+                .map(|id| id.index),
+            Some(total)
         );
     }
 

@@ -259,12 +259,130 @@ pub fn validate(
         resolve_pattern_labels(snap, auth, keyspace, perm, pat, &mut bindings)?;
     }
 
+    // Every variable a RETURN names must be bound by the pattern. Answering an
+    // unbound one returns made-up data — `MATCH (m:Movie) RETURN x` produced a column
+    // of nulls — where Neo4j refuses it (`Variable x not defined`) (t_0d25fb0d). This
+    // runs after the bindings are collected, so it judges the real scope.
+    let mut declared = std::collections::HashSet::new();
+    for pat in patterns {
+        collect_pattern_vars(pat, &mut declared);
+    }
+    // `OPTIONAL MATCH` binds its own variables in a separate pattern set.
+    if let Statement::MatchWithOptional {
+        optional_pattern, ..
+    } = &statement
+    {
+        for pat in optional_pattern {
+            collect_pattern_vars(pat, &mut declared);
+        }
+    }
+    // `UNWIND ... AS var` binds `var`.
+    if let Statement::Unwind { var, .. } = &statement {
+        declared.insert(var.clone());
+    }
+    // `WITH <item> AS alias` declares the alias for everything after it, so a RETURN
+    // may name a variable no pattern binds.
+    let with_pipeline = match &statement {
+        Statement::MatchWith { with_pipeline, .. } => Some(with_pipeline),
+        Statement::Unwind {
+            with_pipeline: Some(p),
+            ..
+        } => Some(p),
+        _ => None,
+    };
+    if let Some(pipeline) = with_pipeline {
+        for item in &pipeline.clause.items {
+            if let Some(alias) = &item.alias {
+                declared.insert(alias.clone());
+            }
+        }
+    }
+    // `MATCH ... CREATE (a)-[:R]->(b)` binds the CREATE's own elements too.
+    if let Statement::MatchCreate { create, .. } = &statement {
+        for pat in create {
+            collect_pattern_vars(pat, &mut declared);
+        }
+    }
+    check_return_variables(&statement, &declared)?;
+
     Ok(LogicalPlan {
         bindings,
         arm_bindings: Vec::new(),
         statement,
         keyspace: keyspace.to_string(),
     })
+}
+
+/// Refuse a `RETURN` that names a variable the pattern never binds.
+///
+/// Only the variables a RETURN *reads* are checked: a computed expression's own
+/// internals are the executor's business, but a bare variable or the `var` of a
+/// property access must resolve to something or the result is fabricated.
+/// Every variable a pattern declares, whether or not its label resolved to a table.
+///
+/// `bindings` maps a variable to the TABLE its label names, so it holds nothing for an
+/// unlabelled element or a label-agnostic relationship — `MATCH (b)<-[r]-(n) RETURN r`
+/// binds `r` and `n` with no table between them. The unbound-variable check needs the
+/// declared set, not the resolved one, or it refuses legal queries.
+fn collect_pattern_vars(pattern: &Pattern, out: &mut std::collections::HashSet<String>) {
+    match pattern {
+        Pattern::Node { var, .. } => {
+            if let Some(name) = var {
+                out.insert(name.clone());
+            }
+        }
+        Pattern::Rel { var, .. } => {
+            if let Some(name) = var {
+                out.insert(name.clone());
+            }
+        }
+        Pattern::Path(elements) => {
+            for elem in elements {
+                collect_pattern_vars(elem, out);
+            }
+        }
+    }
+}
+
+fn check_return_variables(
+    statement: &Statement,
+    declared: &std::collections::HashSet<String>,
+) -> Result<()> {
+    use crate::parser::Expr;
+    // The clauses that carry a RETURN. Some variants require one and some make it
+    // optional; both are checked when present.
+    let return_clause = match statement {
+        Statement::Match { return_clause, .. }
+        | Statement::MatchWith { return_clause, .. }
+        | Statement::MatchWithOptional { return_clause, .. }
+        | Statement::Unwind { return_clause, .. }
+        | Statement::Return { return_clause } => Some(return_clause),
+        Statement::Create { return_clause, .. }
+        | Statement::Merge { return_clause, .. }
+        | Statement::Set { return_clause, .. } => return_clause.as_ref(),
+        _ => None,
+    };
+    let Some(return_clause) = return_clause else {
+        return Ok(());
+    };
+    // A `RETURN` with no pattern in scope (`RETURN 1 + 1`) declares nothing and is
+    // legal, so only check when the statement actually binds something.
+    if declared.is_empty() {
+        return Ok(());
+    }
+    for item in &return_clause.items {
+        let unbound = match &item.expr {
+            Expr::Var(name) if !declared.contains(name.as_str()) => Some(name.clone()),
+            Expr::Property { var, .. } if !declared.contains(var.as_str()) => Some(var.clone()),
+            _ => None,
+        };
+        if let Some(name) = unbound {
+            return Err(GraphError::Validation(format!(
+                "Variable `{name}` not defined"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Walk a pattern, resolving labels and checking permissions for each element.

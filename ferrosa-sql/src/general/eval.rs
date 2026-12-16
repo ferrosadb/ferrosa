@@ -435,6 +435,7 @@ fn function(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
         Func::PgSleep => pg_sleep(eval(&args[0], env)?),
         Func::Extract => super::extract::extract(&eval(&args[0], env)?, &eval(&args[1], env)?),
         Func::DatePart => super::extract::date_part(&eval(&args[0], env)?, &eval(&args[1], env)?),
+        Func::DateTrunc => super::extract::date_trunc(&eval(&args[0], env)?, &eval(&args[1], env)?),
         Func::Timezone => {
             let zone = eval(&args[0], env)?;
             let ts = eval(&args[1], env)?;

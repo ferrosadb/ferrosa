@@ -101,6 +101,16 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
   `ClusterMembershipForward` (`0x82`), so a forwarded schema/membership op travels
   capnp and falls back to the shipped bincode body for any peer without the bit (a
   versioned magic on the body tells the receiver which it is);
+  `CAP_RAFT_SCHEMA_CHAR_WIDTH` (1<<15) — the peer's `ForwardedRaftCommand` reader
+  reads `FwdColumnMetadata.charWidth`; a forwarded command whose columns carry a
+  `char_width` is framed only for a leader with this bit too, and sent as bincode
+  to one without it (v0.41.4/v0.41.5 readers ignore the field). Bit 6 stays
+  retired (it was `CAP_JSONB_V1`);
+  `CAP_CLUSTERING_ORDER_V2` (1<<16) — the peer merges replica rows in typed
+  clustering order (clustering-order version 2); a replica streams a range read to
+  a requester without it (0.38.10, or unknown) in raw clustering byte order, which
+  is the order such a requester pairs equal rows in (t_f8252859, ferrosa-cluster
+  CL-104);
   `CAP_PURGED_READ` (1<<9) — the peer serves `PurgedReadRequest` (`0x4D`), a
   whole-partition full read answered without what its own compaction would drop,
   so the coordinator sends it only to a peer with the bit and the plain
@@ -174,7 +184,9 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
   dynamic registration after start. Graceful drain via `CancellationToken` with a
   bounded wait. Every request is answered: a handler panic (caught at the
   dispatch boundary with `catch_unwind`), a response that fails to encode or
-  exceeds the frame limit, and a request body that fails to decode each get an
+  exceeds the frame limit, a request body that fails to decode, and a request
+  for a type with no registered handler yet (`NotReady`, so the requester can
+  retry; NET-25) each get an
   **error-reply frame** (`FLAG_RPC_ERROR`, body `rpc::error_reply::RpcErrorReply`)
   on the request's `stream_id`, which the client surfaces as
   `NetError::RemoteHandlerFailed { msg_type, kind, detail }` and which releases

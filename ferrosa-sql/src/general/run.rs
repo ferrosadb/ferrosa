@@ -265,6 +265,23 @@ fn scan(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Box::new(zip_longest(arrays, *ordinality).map(Ok)))
         }
+        // `generate_series(start, stop)`: the INCLUSIVE range, ascending, as in
+        // PostgreSQL (t_07aa234b). It is STREAMED: rows are produced as the consumer
+        // pulls them, so LIMIT and paging bound it and no row cap is needed. No
+        // length is computed, so the full i64 range cannot overflow. A stop below
+        // start is an empty range; a NULL bound is an empty series, as in PostgreSQL.
+        SourceTable::GenerateSeries { start, stop } => {
+            match (eval(start, &env)?, eval(stop, &env)?) {
+                (Value::Int(lo), Value::Int(hi)) => {
+                    Ok(Box::new((lo..=hi).map(|n| Ok(Row(vec![Value::Int(n)])))))
+                }
+                (Value::Null, _) | (_, Value::Null) => Ok(Box::new(std::iter::empty())),
+                _ => Err(ExecError::eval(
+                    "42883",
+                    "function generate_series requires two integer arguments".to_string(),
+                )),
+            }
+        }
     }
 }
 

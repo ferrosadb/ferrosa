@@ -188,6 +188,10 @@ name = "memtable_put"
 harness = false
 
 [[bench]]
+name = "memtable_wide_partition"
+harness = false
+
+[[bench]]
 name = "write_amplification"
 harness = false
 # Uses `drive_compactions_until_idle`, which is test-support only.

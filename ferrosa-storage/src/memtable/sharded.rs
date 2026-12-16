@@ -28,6 +28,7 @@ use ferrosa_common::schema::TableSchema;
 use ferrosa_common::Result;
 use ferrosa_sstable::types::{DeletionTime, Partition, Row};
 
+use super::mem_partition::MemPartition;
 use super::Memtable;
 
 /// Default number of shards. 64 gives good contention distribution on
@@ -67,7 +68,7 @@ pub fn configured_num_shards() -> usize {
 /// to different shards never contend.
 pub struct ShardedBTreeMemtable {
     /// The shards. Public for test visibility (e.g., `multi_shard_distribution`).
-    pub(crate) shards: Vec<RwLock<BTreeMap<DecoratedKey, Arc<Partition>>>>,
+    pub(crate) shards: Vec<RwLock<BTreeMap<DecoratedKey, MemPartition>>>,
     /// Number of shards.
     num_shards: usize,
     /// Approximate total memory usage in bytes. Updated on each put.
@@ -83,6 +84,9 @@ pub struct ShardedBTreeMemtable {
     /// Every accepted `put`, so a reader can tell in O(1) whether anything was
     /// written since it looked (see [`Memtable::write_epoch`]).
     write_epoch: AtomicUsize,
+    /// Clustered rows a partition holds as a sorted `Vec` before it converts
+    /// to the row trie (`[storage] memtable_small_partition_rows`).
+    small_rows: usize,
 }
 
 impl ShardedBTreeMemtable {
@@ -100,7 +104,17 @@ impl ShardedBTreeMemtable {
             write_contention_count: AtomicUsize::new(0),
             min_ts: AtomicI64::new(i64::MAX),
             write_epoch: AtomicUsize::new(0),
+            small_rows: super::DEFAULT_SMALL_PARTITION_ROWS,
         }
+    }
+
+    /// This memtable with partitions held as a sorted `Vec` up to `rows`
+    /// clustered rows (`[storage] memtable_small_partition_rows`; see
+    /// `memtable::mem_partition`).
+    #[must_use]
+    pub fn with_small_partition_rows(mut self, rows: usize) -> Self {
+        self.small_rows = rows;
+        self
     }
 
     /// Create a new sharded memtable with the configured default shard
@@ -108,6 +122,38 @@ impl ShardedBTreeMemtable {
     /// `DEFAULT_NUM_SHARDS`). Use `new(num_shards)` to override.
     pub fn with_default_shards() -> Self {
         Self::new(configured_num_shards())
+    }
+
+    /// Run `read` on the partition held for `key` under its shard's read
+    /// lock, or return `None` when the memtable holds none.
+    ///
+    /// A resident-only read (`read_scope`) does not wait for a writer holding
+    /// the shard: it refuses with `MemtableBusy`, except off the runtime worker
+    /// (CPU hand-off pool), where it waits for the writer. It also refuses a
+    /// partition past the resident row budget before `read` runs.
+    fn read_partition<R>(
+        &self,
+        key: &DecoratedKey,
+        read: impl FnOnce(&MemPartition) -> R,
+    ) -> Result<Option<R>> {
+        let lock = &self.shards[self.shard_index(key)];
+        if !ferrosa_common::read_scope::active() {
+            return Ok(lock.read().get(key).map(read));
+        }
+        let shard = match lock.try_read() {
+            Some(shard) => shard,
+            None if ferrosa_common::read_scope::waits_for_locks() => lock.read(),
+            None => {
+                return Err(ferrosa_common::read_scope::refuse(
+                    ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
+                ))
+            }
+        };
+        let Some(partition) = shard.get(key) else {
+            return Ok(None);
+        };
+        ferrosa_common::read_scope::check_memtable_rows(partition.row_count())?;
+        Ok(Some(read(partition)))
     }
 
     /// Determine which shard a key belongs to.
@@ -146,7 +192,7 @@ impl ShardedBTreeMemtable {
             Some(e) => Bound::Included(e),
             None => Bound::Unbounded,
         };
-        shard.range((lo, hi)).next().map(|(_, arc)| Arc::clone(arc))
+        shard.range((lo, hi)).next().map(|(_, p)| p.partition())
     }
 
     /// Seek one shard's next entry strictly after `after`, bounded by `end` —
@@ -169,7 +215,7 @@ impl ShardedBTreeMemtable {
         shard
             .range((Bound::Excluded(after), hi))
             .next()
-            .map(|(_, arc)| Arc::clone(arc))
+            .map(|(_, p)| p.partition())
     }
 }
 
@@ -196,14 +242,13 @@ impl Memtable for ShardedBTreeMemtable {
         };
 
         if let Some(existing) = shard.get_mut(key) {
-            // We need to mutate the partition inside the Arc. Since we hold the
-            // write lock, no other thread can be reading/writing this shard.
-            // Use Arc::make_mut for copy-on-write if there are other Arc refs.
-            let partition = Arc::make_mut(existing);
+            // We hold the shard's write lock, so no other thread can be
+            // reading or writing this partition; the merge copies on write only
+            // if a reader still holds the partition's shared handle.
             // The merge reports the size change of the rows it touched. Walking
             // the whole partition before and after, as this did, made every
             // write O(rows-in-partition) and replay O(N^2) (t_32b6670b).
-            let delta = merge_row_into_partition(partition, row, schema)?;
+            let delta = existing.upsert(row, schema)?;
             apply_size_delta(&self.size, delta);
         } else {
             // New partition. A partition-tombstone marker (empty clustering,
@@ -213,15 +258,10 @@ impl Memtable for ShardedBTreeMemtable {
             // tombstone timestamp (see `super::is_partition_tombstone`).
             // The same merge as an existing partition, so a static-row marker
             // lands in `Partition::static_row` here too.
-            let mut partition = Partition {
-                key: key.clone(),
-                deletion: DeletionTime::LIVE,
-                static_row: None,
-                rows: Vec::with_capacity(1),
-            };
-            merge_row_into_partition(&mut partition, row, schema)?;
-            let size = estimate_partition_size(&partition) + btree_entry_bytes();
-            shard.insert(key.clone(), Arc::new(partition));
+            let mut partition = MemPartition::for_schema(key.clone(), schema, self.small_rows);
+            partition.upsert(row, schema)?;
+            let size = partition.heap_bytes() + btree_entry_bytes();
+            shard.insert(key.clone(), partition);
             self.count.fetch_add(1, Ordering::Relaxed);
             self.size.fetch_add(size, Ordering::Relaxed);
         }
@@ -234,29 +274,26 @@ impl Memtable for ShardedBTreeMemtable {
     }
 
     fn get(&self, key: &DecoratedKey) -> Result<Option<Arc<Partition>>> {
-        let idx = self.shard_index(key);
-        if ferrosa_common::read_scope::active() {
-            // A resident-only read does not wait for a writer holding the shard.
-            // Off the runtime worker (CPU hand-off pool) the read waits for
-            // the writer instead of refusing again.
-            let shard = match self.shards[idx].try_read() {
-                Some(shard) => shard,
-                None if ferrosa_common::read_scope::waits_for_locks() => self.shards[idx].read(),
-                None => {
-                    return Err(ferrosa_common::read_scope::refuse(
-                        ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
-                    ))
-                }
-            };
-            let partition = shard.get(key).cloned();
-            drop(shard);
-            if let Some(partition) = &partition {
-                ferrosa_common::read_scope::check_memtable_rows(partition.rows.len())?;
-            }
-            return Ok(partition);
-        }
-        let shard = self.shards[idx].read();
-        Ok(shard.get(key).cloned())
+        self.read_partition(key, MemPartition::partition)
+    }
+
+    fn partition_deletion(&self, key: &DecoratedKey) -> Result<Option<DeletionTime>> {
+        self.read_partition(key, MemPartition::deletion)
+    }
+
+    fn get_row(&self, key: &DecoratedKey, clustering: &[u8]) -> Result<Option<Partition>> {
+        self.read_partition(key, |partition| partition.get_row(clustering))?
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    fn read_slice(
+        &self,
+        key: &DecoratedKey,
+        slice: super::RowSlice<'_>,
+    ) -> Result<Option<Partition>> {
+        self.read_partition(key, |partition| partition.read_slice(slice))?
+            .transpose()
     }
 
     fn snapshot(&self) -> Vec<Partition> {
@@ -272,7 +309,7 @@ impl Memtable for ShardedBTreeMemtable {
                         let guard = shard.read();
                         guard
                             .values()
-                            .map(|arc| Partition::clone(arc))
+                            .map(MemPartition::to_partition)
                             .collect::<Vec<_>>()
                     })
                 })
@@ -309,7 +346,7 @@ impl Memtable for ShardedBTreeMemtable {
                                 start.is_none_or(|s| *key >= s) && end.is_none_or(|e| *key <= e)
                             })
                             .take(limit)
-                            .map(|(_, arc)| Partition::clone(arc))
+                            .map(|(_, p)| p.to_partition())
                             .collect::<Vec<_>>()
                     })
                 })
@@ -361,11 +398,11 @@ impl Memtable for ShardedBTreeMemtable {
             |key: &DecoratedKey| start.is_none_or(|s| key >= s) && end.is_none_or(|e| key <= e);
         for shard in &self.shards {
             let guard = shard.read();
-            for (key, arc) in guard.iter() {
+            for (key, p) in guard.iter() {
                 if in_range(key) {
                     // Borrowed: never `Arc::clone`, so a concurrent writer keeps
                     // merging in place instead of hitting `Arc::make_mut`'s COW.
-                    if !f(arc) {
+                    if !p.with_partition(|p| f(p)) {
                         return;
                     }
                 }
@@ -400,7 +437,7 @@ impl Memtable for ShardedBTreeMemtable {
                 guard
                     .iter()
                     .filter(|(key, _)| in_range(key))
-                    .map(|(_, arc)| (**arc).clone())
+                    .map(|(_, p)| p.to_partition())
                     .collect()
             };
             // Guard released here; consumers run against owned clones.
@@ -424,12 +461,12 @@ pub(crate) const ARC_HEADER_BYTES: usize = 2 * std::mem::size_of::<usize>();
 /// by inserts in arbitrary order is about two thirds full, so each stored entry
 /// carries half an empty one.
 fn btree_entry_bytes() -> usize {
-    let slot = std::mem::size_of::<DecoratedKey>() + std::mem::size_of::<Arc<Partition>>();
+    let slot = std::mem::size_of::<DecoratedKey>() + std::mem::size_of::<MemPartition>();
     slot * 3 / 2
 }
 
 /// One slot of `Partition::rows`.
-const ROW_SLOT_BYTES: usize = std::mem::size_of::<Arc<Row>>();
+pub(crate) const ROW_SLOT_BYTES: usize = std::mem::size_of::<Arc<Row>>();
 
 /// Heap bytes held by a partition stored behind an `Arc`: the allocation
 /// itself, its key (bytes and shared owner, charged once: the map's key is a
@@ -463,7 +500,7 @@ pub(crate) fn estimate_row_size(row: &Row) -> usize {
 /// Heap bytes a row points at, without the row struct: its clustering bytes,
 /// its cell buffer at reserved capacity, and each cell's value and path. This
 /// alone is the cost of the static row, which lives inline in the partition.
-fn row_heap_bytes(row: &Row) -> usize {
+pub(crate) fn row_heap_bytes(row: &Row) -> usize {
     let mut size = row.clustering.capacity()
         + row.cells.capacity() * std::mem::size_of::<(u16, ferrosa_common::cell::CellValue)>();
     for (_, cell) in &row.cells {
@@ -485,8 +522,8 @@ pub(crate) fn apply_size_delta(size: &AtomicUsize, delta: isize) {
     }
 }
 
-fn static_row_size(partition: &Partition) -> isize {
-    partition.static_row.as_ref().map_or(0, row_heap_bytes) as isize
+fn static_row_size(static_row: &Option<Row>) -> isize {
+    static_row.as_ref().map_or(0, row_heap_bytes) as isize
 }
 
 /// Merge a row into an existing partition using cell-level last-write-wins.
@@ -509,38 +546,15 @@ pub(crate) fn merge_row_into_partition(
     new_row: Arc<Row>,
     schema: &TableSchema,
 ) -> Result<isize> {
-    // A partition-tombstone marker is a partition-level DELETE: merge it into
-    // `Partition::deletion` (newer tombstone wins, LWW) rather than storing it
-    // as a clustered row. Otherwise it would sit in `rows` as a phantom
-    // empty-clustering row and suppress nothing, silently dropping the delete.
-    if super::is_partition_tombstone(&new_row) {
-        if new_row.deletion.marked_for_delete_at > partition.deletion.marked_for_delete_at {
-            partition.deletion = new_row.deletion;
-        }
-        // `deletion` is inline in `Partition`: no size change.
-        return Ok(0);
-    }
-
-    let static_before = static_row_size(partition);
-
-    // A static-row marker (empty clustering + cells on a clustered table) is
-    // the partition's static row: merge it into `Partition::static_row` with
-    // the same cell-level rules as a clustered row, never into `rows`.
-    if super::is_static_row_marker(&new_row, schema) {
-        let new_row = Arc::unwrap_or_clone(new_row);
-        match partition.static_row.as_mut() {
-            Some(existing) => merge_into_existing_row(existing, new_row, schema)?,
-            None => partition.static_row = Some(new_row),
-        }
-        return Ok(static_row_size(partition) - static_before);
-    }
-
-    // A clustered row may carry static cells (CQL writes them with the row).
-    // A static column has one value per partition, so lift them into the
-    // static row here, exactly as the flush does (crate::ordinal_space), and
-    // every read before and after a flush sees the same partition.
-    let new_row = lift_static_cells(partition, new_row, schema)?;
-    let static_delta = static_row_size(partition) - static_before;
+    let (new_row, static_delta) = match merge_partition_level(
+        &mut partition.deletion,
+        &mut partition.static_row,
+        new_row,
+        schema,
+    )? {
+        Placement::Absorbed(delta) => return Ok(delta),
+        Placement::Clustered { row, static_delta } => (row, static_delta),
+    };
 
     // Binary search by clustering key, in the table's clustering order
     // (t_8f93be9a). Building the comparator parses the column types without
@@ -552,15 +566,7 @@ pub(crate) fn merge_row_into_partition(
 
     let row_delta = match pos {
         // Row with same clustering key exists — merge cells
-        Ok(idx) => {
-            // A genuine mutation: copy-on-write only if a reader still holds
-            // this row, and take the incoming row's cells by move unless the
-            // writer still shares it.
-            let existing = Arc::make_mut(&mut partition.rows[idx]);
-            let before = estimate_row_size(existing) as isize;
-            merge_into_existing_row(existing, Arc::unwrap_or_clone(new_row), schema)?;
-            estimate_row_size(existing) as isize - before
-        }
+        Ok(idx) => merge_into_stored_row(&mut partition.rows[idx], new_row, schema)?,
         Err(idx) => {
             // No row with this clustering key — insert at sorted position
             let added = estimate_row_size(&new_row) as isize;
@@ -575,6 +581,87 @@ pub(crate) fn merge_row_into_partition(
     Ok(static_delta + row_delta)
 }
 
+/// Where the partition-level merge rules leave a written row.
+pub(crate) enum Placement {
+    /// The row was a partition tombstone or a static-row marker and is fully
+    /// merged; the size change it caused.
+    Absorbed(isize),
+    /// A clustered row for the row store, with any static cells already lifted
+    /// out, and the size change of the static row that lifting caused.
+    Clustered {
+        /// The clustered row to merge or insert.
+        row: Arc<Row>,
+        /// The static row's size change.
+        static_delta: isize,
+    },
+}
+
+/// Apply the partition-level merge rules every row store shares: a partition
+/// tombstone merges into `deletion` (newer wins), a static-row marker merges
+/// into `static_row`, and a clustered row's static cells are lifted into
+/// `static_row`. Whatever is left is a clustered row for the caller's store.
+pub(crate) fn merge_partition_level(
+    deletion: &mut DeletionTime,
+    static_row: &mut Option<Row>,
+    new_row: Arc<Row>,
+    schema: &TableSchema,
+) -> Result<Placement> {
+    // A partition-tombstone marker is a partition-level DELETE: merge it into
+    // `Partition::deletion` (newer tombstone wins, LWW) rather than storing it
+    // as a clustered row. Otherwise it would sit in `rows` as a phantom
+    // empty-clustering row and suppress nothing, silently dropping the delete.
+    if super::is_partition_tombstone(&new_row) {
+        if new_row.deletion.marked_for_delete_at > deletion.marked_for_delete_at {
+            *deletion = new_row.deletion;
+        }
+        // `deletion` is inline in the partition: no size change.
+        return Ok(Placement::Absorbed(0));
+    }
+
+    let static_before = static_row_size(static_row);
+
+    // A static-row marker (empty clustering + cells on a clustered table) is
+    // the partition's static row: merge it into `Partition::static_row` with
+    // the same cell-level rules as a clustered row, never into `rows`.
+    if super::is_static_row_marker(&new_row, schema) {
+        let new_row = Arc::unwrap_or_clone(new_row);
+        match static_row.as_mut() {
+            Some(existing) => merge_into_existing_row(existing, new_row, schema)?,
+            None => *static_row = Some(new_row),
+        }
+        return Ok(Placement::Absorbed(
+            static_row_size(static_row) - static_before,
+        ));
+    }
+
+    // A clustered row may carry static cells (CQL writes them with the row).
+    // A static column has one value per partition, so lift them into the
+    // static row here, exactly as the flush does (crate::ordinal_space), and
+    // every read before and after a flush sees the same partition.
+    let row = lift_static_cells(static_row, new_row, schema)?;
+    Ok(Placement::Clustered {
+        row,
+        static_delta: static_row_size(static_row) - static_before,
+    })
+}
+
+/// Merge `new_row` into the stored row with the same clustering key and
+/// return the change in [`estimate_row_size`]. A genuine mutation: the stored
+/// row is copied on write only if a reader still holds it, and the incoming
+/// row's cells are taken by move unless the writer still shares it.
+pub(crate) fn merge_into_stored_row(
+    stored: &mut Arc<Row>,
+    new_row: Arc<Row>,
+    schema: &TableSchema,
+) -> Result<isize> {
+    // Sized before the copy-on-write: a copy reserves only what it holds, and
+    // the memtable stops holding the original either way.
+    let before = estimate_row_size(stored) as isize;
+    let existing = Arc::make_mut(stored);
+    merge_into_existing_row(existing, Arc::unwrap_or_clone(new_row), schema)?;
+    Ok(estimate_row_size(existing) as isize - before)
+}
+
 /// On a clustered table, move `row`'s static cells (flat ordinals
 /// `0..static_columns.len()`) into `partition`'s static row and return the
 /// row without them. The row itself stays, with its clustering, liveness and
@@ -582,7 +669,7 @@ pub(crate) fn merge_row_into_partition(
 /// separate static row (Cassandra refuses statics there); the flush still
 /// moves such cells into the SSTable static row, and readers overlay it.
 fn lift_static_cells(
-    partition: &mut Partition,
+    static_row: &mut Option<Row>,
     mut shared: Arc<Row>,
     schema: &TableSchema,
 ) -> Result<Arc<Row>> {
@@ -608,9 +695,9 @@ fn lift_static_cells(
         deletion: DeletionTime::LIVE,
         primary_key_liveness: ferrosa_sstable::types::LivenessInfo::NONE,
     };
-    match partition.static_row.as_mut() {
+    match static_row.as_mut() {
         Some(existing) => merge_into_existing_row(existing, marker, schema)?,
-        None => partition.static_row = Some(marker),
+        None => *static_row = Some(marker),
     }
     Ok(shared)
 }

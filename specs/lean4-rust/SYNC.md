@@ -119,6 +119,27 @@ trust:
     the translator cannot take. The model's dispatch is tied to the extraction by
     `frameOf_is_format_frame`; its body layouts are tied to the Rust only by golden bytes captured
     from v0.41.4's encoders (`ferrosa-cluster/tests/fixtures/*_v0_41_4.bin`).
+  - `ForwardEncoding` (from `ferrosa-cluster/src/raft_forward_encoding.rs`) extracted at aeneas
+    `e7795715` with no exclusions: the choice between the Cap'n Proto frame and bincode for a
+    forwarded Raft command (t_f9d124ae). `Link/ForwardEncoding.lean` proves, about the extracted
+    code, that `choose_encoding` is total; that an unknown peer and an unframed op get bincode;
+    that the frame goes only to a leader with the frame bit; that a command carrying a
+    `char_width` goes framed only to a leader with the char_width bit
+    (`width_goes_capnp_only_to_a_width_reader`, the no-silent-loss property); and the three
+    concrete advertisements (v0.41.4/v0.41.5: width as bincode, the rest framed; this build: width
+    framed). The two capability bits are restated in that file so the extraction depends on it
+    alone; a unit test pins them to `ferrosa_net::handshake`. Not proved here: that v0.41.4 refuses
+    the bincode body with a width (golden-byte tests) and that the frame carries the width
+    (`raft_forward::char_width_capnp_wire_compat_tests`).
+
+  - `Link/RowOrderModel.lean` is a MODEL of `ferrosa_storage::merge::ensure_rows_strictly_ordered`
+    (t_f8252859), not an extraction: the body is `is_sorted_by`, a stable `sort_by`, `dedup_by` and
+    the typed clustering comparator, none of which the Aeneas standard library models. It proves
+    that the model's output is strictly ordered, holds exactly the input's keys, holds no key twice,
+    and keeps the newest row of each key. The proptest
+    `merge::tests::ensure_rows_strictly_ordered_matches_the_lean_model` checks the same four
+    properties against the Rust over random signed keys; that test, not the toolchain, is the tie,
+    so `check-sync.sh` does not watch this file.
 
 ## What "linked" does and does not mean yet
 

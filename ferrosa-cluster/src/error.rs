@@ -107,6 +107,11 @@ pub enum ClusterErrorKind {
     /// A membership change was refused because the data it moves was not
     /// streamed and verified (P0-2, P0-4). The change was not committed.
     DataMovementUnverified(String),
+    /// A DDL was refused before it was proposed because a member of the Raft
+    /// group runs a build that cannot represent it (CL-102). Nothing was
+    /// applied anywhere; it succeeds once every member is upgraded. The text
+    /// names the members and what they lack.
+    DdlNeedsUpgradedMembers(String),
 }
 
 impl ClusterError {
@@ -269,6 +274,9 @@ impl fmt::Display for ClusterErrorKind {
                     f,
                     "data movement not verified, membership change aborted: {msg}"
                 )
+            }
+            Self::DdlNeedsUpgradedMembers(msg) => {
+                write!(f, "DDL refused, nothing was applied: {msg}")
             }
         }
     }
@@ -439,6 +447,12 @@ mod tests {
             (
                 ClusterError::DataMovementUnverified(s("d")),
                 s("data movement not verified, membership change aborted: d"),
+            ),
+            (
+                ClusterError::from(crate::error::ClusterErrorKind::DdlNeedsUpgradedMembers(s(
+                    "u",
+                ))),
+                s("DDL refused, nothing was applied: u"),
             ),
         ];
         for (err, expected) in cases {

@@ -168,6 +168,24 @@ pub(crate) fn storage_failure(
     )
 }
 
+/// A replica's local search failed. A backpressure refusal (its index is being
+/// built) ran nothing and clears by itself, so it is answered `NotReady`, which
+/// the coordinator passes on as retryable. Anything else is
+/// [`storage_failure`].
+fn search_failure(
+    handler: &'static str,
+    operation: &str,
+    error: ferrosa_common::Error,
+) -> HandlerOutcome {
+    if error.is_backpressure() {
+        return HandlerOutcome::fail(
+            RemoteFailureKind::NotReady,
+            format!("{handler}: {operation} refused: {error}"),
+        );
+    }
+    storage_failure(handler, operation, error)
+}
+
 /// A Raft handler was routed a message type it does not handle: a
 /// registration bug, answered rather than left to the sender's deadline.
 pub(crate) fn unexpected_message(handler: &'static str, msg: &Message) -> HandlerOutcome {
@@ -2146,7 +2164,7 @@ impl RpcHandler for FulltextSearchHandler {
             // Fail loud: serving `vec![]` here reports a storage failure as
             // "no matches", and the coordinator cannot tell the difference;
             // answering nothing costs it the Bulk lane deadline (t_9113289f).
-            Ok(Err(e)) => return storage_failure(HANDLER, "fulltext search", e),
+            Ok(Err(e)) => return search_failure(HANDLER, "fulltext search", e),
             Err(join_err) => return storage_failure(HANDLER, "fulltext search task", join_err),
         };
 
@@ -2195,7 +2213,7 @@ impl RpcHandler for FulltextSearchScoredHandler {
         .await;
         let matches = match outcome {
             Ok(Ok(matches)) => matches,
-            Ok(Err(e)) => return storage_failure(HANDLER, "scored fulltext search", e),
+            Ok(Err(e)) => return search_failure(HANDLER, "scored fulltext search", e),
             Err(join_err) => {
                 return storage_failure(HANDLER, "scored fulltext search task", join_err)
             }
@@ -3454,6 +3472,23 @@ mod tests {
         let msg = Message::FulltextSearchRequest(Bytes::from(bincode::serialize(&req).unwrap()));
         let outcome = handler.handle_outcome(make_peer_id(), msg).await;
         assert_handler_failed(outcome, "FulltextSearchHandler", "fulltext search failed");
+    }
+
+    /// A replica building the index it lacks must answer as retryable, not as
+    /// a failure the client has to give up on.
+    #[test]
+    fn a_search_refused_while_its_index_builds_is_answered_not_ready() {
+        let building = ferrosa_common::Error::from(ferrosa_common::ErrorKind::Overloaded {
+            reason: "index 'val_fti' is being built".to_string(),
+            table: "test_ks.test_tbl".to_string(),
+        });
+        match search_failure("FulltextSearchHandler", "fulltext search", building) {
+            HandlerOutcome::Fail {
+                kind: RemoteFailureKind::NotReady,
+                detail,
+            } => assert!(detail.contains("val_fti"), "{detail}"),
+            other => panic!("expected NotReady, got {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------

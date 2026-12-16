@@ -752,7 +752,22 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             ..NetConfig::default()
         };
-        let registry = Arc::new(HandlerRegistry::new()); // empty — no handlers
+        // A handler that never answers. An EMPTY registry used to stand in for
+        // "no response", but an unregistered type is now answered with a
+        // NotReady error reply (NET-25), so the silence has to be explicit.
+        struct NeverAnswers;
+        #[async_trait::async_trait]
+        impl crate::rpc::handler::RpcHandler for NeverAnswers {
+            async fn handle(
+                &self,
+                _from: crate::rpc::handler::PeerId,
+                _msg: Message,
+            ) -> Option<Message> {
+                None
+            }
+        }
+        let registry = Arc::new(HandlerRegistry::new());
+        registry.register(crate::codec::MsgType::Ping, Arc::new(NeverAnswers));
         let server = Arc::new(RpcServer::new(
             config.clone(),
             uuid::Uuid::new_v4(),

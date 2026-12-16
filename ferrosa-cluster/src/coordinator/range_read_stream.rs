@@ -1133,10 +1133,22 @@ where
 /// clustering order, transparently advancing across that token's fragments,
 /// and captures the token header on the first fragment. Holds at most one
 /// fragment's rows (`<= K`) resident.
+///
+/// The merge pairs rows by walking every source in the table's clustering
+/// `order`, so the puller guarantees its source IS strictly in that order
+/// rather than assuming it (t_f8252859): a replica on a build older than
+/// clustering-order version 2 (0.38.10) streams rows in raw byte order. Each
+/// fragment is put in order on arrival (one comparison per row when it already
+/// is), and a fragment that starts at or below the previous fragment's last row
+/// fails the scan loudly: re-sorting across fragments would mean holding the
+/// whole partition, which the bounded merge never does.
 struct TokenRowPuller<'c, S> {
     cursor: &'c mut FragmentCursor<S>,
     token: i64,
+    order: &'c ferrosa_common::ClusteringComparator,
     rows: std::vec::IntoIter<Arc<ferrosa_sstable::types::Row>>,
+    /// The last row of the most recent non-empty fragment of this token.
+    last: Option<Arc<ferrosa_sstable::types::Row>>,
     first: bool,
     exhausted: bool,
     header: Option<TokenHeader>,
@@ -1151,19 +1163,54 @@ where
     async fn begin(
         cursor: &'c mut FragmentCursor<S>,
         token: i64,
+        order: &'c ferrosa_common::ClusteringComparator,
     ) -> Result<TokenRowPuller<'c, S>, ClusterError> {
         let (header, rows) = match cursor.take_fragment_for(token, true).await? {
             Some((h, rows)) => (h, rows),
             None => (None, Vec::new()),
         };
-        Ok(TokenRowPuller {
+        let mut puller = TokenRowPuller {
             cursor,
             token,
-            rows: rows.into_iter(),
+            order,
+            rows: Vec::new().into_iter(),
+            last: None,
             first: false,
             exhausted: false,
             header,
-        })
+        };
+        puller.load_fragment(rows)?;
+        Ok(puller)
+    }
+
+    /// Make `rows` the current fragment, in strict clustering order, after
+    /// checking it continues the previous fragment of this token.
+    fn load_fragment(
+        &mut self,
+        mut rows: Vec<Arc<ferrosa_sstable::types::Row>>,
+    ) -> Result<(), ClusterError> {
+        ferrosa_storage::merge::ensure_rows_strictly_ordered(&mut rows, self.order);
+        if let (Some(previous), Some(next)) = (self.last.as_ref(), rows.first()) {
+            if !self
+                .order
+                .compare(&next.clustering, &previous.clustering)
+                .is_gt()
+            {
+                return Err(ClusterError::Internal(format!(
+                    "streaming range read: a replica streamed the partition at token {} out of \
+                     clustering order across fragments (a replica on a build older than \
+                     clustering-order version 2, such as 0.38.10, streams raw byte order); \
+                     refusing to merge it rather than return duplicated or misordered rows \
+                     (t_f8252859)",
+                    self.token
+                )));
+            }
+        }
+        if let Some(last) = rows.last() {
+            self.last = Some(Arc::clone(last));
+        }
+        self.rows = rows.into_iter();
+        Ok(())
     }
 
     fn take_header(&mut self) -> Option<TokenHeader> {
@@ -1184,9 +1231,7 @@ where
                 .take_fragment_for(self.token, self.first)
                 .await?
             {
-                Some((_, rows)) => {
-                    self.rows = rows.into_iter();
-                }
+                Some((_, rows)) => self.load_fragment(rows)?,
                 None => {
                     self.exhausted = true;
                     return Ok(None);
@@ -1416,7 +1461,9 @@ async fn run_fragment_merge_nway_inner<S>(
         for c in cursors.iter_mut() {
             let has = try_or_forward!(c.peek_token().await) == Some(token);
             if has {
-                pullers.push(Some(try_or_forward!(TokenRowPuller::begin(c, token).await)));
+                pullers.push(Some(try_or_forward!(
+                    TokenRowPuller::begin(c, token, order).await
+                )));
             } else {
                 pullers.push(None);
             }
@@ -1493,10 +1540,15 @@ async fn run_fragment_merge_nway_inner<S>(
             }
         }
 
-        // Final fragment for this token — always emitted so an empty / fully
-        // suppressed partition still yields its header exactly once.
-        let frag = build_out_fragment(&mut header, &mut first_fragment, &mut out_rows);
-        send_or_abort!(Ok(frag));
+        // Final fragment for this token: sent when rows remain, or when no
+        // fragment has carried the header yet, so an empty / fully suppressed
+        // partition still yields its header exactly once. A partition whose
+        // last fragment was exactly full sends nothing more: an empty trailing
+        // fragment would read as a second item for the same key (t_1cd6a2a4).
+        if first_fragment || !out_rows.is_empty() {
+            let frag = build_out_fragment(&mut header, &mut first_fragment, &mut out_rows);
+            send_or_abort!(Ok(frag));
+        }
     }
 }
 
@@ -4322,6 +4374,54 @@ mod tests {
         out
     }
 
+    /// A partition whose row count is an exact multiple of `k` is sent as
+    /// exactly `rows / k` fragments, with no empty trailing fragment after the
+    /// last full one. A partition with no rows still yields its header exactly
+    /// once. t_1cd6a2a4: with `k = 1` the merge used to send `[row]` then `[]`
+    /// for every one-row partition, so a consumer that counted stream items as
+    /// partitions saw 8 for 4. RED as written: fails on the fragment shapes the
+    /// merge emits, not on a missing symbol.
+    #[tokio::test]
+    async fn a_partition_filling_its_last_fragment_sends_no_empty_trailing_fragment() {
+        let mut keys = [dk(b"alpha"), dk(b"bravo"), dk(b"charlie")];
+        keys.sort();
+        let part = |key: &DecoratedKey, n: u8| Partition {
+            key: key.clone(),
+            deletion: DeletionTime::LIVE,
+            static_row: None,
+            rows: (0..n)
+                .map(|c| trow(i32::from(c), format!("v{c}").as_bytes(), 1000))
+                .map(Arc::new)
+                .collect(),
+        };
+        for (k, sizes) in [(1usize, [1u8, 1, 0]), (2, [4, 2, 0]), (3, [3, 6, 0])] {
+            let input: Vec<Partition> = keys
+                .iter()
+                .zip(sizes)
+                .map(|(key, n)| part(key, n))
+                .collect();
+            let frags = drive_merge(input.clone(), input, k).await;
+            let shape: Vec<(DecoratedKey, usize)> = frags
+                .iter()
+                .map(|f| (f.key.clone(), f.rows.len()))
+                .collect();
+            let mut expected = Vec::new();
+            for (key, n) in keys.iter().zip(sizes) {
+                let n = usize::from(n);
+                if n == 0 {
+                    expected.push((key.clone(), 0));
+                }
+                for _ in 0..n / k {
+                    expected.push((key.clone(), k));
+                }
+            }
+            assert_eq!(
+                shape, expected,
+                "k={k} sizes={sizes:?}: fragments (key, rows) sent"
+            );
+        }
+    }
+
     /// The fragment-aware cross-replica merge must reproduce, per token, the
     /// whole-partition `merge_partitions(vec![local, remote], &ferrosa_common::ClusteringComparator::from_types(["blob"]))` result —
     /// byte-identical after flattening — for LWW conflicts, tombstones,
@@ -5511,3 +5611,7 @@ mod tests {
 #[cfg(test)]
 #[path = "range_read_verification_tests.rs"]
 mod verification_tests;
+
+#[cfg(test)]
+#[path = "replica_order_compat_tests.rs"]
+mod replica_order_compat_tests;
