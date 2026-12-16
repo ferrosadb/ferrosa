@@ -272,9 +272,34 @@ a paused clock).
 the task reported back through the actor's mailbox. The actor now polls each
 dispatched request itself (`StreamWindow.rpcs`), which removes two task
 hand-offs per request. Window, cap, queue-budget, health and reconnect
-behaviour are unchanged. Cost to know about: a lane's request encoding and
-the response re-encode used for byte accounting now run on the actor task,
-one lane at a time, where they used to run on per-request tasks.
+behaviour are unchanged. Cost to know about: a lane's request encoding now
+runs on the actor task, one lane at a time, where it used to run on
+per-request tasks. (The response re-encode that also ran there is gone; see
+below.)
+
+### Reply bytes counted at the read loop (2026-12-16)
+
+`rpc/client.rs`. `send_with_timeout` re-encoded every decoded reply into a
+fresh buffer only to add its length to `bytes_received`, and it counted after
+`result?`, so error replies were never counted. The client read loop now adds
+each reply frame's body length as the frame arrives. Pinned by
+`reply_bytes_are_counted_as_received_including_error_replies`.
+
+### Replica writes polled in the read loop (2026-12-16)
+
+`rpc/server.rs`, `MsgType::completes_inline`. The server spawned one
+data-runtime task per inbound frame. A `MutationForward` handler's storage
+write is synchronous, so for it the task was only a spawn and a cross-thread
+wake. The read loop now polls a `MutationForward` handler once with a no-op
+waker and spawns it only if it is still pending (schema-arrival wait, full
+response queue); the spawned task's first poll re-registers every waker, so a
+waiting handler never stalls the connection. Remote reads and every other
+data message keep a task each, because a read can be real CPU work and the
+read loop would serialize one peer's reads; Raft keeps its own runtime. Tests:
+`rpc::server::tests::inline_dispatch` (two writes run in the same task; a
+waiting write does not hold up the next one, with a control that turns it red
+when the pending handler is awaited in place; a `Ping` still gets a task of
+its own). Risk: NET-26.
 
 ### Read buffer refill (2026-12-10)
 

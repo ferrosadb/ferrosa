@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-net
 doc: roadmap
-last_updated: 2026-12-11
+last_updated: 2026-12-16
 ---
 
 # ferrosa-net — Roadmap
@@ -12,6 +12,12 @@ this roadmap is gap- and risk-driven rather than scraped from the code.
 
 ## Recently addressed
 
+- **RPC hops on the replica path (2026-12-16, t_f19500d6).** The client counts
+  reply bytes at its read loop instead of re-encoding each reply, and the
+  server polls a `MutationForward` handler in its read loop and spawns only a
+  handler still pending (NET-26). **Next:** the caller-to-lane-actor relay:
+  a caller hands its request to the actor over a channel and gets the reply
+  back through a second oneshot, a cross-runtime hop each way.
 - **Send futures carried the dial path (2026-12-11, t_7cba4b23).** A future's
   size is its largest await point, so `PeerManager::send` (5032 B) and
   `ensure_peer` (3384 B) carried the peer dial and pool replacement inline,
