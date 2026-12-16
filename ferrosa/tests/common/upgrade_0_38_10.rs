@@ -16,6 +16,9 @@ use common::ports::PortAllocator;
 const OLD_BIN_ENV: &str = "FERROSA_TEST_UPGRADE_FROM_BIN";
 /// What `ferrosa --version` prints for the binary 0.8.5 ships.
 const OLD_VERSION: &str = "0.38.10-nightly";
+/// Overrides [`OLD_VERSION`] so the same tests run against any build an earlier
+/// installer shipped. The check stays: a run must name the version it means.
+const OLD_VERSION_ENV: &str = "FERROSA_TEST_UPGRADE_FROM_VERSION";
 
 /// Throwaway credentials for a throwaway data dir; seeded on first start.
 const ADMIN: &str = "ferrosa_admin";
@@ -44,12 +47,14 @@ fn old_bin() -> PathBuf {
         .output()
         .unwrap_or_else(|e| panic!("{OLD_BIN_ENV}={}: cannot run it: {e}", path.display()));
     let version = String::from_utf8_lossy(&out.stdout);
+    let want = std::env::var(OLD_VERSION_ENV).unwrap_or_else(|_| OLD_VERSION.to_string());
     assert!(
-        version.contains(OLD_VERSION),
-        "{OLD_BIN_ENV}={} reports {version:?}; this test needs ferrosa {OLD_VERSION} \
-         (v2026.12.04.0602), the build 0.8.5 ships",
+        !want.trim().is_empty() && version.contains(want.trim()),
+        "{OLD_BIN_ENV}={} reports {version:?}; this run needs ferrosa {want:?} (default \
+         {OLD_VERSION}, v2026.12.04.0602, the build 0.8.5 ships; set {OLD_VERSION_ENV} for another)",
         path.display()
     );
+    eprintln!("upgrading from {}", version.trim());
     path
 }
 
@@ -572,6 +577,45 @@ fn schema(rf: usize) -> Vec<String> {
         format!("CREATE ROLE IF NOT EXISTS {READER} WITH PASSWORD = '{READER_PASSWORD}' AND LOGIN = true"),
         format!("GRANT SELECT ON KEYSPACE upg TO {READER}"),
     ]
+}
+
+/// Wait until every replica serves every `upg` table to `node`, on the OLD build.
+///
+/// A shipped build acknowledges a DDL before each replica can serve the table,
+/// so the first write after the schema can time out ("received=0, required=2").
+/// That is the old build's defect and this test only needs its data in place.
+/// Never call it on this build: there the same refusal must fail the test.
+fn wait_old_cluster_serves_schema(node: &Node) {
+    assert_ne!(node.running, "this build", "only an old build gets this wait");
+    let probes = [
+        "INSERT INTO upg.kv (k, v) VALUES (0, 'v0')",
+        "SELECT k FROM upg.kv",
+        "SELECT k FROM upg.coll",
+        "SELECT p FROM upg.ts",
+        "SELECT k FROM upg.vec",
+        "SELECT k FROM upg.cnt",
+        "SELECT p FROM upg.stat",
+        "SELECT p FROM upg.ord",
+        "SELECT depth FROM upg.mem_like",
+    ];
+    let deadline = Instant::now() + RECONNECT_BUDGET;
+    for q in probes {
+        let mut refusals = 0u32;
+        while let Err(e) = cql_query(&mut node.cql(), q, CL_ALL) {
+            assert!(
+                Instant::now() < deadline,
+                "node {} ({}) never served `{q}` from every replica: {e}\n{}",
+                node.index,
+                node.running,
+                tail(&node.log(), 40)
+            );
+            refusals += 1;
+            if refusals == 1 {
+                eprintln!("setup: node {} ({}) `{q}`: {e}", node.index, node.running);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
 }
 
 fn timeuuid(i: i32) -> String {

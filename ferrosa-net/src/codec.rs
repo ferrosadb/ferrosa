@@ -102,6 +102,12 @@ pub enum MsgType {
     RaftRepairSnapshotRequest = 0x17,
     /// Reply to [`MsgType::RaftRepairSnapshotRequest`].
     RaftRepairSnapshotResponse = 0x18,
+    /// Asks a member whether it recorded a DROP of the named schema objects.
+    /// Sent ONLY to a peer that advertised
+    /// [`crate::handshake::CAP_SCHEMA_DROP_RECORD`].
+    SchemaDropRecordRequest = 0x19,
+    /// Reply to [`MsgType::SchemaDropRecordRequest`].
+    SchemaDropRecordResponse = 0x1A,
     // Data
     MutationGroup = 0x84,
     MutationForward = 0x20,
@@ -316,6 +322,8 @@ impl TryFrom<u8> for MsgType {
             0x14 => Ok(Self::RaftInstallSnapshot),
             0x17 => Ok(Self::RaftRepairSnapshotRequest),
             0x18 => Ok(Self::RaftRepairSnapshotResponse),
+            0x19 => Ok(Self::SchemaDropRecordRequest),
+            0x1A => Ok(Self::SchemaDropRecordResponse),
             0x84 => Ok(Self::MutationGroup),
             0x20 => Ok(Self::MutationForward),
             0x21 => Ok(Self::MutationAck),

@@ -2801,7 +2801,9 @@ fn message_family_for_kind(kind: u16) -> MessageFamily {
             | MsgType::RaftPreVoteResponse
             | MsgType::RaftInstallSnapshot
             | MsgType::RaftRepairSnapshotRequest
-            | MsgType::RaftRepairSnapshotResponse,
+            | MsgType::RaftRepairSnapshotResponse
+            | MsgType::SchemaDropRecordRequest
+            | MsgType::SchemaDropRecordResponse,
         ) => MessageFamily::Raft,
         Ok(
             MsgType::MutationForward

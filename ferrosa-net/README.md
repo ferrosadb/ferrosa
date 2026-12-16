@@ -120,6 +120,10 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
   opaque ferrosa-cluster bodies with which a quarantined Raft node pulls a
   committed snapshot covering its repair target (t_6f2ba27a). They travel on the
   snapshot (Bulk) lane;
+  `CAP_SCHEMA_DROP_RECORD` (1<<17) — the peer serves `SchemaDropRecordRequest`
+  (`0x19`) / `SchemaDropRecordResponse` (`0x1A`): whether it recorded a DROP of
+  given types, indexes or functions. A peer without the bit is never asked and
+  counts as unable to say, never as "no" (ferrosa-cluster CL-107);
   `CAP_RESULT_CURSOR_PAGE`
   `CAP_PAIR_DISSOLVE` gates `PairDissolve` / `PairDissolveAck` (0x4A/0x4B),
   phase 1 of the operator downgrade from cluster to pair (t_47bbeb66).

@@ -6,6 +6,7 @@
 //! `Uuid` node identifiers to openraft's `u64` `NodeId` space.
 
 pub mod consensus_metrics;
+pub mod drop_record;
 pub mod election_guard;
 pub(crate) mod entry_frame;
 pub mod group_id;
@@ -17,6 +18,7 @@ pub mod multi_dc_apply;
 pub mod network;
 pub(crate) mod physical_apply;
 pub mod quarantine;
+pub mod replicated_schema;
 pub mod replication_health;
 pub mod snapshot_pusher;
 pub mod snapshot_transport;
