@@ -769,6 +769,13 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "post_quorum_drain_limit",
         TunableKind::Positive,
     ),
+    // Slow dependency-registration reporting bound, in edges examined (t_41fc23b5).
+    (
+        ferrosa_cluster::accord::dep_wait::WAIT_SEARCH_WARN_EDGES_ENV,
+        "accord",
+        "wait_search_warn_edges",
+        TunableKind::Positive,
+    ),
 ];
 
 /// How a bridged TOML value is read.
@@ -864,6 +871,7 @@ fn validate_performance_tunables() -> Result<(), String> {
     ferrosa_storage::validate_tunable_env()?;
     ferrosa_net::tunables::validate_env()?;
     ferrosa_cluster::coordinator::validate_tunable_env()?;
+    ferrosa_cluster::accord::dep_wait::validate_tunable_env()?;
     #[cfg(not(target_env = "msvc"))]
     jemalloc_tuning::validate_env()?;
     ferrosa_cql::tunables::validate_env()
@@ -6125,7 +6133,24 @@ mod tests {
             "FERROSA_POST_QUORUM_DRAIN_LIMIT",
             "8192",
         ),
+        (
+            "accord",
+            "wait_search_warn_edges",
+            "250000",
+            "FERROSA_ACCORD_WAIT_SEARCH_WARN_EDGES",
+            "250000",
+        ),
     ];
+
+    #[test]
+    fn the_wait_search_warn_bound_refuses_zero_and_garbage() {
+        for bad in ["0", "-1", "1.5", "\"lots\""] {
+            let cfg: toml::Value =
+                toml::from_str(&format!("[accord]\nwait_search_warn_edges = {bad}\n")).unwrap();
+            let err = storage_tunables_from_toml(&cfg).unwrap_err();
+            assert!(err.contains("wait_search_warn_edges"), "{bad}: {err}");
+        }
+    }
 
     #[test]
     fn a_decay_tunable_takes_minus_one_or_more_whole_milliseconds() {

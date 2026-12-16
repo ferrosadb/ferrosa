@@ -286,6 +286,13 @@ reference/decision specs, and the dependency/usage review. Ordered by value.
   bytes must outlive the call — materializes them.
   (`staged_writeset_apply_hands_the_applier_the_spill_mapping_not_a_copy`, whose
   negative control drives the owned path through the same probe.)
+- **The Accord dependency-cycle search is one bidirectional search per
+  registration, not a full re-walk per dependency (CL-103, t_41fc23b5).** Measured
+  by counter: the per-dependency DFS's work per edge doubled with every doubling of
+  a dense parked backlog (median ratio 2.02); the single search holds it flat.
+  Open: the search still runs under the graph lock and is bounded by the smaller
+  reachable side, which only the parked backlog (time-bounded, not count-bounded)
+  limits; the parked backlog's resident deps are tracked separately.
 - **Every apply-path idempotency structure is now bounded by the replay window
   (CL-61).** `EngineStorageApplier::applied` (an owned partition key per applied
   mutation), `NoopStorageApplier`'s `applied` + `payloads` logs, and the dep-wait

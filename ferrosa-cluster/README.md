@@ -1394,7 +1394,18 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   ordering unions dependencies across ALL keys: PreAccept fans `AccordPreAcceptV2`
   (every key) so each replica registers the txn under all its keys and returns the
   dep union, serializing transactions that overlap on a non-first key (t_276e12).
-- `dep_wait.rs` — waits-for graph with deterministic cycle-breaking.
+- `dep_wait.rs` — waits-for graph, kept acyclic. `register_waits` adds all of a
+  waiter's edges and searches for a cycle ONCE (`find_cycle_through`): only a path
+  from a newly added dependency back to the waiter can close one, so the search is
+  iterative and bidirectional (forward along `waiting_on` from the new deps,
+  backward along `waited_by` from the waiter, cheaper side first, stopping when
+  either side is exhausted) and costs about one unit per dependency on an in-order
+  backlog. A refusal rolls back exactly the edges that call added. The per-
+  dependency full re-walk it replaced pinned a node's apply thread (CL-103,
+  t_41fc23b5). `cycle_search_work()` is the cumulative cost counter, and a
+  registration over `FERROSA_ACCORD_WAIT_SEARCH_WARN_EDGES` (`[accord]
+  wait_search_warn_edges`, default 100000) is edge-reported (one WARN per episode,
+  one INFO on recovery).
 - `cross_shard.rs` / `cross_dc_adapter.rs` — multi-shard atomicity, cross-DC glue.
 - `electorate.rs` / `epoch.rs` — JoinElectorate membership gates, epoch tracking.
 - `durability.rs`, `leaseholder.rs`, `linearizable_read.rs`, `two_phase_ddl.rs`.
