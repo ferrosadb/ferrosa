@@ -1010,7 +1010,12 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   waits for it inside `SWITCHOVER_TIMEOUT` rather than reading the refusal as
   "unconfirmed"; a lane that never comes up still refuses the handoff
   (`push_admits_only_on_the_pushed_version`,
-  `push_refuses_when_every_attempt_is_a_reconnecting_lane`).
+  `push_refuses_when_every_attempt_is_a_reconnecting_lane`). A peer that
+  answers `NotReady` (no handler registered yet) is resent the same way, within
+  the same budget. Every path into the cluster shape, including a quorum rejoin
+  through `transition_to_cluster`, registers the cluster-shape receiver
+  (`PairSchemaSyncHandler::for_cluster`), so the leader's snapshot push to a
+  rejoining member is applied rather than dropped (CL-106).
   `ModeController::choose_pair_role` gives `Primary` to the **lowest** host_id
   (`local_host_id <= peer_host_id`). A node with no `FERROSA_HOST_ID` generates
   a random UUID on first boot, so any deployment that needs a predictable

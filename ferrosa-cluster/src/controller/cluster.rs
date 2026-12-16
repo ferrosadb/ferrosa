@@ -1322,6 +1322,24 @@ impl ModeController {
             );
             return;
         }
+        // Every path into the cluster shape must be able to RECEIVE the
+        // leader's schema snapshot (`spawn_schema_snapshot_push`). This used to
+        // be registered only on the formation-timeout branch, so a returning
+        // member that rejoined on quorum (`RejoinClusterWithRaftInit`), or a
+        // node that formed normally, dropped every push with
+        // `no handler registered msg_type=PairSchemaSync` (t_107a4431).
+        // Registered before any Raft work, so it exists by the time a leader
+        // can know about this node.
+        self.registry.register(
+            MsgType::PairSchemaSync,
+            Arc::new(PairSchemaSyncHandler::for_cluster(
+                self.schema.clone(),
+                self.storage.clone(),
+                // In the cluster shape this node only ever RECEIVES the
+                // leader's schema here, so it is a receiver.
+                Arc::new(ArcSwap::from_pointee(crate::pair::PairRole::Secondary)),
+            )),
+        );
         // `peers` are internode addresses as tracked in `connected_peers`: the
         // address dialled for an outbound peer, the resolved advertised
         // address for an inbound one. They used to be rewritten to each

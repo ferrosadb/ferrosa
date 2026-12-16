@@ -184,7 +184,9 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
   dynamic registration after start. Graceful drain via `CancellationToken` with a
   bounded wait. Every request is answered: a handler panic (caught at the
   dispatch boundary with `catch_unwind`), a response that fails to encode or
-  exceeds the frame limit, and a request body that fails to decode each get an
+  exceeds the frame limit, a request body that fails to decode, and a request
+  for a type with no registered handler yet (`NotReady`, so the requester can
+  retry; NET-25) each get an
   **error-reply frame** (`FLAG_RPC_ERROR`, body `rpc::error_reply::RpcErrorReply`)
   on the request's `stream_id`, which the client surfaces as
   `NetError::RemoteHandlerFailed { msg_type, kind, detail }` and which releases

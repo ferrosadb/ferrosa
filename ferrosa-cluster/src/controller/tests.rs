@@ -1870,6 +1870,68 @@ async fn former_cluster_member_registers_schema_sync_handler() {
     controller.shutdown().await;
 }
 
+/// t_107a4431 (live, 2026-12-15): a returning member that reaches quorum
+/// rejoins through `RejoinClusterWithRaftInit` -> `transition_to_cluster`, not
+/// through the formation-timeout branch, so it never registered the schema
+/// sync handler. The leader's push to it (`spawn_schema_snapshot_push`) was
+/// dropped with `WARN no handler registered msg_type=PairSchemaSync` on the
+/// receiver and `schema catch-up to peer NOT confirmed ... Bulk lane timeout`
+/// on the leader, three times per restart, and nothing retried it.
+///
+/// Invariant: every path into the cluster shape can RECEIVE a schema snapshot.
+/// The registration is synchronous, so it is asserted the moment the
+/// transition returns, with formation never started (no timeout can supply it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quorum_rejoin_registers_schema_sync_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = test_storage(dir.path());
+    let schema = test_schema();
+    let config = Arc::new(ClusterConfig {
+        raft_data_dir: Some(dir.path().join("raft")),
+        raft_heartbeat_ms: 50,
+        raft_election_timeout_min_ms: 100,
+        raft_election_timeout_max_ms: 200,
+        ..ClusterConfig::default()
+    });
+    let raft_dir =
+        crate::controller::cluster::configured_raft_dir(&config).expect("a configured raft dir");
+    std::fs::create_dir_all(&raft_dir).unwrap();
+    DeploymentMode::record_cluster_membership(&raft_dir).unwrap();
+
+    let net_config = Arc::new(NetConfig::default());
+    let registry = Arc::new(HandlerRegistry::new());
+    let host_id = Uuid::from_u128(u128::MAX - 1);
+    let (controller, _handles) = ModeController::new(
+        config,
+        net_config.clone(),
+        host_id,
+        storage,
+        schema,
+        registry,
+    );
+    let pm = Arc::new(PeerManager::with_weak_listener(
+        net_config,
+        host_id,
+        controller.as_peer_listener(),
+    ));
+    controller.set_peer_manager(pm);
+    assert_eq!(controller.mode(), DeploymentMode::DegradedCluster);
+    assert!(
+        !controller.registry.has_handler(MsgType::PairSchemaSync),
+        "precondition: nothing has registered the handler yet"
+    );
+
+    let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    controller.transition_to_cluster(vec![(Uuid::from_u128(1), peer), (Uuid::from_u128(2), peer)]);
+
+    assert!(
+        controller.registry.has_handler(MsgType::PairSchemaSync),
+        "a returning member that rejoins on quorum must be able to receive the \
+         leader's schema snapshot; without the handler the push is dropped"
+    );
+    controller.shutdown().await;
+}
+
 #[test]
 fn deterministic_token_generation_is_stable() {
     let node_id = 42u64;
