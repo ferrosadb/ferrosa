@@ -789,6 +789,7 @@ mod tests {
                     alias: None,
                 }],
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             };
             let result = execute_wco_join(
@@ -831,6 +832,7 @@ mod tests {
             distinct: false,
             items: vec![crate::parser::ReturnItem { expr, alias: None }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
         let bad_in = crate::parser::Expr::In {

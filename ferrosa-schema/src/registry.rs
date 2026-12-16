@@ -38,6 +38,20 @@ use crate::startup::DeploymentMode;
 use crate::virtual_registry::VirtualTableRegistry;
 use ferrosa_common::deployment_mode::DeploymentMode as NodeMode;
 
+/// Committed built-in vector registration for this standalone database.
+/// Only this one extension is supported, so its catalog has one reserved OID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VectorRegistration {
+    /// Stable pg_extension OID.
+    pub oid: u32,
+    /// Role that authorized installation.
+    pub owner: String,
+    /// Public namespace OID.
+    pub namespace_oid: u32,
+    /// Ferrosa compatibility version.
+    pub version: String,
+}
+
 /// An immutable point-in-time snapshot of all schema state.
 ///
 /// Contains keyspaces, tables, roles, and grants. Each mutation
@@ -67,6 +81,9 @@ pub struct SchemaSnapshot {
     /// All user-defined aggregates, keyed by (keyspace, name, arg_types).
     #[serde(default, with = "crate::serde_helpers::hash_map_as_vec")]
     pub aggregates: HashMap<(String, String, Vec<CqlType>), UserAggregateMetadata>,
+    /// The PostgreSQL listener's built-in extension registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_extension: Option<VectorRegistration>,
 }
 
 impl SchemaSnapshot {
@@ -82,6 +99,7 @@ impl SchemaSnapshot {
             types: HashMap::new(),
             functions: HashMap::new(),
             aggregates: HashMap::new(),
+            vector_extension: None,
         }
     }
 }
@@ -1291,6 +1309,33 @@ impl Schema {
     }
 
     // ---- Keyspace CRUD ----
+
+    /// Publish once under the same lock as local schema changes. The caller
+    /// durably appends the standalone DDL record before publication, or checks
+    /// equality with an existing durable record when recovering.
+    pub fn register_vector_extension(
+        &self,
+        entry: VectorRegistration,
+        persist: impl FnOnce(&VectorRegistration) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let _lifecycle = self.lifecycle_write();
+        let _guard = self.write_lock.lock().unwrap();
+        let current = self.snapshot();
+        if self.deployment_mode() != NodeMode::Standalone
+            || !current.keyspaces.contains_key("public")
+        {
+            return Err("vector registration requires a standalone public schema".into());
+        }
+        if current.vector_extension.is_some() {
+            return Ok(false);
+        }
+        persist(&entry)?;
+        let mut snap = (*current).clone();
+        snap.vector_extension = Some(entry);
+        snap.version = Uuid::new_v4();
+        self.inner.store(Arc::new(snap));
+        Ok(true)
+    }
 
     /// Create a new keyspace.
     ///
@@ -3868,6 +3913,7 @@ mod tests {
     fn apply_snapshot_creates_keyspaces_and_tables() {
         let schema = test_schema();
         let mut snapshot = SchemaSnapshot {
+            vector_extension: None,
             version: Uuid::new_v4(),
             keyspaces: HashMap::new(),
             tables: HashMap::new(),
@@ -3965,6 +4011,7 @@ mod tests {
     fn apply_snapshot_is_idempotent() {
         let schema = test_schema();
         let mut snapshot = SchemaSnapshot {
+            vector_extension: None,
             version: Uuid::new_v4(),
             keyspaces: HashMap::new(),
             tables: HashMap::new(),
@@ -4068,6 +4115,7 @@ mod tests {
     fn apply_snapshot_skips_system_keyspaces() {
         let schema = test_schema();
         let mut snapshot = SchemaSnapshot {
+            vector_extension: None,
             version: Uuid::new_v4(),
             keyspaces: HashMap::new(),
             tables: HashMap::new(),
@@ -4110,6 +4158,7 @@ mod tests {
 
         let schema = test_schema();
         let mut snapshot = SchemaSnapshot {
+            vector_extension: None,
             version: Uuid::new_v4(),
             keyspaces: HashMap::new(),
             tables: HashMap::new(),
@@ -4177,6 +4226,7 @@ mod tests {
             "name_phonetic_idx".to_string(),
         );
         let mut snapshot = SchemaSnapshot {
+            vector_extension: None,
             version: Uuid::new_v4(),
             keyspaces: HashMap::new(),
             tables: HashMap::new(),

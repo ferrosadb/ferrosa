@@ -1971,6 +1971,10 @@ impl CommitLog {
         self.strict_archive.store(true, Ordering::Release);
     }
 
+    pub(crate) fn strict_archive_enabled(&self) -> bool {
+        self.strict_archive.load(Ordering::Acquire)
+    }
+
     pub(crate) fn archive_tracking(&self) -> Arc<Mutex<HashSet<u64>>> {
         self.archived.clone()
     }

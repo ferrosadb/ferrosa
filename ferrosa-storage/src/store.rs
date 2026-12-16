@@ -1123,6 +1123,8 @@ impl StoreView {
 /// Vector index artifact/search method.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorIndexMethod {
+    /// Full-precision single-list Euclidean sidecar.
+    IvfFlat,
     /// Existing JSON-serialized HNSW sidecar path (`{gen}-VEC-{index}.db`).
     Hnsw,
     /// Quantized IVFFlat/C-SPANN artifact path (`{gen}-QVEC-{index}.qvec`).
@@ -1151,6 +1153,7 @@ pub struct VectorIndexConfig {
 /// production). `F::Reader` must be `ReadAt + Send + Sync + 'static`
 /// so the resulting `SSTableReader` can be held inside the shared view.
 pub struct TableStore<F: FlushTarget> {
+    pub(crate) range_deletions: Arc<crate::range_tombstone::Registry>,
     /// Current schema for this table. Wrapped in `ArcSwap` so `ALTER TABLE`
     /// can atomically swap in a new schema without blocking reads, writes,
     /// or in-flight flushes. Prior to this indirection, `ALTER TABLE ADD
@@ -1223,6 +1226,7 @@ pub struct TableStore<F: FlushTarget> {
     /// [`TableStore::ann_search_partitions`] enumerate those scoped sidecars and recover the
     /// actual partition keys without a full table scan.
     vector_index_scopes: ArcSwap<VectorIndexScopes>,
+    ivfflat_visits: std::sync::atomic::AtomicU64,
     /// SSTable generations the read path has quarantined because a read
     /// exhausted the view-retry bound against them (genuine corruption, not a
     /// transient compaction window). Subsequent reads SKIP these generations so
@@ -2594,6 +2598,7 @@ fn build_generation_vector_sidecars<F: FlushTarget>(
     schema: &TableSchema,
     gen: u64,
     cfg: &VectorIndexConfig,
+    method: VectorIndexMethod,
     mut on_scope: impl FnMut(&[u8]),
 ) -> Result<VectorSidecarManifest> {
     let mapping = ColumnOrdinalMapping::for_header(schema, reader.header());
@@ -2620,6 +2625,7 @@ fn build_generation_vector_sidecars<F: FlushTarget>(
             gen,
             &scoped_vector_sidecar_name(&cfg.index_name, scope),
             cfg,
+            method,
             entries,
         )?;
         manifest.add_scope(vectors, bytes as usize);
@@ -2642,6 +2648,7 @@ fn write_streamed_vector_sidecar<F: FlushTarget + ?Sized, V: AsRef<[f32]>>(
     gen: u64,
     name: &str,
     cfg: &VectorIndexConfig,
+    method: VectorIndexMethod,
     entries: impl IntoIterator<Item = (ferrosa_index::vector::RowPosition, V)>,
 ) -> Result<u64> {
     let mut entries = Some(entries);
@@ -2651,13 +2658,17 @@ fn write_streamed_vector_sidecar<F: FlushTarget + ?Sized, V: AsRef<[f32]>>(
                 "vector sidecar {name}'s writer was called twice"
             ))
         })?;
-        ferrosa_index::vector::hnsw::build_and_write(
-            cfg.m,
-            cfg.ef_construction,
-            cfg.metric,
-            entries,
-            out,
-        )
+        if method == VectorIndexMethod::IvfFlat {
+            ferrosa_index::vector::flat_list::build(entries, out).map(|_| ())
+        } else {
+            ferrosa_index::vector::hnsw::build_and_write(
+                cfg.m,
+                cfg.ef_construction,
+                cfg.metric,
+                entries,
+                out,
+            )
+        }
         .map_err(|e| {
             ferrosa_common::Error::InvalidData(format!(
                 "vector index {}: building generation {gen}'s sidecar {name}: {e}",
@@ -2880,6 +2891,7 @@ impl<R: ReadAt + Send + Sync + 'static> OwnedMerger<R> {
 /// during the scan, ahead of its position, may or may not be seen, paused or
 /// not; a key is never yielded twice, and keys come out in order.
 struct RangeScan<F: FlushTarget> {
+    range_deletions: Arc<crate::range_tombstone::Registry>,
     view: Arc<StoreView>,
     schema: Arc<TableSchema>,
     reader_pool: SharedReaderPool<F::Reader>,
@@ -3118,6 +3130,13 @@ where
             } else {
                 partition
             };
+            let mut partition = partition;
+            if !self.range_deletions.is_empty() {
+                self.range_deletions.apply_shared(
+                    &mut partition,
+                    &ferrosa_common::ClusteringComparator::for_schema(&self.schema),
+                );
+            }
             let partition = match &self.skip {
                 Some(skip) if skip.key == partition.key => match skip.remainder(
                     partition,
@@ -4343,6 +4362,7 @@ impl<F: FlushTarget> TableStore<F> {
             next_gen: std::sync::atomic::AtomicU64::new(1),
             retired: std::sync::atomic::AtomicBool::new(false),
             vector_index_scopes: ArcSwap::from_pointee(VectorIndexScopes::new()),
+            ivfflat_visits: Default::default(),
             quarantined_sstables: crate::lockfree::SharedSet::new("quarantined SSTables"),
             index_unavailable_sstables: crate::lockfree::SharedSet::new(
                 "index-unavailable SSTables",
@@ -4360,6 +4380,7 @@ impl<F: FlushTarget> TableStore<F> {
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
             point_read: PointReadStats::new(),
+            range_deletions: Arc::default(),
             table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
             sstable_warm_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
@@ -4645,6 +4666,7 @@ impl<F: FlushTarget> TableStore<F> {
             next_gen: std::sync::atomic::AtomicU64::new(1),
             retired: std::sync::atomic::AtomicBool::new(false),
             vector_index_scopes: ArcSwap::from_pointee(VectorIndexScopes::new()),
+            ivfflat_visits: Default::default(),
             quarantined_sstables: crate::lockfree::SharedSet::new("quarantined SSTables"),
             index_unavailable_sstables: crate::lockfree::SharedSet::new(
                 "index-unavailable SSTables",
@@ -4662,6 +4684,7 @@ impl<F: FlushTarget> TableStore<F> {
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
             point_read: PointReadStats::new(),
+            range_deletions: Arc::default(),
             table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
             sstable_warm_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
@@ -4744,6 +4767,7 @@ impl<F: FlushTarget> TableStore<F> {
             next_gen: std::sync::atomic::AtomicU64::new(1),
             retired: std::sync::atomic::AtomicBool::new(false),
             vector_index_scopes: ArcSwap::from_pointee(VectorIndexScopes::new()),
+            ivfflat_visits: Default::default(),
             quarantined_sstables: crate::lockfree::SharedSet::new("quarantined SSTables"),
             index_unavailable_sstables: crate::lockfree::SharedSet::new(
                 "index-unavailable SSTables",
@@ -4761,6 +4785,7 @@ impl<F: FlushTarget> TableStore<F> {
             )),
             sstable_read_errors: std::sync::atomic::AtomicU64::new(0),
             point_read: PointReadStats::new(),
+            range_deletions: Arc::default(),
             table_deletion_memo_enabled: std::sync::atomic::AtomicBool::new(true),
             sstable_warm_enabled: std::sync::atomic::AtomicBool::new(true),
             late_writes_after_seal: std::sync::atomic::AtomicU64::new(0),
@@ -5508,6 +5533,64 @@ impl<F: FlushTarget> TableStore<F> {
         start_clustering: Option<&[u8]>,
         retain_projection_metadata: bool,
     ) -> Result<(Option<Partition>, Option<CorruptSstableId>)> {
+        if !self.range_deletions.contains(key) {
+            return self.read_physical_with_view(
+                guard,
+                key,
+                row_limit,
+                start_clustering,
+                retain_projection_metadata,
+            );
+        }
+        let order = self.clustering_order();
+        let mut cursor = start_clustering.map(<[u8]>::to_vec);
+        let mut result: Option<Partition> = None;
+        loop {
+            let (part, corrupt) = self.read_physical_with_view(
+                guard,
+                key,
+                row_limit,
+                cursor.as_deref(),
+                retain_projection_metadata,
+            )?;
+            let Some(mut part) = part else {
+                return Ok((result, corrupt));
+            };
+            let physical = part.rows.len();
+            let next = part.rows.last().map(|r| r.clustering.clone());
+            self.range_deletions
+                .apply(&mut part, &order, retain_projection_metadata);
+            let output = if let Some(existing) = result.as_mut() {
+                existing.rows.extend(part.rows);
+                existing
+            } else {
+                result.insert(part)
+            };
+            if row_limit > 0 {
+                output.rows.truncate(row_limit);
+            }
+            if corrupt.is_some()
+                || row_limit == 0
+                || physical < row_limit
+                || output.rows.len() >= row_limit
+                || next == cursor
+            {
+                return Ok((result, corrupt));
+            }
+            cursor = next;
+        }
+    }
+
+    /// Read one bounded physical page before applying range markers. Only
+    /// deleted prefixes need further pages to fill a logical row limit.
+    fn read_physical_with_view(
+        &self,
+        guard: &StoreView,
+        key: &DecoratedKey,
+        row_limit: usize,
+        start_clustering: Option<&[u8]>,
+        retain_projection_metadata: bool,
+    ) -> Result<(Option<Partition>, Option<CorruptSstableId>)> {
         let started = Instant::now();
         let schema = self.schema.load();
         // Identity of a snapshotted SSTable that could not be consulted this
@@ -5977,6 +6060,10 @@ impl<F: FlushTarget> TableStore<F> {
         };
         corrupt = corrupt.or(probe_corrupt);
         merge::apply_table_deletion(&mut merged, delete_time);
+        if !self.range_deletions.is_empty() {
+            self.range_deletions
+                .apply(&mut merged, &self.clustering_order(), false);
+        }
         merged.rows.retain(|row| row.clustering == clustering);
         if merged.rows.is_empty() {
             Ok((None, corrupt))
@@ -7392,12 +7479,13 @@ impl<F: FlushTarget> TableStore<F> {
                 let all = || entries.iter().map(|(_, pos, vector)| (*pos, &**vector));
 
                 match target_catalog.vector_index_method(&cfg.index_name) {
-                    VectorIndexMethod::Hnsw => {
+                    VectorIndexMethod::Hnsw | VectorIndexMethod::IvfFlat => {
                         match write_streamed_vector_sidecar(
                             &*self.flush_target,
                             gen,
                             &cfg.index_name,
                             cfg,
+                            target_catalog.vector_index_method(&cfg.index_name),
                             all(),
                         ) {
                             Ok(_) => tracing::debug!(index_name = %cfg.index_name, gen,
@@ -7470,6 +7558,7 @@ impl<F: FlushTarget> TableStore<F> {
                         gen,
                         &scoped_index_name,
                         cfg,
+                        target_catalog.vector_index_method(&cfg.index_name),
                         scoped_entries,
                     ) {
                         Ok(bytes) => manifest.add_scope(vectors, bytes as usize),
@@ -8101,7 +8190,7 @@ impl<F: FlushTarget> TableStore<F> {
         end: Option<&DecoratedKey>,
         matches: &dyn Fn(&DecoratedKey) -> bool,
     ) -> Result<u64> {
-        self.count_range_matching_impl(start, end, matches, false)
+        self.count_range_matching_impl(start, end, matches, false, |_| Ok(()))
     }
 
     /// Exact single-row liveness count; TTL/deletion cases retain full cell LWW.
@@ -8111,7 +8200,7 @@ impl<F: FlushTarget> TableStore<F> {
         end: Option<&DecoratedKey>,
         matches: &dyn Fn(&DecoratedKey) -> bool,
     ) -> Result<u64> {
-        self.count_range_matching_impl(start, end, matches, true)
+        self.count_range_matching_impl(start, end, matches, true, |_| Ok(()))
     }
 
     fn count_range_matching_impl(
@@ -8120,6 +8209,7 @@ impl<F: FlushTarget> TableStore<F> {
         end: Option<&DecoratedKey>,
         matches: &dyn Fn(&DecoratedKey) -> bool,
         live_single_row: bool,
+        mut visit_live: impl FnMut(&DecoratedKey) -> Result<()>,
     ) -> Result<u64> {
         let view = self.view.load_full();
         let start_owned = start.cloned();
@@ -8196,6 +8286,11 @@ impl<F: FlushTarget> TableStore<F> {
             if crate::table_tombstone::is_table_tombstone_key(&p.key) {
                 continue;
             }
+            let mut p = p;
+            if !self.range_deletions.is_empty() {
+                self.range_deletions
+                    .apply_shared(&mut p, &self.clustering_order());
+            }
             let p = if !table_delete.is_live()
                 && table_delete.marked_for_delete_at > p.deletion.marked_for_delete_at
             {
@@ -8217,6 +8312,9 @@ impl<F: FlushTarget> TableStore<F> {
             } else {
                 p.rows.len()
             };
+            if rows > 0 {
+                visit_live(&p.key)?;
+            }
             total = total.saturating_add(rows as u64);
             if p.static_row.is_some() {
                 total = total.saturating_add(1);
@@ -8338,6 +8436,7 @@ impl<F: FlushTarget> TableStore<F> {
             Err(e) => return Box::pin(futures::stream::once(async move { Err(e) })),
         };
         let scan = RangeScan {
+            range_deletions: Arc::clone(&self.range_deletions),
             view: self.view.load_full(),
             schema: self.schema.load_full(),
             reader_pool: self.reader_pool.clone(),
@@ -8630,6 +8729,10 @@ impl<F: FlushTarget> TableStore<F> {
         }
         for p in &mut merged {
             merge::apply_table_deletion(p, table_delete);
+            if !self.range_deletions.is_empty() {
+                self.range_deletions
+                    .apply(p, &self.clustering_order(), false);
+            }
         }
         Ok(merged
             .into_iter()
@@ -8890,6 +8993,11 @@ impl<F: FlushTarget> TableStore<F> {
                 merge::apply_table_deletion(&mut merged, table_delete);
                 Arc::new(merged)
             };
+            let mut merged = merged;
+            if !self.range_deletions.is_empty() {
+                self.range_deletions
+                    .apply_shared(&mut merged, &self.clustering_order());
+            }
             out_bytes += Self::partition_heap_bytes(&merged);
             // The reserved table-tombstone partition is consumed (so the merge
             // advances past it) but never surfaced to the caller.
@@ -9570,7 +9678,11 @@ impl<F: FlushTarget> TableStore<F> {
     where
         Cb: FnMut(&Partition) -> Result<()>,
     {
-        self.walk_token_range_owned_once(start_token, end_token, delivered, |partition| {
+        self.walk_token_range_owned_once(start_token, end_token, delivered, |mut partition| {
+            if !self.range_deletions.is_empty() {
+                self.range_deletions
+                    .apply(&mut partition, &self.clustering_order(), false);
+            }
             cb(&partition)?;
             Ok(std::ops::ControlFlow::Continue(()))
         })
@@ -9813,6 +9925,16 @@ impl<F: FlushTarget> TableStore<F> {
                 return Ok(Continue(()));
             }
             merge::apply_table_deletion(&mut partition, table_delete);
+            if !self.range_deletions.is_empty() {
+                self.range_deletions
+                    .apply(&mut partition, &self.clustering_order(), false);
+            }
+            if partition.rows.is_empty()
+                && partition.static_row.is_none()
+                && self.range_deletions.contains(&partition.key)
+            {
+                return Ok(Continue(()));
+            }
             if row_limit > 0 {
                 partition.rows.truncate(row_limit);
             }
@@ -10314,10 +10436,17 @@ impl<F: FlushTarget> TableStore<F> {
         // Keys only, one per partition with a vector: the scope set this
         // feeds is held in memory for the whole index anyway.
         let mut scopes = std::collections::HashSet::new();
-        let manifest =
-            build_generation_vector_sidecars(&*self.flush_target, reader, schema, gen, cfg, |s| {
+        let manifest = build_generation_vector_sidecars(
+            &*self.flush_target,
+            reader,
+            schema,
+            gen,
+            cfg,
+            self.vector_index_method(&cfg.index_name),
+            |s| {
                 scopes.insert(s.to_vec());
-            })?;
+            },
+        )?;
         self.try_record_vector_scopes(&cfg.index_name, scopes.iter().map(Vec::as_slice))?;
         Ok(manifest)
     }
@@ -10659,8 +10788,17 @@ impl<F: FlushTarget> TableStore<F> {
                 .map_vector_sidecar(gen, name)
                 .map_err(|_| VectorInvalidReason::Corrupt)?
                 .ok_or(VectorInvalidReason::Missing)?;
-            let stats = ferrosa_index::vector::hnsw::inspect_bytes(&bytes)
-                .map_err(|_| VectorInvalidReason::Corrupt)?;
+            let stats = if self.vector_index_method(index_name) == VectorIndexMethod::IvfFlat {
+                ferrosa_index::vector::flat_list::inspect(&bytes).map(|(vectors, dim)| {
+                    ferrosa_index::vector::hnsw::HnswSidecarStats {
+                        vectors,
+                        dimension: Some(dim),
+                    }
+                })
+            } else {
+                ferrosa_index::vector::hnsw::inspect_bytes(&bytes)
+            }
+            .map_err(|_| VectorInvalidReason::Corrupt)?;
             if let (Some(declared), Some(found)) = (dimension, stats.dimension) {
                 if declared != found {
                     return Err(VectorInvalidReason::DimensionMismatch);
@@ -11575,7 +11713,7 @@ impl<F: FlushTarget> TableStore<F> {
         self.catalog().vector_index_method(index_name)
     }
 
-    fn add_vector_index_with_method(
+    pub(crate) fn add_vector_index_with_method(
         &self,
         config: VectorIndexConfig,
         method: VectorIndexMethod,
@@ -11659,15 +11797,19 @@ impl<F: FlushTarget> TableStore<F> {
         for (gen_str, _dir) in guard.sstable_ids.iter() {
             if let Ok(gen) = gen_str.parse::<u64>() {
                 match method {
-                    VectorIndexMethod::Hnsw => {
+                    VectorIndexMethod::Hnsw | VectorIndexMethod::IvfFlat => {
                         // Mapped and searched where it lies: a query reads the
                         // nodes it visits, never the whole sidecar.
                         if let Some(vec_bytes) =
                             self.flush_target.map_vector_sidecar(gen, index_name)?
                         {
-                            let results = ferrosa_index::vector::hnsw::search_from_bytes(
-                                &vec_bytes, query, k, ef_search,
-                            )
+                            let results = if method == VectorIndexMethod::IvfFlat {
+                                ferrosa_index::vector::flat_list::search(&vec_bytes, query, k)
+                            } else {
+                                ferrosa_index::vector::hnsw::search_from_bytes(
+                                    &vec_bytes, query, k, ef_search,
+                                )
+                            }
                             .map_err(|e| {
                                 ferrosa_common::Error::InvalidData(format!(
                                     "vector sidecar {index_name} of generation {gen} \
@@ -11827,24 +11969,100 @@ impl<F: FlushTarget> TableStore<F> {
             else {
                 continue;
             };
-            let results =
+            let results = if self.vector_index_method(index_name) == VectorIndexMethod::IvfFlat {
+                ferrosa_index::vector::flat_list::search(&bytes, q.query, q.k)
+            } else {
                 ferrosa_index::vector::hnsw::search_from_bytes(&bytes, q.query, q.k, q.ef_search)
-                    .map_err(|e| {
-                    self.invalidate_vector_generation(
-                        gen_str,
-                        index_name,
-                        VectorInvalidReason::Corrupt,
-                    );
-                    ferrosa_common::Error::InvalidData(format!(
-                        "scoped vector sidecar {scoped_index_name} of generation {gen} \
+            }
+            .map_err(|e| {
+                self.invalidate_vector_generation(
+                    gen_str,
+                    index_name,
+                    VectorInvalidReason::Corrupt,
+                );
+                ferrosa_common::Error::InvalidData(format!(
+                    "scoped vector sidecar {scoped_index_name} of generation {gen} \
                              cannot be searched: {e}"
-                    ))
-                })?;
+                ))
+            })?;
             for result in results {
                 found(gen, result);
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn ivfflat_list_visits(&self) -> u64 {
+        self.ivfflat_visits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    // An immutable generation has no cross-file winners. Visit only live keys
+    // through the metadata merger. Any uncovered key (including a NULL vector)
+    // requires ordinary SQL execution, as does a view change during the scan.
+    pub(crate) fn exact_ivfflat(
+        &self,
+        index: &str,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Option<Vec<Partition>>> {
+        let view = self.view.load_full();
+        let [(generation, _)] = view.sstable_ids.as_slice() else {
+            return Ok(None);
+        };
+        let Ok(generation) = generation.parse::<u64>() else {
+            return Ok(None);
+        };
+        if k == 0
+            || !view.flushing.is_empty()
+            || view.active.partition_count() != 0
+            || self.clustering_column_count() != 0
+            || self.vector_index_method(index) != VectorIndexMethod::IvfFlat
+        {
+            return Ok(None);
+        }
+        self.require_vector_generations_ready(index)?;
+        let mut best = std::collections::BinaryHeap::new();
+        let mut visits = 0u64;
+        let live = self.count_range_matching_impl(None, None, &|_| true, true, |key| {
+            let scope = key.key.as_bytes();
+            let name = scoped_vector_sidecar_name(index, scope);
+            let Some(bytes) = self.flush_target.map_vector_sidecar(generation, &name)? else {
+                return Ok(());
+            };
+            let Some(score) = ferrosa_index::vector::flat_list::single_squared(&bytes, query)
+                .map_err(|e| ferrosa_common::Error::InvalidData(format!("IVFFlat {name}: {e}")))?
+            else {
+                return Ok(());
+            };
+            visits += 1;
+            let bits = score.to_bits();
+            if best.len() < k {
+                best.push((bits, scope.to_vec()));
+            } else if let Some(mut worst) = best.peek_mut() {
+                if (bits, scope) < (worst.0, worst.1.as_slice()) {
+                    *worst = (bits, scope.to_vec());
+                }
+            }
+            Ok(())
+        })?;
+        if live != visits || visits == 0 {
+            return Ok(None);
+        }
+        let mut rows = Vec::with_capacity(best.len());
+        for (_, scope) in best.into_sorted_vec() {
+            let key = DecoratedKey::new(ferrosa_common::key::PartitionKey::new(scope));
+            let Some(partition) = self.read(&key)? else {
+                return Ok(None);
+            };
+            rows.push(partition);
+        }
+        if !Arc::ptr_eq(&view, &self.view.load_full()) || view.active.partition_count() != 0 {
+            return Ok(None);
+        }
+        self.ivfflat_visits
+            .fetch_add(visits, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(rows))
     }
 
     /// Consult the vector index for the `k` nearest rows and return their
@@ -12243,6 +12461,7 @@ impl<F: FlushTarget> TableStore<F> {
         if let Err(e) = old_view.indexes.gate.seal_and_drain(MEMTABLE_SEAL_DEADLINE) {
             tracing::error!(%e, "truncate: writes still inside the discarded memtable");
         }
+        self.range_deletions.clear();
         Ok(FlushOutcome::NothingToFlush)
     }
 

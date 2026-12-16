@@ -171,6 +171,10 @@ fn bench_edge_table(name: &str, label: &str) -> TableMetadata {
             "dst".to_string(),
             column("dst", ColumnKind::Clustering, "bigint"),
         ),
+        (
+            "roles".into(),
+            column("roles", ColumnKind::Regular, "list<text>"),
+        ),
     ]);
     TableMetadata {
         keyspace: KEYSPACE.to_string(),
@@ -634,9 +638,10 @@ async fn match_then_create_writes_the_relationship() {
     node.declare_bench_schema();
     node.seed_chain(3).await;
     let mut client = node.client().await;
-    client
+    let records = client
         .ok("MATCH (a:BenchRow {pk: 1}), (b:BenchRow {pk: 3}) CREATE (a)-[:BUCKET_PEER]->(b)")
         .await;
+    assert!(records.is_empty(), "CREATE without RETURN sent {records:?}");
     let out = client
         .ok("MATCH (a:BenchRow {pk: 1})-[:BUCKET_PEER]->(m) RETURN m.pk AS pk")
         .await;
@@ -759,5 +764,39 @@ async fn returning_a_node_sends_a_bolt_node_with_labels() {
         }
         other => panic!("RETURN n must be a Bolt Node structure, got {other:?}"),
     }
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn match_then_create_preserves_ordered_text_list_properties() {
+    let node = Node::start().await;
+    node.declare_bench_schema();
+    node.seed_chain(3).await;
+    let mut client = node.client().await;
+    let records = client.ok("MATCH (a:BenchRow {pk: 1}), (b:BenchRow {pk: 3}) CREATE (a)-[:BUCKET_PEER {roles:['Z','A','Z']}]->(b)").await;
+    assert!(records.is_empty());
+    let rows = client
+        .ok("MATCH (:BenchRow {pk: 1})-[r:BUCKET_PEER]->(b) RETURN r.roles AS roles")
+        .await;
+    let roles = ["Z", "A", "Z"]
+        .into_iter()
+        .map(|s| PackValue::String(s.into()))
+        .collect();
+    assert_eq!(rows, vec![vec![PackValue::List(roles)]]);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn match_then_create_never_discards_undeclared_lists() {
+    let node = Node::start().await;
+    node.declare_bench_schema();
+    node.seed_chain(3).await;
+    let mut client = node.client().await;
+    let failure = client.run("MATCH (a:BenchRow {pk: 1}), (b:BenchRow {pk: 3}) CREATE (a)-[:BUCKET_PEER {missing:['Z']}]->(b)").await.expect_err("cannot store an undeclared list");
+    assert!(failure_message(&failure).contains("missing"));
+    let rows = client
+        .ok("MATCH (:BenchRow)-[r:BUCKET_PEER]->() RETURN count(r) AS c")
+        .await;
+    assert_eq!(ints(&rows), vec![0]);
     node.stop().await;
 }

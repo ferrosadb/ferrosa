@@ -48,6 +48,13 @@ pub(crate) const COMMENT_EXTENSION: &str = "pg.comment";
 /// as a message string; the caller maps it to `58000` (system error).
 #[async_trait]
 pub trait DdlExecutor: Send + Sync {
+    /// Register the built-in vector extension. False means already registered.
+    async fn register_vector(
+        &self,
+        _entry: ferrosa_schema::registry::VectorRegistration,
+    ) -> Result<bool, String> {
+        Err("extension registration requires standalone DDL".into())
+    }
     /// Create `table` through the deployment's schema-change path.
     async fn create_table(&self, table: TableMetadata) -> Result<(), String>;
     /// Drop `keyspace.table` through the same path. A missing table is the
@@ -61,10 +68,15 @@ pub trait DdlExecutor: Send + Sync {
         table: &str,
         updates: TableUpdates,
     ) -> Result<(), String>;
-    /// Create a secondary index over `columns` through the same path.
-    ///
-    /// Takes the pieces rather than an `IndexMetadata` so the front-end needs no dependency on
-    /// `ferrosa-index`; the construction lives beside `DdlOperation::CreateIndex`.
+    /// Install physical vector index metadata and confirm coverage on this table generation.
+    async fn create_vector_index(
+        &self,
+        _index: ferrosa_schema::IndexMetadata,
+        _table_id: uuid::Uuid,
+    ) -> Result<(), String> {
+        Err("vector indexes require a vector-capable DDL executor".into())
+    }
+    /// Create an ordinary secondary index over `columns`.
     async fn create_index(
         &self,
         keyspace: &str,
@@ -127,8 +139,35 @@ impl ClusterDdl {
 
 #[async_trait]
 impl DdlExecutor for ClusterDdl {
-    async fn create_table(&self, table: TableMetadata) -> Result<(), String> {
+    async fn register_vector(
+        &self,
+        entry: ferrosa_schema::registry::VectorRegistration,
+    ) -> Result<bool, String> {
         let path = settled(&self.path).await?;
+        let DdlPath::Direct { schema, engine } = path.as_ref() else {
+            return Err("extension registration requires standalone DDL".into());
+        };
+        crate::pg_extension::install(schema.clone(), engine.data_dir().to_path_buf(), entry).await
+    }
+    async fn create_table(&self, mut table: TableMetadata) -> Result<(), String> {
+        let path = settled(&self.path).await?;
+        for column in table.columns.keys() {
+            // Existing and replicated BIGSERIAL tables retain their D15 generator.
+            if matches!(path.as_ref(), DdlPath::Direct { .. })
+                && crate::pg_default::is_bigserial(&table, column)
+            {
+                table.extensions.insert(
+                    format!("pg.bigserial_sequence.{column}"),
+                    uuid::Uuid::new_v4().to_string(),
+                );
+            }
+            if let Some(id) = crate::serial_int4::sequence(&table, column)? {
+                let DdlPath::Direct { engine, .. } = path.as_ref() else {
+                    return Err("SERIAL requires standalone DDL".into());
+                };
+                crate::serial_int4::allocate(engine.data_dir().to_path_buf(), id, None).await?;
+            }
+        }
         path.execute(DdlOperation::CreateTable(Box::new(table)))
             .await
             .map_err(|e| e.to_string())
@@ -239,6 +278,86 @@ impl DdlExecutor for ClusterDdl {
                 "timed out after 30s waiting for index {keyspace}.{table}.{name}; \
                  backfill is still pending or deferred (schema was applied)"
             )
+        })?
+    }
+
+    async fn create_vector_index(
+        &self,
+        index: ferrosa_schema::IndexMetadata,
+        table_id: uuid::Uuid,
+    ) -> Result<(), String> {
+        let path = settled(&self.path).await?;
+        let DdlPath::Direct { schema, engine } = path.as_ref() else {
+            return Err("replicated vector index readiness is unavailable".into());
+        };
+        let key = (index.keyspace.clone(), index.table.clone());
+        let idx_key = (
+            index.keyspace.clone(),
+            index.table.clone(),
+            index.name.clone(),
+        );
+        let tid = ferrosa_storage::TableId::new(&index.keyspace, &index.table);
+        let current = || {
+            schema.snapshot().tables.get(&key).map(|m| m.id) == Some(table_id)
+                && Arc::ptr_eq(&path, &self.path.load_full())
+        };
+        if !current() {
+            return Err("vector index table generation or deployment changed".into());
+        }
+        if schema.snapshot().indexes.contains_key(&idx_key) {
+            return Err("vector index already exists".into());
+        }
+        path.execute(DdlOperation::CreateIndex(index.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                {
+                    let _lease = schema.lifecycle_read();
+                    if !current() {
+                        return Err("vector index table generation or deployment changed".into());
+                    }
+                    if !schema.snapshot().indexes.get(&idx_key).is_some_and(|i| {
+                        i.index_type == index.index_type
+                            && i.target_columns == index.target_columns
+                            && i.options == index.options
+                    }) {
+                        return Err("vector index schema registration missing or changed".into());
+                    }
+                    // Poll only this index's in-memory generation set. An empty set
+                    // also describes an absent index, so confirm registration and
+                    // verify the artifacts once before acknowledging the DDL.
+                    if engine
+                        .vector_generations_pending(&tid, &index.name)
+                        .map_err(|e| e.to_string())?
+                        .is_empty()
+                    {
+                        let checks = engine
+                            .check_vector_indexes(&tid, 0)
+                            .map_err(|e| e.to_string())?;
+                        let check = checks
+                            .iter()
+                            .find(|c| c.index_name == index.name)
+                            .ok_or_else(|| {
+                                "missing physical vector index registration".to_string()
+                            })?;
+                        if check.verify.pending != 0 {
+                            return Err(
+                                "vector index sidecars failed verification after backfill".into()
+                            );
+                        }
+                        return Ok(());
+                    }
+                    // Registration can lose admission to a concurrent index
+                    // build. Retry the pending work under the same engine cap.
+                    engine.start_vector_repairs(&tid);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            "vector index registered but backfill remains incomplete after 30s".to_string()
         })?
     }
 
@@ -859,6 +978,15 @@ pub(crate) async fn execute_create_table(
         Ok(table) => table,
         Err(refusal) => return vec![refusal],
     };
+    if stmt
+        .columns
+        .iter()
+        .any(|c| c.serial && c.ty == PgType::Integer)
+        && env.schema.deployment_mode()
+            != ferrosa_common::deployment_mode::DeploymentMode::Standalone
+    {
+        return refuse("0A000", "SERIAL requires a standalone deployment");
+    }
     table.extensions.extend(enum_columns);
     table.extensions.extend(
         stmt.columns
@@ -874,12 +1002,15 @@ pub(crate) async fn execute_create_table(
         let (key, value) = crate::pg_default::default_extension(&def.name, sql);
         table.extensions.insert(key, value);
     }
-    table.extensions.extend(
-        stmt.columns
-            .iter()
-            .filter(|def| def.serial)
-            .map(|def| crate::pg_default::serial_extension(&def.name)),
-    );
+    table
+        .extensions
+        .extend(stmt.columns.iter().filter(|def| def.serial).map(|def| {
+            if def.ty == PgType::Integer {
+                crate::serial_int4::extension(&def.name)
+            } else {
+                crate::pg_default::serial_extension(&def.name)
+            }
+        }));
     match inline_check_extensions(stmt) {
         Ok(checks) => {
             for (key, value) in checks {
@@ -1233,6 +1364,15 @@ fn schema_refusal(error: &ferrosa_schema::SchemaError) -> BackendMessage {
 /// The CQL type of a column definition: its scalar type, or for `T[]` a frozen list of it
 /// (frozen, so the array is one cell and an empty array stays distinct from NULL).
 pub(crate) fn cql_type_string(def: &ColumnDef) -> Result<String, BackendMessage> {
+    if let PgType::Vector(dim) = def.ty {
+        if def.array {
+            return Err(error_response(
+                "0A000",
+                "arrays of vectors are not supported",
+            ));
+        }
+        return Ok(format!("vector<float, {dim}>"));
+    }
     let base = scalar_cql_type_string(def)?;
     Ok(if def.array {
         format!("frozen<list<{base}>>")
@@ -1300,6 +1440,7 @@ fn pg_type_name(ty: PgType) -> &'static str {
         PgType::Integer => "int4",
         PgType::BigInt => "int8",
         PgType::Real => "float4",
+        PgType::Vector(_) => "vector",
         PgType::DoublePrecision => "float8",
         PgType::Numeric { .. } => "numeric",
         PgType::Boolean => "bool",

@@ -438,3 +438,47 @@ A no-LIMIT `fts_score()` query materializes the complete scored match set;
 key-only no-LIMIT queries keep the bounded streaming path. `fts_score()` is
 rejected without an `fts_match` predicate. The parser does not accept
 `SELECT *, fts_score(...)`; project columns explicitly.
+
+## Cell metadata and list paths
+
+The JSON DML and scalar projection modules share the existing value codecs.
+Partition counting and per-partition limits use the spill-backed cursor.
+Unsupported groupings and projection combinations fail explicitly.
+Early transaction rejection clears the request binding so a later statement
+cannot join the rejected transaction.
+
+### ANN and literal consistency
+
+ANN OF resolves its index from the query schema snapshot once. Both search
+and reranking use the chosen metric. Reranking borrows the existing vector
+bits as float slices. Unsupported metrics fail before schema publication.
+The parser and literal cache use the same numeric text conversion. The
+decimal bridge stores a signed arbitrary-precision mantissa and i32 scale.
+
+## CQL mutation and metadata support
+
+Standalone whole-row DELETE supports a complete partition key, optional
+clustering equality prefix and scalar bounds on the next clustering column.
+The timestamp suppresses older and equal writes even after restart. Column,
+transactional and conditional slices are refused. Archive and snapshot
+restrictions apply to the local range journal.
+
+Conditional UPDATE batches require distinct full row keys in one partition
+and one table. Integer arithmetic transactions validate all reads before
+committing the write set. A failed condition or stale read aborts the set.
+ScyllaDB Rust Driver 1.10 or newer receives native vector schema names during
+metadata discovery. Unknown clients and older versions retain blob metadata.
+
+## Native UDT fields
+
+CQL supports `UPDATE places SET address.zip = ? WHERE id = ?` on
+non-frozen UDT columns created or added with the field layout. A prepared
+marker takes the declared field type. Each assignment writes a timestamped
+cell with a two-byte position. Other fields need no read or rewrite. A null
+value deletes that field. Whole-value writes shadow older fields. Frozen
+values still require whole-value replacement. Duplicate fields and mixtures
+of a whole column and its fields are rejected before the write.
+
+UDTs are schema types. The WASM function runtime does not participate.
+Legacy whole-value columns without the field layout require migration
+before partial updates. No automatic migration runs at startup.

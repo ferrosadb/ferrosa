@@ -201,6 +201,7 @@ pub enum PhysicalPlan {
     },
     /// `MATCH ... CREATE (a)-[:R]->(b)`: one relationship per matched row.
     CreateRelationships {
+        return_clause: Option<ReturnClause>,
         /// One expand per comma-separated MATCH pattern; the executor combines
         /// their rows.
         parts: Vec<PhysicalPlan>,
@@ -228,6 +229,7 @@ pub enum PhysicalPlan {
     },
     /// Unset properties / drop labels on matched nodes/rels (Cypher `REMOVE`).
     RemoveProperties {
+        return_clause: Option<ReturnClause>,
         /// First: expand to find matching vertices.
         expand: Box<PhysicalPlan>,
         /// REMOVE targets, resolved to (var, kind). `Property` unsets a cell;
@@ -240,6 +242,7 @@ pub enum PhysicalPlan {
     },
     /// Delete matched nodes/rels.
     DeleteNodes {
+        return_clause: Option<ReturnClause>,
         /// First: expand to find matching vertices.
         expand: Box<PhysicalPlan>,
         /// Variables to delete.
@@ -291,7 +294,7 @@ pub enum PhysicalPlan {
         /// Ordered list of MERGE operations (nodes then relationships).
         merges: Vec<MergeOp>,
         /// Trailing SET assignments: `(var, property, value_expr)`.
-        set_clause: Vec<(String, String, Expr)>,
+        set_clause: Vec<crate::parser::Assignment>,
         /// Optional RETURN clause for projecting results.
         return_clause: Option<ReturnClause>,
     },
@@ -409,10 +412,17 @@ pub fn plan(logical: LogicalPlan) -> Result<PhysicalPlan> {
             return_clause,
         } => plan_create(patterns, &logical.bindings, return_clause.as_ref()),
         Statement::MatchCreate {
+            return_clause,
             pattern,
             where_clause,
             create,
-        } => plan_match_create(pattern, where_clause, create, &logical.bindings),
+        } => plan_match_create(
+            return_clause,
+            pattern,
+            where_clause,
+            create,
+            &logical.bindings,
+        ),
         Statement::Set {
             pattern,
             where_clause,
@@ -426,16 +436,31 @@ pub fn plan(logical: LogicalPlan) -> Result<PhysicalPlan> {
             return_clause.as_ref(),
         ),
         Statement::Remove {
+            return_clause,
             pattern,
             where_clause,
             items,
-        } => plan_remove(pattern, &logical.bindings, where_clause, items),
+        } => plan_remove(
+            return_clause,
+            pattern,
+            &logical.bindings,
+            where_clause,
+            items,
+        ),
         Statement::Delete {
+            return_clause,
             pattern,
             where_clause,
             detach,
             variables,
-        } => plan_delete(pattern, &logical.bindings, where_clause, variables, *detach),
+        } => plan_delete(
+            return_clause,
+            pattern,
+            &logical.bindings,
+            where_clause,
+            variables,
+            *detach,
+        ),
         Statement::Subscribe {
             inner,
             interval,
@@ -605,7 +630,11 @@ fn plan_match_with_optional(
 ) -> Result<PhysicalPlan> {
     let mut plan = plan_match(pattern, bindings, filters, return_clause)?;
     let optional_hops = plan_optional_hops(optional_pattern, bindings, optional_filters)?;
-    match &mut plan {
+    let input = match &mut plan {
+        PhysicalPlan::Aggregate { inner, .. } => inner.as_mut(),
+        other => other,
+    };
+    match input {
         PhysicalPlan::Expand {
             optional_hops: target,
             ..
@@ -825,14 +854,9 @@ fn plan_merge(
         ));
     }
 
-    let set_clause_tuples: Vec<(String, String, Expr)> = set_clause
-        .iter()
-        .map(|a| (a.var.clone(), a.property.clone(), a.value.clone()))
-        .collect();
-
     Ok(PhysicalPlan::MergeUpsert {
         merges,
-        set_clause: set_clause_tuples,
+        set_clause: set_clause.to_vec(),
         return_clause: return_clause.cloned(),
     })
 }
@@ -1144,6 +1168,7 @@ fn plan_set(
             })
             .collect(),
         order_by: vec![],
+        skip: 0,
         limit: None,
     };
 
@@ -1204,6 +1229,7 @@ fn remove_item_var(item: &RemoveItem) -> &str {
 /// Plan a REMOVE statement: build an Expand plan from the pattern, then wrap it
 /// with RemoveProperties containing the targets. Mirrors `plan_set`.
 fn plan_remove(
+    projection: &Option<ReturnClause>,
     patterns: &[Pattern],
     bindings: &std::collections::HashMap<String, ResolvedTable>,
     where_clause: &Option<Expr>,
@@ -1230,6 +1256,7 @@ fn plan_remove(
             })
             .collect(),
         order_by: vec![],
+        skip: 0,
         limit: None,
     };
 
@@ -1241,6 +1268,7 @@ fn plan_remove(
         .collect();
 
     Ok(PhysicalPlan::RemoveProperties {
+        return_clause: projection.clone(),
         expand: Box::new(expand),
         items: items.to_vec(),
         variable_tables,
@@ -1250,6 +1278,7 @@ fn plan_remove(
 /// Plan a DELETE statement: build an Expand plan from the pattern, then wrap
 /// it with DeleteNodes containing the variables to delete.
 fn plan_delete(
+    projection: &Option<ReturnClause>,
     patterns: &[Pattern],
     bindings: &std::collections::HashMap<String, ResolvedTable>,
     where_clause: &Option<Expr>,
@@ -1268,6 +1297,7 @@ fn plan_delete(
             })
             .collect(),
         order_by: vec![],
+        skip: 0,
         limit: None,
     };
 
@@ -1281,6 +1311,7 @@ fn plan_delete(
         .collect();
 
     Ok(PhysicalPlan::DeleteNodes {
+        return_clause: projection.clone(),
         expand: Box::new(expand),
         variables: variables.to_vec(),
         detach,
@@ -1450,6 +1481,7 @@ fn detect_cyclic_pattern(
 /// One relationship a `MATCH ... CREATE` writes for every matched row.
 #[derive(Debug, Clone)]
 pub struct RelCreate {
+    pub var: Option<String>,
     /// The MATCH variable bound to the source node.
     pub src_var: String,
     /// The MATCH variable bound to the target node.
@@ -1559,6 +1591,7 @@ fn plan_rel_create(
             ))
         })?;
     Ok(RelCreate {
+        var: var.clone(),
         src_var: matched_endpoint(src, matched_vars, bindings)?,
         dst_var: matched_endpoint(dst, matched_vars, bindings)?,
         edge,
@@ -1573,6 +1606,7 @@ fn plan_rel_create(
 /// Patterns may not share a variable: joining them on it is not implemented
 /// and fails loud.
 fn plan_match_create(
+    projection: &Option<ReturnClause>,
     patterns: &[Pattern],
     where_clause: &Option<Expr>,
     create: &[Pattern],
@@ -1599,6 +1633,7 @@ fn plan_match_create(
                 })
                 .collect(),
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
         parts.push(plan_match(
@@ -1619,6 +1654,7 @@ fn plan_match_create(
         .filter_map(|var| bindings.get(var).map(|table| (var.clone(), table.clone())))
         .collect();
     Ok(PhysicalPlan::CreateRelationships {
+        return_clause: projection.clone(),
         parts,
         filter: where_clause.clone(),
         rels,
@@ -1934,6 +1970,7 @@ fn plan_match(
             distinct: false,
             items: inner_items,
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
 
@@ -1997,6 +2034,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         }
     }
@@ -2149,6 +2187,7 @@ mod tests {
                 }],
                 where_clause: None,
                 assignments: vec![crate::parser::Assignment {
+                    on_create: None,
                     var: "n".into(),
                     property: "name".into(),
                     value: Expr::Literal(crate::parser::Literal::String("Bob".into())),
@@ -2188,6 +2227,7 @@ mod tests {
             bindings,
             arm_bindings: Vec::new(),
             statement: Statement::Delete {
+                return_clause: None,
                 pattern: vec![Pattern::Node {
                     var: Some("n".into()),
                     label: Some("Person".into()),
@@ -2203,6 +2243,7 @@ mod tests {
         let physical = plan(logical).unwrap();
         match physical {
             PhysicalPlan::DeleteNodes {
+                return_clause: _,
                 expand,
                 variables,
                 detach,
@@ -2236,6 +2277,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
 
@@ -2289,6 +2331,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
 
@@ -2624,6 +2667,7 @@ mod tests {
                 },
             ],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
 
@@ -2710,6 +2754,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
 
@@ -2781,6 +2826,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
         let where_clause = Some(Expr::Comparison {
@@ -2929,6 +2975,7 @@ mod tests {
                     ]),
                 ],
                 set_clause: vec![Assignment {
+                    on_create: None,
                     var: "r".into(),
                     property: "since".into(),
                     value: Expr::Literal(crate::parser::Literal::Integer(2026)),
@@ -2976,6 +3023,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
 

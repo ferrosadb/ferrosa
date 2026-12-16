@@ -166,7 +166,7 @@ pub(crate) fn parse_scalar_expression(sql: &str) -> Result<crate::ast::ScalarExp
 
 /// Parse a top-level statement off the Postgres wire: a table `SELECT`, a
 /// no-`FROM` expression `SELECT` (`SELECT 1`, `SELECT version()`), transaction
-/// control (`BEGIN`/`COMMIT`/`ROLLBACK`), or a session statement (`SET`/`RESET`).
+/// control (`BEGIN`/`COMMIT`/`ROLLBACK`), or a session statement (`SET`/`RESET`/`SHOW`).
 ///
 /// Transaction-control and session statements are recognized here so the
 /// front-end can give them real semantics — they are not silently accepted.
@@ -178,6 +178,7 @@ pub fn parse_statement(sql: &str) -> Result<Statement, ParseError> {
     }
     let mut p = Parser::new(toks);
     match p.peek() {
+        Some(Tok::LParen) => Ok(Statement::Select(Box::new(parse(trimmed)?))),
         Some(Tok::Select) => {
             if p.is_expr_select() {
                 // The scalar path first: it owns the session functions (`version()`,
@@ -209,6 +210,12 @@ pub fn parse_statement(sql: &str) -> Result<Statement, ParseError> {
             "COMMIT" | "END" => Ok(Statement::Commit),
             "ROLLBACK" | "ABORT" => Ok(Statement::Rollback),
             "SET" => p.parse_set(),
+            "SHOW" => {
+                p.next();
+                let name = p.ident()?;
+                p.expect_end()?;
+                Ok(Statement::Show { name })
+            }
             "RESET" => p.parse_reset(),
             "INSERT" => p.parse_insert(),
             "UPDATE" => p.parse_update_statement(Vec::new()),
@@ -245,7 +252,6 @@ pub(crate) enum Tok {
     Where,
     As,
     Group,
-    By,
     Having,
     Order,
     Asc,
@@ -274,12 +280,14 @@ pub(crate) enum Tok {
     RParen,
     /// The `||` string-concatenation operator (one token, not two pipes).
     Concat,
+    VectorDistance(char),
     /// `->`: jsonb member or element.
     Arrow,
     /// `->>`: jsonb member or element as text.
     ArrowText,
     /// `?`: jsonb top-level key exists.
     Question,
+    Contains,
     /// The `::` cast operator (one token, not two colons).
     Cast,
     Eq,
@@ -368,6 +376,12 @@ fn lex_mode(sql: &str, lenient: bool) -> Result<Vec<Tok>, ParseError> {
                 toks.push(Tok::Eq);
                 i += 1;
             }
+            '<' if matches!(chars.get(i + 1), Some('-' | '=' | '#'))
+                && chars.get(i + 2) == Some(&'>') =>
+            {
+                toks.push(Tok::VectorDistance(chars[i + 1]));
+                i += 3;
+            }
             '<' => {
                 if chars.get(i + 1) == Some(&'=') {
                     toks.push(Tok::Le);
@@ -446,9 +460,19 @@ fn lex_mode(sql: &str, lenient: bool) -> Result<Vec<Tok>, ParseError> {
                 }
                 // A single '.' makes this a float literal (e.g. `1.5`, `10.`,
                 // `-0.25`). Consume the dot and any trailing fractional digits.
-                let is_float = i < chars.len() && chars[i] == '.';
+                let mut is_float = i < chars.len() && chars[i] == '.';
                 if is_float {
                     i += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if matches!(chars.get(i), Some('e' | 'E')) {
+                    is_float = true;
+                    i += 1;
+                    if matches!(chars.get(i), Some('+' | '-')) {
+                        i += 1;
+                    }
                     while i < chars.len() && chars[i].is_ascii_digit() {
                         i += 1;
                     }
@@ -489,6 +513,10 @@ fn lex_mode(sql: &str, lenient: bool) -> Result<Vec<Tok>, ParseError> {
                 toks.push(Tok::Minus);
                 i += 1;
             }
+            '@' if chars.get(i + 1) == Some(&'>') => {
+                toks.push(Tok::Contains);
+                i += 2;
+            }
             '?' => {
                 toks.push(Tok::Question);
                 i += 1;
@@ -526,7 +554,6 @@ fn lex_mode(sql: &str, lenient: bool) -> Result<Vec<Tok>, ParseError> {
                     "WHERE" => Tok::Where,
                     "AS" => Tok::As,
                     "GROUP" => Tok::Group,
-                    "BY" => Tok::By,
                     "HAVING" => Tok::Having,
                     "ORDER" => Tok::Order,
                     "ASC" => Tok::Asc,
@@ -587,14 +614,15 @@ fn lex_quoted_ident(chars: &[char], start: usize) -> Result<(String, usize), Par
 /// query PostgreSQL answers exactly.
 ///
 /// The list covers two kinds of refusal, and both are correct:
-///   * INHERENTLY ACCUMULATING (`string_agg`, `array_agg`, `json_agg`, …):
+///   * INHERENTLY ACCUMULATING (`array_agg`, `json_agg`, …):
 ///     these collect every value into one result, so a constant-space
 ///     accumulator for them is impossible by definition.
-///   * NOT MAPPED YET (`stddev`, `variance`, `bool_and`, `percentile_*`, …):
+///   * NOT MAPPED YET (`stddev`, `variance`, `percentile_*`, …):
 ///     mappable in principle but not implemented; refusing is honest, whereas
 ///     a silently-wrong implementation is not.
 const UNSUPPORTED_AGGREGATES: &[&str] = &[
     // Inherently accumulating (unbounded result).
+    // These three have dedicated projection syntax. Other uses are refused.
     "STRING_AGG",
     "ARRAY_AGG",
     "JSON_AGG",
@@ -660,6 +688,7 @@ fn is_reserved_after_item(word: &str) -> bool {
             | "NATURAL"
             | "USING"
             | "FOR"
+            | "FILTER"
             | "UNION"
             | "EXCEPT"
             | "INTERSECT"
@@ -774,6 +803,107 @@ impl Parser {
     /// the `)` that closes it and possibly a `||`. The public [`parse`] adds the
     /// end-of-statement check for a top-level statement.
     pub(crate) fn parse_select_stmt(&mut self) -> Result<SelectStmt, ParseError> {
+        let depth = self.depth;
+        let mut query = self.parse_set_branch()?;
+        while self.peek_word("UNION") || self.peek_word("EXCEPT") {
+            self.deepen()?;
+            let union = self.peek_word("UNION");
+            self.next();
+            let op = if self.peek_word("ALL") {
+                self.next();
+                if !union {
+                    return Err(ParseError::Unsupported("EXCEPT ALL".into()));
+                }
+                crate::ast::SetOperation::UnionAll
+            } else {
+                self.eat(&Tok::Distinct);
+                if union {
+                    crate::ast::SetOperation::Union
+                } else {
+                    crate::ast::SetOperation::Except
+                }
+            };
+            let rhs = self.parse_set_branch()?;
+            query = self.combine_set(query, rhs, op)?;
+        }
+        self.depth = depth;
+        Ok(query)
+    }
+
+    fn parse_set_branch(&mut self) -> Result<SelectStmt, ParseError> {
+        let mut query = self.parse_set_operand()?;
+        while self.peek_word("INTERSECT") {
+            self.deepen()?;
+            self.next();
+            self.eat(&Tok::Distinct);
+            let rhs = self.parse_set_operand()?;
+            query = self.combine_set(query, rhs, crate::ast::SetOperation::Intersect)?;
+        }
+        Ok(query)
+    }
+
+    fn parse_set_operand(&mut self) -> Result<SelectStmt, ParseError> {
+        if matches!(self.peek(), Some(Tok::LParen)) {
+            self.parenthesised_select()
+        } else {
+            self.parse_select_core()
+        }
+    }
+
+    fn combine_set(
+        &self,
+        lhs: SelectStmt,
+        mut rhs: SelectStmt,
+        op: crate::ast::SetOperation,
+    ) -> Result<SelectStmt, ParseError> {
+        if lhs.lock.is_some()
+            || rhs.lock.is_some()
+            || !lhs.order_by.is_empty()
+            || lhs.limit.is_some()
+            || lhs.offset.is_some()
+            || lhs.limit_param.is_some()
+            || lhs.offset_param.is_some()
+        {
+            return Err(ParseError::Unsupported(
+                "set operand with locking or local ordering/limit".into(),
+            ));
+        }
+        let left = format!("\0left{}", self.pos);
+        let right = format!("\0right{}", self.pos);
+        Ok(SelectStmt {
+            order_by: std::mem::take(&mut rhs.order_by),
+            limit: rhs.limit.take(),
+            offset: rhs.offset.take(),
+            limit_param: rhs.limit_param.take(),
+            offset_param: rhs.offset_param.take(),
+            ctes: vec![
+                Cte {
+                    name: left.clone(),
+                    query: Box::new(lhs),
+                },
+                Cte {
+                    name: right.clone(),
+                    query: Box::new(rhs),
+                },
+            ],
+            projection: Projection::Star,
+            from: TableRef {
+                schema: None,
+                table: "\0set".into(),
+                alias: None,
+                rows: Some(Box::new(RowSource::Set { left, right, op })),
+            },
+            distinct: false,
+            join: None,
+            joins: vec![],
+            filter: None,
+            group_by: vec![],
+            having: None,
+            lock: None,
+        })
+    }
+
+    fn parse_select_core(&mut self) -> Result<SelectStmt, ParseError> {
         self.expect(&Tok::Select, "SELECT")?;
         let distinct = if matches!(self.peek(), Some(Tok::Distinct)) {
             self.next();
@@ -781,11 +911,57 @@ impl Parser {
         } else {
             false
         };
-        let projection = self.parse_projection()?;
-        // No FROM: the general planner evaluates the items over one empty row.
-        let (from, join, joins) = if matches!(self.peek(), Some(Tok::From)) {
+        let mut projection = self.parse_projection()?;
+        // A single global aggregate can filter its input stream directly.
+        let mut aggregate_filter = None;
+        if self.peek_word("FILTER") {
+            let Projection::Items(items) = &mut projection else {
+                return Err(ParseError::Unsupported("FILTER on star".into()));
+            };
+            let [SelectItem::Aggregate {
+                alias: alias @ None,
+                ..
+            }] = items.as_mut_slice()
+            else {
+                return Err(ParseError::Unsupported(
+                    "FILTER requires a sole aggregate".into(),
+                ));
+            };
             self.next();
-            let from = self.parse_from_item()?;
+            self.expect(&Tok::LParen, "(")?;
+            self.expect(&Tok::Where, "WHERE")?;
+            aggregate_filter = Some(self.parse_condition()?);
+            self.expect(&Tok::RParen, ")")?;
+            *alias = self.parse_optional_alias()?;
+        }
+        let mut ctes = Vec::new();
+        // No FROM: the general planner evaluates the items over one empty row.
+        let (mut from, join, joins) = if matches!(self.peek(), Some(Tok::From)) {
+            self.next();
+            let from = if matches!(self.peek(), Some(Tok::LParen))
+                && matches!(self.toks.get(self.pos + 1), Some(Tok::Select))
+            {
+                // Reuse the non-correlated CTE executor without shadowing a real table.
+                let query = Box::new(self.parenthesised_select()?);
+                let alias =
+                    self.parse_optional_alias()?
+                        .ok_or(ParseError::UnsupportedSelectExpr(
+                            "derived table without alias",
+                        ))?;
+                let table = format!("\0derived{}", self.pos);
+                ctes.push(Cte {
+                    name: table.clone(),
+                    query,
+                });
+                TableRef {
+                    schema: None,
+                    table,
+                    alias: Some(alias),
+                    rows: None,
+                }
+            } else {
+                self.parse_from_item()?
+            };
             let (join, joins) = self.parse_joins()?;
             (from, join, joins)
         } else {
@@ -799,7 +975,7 @@ impl Parser {
         };
         let group_by = if matches!(self.peek(), Some(Tok::Group)) {
             self.next();
-            self.expect(&Tok::By, "BY")?;
+            self.expect_word("BY")?;
             self.parse_column_list()?
         } else {
             Vec::new()
@@ -810,9 +986,45 @@ impl Parser {
         } else {
             None
         };
+        let filter = if let Some(predicate) = aggregate_filter {
+            if !group_by.is_empty() || having.is_some() {
+                return Err(ParseError::Unsupported("grouped FILTER".into()));
+            }
+            Some(match filter {
+                Some(f) => Expr::And(Box::new(f), Box::new(predicate)),
+                None => predicate,
+            })
+        } else {
+            filter
+        };
+        // A lone set-returning projection over the implicit singleton is a FROM source.
+        if from.is_no_relation() && filter.is_none() && group_by.is_empty() && having.is_none() {
+            if let Projection::Items(items) = &mut projection {
+                if let [SelectItem::Expr {
+                    expr: ScalarExpr::Func { name, args },
+                    alias,
+                }] = items.as_mut_slice()
+                {
+                    if name.eq_ignore_ascii_case("unnest") && args.len() == 1 {
+                        let column = alias.take().unwrap_or_else(|| "unnest".into());
+                        from = TableRef {
+                            schema: None,
+                            table: "unnest".into(),
+                            alias: None,
+                            rows: Some(Box::new(RowSource::Unnest {
+                                args: std::mem::take(args),
+                                ordinality: false,
+                                columns: vec![column],
+                            })),
+                        };
+                        projection = Projection::Star;
+                    }
+                }
+            }
+        }
         let order_by = if matches!(self.peek(), Some(Tok::Order)) {
             self.next();
-            self.expect(&Tok::By, "BY")?;
+            self.expect_word("BY")?;
             self.parse_order_by()?
         } else {
             Vec::new()
@@ -853,7 +1065,7 @@ impl Parser {
             }
         }
         Ok(SelectStmt {
-            ctes: Vec::new(),
+            ctes,
             distinct,
             projection,
             from,
@@ -1050,6 +1262,7 @@ impl Parser {
             }
             None => return Err(ParseError::UnexpectedEnd),
         };
+        self.expect_end()?;
         Ok(Statement::Set { name, value })
     }
 
@@ -1057,6 +1270,7 @@ impl Parser {
     fn parse_reset(&mut self) -> Result<Statement, ParseError> {
         self.next(); // RESET
         let name = self.ident()?;
+        self.expect_end()?;
         Ok(Statement::Reset { name })
     }
 
@@ -1168,7 +1382,7 @@ impl Parser {
         Ok(ScalarValue::Literal(self.parse_value()?))
     }
 
-    /// `INSERT INTO [schema.]table (col, ...) VALUES (val, ...) [, (val, ...)]*`.
+    /// `INSERT INTO [schema.]table [(col, ...)] VALUES (val, ...) [, (val, ...)]*`.
     /// Assumes `self.pos` is at the `INSERT` ident. Multi-row (one entry per
     /// parenthesised tuple) — pgbench and pg_dump both batch rows this way.
     /// Values are literals, `$N` parameters, or zero-arg value functions, one
@@ -1176,21 +1390,21 @@ impl Parser {
     fn parse_insert(&mut self) -> Result<Statement, ParseError> {
         self.next(); // INSERT
         self.expect_ident_kw("INTO")?;
-        let table = self.parse_table_ref()?;
+        let table = self.parse_table_ref_with_alias(true)?;
 
-        self.expect(&Tok::LParen, "(")?;
-        let mut columns = vec![self.ident()?];
-        while matches!(self.peek(), Some(Tok::Comma)) {
-            self.next();
-            columns.push(self.ident()?);
-        }
-        self.expect(&Tok::RParen, ")")?;
+        let columns = if matches!(self.peek(), Some(Tok::LParen)) {
+            self.parse_paren_ident_list()?
+        } else {
+            Vec::new()
+        };
 
         self.expect_ident_kw("VALUES")?;
-        let mut rows = vec![self.parse_values_row(&columns)?];
+        let first = self.parse_values_row((!columns.is_empty()).then_some(columns.len()))?;
+        let width = first.len();
+        let mut rows = vec![first];
         while matches!(self.peek(), Some(Tok::Comma)) {
             self.next();
-            rows.push(self.parse_values_row(&columns)?);
+            rows.push(self.parse_values_row(Some(width))?);
         }
 
         let on_conflict = self.parse_on_conflict()?;
@@ -1208,7 +1422,7 @@ impl Parser {
 
     /// One `(val, ...)` tuple of an INSERT `VALUES` list. Every row must supply
     /// exactly one value per named column; a short or long row fails loud.
-    fn parse_values_row(&mut self, columns: &[String]) -> Result<Vec<ScalarValue>, ParseError> {
+    fn parse_values_row(&mut self, width: Option<usize>) -> Result<Vec<ScalarValue>, ParseError> {
         self.expect(&Tok::LParen, "(")?;
         let mut values = vec![self.parse_values_item()?];
         while matches!(self.peek(), Some(Tok::Comma)) {
@@ -1216,10 +1430,10 @@ impl Parser {
             values.push(self.parse_values_item()?);
         }
         self.expect(&Tok::RParen, ")")?;
-        if values.len() != columns.len() {
+        if let Some(expected) = width.filter(|n| *n != values.len()) {
             return Err(ParseError::Unexpected {
                 expected: "matching column and value counts",
-                found: format!("{} columns, {} values", columns.len(), values.len()),
+                found: format!("{expected} columns, {} values", values.len()),
             });
         }
         Ok(values)
@@ -1505,7 +1719,7 @@ impl Parser {
         self.parse_general_select_item()
     }
 
-    fn parse_column_list(&mut self) -> Result<Vec<ColumnRef>, ParseError> {
+    pub(crate) fn parse_column_list(&mut self) -> Result<Vec<ColumnRef>, ParseError> {
         let mut cols = vec![self.parse_column_ref()?];
         while matches!(self.peek(), Some(Tok::Comma)) {
             self.next();
@@ -1514,7 +1728,7 @@ impl Parser {
         Ok(cols)
     }
 
-    fn parse_order_by(&mut self) -> Result<Vec<OrderItem>, ParseError> {
+    pub(crate) fn parse_order_by(&mut self) -> Result<Vec<OrderItem>, ParseError> {
         let mut items = vec![self.parse_order_item()?];
         while matches!(self.peek(), Some(Tok::Comma)) {
             self.next();
@@ -1536,6 +1750,18 @@ impl Parser {
         } else {
             self.parse_column_ref()?
         };
+        let distance = if matches!(self.peek(), Some(Tok::VectorDistance(_))) {
+            let expr = self.vector_distance(ScalarExpr::Column(column.clone()))?;
+            if !matches!(&expr, ScalarExpr::Func {args,..} if matches!(args.get(1),Some(ScalarExpr::Literal(Value::Text(_)))))
+            {
+                return Err(ParseError::BadToken(
+                    "ORDER BY vector distance requires a vector literal".into(),
+                ));
+            }
+            Some(expr)
+        } else {
+            None
+        };
         let dir = match self.peek() {
             Some(Tok::Asc) => {
                 self.next();
@@ -1547,7 +1773,23 @@ impl Parser {
             }
             _ => SortDir::Asc,
         };
-        Ok(OrderItem { column, dir })
+        let dir = if self.peek_word("NULLS") {
+            self.next();
+            let first = self.peek_word("FIRST");
+            self.expect_word(if first { "FIRST" } else { "LAST" })?;
+            match (dir, first) {
+                (SortDir::Asc, true) => SortDir::AscNullsFirst,
+                (SortDir::Desc, false) => SortDir::DescNullsLast,
+                _ => dir,
+            }
+        } else {
+            dir
+        };
+        Ok(OrderItem {
+            column,
+            dir,
+            distance,
+        })
     }
 
     fn parse_u64(&mut self) -> Result<u64, ParseError> {
@@ -1579,27 +1821,22 @@ impl Parser {
     }
 
     pub(crate) fn parse_table_ref(&mut self) -> Result<TableRef, ParseError> {
-        let first = self.ident()?;
-        let (schema, table) = if matches!(self.peek(), Some(Tok::Dot)) {
-            self.next();
-            (Some(first), self.ident()?)
-        } else {
-            (None, first)
-        };
-        let alias = if matches!(self.peek(), Some(Tok::As)) {
+        self.parse_table_ref_with_alias(false)
+    }
+
+    fn parse_table_ref_with_alias(&mut self, insert_target: bool) -> Result<TableRef, ParseError> {
+        let mut table = self.parse_qualified_table()?;
+        table.alias = if matches!(self.peek(), Some(Tok::As)) {
             self.next();
             Some(self.ident()?)
-        } else if matches!(self.peek(), Some(Tok::Ident(w)) if !is_reserved_after_item(w)) {
+        } else if matches!(self.peek(), Some(Tok::Ident(w)) if !(is_reserved_after_item(w)
+            || insert_target && w.eq_ignore_ascii_case("VALUES")))
+        {
             Some(self.ident()?)
         } else {
             None
         };
-        Ok(TableRef {
-            schema,
-            table,
-            alias,
-            rows: None,
-        })
+        Ok(table)
     }
 
     /// A FROM / JOIN / `UPDATE … FROM` item: a table, `(VALUES …) AS v(cols)`, or
@@ -1668,6 +1905,7 @@ impl Parser {
             match &source {
                 RowSource::GenerateSeries { .. } => "generate_series".to_string(),
                 RowSource::Unnest { .. } => "unnest".to_string(),
+                RowSource::Set { .. } => unreachable!(),
                 RowSource::Values { .. } => "values".to_string(),
             }
         } else {
@@ -1679,6 +1917,7 @@ impl Parser {
             Vec::new()
         };
         let source = match source {
+            RowSource::Set { .. } => unreachable!(),
             RowSource::Values { rows, .. } => RowSource::Values {
                 rows,
                 columns: names,
@@ -1751,12 +1990,19 @@ impl Parser {
             } else if matches!(self.peek(), Some(Tok::Inner)) {
                 self.next();
                 JoinKind::Inner
-            } else if self.peek_word("LEFT") {
+            } else if self.peek_word("LEFT") || self.peek_word("FULL") || self.peek_word("RIGHT") {
+                let kind = if self.peek_word("FULL") {
+                    JoinKind::Full
+                } else if self.peek_word("RIGHT") {
+                    JoinKind::Right
+                } else {
+                    JoinKind::Left
+                };
                 self.next();
                 if self.peek_word("OUTER") {
                     self.next();
                 }
-                JoinKind::Left
+                kind
             } else if self.peek_word("CROSS") {
                 // `CROSS JOIN t` — no ON condition; the product is the whole point.
                 self.next();
@@ -1810,16 +2056,76 @@ impl Parser {
     /// `WITH name AS (SELECT ...) [, ...]`: the CTE list, cursor after it.
     pub(crate) fn parse_ctes(&mut self) -> Result<Vec<Cte>, ParseError> {
         self.expect_word("WITH")?;
+        let recursive = self.peek_word("RECURSIVE");
+        if recursive {
+            self.next();
+        }
         let mut ctes = Vec::new();
         loop {
             let name = self.ident()?;
+            let aliases = if recursive && matches!(self.peek(), Some(Tok::LParen)) {
+                self.parse_paren_ident_list()?
+            } else {
+                vec![]
+            };
             self.expect(&Tok::As, "AS")?;
-            let query = Box::new(self.parenthesised_select()?);
+            let mut query = Box::new(self.parenthesised_select()?);
+            if recursive {
+                Self::linear_cte(&name, &aliases, &mut query)?;
+            }
             ctes.push(Cte { name, query });
             if !self.eat(&Tok::Comma) {
                 return Ok(ctes);
             }
         }
+    }
+
+    /// A single seed followed by one SELECT over the previous row. Bind the step
+    /// against the seed schema and substitute the working row during execution.
+    fn linear_cte(
+        name: &str,
+        aliases: &[String],
+        query: &mut SelectStmt,
+    ) -> Result<(), ParseError> {
+        let unsupported = || {
+            ParseError::Unsupported(
+                "recursive CTE requires one seed and a linear UNION ALL step".into(),
+            )
+        };
+        let Some(RowSource::Set { left, op, .. }) = query.from.rows.as_deref_mut() else {
+            return Err(unsupported());
+        };
+        let [seed, step] = query.ctes.as_mut_slice() else {
+            return Err(unsupported());
+        };
+        let seed_query = &mut seed.query;
+        let step = &step.query;
+        if *op != crate::ast::SetOperation::UnionAll
+            || !seed_query.from.is_no_relation()
+            || step.from.table != name
+            || step.from.schema.is_some()
+            || step.from.rows.is_some()
+            || step.join.is_some()
+            || !step.joins.is_empty()
+        {
+            return Err(unsupported());
+        }
+        let Projection::Items(items) = &mut seed_query.projection else {
+            return Err(unsupported());
+        };
+        if aliases.len() > items.len() {
+            return Err(unsupported());
+        }
+        for (item, col) in items.iter_mut().zip(aliases) {
+            let (SelectItem::Column { alias, .. }
+            | SelectItem::Expr { alias, .. }
+            | SelectItem::Aggregate { alias, .. }) = item;
+            *alias = Some(col.clone());
+        }
+        seed.name = name.into();
+        *left = name.into();
+        *op = crate::ast::SetOperation::RecursiveUnionAll;
+        Ok(())
     }
 
     /// `WITH … SELECT …`, `WITH … UPDATE …` or `WITH … DELETE …`.
@@ -1832,7 +2138,7 @@ impl Parser {
             return self.parse_delete_statement(ctes);
         }
         let mut stmt = self.parse_select_stmt()?;
-        stmt.ctes = ctes;
+        stmt.ctes.splice(0..0, ctes);
         self.expect_end()?;
         Ok(Statement::Select(Box::new(stmt)))
     }
@@ -2891,6 +3197,19 @@ mod tests {
     }
 
     #[test]
+    fn insert_without_a_column_list_keeps_the_first_rows_width() {
+        let Statement::Insert(ins) =
+            parse_statement("INSERT INTO by_position VALUES ($1, $2), ($3, $4)").unwrap()
+        else {
+            panic!("expected INSERT")
+        };
+        assert!(ins.columns.is_empty());
+        assert_eq!(ins.table.alias, None);
+        assert_eq!(ins.rows.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
+        assert!(parse_statement("INSERT INTO by_position VALUES ($1, $2), ($3)").is_err());
+    }
+
+    #[test]
     fn parse_statement_insert_rejects_arity_mismatch() {
         assert!(parse_statement("INSERT INTO t (a, b) VALUES (1)").is_err());
     }
@@ -3650,7 +3969,7 @@ mod tests {
         // longer in this list — it parses and is enforced (see the foreign-key tests),
         // and neither is an inline CHECK (`inline_checks_are_recorded_with_their_columns`).
         let cases = [
-            ("CREATE TABLE t (id serial PRIMARY KEY)", "SERIAL"),
+            ("CREATE TABLE t (id smallserial PRIMARY KEY)", "SERIAL"),
             ("CREATE TABLE other.t (id int PRIMARY KEY)", "schema"),
         ];
         for (sql, clause) in cases {
@@ -3884,9 +4203,8 @@ mod tests {
     }
 
     #[test]
-    fn serial_types_are_refused_by_name() {
-        // `bigserial` is accepted (D15: a unique 64-bit id); the narrower forms cannot hold one.
-        for ty in ["serial", "smallserial", "serial4", "serial2"] {
+    fn smallserial_types_are_refused_by_name() {
+        for ty in ["smallserial", "serial2"] {
             assert_eq!(
                 refused(&format!("CREATE TABLE t (id {ty} PRIMARY KEY)")),
                 UnsupportedClause::Serial,

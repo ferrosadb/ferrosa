@@ -30,6 +30,8 @@ pub(crate) struct Env<'a> {
     pub(crate) rt: &'a Arc<Rt>,
 }
 
+mod scalars;
+
 type R<T> = Result<T, ExecError>;
 
 /// SQL truth of a value: `Some(b)` for a boolean, `None` (UNKNOWN) for NULL.
@@ -403,6 +405,35 @@ fn function(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
             eval(&args[1], env)?,
             ColumnType::BigInt,
         ),
+        Func::Version => Ok(Value::Text(crate::POSTGRES_VERSION.into())),
+        Func::Concat => {
+            let mut s = String::new();
+            for arg in args {
+                let v = eval(arg, env)?;
+                if !v.is_null() {
+                    s.push_str(&text_of(&v)?);
+                }
+            }
+            Ok(Value::Text(s.into()))
+        }
+        Func::ArrayElement
+        | Func::ArrayLength
+        | Func::Cardinality
+        | Func::Substring
+        | Func::Replace
+        | Func::Btrim
+        | Func::Position
+        | Func::SplitPart
+        | Func::Ceil
+        | Func::Floor
+        | Func::Round
+        | Func::Power
+        | Func::Sqrt => scalars::strict(f, args, env),
+        Func::Vector(op) => {
+            let left = eval(&args[0], env)?;
+            let right = args.get(1).map(|arg| eval(arg, env)).transpose()?;
+            op.apply(&left, right.as_ref())
+        }
         Func::Abs => match eval(&args[0], env)? {
             Value::Int(n) => n
                 .checked_abs()
@@ -459,7 +490,30 @@ fn function(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
             items.push(item);
             Ok(Value::Array(ArrayValue::new(elem, items)))
         }
+        Func::ToJsonb => match eval(&args[0], env)? {
+            v @ (Value::Null | Value::Jsonb(_)) => Ok(v),
+            v => {
+                let mut b = ferrosa_jsonb::JsonbBuilder::new(json_limits()?);
+                write_json(&mut b, &v)?;
+                finish_json(b)
+            }
+        },
         Func::JsonBuildObject => json_build_object(args, env),
+        Func::JsonbContains => {
+            let lhs = eval(&args[0], env)?;
+            let rhs = cast(eval(&args[1], env)?, ColumnType::Jsonb)?;
+            match (lhs, rhs) {
+                (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                (Value::Jsonb(a), Value::Jsonb(b)) => json_contains(
+                    a.view().map_err(json_fault)?.root(),
+                    b.view().map_err(json_fault)?.root(),
+                    true,
+                )
+                .map(Value::Bool)
+                .map_err(json_fault),
+                (other, _) => Err(no_json_operator("@>", &other)),
+            }
+        }
         Func::JsonbTypeof => match eval(&args[0], env)? {
             Value::Null => Ok(Value::Null),
             Value::Jsonb(doc) => json_typeof(&doc),
@@ -468,13 +522,12 @@ fn function(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
     }
 }
 
-/// `json_build_object(k, v, …)`: keys are text, values are scalars (a nested
-/// json value is not supported yet and is refused, never stringified).
+fn json_err(e: ferrosa_jsonb::JsonbError) -> ExecError {
+    ExecError::eval("22023", e.to_string())
+}
+
 fn json_build_object(args: &[CExpr], env: &Env<'_>) -> R<Value> {
-    use ferrosa_jsonb::{JsonbBuilder, JsonbValue, Number};
-    let limits = json_limits()?;
-    let json_err = |e: ferrosa_jsonb::JsonbError| ExecError::eval("22023", e.to_string());
-    let mut b = JsonbBuilder::new(limits);
+    let mut b = ferrosa_jsonb::JsonbBuilder::new(json_limits()?);
     b.begin_object().map_err(json_err)?;
     for pair in args.chunks(2) {
         let key = match eval(&pair[0], env)? {
@@ -487,29 +540,58 @@ fn json_build_object(args: &[CExpr], env: &Env<'_>) -> R<Value> {
             k => text_of(&k)?,
         };
         b.key(&key).map_err(json_err)?;
-        match eval(&pair[1], env)? {
-            Value::Null => b.null(),
-            Value::Bool(v) => b.boolean(v),
-            Value::Int(n) => b.number(Number::from_i64(n)),
-            Value::Float(x) => b.number(Number::from_f64_shortest(x.0).map_err(json_err)?),
-            Value::Numeric { unscaled, scale } => {
-                b.number(Number::parse_lexeme(&numeric_text(&unscaled, scale)).map_err(json_err)?)
-            }
-            v @ (Value::Text(_) | Value::Uuid(_) | Value::Timestamp(_)) => b.string(&text_of(&v)?),
-            other => {
-                return Err(ExecError::Unsupported(format!(
-                    "json_build_object with a {} value",
-                    type_name(&other)
-                )))
-            }
-        }
-        .map_err(json_err)?;
+        write_json(&mut b, &eval(&pair[1], env)?)?;
     }
     b.end_object().map_err(json_err)?;
+    finish_json(b)
+}
+
+fn finish_json(b: ferrosa_jsonb::JsonbBuilder) -> R<Value> {
     let encoded = b.finish().map_err(json_err)?;
-    JsonbValue::from_encoded(encoded)
+    ferrosa_jsonb::JsonbValue::from_encoded(encoded)
         .map(Value::Jsonb)
         .map_err(json_err)
+}
+
+fn write_json(b: &mut ferrosa_jsonb::JsonbBuilder, v: &Value) -> R<()> {
+    use ferrosa_jsonb::Number;
+    match v {
+        Value::Null => b.null(),
+        Value::Bool(v) => b.boolean(*v),
+        Value::Int(n) => b.number(Number::from_i64(*n)),
+        Value::Float(x) if x.0.is_finite() => {
+            b.number(Number::from_f64_shortest(x.0).map_err(json_err)?)
+        }
+        Value::Numeric { unscaled, scale } => {
+            b.number(Number::parse_lexeme(&numeric_text(unscaled, *scale)).map_err(json_err)?)
+        }
+        Value::Array(a) => {
+            b.begin_array().map_err(json_err)?;
+            for item in a.items.iter() {
+                write_json(b, item)?;
+            }
+            b.end_array()
+        }
+        Value::TextArray(a) => {
+            b.begin_array().map_err(json_err)?;
+            for item in a {
+                match item {
+                    None => b.null(),
+                    Some(s) => b.string(s),
+                }
+                .map_err(json_err)?;
+            }
+            b.end_array()
+        }
+        Value::Text(_) | Value::Uuid(_) | Value::Timestamp(_) => b.string(&text_of(v)?),
+        other => {
+            return Err(ExecError::Unsupported(format!(
+                "JSON construction with a {} value",
+                type_name(other)
+            )))
+        }
+    }
+    .map_err(json_err)
 }
 
 /// The engine's jsonb limits: the crate defaults (the front end's configured
@@ -533,7 +615,53 @@ fn negate(v: Value, ty: ColumnType) -> R<Value> {
     }
 }
 
-/// Arithmetic and `||`. NULL in, NULL out.
+/// Only the most recent % needs a retry position. Advance by Unicode
+/// scalar, borrowing both inputs without constructing a regex per row.
+fn like(text: &str, pattern: &str) -> R<bool> {
+    let mut input = text.chars();
+    let mut tokens = pattern.chars();
+    let mut retry = None;
+    loop {
+        match tokens.next() {
+            Some('%') => {
+                if tokens.as_str().is_empty() {
+                    return Ok(true);
+                }
+                retry = Some((input.clone(), tokens.clone()));
+                continue;
+            }
+            Some('_') if input.next().is_some() => continue,
+            Some('_') => return Ok(false),
+            Some(c) => {
+                let expected = if c == '\\' {
+                    tokens.next().ok_or_else(|| {
+                        ExecError::eval(
+                            "22025",
+                            "LIKE pattern must not end with escape character".to_owned(),
+                        )
+                    })?
+                } else {
+                    c
+                };
+                if input.next() == Some(expected) {
+                    continue;
+                }
+            }
+            None if input.as_str().is_empty() => return Ok(true),
+            None => {}
+        }
+        let Some((remaining, suffix)) = &mut retry else {
+            return Ok(false);
+        };
+        if remaining.next().is_none() {
+            return Ok(false);
+        }
+        input = remaining.clone();
+        tokens = suffix.clone();
+    }
+}
+
+/// Arithmetic, concatenation and pattern matching. NULL in, NULL out.
 pub(crate) fn arith(op: BinOp, a: Value, b: Value, ty: ColumnType) -> R<Value> {
     if a.is_null() || b.is_null() {
         return Ok(Value::Null);
@@ -541,12 +669,34 @@ pub(crate) fn arith(op: BinOp, a: Value, b: Value, ty: ColumnType) -> R<Value> {
     if matches!(op, BinOp::JsonGet | BinOp::JsonGetText | BinOp::JsonHasKey) {
         return json_op(op, a, b);
     }
+    if op == BinOp::Like {
+        return match (&a, &b) {
+            (Value::Text(text), Value::Text(pattern)) => {
+                like(text.as_str(), pattern.as_str()).map(Value::Bool)
+            }
+            _ => Err(no_operator("LIKE", &a, &b)),
+        };
+    }
     if op == BinOp::Concat {
         let mut s = text_of(&a)?;
         s.push_str(&text_of(&b)?);
         return Ok(Value::Text(s.into()));
     }
     match (&a, &b) {
+        (Value::Date(a), Value::Date(b)) if op == BinOp::Sub => a
+            .checked_sub(*b)
+            .map(|n| Value::Int(i64::from(n)))
+            .ok_or_else(|| ExecError::eval("22003", "integer out of range")),
+        (Value::Date(d), Value::Int(n)) if matches!(op, BinOp::Add | BinOp::Sub) => {
+            let days = if op == BinOp::Add {
+                i64::from(*d).checked_add(*n)
+            } else {
+                i64::from(*d).checked_sub(*n)
+            };
+            days.and_then(|x| i32::try_from(x).ok())
+                .map(Value::Date)
+                .ok_or_else(|| ExecError::eval("22008", "date out of range"))
+        }
         (Value::Interval(_), _) | (_, Value::Interval(_)) => interval_arith(op, &a, &b),
         (Value::Timestamp(x), Value::Timestamp(y)) if op == BinOp::Sub => {
             timestamp_difference(*x, *y)
@@ -653,7 +803,7 @@ fn numeric_arith(op: BinOp, (ua, sa): (BigInt, i32), (ub, sb): (BigInt, i32)) ->
             }
             Ok(Value::numeric(a % b, scale))
         }
-        BinOp::Div => Err(ExecError::Unsupported("numeric division".into())),
+        BinOp::Div => scalars::divide(ua, sa, ub, sb),
         _ => Err(internal(format!("{op:?} is not arithmetic"))),
     }
 }
@@ -944,6 +1094,19 @@ fn to_int(v: Value, ty: ColumnType) -> R<Value> {
     let n = match v {
         Value::Int(n) => n,
         Value::Bool(b) => i64::from(b),
+        Value::Jsonb(doc) => {
+            let root = doc.view().map_err(json_fault)?.root();
+            match root.kind().map_err(json_fault)? {
+                ferrosa_jsonb::ValueKind::Null => return Ok(Value::Null),
+                ferrosa_jsonb::ValueKind::Number => {
+                    return to_int(
+                        parse_numeric(&root.as_number().map_err(json_fault)?.to_string())?,
+                        ty,
+                    )
+                }
+                _ => return Err(cannot_cast(&Value::Jsonb(doc), ty)),
+            }
+        }
         Value::Text(t) => t
             .as_str()
             .trim()
@@ -1120,6 +1283,7 @@ fn op_symbol(op: BinOp) -> &'static str {
         BinOp::Mul => "*",
         BinOp::Div => "/",
         BinOp::Mod => "%",
+        BinOp::Like => "LIKE",
         BinOp::Concat => "||",
         BinOp::JsonGet => "->",
         BinOp::JsonGetText => "->>",
@@ -1218,6 +1382,59 @@ fn no_function(name: &str, arg: &Value) -> ExecError {
 }
 
 // ---- jsonb field access (`specs/lean4/Ferrosa/Sql/JsonbAccess.lean`) -------------
+
+/// PostgreSQL containment compares array members without order or multiplicity.
+/// Only the outer array may contain a bare scalar on the right.
+fn json_contains(
+    a: ferrosa_jsonb::ValueRef<'_>,
+    b: ferrosa_jsonb::ValueRef<'_>,
+    outer: bool,
+) -> Result<bool, ferrosa_jsonb::JsonbError> {
+    use ferrosa_jsonb::ValueKind::*;
+    stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
+        Ok(match (a.kind()?, b.kind()?) {
+            (Object, Object) => {
+                let obj = a.as_object()?;
+                for pair in b.as_object()?.iter() {
+                    let (key, val) = pair?;
+                    let Some(found) = obj.get(key)? else {
+                        return Ok(false);
+                    };
+                    if !json_contains(found, val, false)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            (Array, Array) => {
+                let arr = a.as_array()?;
+                'wanted: for item in b.as_array()?.iter() {
+                    let wanted = item?;
+                    for found in arr.iter() {
+                        if json_contains(found?, wanted, false)? {
+                            continue 'wanted;
+                        }
+                    }
+                    return Ok(false);
+                }
+                true
+            }
+            (Array, Null | String | Bool | Number) if outer => {
+                for found in a.as_array()?.iter() {
+                    if json_contains(found?, b, false)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            (Null, Null) => true,
+            (String, String) => a.as_str()? == b.as_str()?,
+            (Bool, Bool) => a.as_bool()? == b.as_bool()?,
+            (Number, Number) => a.as_number()? == b.as_number()?,
+            _ => false,
+        })
+    })
+}
 
 fn json_fault(e: ferrosa_jsonb::JsonbError) -> ExecError {
     ExecError::eval("22023", format!("invalid jsonb cell: {e}"))

@@ -1473,6 +1473,32 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   boundary returns the same way and is re-admitted by the supervisor; no
   producer waits on its thread for anything.
 
+## Standalone clustering range deletions
+
+A clustering slice consists of a partition key, a prefix of equality components
+and optional scalar bounds on the next clustering column. Comparisons use the
+schema's CQL value order. Each matching row inherits the newest applicable
+deletion timestamp. Writes at or below that timestamp stay hidden, including
+late writes for keys absent when the deletion ran. Newer cells survive.
+
+The storage engine admits this operation only for local tables without archive
+or observer requirements. The caller must also enforce standalone routing.
+Keep the local table directory intact, including `range-deletions-v1/`.
+With a file:// backend the engine also syncs a content-addressed copy under
+the configured store root, scoped by prefix, keyspace and table. Registration
+verifies both copies. DROP and TRUNCATE remove that table's journal.
+Remote object stores and object-store snapshot export are unsupported.
+Do not migrate a table with these deletions by transferring SSTables alone.
+The tagged mutation must fit the commit log's 16-bit clustering length.
+A checksummed record is synced before acknowledgment and loaded into a
+partition-keyed memory index at registration. A malformed record fails table
+registration. Reads consult memory. A limited page can require more physical
+pages when the slice shadows the first rows.
+
+Records have no automatic garbage collection. Budget disk per distinct
+mutation and memory per distinct partition-and-bounds pair. Read work for a
+matching partition grows with its distinct slices.
+
 ## Table tombstones — whole-table TRUNCATE
 
 A **table tombstone** (`src/table_tombstone.rs`) is a whole-table deletion
@@ -2628,3 +2654,21 @@ Tests: `engine::tests::an_fnf_table_flushes_compacts_restarts_and_reads_back`,
 whose unwanted cells keep their liveness with empty values (see ferrosa-sstable),
 so a row kept alive only by an unread cell is returned, exactly as `range_iter`
 returns it. Evidence: `tests/projected_visibility.rs`.
+
+### HNSW similarity
+
+A vector index records its similarity in the schema option `similarity_function`.
+Values `euclidean`, `cosine` and `dot_product` rank by L2, cosine distance
+and negative inner product respectively. An omitted option retains the L2
+default. Quantized IVF accepts only L2. Rebuild legacy indexes created with a
+non-L2 option on versions that always built L2 sidecars before querying them.
+
+## Single-list IVFFlat
+
+A vector declaration with `method=ivfflat`, `lists=1` and Euclidean distance
+builds full-precision global and per-key lists on flush or backfill. For an
+exact single-row SQL search, the metadata merger enumerates live keys of one
+stable generation. Each live key must have one scored posting. A bounded heap
+selects the keys for base reads. Missing coverage, concurrent publication,
+multiple generations or pending writes require the regular scan. This first
+implementation still opens each scoped posting and has linear scan cost.

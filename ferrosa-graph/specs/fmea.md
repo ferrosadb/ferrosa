@@ -156,3 +156,9 @@ are staged for rollback. `ensure_bolt_columns` rejects missing columns inside
 `TRANSACTION_IO` before acquiring the schema gate or rotating storage. The Bolt
 transaction regression covers staged-row discard, unchanged columns, RESET and
 writer release; warm existing-column writes keep automatic index preparation.
+
+### Projection limits
+
+- An unordered traversal or property map can produce a different list order across stores. A slice of an unordered collection can therefore select different elements.
+- A keyspace-wide detach delete validates permissions across all participating labels before execution. A storage failure after one label succeeds can still leave later labels untouched.
+- Variable-length traversal tracks reachable vertices under the configured hop and visited-vertex bounds. Queries requiring all paths or shortest lengths for multiple distinct start/target pairs need separate support.

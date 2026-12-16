@@ -26,7 +26,10 @@ use crate::exec::{
     dedup, fallible, hash_aggregate, limit_offset, seq_scan, sort, AggregateError, TryRowStream,
 };
 use crate::plan::ExecError;
-use crate::spill::{ReplayBuffer, ReplayIter, SeqRow, SpillCtx, SpillError};
+use crate::spill::{
+    Lookahead, ReplayBuffer, ReplayIter, SeqRow, SpillCtx, SpillError, SpillSort, SpillSortStream,
+    SqlOrder,
+};
 use crate::types::{Row, Value};
 
 /// A row lent to the subqueries of the expression evaluating over it.
@@ -137,6 +140,16 @@ fn open(
         rows = keep(rows, q, rt, outer.clone(), Pred::Where);
     }
     match &q.mode {
+        Mode::Fold {
+            functions, order, ..
+        } => {
+            if !order.is_empty() {
+                rows = sort(rows, order, &rt.ctx).map_err(|e| rt.fence.lift(e))?;
+            }
+            let args = project(rows, q, rt, outer, Proj::Plain);
+            let result = fold_values(args, functions, rt)?;
+            rows = Box::new(std::iter::once(Ok(result)));
+        }
         Mode::Plain { .. } => rows = project(rows, q, rt, outer, Proj::Plain),
         Mode::Aggregate {
             groups,
@@ -154,6 +167,23 @@ fn open(
                 rows = keep(rows, q, rt, outer.clone(), Pred::Having);
             }
             rows = project(rows, q, rt, outer, Proj::Post);
+        }
+    }
+    for window in &q.windows {
+        rows = window.apply(rows, rt)?;
+    }
+    if !q.windows.is_empty() {
+        // Drop the temporary window keys before DISTINCT, retaining any
+        // separate trailing ORDER BY expressions until the final sort.
+        let extra = q.windows.iter().map(|w| w.key_count()).sum::<usize>();
+        let width = q.columns.len();
+        if q.distinct || q.order.is_empty() {
+            rows = Box::new(rows.map(move |r| {
+                r.map(|mut row| {
+                    row.0.drain(width..width + extra);
+                    row
+                })
+            }));
         }
     }
     if q.distinct {
@@ -247,6 +277,29 @@ fn scan(
     match &source.table {
         SourceTable::Table(t) => Ok(fallible(seq_scan(&**t))),
         SourceTable::Cte(q) => open(q, rt, None),
+        SourceTable::Set(seed, step, crate::ast::SetOperation::RecursiveUnionAll) => {
+            let mut seed_rows = open(seed, rt, None)?;
+            let mut current = seed_rows.next();
+            let mut first = true;
+            let step = Arc::clone(step);
+            let rt = Arc::clone(rt);
+            Ok(Box::new(std::iter::from_fn(move || {
+                if first {
+                    first = false;
+                    return current.clone();
+                }
+                let row = current.take()?;
+                let mut rows: TryRowStream<'static> = Box::new(std::iter::once(row));
+                if step.filter.is_some() {
+                    rows = keep(rows, &step, &rt, None, Pred::Where);
+                }
+                current = project(rows, &step, &rt, None, Proj::Plain).next();
+                current.clone()
+            })))
+        }
+        SourceTable::Set(lhs, rhs, op) => {
+            set_operation(open(lhs, rt, None)?, open(rhs, rt, None)?, *op, rt)
+        }
         SourceTable::OneRow => Ok(Box::new(std::iter::once(Ok(Row(Vec::new()))))),
         SourceTable::Values(rows) => {
             let mut out = Vec::with_capacity(rows.len());
@@ -367,7 +420,7 @@ fn predicate(q: &Query, which: Pred) -> Option<&CExpr> {
     match (which, &q.mode) {
         (Pred::Where, _) => q.filter.as_ref(),
         (Pred::Having, Mode::Aggregate { having, .. }) => having.as_ref(),
-        (Pred::Having, Mode::Plain { .. }) => None,
+        (Pred::Having, Mode::Plain { .. } | Mode::Fold { .. }) => None,
     }
 }
 
@@ -406,7 +459,7 @@ enum Proj {
 
 fn projection(q: &Query, which: Proj) -> &[CExpr] {
     match (which, &q.mode) {
-        (Proj::Plain, Mode::Plain { project }) => project,
+        (Proj::Plain, Mode::Plain { project } | Mode::Fold { project, .. }) => project,
         (Proj::Pre, Mode::Aggregate { pre, .. }) => pre,
         (Proj::Post, Mode::Aggregate { project, .. }) => project,
         _ => &[],
@@ -458,7 +511,14 @@ fn nested_loop(
             .push(SeqRow::new(seq, row))
             .map_err(ExecError::Spill)?;
     }
+    let matches = if matches!(q.sources[j].kind, JoinKind::Full | JoinKind::Right) {
+        Some(SpillSort::new(&rt.ctx, SqlOrder::Seq, "matched_right").map_err(ExecError::Spill)?)
+    } else {
+        None
+    };
     Ok(Box::new(NestedLoop {
+        matches,
+        remaining: None,
         left,
         right,
         _reservation: reservation,
@@ -471,6 +531,10 @@ fn nested_loop(
 }
 
 struct NestedLoop {
+    // Sorting the matched sequence numbers keeps outer joins bounded even
+    // when the right input exceeds the spill threshold.
+    matches: Option<SpillSort>,
+    remaining: Option<(ReplayIter, Lookahead<SpillSortStream>)>,
     left: TryRowStream<'static>,
     right: ReplayBuffer,
     /// Owns the directory the buffer may spill into; removed on drop.
@@ -485,6 +549,32 @@ struct NestedLoop {
 }
 
 impl NestedLoop {
+    fn unmatched_right(&mut self) -> Result<Option<Row>, SpillError> {
+        if let Some(ids) = self.matches.take() {
+            self.remaining = Some((self.right.replay()?, Lookahead::new(ids.finish()?)));
+        }
+        let Some((pass, ids)) = &mut self.remaining else {
+            return Ok(None);
+        };
+        for item in pass {
+            let item = item?;
+            while let Some(next) = ids.peek() {
+                if matches!(next,Ok(n) if n.seq>=item.seq) {
+                    break;
+                }
+                ids.next_row()?;
+            }
+            if matches!(ids.peek(),Some(Ok(n)) if n.seq==item.seq) {
+                continue;
+            }
+            let width = self.q.sources[..self.j].iter().map(|s| s.width).sum();
+            let mut values = vec![Value::Null; width];
+            values.extend(item.row.0);
+            return Ok(Some(Row(values)));
+        }
+        Ok(None)
+    }
+
     fn source(&self) -> &Source {
         &self.q.sources[self.j]
     }
@@ -506,7 +596,7 @@ impl NestedLoop {
     /// The left row's pass ended: a LEFT join pads an unmatched row.
     fn finish_left(&mut self) -> Option<Row> {
         let (row, _, matched) = self.current.take()?;
-        if matched || self.source().kind != JoinKind::Left {
+        if matched || !matches!(self.source().kind, JoinKind::Left | JoinKind::Full) {
             return None;
         }
         let mut values = row.0;
@@ -521,18 +611,20 @@ impl Iterator for NestedLoop {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if self.current.is_none() {
-                if let Err(e) = self.advance_left()? {
-                    return Some(Err(e));
+                match self.advance_left() {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return self.unmatched_right().transpose(),
                 }
             }
             let (left, pass, _) = self.current.as_mut().expect("a left row is open");
-            let right = match pass.next() {
+            let (seq, right) = match pass.next() {
                 None => match self.finish_left() {
                     Some(padded) => return Some(Ok(padded)),
                     None => continue,
                 },
                 Some(Err(e)) => return Some(Err(e)),
-                Some(Ok(item)) => item.row,
+                Some(Ok(item)) => (item.seq, item.row),
             };
             let mut values = Vec::with_capacity(left.0.len() + right.0.len());
             values.extend(left.0.iter().cloned());
@@ -546,6 +638,11 @@ impl Iterator for NestedLoop {
             };
             match verdict {
                 Ok((row, Some(true))) => {
+                    if let Some(ids) = &mut self.matches {
+                        if let Err(e) = ids.push_tagged(SeqRow::new(seq, Row(Vec::new()))) {
+                            return Some(Err(e));
+                        }
+                    }
                     if let Some((_, _, matched)) = self.current.as_mut() {
                         *matched = true;
                     }
@@ -556,4 +653,109 @@ impl Iterator for NestedLoop {
             }
         }
     }
+}
+
+fn set_operation(
+    lhs: TryRowStream<'static>,
+    rhs: TryRowStream<'static>,
+    op: crate::ast::SetOperation,
+    rt: &Rt,
+) -> Result<TryRowStream<'static>, ExecError> {
+    use crate::ast::SetOperation::*;
+    if op == UnionAll {
+        return Ok(Box::new(lhs.chain(rhs)));
+    }
+    if op == Union {
+        return dedup(Box::new(lhs.chain(rhs)), &rt.ctx).map_err(|e| rt.fence.lift(e));
+    }
+    // Canonical order groups equal rows, including NULLs. The sequence tag
+    // identifies the operand and puts the left rows before right rows.
+    let mut sorter =
+        SpillSort::new(&rt.ctx, SqlOrder::Canonical(None), "set_op").map_err(ExecError::Spill)?;
+    for (side, rows) in [(0, lhs), (1, rhs)] {
+        for row in rows {
+            let row = row.map_err(|e| rt.fence.lift(e))?;
+            sorter
+                .push_tagged(SeqRow::new(side, row))
+                .map_err(ExecError::Spill)?;
+        }
+    }
+    let mut sorted = sorter.finish().map_err(ExecError::Spill)?.peekable();
+    Ok(Box::new(std::iter::from_fn(move || loop {
+        let first = match sorted.next()? {
+            Ok(row) => row,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut both = false;
+        while let Some(Ok(next)) = sorted.peek() {
+            if first
+                .row
+                .0
+                .iter()
+                .zip(&next.row.0)
+                .any(|(a, b)| !crate::spill::canonical_cmp(a, b).is_eq())
+            {
+                break;
+            }
+            both |= next.seq != first.seq;
+            sorted.next();
+        }
+        if first.seq == 0 && both == (op == Intersect) {
+            return Some(Ok(first.row));
+        }
+    })))
+}
+
+fn fold_values(
+    rows: TryRowStream<'static>,
+    functions: &[crate::ast::FoldFunction],
+    rt: &Rt,
+) -> Result<Row, ExecError> {
+    use crate::ast::FoldFunction::*;
+    let mut strings = vec![None::<String>; functions.len()];
+    let mut out = vec![Value::Null; functions.len()];
+    // Each ordered input can spill, but the final SQL row must fit in memory.
+    let mut remaining = 16usize * 1024 * 1024;
+    for row in rows {
+        let row = row.map_err(|e| rt.fence.lift(e))?;
+        for (i, (function, value)) in functions.iter().zip(row.0).enumerate() {
+            match (function, value) {
+                (_, Value::Null) => {}
+                (BoolAnd | BoolOr, Value::Bool(v)) => {
+                    let value = if let Value::Bool(old) = out[i] {
+                        if matches!(function, BoolAnd) {
+                            old && v
+                        } else {
+                            old || v
+                        }
+                    } else {
+                        v
+                    };
+                    out[i] = Value::Bool(value);
+                }
+                (StringAgg { delimiter, .. }, Value::Text(v)) => {
+                    let sep = if strings[i].is_some() {
+                        delimiter.as_str()
+                    } else {
+                        ""
+                    };
+                    remaining = remaining
+                        .checked_sub(sep.len() + v.as_str().len())
+                        .ok_or_else(|| {
+                            ExecError::eval("54000", "string_agg output exceeds 16 MiB")
+                        })?;
+                    let s = strings[i].get_or_insert_with(String::new);
+                    s.push_str(sep);
+                    s.push_str(v.as_str());
+                }
+                _ => return Err(ExecError::eval("42883", "invalid aggregate input")),
+            }
+        }
+    }
+    for (slot, text) in out.iter_mut().zip(strings) {
+        if let Some(s) = text {
+            *slot = Value::Text(s.into());
+        }
+    }
+    Ok(Row(out))
 }

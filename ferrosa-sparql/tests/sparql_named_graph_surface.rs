@@ -297,3 +297,185 @@ async fn delete_data_from_a_named_graph_removes_exactly_that_triple() {
         "only the named ground triple must be removed"
     );
 }
+
+async fn algebra_values(body: &str, projection: &str, var: &str) -> Vec<String> {
+    let (storage, wp, _dir) = setup();
+    let eng = engine(storage, wp);
+    eng.execute_update("INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:p> <urn:b> ; <urn:n> 27 . <urn:b> <urn:p> <urn:a> } }", KS).await.unwrap();
+    let mut values = select_values(&eng, &format!("SELECT {projection} {body}"), var).await;
+    values.sort();
+    values
+}
+
+#[tokio::test]
+async fn algebra_optional() {
+    assert_eq!(
+        algebra_values(
+            "{ GRAPH <urn:g> { ?s <urn:p> ?o OPTIONAL { ?s <urn:n> ?v } } }",
+            "?v",
+            "v"
+        )
+        .await,
+        ["27"]
+    );
+}
+
+#[tokio::test]
+async fn algebra_union() {
+    assert_eq!(
+        algebra_values(
+            "{ GRAPH <urn:g> { { ?s <urn:n> 27 } UNION { ?s <urn:p> <urn:a> } } }",
+            "?s",
+            "s"
+        )
+        .await,
+        ["urn:a", "urn:b"]
+    );
+}
+
+#[tokio::test]
+async fn algebra_filters() {
+    for filter in [
+        "MINUS { ?s <urn:n> ?v }",
+        "FILTER NOT EXISTS { ?s <urn:n> ?v }",
+        "FILTER (?s IN (<urn:b>))",
+        "OPTIONAL { ?s <urn:n> ?v } FILTER (!BOUND(?v))",
+    ] {
+        assert_eq!(
+            algebra_values(
+                &format!("{{ GRAPH <urn:g> {{ ?s <urn:p> ?o {filter} }} }}"),
+                "?s",
+                "s"
+            )
+            .await,
+            ["urn:b"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn algebra_dataset() {
+    assert_eq!(
+        algebra_values("FROM <urn:g> WHERE { ?s <urn:n> 27 }", "?s", "s").await,
+        ["urn:a"]
+    );
+}
+
+#[tokio::test]
+async fn algebra_values_join() {
+    assert_eq!(
+        algebra_values(
+            "{ VALUES ?s { <urn:a> <urn:c> } GRAPH <urn:g> { ?s <urn:p> ?o } }",
+            "?o",
+            "o"
+        )
+        .await,
+        ["urn:b"]
+    );
+}
+
+#[tokio::test]
+async fn algebra_paths() {
+    for (pattern, expected) in [
+        ("<urn:a> <urn:p>+ ?o", vec!["urn:a", "urn:b"]),
+        ("<urn:a> (<urn:p>|<urn:n>) ?o", vec!["27", "urn:b"]),
+        ("<urn:a> !<urn:p> ?o", vec!["27"]),
+        ("?o <urn:n>* <urn:b>", vec!["urn:b"]),
+    ] {
+        assert_eq!(
+            algebra_values(&format!("{{ GRAPH <urn:g> {{ {pattern} }} }}"), "?o", "o").await,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn algebra_expressions() {
+    for (expr, expected) in [
+        ("DATATYPE(?n)", "http://www.w3.org/2001/XMLSchema#integer"),
+        ("IF(?n>20,COALESCE(?z,\"yes\"),\"no\")", "yes"),
+        ("REPLACE(UCASE(\"abc\"),\"B\",\"d\")", "AdC"),
+        (
+            "MONTH(\"2024-03-01\"^^<http://www.w3.org/2001/XMLSchema#date>)",
+            "3",
+        ),
+        ("isBlank(?s)", "false"),
+        ("isIRI(?s)", "true"),
+        ("isLiteral(?n)", "true"),
+        ("ABS(-2)", "2"),
+        ("CEIL(1.2)", "2"),
+        ("ROUND(2.5)", "3"),
+        ("STR(?s)", "urn:a"),
+        ("STRLEN(\"éa\")", "2"),
+        ("CONCAT(\"a\",\"b\")", "ab"),
+        ("SUBSTR(\"été\",2,2)", "té"),
+        ("CONTAINS(\"été\",\"t\")", "true"),
+        ("STRSTARTS(\"été\",\"é\")", "true"),
+        ("LANG(\"oui\"@fr)", "fr"),
+        (
+            "DATATYPE(\"oui\"@fr)",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString",
+        ),
+    ] {
+        assert_eq!(
+            algebra_values(
+                "{ GRAPH <urn:g> { ?s <urn:n> ?n } }",
+                &format!("({expr} AS ?o)"),
+                "o"
+            )
+            .await,
+            [expected]
+        );
+    }
+}
+
+#[tokio::test]
+async fn algebra_with() {
+    let (storage, wp, _dir) = setup();
+    let eng = engine(storage, wp);
+    eng.execute_update("INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:n> 27 } }", KS)
+        .await
+        .unwrap();
+    eng.execute_update("WITH <urn:g> DELETE { ?s <urn:n> ?v } INSERT { ?s <urn:n> ?w } WHERE { ?s <urn:n> ?v BIND (?v+1 AS ?w) }", KS).await.unwrap();
+    assert_eq!(
+        select_values(&eng, "SELECT ?n { GRAPH <urn:g> { ?s <urn:n> ?n } }", "n").await,
+        ["28"]
+    );
+}
+
+#[tokio::test]
+async fn oracle_sequence_joins_the_intermediate_class() {
+    let (storage, wp, _dir) = setup();
+    let eng = engine(storage, wp);
+    eng.execute_update("INSERT DATA { GRAPH <urn:g> { <urn:a> a <urn:A> . <urn:b> a <urn:B> . <urn:c> a <urn:C> . <urn:B> <urn:sub> <urn:A> . <urn:D> <urn:sub> <urn:A> } }", KS).await.unwrap();
+    let mut rows = select_values(
+        &eng,
+        "SELECT ?s WHERE { GRAPH <urn:g> { ?s a/<urn:sub>* <urn:A> } }",
+        "s",
+    )
+    .await;
+    rows.sort();
+    assert_eq!(rows, ["urn:a", "urn:b"]);
+}
+
+#[tokio::test]
+async fn oracle_graph_insert_where_filters_numeric_literals() {
+    let (storage, wp, _dir) = setup();
+    let eng = engine(storage, wp);
+    eng.execute_update(
+        "INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:age> 34 . <urn:b> <urn:age> 27 } }",
+        KS,
+    )
+    .await
+    .unwrap();
+    eng.execute_update("INSERT { GRAPH <urn:g> { ?s <urn:adult> true } } WHERE { GRAPH <urn:g> { ?s <urn:age> ?a FILTER (?a >= 30) } }",KS).await.unwrap();
+    assert_eq!(
+        select_values(
+            &eng,
+            "SELECT ?s WHERE { GRAPH <urn:g> { ?s <urn:adult> true } }",
+            "s"
+        )
+        .await,
+        ["urn:a"]
+    );
+}

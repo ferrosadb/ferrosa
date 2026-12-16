@@ -32,7 +32,7 @@ use num_bigint::BigInt;
 ///   by hand or you risk two unequal-looking representations of the same number.
 ///
 /// Out of scope (separate large efforts, see the storage-provider doc list):
-/// collections (List/Set/Map/Tuple/UDT/Vector) and binary-format `numeric`.
+/// collections (List/Set/Map/Tuple/UDT), non-float vectors and binary-format `numeric`.
 /// `Serialize`/`Deserialize` are load-bearing, not incidental: spilled sort runs
 /// are length-prefixed JSON records, so every blocking operator's bounded-memory
 /// path depends on a `Value` round-tripping exactly (forge t_50d99192).
@@ -431,6 +431,8 @@ fn scale_up(n: &BigInt, power: i32) -> BigInt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnType {
+    /// Fixed-width float vector with a canonical text wire representation.
+    Vector,
     Int,
     BigInt,
     Text,

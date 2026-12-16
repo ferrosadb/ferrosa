@@ -703,13 +703,17 @@ impl Parser {
         checks: &mut Vec<CheckConstraint>,
     ) -> Result<(ColumnDef, Option<ForeignKeyConstraint>), ParseError> {
         let name = self.ident()?;
-        let serial = self.parse_serial_type()?;
-        let (ty, user_type) = if serial {
-            (PgType::BigInt, None)
+        let serial_ty = self.parse_serial_type()?;
+        let serial = serial_ty.is_some();
+        let (ty, user_type) = if let Some(ty) = serial_ty {
+            (ty, None)
         } else {
             self.parse_column_type()?
         };
         let array = self.parse_array_suffix()?;
+        if serial && array {
+            return Err(ParseError::Unsupported("serial array".into()));
+        }
         let mut def = ColumnDef {
             name,
             ty,
@@ -767,7 +771,7 @@ impl Parser {
                 Ok(())
             }
             "DEFAULT" => {
-                if def.default.is_some() {
+                if def.default.is_some() || def.serial {
                     return Err(ParseError::Unexpected {
                         expected: "one DEFAULT per column",
                         found: "DEFAULT".into(),
@@ -991,23 +995,21 @@ impl Parser {
         Ok(true)
     }
 
-    /// `bigserial`/`serial8` → `true` (consumed). `serial`, `serial4`, `smallserial` and
-    /// `serial2` are refused: a D15 id needs 63 bits. Anything else → `false` (untouched).
-    fn parse_serial_type(&mut self) -> Result<bool, ParseError> {
-        let word = match self.peek() {
-            Some(Tok::Ident(w)) => w.to_ascii_lowercase(),
-            _ => return Ok(false),
+    /// Distinguish the standalone int4 sequence from D15's bigserial ids.
+    fn parse_serial_type(&mut self) -> Result<Option<PgType>, ParseError> {
+        let Some(Tok::Ident(w)) = self.peek() else {
+            return Ok(None);
         };
-        match word.as_str() {
-            "bigserial" | "serial8" => {
-                self.next();
-                Ok(true)
+        let ty = match w.to_ascii_lowercase().as_str() {
+            "bigserial" | "serial8" => PgType::BigInt,
+            "serial" | "serial4" => PgType::Integer,
+            "smallserial" | "serial2" => {
+                return Err(ParseError::UnsupportedClause(UnsupportedClause::Serial))
             }
-            "serial" | "serial4" | "smallserial" | "serial2" => {
-                Err(ParseError::UnsupportedClause(UnsupportedClause::Serial))
-            }
-            _ => Ok(false),
-        }
+            _ => return Ok(None),
+        };
+        self.next();
+        Ok(Some(ty))
     }
 
     /// A column's type: a built-in type, or else a (possibly schema-qualified) user-defined
@@ -1094,6 +1096,12 @@ impl Parser {
             "integer" | "int" | "int4" => Ok(PgType::Integer),
             "bigint" | "int8" => Ok(PgType::BigInt),
             "real" | "float4" => Ok(PgType::Real),
+            "vector" => match self.optional_length()? {
+                Some(n @ 1..=16000) => Ok(PgType::Vector(n)),
+                _ => Err(ParseError::BadToken(
+                    "vector requires 1 to 16000 dimensions".into(),
+                )),
+            },
             "float8" => Ok(PgType::DoublePrecision),
             "boolean" | "bool" => Ok(PgType::Boolean),
             "text" => Ok(PgType::Text),

@@ -138,30 +138,36 @@ impl Namer {
                 return_clause,
             },
             Statement::Remove {
+                return_clause,
                 pattern,
                 where_clause,
                 items,
             } => Statement::Remove {
+                return_clause,
                 pattern: self.patterns(pattern),
                 where_clause,
                 items,
             },
             Statement::Delete {
+                return_clause,
                 pattern,
                 where_clause,
                 detach,
                 variables,
             } => Statement::Delete {
+                return_clause,
                 pattern: self.patterns(pattern),
                 where_clause,
                 detach,
                 variables,
             },
             Statement::MatchCreate {
+                return_clause,
                 pattern,
                 where_clause,
                 create,
             } => Statement::MatchCreate {
+                return_clause,
                 pattern: self.patterns(pattern),
                 where_clause,
                 create: self.patterns(create),

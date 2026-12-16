@@ -89,7 +89,7 @@ pub(crate) async fn create_relationship(
     edge: &ResolvedTable,
     src: BoundEndpoint<'_>,
     dst: BoundEndpoint<'_>,
-    props: &[(String, Expr)],
+    props: PropMap,
     timestamp: i64,
 ) -> Result<()> {
     let meta = table_metadata_for(Some(schema), &edge.keyspace, &edge.table).ok_or_else(|| {
@@ -112,7 +112,7 @@ pub(crate) async fn create_relationship(
     check_endpoint_label(&meta, "graph.source_label", &src_meta)?;
     check_endpoint_label(&meta, "graph.target_label", &dst_meta)?;
     let direct = HashMap::from([(source_col.clone(), src_id), (target_col.clone(), dst_id)]);
-    let (key, clustering) = build_direct_lookup_shape(&meta, &HashMap::new(), props, &direct)?
+    let (key, clustering) = build_direct_lookup_shape(&meta, &HashMap::new(), &props, &direct)?
         .ok_or_else(|| {
             GraphError::Validation(format!(
                 "CREATE relationship: the key of {}.{} needs columns the endpoints and \
@@ -122,7 +122,7 @@ pub(crate) async fn create_relationship(
         })?;
     let table_id = TableId::new(&edge.keyspace, &edge.table);
     refuse_existing_edge(write_path, &table_id, &key, &clustering, &edge.label).await?;
-    let property_exprs: HashMap<String, Expr> = props.iter().cloned().collect();
+    let property_exprs: HashMap<String, Expr> = props.into_iter().collect();
     let row = Row {
         clustering,
         cells: encode_storage_ordered_cells(&meta, &property_exprs, timestamp)?,
@@ -255,6 +255,18 @@ fn row_props(props: &PropMap, bindings: &HashMap<String, serde_json::Value>) -> 
         .iter()
         .map(|(name, expr)| {
             let value = eval::eval_expr(expr, bindings)?;
+            if let serde_json::Value::Array(items) = value {
+                let values = items
+                    .into_iter()
+                    .map(|item| match item {
+                        serde_json::Value::String(s) => Ok(Expr::Literal(Literal::String(s))),
+                        _ => Err(GraphError::Validation(format!(
+                            "relationship property '{name}' requires a list of strings"
+                        ))),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok((name.clone(), Expr::List(values)));
+            }
             let literal = json_value_to_expr(&value).ok_or_else(|| {
                 GraphError::Validation(format!(
                     "CREATE relationship property '{name}' evaluated to {value}, which is \
@@ -268,6 +280,7 @@ fn row_props(props: &PropMap, bindings: &HashMap<String, serde_json::Value>) -> 
 
 /// The inputs of one MATCH ... CREATE statement, shared by every row.
 pub(crate) struct MatchCreate<'a> {
+    pub(crate) return_clause: Option<&'a ReturnClause>,
     pub(crate) filter: Option<&'a Expr>,
     pub(crate) rels: &'a [RelCreate],
     pub(crate) endpoint_tables: &'a HashMap<String, ResolvedTable>,
@@ -280,7 +293,7 @@ async fn create_row_relationships(
     statement: &MatchCreate<'_>,
     bindings: &HashMap<String, serde_json::Value>,
     timestamp: i64,
-) -> Result<usize> {
+) -> Result<()> {
     let endpoint = |var: &String| -> Result<BoundEndpoint<'_>> {
         let (Some(binding), Some(table)) = (bindings.get(var), statement.endpoint_tables.get(var))
         else {
@@ -298,12 +311,12 @@ async fn create_row_relationships(
             &rel.edge,
             endpoint(&rel.src_var)?,
             endpoint(&rel.dst_var)?,
-            &props,
+            props,
             timestamp,
         )
         .await?;
     }
-    Ok(statement.rels.len())
+    Ok(())
 }
 
 /// Execute `MATCH ... CREATE (a)-[:R]->(b)`: read the whole match set into a
@@ -321,21 +334,36 @@ pub(crate) async fn execute_match_create(
     })?;
     let (columns, mut rows, mut stats) = match_product(parts, ctx).await?;
     let timestamp = now_micros();
-    let mut created = 0usize;
+    let mut returned = vec![];
     while let Some(row) = rows.next().await {
         let bindings: HashMap<String, serde_json::Value> =
             columns.iter().cloned().zip(row?).collect();
         if !where_accepts(statement.filter, &bindings)? {
             continue;
         }
-        created += create_row_relationships(ctx, schema, &statement, &bindings, timestamp).await?;
+        create_row_relationships(ctx, schema, &statement, &bindings, timestamp).await?;
+        if let Some(rc) = statement.return_clause {
+            let mut bindings = bindings;
+            for rel in statement.rels {
+                if let Some(var) = &rel.var {
+                    let mut data = serde_json::json!({"_type":rel.edge.label});
+                    for (key, expr) in &rel.props {
+                        data[key] = eval::eval_expr(expr, &bindings)?;
+                    }
+                    bindings.insert(var.clone(), data);
+                }
+            }
+            returned.push(eval_return_items(&rc.items, &bindings)?);
+        }
     }
     stats.execution_ms = ctx.start.elapsed().as_millis() as u64;
     Ok(GraphResult {
-        columns: vec!["status".to_string()],
-        rows: vec![vec![serde_json::Value::String(format!(
-            "created {created} relationships"
-        ))]],
+        // A write without RETURN has no fields and produces no records.
+        columns: statement
+            .return_clause
+            .map(build_columns)
+            .unwrap_or_default(),
+        rows: returned,
         stats,
     })
 }

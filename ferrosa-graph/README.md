@@ -675,3 +675,20 @@ duplicate references retain their required value copies. Complex projections
 keep the general evaluator. Bolt serialization consumes owned rows and moves
 strings, map keys and nested values into PackStream values. Wire encoding still
 writes output bytes, and unlimited anchor/PULL batches can still materialize.
+
+## Relationship creation over Bolt
+
+A `MATCH … CREATE` statement without `RETURN` sends no records, including when the match is empty. Declared non-frozen `list<text>` and `list<varchar>` relationship properties preserve order and duplicates. The graph writer accepts 1 to 16,384 strings per list and rejects mixed values. It uses the shared `ferrosa-row-bridge` collection codec.
+
+### Cypher write results and counts
+
+A relationship created between matched nodes can project its type and properties. A node MERGE can apply ON CREATE SET and ON MATCH SET and return the resulting values. SET accepts a literal property map with `+=`. REMOVE can return the changed property, and DELETE or DETACH DELETE can return a count of one deleted variable. An unfiltered `MATCH (n) RETURN count(n)` counts all declared vertex labels in the selected keyspace. An unfiltered `MATCH (n) DETACH DELETE n` deletes across those labels.
+
+Aggregate WITH clauses group before filtering. ORDER BY and LIMIT apply to grouped results. Integer division truncates toward zero, and string size counts Unicode scalar values.
+
+### Cypher projection support
+
+- `SKIP` follows sorting and duplicate removal in the ordered MATCH stream. Regular expressions use the Rust `regex` dialect and match the entire input. String slicing and size use Unicode scalar values.
+- `CALL db.labels() YIELD label` and `CALL db.relationshipTypes() YIELD relationshipType` enumerate declared graph tables visible to the caller. These procedures need a trailing RETURN. Uncorrelated `CALL { … }` executes its body once.
+- Fixed-length paths can project nodes, relationships and Bolt path values. Variable-length traversal still uses bounded breadth-first search. It can count distinct reachable endpoints and project a shortest length for a single start and target. It does not enumerate every possible trail.
+- The `time` crate parses calendar dates, local times and RFC 3339 timestamps. Cypher supports whole-day duration addition to a date and calendar differences between dates. Point support covers two-dimensional Cartesian and geographic coordinates, with distance for Cartesian points. The Bolt encoder emits native temporal and spatial structures.

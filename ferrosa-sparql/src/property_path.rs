@@ -68,6 +68,28 @@ pub fn path_pairs(
                 .map_ok(|(s, o)| (o, s))
                 .boxed()
         }
+        PropertyPathExpression::Alternative(a, b) => {
+            path_pairs(subject, a, object, scope, write_path, cx)
+                .chain(path_pairs(subject, b, object, scope, write_path, cx))
+                .boxed()
+        }
+        PropertyPathExpression::NegatedPropertySet(excluded) => {
+            let excluded = excluded.clone();
+            let subject = subject.clone();
+            let object = object.clone();
+            let op = TripleOp::FullScan {
+                scope: scope.clone(),
+            };
+            triple_stream(&op, write_path, cx)
+                .try_filter_map(move |(s, p, o)| {
+                    let s = node_term(&s);
+                    let keep = !excluded.iter().any(|n| n.as_str() == p)
+                        && matches_endpoint(&subject, &s)
+                        && matches_endpoint(&object, &o);
+                    ready(Ok(keep.then_some((s, o))))
+                })
+                .boxed()
+        }
         _ => fail(SparqlError::Plan(format!(
             "unsupported property path expression: {path:?}"
         ))),
@@ -83,14 +105,18 @@ pub(crate) fn pair_to_binding(
     o: Binding,
 ) -> Option<Solution> {
     let mut row = Solution::new();
-    if let TermPattern::Variable(var) = subject {
-        row.insert(var.as_str().to_string(), s);
-    }
-    if let TermPattern::Variable(var) = object {
-        if row.get(var.as_str()).is_some_and(|existing| *existing != o) {
+    // A sequence path is lowered to hops joined by an anonymous node.
+    // Use the same non-projectable key as the triple-pattern executor.
+    for (endpoint, value) in [(subject, s), (object, o)] {
+        let key = match endpoint {
+            TermPattern::Variable(var) => var.as_str().to_owned(),
+            TermPattern::BlankNode(node) => format!("_:{}", node.as_str()),
+            _ => continue,
+        };
+        if row.get(&key).is_some_and(|existing| *existing != value) {
             return None;
         }
-        row.insert(var.as_str().to_string(), o);
+        row.insert(key, value);
     }
     Some(row)
 }
@@ -132,15 +158,31 @@ impl Env {
 
     /// The start nodes for `subject`: the constant itself, or every distinct
     /// subject of a `predicate` edge (de-duplicated through a spilling set).
-    fn starts(&self, subject: &TermPattern, predicate: &str) -> NodeStream {
+    fn starts(&self, subject: &TermPattern, predicate: &str, zero: bool) -> NodeStream {
         match subject {
             TermPattern::NamedNode(n) => stream::iter([Ok(node_term(n.as_str()))]).boxed(),
             TermPattern::Literal(l) => stream::iter([Ok(Binding::from_literal(l))]).boxed(),
             _ => {
                 let mut seen = self.cx.dedup("sparql-path-starts");
-                self.all_edges(predicate)
-                    .try_filter_map(move |(s, _, _)| {
-                        let start = node_term(&s);
+                let nodes: NodeStream = if zero {
+                    // Zero-length paths include object-only nodes and unrelated predicates.
+                    triple_stream(
+                        &TripleOp::FullScan {
+                            scope: self.scope.clone(),
+                        },
+                        &self.write_path,
+                        &self.cx,
+                    )
+                    .map_ok(|(s, _, o)| stream::iter([Ok(node_term(&s)), Ok(o)]))
+                    .try_flatten()
+                    .boxed()
+                } else {
+                    self.all_edges(predicate)
+                        .map_ok(|(s, _, _)| node_term(&s))
+                        .boxed()
+                };
+                nodes
+                    .try_filter_map(move |start| {
                         let fresh = term_key(&start).and_then(|key| seen.insert(&key));
                         ready(fresh.map(|fresh| fresh.then_some(start)))
                     })
@@ -181,8 +223,7 @@ fn single_hop(
 /// Transitive closure (OneOrMore / ZeroOrMore): one BFS per start node.
 ///
 /// When `include_start` is true (ZeroOrMore) the start is paired with itself;
-/// otherwise at least one hop is required, and the start is never reported
-/// even when a cycle leads back to it.
+/// otherwise a cycle can rediscover the start after at least one hop.
 fn closure(
     subject: &TermPattern,
     inner: &PropertyPathExpression,
@@ -195,7 +236,7 @@ fn closure(
         Err(e) => return fail(e),
     };
     let object = Arc::new(object.clone());
-    let starts = env.starts(subject, &predicate);
+    let starts = env.starts(subject, &predicate, include_start);
     starts
         .map_ok(move |start| {
             bfs(
@@ -222,7 +263,7 @@ fn zero_or_one(
         Err(e) => return fail(e),
     };
     let object = Arc::new(object.clone());
-    env.starts(subject, &predicate)
+    env.starts(subject, &predicate, true)
         .map_ok(move |start| {
             let hops = env.out_edges(&start, &predicate);
             let object_hop = Arc::clone(&object);
@@ -284,9 +325,10 @@ fn bfs(
     include_start: bool,
 ) -> PairStream {
     let mut visited = env.cx.dedup("sparql-path-visited");
-    let seeded = term_key(&start).and_then(|key| visited.insert(&key));
-    if let Err(e) = seeded {
-        return fail(e);
+    if include_start {
+        if let Err(e) = term_key(&start).and_then(|key| visited.insert(&key)) {
+            return fail(e);
+        }
     }
     let edges = Some(env.out_edges(&start, &predicate));
     let state = Bfs {

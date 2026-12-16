@@ -372,3 +372,12 @@ policy, not native PostgreSQL default transaction-timeout parity.
 | PG-TSTZ-01 | A `timestamptz` column typed `timestamp` (OID 1114) on some path, because CQL has one timestamp cell type | A driver decodes the wrong type or renders without the zone; an ORM's schema check fails | Stored marker `pg.column_type.<col>` read only through `pg_types::table_column_type`, which every typing path calls (scan schema, RETURNING, parameter inference, `pg_attribute`, CHECK, triggers); a marker on a non-timestamp column is an error. `timestamptz[]` refused (`0A000`). Tests: `tests/pg_timestamptz.rs` (RowDescription, `pg_attribute`, parameter OIDs, ADD/DROP COLUMN), `ddl::tests::a_timestamptz_column_is_a_marked_timestamp_cell` |
 | PG-TSTZ-02 | A zone offset in text applied to a `timestamp` column, or dropped for a `timestamptz` column | The stored instant differs from what the writer meant | `timestamptz` text is coerced with its offset (`query::column_value_to_cql`); an offset written to a `timestamp` column is refused `0A000` (PostgreSQL discards it); malformed text `22007`. Tests: `text_literals_into_timestamp_columns_read_back_in_postgres_text`, `a_zone_offset_into_a_timestamp_column_is_refused_by_name` |
 | PG-TSTZ-03 | A `::type` cast in `INSERT ... VALUES` parsed and then ignored | The column receives the uncast value (wrong value or wrong type accepted) | The parser resolves the cast to an engine type or refuses it by name (`0A000`); the front end applies it with `ferrosa_sql::cast_value`, the general cast. Tests: `a_cast_is_applied_before_the_column_sees_the_value` (`'12'::int` into a timestamptz column is `42804`), `casts_in_values_are_applied_and_type_their_parameters` |
+
+## Standalone SERIAL recovery
+
+Missing, corrupt or exhausted counters cause allocation errors. Restoring a
+stale counter risks reusing old values. Include the matching pg-serial-*.json
+files when backing up or restoring standalone data. Automatic counter recovery
+from table contents and replicated sequences are unsupported. DROP TABLE and
+failed table creation can leave unreferenced counter and lock files. A new
+table uses fresh UUIDs.

@@ -75,6 +75,82 @@ fn adjacency_keyspace_metadata(
     }
 }
 
+/// Resolve all participating vertex labels and check every permission before
+/// executing the first plan, including when the first label is empty.
+fn unlabelled_vertex_plans(
+    snap: &ferrosa_schema::SchemaSnapshot,
+    auth: &AuthContext,
+    keyspace: &str,
+    statement: &Statement,
+) -> Result<Option<Vec<PhysicalPlan>>> {
+    let pattern = match statement {
+        Statement::Match {
+            pattern,
+            where_clause: None,
+            return_clause,
+        } if return_clause.items.len() == 1
+            && return_clause.limit.is_none()
+            && return_clause.order_by.is_empty() =>
+        {
+            pattern
+        }
+        Statement::Delete {
+            pattern,
+            where_clause: None,
+            detach: true,
+            return_clause: None,
+            ..
+        } => pattern,
+        _ => return Ok(None),
+    };
+    let [Pattern::Node {
+        var: Some(var),
+        label: None,
+        props,
+    }] = pattern.as_slice()
+    else {
+        return Ok(None);
+    };
+    if !props.is_empty() {
+        return Ok(None);
+    }
+    match statement {
+        Statement::Match { return_clause, .. } => {
+            let Expr::Function { name, args } = &return_clause.items[0].expr else {
+                return Ok(None);
+            };
+            if !name.eq_ignore_ascii_case("count")
+                || !(args.is_empty() || matches!(args.as_slice(),[Expr::Var(v)] if v==var||v=="*"))
+            {
+                return Ok(None);
+            }
+        }
+        Statement::Delete { variables, .. } if variables.len() == 1 && variables[0] == *var => {}
+        _ => return Ok(None),
+    }
+    let mut plans = Vec::new();
+    for meta in snap.tables.values().filter(|m| {
+        m.keyspace == keyspace
+            && m.extensions
+                .get("graph.type")
+                .is_some_and(|v| v == "vertex")
+    }) {
+        let Some(label) = meta.extensions.get("graph.label") else {
+            continue;
+        };
+        let mut arm = statement.clone();
+        if let Statement::Match { pattern, .. } | Statement::Delete { pattern, .. } = &mut arm {
+            pattern[0] = Pattern::Node {
+                var: Some(var.clone()),
+                label: Some(label.clone()),
+                props: vec![],
+            };
+        }
+        plans.push(plan(validate(snap, auth, keyspace, arm)?)?);
+    }
+    Ok(Some(plans))
+}
+
 /// Present an already-complete, fixed-size [`GraphResult`] in the streaming
 /// shape: FOREACH's single status row and the missing-label empty result.
 /// Neither scales with stored data.
@@ -1780,6 +1856,44 @@ impl GraphEngine {
         statement: Statement,
         request: QueryRequest<'_>,
     ) -> Result<(Vec<String>, RowStream<'static>, QueryStats)> {
+        let mut statement = statement;
+        if let Statement::Unwind { expr, .. } = &mut statement {
+            if let Expr::Function { name, args } = expr {
+                if args.is_empty() && matches!(name.as_str(), "db.labels" | "db.relationshipTypes")
+                {
+                    let kind = if name == "db.labels" {
+                        "vertex"
+                    } else {
+                        "edge"
+                    };
+                    let snap = self.schema.snapshot();
+                    let labels = snap
+                        .tables
+                        .values()
+                        .filter(|m| {
+                            m.keyspace == request.keyspace
+                                && m.extensions.get("graph.type").is_some_and(|v| v == kind)
+                        })
+                        .filter(|m| {
+                            check_permission(
+                                &snap,
+                                request.auth,
+                                Permission::Select,
+                                &Resource::Table(m.keyspace.clone(), m.name.clone()),
+                            )
+                            .is_ok()
+                        })
+                        .filter_map(|m| m.extensions.get("graph.label").cloned())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    *expr = Expr::List(
+                        labels
+                            .into_iter()
+                            .map(|v| Expr::Literal(Literal::String(v)))
+                            .collect(),
+                    );
+                }
+            }
+        }
         if let Statement::Foreach { var, list, body } = statement {
             let result = self.execute_foreach(&var, &list, &body, request).await?;
             return Ok(buffered_as_stream(result));
@@ -1791,6 +1905,17 @@ impl GraphEngine {
             return_clause,
         } = statement
         {
+            if imports.is_empty() {
+                let (columns, rows, stats) =
+                    self.execute_statement_streaming(*inner, request).await?;
+                if let Some(rc) = return_clause {
+                    let mut trailing = TrailingReturn::new(&rc, &self.config)?;
+                    trailing.feed_rows(&HashMap::new(), &columns, rows).await?;
+                    let (columns, rows) = trailing.finish(&self.config)?;
+                    return Ok((columns, rows, stats));
+                }
+                return Ok((columns, rows, stats));
+            }
             return self
                 .execute_call_subquery(*outer, &imports, *inner, return_clause, request)
                 .await;
@@ -1803,6 +1928,42 @@ impl GraphEngine {
         } = &statement
         {
             return self.execute_unwind_write(expr, var, inner, request).await;
+        }
+        if let Statement::MatchWith {
+            pattern,
+            where_clause,
+            with_pipeline,
+            return_clause,
+        } = &statement
+        {
+            if return_has_aggregate(&with_pipeline.clause) {
+                use futures::TryStreamExt as _;
+                validate(
+                    &self.schema.snapshot(),
+                    request.auth,
+                    request.keyspace,
+                    statement.clone(),
+                )?;
+                let grouped = Statement::Match {
+                    pattern: pattern.clone(),
+                    where_clause: where_clause.clone(),
+                    return_clause: with_pipeline.clause.clone(),
+                };
+                let (cols, mut rows, stats) =
+                    self.execute_statement_streaming(grouped, request).await?;
+                let mut trailing = TrailingReturn::new(return_clause, &self.config)?;
+                while let Some(row) = rows.try_next().await? {
+                    let binding = cols.iter().cloned().zip(row).collect();
+                    if let Some(filter) = &with_pipeline.where_clause {
+                        if eval_expr(filter, &binding)? != Value::Bool(true) {
+                            continue;
+                        }
+                    }
+                    trailing.feed(&binding)?;
+                }
+                let (columns, rows) = trailing.finish(&self.config)?;
+                return Ok((columns, rows, stats));
+            }
         }
         self.execute_statement_streaming(statement, request).await
     }
@@ -2006,6 +2167,33 @@ impl GraphEngine {
             self.ensure_adjacency_ready(keyspace).await?;
         }
         let snap = self.schema.snapshot();
+        if let Some(plans) = unlabelled_vertex_plans(&snap, auth, keyspace, &statement)? {
+            use futures::TryStreamExt as _;
+            let mut count = 0_i64;
+            let mut stats = QueryStats::default();
+            for physical in plans {
+                let (_, mut rows, part) =
+                    execute_streaming_owned(physical, self.owned_exec_ctx(keyspace)).await?;
+                stats.vertices_read += part.vertices_read;
+                stats.edges_read += part.edges_read;
+                stats.vertices_deleted += part.vertices_deleted;
+                stats.edges_deleted += part.edges_deleted;
+                stats.execution_ms += part.execution_ms;
+                while let Some(row) = rows.try_next().await? {
+                    if matches!(statement, Statement::Match { .. }) {
+                        count += row.first().and_then(Value::as_i64).ok_or_else(|| {
+                            GraphError::Internal("expected per-label vertex count".into())
+                        })?;
+                    }
+                }
+            }
+            let (columns, rows) = if let Statement::Match { return_clause, .. } = &statement {
+                (build_columns(return_clause), vec![vec![Value::from(count)]])
+            } else {
+                (vec![], vec![])
+            };
+            return Ok((columns, stream_from_rows(rows), stats));
+        }
         let logical = match validate(&snap, auth, keyspace, statement.clone()) {
             Ok(logical) => logical,
             Err(GraphError::Validation(msg))
@@ -2728,6 +2916,7 @@ fn bind_return_clause_params(
                 })
             })
             .collect::<Result<Vec<_>>>()?,
+        skip: clause.skip,
         limit: clause.limit,
     })
 }
@@ -2740,6 +2929,7 @@ fn bind_assignments_params(
         .into_iter()
         .map(|assignment| {
             Ok(Assignment {
+                on_create: assignment.on_create,
                 var: assignment.var,
                 property: assignment.property,
                 value: bind_expr_params(assignment.value, params)?,
@@ -2868,10 +3058,14 @@ fn bind_statement_params(
                 .transpose()?,
         },
         Statement::Remove {
+            return_clause,
             pattern,
             where_clause,
             items,
         } => Statement::Remove {
+            return_clause: return_clause
+                .map(|clause| bind_return_clause_params(clause, params))
+                .transpose()?,
             pattern: bind_patterns_params(pattern, params)?,
             where_clause: where_clause
                 .map(|expr| bind_expr_params(expr, params))
@@ -2881,11 +3075,15 @@ fn bind_statement_params(
             items,
         },
         Statement::Delete {
+            return_clause,
             pattern,
             where_clause,
             detach,
             variables,
         } => Statement::Delete {
+            return_clause: return_clause
+                .map(|clause| bind_return_clause_params(clause, params))
+                .transpose()?,
             pattern: bind_patterns_params(pattern, params)?,
             where_clause: where_clause
                 .map(|expr| bind_expr_params(expr, params))
@@ -2914,10 +3112,14 @@ fn bind_statement_params(
                 .transpose()?,
         },
         Statement::MatchCreate {
+            return_clause,
             pattern,
             where_clause,
             create,
         } => Statement::MatchCreate {
+            return_clause: return_clause
+                .map(|clause| bind_return_clause_params(clause, params))
+                .transpose()?,
             pattern: bind_patterns_params(pattern, params)?,
             where_clause: where_clause
                 .map(|expr| bind_expr_params(expr, params))
@@ -2959,6 +3161,9 @@ fn bind_statement_params(
 fn project_imports(outer: Statement, imports: &[String]) -> Result<Statement> {
     match outer {
         Statement::Match {
+            ref return_clause, ..
+        } if !return_clause.items.is_empty() => Ok(outer),
+        Statement::Match {
             pattern,
             where_clause,
             ..
@@ -2975,6 +3180,7 @@ fn project_imports(outer: Statement, imports: &[String]) -> Result<Statement> {
                     })
                     .collect(),
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         }),
@@ -2998,12 +3204,12 @@ fn statement_is_returning(stmt: &Statement) -> bool {
         Statement::Merge { return_clause, .. } => return_clause.is_some(),
         Statement::Set { return_clause, .. } => return_clause.is_some(),
         Statement::CallSubquery { return_clause, .. } => return_clause.is_some(),
-        Statement::Remove { .. }
-        | Statement::Delete { .. }
-        | Statement::MatchCreate { .. }
-        | Statement::Foreach { .. }
-        | Statement::Subscribe { .. }
-        | Statement::Unsubscribe { .. } => false,
+        Statement::Remove { return_clause, .. }
+        | Statement::Delete { return_clause, .. }
+        | Statement::MatchCreate { return_clause, .. } => return_clause.is_some(),
+        Statement::Foreach { .. } | Statement::Subscribe { .. } | Statement::Unsubscribe { .. } => {
+            false
+        }
     }
 }
 
@@ -3412,7 +3618,7 @@ fn value_to_expr(value: &Value) -> Result<Expr> {
 /// `replacement` (the materialized current element). A nested FOREACH/comprehension
 /// that rebinds the same name shadows the outer binding, so substitution stops at
 /// the shadowing scope.
-fn subst_var_expr(expr: Expr, var: &str, replacement: &Expr) -> Expr {
+pub(crate) fn subst_var_expr(expr: Expr, var: &str, replacement: &Expr) -> Expr {
     let recur = |e: Expr| subst_var_expr(e, var, replacement);
     let boxed = |e: Box<Expr>| Box::new(subst_var_expr(*e, var, replacement));
     match expr {
@@ -3593,6 +3799,7 @@ fn subst_var_statement(stmt: Statement, var: &str, replacement: &Expr) -> Statem
             set_clause: set_clause
                 .into_iter()
                 .map(|a| Assignment {
+                    on_create: a.on_create,
                     var: a.var,
                     property: a.property,
                     value: subst_var_expr(a.value, var, replacement),
@@ -3614,6 +3821,7 @@ fn subst_var_statement(stmt: Statement, var: &str, replacement: &Expr) -> Statem
             assignments: assignments
                 .into_iter()
                 .map(|a| Assignment {
+                    on_create: a.on_create,
                     var: a.var,
                     property: a.property,
                     value: subst_var_expr(a.value, var, replacement),
@@ -3729,6 +3937,7 @@ fn subst_var_return_clause(rc: ReturnClause, var: &str, replacement: &Expr) -> R
                 direction: o.direction,
             })
             .collect(),
+        skip: rc.skip,
         limit: rc.limit,
     }
 }
@@ -3843,6 +4052,7 @@ fn fold_constants_statement(stmt: Statement) -> Result<Statement> {
                 .into_iter()
                 .map(|a| {
                     Ok(Assignment {
+                        on_create: a.on_create,
                         var: a.var,
                         property: a.property,
                         value: fold_expr(a.value)?,
@@ -3863,6 +4073,7 @@ fn fold_constants_statement(stmt: Statement) -> Result<Statement> {
                 .into_iter()
                 .map(|a| {
                     Ok(Assignment {
+                        on_create: a.on_create,
                         var: a.var,
                         property: a.property,
                         value: fold_expr(a.value)?,
@@ -3976,6 +4187,7 @@ fn format_plan(plan: &PhysicalPlan) -> String {
             out
         }
         PhysicalPlan::RemoveProperties {
+            return_clause: _,
             expand,
             items,
             variable_tables,
@@ -4009,6 +4221,7 @@ fn format_plan(plan: &PhysicalPlan) -> String {
             out
         }
         PhysicalPlan::DeleteNodes {
+            return_clause: _,
             expand,
             variables,
             detach,
@@ -4583,6 +4796,7 @@ mod tests {
                     alias: None,
                 }],
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         };
@@ -4857,6 +5071,7 @@ mod tests {
                 alias: Some(alias.to_string()),
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         }
     }
@@ -4930,6 +5145,7 @@ mod tests {
                 alias: Some("one".into()),
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
         let rows = vec![

@@ -1551,6 +1551,7 @@ impl FerrosStateMachine {
         // Propagate full state to local Schema if present.
         if let Some(schema) = &self.schema {
             let snap = ferrosa_schema::SchemaSnapshot {
+                vector_extension: None,
                 version: self.state.schema_version,
                 keyspaces: self
                     .state

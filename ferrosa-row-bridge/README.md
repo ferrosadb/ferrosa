@@ -135,3 +135,17 @@ The PostgreSQL consumer pulls owned rows lazily from `OwnedPartitionRows`, witho
 `projected_storage_to_table(storage_to_table, wanted)` is the mapping to decode a
 projected scan with: ordinals outside `wanted` map to `usize::MAX`, so the
 value-elided cells a projected read carries for liveness are never decoded.
+
+## Cell metadata and list paths
+
+The row visitor lets keyed CQL projections inspect source cells while
+decoding the row. It borrows storage rows for the duration of the visit.
+List prepends generate time UUID paths in reverse write order while preserving
+element order within a single prepend.
+
+## Native UDT fields
+
+A non-frozen UDT assembles live cells by the two-byte position in the
+declared field list. Missing sibling fields are null. If all fields have been
+deleted or expired the column itself is null. A frozen UDT continues to
+decode as one whole value.

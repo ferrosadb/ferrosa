@@ -9,8 +9,7 @@ executive_summary: >
   nested-loop join, and serializes results as SPARQL JSON/XML/N-Triples/Turtle
   over an axum HTTP surface. Default and named graphs have separate partitions; cross-graph
   operations fail loud rather than silently retarget. Significant gaps remain:
-  no authentication, no OPTIONAL/MINUS, UNION is concat-only, and property paths
-  load the full predicate adjacency into memory.
+  no authentication, no merged FROM datasets and no arbitrary nested property paths.
 ---
 
 # ferrosa-sparql — Architecture Overview
@@ -142,6 +141,20 @@ Front-end leaf: depends on `ferrosa-cluster`, `ferrosa-storage`,
 on only by the `ferrosa` binary. See the
 [root crate index](../../specs/crates.md) for the full graph.
 
+## Branches and graph scope
+
+UNION chains independent solution streams and keeps duplicates. OPTIONAL streams
+compatible extensions or emits the original row once when none match. MINUS
+requires a shared variable as well as compatibility. Direct EXISTS filters seed
+the test pattern with the current solution. VALUES joins inline bindings with
+UNDEF omitted. One FROM selects a graph partition, including DESCRIBE lookups.
+A WITH update validates its inferred dataset against all write templates.
+
+For zero-length paths with unbound starts the executor scans both ends of all
+edges and spills distinct starts. A positive closure can rediscover its starting
+node through a cycle. Alternatives chain paths and negated sets exclude matching
+predicates from a scoped scan.
+
 ## Extend / BIND execution (t_c5b544d4)
 
 `QueryPlan::steps` retains triple-operation and filter indices plus Extend and
@@ -216,3 +229,7 @@ execution limits rather than fully pipelined.
 The binary supplies a shared live `ArcSwap<WritePath>` rather than a permanent standalone path. Each query or update snapshots that source once. Updates reject pair-secondary authority before table registration; the selected pair coordinator also enforces authority during mutation admission.
 
 All SPARQL inserts and tombstones use the deployment coordinator. Pair updates request RF2 QUORUM, including the configured singleton S3 barrier; unavailable and degraded paths reject writes. Cluster updates use the coordinator’s configured default consistency and replication factor. These are per-row acknowledgments; an update request is not a distributed atomic transaction.
+
+## Grouped reductions
+
+Partial aggregate states are keyed by the group and merged after spill. Ordered projected input can feed GROUP_CONCAT. Its final string still requires space proportional to the result. Empty groups and type errors have separate states. Decimal arithmetic is limited by the precision and range of rust_decimal. Unsupported input algebra is rejected.

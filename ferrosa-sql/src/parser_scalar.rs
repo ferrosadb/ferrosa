@@ -122,9 +122,23 @@ impl Parser {
             });
         }
         let negated = matches!(self.peek(), Some(Tok::Not))
-            && (self.peek_word_at(1, "IN") || self.peek_word_at(1, "BETWEEN"));
+            && (self.peek_word_at(1, "IN")
+                || self.peek_word_at(1, "BETWEEN")
+                || self.peek_word_at(1, "LIKE"));
         if negated {
             self.next();
+        }
+        if self.peek_word("LIKE") {
+            self.next();
+            let predicate = binary(BinOp::Like, left, self.scalar_concat()?);
+            return Ok(if negated {
+                ScalarExpr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(predicate),
+                }
+            } else {
+                predicate
+            });
         }
         if self.peek_word("IN") {
             self.next();
@@ -165,6 +179,20 @@ impl Parser {
         Ok(left)
     }
 
+    pub(super) fn vector_distance(&mut self, left: ScalarExpr) -> Result<ScalarExpr, ParseError> {
+        let name = match self.next() {
+            Some(Tok::VectorDistance('-')) => "l2_distance",
+            Some(Tok::VectorDistance('=')) => "cosine_distance",
+            Some(Tok::VectorDistance('#')) => "vector_negative_inner_product",
+            _ => return Err(ParseError::BadToken("expected vector operator".into())),
+        };
+        let right = self.scalar_additive()?;
+        Ok(ScalarExpr::Func {
+            name: name.into(),
+            args: vec![left, right],
+        })
+    }
+
     fn scalar_concat(&mut self) -> Result<ScalarExpr, ParseError> {
         let mut left = self.scalar_additive()?;
         let base = self.depth;
@@ -172,6 +200,20 @@ impl Parser {
         // left-associative, between additive and comparison.
         loop {
             let op = match self.peek() {
+                Some(Tok::VectorDistance(_)) => {
+                    self.deepen()?;
+                    left = self.vector_distance(left)?;
+                    continue;
+                }
+                Some(Tok::Contains) => {
+                    self.deepen()?;
+                    self.next();
+                    left = ScalarExpr::Func {
+                        name: "jsonb_contains".into(),
+                        args: vec![left, self.scalar_additive()?],
+                    };
+                    continue;
+                }
                 Some(Tok::Concat) => BinOp::Concat,
                 Some(Tok::Arrow) => BinOp::JsonGet,
                 Some(Tok::ArrowText) => BinOp::JsonGetText,
@@ -250,6 +292,7 @@ impl Parser {
     /// `::type` casts and `AT TIME ZONE zone`, left-associative.
     fn scalar_postfix(&mut self) -> Result<ScalarExpr, ParseError> {
         let mut expr = self.scalar_primary()?;
+        let base = self.depth;
         loop {
             if matches!(self.peek(), Some(Tok::Cast)) {
                 self.next();
@@ -257,6 +300,14 @@ impl Parser {
                 expr = ScalarExpr::Cast {
                     expr: Box::new(expr),
                     ty,
+                };
+            } else if self.eat(&Tok::LBracket) {
+                let index = self.parse_scalar_expr()?;
+                self.expect(&Tok::RBracket, "]")?;
+                self.deepen()?;
+                expr = ScalarExpr::Func {
+                    name: "array_element".into(),
+                    args: vec![expr, index],
                 };
             } else if self.peek_word("AT") && self.peek_word_at(1, "TIME") {
                 self.next();
@@ -268,6 +319,7 @@ impl Parser {
                     zone: Box::new(zone),
                 };
             } else {
+                self.depth = base;
                 return Ok(expr);
             }
         }
@@ -433,9 +485,90 @@ impl Parser {
         })
     }
 
+    fn window(&mut self, function: crate::ast::WindowFunction) -> Result<ScalarExpr, ParseError> {
+        self.expect_word("OVER")?;
+        self.expect(&Tok::LParen, "(")?;
+        let partition = if self.peek_word("PARTITION") {
+            self.next();
+            self.expect_word("BY")?;
+            self.parse_column_list()?
+        } else {
+            Vec::new()
+        };
+        let mut order = Vec::new();
+        if self.eat(&Tok::Order) {
+            self.expect_word("BY")?;
+            for item in self.parse_order_by()? {
+                if item.distance.is_some() {
+                    return Err(ParseError::Unsupported("window distance ordering".into()));
+                }
+                order.push((item.column, item.dir));
+            }
+        }
+        self.expect(&Tok::RParen, ")")?;
+        Ok(ScalarExpr::Window {
+            function,
+            partition,
+            order,
+        })
+    }
+
+    fn fold_call(&mut self, name: String) -> Result<ScalarExpr, ParseError> {
+        use crate::ast::FoldFunction;
+        let arg = Box::new(self.parse_scalar_expr()?);
+        let function = if name.eq_ignore_ascii_case("string_agg") {
+            if !self.eat(&Tok::Comma) {
+                return Err(ParseError::UnsupportedAggregate(name));
+            }
+            let Some(Tok::Str(delimiter)) = self.next() else {
+                return Err(ParseError::Unsupported(
+                    "string_agg requires literal delimiter".into(),
+                ));
+            };
+            let mut order = Vec::new();
+            if self.eat(&Tok::Order) {
+                self.expect_word("BY")?;
+                for key in self.parse_order_by()? {
+                    if key.distance.is_some() {
+                        return Err(ParseError::Unsupported("ordered aggregate distance".into()));
+                    }
+                    order.push((key.column, key.dir));
+                }
+            }
+            FoldFunction::StringAgg { delimiter, order }
+        } else if name.eq_ignore_ascii_case("bool_and") {
+            FoldFunction::BoolAnd
+        } else {
+            FoldFunction::BoolOr
+        };
+        self.expect(&Tok::RParen, ")")?;
+        Ok(ScalarExpr::Fold { function, arg })
+    }
+
     /// `name(args)` after the name; aggregates become [`ScalarExpr::Aggregate`].
     fn scalar_call(&mut self, name: String) -> Result<ScalarExpr, ParseError> {
         self.expect(&Tok::LParen, "(")?;
+        use crate::ast::WindowFunction;
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "string_agg" | "bool_and" | "bool_or"
+        ) {
+            return self.fold_call(name);
+        }
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "row_number" | "rank" | "lag"
+        ) {
+            let function = if name.eq_ignore_ascii_case("lag") {
+                WindowFunction::Lag(self.parse_column_ref()?)
+            } else if name.eq_ignore_ascii_case("rank") {
+                WindowFunction::Rank
+            } else {
+                WindowFunction::RowNumber
+            };
+            self.expect(&Tok::RParen, ")")?;
+            return self.window(function);
+        }
         if !name.contains('.') && is_aggregate_name(&name.to_ascii_uppercase()) {
             let func = aggregate_func(&name.to_ascii_uppercase())
                 .ok_or_else(|| ParseError::UnsupportedAggregate(name.clone()))?;
@@ -445,8 +578,45 @@ impl Parser {
                 AggArg::Column(self.parse_column_ref()?)
             };
             self.expect(&Tok::RParen, ")")?;
+            if self.peek_word("OVER") {
+                if let (crate::exec::AggFunc::Sum, AggArg::Column(c)) = (func, arg) {
+                    return self.window(WindowFunction::Sum(c));
+                }
+                return Err(ParseError::Unsupported("window aggregate".into()));
+            }
             return Ok(ScalarExpr::Aggregate { func, arg });
         }
+        if name.eq_ignore_ascii_case("position") {
+            let needle = self.nested(Self::scalar_concat)?;
+            self.expect_word("IN")?;
+            let haystack = self.parse_scalar_expr()?;
+            self.expect(&Tok::RParen, ")")?;
+            return Ok(ScalarExpr::Func {
+                name,
+                args: vec![needle, haystack],
+            });
+        }
+        if name.eq_ignore_ascii_case("substring") {
+            let mut args = vec![self.parse_scalar_expr()?];
+            if self.eat(&Tok::From) {
+                args.push(self.parse_scalar_expr()?);
+                if self.peek_word("FOR") {
+                    self.next();
+                    args.push(self.parse_scalar_expr()?);
+                }
+            } else {
+                while self.eat(&Tok::Comma) {
+                    args.push(self.parse_scalar_expr()?);
+                }
+            }
+            self.expect(&Tok::RParen, ")")?;
+            return Ok(ScalarExpr::Func { name, args });
+        }
+        let name = if name.eq_ignore_ascii_case("trim") {
+            "btrim".into()
+        } else {
+            name
+        };
         let args = self.scalar_list(&Tok::RParen)?;
         Ok(ScalarExpr::Func { name, args })
     }

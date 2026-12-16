@@ -29,6 +29,7 @@ pub mod event;
 pub mod fnf_gate;
 pub mod frame;
 mod hex;
+mod json_dml;
 pub mod lexer;
 pub mod local_lwt;
 pub mod lwt_condition;
@@ -48,6 +49,7 @@ pub mod result_cursor;
 #[cfg(test)]
 mod result_size_ratchets;
 pub mod router;
+mod scalar_projection;
 pub mod server;
 pub mod session;
 pub mod subscribe;

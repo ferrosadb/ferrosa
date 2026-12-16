@@ -35,6 +35,8 @@ pub enum ArithOp {
     Sub,
     Mul,
     Div,
+    Mod,
+    Pow,
 }
 
 /// Sort direction.
@@ -246,6 +248,7 @@ pub struct ReturnClause {
     pub distinct: bool,
     pub items: Vec<ReturnItem>,
     pub order_by: Vec<OrderItem>,
+    pub skip: usize,
     pub limit: Option<i64>,
 }
 
@@ -258,6 +261,8 @@ pub struct WithPipeline {
 /// A property assignment in a SET clause: `n.name = 'Bob'`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assignment {
+    /// Restrict a MERGE assignment to newly created (true) or matched (false) bindings.
+    pub on_create: Option<bool>,
     pub var: String,
     pub property: String,
     pub value: Expr,
@@ -332,6 +337,7 @@ pub enum Statement {
     /// `MATCH pattern [WHERE expr] CREATE (a)-[:R {..}]->(b), ...`: one
     /// relationship per matched row, between nodes the MATCH bound.
     MatchCreate {
+        return_clause: Option<ReturnClause>,
         pattern: Vec<Pattern>,
         where_clause: Option<Expr>,
         create: Vec<Pattern>,
@@ -350,12 +356,14 @@ pub enum Statement {
     },
     /// `MATCH pattern [WHERE expr] REMOVE items`
     Remove {
+        return_clause: Option<ReturnClause>,
         pattern: Vec<Pattern>,
         where_clause: Option<Expr>,
         items: Vec<RemoveItem>,
     },
     /// `MATCH pattern [WHERE expr] [DETACH] DELETE vars`
     Delete {
+        return_clause: Option<ReturnClause>,
         pattern: Vec<Pattern>,
         where_clause: Option<Expr>,
         detach: bool,
@@ -457,6 +465,7 @@ mod tests {
                     alias: None,
                 }],
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         };

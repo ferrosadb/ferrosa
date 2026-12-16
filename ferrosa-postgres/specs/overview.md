@@ -528,3 +528,63 @@ Unfiltered `COUNT(*)` on tables with one partition-key column and no clustering/
 Scans consume each owned storage partition through the row bridge, retaining text/blob payload backing in CQL and SQL values. Own writes and MVCC images remain immutable value owners; cloning a text/blob value shares its payload. The direct row encoder borrows these values while appending protocol bytes to its reusable output buffer. The per-row bounded producer channel, MVCC key tracking, storage reconciliation and final wire serialization still have costs; this ownership change does not claim those waits or all scan bottlenecks are eliminated.
 
 The PostgreSQL consumer pulls owned rows lazily from `OwnedPartitionRows`, without collecting a second decoded partition buffer. A decoding failure terminates the iterator and records a statement failure; a streamed prefix never becomes a successful truncated result.
+
+## Session settings and vectors
+
+The connection owns the startup name, current name and pending transactional value. Simple and extended execution share the settings implementation. SHOW reads the session value, including a pending change. Commit publishes the new name and rollback discards it.
+
+The SQL type distinguishes a vector from ordinary text. The storage provider converts between canonical bracketed text and CQL float vectors, with width checked against the declared column.
+
+An INSERT without a column list binds VALUES to declared columns in order, skipping synthetic keys. Trailing columns follow the same defaults as an explicit partial column list.
+
+## Information schema projections
+
+The catalog loader resolves information_schema.tables and
+information_schema.columns to in-memory tables generated from the schema
+snapshot. They use the pg_attribute ordinal calculation and exclude reserved
+columns. Declared primary keys and NOT NULL extensions determine is_nullable.
+The projections expose a subset of the PostgreSQL columns and do not model
+views or privilege-based filtering. Unknown relation names return 42P01.
+
+## Built-in vector registration
+
+The direct DDL executor persists one immutable registration event at
+`pg-vector-extension.json` in the engine data directory. The schema write
+lock serializes this write with publication to SchemaSnapshot. On startup
+the PostgreSQL listener reads the bounded event and rejects a conflicting
+snapshot. The fixed extension name has one reserved synthetic catalog OID.
+A transaction records the event in its DDL batch until commit. Rollback
+discards it. The existing partial-commit behavior for mixed DDL applies.
+Both extension catalogs project the same committed entry.
+
+## Standalone SERIAL
+
+New standalone bigserial columns store an int8 sequence UUID under
+pg.bigserial_sequence. Existing and replicated bigserial columns retain D15.
+Each serial4 column stores a fresh UUID under pg.column_serial in its table
+metadata. ClusterDdl initializes a counter in the engine data directory before
+applying CREATE TABLE through the direct path. INSERT reserves one range for
+all rows omitting that column. An exclusive file lock protects read, checked
+addition and durable replacement via persist_bounded_json. Counter advancement
+survives transaction rollback. The standalone counter cannot safely allocate
+across replicas, so paired and clustered allocation is refused.
+
+## HNSW DDL
+
+The standalone executor submits IndexType::Vector metadata through DdlPath.
+The column supplies the dimension. The operator class selects cosine,
+dot_product or euclidean. The schema and system index record carry the method,
+metric, build parameters and pg_opclass. Transaction replay checks the table
+UUID. The direct path waits for vector registration and zero pending generations,
+refusing success if the table, path or declaration changes. A timeout can leave
+an applied index awaiting repair and reports an error. DROP uses the physical
+record. Clustered vector DDL is unsupported.
+
+## Single-list IVFFlat
+
+Standalone nodes accept `CREATE INDEX ix ON items USING ivfflat (v vector_l2_ops) WITH (lists=1)`.
+Simple column projections with ascending L2 distance and a literal LIMIT can
+use a single stable flushed generation and score its full-precision postings.
+The executor orders the selected rows again using the original SQL expression.
+Filters, joins, overlays, historical images and incomplete coverage use ordinary
+SQL scans. Multi-list training, probes and replicated index DDL are unsupported.

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "SPARQL 1.1 Query and Update endpoint for Ferrosa"
 
 [dependencies]
+regex = "1"
 arc-swap = "1.7"
 # SPARQL parser → algebra tree
 spargebra = { version = "0.4", features = ["sparql-12"] }
@@ -40,6 +41,9 @@ axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 ferrosa-net = { path = "../ferrosa-net" }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tower-http = { version = "0.6", features = ["catch-panic", "limit"] }
+
+# Checked SPARQL numeric aggregate arithmetic
+rust_decimal = { version = "1.41", default-features = false, features = ["std"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

@@ -13,8 +13,8 @@ surface area, so both correctness-coverage and security gaps dominate.
 | ID | Failure mode | Effect | S | O | D | RPN | Mitigation / status |
 |----|--------------|--------|---|---|---|-----|---------------------|
 | SP-1 | **No authentication or authorization.** `SparqlError::AccessDenied` and `AppState::auth_disabled` exist but no handler ever checks credentials; `base64` is a declared-but-unused dep. `auth_disabled` only toggles health-check verbosity. | Any network client can `SELECT`, `INSERT DATA`, `DELETE WHERE`, or `DROP` against any keyspace. Full read+write data exposure. | 10 | 8 | 3 | **240** | **Open gap.** No mitigation in this crate. The `X-Keyspace` header is attacker-controlled. Must add an auth layer (token/mTLS) before any untrusted exposure. |
-| SP-2 | **OPTIONAL (LeftJoin) right side silently dropped.** `collect_ops` evaluates only the left side of a `LeftJoin` and logs `warn!`; the optional pattern never binds. | `OPTIONAL { … }` returns rows missing the optional variables — a silent wrong (incomplete) result, not an error. | 8 | 6 | 7 | **336** | **Open gap.** Only a `tracing::warn!` fires; the HTTP client sees a 200 with wrong bindings. Should fail loud or implement the left-join. |
-| SP-3 | **UNION is concatenation, not a true two-branch union.** Both `Union` arms append their `TripleOp`s into one flat `ops` list, then run through the same nested-loop join. | UNION of two BGPs is joined rather than unioned; cross-branch variable bindings can over- or under-constrain. Wrong result set for any non-trivial UNION. | 8 | 5 | 7 | **280** | **Open gap.** Tested only for parse/plan, not for join semantics. Needs branch-isolated evaluation then set union. |
+| SP-2 | OPTIONAL dropped the right side. | Missing variables. | 8 | 6 | 7 | 336 | Resolved by streaming compatible extensions and retaining unmatched rows. |
+| SP-3 | UNION joined both branches. | Missing or constrained results. | 8 | 5 | 7 | 280 | Resolved by chaining independent streams. |
 | SP-4 | **Property-path BFS buffered the predicate adjacency.** | Closure over a large graph held every edge of the predicate in memory. | 5 | 1 | 2 | 60 → 8 | **Fixed.** BFS expands each node with a point lookup of its partition; the visited set (`SpillingDedup`) and each frontier level (spilling bags) spill to disk. A variable start gets its subjects from a streaming scan. Tests: `property_path_closure_past_the_old_bound_is_complete`, `spill::tests::a_bag_past_its_threshold_spills_and_returns_every_row`. |
 | SP-5 | **A row bound failed large queries.** `max_rows` (100 000) capped storage rows per scan and every operator's buffer, failing any larger honest result. | A query past 100 000 rows errored. | 5 | 4 | 2 | 40 → 8 | **Fixed.** No row bound: solutions stream to a chunked HTTP body, and ORDER BY / DISTINCT / grouped COUNT spill past `spill_threshold_bytes`. Tests: `scans_order_by_and_distinct_past_the_old_bound_are_complete`, `order_by_and_distinct_spill_past_the_threshold_and_stay_correct`, `select_results_stream_into_a_chunked_body_and_stay_complete`. |
 | SP-6 | **Multi-pattern joins are O(rows^patterns) nested-loop with no index-driven join.** `evaluate_standard_op` cross-products existing bindings against every fetched row per pattern. | A 3+ pattern BGP over moderate data degrades quadratically/cubically; latency spikes, possible request timeout. | 6 | 5 | 5 | **150** | **Open gap.** Correct but not scalable. No join reordering or hash join. |
@@ -33,14 +33,9 @@ surface area, so both correctness-coverage and security gaps dominate.
    correctness risk, and it fires on the DEPLOYED default keyspace (`rdf`).
    Point reads miss data that scans find, and `DELETE` reports success while
    deleting nothing. Needs an owner decision on which side to change.
-2. **SP-2 (RPN 336) — OPTIONAL silently dropped.** A common, well-formed query
-   returns wrong (incomplete) results with a 200. Either implement the left-join
-   or fail loud like the other gaps.
-3. **SP-1 (RPN 240) — no auth.** Severity-10 security gap: the endpoint is fully
+2. **SP-1 (RPN 240) — no auth.** Severity-10 security gap: the endpoint is fully
    unauthenticated read+write across keyspaces. The `X-Keyspace` header is the
    only tenancy boundary and it is client-supplied.
-4. **SP-3 (RPN 280) — UNION semantics.** Plausible queries silently get join
-   instead of union semantics.
 
 Resolved this cycle: **SP-5** (fictional scan cap → real streaming + fail-loud
 bound), **SP-12** (constant terms never enforced), **SP-13** (LIMIT/OFFSET
@@ -66,8 +61,7 @@ overflow). **SP-4** downgraded from unbounded to bounded.
 - 83 in-crate unit tests (executor join/decode/filter, planner access selection,
   property-path BFS, filter evaluation), including a source tripwire that fails
   the build if the `Vec`-returning `WritePath::range_read` is reintroduced.
-- **No** test today covers OPTIONAL semantics, true UNION semantics, or auth —
-  the SP-1/2/3 blind spots.
+- The named graph integration suite covers OPTIONAL and UNION with persisted triples.
 
 ## BIND compatibility resolution (t_c5b544d4, 2026-10-26)
 
@@ -83,7 +77,7 @@ overflow). **SP-4** downgraded from unbounded to bounded.
   target unbound. Integer division truncates decimal results at 18 fractional
   digits. Decimal/float/double arithmetic operands fail explicitly, as do
   unsupported BIND expression forms (during planning). Existing FILTER and
-  ORDER BY semantics, OPTIONAL, UNION and subquery limitations remain.
+  ORDER BY semantics and subquery limitations remain.
 
 Detection: the `baseline_bind` executor regressions cover all resolved failure
 modes and assert that errors preserve the solution without binding a placeholder.

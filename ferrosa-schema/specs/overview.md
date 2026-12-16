@@ -167,3 +167,19 @@ verification sends the request through ordinary authentication. If the
 random key cannot be initialized, the registry uses normal verification.
 Rate limits, audit events, login eligibility and authorization still apply
 on each request. The table stores no passwords or role grants.
+
+### Standalone PostgreSQL extension registration
+
+SchemaSnapshot includes an optional vector_extension record. Older JSON
+snapshots default to an empty registry. The standalone PostgreSQL listener
+uses register_vector_extension to persist its registration under the schema
+writer lock before publication. A persistence failure leaves the current
+snapshot unchanged.
+
+## Native UDT fields
+
+The CQL CREATE TABLE and ALTER TABLE ADD paths persist the resolved
+UserType layout for non-frozen UDT columns under the reserved
+`ferrosa.udt.layout.` prefix. Conversion checks the declared type and column
+name before using this layout in the SSTable header. The CQL type name
+stays unchanged. Columns without a layout keep their prior storage encoding.

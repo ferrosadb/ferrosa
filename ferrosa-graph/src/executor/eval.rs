@@ -51,6 +51,25 @@ pub fn eval_expr(expr: &Expr, bindings: &HashMap<String, Value>) -> Result<Value
         Expr::Arithmetic { left, op, right } => {
             let lv = eval_expr(left, bindings)?;
             let rv = eval_expr(right, bindings)?;
+            if matches!(op, ArithOp::Add)
+                && lv["__ferrosa_value"] == "date"
+                && rv["__ferrosa_value"] == "duration"
+            {
+                return super::typed::add_days(&lv, &rv);
+            }
+            if !lv.is_null() && !rv.is_null() && (!lv.is_number() || !rv.is_number()) {
+                if matches!(op, ArithOp::Add) && (lv.is_string() || rv.is_string()) {
+                    let text = |v: &Value| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_string())
+                    };
+                    return Ok(Value::String(text(&lv) + &text(&rv)));
+                }
+                return Err(GraphError::Validation(
+                    "arithmetic requires numeric operands".into(),
+                ));
+            }
             Ok(eval_arithmetic(&lv, op, &rv))
         }
 
@@ -197,6 +216,9 @@ pub fn eval_expr(expr: &Expr, bindings: &HashMap<String, Value>) -> Result<Value
         Expr::Index { target, index } => {
             let target = eval_expr(target, bindings)?;
             let index = eval_expr(index, bindings)?;
+            if let (Value::Object(map), Value::String(key)) = (&target, &index) {
+                return Ok(map.get(key).cloned().unwrap_or_default());
+            }
             let Some(index) = index.as_i64() else {
                 return Ok(Value::Null);
             };
@@ -472,7 +494,16 @@ fn eval_arithmetic(left: &Value, op: &ArithOp, right: &Value) -> Value {
         None => return Value::Null,
     };
 
+    if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
+        match op {
+            ArithOp::Div => return a.checked_div(b).map(Value::from).unwrap_or(Value::Null),
+            ArithOp::Mod => return a.checked_rem(b).map(Value::from).unwrap_or(Value::Null),
+            _ => {}
+        }
+    }
     let result = match op {
+        ArithOp::Pow => return Value::from(l.powf(r)),
+        ArithOp::Mod => l % r,
         ArithOp::Add => l + r,
         ArithOp::Sub => l - r,
         ArithOp::Mul => l * r,
@@ -503,6 +534,61 @@ fn eval_arithmetic(left: &Value, op: &ArithOp, right: &Value) -> Value {
 fn eval_function(name: &str, args: &[Expr], bindings: &HashMap<String, Value>) -> Result<Value> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
+        "case" if args.len() >= 3 && args.len() % 2 == 1 => {
+            for [condition, value] in args.as_chunks::<2>().0 {
+                if eval_expr(condition, bindings)? == Value::Bool(true) {
+                    return eval_expr(value, bindings);
+                }
+            }
+            eval_expr(&args[args.len() - 1], bindings)
+        }
+        "reduce" => {
+            let [Expr::Literal(Literal::String(acc)), initial, Expr::Literal(Literal::String(var)), list, body] =
+                args
+            else {
+                return Err(GraphError::Validation("invalid reduce expression".into()));
+            };
+            let values = eval_expr(list, bindings)?;
+            if values.is_null() {
+                return Ok(Value::Null);
+            }
+            let Value::Array(values) = values else {
+                return Err(GraphError::Validation("reduce requires a list".into()));
+            };
+            let mut result = eval_expr(initial, bindings)?;
+            let mut local = bindings.clone();
+            for v in values {
+                local.insert(acc.clone(), result);
+                local.insert(var.clone(), v);
+                result = eval_expr(body, &local)?;
+            }
+            Ok(result)
+        }
+        " path" => {
+            let values = args
+                .iter()
+                .map(|a| eval_expr(a, bindings))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(
+                serde_json::json!({"__ferrosa_value":"path","nodes":values.iter().step_by(2).collect::<Vec<_>>(),"relationships":values.iter().skip(1).step_by(2).collect::<Vec<_>>()}),
+            )
+        }
+        "nodes" | "relationships" | "length" => {
+            require_args(&lower, args, 1)?;
+            let path = eval_expr(&args[0], bindings)?;
+            if path.is_null() {
+                return Ok(Value::Null);
+            }
+            if path["__ferrosa_value"] != "path" {
+                return Err(GraphError::Validation("expected path".into()));
+            }
+            if lower == "length" {
+                return Ok(serde_json::json!(path["relationships"]
+                    .as_array()
+                    .map(Vec::len)));
+            }
+            Ok(path[&lower].clone())
+        }
         "id" => fn_id(args, bindings),
         "type" => fn_type(args, bindings),
         "tostring" => fn_to_string(args, bindings),
@@ -510,10 +596,135 @@ fn eval_function(name: &str, args: &[Expr], bindings: &HashMap<String, Value>) -
         "tofloat" => fn_to_float(args, bindings),
         "coalesce" => fn_coalesce(args, bindings),
         "size" => fn_size(args, bindings),
-        "keys" => fn_keys(args, bindings),
+        "keys" | "labels" | "properties" => entity_fields(&lower, args, bindings),
         "abs" => fn_abs(args, bindings),
-        _ => Err(GraphError::Validation(format!("unknown function: {name}"))),
+        _ => {
+            let values = args
+                .iter()
+                .map(|arg| eval_expr(arg, bindings))
+                .collect::<Result<Vec<_>>>()?;
+            if matches!(
+                lower.as_str(),
+                "point"
+                    | "point.distance"
+                    | "date"
+                    | "datetime"
+                    | "localtime"
+                    | "duration"
+                    | "duration.between"
+            ) {
+                return super::typed::scalar(&lower, &values);
+            }
+            scalar(&lower, &values)
+        }
     }
+}
+
+fn scalar(name: &str, values: &[Value]) -> Result<Value> {
+    use Value::{Array, String as Text};
+    let arity = match name {
+        "toboolean" | "ceil" | "floor" | "round" | "sign" | "sqrt" | "toupper" | "tolower"
+        | "reverse" | "trim" | "head" | "last" | "tail" => 1,
+        "regex" | "starts" | "ends" | "contains" | "split" => 2,
+        "range" | "substring" if values.len() == 2 => 2,
+        "range" | "substring" | "replace" => 3,
+        _ => return Err(GraphError::Validation(format!("unknown function: {name}"))),
+    };
+    if values.len() != arity {
+        return Err(GraphError::Validation(format!(
+            "{name} expects {arity} arguments"
+        )));
+    }
+    if values.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let result = match (name, values) {
+        ("toboolean", [Text(s)]) => s
+            .trim()
+            .to_ascii_lowercase()
+            .parse::<bool>()
+            .map(Value::Bool)
+            .unwrap_or(Value::Null),
+        ("toboolean", [v @ Value::Bool(_)]) => v.clone(),
+        ("toboolean", [v]) if v.is_i64() => Value::Bool(v.as_i64() != Some(0)),
+        ("toupper", [Text(s)]) => Text(s.to_uppercase()),
+        ("tolower", [Text(s)]) => Text(s.to_lowercase()),
+        ("trim", [Text(s)]) => Text(s.trim().to_owned()),
+        ("reverse", [Text(s)]) => Text(s.chars().rev().collect()),
+        ("regex", [Text(s), Text(p)]) => {
+            let regex = regex::Regex::new(&format!(r"\A(?:{p})\z"))
+                .map_err(|e| GraphError::Validation(format!("invalid regular expression: {e}")))?;
+            Value::Bool(regex.is_match(s))
+        }
+        ("starts", [Text(s), Text(p)]) => Value::Bool(s.starts_with(p)),
+        ("ends", [Text(s), Text(p)]) => Value::Bool(s.ends_with(p)),
+        ("contains", [Text(s), Text(p)]) => Value::Bool(s.contains(p)),
+        ("split", [Text(s), Text(p)]) if p.is_empty() => {
+            Array(s.chars().map(|c| Text(c.to_string())).collect())
+        }
+        ("split", [Text(s), Text(p)]) => Array(s.split(p).map(Value::from).collect()),
+        ("replace", [Text(s), Text(p), Text(r)]) => Text(s.replace(p, r)),
+        ("substring", [Text(s), start, ..]) => {
+            let index = |v: &Value| {
+                v.as_u64().map(|i| i as usize).ok_or_else(|| {
+                    GraphError::Validation("substring requires non-negative indices".into())
+                })
+            };
+            Text(
+                s.chars()
+                    .skip(index(start)?)
+                    .take(values.get(2).map(index).transpose()?.unwrap_or(usize::MAX))
+                    .collect(),
+            )
+        }
+        ("head", [Array(a)]) => a.first().cloned().unwrap_or_default(),
+        ("last", [Array(a)]) => a.last().cloned().unwrap_or_default(),
+        ("tail", [Array(a)]) => Array(a.get(1..).unwrap_or_default().to_vec()),
+        ("range", [a, b, ..]) => {
+            let int = |v: &Value| {
+                v.as_i64()
+                    .ok_or_else(|| GraphError::Validation("range requires integers".into()))
+            };
+            let (mut x, end, step) = (
+                int(a)?,
+                int(b)?,
+                values.get(2).map(int).transpose()?.unwrap_or(1),
+            );
+            if step == 0 {
+                return Err(GraphError::Validation("range step must be nonzero".into()));
+            }
+            let mut out = vec![];
+            while if step > 0 { x <= end } else { x >= end } {
+                if out.len() >= 1_000_000 {
+                    return Err(GraphError::Validation(
+                        "range exceeds one million elements".into(),
+                    ));
+                }
+                out.push(Value::from(x));
+                let Some(next) = x.checked_add(step) else {
+                    break;
+                };
+                x = next;
+            }
+            Array(out)
+        }
+        ("ceil" | "floor" | "round" | "sign" | "sqrt", [v]) if v.is_number() => {
+            let x = v.as_f64().unwrap_or_default();
+            match name {
+                "ceil" => Value::from(x.ceil()),
+                "floor" => Value::from(x.floor()),
+                "round" => Value::from(x.round()),
+                "sign" => Value::from(if x == 0.0 { 0 } else { x.signum() as i64 }),
+                _ => Value::from(x.sqrt()),
+            }
+        }
+        _ => {
+            return Err(GraphError::Validation(format!(
+                "invalid arguments for {name}"
+            )))
+        }
+    };
+    Ok(result)
 }
 
 /// `id(n)` — return the variable's `_id` property, or the hex key if the
@@ -614,24 +825,40 @@ fn fn_size(args: &[Expr], bindings: &HashMap<String, Value>) -> Result<Value> {
     require_args("size", args, 1)?;
     let v = eval_expr(&args[0], bindings)?;
     match &v {
-        Value::String(s) => Ok(Value::Number((s.len() as i64).into())),
+        Value::String(s) => Ok(Value::Number((s.chars().count() as i64).into())),
         Value::Array(arr) => Ok(Value::Number((arr.len() as i64).into())),
         Value::Null => Ok(Value::Null),
         _ => Ok(Value::Null),
     }
 }
 
-/// `keys(map)` — return array of keys from an object.
-fn fn_keys(args: &[Expr], bindings: &HashMap<String, Value>) -> Result<Value> {
-    require_args("keys", args, 1)?;
-    let v = eval_expr(&args[0], bindings)?;
-    match &v {
-        Value::Object(map) => {
-            let keys: Vec<Value> = map.keys().map(|k| Value::String(k.clone())).collect();
-            Ok(Value::Array(keys))
+fn entity_fields(name: &str, args: &[Expr], bindings: &HashMap<String, Value>) -> Result<Value> {
+    require_args(name, args, 1)?;
+    let Value::Object(mut map) = eval_expr(&args[0], bindings)? else {
+        return Ok(Value::Null);
+    };
+    if name == "labels" {
+        return Ok(map.remove("__ferrosa_labels").unwrap_or_default());
+    }
+    if map.contains_key("__ferrosa_labels") || map.contains_key("__ferrosa_endpoints") {
+        if let Some(Value::Array(endpoints)) = map.remove("__ferrosa_endpoints") {
+            for endpoint in endpoints {
+                if let Some(key) = endpoint.as_str() {
+                    map.remove(key);
+                }
+            }
         }
-        Value::Null => Ok(Value::Null),
-        _ => Ok(Value::Null),
+        map.retain(|key, _| {
+            !key.starts_with("__ferrosa")
+                && !matches!(key.as_str(), "_id" | "_type" | "_src" | "_dst")
+        });
+    }
+    if name == "keys" {
+        Ok(Value::Array(
+            map.keys().cloned().map(Value::String).collect(),
+        ))
+    } else {
+        Ok(Value::Object(map))
     }
 }
 

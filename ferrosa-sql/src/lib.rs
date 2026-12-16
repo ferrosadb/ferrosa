@@ -24,6 +24,7 @@ pub mod provider;
 mod sort_order;
 pub mod spill;
 pub mod types;
+pub mod vector;
 
 pub use ast::SelectStmt;
 pub use ast::{AdvisoryCall, AdvisoryKey, AdvisoryOp};
@@ -61,3 +62,6 @@ pub use spill::{
     SpillStats,
 };
 pub use types::{ArrayElem, ArrayValue, Column, ColumnType, Interval, RelSchema, Row, Value};
+
+/// Server identity shared by the fast path and general SQL expressions.
+pub const POSTGRES_VERSION: &str = "PostgreSQL 16.0 (ferrosa)";

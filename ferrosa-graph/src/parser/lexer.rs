@@ -194,10 +194,16 @@ impl<'input> Lexer<'input> {
             b',' => self.single(TokenKind::Comma, start),
             b'+' => self.single(TokenKind::Plus, start),
             b'*' => self.single(TokenKind::Star, start),
+            b'%' => self.single(TokenKind::Percent, start),
+            b'^' => self.single(TokenKind::Caret, start),
             b'/' => self.single(TokenKind::Slash, start),
             b'|' => self.single(TokenKind::Pipe, start),
 
             // = or potential compound.
+            b'=' if self.bytes.get(start + 1) == Some(&b'~') => {
+                self.pos += 1;
+                self.single(TokenKind::Regex, start)
+            }
             b'=' => self.single(TokenKind::Eq, start),
 
             // < or <= or <> or <-

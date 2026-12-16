@@ -150,6 +150,74 @@ fn build_steps(steps: &[PlanStep], input: SolutionStream, shared: &Arc<Shared>) 
     let mut rows = input;
     for step in steps {
         rows = match step {
+            PlanStep::Values(values) => {
+                let values = Arc::new(values.clone());
+                block_join(
+                    rows,
+                    Arc::new(move || {
+                        let values = values.clone();
+                        stream::iter((0..values.len()).map(move |i| Ok(values[i].clone()))).boxed()
+                    }),
+                )
+            }
+            PlanStep::Union(left, right) => {
+                let a = sub_pattern(left.clone().into(), shared);
+                let b = sub_pattern(right.clone().into(), shared);
+                block_join(rows, Arc::new(move || a().chain(b()).boxed()))
+            }
+            PlanStep::Optional(right, condition) => {
+                let inner = sub_pattern(right.clone().into(), shared);
+                let condition = Arc::new(condition.clone());
+                rows.map_ok(move |row| {
+                    let condition = condition.clone();
+                    stream::try_unfold((inner(), row, false), move |(mut rhs, row, matched)| {
+                        let condition = condition.clone();
+                        async move {
+                            while let Some(other) = rhs.try_next().await? {
+                                if let Some(joined) = try_merge_bindings(&row, &other) {
+                                    if condition.as_ref().as_ref().is_none_or(|expr| {
+                                        crate::filter::eval_filter(expr, &joined)
+                                    }) {
+                                        return Ok(Some((joined, (rhs, row, true))));
+                                    }
+                                }
+                            }
+                            Ok((!matched)
+                                .then(|| (row, (stream::empty().boxed(), Solution::new(), true))))
+                        }
+                    })
+                })
+                .try_flatten()
+                .boxed()
+            }
+            PlanStep::Minus(right) => {
+                let inner = sub_pattern(right.clone().into(), shared);
+                rows.try_filter_map(move |row| {
+                    let mut rhs = inner();
+                    async move {
+                        while let Some(other) = rhs.try_next().await? {
+                            if row.keys().any(|k| other.contains_key(k))
+                                && try_merge_bindings(&row, &other).is_some()
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Ok(Some(row))
+                    }
+                })
+                .boxed()
+            }
+            PlanStep::Exists(test, positive) => {
+                let shared = shared.clone();
+                let test = test.clone();
+                let positive = *positive;
+                rows.try_filter_map(move |row| {
+                    let mut rhs =
+                        build_steps(&test, stream::iter([Ok(row.clone())]).boxed(), &shared);
+                    async move { Ok((rhs.try_next().await?.is_some() == positive).then_some(row)) }
+                })
+                .boxed()
+            }
             PlanStep::Filter(index) => {
                 let shared = Arc::clone(shared);
                 let index = *index;
@@ -181,12 +249,24 @@ fn build_steps(steps: &[PlanStep], input: SolutionStream, shared: &Arc<Shared>) 
                 let rows = block_join(rows, sub_pattern(left.clone().into(), shared));
                 block_join(rows, sub_pattern(right.clone().into(), shared))
             }
+            PlanStep::ProjectOrdered {
+                projection,
+                order_by,
+            } => {
+                let projection = projection.clone();
+                let rows = if order_by.is_empty() {
+                    rows
+                } else {
+                    order_by_stream(rows, Arc::new(order_by.clone()), shared.cx.clone())
+                };
+                rows.map_ok(move |row| project(row, &projection)).boxed()
+            }
             PlanStep::Count {
                 input,
                 variables,
                 aggregates,
             } => {
-                let inner = count_inner(
+                let inner = aggregate_inner(
                     input.clone().into(),
                     variables.clone().into(),
                     aggregates.clone().into(),
@@ -228,7 +308,7 @@ fn sub_pattern(steps: Arc<[PlanStep]>, shared: &Arc<Shared>) -> InnerFactory {
     })
 }
 
-fn count_inner(
+fn aggregate_inner(
     input: Arc<[PlanStep]>,
     variables: Arc<[String]>,
     aggregates: Arc<[(String, crate::planner::CountAggregate)]>,
@@ -238,7 +318,7 @@ fn count_inner(
     Arc::new(move || {
         let seed: SolutionStream = stream::iter([Ok(Solution::new())]).boxed();
         let rows = build_steps(&input, seed, &shared);
-        crate::aggregate::count_stream(
+        crate::aggregate::aggregate_stream(
             rows,
             Arc::clone(&variables),
             Arc::clone(&aggregates),
@@ -444,7 +524,7 @@ fn distinct_stream(
 
 /// Refuse ORDER BY forms this engine cannot evaluate (URS-QEC-X01): sorting
 /// those rows as equal would return an arbitrary order that looks deliberate.
-fn validate_order_by(order_by: &[OrderCondition]) -> Result<(), SparqlError> {
+pub(crate) fn validate_order_by(order_by: &[OrderCondition]) -> Result<(), SparqlError> {
     for cond in order_by {
         if let Some(what) = crate::filter::unsupported_expr(&cond.expression) {
             return Err(SparqlError::Plan(format!(
