@@ -247,16 +247,24 @@ mod tests {
     #[test]
     fn a_reader_that_panics_inside_its_scope_does_not_hold_up_quiesce() {
         let _serial = serial();
-        let reader = std::thread::spawn(|| {
+        // Synchronise on the reader leaving its scope, not on a wall-clock guess: the panic
+        // hook runs (and prints a backtrace whenever RUST_BACKTRACE is set) before unwinding
+        // reaches the scope guard, so "panicked" and "left the scope" are different moments.
+        let (left_tx, left_rx) = mpsc::channel::<()>();
+        let (leave_tx, leave_rx) = mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
             let outcome = std::panic::catch_unwind(|| {
                 resident_only(ReadBudget::default(), || panic!("controlled panic"))
             });
             assert!(outcome.is_err());
-            // Stay alive: the slot must already read "outside".
-            std::thread::sleep(Duration::from_millis(500));
+            // Stay alive after the scope was left: the slot must already read "outside".
+            left_tx.send(()).expect("signal the scope was left");
+            leave_rx.recv().expect("wait for leave");
         });
-        std::thread::sleep(Duration::from_millis(100));
+        left_rx.recv().expect("the panicked scope was left");
+        // Returns with the thread that panicked still running, i.e. without waiting for it.
         quiesce(Duration::from_millis(200)).expect("the panicked scope was left");
+        leave_tx.send(()).expect("release reader");
         reader.join().expect("reader");
     }
 }
