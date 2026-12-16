@@ -42,7 +42,7 @@ pub fn build<V: AsRef<[f32]>, W: Write>(
         }
         emit(&pos.offset.to_le_bytes())?;
         for part in v.chunks(256) {
-            for (chunk, f) in buf.chunks_exact_mut(4).zip(part) {
+            for (chunk, f) in buf.as_chunks_mut::<4>().0.iter_mut().zip(part) {
                 if !f.is_finite() {
                     return Err(corrupt());
                 }
@@ -83,10 +83,12 @@ pub fn single_squared(bytes: &[u8], query: &[f32]) -> Result<Option<f32>, IndexE
         return Ok(None);
     }
     let score = bytes[HEADER + 8..bytes.len() - 4]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .zip(query)
         .map(|(chunk, q)| {
-            let delta = f32::from_le_bytes(chunk.try_into().expect("four bytes")) - q;
+            let delta = f32::from_le_bytes(*chunk) - q;
             delta * delta
         })
         .sum::<f32>();

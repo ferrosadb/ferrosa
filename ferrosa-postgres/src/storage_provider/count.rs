@@ -247,6 +247,7 @@ mod tests {
                 replication_factor: 1,
             },
             point: None,
+            ivf: None,
             metadata_countable: true,
         });
         (dir, ctx)

@@ -2177,6 +2177,12 @@ fn select_is_aggregate(s: &SelectStatement, resolved_funcs: &[(usize, ResolvedFu
             .any(|(_, f)| matches!(f.kind, ResolvedFunctionKind::Aggregate { .. }))
 }
 
+struct ProjectionLayout<'a> {
+    all_col_names: &'a [String],
+    all_types: &'a [CqlType],
+    pk: &'a [usize],
+}
+
 /// Turn full table rows into result rows: column selection, scalar UDFs and
 /// `toJson()`. One row in, one row out, so it can run on any batch — the
 /// whole result, or one page of a result cursor.
@@ -2184,12 +2190,15 @@ fn project_select_rows(
     state: &SharedState,
     s: &SelectStatement,
     rows: &[Vec<Option<CqlValue>>],
-    all_col_names: &[String],
+    layout: ProjectionLayout<'_>,
     col_names: &[String],
     resolved_funcs: &[(usize, ResolvedFunction)],
-    all_types: &[CqlType],
-    pk: &[usize],
 ) -> Result<Vec<Vec<Option<CqlValue>>>, CqlError> {
+    let ProjectionLayout {
+        all_col_names,
+        all_types,
+        pk,
+    } = layout;
     // Apply column selection if not Star
     let mut selected_rows = select_columns(rows, all_col_names, col_names);
     let mut extra = all_col_names.len();
@@ -2511,11 +2520,13 @@ async fn build_result_cursor(
             q.state,
             q.s,
             batch,
-            q.rows.all_col_names,
+            ProjectionLayout {
+                all_col_names: q.rows.all_col_names,
+                all_types: q.rows.all_col_types,
+                pk: q.rows.pk_indices,
+            },
             q.col_names,
             q.resolved_funcs,
-            q.rows.all_col_types,
-            q.rows.pk_indices,
         )
     };
     let mut dedup = if q.s.distinct {
@@ -10111,11 +10122,13 @@ async fn route_select_user_table_inner(
             state,
             s,
             &rows,
-            &all_col_names,
+            ProjectionLayout {
+                all_col_names: &all_col_names,
+                all_types: &all_col_types,
+                pk: &pk_indices,
+            },
             &col_names,
             &resolved_funcs,
-            &all_col_types,
-            &pk_indices,
         )?
     };
 
