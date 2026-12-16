@@ -124,3 +124,71 @@ count and requires a result row. After loading, compare counts by label
 against the original snapshot, counting posts and comments once each in
 the Message total. This checks import behavior only and does not establish
 full query compatibility or an audited benchmark result.
+
+## Paired load experiments
+
+Use the pinned nmbrs build above. For a local smoke test, put two arms in
+`/tmp/arms.json`. Use the same binary to isolate a codec change, or the same
+codec to isolate a binary change. Supported codecs are lz4, zstd and none.
+
+```json
+{
+  "A": {"binary": "target/release/ferrosa", "codec": "lz4"},
+  "B": {"binary": "target/release/ferrosa", "codec": "zstd"}
+}
+```
+
+Run from the repository root with a new output directory.
+
+```sh
+python3 bench/nmbrs/ab.py --arms /tmp/arms.json --out target/ab-run \
+  --nmbrs-bin target/nmbrs-source/target/debug/nmbrs \
+  --nmbrs-source target/nmbrs-source --rows 24 --cycles 100 --reps 1 \
+  --queries 2 --k 5 --dims 768 --concurrency 4 --flush-bytes 8192
+```
+
+This deliberately small flush threshold exercises the compression reader.
+Omit it for representative runs. Use at least three repetitions, increase
+cycles until measurement overhead is small, and compare identical hardware,
+data, concurrency and replication. Order alternates AB, BA. Each local trial
+gets a new node. Default cases cover CQL (keyvalue, iot), PostgreSQL
+(pg_vector_knn), Bolt (benchrow_graph) and SPARQL (sparql_benchrow).
+Select a subset with `--cases`. Graph HTTP is not a separate workload here.
+
+For an existing dedicated lab, replace **both** local arms with objects of
+the following form. List every database process. This example uses one node.
+
+```json
+{
+  "environment": "ferrosa-lab", "dedicated": true,
+  "host": "db-a", "ports": {"pg": 5432, "cql": 9042, "bolt": 7687, "sparql": 8080},
+  "rf": 1, "server_sha256": "REPLACE_WITH_RUNNING_BINARY_SHA256",
+  "password_file": "/private/a.pw", "codec": "lz4",
+  "nodes": [{"ssh": "user@db-a", "pid": 1234, "data_dir": "/srv/ferrosa/data"}]
+}
+```
+
+Use isolated test data. The driver writes schemas and records. Remote
+deployments, resets, server compression settings and teardown are operator
+controlled. Match initial state across arms and account for warm data on
+repeated runs. SSH needs noninteractive access, Python 3.11+, permission to
+read the data directory and /proc/PID/exe, and Linux perf access for counters.
+The runner checks the running executable digest before load.
+
+Read index.html and summary.json in the output directory. Keep the raw
+artifacts private. Inspect run.json and the host samples for hardware flags,
+binary identities and counter availability. Capability flags alone cannot
+establish which instructions a process executed.
+
+* Hardware events cover database processes during the main invocation.
+  Per-operation values sum across servers and divide by completed operations.
+  Startup overhead can dominate short windows. Missing events, excessive
+  multiplexing or window mismatch produce nulls. Use
+  `--events cycles instructions --require-counters` to reject incomplete runs.
+* Compression is logical Data.db bytes divided by stored bytes across newly
+  observed SSTables, including setup. It excludes WAL and index costs. No
+  flush can leave the ratio unavailable. Use `--require-compression` to require
+  observations on every host. Concurrent compaction can change this sample.
+* Before mixed vector load, recall@k compares L2 and cosine results with an
+  independent exhaustive search of the ramp corpus. Inspect neighbor IDs and
+  set `--min-recall` (default 0.95). Correct neighbors alone do not prove index use.

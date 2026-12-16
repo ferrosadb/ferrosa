@@ -869,7 +869,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/nmbrs-venv"
           source "$RUNNER_TEMP/nmbrs-venv/bin/activate"
           python -m pip install PyYAML==6.0.3
-          python -m unittest -v test_gate
+          python -m unittest -v test_gate test_ab
           python -c 'import gate; gate.check_fixtures()'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
