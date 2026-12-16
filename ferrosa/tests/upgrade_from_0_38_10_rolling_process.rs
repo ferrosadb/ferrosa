@@ -44,11 +44,11 @@ fn upgrade_0_38_10_three_node_rolling_keeps_data_raft_and_refuses_lossy_ddl() {
     assert_raft_snapshot(&nodes[0]);
     // TERM-restart the old cluster so phase A is in SSTables everywhere.
     nodes[0].seed = Some(rejoin_seed);
-    for i in 0..3 {
-        nodes[i].stop("TERM");
-        assert_has_sstables(&nodes[i]);
-        nodes[i].start(&old, "0.38.10", &[]);
-        nodes[i].wait_cql();
+    for node in nodes.iter_mut() {
+        node.stop("TERM");
+        assert_has_sstables(node);
+        node.start(&old, "0.38.10", &[]);
+        node.wait_cql();
     }
     {
         let n1 = &nodes[1];
