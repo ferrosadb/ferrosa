@@ -90,25 +90,22 @@ test-group = "timing-sensitive"
 slow-timeout = { period = "900s", terminate-after = 1 }
 
 [[profile.default.overrides]]
-# `bulk_writes_do_not_starve_probe_latency` bounds a probe write's p99 at
-# 300 ms, and that probe's acknowledgement is one commit-log device sync per
-# node: `a_probe_beside_a_bulk_writer_waits_for_one_sync` injects a 400 ms
-# sync and measures a probe beside the bulk writer at 413-447 ms against
-# 416-454 ms alone, and with the sync held under the flush lock (the queueing
-# defect) at 671-837 ms. On macOS that sync is F_FULLFSYNC
-# (`CommitLogSyncMode::Full`), which flushes the drive's whole write cache,
-# every process's writes included, so the probe's time is set by whatever
-# else writes to the disk: it failed at 722 ms in CI and failed locally beside
-# other agents' builds (forge t_389eb8b4). The bound is unchanged; the test
-# joins the serialized group with the other absolute-latency tests, and the
-# override below still reserves every slot for the binary. Nothing here can
-# keep OTHER processes off the disk; that part of the measurement remains.
-filter = "binary(bulk_write_stability) & test(=bulk_writes_do_not_starve_probe_latency)"
+# `bulk_writes_do_not_starve_probe_latency` and
+# `sequential_bulk_writes_complete_without_timeout` bound a pair write in
+# units of an injected 400 ms commit-log sync, relative to a write measured
+# in the same test (forge t_b24a060d), no longer against 300 ms / 100 ms
+# constants that timed F_FULLFSYNC on a disk other processes share (722 ms in
+# CI, t_389eb8b4). Each sample still contains the real device sync, which the
+# relative bound cancels only as long as it stays well under half a sync, so
+# they stay in the serialized group with the other timing tests. The real
+# device's latency is the perf job's (t_2739a726).
+filter = "binary(bulk_write_stability) & (test(=bulk_writes_do_not_starve_probe_latency) | test(=sequential_bulk_writes_complete_without_timeout))"
 test-group = "timing-sensitive"
 
 [[profile.default.overrides]]
-# `bulk_write_stability` asserts absolute write-latency bounds (sequential p99
-# under 100 ms, probe p99 under 300 ms) and every test in it is `#[serial]`,
+# `bulk_write_stability` asserted absolute write-latency bounds (sequential
+# p99 under 100 ms, probe p99 under 300 ms; now counted in injected syncs,
+# above) and every test in it is `#[serial]`,
 # because they hammer one pair's commit log and a burst writer next to a
 # latency probe measures the burst. `#[serial]` is a process-local lock, so
 # under nextest (one process per test) it excludes nothing -- the same defect
