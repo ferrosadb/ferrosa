@@ -1516,6 +1516,43 @@ mod tests {
             );
         }
 
+        /// The client counts reply bytes as they arrive on the wire, for every
+        /// reply frame: an error reply crossed the wire too, and a normal reply
+        /// adds exactly its body length. Counting at the read loop also means no
+        /// request re-encodes its decoded reply only to measure it (t_f19500d6).
+        ///
+        /// RED before the change: bytes were counted after `result?`, so an
+        /// error reply left `bytes_received` at 0.
+        #[tokio::test(start_paused = true)]
+        async fn reply_bytes_are_counted_as_received_including_error_replies() {
+            let client =
+                connected_client(registry_with(MsgType::Ping, Arc::new(PanicOnZero))).await;
+            let received = || client.bandwidth.bytes_received.load(Ordering::Relaxed);
+            assert_eq!(received(), 0);
+
+            let failed = client
+                .send_with_timeout(ping(0), Lane::Data, Lane::Data.timeout())
+                .await;
+            assert_remote_failure(&failed, MsgType::Ping, RemoteFailureKind::HandlerPanicked);
+            let after_error = received();
+            assert!(
+                after_error > 0,
+                "an error reply crossed the wire and must be counted, got {after_error}"
+            );
+
+            let pong = client
+                .send_with_timeout(ping(1), Lane::Data, Lane::Data.timeout())
+                .await
+                .unwrap();
+            let mut body = bytes::BytesMut::new();
+            pong.encode(&mut body).unwrap();
+            assert_eq!(
+                received() - after_error,
+                body.len() as u64,
+                "a reply adds exactly its body length"
+            );
+        }
+
         /// (a, lane level) With a one-stream window, a panicked request must
         /// hand the window to the next request immediately.
         #[tokio::test(start_paused = true)]
