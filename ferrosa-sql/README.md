@@ -45,6 +45,11 @@ in-memory table in tests and by Ferrosa storage in production.
   item is `0A000`. `SelectStmt::tables()` skips computed items but keeps the tables
   their expressions read. Model `specs/lean4/Ferrosa/Sql/Unnest.lean`; wire tests
   `ferrosa-postgres/tests/pg_from_rows.rs`.
+- `generate_series(start, stop)` in FROM (`SourceTable::GenerateSeries`): the inclusive
+  integer range, ascending. It is streamed, so LIMIT and paging bound it and there is no
+  server-side row cap. No length is computed, so the full `bigint` range cannot overflow.
+  A stop below start and a NULL bound are both an empty series (PostgreSQL). Tests
+  `tests/scalar_expr.rs` `generate_series_*`.
 - `INSERT … ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET col = <expr>, …` parses into
   `InsertStmt::on_conflict` (`OnConflict`, `ConflictAction`). `ON CONSTRAINT` and a
   `WHERE` on the target or the update are refused by name. The front end gives the
