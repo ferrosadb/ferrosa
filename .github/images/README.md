@@ -8,7 +8,8 @@ podman build --platform linux/amd64 -f .github/images/glibc.Containerfile \
   -t localhost/ferrosa-glibc:ubuntu-22.04 .github/images
 podman run --rm --network none localhost/ferrosa-glibc:ubuntu-22.04 \
   bash -ec 'getconf GNU_LIBC_VERSION; git --version; capnp --version; gcc --version'
-skopeo copy containers-storage:localhost/ferrosa-glibc:ubuntu-22.04 dir:./glibc-layout
+skopeo copy --dest-compress --dest-compress-format gzip \
+  containers-storage:localhost/ferrosa-glibc:ubuntu-22.04 dir:./glibc-layout
 ```
 
 The base digest is pinned. Ubuntu packages follow signed indexes at build
