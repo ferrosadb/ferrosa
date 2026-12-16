@@ -159,6 +159,46 @@ async fn setup_pair() -> (PairNode, PairNode, Arc<StorageEngine>, Arc<StorageEng
     (node1, node2, storage1, storage2)
 }
 
+/// The injected commit-log sync that the latency bounds below count in.
+///
+/// Every device sync on both nodes sleeps this long after the real sync, so
+/// a write's latency is a number of these plus the device's own time. The
+/// bounds compare two measurements taken in the same test, so the device's
+/// time is in both and cancels; they never compare against a wall-clock
+/// constant. Large against a loaded disk's F_FULLFSYNC (p99 118 ms under 27
+/// compilers on this Mac), so half of one is a margin the device cannot eat.
+const SYNC: Duration = Duration::from_millis(400);
+
+/// Delays every commit-log sync on both nodes by `delay`.
+fn inject_sync_delay(storages: [&Arc<StorageEngine>; 2], delay: Duration) {
+    for storage in storages {
+        storage.commit_log_sync_faults_for_test().set_delay(delay);
+    }
+}
+
+/// One acknowledged pair write and how long it took.
+async fn timed_write(node: &PairNode, mutation: Mutation) -> Duration {
+    let t0 = Instant::now();
+    node.coordinator()
+        .coordinate_write(&mutation)
+        .await
+        .expect("timed write");
+    t0.elapsed()
+}
+
+/// Latencies of `n` writes in turn, keys from `first_key`.
+async fn timed_writes(node: &PairNode, first_key: u64, n: u64) -> Vec<Duration> {
+    let mut latencies = Vec::with_capacity(n as usize);
+    for key in first_key..first_key + n {
+        latencies.push(timed_write(node, make_mutation(key, 999_999_000)).await);
+    }
+    latencies
+}
+
+fn slowest(latencies: &[Duration]) -> Duration {
+    latencies.iter().max().copied().expect("at least one write")
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -169,30 +209,52 @@ async fn setup_pair() -> (PairNode, PairNode, Arc<StorageEngine>, Arc<StorageEng
 /// a restore script firing 2000+ individual INSERT statements sequentially
 /// through a single CQL connection.
 ///
-/// Expected: all writes succeed, p99 latency stays bounded.
+/// Expected: all writes succeed, and none waits for more than its own sync.
 /// Observed bug: after ~500-1000 writes the Data lane (64 slots) saturates,
 /// write latencies spike, and on a 3-node cluster the Raft heartbeat is
 /// starved — causing an election storm.
+///
+/// The bound is counted in injected syncs ([`SYNC`]), not milliseconds: a
+/// lone sequential write waits for one sync on each node, in parallel, and
+/// for nothing else. Written before and after the 2000-write run, a write
+/// must cost the same sync within half of one; queueing behind leftover work
+/// (a saturated or leaking lane, an unfinished sync) costs a whole sync or
+/// more per write ahead of it. The bulk run itself is not timed against a
+/// constant: its absolute latency is the device's, which the
+/// perf-regression job owns (t_2739a726).
 #[tokio::test]
 #[serial]
 async fn sequential_bulk_writes_complete_without_timeout() {
-    let (node1, _node2, _storage1, storage2) = setup_pair().await;
+    let (node1, _node2, storage1, storage2) = setup_pair().await;
+    inject_sync_delay([&storage1, &storage2], SYNC);
+    let before = timed_writes(&node1, 3_000_000, 3).await;
+    inject_sync_delay([&storage1, &storage2], Duration::ZERO);
 
     let num_writes = 2000u64;
     let mut latencies = Vec::with_capacity(num_writes as usize);
     let mut errors = 0u64;
+    // A lone writer holds one lane slot at a time, so a saturated or leaking
+    // lane shows up as a write that never returns, not as a slow one. This is
+    // that liveness verdict, not a latency bound: 30 s is 75 injected syncs.
+    const STUCK: Duration = Duration::from_secs(30);
+    let mut stuck_at = None;
 
     let start = Instant::now();
     for i in 0..num_writes {
         let mutation = make_mutation(i, (i + 1) as i64 * 1000);
         let t0 = Instant::now();
-        match node1.coordinator().coordinate_write(&mutation).await {
-            Ok(()) => latencies.push(t0.elapsed()),
-            Err(e) => {
+        let write = node1.coordinator().coordinate_write(&mutation);
+        match tokio::time::timeout(STUCK, write).await {
+            Ok(Ok(())) => latencies.push(t0.elapsed()),
+            Ok(Err(e)) => {
                 errors += 1;
                 if errors == 1 {
                     eprintln!("first error at write {i}: {e}");
                 }
+            }
+            Err(_) => {
+                stuck_at = Some(i);
+                break;
             }
         }
     }
@@ -222,15 +284,32 @@ async fn sequential_bulk_writes_complete_without_timeout() {
     eprintln!("  p50:        {p50:?}");
     eprintln!("  p99:        {p99:?}");
     eprintln!("  p99.9:      {p999:?}");
+    assert_eq!(
+        stuck_at,
+        None,
+        "a sequential write did not return within {STUCK:?}: the lane stopped \
+         admitting writes ({} completed)",
+        latencies.len()
+    );
 
-    // Assertions: zero errors, reasonable throughput.
+    inject_sync_delay([&storage1, &storage2], SYNC);
+    let after = timed_writes(&node1, 3_100_000, 5).await;
+    eprintln!("  sync {SYNC:?}: a write before the run {before:?}, after it {after:?}");
+
     assert_eq!(errors, 0, "{errors} writes failed out of {num_writes}");
-
-    // p99 should be under 100ms for a local 2-node pair.
-    // If the lane is saturated, this will blow up to seconds.
+    let (before_max, after_max) = (slowest(&before), slowest(&after));
     assert!(
-        p99 < Duration::from_millis(100),
-        "p99 latency {p99:?} exceeds 100ms — lane backpressure likely"
+        before_max >= SYNC,
+        "precondition: a write waits one injected sync ({SYNC:?}), took {before:?}"
+    );
+    // The device's own time is in both, so the bound is relative to the
+    // write before the run: half a sync of slack, where waiting for any
+    // leftover work costs a whole one more.
+    assert!(
+        after_max < before_max + SYNC / 2,
+        "after {num_writes} sequential writes a write took {after_max:?}, before them \
+         {before_max:?}, with a {SYNC:?} sync: it waited for more than its own sync \
+         (lane backpressure or leftover work; {after:?})"
     );
 
     // Verify replication: data should be on both nodes.
@@ -331,118 +410,33 @@ async fn concurrent_burst_writes_measure_lane_saturation() {
 /// Mixed workload: sustained writes with periodic "heartbeat-like" probes.
 ///
 /// Simulates what happens when Raft heartbeats compete with bulk data writes
-/// for tokio runtime scheduling. If the runtime is saturated by storage
-/// writes, the probe latency will spike — mirroring how Raft election
-/// timeouts get missed in production.
+/// for the runtime and the commit log. A probe that waits behind the bulk
+/// writer's work, rather than for its own durability, mirrors how Raft
+/// election timeouts get missed in production.
+///
+/// The bound is counted in injected syncs ([`SYNC`]), not milliseconds.
+/// Alone, a probe waits for one sync on each node, in parallel. Beside one
+/// sequential bulk writer it may also wait out what is left of a sync
+/// already in flight (a range publishes only after every earlier range: a
+/// later fsync's success does not prove earlier bytes durable if the earlier
+/// fsync failed), but that sync overlaps its own, so every probe must finish
+/// within half a sync of a probe alone. Waiting behind the writer's work
+/// (its sync, then its own) costs a whole sync more. This replaces bounds of
+/// 1 s (max) and 300 ms (p99), which timed F_FULLFSYNC on a disk other
+/// processes share; the real device's latency belongs to the perf-regression
+/// job (t_2739a726).
 #[tokio::test]
 #[serial]
 async fn bulk_writes_do_not_starve_probe_latency() {
-    let (node1, _node2, _storage1, _storage2) = setup_pair().await;
-
-    let write_count = Arc::new(AtomicU64::new(0));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    // Spawn a background writer that fires writes as fast as possible.
-    let coordinator = node1.coordinator().clone();
-    let wc = write_count.clone();
-    let st = stop.clone();
-    let writer = tokio::spawn(async move {
-        let mut i = 0u64;
-        while !st.load(Ordering::Relaxed) {
-            let mutation = make_mutation(i, (i + 1) as i64 * 1000);
-            let _ = coordinator.coordinate_write(&mutation).await;
-            wc.fetch_add(1, Ordering::Relaxed);
-            i += 1;
-        }
-    });
-
-    // Give the writer time to saturate.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Now measure probe latency: how long does a single write take when
-    // the system is under sustained load?
-    let mut probe_latencies = Vec::new();
-    for probe_id in 0..50u64 {
-        let mutation = make_mutation(1_000_000 + probe_id, 999_999_000);
-        let t0 = Instant::now();
-        let _ = node1.coordinator().coordinate_write(&mutation).await;
-        probe_latencies.push(t0.elapsed());
-        // Space probes 100ms apart (like Raft heartbeats at 100ms interval).
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = writer.await;
-
-    let total_writes = write_count.load(Ordering::Relaxed);
-
-    probe_latencies.sort();
-    let p50 = probe_latencies[probe_latencies.len() / 2];
-    let p99 = probe_latencies[probe_latencies.len() * 99 / 100];
-    let max = *probe_latencies.last().unwrap();
-
-    eprintln!("--- probe latency under sustained write load ---");
-    eprintln!("  background writes: {total_writes}");
-    eprintln!("  probe p50:  {p50:?}");
-    eprintln!("  probe p99:  {p99:?}");
-    eprintln!("  probe max:  {max:?}");
-
-    // If the max probe latency exceeds the Raft election timeout (1000ms),
-    // an election storm WILL happen in a real 3-node cluster.
-    assert!(
-        max < Duration::from_millis(1000),
-        "probe max latency {max:?} exceeds Raft election timeout (1s) — \
-         sustained writes would cause election storm in 3-node cluster"
-    );
-
-    // Stricter: probe p99 should stay under the heartbeat interval (300ms).
-    // If it doesn't, heartbeats will be delayed and followers will suspect
-    // the leader is dead.
-    assert!(
-        p99 < Duration::from_millis(300),
-        "probe p99 {p99:?} exceeds Raft heartbeat interval (300ms) — \
-         followers would miss heartbeats under this write load"
-    );
-}
-
-/// The probe of `bulk_writes_do_not_starve_probe_latency`, with every
-/// commit-log sync on both nodes slowed by an injected `SYNC`, so the time a
-/// probe waits can be counted in syncs. Alone, a probe waits for one sync on
-/// each node, in parallel. Beside the same sequential bulk writer it may also
-/// wait out what is left of a sync already in flight (a range publishes only
-/// after every earlier range: a concurrent fsync's success does not prove the
-/// earlier bytes durable if the earlier fsync failed), but those overlap with
-/// its own, so it must finish within half a sync of a probe alone. Waiting
-/// behind the bulk writer's work (its sync, then its own) costs a whole sync
-/// more.
-#[tokio::test]
-#[serial]
-async fn a_probe_beside_a_bulk_writer_waits_for_one_sync() {
-    const SYNC: Duration = Duration::from_millis(400);
     let (node1, _node2, storage1, storage2) = setup_pair().await;
-    for storage in [&storage1, &storage2] {
-        storage.commit_log_sync_faults_for_test().set_delay(SYNC);
-    }
-    let probe = |id: u64| {
-        let coordinator = node1.coordinator().clone();
-        async move {
-            let t0 = Instant::now();
-            coordinator
-                .coordinate_write(&make_mutation(2_000_000 + id, 999_999_000))
-                .await
-                .expect("probe write");
-            t0.elapsed()
-        }
-    };
-    let mut alone = Vec::new();
-    for id in 0..3 {
-        alone.push(probe(id).await);
-    }
+    inject_sync_delay([&storage1, &storage2], SYNC);
+    let alone = timed_writes(&node1, 2_000_000, 3).await;
 
     let write_count = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let coordinator = node1.coordinator().clone();
     let (wc, st) = (write_count.clone(), stop.clone());
+    // A background writer that fires writes as fast as they are acknowledged.
     let writer = tokio::spawn(async move {
         let mut i = 0u64;
         while !st.load(Ordering::Relaxed) {
@@ -466,22 +460,26 @@ async fn a_probe_beside_a_bulk_writer_waits_for_one_sync() {
         "precondition: the bulk writer must be running before the probes"
     );
     let mut beside = Vec::new();
-    for id in 0..10u64 {
-        beside.push(probe(100 + id).await);
+    for id in 0..20u64 {
+        beside.push(timed_write(&node1, make_mutation(2_100_000 + id, 999_999_000)).await);
         // Vary where each probe lands in the writer's sync cycle.
         tokio::time::sleep(Duration::from_millis(37 * (id % 5))).await;
     }
     stop.store(true, Ordering::Relaxed);
     writer.await.expect("bulk writer task");
 
-    eprintln!("sync {SYNC:?}: probe alone {alone:?}; beside the bulk writer {beside:?}");
-    let alone_max = alone.iter().max().copied().unwrap_or_default();
-    let beside_max = beside.iter().max().copied().unwrap_or_default();
+    eprintln!("--- probe latency beside a sustained writer ---");
+    eprintln!(
+        "  background writes: {}",
+        write_count.load(Ordering::Relaxed)
+    );
+    eprintln!("  sync {SYNC:?}: probe alone {alone:?}; beside the bulk writer {beside:?}");
+    let (alone_max, beside_max) = (slowest(&alone), slowest(&beside));
     assert!(
         alone_max >= SYNC,
         "precondition: a probe alone waits one injected sync ({SYNC:?}), took {alone:?}"
     );
-    // The device's own sync time is in both measurements, so the bound is
+    // The device's own time is in both measurements, so the bound is
     // relative to the probe alone: half a sync of slack, where waiting for
     // the writer's sync and then its own costs a whole one more.
     assert!(
