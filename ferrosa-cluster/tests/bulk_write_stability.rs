@@ -405,6 +405,93 @@ async fn bulk_writes_do_not_starve_probe_latency() {
     );
 }
 
+/// The probe of `bulk_writes_do_not_starve_probe_latency`, with every
+/// commit-log sync on both nodes slowed by an injected `SYNC`, so the time a
+/// probe waits can be counted in syncs. Alone, a probe waits for one sync on
+/// each node, in parallel. Beside the same sequential bulk writer it may also
+/// wait out what is left of a sync already in flight (a range publishes only
+/// after every earlier range: a concurrent fsync's success does not prove the
+/// earlier bytes durable if the earlier fsync failed), but those overlap with
+/// its own, so it must finish within half a sync of a probe alone. Waiting
+/// behind the bulk writer's work (its sync, then its own) costs a whole sync
+/// more.
+#[tokio::test]
+#[serial]
+async fn a_probe_beside_a_bulk_writer_waits_for_one_sync() {
+    const SYNC: Duration = Duration::from_millis(400);
+    let (node1, _node2, storage1, storage2) = setup_pair().await;
+    for storage in [&storage1, &storage2] {
+        storage.commit_log_sync_faults_for_test().set_delay(SYNC);
+    }
+    let probe = |id: u64| {
+        let coordinator = node1.coordinator().clone();
+        async move {
+            let t0 = Instant::now();
+            coordinator
+                .coordinate_write(&make_mutation(2_000_000 + id, 999_999_000))
+                .await
+                .expect("probe write");
+            t0.elapsed()
+        }
+    };
+    let mut alone = Vec::new();
+    for id in 0..3 {
+        alone.push(probe(id).await);
+    }
+
+    let write_count = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let coordinator = node1.coordinator().clone();
+    let (wc, st) = (write_count.clone(), stop.clone());
+    let writer = tokio::spawn(async move {
+        let mut i = 0u64;
+        while !st.load(Ordering::Relaxed) {
+            coordinator
+                .coordinate_write(&make_mutation(i, (i + 1) as i64 * 1000))
+                .await
+                .expect("bulk write");
+            wc.fetch_add(1, Ordering::Relaxed);
+            i += 1;
+        }
+    });
+    // Bounded wait until the writer is going.
+    for _ in 0..200 {
+        if write_count.load(Ordering::Relaxed) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        write_count.load(Ordering::Relaxed) >= 2,
+        "precondition: the bulk writer must be running before the probes"
+    );
+    let mut beside = Vec::new();
+    for id in 0..10u64 {
+        beside.push(probe(100 + id).await);
+        // Vary where each probe lands in the writer's sync cycle.
+        tokio::time::sleep(Duration::from_millis(37 * (id % 5))).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.await.expect("bulk writer task");
+
+    eprintln!("sync {SYNC:?}: probe alone {alone:?}; beside the bulk writer {beside:?}");
+    let alone_max = alone.iter().max().copied().unwrap_or_default();
+    let beside_max = beside.iter().max().copied().unwrap_or_default();
+    assert!(
+        alone_max >= SYNC,
+        "precondition: a probe alone waits one injected sync ({SYNC:?}), took {alone:?}"
+    );
+    // The device's own sync time is in both measurements, so the bound is
+    // relative to the probe alone: half a sync of slack, where waiting for
+    // the writer's sync and then its own costs a whole one more.
+    assert!(
+        beside_max < alone_max + SYNC / 2,
+        "a probe beside one sequential bulk writer took {beside_max:?}, alone {alone_max:?}, \
+         with a {SYNC:?} sync: it waited for the bulk writer's work, not for one sync \
+         ({beside:?})"
+    );
+}
+
 /// A pair write replicates while the primary's own commit-log sync is still
 /// in flight, so its latency is the SLOWER of the two device flushes, not
 /// their sum.
