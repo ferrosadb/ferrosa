@@ -113,7 +113,7 @@ impl HandlerRegistry {
             Message::MutationGroup(items) if msg_type == MsgType::MutationGroup => {
                 let Some(handler) = self.handlers.read().get(&MsgType::MutationForward).cloned()
                 else {
-                    return HandlerOutcome::NoReply;
+                    return Self::unregistered(MsgType::MutationForward);
                 };
                 // Poll every member before waiting for a missing schema. The
                 // bounded join preserves positions without spawning per item.
@@ -157,11 +157,25 @@ impl HandlerRegistry {
         let handler = self.handlers.read().get(&msg_type).cloned();
         match handler {
             Some(handler) => handler.handle_outcome(from, msg).await,
-            None => {
-                tracing::warn!(?msg_type, "no handler registered");
-                HandlerOutcome::NoReply
-            }
+            None => Self::unregistered(msg_type),
         }
+    }
+
+    /// A request for a type this node has not registered (yet).
+    ///
+    /// Handlers are registered as the node moves between modes, after the
+    /// listener is already accepting, so a peer can reach this node while the
+    /// handler it needs does not exist. That is "not ready", which the requester
+    /// can retry, not "delivered": answering `NoReply` left the requester
+    /// waiting out its lane timeout believing the request was in flight
+    /// (t_107a4431). The server sends the typed error reply only to peers that
+    /// advertise `CAP_RPC_ERROR_REPLY`; fire-and-forget frames get the log line.
+    fn unregistered(msg_type: MsgType) -> HandlerOutcome {
+        tracing::warn!(?msg_type, "no handler registered");
+        HandlerOutcome::fail(
+            RemoteFailureKind::NotReady,
+            format!("no handler registered for {msg_type:?}"),
+        )
     }
 }
 
@@ -190,6 +204,58 @@ impl RpcHandler for PingHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_peer() -> PeerId {
+        (uuid::Uuid::nil(), "127.0.0.1:1".parse().unwrap())
+    }
+
+    /// t_107a4431: a request for a type this node has not registered yet (it is
+    /// still moving into the mode that owns the handler) used to be dropped
+    /// with a WARN and `NoReply`, so the requester believed it was in flight
+    /// and learned nothing until its lane timeout. It must be answered as
+    /// retryable (`NotReady`), naming the type, so the sender can retry.
+    #[tokio::test]
+    async fn a_request_with_no_registered_handler_is_answered_not_ready() {
+        let registry = HandlerRegistry::new();
+        let outcome = registry
+            .dispatch_outcome(
+                test_peer(),
+                MsgType::PairSchemaSync,
+                Message::PairSchemaSync(bytes::Bytes::new()),
+            )
+            .await;
+        match outcome {
+            HandlerOutcome::Fail { kind, detail } => {
+                assert_eq!(kind, RemoteFailureKind::NotReady);
+                assert!(detail.contains("PairSchemaSync"), "{detail}");
+            }
+            other => panic!("expected a NotReady failure, got {other:?}"),
+        }
+    }
+
+    /// Negative control for the test above: a registered handler still answers.
+    #[tokio::test]
+    async fn a_registered_handler_still_answers() {
+        let registry = HandlerRegistry::new();
+        registry.register(MsgType::Ping, Arc::new(PingHandler));
+        let outcome = registry
+            .dispatch_outcome(
+                test_peer(),
+                MsgType::Ping,
+                Message::Ping {
+                    nonce: 7,
+                    sent_at: 0,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                HandlerOutcome::Reply(Message::Pong { nonce: 7, .. })
+            ),
+            "{outcome:?}"
+        );
+    }
 
     #[tokio::test]
     async fn grouped_writes_ack_only_applied_items() {
@@ -299,12 +365,30 @@ mod tests {
             .dispatch(peer_id, MsgType::RaftVote, vote_msg)
             .await;
 
-        // BUG: response is None because no handler is registered yet.
-        // The sender will time out waiting for a VoteResponse.
+        // There is still no response message: no handler exists. Since
+        // t_107a4431 the server no longer leaves the sender to time out: the
+        // dispatch outcome is a `NotReady` failure, sent as a typed error reply
+        // (see `a_request_with_no_registered_handler_is_answered_not_ready`).
         assert!(
             response.is_none(),
-            "BUG-RAFT-HANDLER-RACE: RaftVote dispatched to missing handler returns None, \
-             causing election timeout. Once fixed, this assertion should flip to Some."
+            "a missing handler produces no response message"
+        );
+        let outcome = registry
+            .dispatch_outcome(
+                peer_id,
+                MsgType::RaftVote,
+                Message::RaftVote(bytes::Bytes::from_static(b"vote-request-payload")),
+            )
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                HandlerOutcome::Fail {
+                    kind: RemoteFailureKind::NotReady,
+                    ..
+                }
+            ),
+            "{outcome:?}"
         );
 
         // Simulate: spawn_tracked eventually completes and registers the handler

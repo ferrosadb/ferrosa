@@ -1,7 +1,7 @@
 //! Pair handoff and catch-up admission.
 //! Correctness: withdraw old authority before granting the peer authority.
-//! Last revised: 2026-10-29
-//! Last changed: Keep the initiator demoted after lost or cancelled transfer replies.
+//! Last revised: 2026-12-15
+//! Last changed: The schema push resends on a peer's NotReady reply, inside its budget.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -39,6 +39,19 @@ fn schema_push_failed(peer_host_id: Uuid, e: NetError) -> ClusterError {
     ClusterError::ModeTransitionRejected(format!(
         "peer schema unconfirmed: pushing the schema to {peer_host_id} failed ({e})"
     ))
+}
+
+/// Whether a failed schema push may be resent: the request never left this
+/// process (`Reconnecting`), or the peer answered `NotReady`. Any other answer
+/// is about the peer and decides the push.
+fn schema_push_is_retryable(e: &NetError) -> bool {
+    match e.kind() {
+        NetErrorKind::Reconnecting => true,
+        NetErrorKind::RemoteHandlerFailed { kind, .. } => {
+            *kind == ferrosa_net::rpc::error_reply::RemoteFailureKind::NotReady
+        }
+        _ => false,
+    }
 }
 
 /// Progress of the data catch-up a promoted primary replays to a rejoined
@@ -172,13 +185,14 @@ where
     let resp = loop {
         match send(Message::PairSchemaSync(bytes::Bytes::from(body.clone()))).await {
             Ok(resp) => break resp,
-            // The lane refused the request before it left this process, so the
-            // peer has not answered: wait for the redial instead of reading
-            // the refusal as "schema unconfirmed".
-            Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::Reconnecting) => {
+            // The lane refused the request before it left this process, or the
+            // peer answered that it cannot take a schema push yet (it is still
+            // moving into the mode that registers the handler, t_107a4431).
+            // Neither is "schema unconfirmed": wait and resend inside the budget.
+            Err(e) if schema_push_is_retryable(&e) => {
                 let now = Instant::now();
                 let Some(remaining) = deadline.checked_duration_since(now) else {
-                    return Err(schema_push_failed(peer_host_id, NetError::reconnecting()));
+                    return Err(schema_push_failed(peer_host_id, e));
                 };
                 tokio::time::sleep(SCHEMA_PUSH_RETRY_INTERVAL.min(remaining)).await;
             }
@@ -538,6 +552,62 @@ mod tests {
             "gave up after {:?}, before the budget was spent",
             started.elapsed()
         );
+    }
+
+    /// t_107a4431: a peer still moving into the cluster shape answers a schema
+    /// push it cannot handle yet with a `NotReady` error reply. That is the
+    /// peer saying "retry", not "your schema is wrong": the push retries inside
+    /// its budget and converges once the handler is registered.
+    #[tokio::test]
+    async fn a_peer_not_ready_for_the_schema_push_is_retried() {
+        let schema = test_schema();
+        let ack = converged_ack(&schema);
+        let attempts = AtomicUsize::new(0);
+        let result = push_schema_and_confirm_with(
+            Uuid::nil(),
+            &schema,
+            Duration::from_millis(500),
+            |_message| {
+                let attempt = attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                let ack = ack.clone();
+                async move {
+                    if attempt < 2 {
+                        Err(not_ready())
+                    } else {
+                        Ok(ack)
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "expected the retry to converge: {result:?}");
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 3);
+    }
+
+    /// The retry is bounded and the refusal names the peer's reason.
+    #[tokio::test]
+    async fn a_peer_that_stays_not_ready_still_refuses() {
+        let schema = test_schema();
+        let started = Instant::now();
+        let result = push_schema_and_confirm_with(
+            Uuid::nil(),
+            &schema,
+            Duration::from_millis(120),
+            |_message| async { Err::<Message, _>(not_ready()) },
+        )
+        .await;
+        let err = result.expect_err("a peer that never becomes ready is unconfirmed");
+        assert!(format!("{err}").contains("not_ready"), "{err}");
+        assert!(started.elapsed() >= Duration::from_millis(120));
+    }
+
+    fn not_ready() -> NetError {
+        ferrosa_net::error::NetErrorKind::RemoteHandlerFailed {
+            msg_type: ferrosa_net::codec::MsgType::PairSchemaSync,
+            kind: ferrosa_net::rpc::error_reply::RemoteFailureKind::NotReady,
+            detail: "no handler registered for PairSchemaSync".into(),
+        }
+        .into()
     }
 
     /// Only a lane that never carried the request is retried. A send that
