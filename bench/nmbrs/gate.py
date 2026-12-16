@@ -1,6 +1,8 @@
 """Compare every operation and cycle against the pinned reference run."""
 
 import argparse
+from contextlib import nullcontext
+from dashboard import Dashboard
 import hashlib
 import json
 import os
@@ -119,6 +121,10 @@ def run(args, tmp, pw):
         expected = oracle.load_expected(ROOT / "expected.json", name)
         failures = compare(actual, ref, expected)
         failed += len(failures)
+        if args.report:
+            args.report.result(
+                proto, len({r["op"] for r in ref}), len(actual), len(failures)
+            )
         print(
             f"{proto} — {len(set(r['op'] for r in ref))} operations, {len(ref)} cycles, {len(failures)} failures",
             flush=True,
@@ -134,7 +140,17 @@ def main():
     parser.add_argument("--nmbrs-bin", required=True, type=Path)
     parser.add_argument("--protocols", nargs="+", choices=SUITES, default=list(SUITES))
     parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--dashboard", type=int, nargs="?", const=8080, metavar="PORT")
+    parser.add_argument(
+        "--results", type=Path, help="New directory for the local report"
+    )
     args = parser.parse_args()
+    if args.dashboard is not None and not 1 <= args.dashboard <= 65535:
+        parser.error("invalid loopback dashboard port")
+    if args.dashboard and not args.results:
+        from datetime import datetime
+
+        args.results = Path("nmbrs-results") / datetime.now().strftime("%Y%m%d-%H%M%S")
     args.nmbrs_bin = args.nmbrs_bin.resolve(strict=True)
     args.ferrosa_bin = args.ferrosa_bin.resolve(strict=True)
     check_fixtures()
@@ -148,7 +164,13 @@ def main():
         server = node.Node(args.ferrosa_bin, tmp / "node", pw.read_text())
         try:
             server.start()
-            return run(args, tmp, pw)
+            report = (
+                Dashboard(args.results, args.dashboard)
+                if args.results
+                else nullcontext()
+            )
+            with report as args.report:
+                return run(args, tmp, pw)
         finally:
             server.stop()
 

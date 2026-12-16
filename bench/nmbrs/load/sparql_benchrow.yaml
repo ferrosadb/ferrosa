@@ -1,0 +1,51 @@
+# deploy/lab-nb/workloads/sparql/bench/sparql_benchrow.yaml
+#
+# BenchRow over SPARQL 1.1 on ferrosa, through nmbrs's bundled `sparql`
+# driver (drivers/sparql/keyed_records: a SPARQL 1.1 Protocol client on
+# the http adapter). This file sets the records to the BenchRow fixture
+# of deploy/fly-bench/pipeline/validated_multimetric_bench.py:
+#
+#   graph   <urn:ferrosa:benchmark>
+#   subject <urn:ferrosa:benchmark:row:{pk}> with
+#     <urn:ferrosa:benchmark:pk>      pk (xsd:integer)
+#     <urn:ferrosa:benchmark:bucket>  pk % 64 (xsd:integer)
+#     <urn:ferrosa:benchmark:payload> 96 alphabetic chars, one of 512
+#
+# The fixture loads with INSERT DATA in waves of 128 records; the
+# driver inserts one record per request, so rampup rates here are per
+# record, not per wave.
+#
+# Phases (from the driver): clear, rampup, verify (ASK per sampled
+# record must be true), main (point SELECT 4, bucket join 2, payload
+# update 2).
+#
+#   nmbrs run workload=sparql_benchrow.yaml scenario=smoke \
+#     query_url=http://127.0.0.1:8080/sparql update_url=http://127.0.0.1:8080/sparql/update
+
+extends: drivers/sparql/keyed_records
+
+description: |
+  BenchRow records over ferrosa's SPARQL 1.1 endpoint: load, ASK
+  read-back, then a time-boxed mix of point SELECTs, a bucket join
+  and payload updates.
+
+params:
+  # `extends:` takes the library, not the driver manifest, so name the
+  # adapter here; without it the run falls to the stdout adapter.
+  adapter: http
+  query_url: "http://localhost:8080/sparql"
+  update_url: "http://localhost:8080/sparql/update"
+  graph: "urn:ferrosa:benchmark"
+  prefix: "urn:ferrosa:benchmark:"
+  rows: "100000"
+  buckets: "64"
+  payloads: "512"
+  payload_len: "96"
+
+scenarios:
+  # The driver's smoke at concurrency 1, matching the other workloads'
+  # smoke scenarios (a functional check, not a throughput run).
+  smoke:
+    - clear
+    - set: { concurrency: 1, rows: 1000, verify_count: 100, main_ms: 2000, main_chunk: 500 }
+      phases: [rampup, verify, main]

@@ -371,6 +371,8 @@ def run_phases(a, cwd: Path, wl: Path, args: list[str], record: Path) -> dict:
                 ],
             )
             hits = [m for e in run["log_errors"] for m in MAP_OP_RE.finditer(e)]
+            if a.report and not hits:
+                a.report.phase(cwd.name, phase, attempt, cwd, record)
             if not hits:
                 exits.append(run["exit"])
                 errors += run["log_errors"]
@@ -392,6 +394,8 @@ def run_phases(a, cwd: Path, wl: Path, args: list[str], record: Path) -> dict:
                     )
                     + "\n"
                 )
+            if a.report:
+                a.report.phase(cwd.name, phase, attempt, cwd, record)
             text = drop_op(text, op)
         else:
             raise HarnessError(

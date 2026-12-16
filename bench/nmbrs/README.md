@@ -53,3 +53,74 @@ and CQL IDs are compared, including generated serial IDs.
 
 The CQL comparison checks the non-frozen UDT field update and the entire
 row read back, including both address columns. There are no UDT exclusions.
+
+## Local dashboard and retained results
+
+Start the native service with `nmbrs web --bind 127.0.0.1 --port 8080` and open
+[the dashboard](http://127.0.0.1:8080/) before starting the gate. Add
+`--dashboard 8080 --results target/protocol-run-01` to the gate command.
+Use a new results directory for each run. The standalone dashboard has no
+history. Open the saved index.html after the run, or use `--results` alone
+to skip the web service. Only loopback metrics are sent.
+
+For the conformance gate, Total Cycles counts recorded answers as phases
+finish. Errors counts comparison mismatches after each protocol finishes.
+Expected query refusals can pass. P99 is the latest available phase interval
+from cycles_responsetime. The one-second rate reflects phase completion
+bursts and includes process startup. Do not use it to compare capacity.
+
+## Load testing
+
+These workloads reset benchmark data. The local mode creates an isolated
+node and stops it on exit. Run from the Ferrosa root with the binaries built
+above. Raw results contain logs and metrics databases. Serve only the separate
+review directory.
+
+```sh
+python bench/nmbrs/load_test.py \
+  --ferrosa-bin target/debug/ferrosa \
+  --nmbrs-bin target/nmbrs-source/target/debug/nmbrs \
+  --rows 24 --concurrency 4 --cycles 100 --nmbrs-source target/nmbrs-source \
+  --out target/load-private/run01
+python bench/nmbrs/review_load.py target/load-private/run01 target/load-review/run01
+python -m http.server 8789 --bind 127.0.0.1 --directory target/load-review
+```
+
+Select workloads with `--cases keyvalue iot pg_vector_knn benchrow_graph sparql_benchrow`.
+The fixed-cycle example checks for 100 main-phase cycles in each workload.
+The pinned nmbrs source supplies the SPARQL driver template. Omit `--cycles`
+and use `--seconds 600 --iot-cycles 10000000` for a sustained trial.
+Record actual phase durations. The time estimator extrapolates from the first
+chunk and can substantially overshoot on slow or changing workloads. Use
+`--main-chunk` to specify its initial size. Prefer fixed work when comparing
+two binaries. Use `--reps` for repetitions. A repeated run on the same server can reuse warm
+state. IoT is cycle-bounded. The time-bounded workloads can finish later than
+requested while chunks and in-flight requests drain. Use observed duration.
+The PostgreSQL vector workload verifies keyed values by zero L2 distance.
+It does not cover direct vector equality or text casts.
+
+The remote client option replaces `--ferrosa-bin` with
+`--disposable-lab /path/to/private.json`. It requires a dedicated, already
+provisioned lab and private connectivity from the load client. It never
+creates or destroys infrastructure. Set `environment` to `ferrosa-lab`,
+`dedicated` to true, `host` to the lab endpoint, `ports` to an object with
+cql, pg, bolt and sparql port numbers, `rf` to the desired CQL replication
+factor, `password_file` to the client-side admin password file and
+`server_sha256` to the independently verified deployed binary digest.
+Use fresh benchmark keyspaces for each topology. Check cluster readiness,
+replica placement, schema support and hardware separately. A single
+standalone smoke run cannot establish replicated feature support.
+
+### Loading an LDBC snapshot over Bolt
+
+Generate bounded YAML batches with the nmbrs reference benchmark loader.
+On a fresh Ferrosa instance create an empty CQL keyspace (for example
+`ldbc`) with replication appropriate to the cluster. Pass `database=ldbc`
+on **every** Bolt command, including readbacks. Run the numbered YAML files
+in lexical order, with concurrency one. Stop on the first error or failed
+row check. A successful connection alone does not establish that endpoints
+were found. Each batch filters its returned count against its source row
+count and requires a result row. After loading, compare counts by label
+against the original snapshot, counting posts and comments once each in
+the Message total. This checks import behavior only and does not establish
+full query compatibility or an audited benchmark result.

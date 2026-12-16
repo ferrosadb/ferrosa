@@ -1,0 +1,66 @@
+# deploy/lab-nb/workloads/cql/bench/graph_schema.yaml
+#
+# Creates the BenchRow graph schema. On ferrosa a Bolt database and a
+# graph HTTP `keyspace` are CQL keyspaces, and a label is a table
+# declared with graph extensions: one vertex table and two edge tables.
+# The graph workloads (../../bolt/bench/benchrow_graph.yaml,
+# ../../graph_http/bench/drivers/ferrosa_graph/benchrow_graph_http.yaml) need these
+# before their first phase.
+#
+#   BenchRow     vertex  pk bigint PRIMARY KEY, bucket bigint, payload text
+#   NEXT         edge    BenchRow -> BenchRow
+#   BUCKET_PEER  edge    BenchRow -> BenchRow
+#
+#   nmbrs run workload=graph_schema.yaml host=<node> port=9042 keyspace=bench rf=3
+
+description: |
+  Keyspace, BenchRow vertex table and NEXT / BUCKET_PEER edge tables
+  for the graph workloads.
+
+params:
+  host: localhost
+  adapter: cql
+  keyspace: bench
+  rf: "1"
+
+scenarios:
+  default:
+    - schema
+
+phases:
+  schema:
+    concurrency: 1
+    ops:
+      create_keyspace:
+        raw: |
+          CREATE KEYSPACE IF NOT EXISTS {keyspace}
+          WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '{rf}'}
+      create_benchrow:
+        raw: |
+          CREATE TABLE IF NOT EXISTS {keyspace}.benchrow (
+            pk bigint PRIMARY KEY,
+            bucket bigint,
+            payload text
+          ) WITH extensions = {'graph.type': 'vertex', 'graph.label': 'BenchRow'}
+      create_next:
+        raw: |
+          CREATE TABLE IF NOT EXISTS {keyspace}.next_e (
+            src bigint,
+            dst bigint,
+            PRIMARY KEY (src, dst)
+          ) WITH extensions = {
+            'graph.type': 'edge', 'graph.label': 'NEXT',
+            'graph.source': 'src', 'graph.target': 'dst',
+            'graph.source_label': 'BenchRow', 'graph.target_label': 'BenchRow'
+          }
+      create_bucket_peer:
+        raw: |
+          CREATE TABLE IF NOT EXISTS {keyspace}.bucket_peer_e (
+            src bigint,
+            dst bigint,
+            PRIMARY KEY (src, dst)
+          ) WITH extensions = {
+            'graph.type': 'edge', 'graph.label': 'BUCKET_PEER',
+            'graph.source': 'src', 'graph.target': 'dst',
+            'graph.source_label': 'BenchRow', 'graph.target_label': 'BenchRow'
+          }
