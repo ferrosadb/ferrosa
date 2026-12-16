@@ -531,6 +531,22 @@ impl RpcServer {
                 handler.await;
             } else if msg_type.is_raft() {
                 self.raft_task_pool().spawn(handler);
+            } else if msg_type.completes_inline() {
+                // A replica write normally finishes on its first poll, so
+                // spawning a task for it costs a spawn and a cross-thread wake
+                // for nothing. Poll it once here; only a handler still pending
+                // (schema-arrival wait, a full response queue) moves to a task,
+                // so a waiting handler never stalls this connection. Every
+                // resource it polled re-registers its waker when the task
+                // polls it again.
+                let mut handler = Box::pin(handler);
+                let pending = {
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    std::future::Future::poll(handler.as_mut(), &mut cx).is_pending()
+                };
+                if pending {
+                    self.data_task_pool().spawn(handler);
+                }
             } else {
                 self.data_task_pool().spawn(handler);
             }
@@ -1309,6 +1325,145 @@ mod tests {
         );
     }
 
+    /// A replica write (`MutationForward`) completes on its first poll in the
+    /// normal case: the handler's storage write is synchronous. Spawning a task
+    /// per frame for it only added a spawn and a cross-thread wake per replica
+    /// write (t_f19500d6). The server polls it once in the read loop and spawns
+    /// only if it is still pending, so a handler that waits never stalls the
+    /// connection.
+    mod inline_dispatch {
+        use super::failure_replies::{connected_client, registry_with};
+        use super::*;
+        use crate::rpc::client::RpcClient;
+        use std::sync::Mutex;
+
+        /// Records the tokio task each request ran in. A request whose
+        /// body is `b"wait"` waits until `release` is notified.
+        struct TaskRecorder {
+            tasks: Mutex<Vec<Option<tokio::task::Id>>>,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl RpcHandler for TaskRecorder {
+            async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+                self.tasks.lock().unwrap().push(tokio::task::try_id());
+                if let Message::MutationForward(body) = &msg {
+                    if body.as_ref() == b"wait" {
+                        self.release.notified().await;
+                    }
+                }
+                Some(Message::MutationAck(bytes::Bytes::new()))
+            }
+        }
+
+        fn recorder() -> Arc<TaskRecorder> {
+            Arc::new(TaskRecorder {
+                tasks: Mutex::new(Vec::new()),
+                release: tokio::sync::Notify::new(),
+            })
+        }
+
+        async fn forward(client: &RpcClient, body: &'static [u8]) -> crate::error::Result<Message> {
+            client
+                .send_with_timeout(
+                    Message::MutationForward(bytes::Bytes::from_static(body)),
+                    Lane::Data,
+                    Lane::Data.timeout(),
+                )
+                .await
+        }
+
+        /// RED before the change: every frame got its own spawned task, so the
+        /// two writes recorded two different task ids.
+        #[tokio::test(start_paused = true)]
+        async fn replica_writes_that_complete_at_once_run_in_the_read_loop_not_a_task_each() {
+            let handler = recorder();
+            let client =
+                connected_client(registry_with(MsgType::MutationForward, handler.clone())).await;
+
+            let first = forward(&client, b"a").await.unwrap();
+            let second = forward(&client, b"b").await.unwrap();
+            assert!(matches!(first, Message::MutationAck(_)), "got {first:?}");
+            assert!(matches!(second, Message::MutationAck(_)), "got {second:?}");
+
+            let tasks = handler.tasks.lock().unwrap().clone();
+            assert_eq!(tasks.len(), 2, "both writes reached the handler: {tasks:?}");
+            assert!(tasks[0].is_some(), "the handler ran inside a tokio task");
+            assert_eq!(
+                tasks[0], tasks[1],
+                "both writes must run in the connection's read loop, not a spawned task each"
+            );
+        }
+
+        /// The control: a write whose handler waits must not hold up the next
+        /// write on the same connection. It is moved to a task of its own.
+        #[tokio::test(start_paused = true)]
+        async fn a_replica_write_that_waits_does_not_stall_the_next_one() {
+            let handler = recorder();
+            let client = Arc::new(
+                connected_client(registry_with(MsgType::MutationForward, handler.clone())).await,
+            );
+
+            let waiting = {
+                let client = client.clone();
+                tokio::spawn(async move { forward(&client, b"wait").await })
+            };
+            // Let the first write reach its handler and start waiting.
+            while handler.tasks.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+
+            let next = forward(&client, b"b").await.unwrap();
+            assert!(matches!(next, Message::MutationAck(_)), "got {next:?}");
+            assert!(!waiting.is_finished(), "the waiting write is still waiting");
+
+            handler.release.notify_one();
+            let released = waiting.await.unwrap().unwrap();
+            assert!(
+                matches!(released, Message::MutationAck(_)),
+                "got {released:?}"
+            );
+        }
+
+        /// Other data-lane messages keep a task each: a remote read can be real
+        /// CPU work, and running it in the read loop would serialize a peer's
+        /// reads on one thread.
+        #[tokio::test(start_paused = true)]
+        async fn other_data_messages_still_get_a_task_each() {
+            struct PingTasks(Mutex<Vec<Option<tokio::task::Id>>>);
+            #[async_trait::async_trait]
+            impl RpcHandler for PingTasks {
+                async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+                    self.0.lock().unwrap().push(tokio::task::try_id());
+                    match msg {
+                        Message::Ping { nonce, .. } => Some(Message::Pong {
+                            nonce,
+                            ping_recv_at: 0,
+                            sent_at: 0,
+                        }),
+                        _ => None,
+                    }
+                }
+            }
+            let handler = Arc::new(PingTasks(Mutex::new(Vec::new())));
+            let client = connected_client(registry_with(MsgType::Ping, handler.clone())).await;
+            for nonce in 1..=2 {
+                client
+                    .send_with_timeout(
+                        Message::Ping { nonce, sent_at: 0 },
+                        Lane::Data,
+                        Lane::Data.timeout(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let tasks = handler.0.lock().unwrap().clone();
+            assert_eq!(tasks.len(), 2);
+            assert_ne!(tasks[0], tasks[1], "each Ping ran in a task of its own");
+        }
+    }
+
     /// 2026-10-03: inbound handlers panicked and the requester got no frame at
     /// all, so each request held its stream slot until the lane timeout and
     /// node1's lanes sat pinned at their in-flight cap. These tests run over an
@@ -1408,7 +1563,7 @@ mod tests {
             client_io
         }
 
-        async fn connected_client(registry: Arc<HandlerRegistry>) -> RpcClient {
+        pub(super) async fn connected_client(registry: Arc<HandlerRegistry>) -> RpcClient {
             RpcClient::connect_over_stream(
                 Arc::new(NetConfig::default()),
                 uuid::Uuid::new_v4(),
@@ -1419,7 +1574,10 @@ mod tests {
             .unwrap()
         }
 
-        fn registry_with(msg_type: MsgType, handler: Arc<dyn RpcHandler>) -> Arc<HandlerRegistry> {
+        pub(super) fn registry_with(
+            msg_type: MsgType,
+            handler: Arc<dyn RpcHandler>,
+        ) -> Arc<HandlerRegistry> {
             let registry = Arc::new(HandlerRegistry::new());
             registry.register(msg_type, handler);
             registry
