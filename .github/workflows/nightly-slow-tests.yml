@@ -148,6 +148,23 @@ jobs:
           ./scripts/test-cluster-up-ci.sh > /tmp/cluster-env
           cat /tmp/cluster-env >> "$GITHUB_ENV"
 
+      - name: Fetch the ferrosa that ferrosa-installer 0.8.5 ships
+        # upgrade_from_0_38_10_rolling_process upgrades data directories written by
+        # this binary (ferrosa v2026.12.04.0602, 0.38.10, commit 9204ae8ab)
+        # and panics if FERROSA_TEST_UPGRADE_FROM_BIN is unset. Pinned by
+        # sha256; a mismatch fails the job.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset=ferrosa-v2026.12.04.0602-x86_64-unknown-linux-musl.tar.gz
+          dir="$RUNNER_TEMP/ferrosa-0.38.10"
+          mkdir -p "$dir"
+          gh release download v2026.12.04.0602 -R ferrosadb/ferrosa -p "$asset" -D "$dir"
+          echo "68b58b85e203ee3e46ade4ec5f8ef91bf80a46702c5440d2591a26dc1364add4  $dir/$asset" | sha256sum -c -
+          tar -xzf "$dir/$asset" -C "$dir" ./ferrosa
+          test -x "$dir/ferrosa"
+          echo "FERROSA_TEST_UPGRADE_FROM_BIN=$dir/ferrosa" >> "$GITHUB_ENV"
       # The `slow-tests` feature tests are compiled under --all-features in PR
       # CI too, but PR CI's "Run tests" step passes `--skip ::slow::` — this is
       # the only place they actually run. --exclude matches PR CI's package

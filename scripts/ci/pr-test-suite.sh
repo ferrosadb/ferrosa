@@ -192,8 +192,9 @@ SKIPS=(
 # cassandra_reads_compacted, compaction_end_to_end_pipeline, lazyfs
 # promote, the typed-edge count merger) fail in ~0.1s without their
 # infrastructure. `binary()` matches a binary name exactly, so the
-# filterset selects these binaries and nothing else.
-HARNESS_FILTER='package(ferrosa) and (binary(commit_guarantee_replica_process) or binary(data_center_process) or binary(data_dir_lock_process) or binary(drop_table_replica_process) or binary(fnf_end_to_end_process) or binary(formation_late_node_first_ddl_process) or binary(jsonb_first_class_cluster_process) or binary(pg_advisory_cluster_process) or binary(pg_public_keyspace_rf_process) or binary(pg_select_cluster_read_process) or binary(pg_txn_value_process) or binary(raft_repair_process) or binary(restart_kill_durability_process) or binary(role_replay_failure_process) or binary(sentry_dsn_startup_process) or binary(upgrade_from_0_38_10_process) or binary(upgrade_from_0_38_10_rolling_process))'
+# filterset selects these binaries and nothing else. Their `::slow::` tests are
+# left to nightly-slow-tests.yml, as in the run above.
+HARNESS_FILTER='package(ferrosa) and (binary(commit_guarantee_replica_process) or binary(data_center_process) or binary(data_dir_lock_process) or binary(drop_table_replica_process) or binary(fnf_end_to_end_process) or binary(formation_late_node_first_ddl_process) or binary(jsonb_first_class_cluster_process) or binary(pg_advisory_cluster_process) or binary(pg_public_keyspace_rf_process) or binary(pg_select_cluster_read_process) or binary(pg_txn_value_process) or binary(raft_repair_process) or binary(restart_kill_durability_process) or binary(role_replay_failure_process) or binary(sentry_dsn_startup_process) or binary(upgrade_from_0_38_10_process) or binary(upgrade_from_0_38_10_rolling_process)) and not test(/::slow::/)'
 
 # The differential oracle compares the PostgreSQL front end with a real
 # PostgreSQL in a container (FERROSA_TEST_CONTAINERS). The main run skips it
