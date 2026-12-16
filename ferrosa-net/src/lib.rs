@@ -17,6 +17,7 @@ pub mod error;
 pub mod handshake;
 pub mod idle_timeout;
 pub mod lane_actor;
+mod lane_direct;
 pub mod lane_thread_pool;
 pub mod message;
 pub mod metrics;

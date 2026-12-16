@@ -301,6 +301,38 @@ waiting write does not hold up the next one, with a control that turns it red
 when the pending handler is awaited in place; a `Ping` still gets a task of
 its own). Risk: NET-26.
 
+### Data-lane requests sent without the actor (2026-12-16)
+
+`lane_direct.rs`. A request reached the client only through the lane actor:
+the caller sent it over the actor's mailbox and the reply came back through
+the actor and a second oneshot, a cross-runtime wake each way. A data-lane
+`LaneHandle::send` now calls the client itself when the lane is connected and
+not shut down, nothing is queued in the actor, a stream slot is free and the
+process-wide data-lane cap admits it. Otherwise it goes through the actor as
+before. The window is one counter (`DirectPath`) both paths take slots from.
+What the actor guaranteed still holds: a request whose caller stops waiting
+runs to its end on a task and keeps its slot (`RunToEnd`); a panic is answered
+as an error; a slot freed while requests are queued wakes the actor; a failure
+is reported to lane health, and a success is reported while health is not
+clear, so a healthy lane sends the actor nothing.
+
+Not on the direct path: the Raft and Bulk lanes, fire-and-forget, and a
+`MutationForward` to a peer that accepts `MutationGroup`, which stays with the
+actor so queued writes still group. Which of grouping and the direct path
+costs less for writes has not been measured.
+
+Tests: `rpc::server::tests::direct_send`. The red was
+`a_data_request_completes_while_the_lane_actor_cannot_run` (the actor runs on a
+runtime nothing drives; before, the request never completed). Each guard was
+shown to fail with its mechanism removed: the wake
+(`a_request_queued_behind_a_full_window_is_sent_when_the_slot_frees`),
+run-to-end (`a_dropped_request_keeps_its_slot_until_it_ends`), health reports
+(`a_lane_whose_peer_stopped_reading_is_condemned_without_a_restart`), the
+shutdown check (`peer::tests::request_in_flight_across_pool_replacement_lands_on_new_pool`,
+`dead_registered_pool_is_replaced_and_request_succeeds`) and the grouping
+exclusion (`queued_mutations_share_one_stream_and_preserve_individual_failures`).
+Risk: NET-27.
+
 ### Read buffer refill (2026-12-10)
 
 `codec.rs` (`reserve_read_room`). `Framed` reads into the room its buffer has

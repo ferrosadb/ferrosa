@@ -1464,6 +1464,210 @@ mod tests {
         }
     }
 
+    /// A data-lane request used to reach the client only through the lane
+    /// actor: the caller sent it to the actor over a channel, and the reply came
+    /// back through the actor and a second oneshot, a cross-runtime hop each way
+    /// (t_f19500d6). The caller now sends on the client itself when the lane is
+    /// connected, nothing is queued in the actor and a stream slot is free. The
+    /// window, queue order and run-to-end guarantees stay as they were.
+    mod direct_send {
+        use super::failure_replies::{connected_client, peer_addr, ping, registry_with};
+        use super::*;
+        use crate::lane_actor::{
+            spawn_lane_actor, spawn_lane_actor_on_pool_with_timeout, ActorReconnectContext,
+            LaneHandle,
+        };
+        use crate::reconnect::LaneState;
+        use crate::task_pool::TaskPool;
+        use std::sync::atomic::AtomicU64;
+
+        /// Answers every Ping with a Pong. A Ping with nonce 7 first waits
+        /// until `release` is notified. Counts the requests it saw.
+        #[derive(Default)]
+        struct GatedPong {
+            seen: AtomicU64,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl RpcHandler for GatedPong {
+            async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+                self.seen.fetch_add(1, Ordering::SeqCst);
+                let Message::Ping { nonce, .. } = msg else {
+                    return None;
+                };
+                if nonce == 7 {
+                    self.release.notified().await;
+                }
+                Some(Message::Pong {
+                    nonce,
+                    ping_recv_at: 0,
+                    sent_at: 0,
+                })
+            }
+        }
+
+        fn ctx_for(
+            h: LaneHandle,
+            lane: Lane,
+            max_streams: usize,
+            task_pool: TaskPool,
+        ) -> ActorReconnectContext {
+            ActorReconnectContext {
+                lane,
+                config: Arc::new(NetConfig {
+                    max_streams_per_lane: max_streams,
+                    ..NetConfig::default()
+                }),
+                local_host_id: uuid::Uuid::new_v4(),
+                peer_host: peer_addr().to_string(),
+                tls_connector: None,
+                cancelled: h.cancel_token(),
+                handle: h,
+                task_pool,
+            }
+        }
+
+        async fn gated_lane(max_streams: usize) -> (Arc<GatedPong>, LaneHandle) {
+            let handler = Arc::new(GatedPong::default());
+            let client = connected_client(registry_with(MsgType::Ping, handler.clone())).await;
+            let lane = Lane::Data;
+            let handle = spawn_lane_actor(lane, LaneState::Connected(Box::new(client)), |h| {
+                ctx_for(h, lane, max_streams, TaskPool::current("test-lane"))
+            });
+            (handler, handle)
+        }
+
+        async fn until_seen(handler: &GatedPong, count: u64) {
+            while handler.seen.load(Ordering::SeqCst) < count {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// RED before the change: every request went through the actor, so
+        /// with the actor unable to run the request was never sent and the
+        /// caller waited out the bound below.
+        #[tokio::test(start_paused = true)]
+        async fn a_data_request_completes_while_the_lane_actor_cannot_run() {
+            let client =
+                connected_client(registry_with(MsgType::Ping, Arc::new(GatedPong::default())))
+                    .await;
+            // A current-thread runtime that nothing drives: a task spawned on
+            // it is never polled, so the actor never runs.
+            let idle = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap(),
+            );
+            let lane = Lane::Data;
+            let handle = spawn_lane_actor_on_pool_with_timeout(
+                lane,
+                LaneState::Connected(Box::new(client)),
+                lane.timeout(),
+                TaskPool::runtime("idle-actor", idle.clone()),
+                |h| ctx_for(h, lane, 8, TaskPool::runtime("idle-actor", idle.clone())),
+            );
+
+            let reply = tokio::time::timeout(lane.timeout() * 2, handle.send(ping(1), None)).await;
+            assert!(
+                matches!(reply, Ok(Ok(Message::Pong { nonce: 1, .. }))),
+                "a data request must not need the lane actor to run, got {reply:?}"
+            );
+        }
+
+        /// A request queued in the actor because the window was full is sent
+        /// as soon as a slot frees, also when the slot was held by a request
+        /// that bypassed the actor. Regression guard for the nudge: without
+        /// it the queued request waits out its whole budget.
+        #[tokio::test(start_paused = true)]
+        async fn a_request_queued_behind_a_full_window_is_sent_when_the_slot_frees() {
+            let (handler, handle) = gated_lane(1).await;
+            let first = {
+                let handle = handle.clone();
+                tokio::spawn(async move { handle.send(ping(7), None).await })
+            };
+            until_seen(&handler, 1).await;
+
+            let started = tokio::time::Instant::now();
+            let second = {
+                let handle = handle.clone();
+                tokio::spawn(async move { handle.send(ping(1), None).await })
+            };
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                handler.seen.load(Ordering::SeqCst),
+                1,
+                "a one-stream window holds the second request back"
+            );
+            assert!(!second.is_finished());
+
+            handler.release.notify_one();
+            // Bounded: a queued request with no slot ever freed for it has
+            // no timer of its own and would wait forever, not fail.
+            let bound = Lane::Data.timeout() * 2;
+            let first = tokio::time::timeout(bound, first).await.unwrap().unwrap();
+            let second = tokio::time::timeout(bound, second)
+                .await
+                .expect("the queued request was never sent")
+                .unwrap();
+            assert!(
+                matches!(first, Ok(Message::Pong { nonce: 7, .. })),
+                "got {first:?}"
+            );
+            assert!(
+                matches!(second, Ok(Message::Pong { nonce: 1, .. })),
+                "got {second:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "the queued request was sent when the slot freed, not after a timeout: {:?}",
+                started.elapsed()
+            );
+        }
+
+        /// A caller that stops waiting does not cancel a request already
+        /// sent: it runs to its end and keeps its stream slot until then, as
+        /// it did when the actor drove every request. Regression guard.
+        #[tokio::test(start_paused = true)]
+        async fn a_dropped_request_keeps_its_slot_until_it_ends() {
+            let (handler, handle) = gated_lane(1).await;
+            {
+                let mut first = Box::pin(handle.send(ping(7), None));
+                // Poll until the request reaches the peer, then drop it.
+                while handler.seen.load(Ordering::SeqCst) == 0 {
+                    let polled = futures::poll!(first.as_mut());
+                    assert!(polled.is_pending(), "the gated request cannot finish yet");
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            let second = {
+                let handle = handle.clone();
+                tokio::spawn(async move { handle.send(ping(1), None).await })
+            };
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                handler.seen.load(Ordering::SeqCst),
+                1,
+                "the dropped request still holds the only slot"
+            );
+
+            handler.release.notify_one();
+            let second = tokio::time::timeout(Lane::Data.timeout() * 2, second)
+                .await
+                .expect("the slot was never released")
+                .unwrap();
+            assert!(
+                matches!(second, Ok(Message::Pong { nonce: 1, .. })),
+                "got {second:?}"
+            );
+        }
+    }
+
     /// 2026-10-03: inbound handlers panicked and the requester got no frame at
     /// all, so each request held its stream slot until the lane timeout and
     /// node1's lanes sat pinned at their in-flight cap. These tests run over an
@@ -1487,11 +1691,11 @@ mod tests {
         /// free on the paused clock.
         const SILENCE: Duration = Duration::from_secs(600);
 
-        fn peer_addr() -> std::net::SocketAddr {
+        pub(super) fn peer_addr() -> std::net::SocketAddr {
             "127.0.0.1:7999".parse().unwrap()
         }
 
-        fn ping(nonce: u64) -> Message {
+        pub(super) fn ping(nonce: u64) -> Message {
             Message::Ping { nonce, sent_at: 0 }
         }
 
