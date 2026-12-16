@@ -17,7 +17,7 @@ MIRROR = ROOT / "scripts/pre-push-mirror-ci.sh"
 
 
 class PrePushPrerequisitesTest(unittest.TestCase):
-    def run_mirror(self, supplied=False, build_failure=False):
+    def run_mirror(self, supplied=False, build_failure=False, pushed=None, git_lines=None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             calls = tmp / "calls"
@@ -46,12 +46,19 @@ else:
                    "MIRROR_BUILD_FAILURE": str(int(build_failure))}
             env.pop("FERROSA_ASC_BUNDLE", None)
             env.pop("FERROSA_SKIP_PREPUSH", None)
+            env.pop("FERROSA_PREPUSH_ALL", None)
+            env.pop("PRE_COMMIT_FROM_REF", None)
+            env.pop("PRE_COMMIT_TO_REF", None)
+            if pushed:
+                env["PRE_COMMIT_FROM_REF"], env["PRE_COMMIT_TO_REF"] = pushed
             if supplied:
                 p = tmp / "provided.mjs"
                 p.write_text("provided compiler artifact")
                 env["FERROSA_ASC_BUNDLE"] = str(p)
-            proc = subprocess.run(["/bin/bash", str(MIRROR)], cwd=ROOT,
-                                  env=env, capture_output=True, text=True, timeout=10)
+            # git calls a pre-push hook with the remote's name and URL.
+            args = [] if git_lines is None else ["origin", "https://example.invalid/r.git"]
+            proc = subprocess.run(["/bin/bash", str(MIRROR), *args], cwd=ROOT,
+                                  input=git_lines, env=env, capture_output=True, text=True, timeout=10)
             events = [json.loads(s) for s in calls.read_text().splitlines()] if calls.exists() else []
             cleaned = not events or not Path(events[0][1]).exists()
             return proc, events, cleaned
@@ -62,6 +69,36 @@ else:
         self.assertEqual(["bash", "cargo"], [c[0] for c in calls], calls)
         self.assertEqual(calls[0][1], calls[1][1])
         self.assertTrue(cleaned, calls)
+
+    def test_without_a_pushed_range_the_whole_workspace_is_tested(self):
+        proc, calls, _ = self.run_mirror(supplied=True)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("--workspace", calls[0][2])
+
+    def test_a_push_that_changes_no_crate_runs_no_tests_and_says_so(self):
+        proc, calls, _ = self.run_mirror(supplied=True, pushed=("HEAD", "HEAD"))
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertEqual([], calls)
+        self.assertIn("changes no crate", proc.stdout)
+
+    def test_gits_own_hook_call_is_scoped_by_the_refs_on_stdin(self):
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        proc, calls, _ = self.run_mirror(
+            supplied=True, git_lines=f"refs/heads/x {head} refs/heads/x {head}\n")
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertEqual([], calls)
+        self.assertIn("changes no crate", proc.stdout)
+
+    def test_gits_own_hook_call_without_refs_stops_the_push(self):
+        proc, calls, _ = self.run_mirror(supplied=True, git_lines="")
+        self.assertNotEqual(0, proc.returncode)
+        self.assertEqual([], calls)
+
+    def test_a_range_git_cannot_read_stops_the_push(self):
+        proc, calls, _ = self.run_mirror(supplied=True, pushed=("no-such-ref", "HEAD"))
+        self.assertNotEqual(0, proc.returncode)
+        self.assertEqual([], calls)
 
     def test_live_s3_archive_is_excluded_from_credential_free_lanes(self):
         # The S3 test lives inline in the cluster library, outside the generic
