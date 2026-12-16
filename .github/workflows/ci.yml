@@ -755,10 +755,11 @@ jobs:
     name: Build glibc (Ubuntu 22.04)
     # release.yml's build-linux-gnu container: Ubuntu 22.04 (glibc 2.35), so
     # CI tests the binary with the glibc requirement that ships. Pinned by
-    # digest; not yet mirrored to downloads.ferrosa.ai (forge t_df6a29de).
+    # digest. Use the same bytes via the Google mirror until the Linux
+    # image is published and verified on downloads.ferrosa.ai (t_df6a29de).
     runs-on: ubuntu-24.04
     container:
-      image: docker.io/library/ubuntu@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956
+      image: mirror.gcr.io/library/ubuntu@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956
     # Inside a container GitHub's default shell is `sh -e`, and this image's sh
     # is dash, which rejects `set -o pipefail` (CI run 40039687871).
     defaults:

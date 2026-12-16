@@ -70,6 +70,11 @@ class ReleaseShipsGlibcAlongsideMusl(unittest.TestCase):
         self.assertIn('GLIBC_FLOOR: "2.35"', gnu)
         self.assertIn('"$GLIBC_FLOOR"', code(gnu))
 
+    def test_ci_uses_the_release_digest_via_the_ubuntu_mirror(self):
+        ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        mirror = UBUNTU_2204.replace("docker.io/", "mirror.gcr.io/", 1)
+        self.assertIn(f"image: {mirror}", code(jobs(ci)["glibc"]))
+
     def test_every_container_job_runs_its_steps_in_bash(self):
         # Inside a `container:` job GitHub's default shell is `sh -e`, and the
         # Ubuntu image's sh is dash, which rejects `set -o pipefail` and exits 2.
