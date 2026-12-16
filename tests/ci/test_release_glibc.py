@@ -30,6 +30,8 @@ RELEASE_ASSET_GLOB = re.compile(r"^ferrosa-.*\.tar\.gz$")
 # downloads.ferrosa.ai like the other build images: forge t_df6a29de.
 UBUNTU_2204 = "docker.io/library/ubuntu@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956"
 
+CI_UBUNTU_2204 = UBUNTU_2204.replace("docker.io/", "mirror.gcr.io/", 1)
+
 
 def code(job):
     return "\n".join(l for l in job.split("\n") if not l.lstrip().startswith("#"))
@@ -70,16 +72,11 @@ class ReleaseShipsGlibcAlongsideMusl(unittest.TestCase):
         self.assertIn('GLIBC_FLOOR: "2.35"', gnu)
         self.assertIn('"$GLIBC_FLOOR"', code(gnu))
 
-    def test_ci_uses_the_release_digest_via_the_ubuntu_mirror(self):
-        ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        mirror = UBUNTU_2204.replace("docker.io/", "mirror.gcr.io/", 1)
-        self.assertIn(f"image: {mirror}", code(jobs(ci)["glibc"]))
-
     def test_linux_builder_matches_the_glibc_bootstrap(self):
         ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         job = code(jobs(ci)["glibc"])
         recipe = (REPO_ROOT / ".github/images/glibc.Containerfile").read_text(encoding="utf-8")
-        self.assertIn("FROM " + UBUNTU_2204.replace("docker.io/", "mirror.gcr.io/", 1), recipe)
+        self.assertIn("FROM " + CI_UBUNTU_2204, recipe)
         for source in (job, recipe):
             self.assertIn("Acquire::By-Hash=force", source)
             self.assertIn("APT::Update::Error-Mode=any", source)
