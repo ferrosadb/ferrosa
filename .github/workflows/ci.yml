@@ -827,6 +827,64 @@ jobs:
             target/x86_64-unknown-linux-gnu/release/source-revision.txt
           retention-days: 14
 
+  nmbrs:
+    name: nmbrs protocol conformance
+    needs: glibc
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 35
+    env:
+      SOURCE_REVISION: ${{ needs.glibc.outputs.revision }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.glibc.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ferrosa-glibc
+          path: node-bin
+      - name: Verify the binary and fixtures come from the same revision
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test "$(cat node-bin/source-revision.txt)" = "$SOURCE_REVISION"
+          chmod +x node-bin/ferrosa
+          echo "Ferrosa $SOURCE_REVISION"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ferrosadb/nmbrs
+          ref: 0782913952d6decbd095e366eabedc3a90747a89
+          path: nmbrs-source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
+      - name: Validate the comparator and reference data
+        working-directory: bench/nmbrs
+        run: |
+          python3 -m venv "$RUNNER_TEMP/nmbrs-venv"
+          source "$RUNNER_TEMP/nmbrs-venv/bin/activate"
+          python -m pip install PyYAML==6.0.3
+          python -m unittest -v test_gate
+          python -c 'import gate; gate.check_fixtures()'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: nmbrs-source -> target
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
+      - name: Build the pinned protocol driver using the system linker
+        working-directory: nmbrs-source
+        env:
+          RUSTFLAGS: -C force-frame-pointers=yes -C link-arg=-lz
+        run: |
+          git rev-parse HEAD
+          cargo build --locked -p nmbrs --bin nmbrs
+      - name: Replay PostgreSQL, CQL, Bolt and SPARQL
+        run: |
+          "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/gate.py \
+            --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs
+
   build-node-image:
     name: Build node image
     # Packages the glibc job's binaries; a container job has no docker daemon,

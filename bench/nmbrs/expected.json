@@ -1,0 +1,106 @@
+{
+ "about": "Stated answers for coverage ops where the reference's answer cannot be the yardstick: it cannot run the op, or the protocol leaves the answer's shape unspecified. Keyed by workload, then op. `status` is ok or error; `body`, when present, is compared like a reference answer; without it only the status is judged. Every entry says why.",
+ "cql_coverage": {
+  "accord__multi_partition_transaction": {
+   "status": "ok",
+   "why": "Apache Cassandra 5.0 has no Accord transactions (BEGIN TRANSACTION arrives in 5.1). The getting-started page documents this exact statement shape as supported; the read below checks its effect."
+  },
+  "accord__read_after_transaction": {
+   "status": "ok",
+   "body": [
+    {
+     "id": "acct-a",
+     "balance": 900
+    },
+    {
+     "id": "acct-b",
+     "balance": 100
+    }
+   ],
+   "why": "After the transaction moves 100 from acct-a (1000) to acct-b (0). The reference cannot run the transaction, so its read shows the untouched balances."
+  },
+  "compaction__ucs_fan_factor": {
+   "status": "ok",
+   "why": "The getting-started page documents UCS with 'fan_factor': '4'. Apache Cassandra 5.0's UCS takes scaling_parameters and refuses fan_factor, so the reference cannot answer; ferrosa must accept the documented DDL."
+  },
+  "compaction__ucs_read_back": {
+   "status": "ok",
+   "why": "Reads back the UCS table the reference refused to create; ferrosa must answer. The stored options are recorded, not compared."
+  },
+  "system__schema_tables": {
+   "status": "ok",
+   "body": [
+    {
+     "table_name": "accounts"
+    },
+    {
+     "table_name": "all_types"
+    },
+    {
+     "table_name": "counters"
+    },
+    {
+     "table_name": "default_compaction"
+    },
+    {
+     "table_name": "events"
+    },
+    {
+     "table_name": "ledger"
+    },
+    {
+     "table_name": "nu"
+    },
+    {
+     "table_name": "people"
+    },
+    {
+     "table_name": "st"
+    },
+    {
+     "table_name": "stcs_events"
+    },
+    {
+     "table_name": "users"
+    },
+    {
+     "table_name": "vecs"
+    },
+    {
+     "table_name": "ucs_events"
+    }
+   ],
+   "why": "Require every Cassandra table plus the additional table that the UCS fan_factor contract requires."
+  }
+ },
+ "sparql_coverage": {
+  "update__drop_silent_graph": {
+   "status": "ok",
+   "why": "The SPARQL 1.1 Protocol leaves the body of a successful update unspecified (the reference answers 204 with no body; ferrosa answers JSON counts), so only success is judged here. The update's effect is judged by the reads that follow it (update__read_after_updates, update__erin_gone)."
+  },
+  "update__insert_data": {
+   "status": "ok",
+   "why": "The SPARQL 1.1 Protocol leaves the body of a successful update unspecified (the reference answers 204 with no body; ferrosa answers JSON counts), so only success is judged here. The update's effect is judged by the reads that follow it (update__read_after_updates, update__erin_gone)."
+  },
+  "update__delete_data": {
+   "status": "ok",
+   "why": "The SPARQL 1.1 Protocol leaves the body of a successful update unspecified (the reference answers 204 with no body; ferrosa answers JSON counts), so only success is judged here. The update's effect is judged by the reads that follow it (update__read_after_updates, update__erin_gone)."
+  },
+  "update__insert_where": {
+   "status": "ok",
+   "why": "The SPARQL 1.1 Protocol leaves the body of a successful update unspecified (the reference answers 204 with no body; ferrosa answers JSON counts), so only success is judged here. The update's effect is judged by the reads that follow it (update__read_after_updates, update__erin_gone)."
+  },
+  "update__delete_where": {
+   "status": "ok",
+   "why": "The SPARQL 1.1 Protocol leaves the body of a successful update unspecified (the reference answers 204 with no body; ferrosa answers JSON counts), so only success is judged here. The update's effect is judged by the reads that follow it (update__read_after_updates, update__erin_gone)."
+  },
+  "update__delete_insert_where": {
+   "status": "ok",
+   "body": {
+    "triples_inserted": 1,
+    "triples_deleted": 1
+   },
+   "why": "SPARQL 1.2 permits implementation-defined success bodies. Require Ferrosa counts and compare both subsequent reads to Oxigraph."
+  }
+ }
+}
