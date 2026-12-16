@@ -106,6 +106,11 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
   `char_width` is framed only for a leader with this bit too, and sent as bincode
   to one without it (v0.41.4/v0.41.5 readers ignore the field). Bit 6 stays
   retired (it was `CAP_JSONB_V1`);
+  `CAP_CLUSTERING_ORDER_V2` (1<<16) — the peer merges replica rows in typed
+  clustering order (clustering-order version 2); a replica streams a range read to
+  a requester without it (0.38.10, or unknown) in raw clustering byte order, which
+  is the order such a requester pairs equal rows in (t_f8252859, ferrosa-cluster
+  CL-104);
   `CAP_PURGED_READ` (1<<9) — the peer serves `PurgedReadRequest` (`0x4D`), a
   whole-partition full read answered without what its own compaction would drop,
   so the coordinator sends it only to a peer with the bit and the plain

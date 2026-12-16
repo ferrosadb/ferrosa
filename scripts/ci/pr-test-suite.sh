@@ -129,7 +129,7 @@ SELECTION=(--all-features --workspace --exclude ferrosa-jepsen --exclude ferrosa
 # tests and failed six of them.
 #
 # ONE expression: nextest does not AND repeated `-E` flags (see above).
-MAIN_FILTER='not binary(accord_apply_decode_residency) and not binary(commit_guarantee_replica_process) and not binary(data_center_process) and not binary(data_dir_lock_process) and not binary(drop_table_replica_process) and not binary(fnf_end_to_end_process) and not binary(formation_late_node_first_ddl_process) and not binary(jsonb_first_class_cluster_process) and not binary(pg_advisory_cluster_process) and not binary(pg_public_keyspace_rf_process) and not binary(pg_select_cluster_read_process) and not binary(pg_txn_value_process) and not binary(raft_repair_process) and not binary(restart_kill_durability_process) and not binary(role_replay_failure_process) and not binary(sentry_dsn_startup_process) and not binary(upgrade_from_0_38_10_process)'
+MAIN_FILTER='not binary(accord_apply_decode_residency) and not binary(commit_guarantee_replica_process) and not binary(data_center_process) and not binary(data_dir_lock_process) and not binary(drop_table_replica_process) and not binary(fnf_end_to_end_process) and not binary(formation_late_node_first_ddl_process) and not binary(jsonb_first_class_cluster_process) and not binary(pg_advisory_cluster_process) and not binary(pg_public_keyspace_rf_process) and not binary(pg_select_cluster_read_process) and not binary(pg_txn_value_process) and not binary(raft_repair_process) and not binary(restart_kill_durability_process) and not binary(role_replay_failure_process) and not binary(sentry_dsn_startup_process) and not binary(upgrade_from_0_38_10_process) and not binary(upgrade_from_0_38_10_rolling_process)'
 SKIPS=(
   --skip ::slow::
   --skip accord::perf
@@ -163,7 +163,8 @@ SKIPS=(
   --skip fly_multi_node_streaming_scan
   --skip replicated_jsonb_index_builds_on_every_node
   # Live-infra: needs the 0.38.10 binary (FERROSA_TEST_UPGRADE_FROM_BIN);
-  # ferrosa/tests/upgrade_from_0_38_10_process.rs.
+  # ferrosa/tests/upgrade_from_0_38_10_process.rs and
+  # ferrosa/tests/upgrade_from_0_38_10_rolling_process.rs.
   --skip upgrade_0_38_10_
   --skip strict_pair_live_s3_ack_replays_exact_mutation
   --skip real_typed_edges_paged_scan_delivers_every_distinct_row
@@ -192,7 +193,7 @@ SKIPS=(
 # promote, the typed-edge count merger) fail in ~0.1s without their
 # infrastructure. `binary()` matches a binary name exactly, so the
 # filterset selects these binaries and nothing else.
-HARNESS_FILTER='package(ferrosa) and (binary(commit_guarantee_replica_process) or binary(data_center_process) or binary(data_dir_lock_process) or binary(drop_table_replica_process) or binary(fnf_end_to_end_process) or binary(formation_late_node_first_ddl_process) or binary(jsonb_first_class_cluster_process) or binary(pg_advisory_cluster_process) or binary(pg_public_keyspace_rf_process) or binary(pg_select_cluster_read_process) or binary(pg_txn_value_process) or binary(raft_repair_process) or binary(restart_kill_durability_process) or binary(role_replay_failure_process) or binary(sentry_dsn_startup_process) or binary(upgrade_from_0_38_10_process))'
+HARNESS_FILTER='package(ferrosa) and (binary(commit_guarantee_replica_process) or binary(data_center_process) or binary(data_dir_lock_process) or binary(drop_table_replica_process) or binary(fnf_end_to_end_process) or binary(formation_late_node_first_ddl_process) or binary(jsonb_first_class_cluster_process) or binary(pg_advisory_cluster_process) or binary(pg_public_keyspace_rf_process) or binary(pg_select_cluster_read_process) or binary(pg_txn_value_process) or binary(raft_repair_process) or binary(restart_kill_durability_process) or binary(role_replay_failure_process) or binary(sentry_dsn_startup_process) or binary(upgrade_from_0_38_10_process) or binary(upgrade_from_0_38_10_rolling_process))'
 
 # The differential oracle compares the PostgreSQL front end with a real
 # PostgreSQL in a container (FERROSA_TEST_CONTAINERS). The main run skips it

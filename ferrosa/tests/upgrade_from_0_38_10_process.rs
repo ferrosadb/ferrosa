@@ -14,8 +14,8 @@
 //!   CQL auth, rows in SSTables AND rows only in the commit log (the old node is
 //!   SIGKILLed), roles and grants; this build must read every value back, keep
 //!   every login and grant, and take new DDL and writes.
-//! - PARKED in `upgrade_from_0_38_10_rolling_process.rs.pending` (t_f8252859, red on
-//!   duplicate rows in the mixed cluster) -- `upgrade_0_38_10_three_node_rolling_...`: three
+//! - In `upgrade_from_0_38_10_rolling_process.rs` (duplicate rows in the mixed cluster,
+//!   t_f8252859, fixed in the replica merge) -- `upgrade_0_38_10_three_node_rolling_...`: three
 //!   nodes with a Raft snapshot and log, rolled one at a time. While the
 //!   cluster is mixed every node must serve every value and take DDL, and a
 //!   DDL that an old node cannot represent (a PostgreSQL `char(n)` column,
