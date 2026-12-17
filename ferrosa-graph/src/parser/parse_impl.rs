@@ -138,6 +138,41 @@ impl<'input> Parser<'input> {
         }
     }
 
+    /// Elide the list only if UNWIND immediately restores the same distinct
+    /// vertex stream. Leave the lexer untouched for all other pipelines.
+    fn unwind_distinct_vertices(
+        &mut self,
+        item: &mut ReturnItem,
+        alias: &str,
+    ) -> ParseResult<bool> {
+        let Expr::Function { name, args } = &item.expr else {
+            return Ok(false);
+        };
+        let [Expr::Distinct(expr)] = args.as_slice() else {
+            return Ok(false);
+        };
+        if !name.eq_ignore_ascii_case("collect") || !matches!(&**expr, Expr::Var(_)) {
+            return Ok(false);
+        }
+        let mut probe = self.lexer.clone();
+        probe.next_token()?;
+        if !matches!(probe.next_token()?.kind,TokenKind::Ident(v) if v==alias)
+            || !probe.eat(&TokenKind::Keyword(Keyword::As))?
+        {
+            return Ok(false);
+        }
+        let TokenKind::Ident(var) = probe.next_token()?.kind else {
+            return Ok(false);
+        };
+        if probe.peek()?.kind != TokenKind::Keyword(Keyword::Match) {
+            return Ok(false);
+        }
+        self.lexer = probe;
+        item.expr = (**expr).clone();
+        item.alias = Some(var.to_string());
+        Ok(true)
+    }
+
     /// A single grouped list drives an UNWIND just as an imported
     /// variable drives a correlated subquery. Slice after the collection.
     fn parse_grouped_unwind(
@@ -156,6 +191,22 @@ impl<'input> Parser<'input> {
         let alias = item.alias.clone().ok_or_else(|| {
             ParseError::new("WITH UNWIND needs an alias", Span { start: 0, end: 0 })
         })?;
+        if pipeline.where_clause.is_none()
+            && clause.order_by.is_empty()
+            && clause.skip == 0
+            && clause.limit.is_none()
+            && self.unwind_distinct_vertices(item, &alias)?
+        {
+            clause.distinct = true;
+            return self.parse_following_match(
+                pattern,
+                where_clause,
+                WithPipeline {
+                    clause,
+                    where_clause: None,
+                },
+            );
+        }
         let mut inner = self.parse_unwind_statement()?;
         let Statement::Unwind {
             expr, write: None, ..
@@ -530,7 +581,11 @@ impl<'input> Parser<'input> {
             }),
             inner: Box::new(Statement::Match {
                 pattern: vec![Pattern::Path(parts)],
-                where_clause: None,
+                where_clause: if self.lexer.eat(&TokenKind::Keyword(Keyword::Where))? {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                },
                 return_clause: ReturnClause {
                     items,
                     distinct: false,

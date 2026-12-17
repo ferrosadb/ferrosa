@@ -91,6 +91,7 @@ pub(super) fn shared_label_hops(
     snap: &SchemaSnapshot,
     ks: &str,
     parts: &[Pattern],
+    distinct_filtered: bool,
     max_arms: usize,
 ) -> crate::error::Result<Option<Vec<Pattern>>> {
     if !parts.iter().any(|p| {
@@ -118,11 +119,23 @@ pub(super) fn shared_label_hops(
     else {
         return Ok(None);
     };
-    if !labels.iter().any(|sets| sets.len() > 1) {
+    // A predicate comparing both endpoints must see the original source
+    // and the reached node together, before deduplication.
+    let expand_filtered = distinct_filtered
+        && parts.len() == 3
+        && matches!(
+            parts[1],
+            Pattern::Rel {
+                length_range: Some((1.., Some(_))),
+                var: None,
+                ..
+            }
+        );
+    if !expand_filtered && !labels.iter().any(|sets| sets.len() > 1) {
         return Ok(None);
     }
     let labels: Vec<_> = labels.iter().map(Vec::as_slice).collect();
-    if parts.len() > 3 {
+    if parts.len() > 3 || expand_filtered {
         if let Pattern::Rel {
             length_range: Some((min, limit)),
             var: None,

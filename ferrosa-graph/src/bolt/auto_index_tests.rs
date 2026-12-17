@@ -1573,3 +1573,34 @@ async fn with_top_messages_correlates_second_match_by_vertex() {
         vec![vec![Int(5), Int(4), Int(2)], vec![Int(3), Int(3), Int(1)]]
     );
 }
+
+#[tokio::test]
+async fn distinct_reachable_vertices_drive_filtered_following_matches() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Person {id:1})",
+        "CREATE (n:Person {id:2})",
+        "CREATE (n:Person {id:3})",
+        "CREATE (n:Company {id:4})",
+        "CREATE (n:Country {id:5})",
+        "MATCH (a:Person {id:1}), (b:Person {id:2}) CREATE (a)-[:KNOWS]->(b)",
+        "MATCH (a:Person {id:2}), (b:Person {id:3}) CREATE (a)-[:KNOWS]->(b)",
+        "MATCH (a:Person {id:3}), (b:Company {id:4}) CREATE (a)-[:WORK_AT {year:2010}]->(b)",
+        "MATCH (a:Person {id:2}), (b:Company {id:4}) CREATE (a)-[:WORK_AT {year:2019}]->(b)",
+        "MATCH (a:Company {id:4}), (b:Country {id:5}) CREATE (a)-[:IN]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    for pipeline in [
+        "WITH DISTINCT b",
+        "WITH collect(distinct b) AS bs UNWIND bs AS b",
+    ] {
+        let q=format!("MATCH (a:Person {{id:1}})-[:KNOWS*1..2]-(b:Person) WHERE NOT (a=b) {pipeline} MATCH (b)-[w:WORK_AT]->(c:Company)-[:IN]->(:Country {{id:5}}) WHERE w.year < 2013 RETURN b.id,c.id,w.year");
+        use PackValue::Int;
+        assert_eq!(
+            f.query(&mut c, &q).await,
+            vec![vec![Int(3), Int(4), Int(2010)]]
+        );
+    }
+}

@@ -2333,6 +2333,7 @@ impl GraphEngine {
                         &snapshot,
                         keyspace,
                         parts,
+                        return_clause.distinct && where_clause.is_some(),
                         self.config.max_fan_out_per_hop,
                     )? {
                         let arms = edge_types::binding_queries(parts, paths, where_clause);
