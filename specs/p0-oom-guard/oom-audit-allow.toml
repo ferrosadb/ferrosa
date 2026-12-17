@@ -215,23 +215,9 @@ owner = "storage"
 expires = "2026-12-31"
 
 [[allow]]
-path = "ferrosa-cluster/src/write_path.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): write_path row clone predating the move-based guard."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
 path = "ferrosa-cql/src/router.rs"
 rule = "clone-on-row-data"
 reason = "t_110dd8a5 (clone-on-row-data): router result-encoding row clones; convert with the SELECT streaming work."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-storage/src/commitlog/mod.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): commitlog row clone on the write/replay path, not a broad scan."
 owner = "storage"
 expires = "2026-12-31"
 
