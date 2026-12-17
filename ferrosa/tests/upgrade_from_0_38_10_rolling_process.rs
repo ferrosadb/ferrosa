@@ -341,9 +341,18 @@ fn upgrade_0_38_10_one_node_grown_to_three_gets_its_types_and_indexes() {
         node.start(&old, "0.38.10", &[]);
         node.wait_cql();
     }
+    // An old node that answered CQL alone refuses it again ("topology is not
+    // ready") while it goes from a pair to a cluster, so a refused connection
+    // is part of the wait, not a failure (merge queue run 49928469156).
+    wait_cluster_formed(&nodes);
     for node in &nodes {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while let Err(e) = cql_query(&mut node.cql(), "SELECT * FROM upg.cnt", CL_ONE) {
+        let read_table = || {
+            let mut s = cql_connect(node.ports.cql, ADMIN, ADMIN_PASSWORD)
+                .map_err(|e| format!("connect: {e}"))?;
+            cql_query(&mut s, "SELECT * FROM upg.cnt", CL_ONE)
+        };
+        while let Err(e) = read_table() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "setup: old node {} never got the tables: {e}\n{}",
