@@ -157,6 +157,8 @@ hex = "0.4"
 proptest = "1"
 serial_test = "3"
 tempfile = "3"
+# The paused clock: waits that must not depend on how fast the machine is.
+tokio = { version = "1", features = ["test-util"] }
 # Tests that assert on what WAS or WAS NOT logged: a degraded index and a
 # working one return the same rows, so the log line is the only difference.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

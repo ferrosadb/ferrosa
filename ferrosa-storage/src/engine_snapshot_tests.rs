@@ -1,0 +1,455 @@
+// What a snapshot waits for, and what ends it early (t_4b5c8a2b).
+//
+// On 2026-12-17 a live node refused a snapshot because 39 flushed generations
+// had not reached the manifest after 30 tries, about 30 seconds. A slow upload
+// is not a failed one: a snapshot waits for the uploads of the generations it
+// covers, and ends early only when one of them cannot arrive.
+//
+// Included into `engine::tests`, so its helpers are in scope. These tests run
+// on tokio's paused clock: it moves only while every task is waiting, so a
+// day passes at once and a slow machine changes nothing.
+
+/// What happens to a generation's component uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadGate {
+    Open,
+    Held,
+    Refused,
+}
+
+#[derive(Debug, Clone)]
+struct UploadGates {
+    by_generation: HashMap<String, UploadGate>,
+    others: UploadGate,
+    /// Uploads that arrived at a held gate.
+    reached: usize,
+}
+
+/// Wraps an in-memory store; a test decides when each generation's component
+/// uploads finish, and whether they do.
+#[derive(Debug)]
+struct GatedUploads {
+    inner: object_store::memory::InMemory,
+    gates: tokio::sync::watch::Sender<UploadGates>,
+}
+
+impl GatedUploads {
+    fn new() -> Arc<Self> {
+        let gates = UploadGates {
+            by_generation: HashMap::new(),
+            others: UploadGate::Open,
+            reached: 0,
+        };
+        Arc::new(Self {
+            inner: object_store::memory::InMemory::new(),
+            gates: tokio::sync::watch::Sender::new(gates),
+        })
+    }
+
+    fn set_all(&self, gate: UploadGate) {
+        self.gates.send_modify(|g| {
+            g.by_generation.clear();
+            g.others = gate;
+        });
+    }
+
+    fn set(&self, generation: &str, gate: UploadGate) {
+        self.gates.send_modify(|g| {
+            g.by_generation.insert(generation.to_string(), gate);
+        });
+    }
+
+    /// Returns once an upload is waiting at a held gate.
+    async fn upload_is_held(&self) {
+        self.gates
+            .subscribe()
+            .wait_for(|g| g.reached > 0)
+            .await
+            .expect("the store outlives its waiters");
+    }
+
+    async fn pass(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+        let Some((generation, _)) = location
+            .filename()
+            .filter(|name| name.ends_with(".db"))
+            .and_then(|name| name.split_once('-'))
+        else {
+            return Ok(());
+        };
+        let gate_of = |g: &UploadGates| g.by_generation.get(generation).copied().unwrap_or(g.others);
+        if gate_of(&self.gates.borrow()) == UploadGate::Held {
+            self.gates.send_modify(|g| g.reached += 1);
+        }
+        let mut gates = self.gates.subscribe();
+        let open = gates
+            .wait_for(|g| gate_of(g) != UploadGate::Held)
+            .await
+            .expect("the store outlives its uploads");
+        if gate_of(&open) == UploadGate::Refused {
+            // Not transient, so the uploader does not try again.
+            return Err(object_store::Error::NotSupported {
+                source: "the test refused this upload".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for GatedUploads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GatedUploads")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for GatedUploads {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.pass(location).await?;
+        self.inner.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOpts,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.pass(location).await?;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+    async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'_, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+    async fn copy_if_not_exists(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
+const SNAPSHOT_PREFIX: &str = "snapshot-waits";
+/// On the paused clock: longer than any number of tries would last.
+const A_DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+type SnapshotResult = ferrosa_common::Result<crate::snapshot::metadata::SnapshotMetadata>;
+
+/// An engine with one table that uploads to a [`GatedUploads`].
+async fn engine_with_gated_uploads(
+    dir: &std::path::Path,
+    schema: Option<&[u8]>,
+) -> (Arc<StorageEngine>, Arc<GatedUploads>) {
+    let uploads = GatedUploads::new();
+    crate::manifest::Manifest::new()
+        .save_with_retry(uploads.as_ref(), SNAPSHOT_PREFIX)
+        .await
+        .unwrap();
+    if let Some(schema) = schema {
+        crate::manifest::save_schema_snapshot(uploads.as_ref(), SNAPSHOT_PREFIX, schema)
+            .await
+            .unwrap();
+    }
+    let mut config = StorageEngineConfig::test_config(dir);
+    config.compaction.min_threshold = 100_000;
+    config.object_store = Some(crate::upload::ObjectStoreConfig {
+        prefix: SNAPSHOT_PREFIX.to_string(),
+        ..crate::upload::ObjectStoreConfig::test_config()
+    });
+    let engine = StorageEngine::new_with_upload_store(
+        config,
+        uploads.clone(),
+        SNAPSHOT_PREFIX.to_string(),
+        &tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    engine.register_table(test_schema()).unwrap();
+    (Arc::new(engine), uploads)
+}
+
+/// Write one row and flush it. Returns the new generation.
+fn flush_and_name(engine: &StorageEngine, key: &str) -> String {
+    let tid = table_id();
+    let dir = engine.table_sstable_dir(&tid);
+    let before = StorageEngine::scan_generations(&dir);
+    engine
+        .write(&tid, &make_key(key), Arc::new(make_row(b"value", 1000)), 1000)
+        .unwrap();
+    engine.flush(&tid).unwrap();
+    let new: Vec<u64> = StorageEngine::scan_generations(&dir)
+        .into_iter()
+        .filter(|generation| !before.contains(generation))
+        .collect();
+    assert_eq!(new.len(), 1, "one flush writes one generation");
+    new[0].to_string()
+}
+
+fn start_snapshot(
+    engine: &Arc<StorageEngine>,
+    uploads: &Arc<GatedUploads>,
+) -> tokio::task::JoinHandle<SnapshotResult> {
+    let (engine, store) = (Arc::clone(engine), Arc::clone(uploads));
+    tokio::spawn(async move {
+        engine
+            .create_snapshot_with_store("snap", "node-1", None, false, store, SNAPSHOT_PREFIX)
+            .await
+    })
+}
+
+/// The generations of the test table the finished snapshot lists.
+async fn snapshot_generations(uploads: &Arc<GatedUploads>) -> Vec<String> {
+    let (_, manifest) =
+        crate::restore::RestoreManager::new(uploads.clone(), SNAPSHOT_PREFIX.to_string())
+            .load_and_validate_snapshot("snap")
+            .await
+            .unwrap();
+    manifest.sstables[&table_id().to_string()]
+        .iter()
+        .map(|entry| entry.id.clone())
+        .collect()
+}
+
+/// The refusal of 2026-12-17: the node's periodic upload pass is running, so
+/// the snapshot's own pass returns at once, and the manifest lists nothing new
+/// until the running pass ends. The snapshot must wait for that pass.
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_waits_while_a_running_pass_uploads_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    uploads.set_all(UploadGate::Held);
+    let first = flush_and_name(&engine, "k1");
+    let pass = {
+        let engine = Arc::clone(&engine);
+        tokio::spawn(async move { engine.sync_sstables_to_s3().await })
+    };
+    uploads.upload_is_held().await;
+    let second = flush_and_name(&engine, "k2");
+
+    let snapshot = start_snapshot(&engine, &uploads);
+    tokio::time::sleep(A_DAY).await;
+    if snapshot.is_finished() {
+        panic!(
+            "the snapshot ended while its files were still uploading: {:?}",
+            snapshot.await.unwrap().map(|meta| meta.name)
+        );
+    }
+
+    uploads.set_all(UploadGate::Open);
+    pass.await.unwrap().expect("the running pass finishes");
+    snapshot.await.unwrap().expect("the snapshot succeeds");
+    let listed = snapshot_generations(&uploads).await;
+    assert!(listed.contains(&first) && listed.contains(&second), "{listed:?}");
+}
+
+/// An upload that fails ends the snapshot, and the error says why and how many
+/// files it is about.
+#[tokio::test(start_paused = true)]
+async fn a_failed_upload_ends_the_snapshot_with_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    flush_and_name(&engine, "k1");
+    uploads.set_all(UploadGate::Refused);
+
+    let error = start_snapshot(&engine, &uploads)
+        .await
+        .unwrap()
+        .expect_err("a file of the snapshot cannot be uploaded")
+        .to_string();
+    assert!(error.contains("the test refused this upload"), "no cause in: {error}");
+    assert!(error.contains("1 of 1"), "no count in: {error}");
+}
+
+/// A snapshot covers what was flushed when it started. Under steady writes a
+/// later generation is always on its way, and waiting for it never ends.
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_does_not_wait_for_a_later_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    uploads.set_all(UploadGate::Held);
+    let covered = flush_and_name(&engine, "k1");
+    let snapshot = start_snapshot(&engine, &uploads);
+    uploads.upload_is_held().await;
+    flush_and_name(&engine, "later");
+    uploads.set(&covered, UploadGate::Open);
+
+    let finished = tokio::time::timeout(A_DAY, snapshot).await;
+    uploads.set_all(UploadGate::Open);
+    finished
+        .expect("the snapshot waits for a generation flushed after it started")
+        .unwrap()
+        .expect("the snapshot succeeds");
+    assert!(snapshot_generations(&uploads).await.contains(&covered));
+}
+
+/// The uploader never offers a generation whose checksum failed, so a snapshot
+/// that waits for one waits for nothing. It must say the file is damaged.
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_names_a_quarantined_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let damaged = flush_and_name(&engine, "k1");
+    engine.note_upload_checksum_failure(&table_id(), &damaged, "checksum mismatch (test)");
+    assert_eq!(
+        engine.table_quarantined_sstable_gens(&table_id()),
+        vec![damaged.clone()],
+        "precondition: the generation is quarantined"
+    );
+
+    let error = start_snapshot(&engine, &uploads)
+        .await
+        .unwrap()
+        .expect_err("the snapshot would leave the damaged file's rows out")
+        .to_string();
+    assert!(error.contains(&damaged), "{error}");
+    assert!(error.contains("quarantined"), "the cause is missing from: {error}");
+}
+
+/// A snapshot without a schema cannot be restored, so it must not be taken.
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_without_a_schema_object_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), None).await;
+    flush_and_name(&engine, "k1");
+
+    let result = start_snapshot(&engine, &uploads).await.unwrap();
+    assert!(
+        crate::manifest::load_schema_snapshot(uploads.as_ref(), SNAPSHOT_PREFIX)
+            .await
+            .unwrap()
+            .is_none(),
+        "precondition: no schema object exists"
+    );
+    let error = result
+        .map(|meta| meta.name)
+        .expect_err("a snapshot was taken with an empty schema")
+        .to_string();
+    assert!(error.contains("schema"), "{error}");
+}
+
+/// A snapshot lists files, it does not copy them. Compaction replaces those
+/// files and deletes the old ones from the object store an hour later, so they
+/// must stay for as long as a snapshot lists them (t_8c6b13e8).
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_can_be_restored_after_its_files_were_compacted_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let covered = [
+        flush_and_name(&engine, "k1"),
+        flush_and_name(&engine, "k2"),
+    ];
+    start_snapshot(&engine, &uploads).await.unwrap().unwrap();
+
+    engine.force_compact_all();
+    assert!(
+        engine.await_compaction_result(std::time::Duration::from_secs(60)),
+        "precondition: the compaction finished"
+    );
+    engine.poll_compactions().await;
+    let (live, _) = crate::manifest::Manifest::load(uploads.as_ref(), SNAPSHOT_PREFIX)
+        .await
+        .unwrap();
+    assert!(
+        live.sstables[&table_id().to_string()]
+            .iter()
+            .all(|entry| !covered.contains(&entry.id)),
+        "precondition: the compaction replaced the snapshot's files"
+    );
+    tokio::time::sleep(A_DAY).await;
+
+    let empty = tempfile::tempdir().unwrap();
+    let engine = restore_into(empty.path(), &uploads)
+        .await
+        .expect("a snapshot that has not expired can be restored");
+    engine.register_table(test_schema()).unwrap();
+    for key in ["k1", "k2"] {
+        let row = engine.read(&table_id(), &make_key(key)).unwrap();
+        assert!(row.is_some(), "{key} is missing from the restored snapshot");
+    }
+}
+
+/// Restore the snapshot "snap" into an empty data directory.
+async fn restore_into(
+    dir: &std::path::Path,
+    uploads: &Arc<GatedUploads>,
+) -> ferrosa_common::Result<StorageEngine> {
+    let mut config = StorageEngineConfig::test_config(dir);
+    config.object_store = Some(crate::upload::ObjectStoreConfig {
+        prefix: SNAPSHOT_PREFIX.to_string(),
+        ..crate::upload::ObjectStoreConfig::test_config()
+    });
+    let store = Arc::clone(uploads);
+    StorageEngine::open_from_snapshot_with_store(
+        config,
+        "snap",
+        None,
+        "node-1",
+        false,
+        store,
+        SNAPSHOT_PREFIX,
+    )
+    .await
+}
+
+/// A snapshot holds the schema its files were written under. A restore that
+/// leaves it behind starts a node whose tables CQL cannot name.
+#[tokio::test(start_paused = true)]
+async fn a_restore_onto_an_empty_node_brings_the_schema_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema: &[u8] = br#"{"version":1,"keyspaces":{},"tables":[]}"#;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(schema)).await;
+    flush_and_name(&engine, "k1");
+    start_snapshot(&engine, &uploads).await.unwrap().unwrap();
+
+    let empty = tempfile::tempdir().unwrap();
+    restore_into(empty.path(), &uploads).await.unwrap();
+
+    let restored = std::fs::read(empty.path().join("schema.json"))
+        .expect("the restore left the snapshot's schema in the object store");
+    assert_eq!(restored, schema);
+}
+
+/// A restored node has the same duty as any other: what it flushes must reach
+/// the object store, without waiting for another restart.
+#[tokio::test(start_paused = true)]
+async fn a_restored_node_uploads_what_it_flushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    flush_and_name(&engine, "k1");
+    start_snapshot(&engine, &uploads).await.unwrap().unwrap();
+
+    let empty = tempfile::tempdir().unwrap();
+    let restored = restore_into(empty.path(), &uploads).await.unwrap();
+    assert!(
+        restored.has_s3(),
+        "the restored node has an object store and uploads nothing to it"
+    );
+}

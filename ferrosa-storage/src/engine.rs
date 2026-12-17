@@ -18628,6 +18628,7 @@ mod tests {
     include!("engine_page_cache_tests.rs");
     include!("engine_finalize_offload_tests.rs");
     include!("rrd_segment_tests.rs");
+    include!("engine_snapshot_tests.rs");
 
     use super::*;
 
